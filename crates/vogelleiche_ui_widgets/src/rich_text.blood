@@ -1,0 +1,304 @@
+namespace vogelleiche_ui_widgets
+
+/// Active formatting style for a `RichSpan`.
+@derive(Copy, Eq)
+pub struct RichStyle {
+    pub bold: bool
+    pub italic: bool
+    pub underline: bool
+    pub color: Option<vogelleiche_color.Color>
+    pub font_size: Option<f32>
+}
+
+/// Default unstyled `RichStyle`.
+pub fn RichStyle.default() -> RichStyle {
+    RichStyle {
+        bold: false
+        italic: false
+        underline: false
+        color: .None
+        font_size: .None
+    }
+}
+
+/// A styled text run inside a `RichText` document.
+@derive(Eq)
+pub struct RichSpan {
+    pub text: str
+    pub style: RichStyle
+}
+
+/// Parsed rich text containing styled spans for RPG dialogue, damage numbers, and HUD labels.
+pub struct RichText {
+    pub spans: Vec<RichSpan>
+}
+
+/// Creates an empty `RichText`.
+pub fn RichText.empty() -> RichText {
+    RichText { spans: [] }
+}
+
+/// Returns the number of styled spans.
+pub fn RichText.span_count(rt: RichText) -> u64 {
+    rt.spans.len()
+}
+
+/// Returns `true` if there are no spans.
+pub fn RichText.is_empty(rt: RichText) -> bool {
+    rt.spans.is_empty()
+}
+
+/// Extracts concatenated plain text across all spans.
+pub fn RichText.plain_text(rt: RichText) -> str {
+    let out = ""
+    for i in 0..rt.spans.len() {
+        out.push(rt.spans[i].text)
+    }
+    move out
+}
+
+@derive(Copy, Eq)
+priv enum TagKind {
+    Bold
+    Italic
+    Underline
+    Color
+    Size
+}
+
+@derive(Copy, Eq)
+priv struct StyleFrame {
+    pub kind: TagKind
+    pub prev_style: RichStyle
+}
+
+priv fn parse_positive_f32(s: str) -> Option<f32> {
+    let bytes = std.bytes.of_str(s)
+    if bytes.is_empty() {
+        return .None
+    }
+    let val: f32 = 0.0
+    let frac: f32 = 0.0
+    let frac_scale: f32 = 1.0
+    let seen_dot = false
+    let seen_digit = false
+
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 48 && b <= 57 {
+            let d = (b - 48).to_f32()
+            seen_digit = true
+            if !seen_dot {
+                val = val * 10.0 + d
+            } else {
+                frac_scale = frac_scale * 0.1
+                frac = frac + d * frac_scale
+            }
+        } else if b == 46 && !seen_dot {
+            seen_dot = true
+        } else {
+            return .None
+        }
+    }
+    if !seen_digit {
+        return .None
+    }
+    let total = val + frac
+    if total > 0.0 { .Some(total) } else { .None }
+}
+
+priv fn slice_ascii(bytes: [u8], start: u64, end: u64) -> str {
+    let out = ""
+    let i = start
+    while i < end && i < bytes.len() {
+        std.text.push_scalar(mut out, bytes[i].to_u32())
+        i += 1
+    }
+    move out
+}
+
+priv fn str_eq_ascii_lower(a: str, lower_literal: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let lb = std.bytes.of_str(lower_literal)
+    if ab.len() != lb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        let c = ab[i]
+        let lc = if c >= 65 && c <= 90 { c + 32 } else { c }
+        if lc != lb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_starts_with_ascii_lower(a: str, prefix_lower: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let pb = std.bytes.of_str(prefix_lower)
+    if ab.len() < pb.len() {
+        return false
+    }
+    for i in 0..pb.len() {
+        let c = ab[i]
+        let lc = if c >= 65 && c <= 90 { c + 32 } else { c }
+        if lc != pb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn flush_span(mut spans: Vec<RichSpan>, mut buf: str, style: RichStyle) {
+    if buf.len() == 0 {
+        return
+    }
+    spans.push(RichSpan { text: buf.clone(), style })
+    buf.clear()
+}
+
+priv fn pop_matching_tag(mut stack: Vec<StyleFrame>, target: TagKind, mut style: RichStyle) -> bool {
+    // Search from top of stack for the nearest matching open tag (graceful on misnested tags).
+    let n = stack.len()
+    if n == 0 {
+        return false
+    }
+    let found_idx: Option<u64> = .None
+    let idx = n
+    while idx > 0 {
+        idx -= 1
+        if stack[idx].kind == target {
+            found_idx = .Some(idx)
+            break
+        }
+    }
+    let .Some(match_i) = found_idx else {
+        return false
+    }
+    let restored = stack[match_i].prev_style
+    // Unwind to `match_i`.
+    while stack.len() > match_i {
+        match try stack.pop() {
+            .Ok(_) => {}
+            .Err(_) => break
+        }
+    }
+    style = restored
+    true
+}
+
+/// Zero-panic BBCode parser supporting `[b]`, `[i]`, `[u]`, `[color=#RRGGBB(AA)]`, and `[size=N]`.
+///
+/// Unclosed tags, mismatched closing tags, invalid parameters, and unknown `[tag]` sequences
+/// never panic; unknown or malformed tags are preserved verbatim as literal text.
+pub fn RichText.parse_bbcode(input: str) -> RichText {
+    let spans: Vec<RichSpan> = []
+    let stack: Vec<StyleFrame> = []
+    let style = RichStyle.default()
+    let buf = ""
+
+    let bytes = std.bytes.of_str(input)
+    let n = bytes.len()
+    let pos: u64 = 0
+
+    while pos < n {
+        if bytes[pos] == 91 {
+            // '[' — scan for matching ']'
+            let close_pos: Option<u64> = .None
+            let scan = pos + 1
+            while scan < n {
+                if bytes[scan] == 93 {
+                    close_pos = .Some(scan)
+                    break
+                }
+                if bytes[scan] == 91 {
+                    // Nested '[' before ']' means the outer '[' is literal.
+                    break
+                }
+                scan += 1
+            }
+
+            match close_pos {
+                .Some(end_bracket) => {
+                    let tag = slice_ascii(bytes, pos + 1, end_bracket)
+                    let handled = false
+
+                    if str_eq_ascii_lower(tag, "b") {
+                        flush_span(mut spans, mut buf, style)
+                        stack.push(StyleFrame { kind: .Bold, prev_style: style })
+                        style.bold = true
+                        handled = true
+                    } else if str_eq_ascii_lower(tag, "/b") {
+                        flush_span(mut spans, mut buf, style)
+                        handled = pop_matching_tag(mut stack, .Bold, mut style)
+                    } else if str_eq_ascii_lower(tag, "i") {
+                        flush_span(mut spans, mut buf, style)
+                        stack.push(StyleFrame { kind: .Italic, prev_style: style })
+                        style.italic = true
+                        handled = true
+                    } else if str_eq_ascii_lower(tag, "/i") {
+                        flush_span(mut spans, mut buf, style)
+                        handled = pop_matching_tag(mut stack, .Italic, mut style)
+                    } else if str_eq_ascii_lower(tag, "u") {
+                        flush_span(mut spans, mut buf, style)
+                        stack.push(StyleFrame { kind: .Underline, prev_style: style })
+                        style.underline = true
+                        handled = true
+                    } else if str_eq_ascii_lower(tag, "/u") {
+                        flush_span(mut spans, mut buf, style)
+                        handled = pop_matching_tag(mut stack, .Underline, mut style)
+                    } else if str_starts_with_ascii_lower(tag, "color=") {
+                        let hex_arg = slice_ascii(bytes, pos + 7, end_bracket)
+                        match vogelleiche_color.Color.from_hex(hex_arg) {
+                            .Ok(col) => {
+                                flush_span(mut spans, mut buf, style)
+                                stack.push(StyleFrame { kind: .Color, prev_style: style })
+                                style.color = .Some(col)
+                                handled = true
+                            }
+                            .Err(_) => {}
+                        }
+                    } else if str_eq_ascii_lower(tag, "/color") {
+                        flush_span(mut spans, mut buf, style)
+                        handled = pop_matching_tag(mut stack, .Color, mut style)
+                    } else if str_starts_with_ascii_lower(tag, "size=") {
+                        let size_arg = slice_ascii(bytes, pos + 6, end_bracket)
+                        match parse_positive_f32(size_arg) {
+                            .Some(sz) => {
+                                flush_span(mut spans, mut buf, style)
+                                stack.push(StyleFrame { kind: .Size, prev_style: style })
+                                style.font_size = .Some(sz)
+                                handled = true
+                            }
+                            .None => {}
+                        }
+                    } else if str_eq_ascii_lower(tag, "/size") {
+                        flush_span(mut spans, mut buf, style)
+                        handled = pop_matching_tag(mut stack, .Size, mut style)
+                    }
+
+                    if handled {
+                        pos = end_bracket + 1
+                    } else {
+                        // Preserve unknown/malformed tag literally.
+                        let dec = std.text.decode_char(input, pos)
+                        std.text.push_scalar(mut buf, dec.c)
+                        pos += dec.len
+                    }
+                }
+                .None => {
+                    let dec = std.text.decode_char(input, pos)
+                    std.text.push_scalar(mut buf, dec.c)
+                    pos += dec.len
+                }
+            }
+        } else {
+            let dec = std.text.decode_char(input, pos)
+            std.text.push_scalar(mut buf, dec.c)
+            pos += dec.len
+        }
+    }
+
+    flush_span(mut spans, mut buf, style)
+    RichText { spans }
+}
