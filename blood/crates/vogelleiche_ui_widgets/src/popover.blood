@@ -1,0 +1,294 @@
+namespace vogelleiche_ui_widgets
+
+/// Which side of the anchor rectangle a `Popover` should be placed against.
+@derive(Copy, Eq, Hash)
+pub enum PopoverSide {
+    Top
+    Bottom
+    Left
+    Right
+}
+
+/// Returns the default `PopoverSide` (`Bottom`).
+pub fn PopoverSide.default() -> PopoverSide {
+    .Bottom
+}
+
+/// Returns the opposite side of `side` (used when flipping to avoid viewport overflow).
+pub fn PopoverSide.mirror(side: PopoverSide) -> PopoverSide {
+    match side {
+        .Top => .Bottom
+        .Bottom => .Top
+        .Left => .Right
+        .Right => .Left
+    }
+}
+
+/// Alignment of a `Popover` along the axis perpendicular to `PopoverSide`.
+@derive(Copy, Eq, Hash)
+pub enum PopoverAlign {
+    Start
+    Center
+    End
+}
+
+/// Returns the default `PopoverAlign` (`Start`).
+pub fn PopoverAlign.default() -> PopoverAlign {
+    .Start
+}
+
+/// Candidate placement rule for a `Popover`.
+@derive(Copy, Eq)
+pub struct PopoverPlacement {
+    pub side: PopoverSide
+    pub align: PopoverAlign
+    pub gap: f32
+}
+
+/// Returns the default `PopoverPlacement` (`Bottom`, `Start`, `gap: 0.0`).
+pub fn PopoverPlacement.default() -> PopoverPlacement {
+    PopoverPlacement {
+        side: .Bottom
+        align: .Start
+        gap: 0.0
+    }
+}
+
+/// Constructs a `PopoverPlacement`.
+pub fn PopoverPlacement.new(
+    side: PopoverSide,
+    align: PopoverAlign,
+    gap: f32,
+) -> PopoverPlacement {
+    PopoverPlacement { side, align, gap }
+}
+
+/// Anchor target for a `Popover`.
+@derive(Copy, Eq)
+pub enum PopoverAnchor {
+    /// Anchor against the parent UI node.
+    Parent
+    /// Anchor against a specific UI node entity.
+    Entity(vogelleiche_ecs.entity.Entity)
+    /// Anchor against a logical point in viewport space.
+    Point(vogelleiche_math.Vec2)
+}
+
+/// Returns the default `PopoverAnchor` (`Parent`).
+pub fn PopoverAnchor.default() -> PopoverAnchor {
+    .Parent
+}
+
+/// Headless popover positioning component supporting ordered fallback placements,
+/// automatic opposite-side flip, and viewport clamping with configurable `window_margin`.
+@derive(Eq)
+pub struct Popover {
+    /// Ordered candidate placements evaluated for viewport fit.
+    pub positions: Vec<PopoverPlacement>
+    /// Minimum margin kept between the popover and viewport edges (in logical pixels).
+    pub window_margin: f32
+    /// Anchor target for this popover.
+    pub anchor: PopoverAnchor
+}
+
+/// Returns a default `Popover` (`Bottom`/`Start` with `4.0` px window margin).
+pub fn Popover.default() -> Popover {
+    Popover {
+        positions: [PopoverPlacement.default()]
+        window_margin: 4.0
+        anchor: .Parent
+    }
+}
+
+/// Constructs a `Popover` with candidate `positions` and `window_margin`.
+pub fn Popover.new(move positions: Vec<PopoverPlacement>, window_margin: f32) -> Popover {
+    Popover {
+        positions: move positions
+        window_margin
+        anchor: .Parent
+    }
+}
+
+/// Result of resolving a `Popover`'s position against an anchor rect and viewport.
+@derive(Copy, Eq)
+pub struct PopoverResolvedPosition {
+    /// Top-left position of the popover in viewport coordinates.
+    pub position: vogelleiche_math.Vec2
+    /// Placement selected (after any flip).
+    pub placement: PopoverPlacement
+    /// `true` if the chosen placement was automatically flipped to the opposite side.
+    pub flipped: bool
+    /// `true` if the final position was clamped to stay inside the viewport margin.
+    pub clamped: bool
+}
+
+priv fn place_raw(
+    placement: PopoverPlacement,
+    anchor_rect: vogelleiche_math.Rect,
+    popover_size: vogelleiche_math.Vec2,
+) -> vogelleiche_math.Vec2 {
+    let anchor_w = anchor_rect.max.x - anchor_rect.min.x
+    let anchor_h = anchor_rect.max.y - anchor_rect.min.y
+
+    let x = match placement.side {
+        .Left => anchor_rect.min.x - placement.gap - popover_size.x
+        .Right => anchor_rect.max.x + placement.gap
+        _ => match placement.align {
+            .Start => anchor_rect.min.x
+            .Center => anchor_rect.min.x + (anchor_w - popover_size.x) * 0.5
+            .End => anchor_rect.max.x - popover_size.x
+        }
+    }
+
+    let y = match placement.side {
+        .Top => anchor_rect.min.y - placement.gap - popover_size.y
+        .Bottom => anchor_rect.max.y + placement.gap
+        _ => match placement.align {
+            .Start => anchor_rect.min.y
+            .Center => anchor_rect.min.y + (anchor_h - popover_size.y) * 0.5
+            .End => anchor_rect.max.y - popover_size.y
+        }
+    }
+
+    vogelleiche_math.Vec2.new(x, y)
+}
+
+priv fn overflow_amount(
+    pos: vogelleiche_math.Vec2,
+    size: vogelleiche_math.Vec2,
+    viewport_size: vogelleiche_math.Vec2,
+    margin: f32,
+) -> f32 {
+    let left_over = if pos.x < margin { margin - pos.x } else { 0.0 }
+    let top_over = if pos.y < margin { margin - pos.y } else { 0.0 }
+    let right_limit = viewport_size.x - margin
+    let bottom_limit = viewport_size.y - margin
+    let right_over = if pos.x + size.x > right_limit {
+        (pos.x + size.x) - right_limit
+    } else {
+        0.0
+    }
+    let bottom_over = if pos.y + size.y > bottom_limit {
+        (pos.y + size.y) - bottom_limit
+    } else {
+        0.0
+    }
+    left_over + top_over + right_over + bottom_over
+}
+
+priv fn clamp_to_viewport(
+    pos: vogelleiche_math.Vec2,
+    size: vogelleiche_math.Vec2,
+    viewport_size: vogelleiche_math.Vec2,
+    margin: f32,
+) -> vogelleiche_math.Vec2 {
+    let max_x = viewport_size.x - margin - size.x
+    let max_y = viewport_size.y - margin - size.y
+
+    let cx = if max_x < margin {
+        margin
+    } else if pos.x < margin {
+        margin
+    } else if pos.x > max_x {
+        max_x
+    } else {
+        pos.x
+    }
+
+    let cy = if max_y < margin {
+        margin
+    } else if pos.y < margin {
+        margin
+    } else if pos.y > max_y {
+        max_y
+    } else {
+        pos.y
+    }
+
+    vogelleiche_math.Vec2.new(cx, cy)
+}
+
+/// Computes the best viewport-safe position for `popover` relative to `anchor_rect`.
+///
+/// Evaluates `popover.positions` in order; if none fit cleanly, evaluates mirrored-side
+/// flips and picks the lowest-overflow placement, then clamps within `[margin, viewport - margin]`.
+pub fn Popover.compute_position(
+    popover: Popover,
+    anchor_rect: vogelleiche_math.Rect,
+    popover_size: vogelleiche_math.Vec2,
+    viewport_size: vogelleiche_math.Vec2,
+) -> PopoverResolvedPosition {
+    let margin = if popover.window_margin < 0.0 { 0.0 } else { popover.window_margin }
+    let candidates: Vec<PopoverPlacement> = []
+    if popover.positions.is_empty() {
+        candidates.push(PopoverPlacement.default())
+    } else {
+        let count = popover.positions.len()
+        for i in 0..count {
+            candidates.push(popover.positions[i])
+        }
+    }
+
+    let best_placement = candidates[0]
+    let best_pos = place_raw(best_placement, anchor_rect, popover_size)
+    let best_overflow = overflow_amount(best_pos, popover_size, viewport_size, margin)
+    let best_flipped = false
+
+    // Pass 1: try explicit candidate placements in order; return first zero-overflow match.
+    let n = candidates.len()
+    for i in 0..n {
+        let cand = candidates[i]
+        let pos = place_raw(cand, anchor_rect, popover_size)
+        let over = overflow_amount(pos, popover_size, viewport_size, margin)
+        if over <= 0.0 {
+            return PopoverResolvedPosition {
+                position: pos
+                placement: cand
+                flipped: false
+                clamped: false
+            }
+        }
+        if over < best_overflow {
+            best_overflow = over
+            best_placement = cand
+            best_pos = pos
+            best_flipped = false
+        }
+    }
+
+    // Pass 2: try flipping each candidate to its mirrored side.
+    for i in 0..n {
+        let orig = candidates[i]
+        let flipped_cand = PopoverPlacement {
+            side: orig.side.mirror()
+            align: orig.align
+            gap: orig.gap
+        }
+        let pos = place_raw(flipped_cand, anchor_rect, popover_size)
+        let over = overflow_amount(pos, popover_size, viewport_size, margin)
+        if over <= 0.0 {
+            return PopoverResolvedPosition {
+                position: pos
+                placement: flipped_cand
+                flipped: true
+                clamped: false
+            }
+        }
+        if over < best_overflow {
+            best_overflow = over
+            best_placement = flipped_cand
+            best_pos = pos
+            best_flipped = true
+        }
+    }
+
+    // Pass 3: clamp the least-overflowing placement into the viewport margin.
+    let clamped_pos = clamp_to_viewport(best_pos, popover_size, viewport_size, margin)
+    let was_clamped = clamped_pos.x != best_pos.x || clamped_pos.y != best_pos.y
+    PopoverResolvedPosition {
+        position: clamped_pos
+        placement: best_placement
+        flipped: best_flipped
+        clamped: was_clamped
+    }
+}

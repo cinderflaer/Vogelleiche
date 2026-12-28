@@ -1,0 +1,379 @@
+namespace vogelleiche_ui_widgets
+
+/// Actions controlling popup menu open/close and focus restoration.
+@derive(Copy, Eq, Hash)
+pub enum MenuAction {
+    /// Open the menu and focus the first enabled item.
+    OpenFirst
+    /// Open the menu and focus the last enabled item.
+    OpenLast
+    /// Toggle open/closed state.
+    Toggle
+    /// Close the entire menu stack.
+    CloseAll
+    /// Close only the current nested submenu.
+    CloseSubmenu
+    /// Restore focus to the menu owner/button.
+    FocusRoot
+}
+
+/// Event emitted by a menu button or item to control its owning `MenuPopup`.
+@derive(Copy, Eq, Hash)
+pub struct MenuEvent {
+    pub source: vogelleiche_ecs.entity.Entity
+    pub action: MenuAction
+}
+
+/// Constructs a `MenuEvent`.
+pub fn MenuEvent.new(source: vogelleiche_ecs.entity.Entity, action: MenuAction) -> MenuEvent {
+    MenuEvent { source, action }
+}
+
+/// Layout orientation of a `MenuPopup` for arrow-key focus navigation.
+@derive(Copy, Eq, Hash)
+pub enum MenuLayout {
+    Column
+    Row
+    Grid
+}
+
+/// Returns the default `MenuLayout` (`Column`).
+pub fn MenuLayout.default() -> MenuLayout {
+    .Column
+}
+
+/// Lifecycle state of a `MenuPopup`.
+@derive(Copy, Eq, Hash)
+pub enum MenuFocusState {
+    Closed
+    Opening
+    Open
+}
+
+/// A single focusable item inside a `MenuPopup`.
+@derive(Copy, Eq, Hash)
+pub struct MenuItem {
+    pub entity: vogelleiche_ecs.entity.Entity
+    pub disabled: bool
+    pub has_submenu: bool
+}
+
+/// Constructs an enabled `MenuItem` for `entity`.
+pub fn MenuItem.new(entity: vogelleiche_ecs.entity.Entity) -> MenuItem {
+    MenuItem {
+        entity
+        disabled: false
+        has_submenu: false
+    }
+}
+
+/// Constructs a disabled `MenuItem` for `entity`.
+pub fn MenuItem.disabled(entity: vogelleiche_ecs.entity.Entity) -> MenuItem {
+    MenuItem {
+        entity
+        disabled: true
+        has_submenu: false
+    }
+}
+
+/// Constructs an enabled `MenuItem` that opens a nested submenu.
+pub fn MenuItem.submenu(entity: vogelleiche_ecs.entity.Entity) -> MenuItem {
+    MenuItem {
+        entity
+        disabled: false
+        has_submenu: true
+    }
+}
+
+/// Builds an accessible `vogelleiche_a11y.AccessibilityNode` with `MenuItem` role.
+pub fn MenuItem.accessibility_node(
+    item: MenuItem,
+    move label: str,
+    focused: bool,
+) -> vogelleiche_a11y.AccessibilityNode {
+    let node = vogelleiche_a11y.AccessibilityNode.new(
+        vogelleiche_a11y.NodeId.new(item.entity.bits),
+        .MenuItem,
+    )
+    node = node.with_label(move label).with_disabled(item.disabled)
+    node.focused = focused
+    node
+}
+
+/// Headless popup menu container managing open/close state and keyboard focus navigation.
+@derive(Eq)
+pub struct MenuPopup {
+    pub layout: MenuLayout
+    pub state: MenuFocusState
+    pub owner: Option<vogelleiche_ecs.entity.Entity>
+    pub items: Vec<MenuItem>
+    pub focused_index: Option<u64>
+}
+
+/// Creates a closed `MenuPopup` with `layout` and optional `owner` button entity.
+pub fn MenuPopup.new(
+    layout: MenuLayout,
+    owner: Option<vogelleiche_ecs.entity.Entity>,
+) -> MenuPopup {
+    MenuPopup {
+        layout
+        state: .Closed
+        owner
+        items: []
+        focused_index: .None
+    }
+}
+
+/// Returns a default closed vertical `MenuPopup`.
+pub fn MenuPopup.default() -> MenuPopup {
+    MenuPopup.new(.Column, .None)
+}
+
+/// Appends a `MenuItem` to `popup`.
+pub fn MenuPopup.add_item(mut popup: MenuPopup, item: MenuItem) {
+    popup.items.push(item)
+}
+
+/// Returns `true` if `popup` is currently open.
+pub fn MenuPopup.is_open(popup: MenuPopup) -> bool {
+    match popup.state {
+        .Open => true
+        .Opening => true
+        .Closed => false
+    }
+}
+
+/// Returns the currently focused `MenuItem` entity, if any.
+pub fn MenuPopup.focused_entity(popup: MenuPopup) -> Option<vogelleiche_ecs.entity.Entity> {
+    match popup.focused_index {
+        .Some(idx) => {
+            if idx < popup.items.len() {
+                .Some(popup.items[idx].entity)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn menu_first_enabled(popup: MenuPopup) -> Option<u64> {
+    let n = popup.items.len()
+    for i in 0..n {
+        if !popup.items[i].disabled {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn menu_last_enabled(popup: MenuPopup) -> Option<u64> {
+    let n = popup.items.len()
+    if n == 0 {
+        return .None
+    }
+    let idx = n
+    while idx > 0 {
+        idx = idx - 1
+        if !popup.items[idx].disabled {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn sync_focus(popup: MenuPopup, mut focus: vogelleiche_input_focus.InputFocus) {
+    match popup.focused_entity() {
+        .Some(ent) => focus.set_with_cause(ent, .Navigated)
+        .None => {
+            match popup.owner {
+                .Some(owner_ent) => focus.set_with_cause(owner_ent, .Navigated)
+                .None => focus.clear()
+            }
+        }
+    }
+}
+
+/// Applies a `MenuAction` to `popup` and updates `focus`.
+pub fn MenuPopup.apply_action(
+    mut popup: MenuPopup,
+    action: MenuAction,
+    mut focus: vogelleiche_input_focus.InputFocus,
+) {
+    match action {
+        .OpenFirst => {
+            popup.state = .Open
+            popup.focused_index = menu_first_enabled(popup)
+            sync_focus(popup, mut focus)
+        }
+        .OpenLast => {
+            popup.state = .Open
+            popup.focused_index = menu_last_enabled(popup)
+            sync_focus(popup, mut focus)
+        }
+        .Toggle => {
+            if popup.is_open() {
+                popup.state = .Closed
+                popup.focused_index = .None
+                sync_focus(popup, mut focus)
+            } else {
+                popup.state = .Open
+                popup.focused_index = menu_first_enabled(popup)
+                sync_focus(popup, mut focus)
+            }
+        }
+        .CloseAll => {
+            popup.state = .Closed
+            popup.focused_index = .None
+            focus.clear()
+        }
+        .CloseSubmenu => {
+            popup.state = .Closed
+            popup.focused_index = .None
+            sync_focus(popup, mut focus)
+        }
+        .FocusRoot => {
+            popup.state = .Closed
+            popup.focused_index = .None
+            sync_focus(popup, mut focus)
+        }
+    }
+}
+
+/// Moves focus to the next enabled menu item (wrapping around).
+pub fn MenuPopup.focus_next(
+    mut popup: MenuPopup,
+    mut focus: vogelleiche_input_focus.InputFocus,
+) -> Option<vogelleiche_ecs.entity.Entity> {
+    let n = popup.items.len()
+    if !popup.is_open() || n == 0 {
+        return .None
+    }
+    let start: u64 = match popup.focused_index {
+        .Some(idx) => idx
+        .None => {
+            popup.focused_index = menu_first_enabled(popup)
+            sync_focus(popup, mut focus)
+            return popup.focused_entity()
+        }
+    }
+    let step: u64 = 1
+    while step <= n {
+        let candidate = (start + step) % n
+        if !popup.items[candidate].disabled {
+            popup.focused_index = .Some(candidate)
+            sync_focus(popup, mut focus)
+            return .Some(popup.items[candidate].entity)
+        }
+        step = step + 1
+    }
+    .None
+}
+
+/// Moves focus to the previous enabled menu item (wrapping around).
+pub fn MenuPopup.focus_prev(
+    mut popup: MenuPopup,
+    mut focus: vogelleiche_input_focus.InputFocus,
+) -> Option<vogelleiche_ecs.entity.Entity> {
+    let n = popup.items.len()
+    if !popup.is_open() || n == 0 {
+        return .None
+    }
+    let start: u64 = match popup.focused_index {
+        .Some(idx) => idx
+        .None => {
+            popup.focused_index = menu_last_enabled(popup)
+            sync_focus(popup, mut focus)
+            return popup.focused_entity()
+        }
+    }
+    let step: u64 = 1
+    while step <= n {
+        let candidate = (start + n - (step % n)) % n
+        if !popup.items[candidate].disabled {
+            popup.focused_index = .Some(candidate)
+            sync_focus(popup, mut focus)
+            return .Some(popup.items[candidate].entity)
+        }
+        step = step + 1
+    }
+    .None
+}
+
+/// Activates the currently focused menu item, closing the menu and returning `Activate`.
+pub fn MenuPopup.activate_focused(
+    mut popup: MenuPopup,
+    mut focus: vogelleiche_input_focus.InputFocus,
+) -> Option<Activate> {
+    if !popup.is_open() {
+        return .None
+    }
+    match popup.focused_index {
+        .Some(idx) => {
+            if idx < popup.items.len() && !popup.items[idx].disabled {
+                let ent = popup.items[idx].entity
+                popup.state = .Closed
+                popup.focused_index = .None
+                focus.clear()
+                .Some(Activate.new(ent))
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Handles keyboard navigation, escape dismissal, and item activation for `popup`.
+pub fn MenuPopup.handle_key(
+    mut popup: MenuPopup,
+    key: WidgetKey,
+    mut focus: vogelleiche_input_focus.InputFocus,
+) -> Option<Activate> {
+    if !popup.is_open() {
+        return .None
+    }
+    match key {
+        .Escape => {
+            popup.apply_action(.FocusRoot, mut focus)
+            .None
+        }
+        .Enter => popup.activate_focused(mut focus)
+        .Space => popup.activate_focused(mut focus)
+        .Home => {
+            popup.focused_index = menu_first_enabled(popup)
+            sync_focus(popup, mut focus)
+            .None
+        }
+        .End => {
+            popup.focused_index = menu_last_enabled(popup)
+            sync_focus(popup, mut focus)
+            .None
+        }
+        .ArrowDown => {
+            if popup.layout == .Column {
+                let _ = popup.focus_next(mut focus)
+            }
+            .None
+        }
+        .ArrowUp => {
+            if popup.layout == .Column {
+                let _ = popup.focus_prev(mut focus)
+            }
+            .None
+        }
+        .ArrowRight => {
+            if popup.layout == .Row {
+                let _ = popup.focus_next(mut focus)
+            }
+            .None
+        }
+        .ArrowLeft => {
+            if popup.layout == .Row {
+                let _ = popup.focus_prev(mut focus)
+            }
+            .None
+        }
+        _ => .None
+    }
+}

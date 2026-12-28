@@ -1,0 +1,278 @@
+namespace vogelleiche_ui_render
+
+/// Local Z-stack offsets for sub-layers emitted from a single UI entity.
+pub const STACK_Z_BOX_SHADOW: f32 = -0.1
+pub const STACK_Z_BACKGROUND: f32 = 0.0
+pub const STACK_Z_BORDER: f32 = 0.01
+pub const STACK_Z_GRADIENT: f32 = 0.02
+pub const STACK_Z_BORDER_GRADIENT: f32 = 0.03
+pub const STACK_Z_IMAGE: f32 = 0.04
+pub const STACK_Z_MATERIAL: f32 = 0.05
+pub const STACK_Z_TEXT: f32 = 0.06
+
+/// Controls whether UI nodes render with anti-aliased edges on a camera.
+@derive(Copy, Eq, Hash)
+pub enum UiAntiAlias {
+    /// Render UI edges with shader anti-aliasing.
+    On
+    /// Render sharp un-antialiased UI edges.
+    Off
+}
+
+/// Returns the default `UiAntiAlias` (`On`).
+pub fn UiAntiAlias.default() -> UiAntiAlias {
+    .On
+}
+
+/// Sample count for box-shadow Gaussian approximation.
+@derive(Copy, Eq, Hash)
+pub struct BoxShadowSamples {
+    pub count: u32
+}
+
+/// Returns the default `BoxShadowSamples` (`4`).
+pub fn BoxShadowSamples.default() -> BoxShadowSamples {
+    BoxShadowSamples { count: 4 }
+}
+
+/// Constructs `BoxShadowSamples` with `count`.
+pub fn BoxShadowSamples.new(count: u32) -> BoxShadowSamples {
+    BoxShadowSamples { count }
+}
+
+/// Configuration for the UI layout debug overlay.
+@derive(Copy, Eq)
+pub struct UiDebugOptions {
+    pub enabled: bool
+    pub outline_border_box: bool
+    pub outline_padding_box: bool
+    pub outline_content_box: bool
+    pub outline_scrollbars: bool
+    pub line_width: f32
+    pub line_color_override: Option<vogelleiche_color.LinearRgba>
+    pub show_hidden: bool
+    pub show_clipped: bool
+    pub ignore_border_radius: bool
+}
+
+/// Returns the default disabled `UiDebugOptions`.
+pub fn UiDebugOptions.default() -> UiDebugOptions {
+    UiDebugOptions {
+        enabled: false
+        outline_border_box: true
+        outline_padding_box: false
+        outline_content_box: false
+        outline_scrollbars: false
+        line_width: 1.0
+        line_color_override: .None
+        show_hidden: false
+        show_clipped: false
+        ignore_border_radius: false
+    }
+}
+
+/// Toggles `opts.enabled`.
+pub fn UiDebugOptions.toggle(mut opts: UiDebugOptions) {
+    opts.enabled = !opts.enabled
+}
+
+/// Render pipeline category for an extracted UI primitive.
+@derive(Copy, Eq, Hash)
+pub enum UiNodeType {
+    Node
+    Border
+    Glyphs
+    BoxShadow
+    Gradient
+    TextureSlice
+    Material
+}
+
+/// 9-slice UI texture rendering descriptor.
+@derive(Copy, Eq)
+pub struct UiTextureSlice {
+    pub image_handle: vogelleiche_asset.handle.Handle
+    pub border: vogelleiche_ui.ResolvedUiRect
+    pub center_scale_stretch: bool
+    pub sides_scale_stretch: bool
+    pub max_corner_scale: f32
+    pub flip_x: bool
+    pub flip_y: bool
+}
+
+/// Constructs a `UiTextureSlice` with stretch scaling and `max_corner_scale = 1.0`.
+pub fn UiTextureSlice.new(
+    image_handle: vogelleiche_asset.handle.Handle,
+    border: vogelleiche_ui.ResolvedUiRect,
+) -> UiTextureSlice {
+    UiTextureSlice {
+        image_handle
+        border
+        center_scale_stretch: true
+        sides_scale_stretch: true
+        max_corner_scale: 1.0
+        flip_x: false
+        flip_y: false
+    }
+}
+
+/// Computes the 9 destination sub-rectangles (row-major: top, middle, bottom x left, center, right)
+/// for drawing `slice` inside `node_rect`, clamping corner borders so they never overlap.
+pub fn UiTextureSlice.compute_nine_slice_rects(
+    slice: UiTextureSlice,
+    node_rect: vogelleiche_math.Rect,
+) -> Vec<vogelleiche_math.Rect> {
+    let w = node_rect.max.x - node_rect.min.x
+    let h = node_rect.max.y - node_rect.min.y
+    let scale = if slice.max_corner_scale > 0.0 { slice.max_corner_scale } else { 1.0 }
+
+    let left = slice.border.left * scale
+    let right = slice.border.right * scale
+    let top = slice.border.top * scale
+    let bottom = slice.border.bottom * scale
+
+    let horiz_sum = left + right
+    if horiz_sum > w && horiz_sum > 0.0 {
+        let s = w / horiz_sum
+        left = left * s
+        right = right * s
+    }
+    let vert_sum = top + bottom
+    if vert_sum > h && vert_sum > 0.0 {
+        let s = h / vert_sum
+        top = top * s
+        bottom = bottom * s
+    }
+
+    let x0 = node_rect.min.x
+    let x1 = node_rect.min.x + left
+    let x2 = node_rect.max.x - right
+    let x3 = node_rect.max.x
+
+    let y0 = node_rect.min.y
+    let y1 = node_rect.min.y + top
+    let y2 = node_rect.max.y - bottom
+    let y3 = node_rect.max.y
+
+    let out: Vec<vogelleiche_math.Rect> = Vec.with_capacity(9)
+    // Top row
+    out.push(vogelleiche_math.Rect.new(x0, y0, x1, y1))
+    out.push(vogelleiche_math.Rect.new(x1, y0, x2, y1))
+    out.push(vogelleiche_math.Rect.new(x2, y0, x3, y1))
+    // Middle row
+    out.push(vogelleiche_math.Rect.new(x0, y1, x1, y2))
+    out.push(vogelleiche_math.Rect.new(x1, y1, x2, y2))
+    out.push(vogelleiche_math.Rect.new(x2, y1, x3, y2))
+    // Bottom row
+    out.push(vogelleiche_math.Rect.new(x0, y2, x1, y3))
+    out.push(vogelleiche_math.Rect.new(x1, y2, x2, y3))
+    out.push(vogelleiche_math.Rect.new(x2, y2, x3, y3))
+    out
+}
+
+/// Extracted render node for a UI box shadow layer.
+@derive(Eq)
+pub struct BoxShadowRenderNode {
+    pub entity: vogelleiche_ecs.entity.Entity
+    pub stack_index: f32
+    pub color: vogelleiche_color.LinearRgba
+    pub rect: vogelleiche_math.Rect
+    pub offset: vogelleiche_math.Vec2
+    pub spread_radius: f32
+    pub blur_radius: f32
+    pub border_radius: vogelleiche_ui.ResolvedBorderRadius
+    pub samples: u32
+    pub clip: Option<vogelleiche_math.Rect>
+}
+
+/// Computes the expanded outer bounding rectangle needed to render `shadow` including blur and spread.
+pub fn BoxShadowRenderNode.shadow_bounds(shadow: BoxShadowRenderNode) -> vogelleiche_math.Rect {
+    let blur = if shadow.blur_radius > 0.0 { shadow.blur_radius } else { 0.0 }
+    let pad = shadow.spread_radius + blur * 2.0
+    vogelleiche_math.Rect.new(
+        shadow.rect.min.x + shadow.offset.x - pad,
+        shadow.rect.min.y + shadow.offset.y - pad,
+        shadow.rect.max.x + shadow.offset.x + pad,
+        shadow.rect.max.y + shadow.offset.y + pad,
+    )
+}
+
+/// Extracted render node for a UI linear/radial/conic gradient layer.
+@derive(Eq)
+pub struct GradientRenderNode {
+    pub entity: vogelleiche_ecs.entity.Entity
+    pub stack_index: f32
+    pub rect: vogelleiche_math.Rect
+    pub angle: f32
+    pub color_space: vogelleiche_ui.InterpolationColorSpace
+    pub stops: Vec<vogelleiche_ui.ResolvedColorStop>
+    pub border_radius: vogelleiche_ui.ResolvedBorderRadius
+    pub is_border: bool
+    pub clip: Option<vogelleiche_math.Rect>
+}
+
+/// Computes the CSS linear gradient line length for `angle` (radians) across a box of `size`.
+pub fn GradientRenderNode.gradient_line_length(angle: f32, size: vogelleiche_math.Vec2) -> f32 {
+    let rot = vogelleiche_math.Rot2.radians(angle)
+    let abs_s = if rot.sin < 0.0 { -rot.sin } else { rot.sin }
+    let abs_c = if rot.cos < 0.0 { -rot.cos } else { rot.cos }
+    size.x * abs_s + size.y * abs_c
+}
+
+/// Payload variant carried by an `ExtractedUiNode`.
+@derive(Eq)
+pub enum ExtractedUiItem {
+    /// Standard solid, bordered, or textured UI quad.
+    Node {
+        color: vogelleiche_color.LinearRgba
+        border_radius: vogelleiche_ui.ResolvedBorderRadius
+        border: vogelleiche_ui.ResolvedUiRect
+        flip_x: bool
+        flip_y: bool
+    }
+    /// Rasterized text glyph run referencing a font atlas texture.
+    Glyphs {
+        glyph_count: u64
+        color: vogelleiche_color.LinearRgba
+        atlas_texture: vogelleiche_asset.handle.Handle
+    }
+    /// Box-shadow layer rendered behind a UI node.
+    BoxShadow(BoxShadowRenderNode)
+    /// Multi-stop color gradient layer.
+    Gradient(GradientRenderNode)
+    /// Custom UI shader material layer.
+    Material {
+        material_id: u64
+        color: vogelleiche_color.LinearRgba
+    }
+}
+
+/// A single UI primitive extracted from the main world into the render world for sorting and batching.
+@derive(Eq)
+pub struct ExtractedUiNode {
+    pub main_entity: vogelleiche_ecs.entity.Entity
+    pub camera_entity: vogelleiche_ecs.entity.Entity
+    pub stack_index: f32
+    pub rect: vogelleiche_math.Rect
+    pub clip: Option<vogelleiche_math.Rect>
+    pub image_handle: vogelleiche_asset.handle.Handle
+    pub node_type: UiNodeType
+    pub item: ExtractedUiItem
+}
+
+/// Returns the primary tint color of `node`.
+pub fn ExtractedUiNode.primary_color(node: ExtractedUiNode) -> vogelleiche_color.LinearRgba {
+    match node.item {
+        .Node { color, .. } => color
+        .Glyphs { color, .. } => color
+        .BoxShadow(shadow) => shadow.color
+        .Gradient(grad) => {
+            if grad.stops.is_empty() {
+                vogelleiche_color.LinearRgba.new(1.0, 1.0, 1.0, 1.0)
+            } else {
+                grad.stops[0].color.to_linear()
+            }
+        }
+        .Material { color, .. } => color
+    }
+}
