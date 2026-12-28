@@ -1,0 +1,523 @@
+namespace vogelleiche_tilemap
+
+/// Cardinal adjacency direction for 2D Wave Function Collapse.
+@derive(Copy, Eq, Hash)
+pub enum WfcDir {
+    North
+    East
+    South
+    West
+}
+
+/// Converts a `WfcDir` to its index `0..3`.
+pub fn WfcDir.index(d: WfcDir) -> u64 {
+    match d {
+        .North => 0
+        .East => 1
+        .South => 2
+        .West => 3
+    }
+}
+
+/// Returns the opposite cardinal direction.
+pub fn WfcDir.opposite(d: WfcDir) -> WfcDir {
+    match d {
+        .North => .South
+        .East => .West
+        .South => .North
+        .West => .East
+    }
+}
+
+/// Errors returned by `WfcSolver.solve`.
+@derive(Copy, Eq)
+pub enum WfcError {
+    /// The rule set has no patterns.
+    EmptyRuleSet
+    /// Requested width or height is zero.
+    InvalidDimensions
+    /// Every retry attempt hit a constraint contradiction.
+    Contradiction
+}
+
+/// A weighted tile pattern available to Wave Function Collapse.
+@derive(Copy, Eq)
+pub struct WfcPattern {
+    pub tile_id: TileId
+    pub transform: TileTransform
+    pub weight: f32
+}
+
+/// Adjacency rule set for 2D Wave Function Collapse.
+pub struct WfcRuleSet {
+    pub patterns: Vec<WfcPattern>
+    /// Flat compatibility matrix indexed by `dir * N * N + from * N + to`.
+    priv compat: Vec<bool>
+}
+
+/// Creates an empty `WfcRuleSet`.
+pub fn WfcRuleSet.new() -> WfcRuleSet {
+    WfcRuleSet {
+        patterns: []
+        compat: []
+    }
+}
+
+/// Adds a tile pattern with positive `weight` and returns its pattern index.
+pub fn WfcRuleSet.add_pattern(
+    mut rules: WfcRuleSet,
+    tile_id: TileId,
+    transform: TileTransform,
+    weight: f32,
+) -> u64 {
+    let w = if weight > 0.0 { weight } else { 0.0001 }
+    let old_n = rules.patterns.len()
+    let new_n = old_n + 1
+    rules.patterns.push(WfcPattern { tile_id, transform, weight: w })
+
+    // Resize flat compatibility matrix preserving existing entries.
+    let next_compat: Vec<bool> = Vec.with_capacity(4 * new_n * new_n)
+    for _ in 0..(4 * new_n * new_n) {
+        next_compat.push(false)
+    }
+    for d in 0..4 {
+        for a in 0..old_n {
+            for b in 0..old_n {
+                let old_idx = d * old_n * old_n + a * old_n + b
+                let new_idx = d * new_n * new_n + a * new_n + b
+                next_compat[new_idx] = rules.compat[old_idx]
+            }
+        }
+    }
+    rules.compat = next_compat
+    old_n
+}
+
+/// Declares that `to_pat` may be placed in direction `dir` from `from_pat`
+/// (and symmetrically `from_pat` in `dir.opposite()` from `to_pat`).
+pub fn WfcRuleSet.allow(mut rules: WfcRuleSet, from_pat: u64, dir: WfcDir, to_pat: u64) {
+    let n = rules.patterns.len()
+    if from_pat >= n || to_pat >= n {
+        return
+    }
+    let d = dir.index()
+    let od = dir.opposite().index()
+    rules.compat[d * n * n + from_pat * n + to_pat] = true
+    rules.compat[od * n * n + to_pat * n + from_pat] = true
+}
+
+/// Returns `true` if `to_pat` is allowed at `dir` relative to `from_pat`.
+pub fn WfcRuleSet.is_allowed(rules: WfcRuleSet, from_pat: u64, dir: WfcDir, to_pat: u64) -> bool {
+    let n = rules.patterns.len()
+    if from_pat >= n || to_pat >= n {
+        return false
+    }
+    rules.compat[dir.index() * n * n + from_pat * n + to_pat]
+}
+
+/// Builds a `WfcRuleSet` automatically from a `TileSet`'s `WangEdges` sockets.
+pub fn WfcRuleSet.from_tileset_wang(tileset: TileSet) -> WfcRuleSet {
+    let rules = WfcRuleSet.new()
+    let ids = tileset.tile_ids()
+    let edges: Vec<WangEdges> = []
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let w = tileset.weight(id)
+        let e = tileset.wang_edges(id) ?? WangEdges.uniform(0)
+        let _ = rules.add_pattern(id, TileTransform.identity(), w)
+        edges.push(e)
+    }
+    let n = edges.len()
+    for a in 0..n {
+        for b in 0..n {
+            if edges[a].north == edges[b].south {
+                rules.allow(a, .North, b)
+            }
+            if edges[a].east == edges[b].west {
+                rules.allow(a, .East, b)
+            }
+            if edges[a].south == edges[b].north {
+                rules.allow(a, .South, b)
+            }
+            if edges[a].west == edges[b].east {
+                rules.allow(a, .West, b)
+            }
+        }
+    }
+    rules
+}
+
+/// Solved 2D grid produced by `WfcSolver`.
+pub struct WfcGrid {
+    pub width: u64
+    pub height: u64
+    pub patterns: Vec<u64>
+    pub tile_ids: Vec<TileId>
+    pub transforms: Vec<TileTransform>
+}
+
+/// Returns the resolved pattern index at `(x, y)`.
+pub fn WfcGrid.get_pattern(grid: WfcGrid, x: u64, y: u64) -> Option<u64> {
+    if x >= grid.width || y >= grid.height {
+        return .None
+    }
+    .Some(grid.patterns[y * grid.width + x])
+}
+
+/// Returns the resolved `(TileId, TileTransform)` at `(x, y)`.
+pub fn WfcGrid.get_tile(grid: WfcGrid, x: u64, y: u64) -> Option<(TileId, TileTransform)> {
+    if x >= grid.width || y >= grid.height {
+        return .None
+    }
+    let idx = y * grid.width + x
+    .Some((grid.tile_ids[idx], grid.transforms[idx]))
+}
+
+/// Writes all resolved tiles of `grid` into `layer` offset by `(origin_x, origin_y)`.
+pub fn WfcGrid.write_to_layer(
+    grid: WfcGrid,
+    mut layer: TileLayer,
+    origin_x: i32,
+    origin_y: i32,
+) {
+    for y in 0..grid.height {
+        for x in 0..grid.width {
+            let idx = y * grid.width + x
+            layer.set(
+                origin_x + x.to_i32()
+                origin_y + y.to_i32()
+                TileCell.with_transform(grid.tile_ids[idx], grid.transforms[idx])
+            )
+        }
+    }
+}
+
+/// Verifies that every adjacent pair of cells in `grid` satisfies `rules`.
+pub fn verify_wfc_grid(rules: WfcRuleSet, grid: WfcGrid) -> bool {
+    for y in 0..grid.height {
+        for x in 0..grid.width {
+            let p = grid.patterns[y * grid.width + x]
+            if x + 1 < grid.width {
+                let east = grid.patterns[y * grid.width + (x + 1)]
+                if !rules.is_allowed(p, .East, east) {
+                    return false
+                }
+            }
+            if y + 1 < grid.height {
+                let north = grid.patterns[(y + 1) * grid.width + x]
+                if !rules.is_allowed(p, .North, north) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv struct WfcRng {
+    pub state: u64
+}
+
+priv fn WfcRng.new(seed: u64) -> WfcRng {
+    let s = if seed == 0 { 0x9E3779B97F4A7C15 } else { seed }
+    WfcRng { state: s }
+}
+
+priv fn WfcRng.next_u64(mut rng: WfcRng) -> u64 {
+    rng.state = rng.state.wrapping_add(0x9E3779B97F4A7C15)
+    let z = rng.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+
+priv fn WfcRng.next_f64(mut rng: WfcRng) -> f64 {
+    let bits = rng.next_u64() >> 11
+    bits.to_f64() / 9007199254740992.0
+}
+
+/// Wave Function Collapse solver using Shannon entropy selection, AC-3 propagation,
+/// and deterministic seeded backtracking retries.
+pub struct WfcSolver {
+    pub rules: WfcRuleSet
+    pub max_retries: u64
+}
+
+/// Creates a `WfcSolver` with `rules` and default `max_retries = 16`.
+pub fn WfcSolver.new(move rules: WfcRuleSet) -> WfcSolver {
+    WfcSolver {
+        rules: move rules
+        max_retries: 16
+    }
+}
+
+/// Sets the maximum number of seeded retry attempts upon contradiction.
+pub fn WfcSolver.with_max_retries(move solver: WfcSolver, max_retries: u64) -> WfcSolver {
+    let s = solver
+    s.max_retries = if max_retries == 0 { 1 } else { max_retries }
+    s
+}
+
+priv fn neighbor_cell(
+    cell: u64,
+    width: u64,
+    height: u64,
+    dir_idx: u64,
+) -> Option<u64> {
+    let x = cell % width
+    let y = cell / width
+    match dir_idx {
+        0 => if y + 1 < height { .Some((y + 1) * width + x) } else { .None }
+        1 => if x + 1 < width { .Some(y * width + (x + 1)) } else { .None }
+        2 => if y > 0 { .Some((y - 1) * width + x) } else { .None }
+        _ => if x > 0 { .Some(y * width + (x - 1)) } else { .None }
+    }
+}
+
+priv fn dir_from_index(d: u64) -> WfcDir {
+    match d {
+        0 => .North
+        1 => .East
+        2 => .South
+        _ => .West
+    }
+}
+
+priv fn solve_attempt(
+    rules: WfcRuleSet,
+    width: u64,
+    height: u64,
+    attempt_seed: u64,
+) -> Option<WfcGrid> {
+    let num_cells = width * height
+    let num_pats = rules.patterns.len()
+    let rng = WfcRng.new(attempt_seed)
+
+    // Precompute weights and w * ln(w) for Shannon entropy.
+    let weights: Vec<f64> = Vec.with_capacity(num_pats)
+    let w_log_w: Vec<f64> = Vec.with_capacity(num_pats)
+    for p in 0..num_pats {
+        let w = rules.patterns[p].weight.to_f64()
+        weights.push(w)
+        w_log_w.push(w * std.f64.ln(w))
+    }
+
+    // Domain table: possible[cell * num_pats + p]
+    let possible: Vec<bool> = Vec.with_capacity(num_cells * num_pats)
+    for _ in 0..(num_cells * num_pats) {
+        possible.push(true)
+    }
+    let domain_count: Vec<u64> = Vec.with_capacity(num_cells)
+    for _ in 0..num_cells {
+        domain_count.push(num_pats)
+    }
+
+    // AC-3 propagation queue of cells whose domain was reduced.
+    let prop_queue: Vec<u64> = []
+    let in_queue: Vec<bool> = Vec.with_capacity(num_cells)
+    for _ in 0..num_cells {
+        in_queue.push(false)
+    }
+
+    // Initial arc-consistency pass (prunes patterns with zero support in any direction).
+    for c in 0..num_cells {
+        prop_queue.push(c)
+        in_queue[c] = true
+    }
+
+    let q_head: u64 = 0
+    while q_head < prop_queue.len() {
+        let cell = prop_queue[q_head]
+        q_head = q_head + 1
+        in_queue[cell] = false
+
+        for d in 0..4 {
+            let .Some(nb) = neighbor_cell(cell, width, height, d) else { continue }
+            let dir = dir_from_index(d)
+            let nb_base = nb * num_pats
+            let cell_base = cell * num_pats
+
+            for q in 0..num_pats {
+                if !possible[nb_base + q] {
+                    continue
+                }
+                // Check if `q` at `nb` has at least one supporting pattern `p` at `cell`.
+                let supported = for p in 0..num_pats {
+                    if possible[cell_base + p] && rules.is_allowed(p, dir, q) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !supported {
+                    possible[nb_base + q] = false
+                    domain_count[nb] = domain_count[nb] - 1
+                    if domain_count[nb] == 0 {
+                        return .None
+                    }
+                    if !in_queue[nb] {
+                        in_queue[nb] = true
+                        prop_queue.push(nb)
+                    }
+                }
+            }
+        }
+    }
+
+    // Main observe-propagate loop.
+    loop {
+        // 1. Find uncollapsed cell with lowest Shannon entropy.
+        let best_cell: Option<u64> = .None
+        let best_entropy: f64 = 1e300
+
+        for c in 0..num_cells {
+            let cnt = domain_count[c]
+            if cnt == 0 {
+                return .None
+            }
+            if cnt == 1 {
+                continue
+            }
+            let base = c * num_pats
+            let sum_w: f64 = 0.0
+            let sum_wlw: f64 = 0.0
+            for p in 0..num_pats {
+                if possible[base + p] {
+                    sum_w = sum_w + weights[p]
+                    sum_wlw = sum_wlw + w_log_w[p]
+                }
+            }
+            let ent = std.f64.ln(sum_w) - (sum_wlw / sum_w) + rng.next_f64() * 1e-6
+            if ent < best_entropy {
+                best_entropy = ent
+                best_cell = .Some(c)
+            }
+        }
+
+        let .Some(target) = best_cell else {
+            // All cells collapsed!
+            break
+        }
+
+        // 2. Weighted random collapse of `target`.
+        let t_base = target * num_pats
+        let total_w: f64 = 0.0
+        for p in 0..num_pats {
+            if possible[t_base + p] {
+                total_w = total_w + weights[p]
+            }
+        }
+        let pick = rng.next_f64() * total_w
+        let acc: f64 = 0.0
+        let chosen: u64 = 0
+        for p in 0..num_pats {
+            if possible[t_base + p] {
+                chosen = p
+                acc = acc + weights[p]
+                if acc >= pick {
+                    break
+                }
+            }
+        }
+
+        for p in 0..num_pats {
+            if p != chosen && possible[t_base + p] {
+                possible[t_base + p] = false
+            }
+        }
+        domain_count[target] = 1
+
+        // 3. AC-3 propagation from `target`.
+        prop_queue.clear()
+        prop_queue.push(target)
+        in_queue[target] = true
+        let head: u64 = 0
+        while head < prop_queue.len() {
+            let cell = prop_queue[head]
+            head = head + 1
+            in_queue[cell] = false
+
+            for d in 0..4 {
+                let .Some(nb) = neighbor_cell(cell, width, height, d) else { continue }
+                let dir = dir_from_index(d)
+                let nb_base = nb * num_pats
+                let cell_base = cell * num_pats
+
+                for q in 0..num_pats {
+                    if !possible[nb_base + q] {
+                        continue
+                    }
+                    let supported = for p in 0..num_pats {
+                        if possible[cell_base + p] && rules.is_allowed(p, dir, q) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !supported {
+                        possible[nb_base + q] = false
+                        domain_count[nb] = domain_count[nb] - 1
+                        if domain_count[nb] == 0 {
+                            return .None
+                        }
+                        if !in_queue[nb] {
+                            in_queue[nb] = true
+                            prop_queue.push(nb)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Extract collapsed grid.
+    let out_pats: Vec<u64> = Vec.with_capacity(num_cells)
+    let out_ids: Vec<TileId> = Vec.with_capacity(num_cells)
+    let out_xforms: Vec<TileTransform> = Vec.with_capacity(num_cells)
+    for c in 0..num_cells {
+        let base = c * num_pats
+        let pat: u64 = 0
+        for p in 0..num_pats {
+            if possible[base + p] {
+                pat = p
+                break
+            }
+        }
+        out_pats.push(pat)
+        out_ids.push(rules.patterns[pat].tile_id)
+        out_xforms.push(rules.patterns[pat].transform)
+    }
+
+    .Some(WfcGrid {
+        width
+        height
+        patterns: out_pats
+        tile_ids: out_ids
+        transforms: out_xforms
+    })
+}
+
+/// Solves a `(width, height)` grid deterministically for `seed`.
+pub fn WfcSolver.solve(
+    solver: WfcSolver,
+    width: u64,
+    height: u64,
+    seed: u64,
+) -> Result<WfcGrid, WfcError> {
+    if solver.rules.patterns.is_empty() {
+        return .Err(.EmptyRuleSet)
+    }
+    if width == 0 || height == 0 {
+        return .Err(.InvalidDimensions)
+    }
+    let retries = if solver.max_retries == 0 { 1 } else { solver.max_retries }
+    for attempt in 0..retries {
+        let attempt_seed = seed.wrapping_add(attempt.wrapping_mul(0x9E3779B97F4A7C15))
+        match solve_attempt(solver.rules, width, height, attempt_seed) {
+            .Some(grid) => return .Ok(grid)
+            .None => {}
+        }
+    }
+    .Err(.Contradiction)
+}

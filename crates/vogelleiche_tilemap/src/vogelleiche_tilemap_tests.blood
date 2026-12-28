@@ -1,0 +1,260 @@
+namespace vogelleiche_tilemap
+
+test "dihedral TileTransform group laws and homomorphism" {
+    let elems = TileTransform.all()
+    assert(elems.len() == 8)
+
+    // All 8 elements are distinct.
+    for i in 0..8 {
+        for j in (i + 1)..8 {
+            assert(elems[i] != elems[j])
+        }
+    }
+
+    let id = TileTransform.identity()
+    assert(id.is_identity())
+
+    // Identity and inverse laws for all 8 elements.
+    for i in 0..8 {
+        let a = elems[i]
+        assert(TileTransform.compose(a, id) == a)
+        assert(TileTransform.compose(id, a) == a)
+        let inv = a.inverse()
+        assert(TileTransform.compose(a, inv) == id)
+        assert(TileTransform.compose(inv, a) == id)
+    }
+
+    // Associativity across all 512 triples and point homomorphism on asymmetric point (2, 5).
+    for i in 0..8 {
+        for j in 0..8 {
+            let a = elems[i]
+            let b = elems[j]
+            let ab = TileTransform.compose(a, b)
+            let (bx, by) = b.transform_ivec(2, 5)
+            let (abx_seq, aby_seq) = a.transform_ivec(bx, by)
+            let (abx_comp, aby_comp) = ab.transform_ivec(2, 5)
+            assert(abx_seq == abx_comp && aby_seq == aby_comp)
+
+            for k in 0..8 {
+                let c = elems[k]
+                let lhs = TileTransform.compose(TileTransform.compose(a, b), c)
+                let rhs = TileTransform.compose(a, TileTransform.compose(b, c))
+                assert(lhs == rhs)
+            }
+        }
+    }
+
+    // flip_y flag canonicalizes to (flip_x: true, rot90: 2) and maps (3, 4) -> (3, -4).
+    let fy = TileTransform.from_flip_rot(TileFlip { x: false, y: true }, 0)
+    let (fx, fyy) = fy.transform_ivec(3, 4)
+    assert(fx == 3 && fyy == -4)
+    assert(fy == TileTransform.flipped_y())
+}
+
+test "multi-layer TileMap get, set, fill_rect, flood_fill, and bounds" {
+    let map = TileMap.new(vogelleiche_math.Vec2.new(16.0, 16.0))
+    let _ = map.add_layer(TileLayer.new("foreground", 10))
+    let _ = map.add_layer(TileLayer.new("background", -5))
+    let _ = map.add_layer(TileLayer.new("midground", 0))
+    assert(map.layer_count() == 3)
+    // Layers are sorted by ascending z_order.
+    assert(map.layers[0].z_order == -5)
+    assert(map.layers[1].z_order == 0)
+    assert(map.layers[2].z_order == 10)
+
+    let grass = TileCell.new(TileId.new(1))
+    let wall = TileCell.new(TileId.new(2))
+    let water = TileCell.new(TileId.new(3))
+
+    // Build a 5x5 grass patch with a wall dividing column x=0.
+    map.layers[1].fill_rect(-2, -2, 2, 2, grass)
+    assert(map.layers[1].len() == 25)
+    map.layers[1].fill_rect(0, -2, 0, 2, wall)
+
+    // Flood-fill left side (-2, 0) with water; wall blocks right side!
+    let filled = map.layers[1].flood_fill(-2, 0, water, 100)
+    assert(filled == 10)
+    assert(map.get_cell(1, -1, 1) == .Some(water))
+    assert(map.get_cell(1, 0, 0) == .Some(wall))
+    assert(map.get_cell(1, 1, 0) == .Some(grass))
+
+    let .Some(b) = map.bounds() else {
+        assert(false)
+        return
+    }
+    assert(b.min_x == -2 && b.max_x == 2 && b.min_y == -2 && b.max_y == 2)
+    assert(b.width() == 5 && b.height() == 5)
+
+    // World/cell conversion roundtrip.
+    let wpos = map.cell_to_world(-2, 3)
+    assert(vogelleiche_math.approx_eq(wpos.x, -32.0, 1e-5))
+    assert(vogelleiche_math.approx_eq(wpos.y, 48.0, 1e-5))
+    assert(map.world_to_cell(vogelleiche_math.Vec2.new(-31.0, 49.0)) == TileCoord.new(-2, 3))
+}
+
+test "4-bit and 8-bit bitmask autotiling transitions" {
+    let layer = TileLayer.new("terrain", 0)
+    let base = TileCell.new(TileId.new(1))
+    // 3x3 solid block minus the NE corner (2, 2).
+    layer.fill_rect(0, 0, 2, 2, base)
+    let _ = layer.remove(2, 2)
+
+    let terrain_ids: Set<u32> = Set.new()
+    let _ = terrain_ids.insert(1)
+
+    // 4-bit autotiler at center (1, 1): all 4 cardinals present -> mask = 15.
+    let t4 = AutoTiler.new(.Mask4)
+    t4.add_mask_mapping(MASK_N | MASK_E | MASK_S | MASK_W, TileId.new(10), TileTransform.identity())
+    t4.add_mask_mapping(MASK_N | MASK_E, TileId.new(11), TileTransform.identity())
+    t4.set_fallback(TileId.new(99), TileTransform.identity())
+
+    assert(t4.compute_mask(layer, 1, 1, terrain_ids) == 15)
+    assert(t4.compute_mask(layer, 0, 0, terrain_ids) == (MASK_N | MASK_E))
+
+    // 8-bit autotiler at center (1, 1): NE is missing, SE/SW/NW are present.
+    let t8 = AutoTiler.new(.Mask8)
+    let m8_center = t8.compute_mask(layer, 1, 1, terrain_ids)
+    let expected_m8 = MASK_N | MASK_E | MASK_S | MASK_W | MASK_SE | MASK_SW | MASK_NW
+    assert(m8_center == expected_m8)
+
+    // Diagonal gating check: at (2, 1), N is empty (2, 2) so NW (1, 2) must NOT set MASK_NW.
+    let m8_east = t8.compute_mask(layer, 2, 1, terrain_ids)
+    assert((m8_east & MASK_NW) == 0)
+    assert((m8_east & MASK_SW) != 0)
+
+    // Apply t4 across layer and verify snapshot semantics.
+    let updated = t4.apply_to_layer(mut layer, terrain_ids)
+    assert(updated == 8)
+    let .Some(center_cell) = layer.get(1, 1) else {
+        assert(false)
+        return
+    }
+    assert(center_cell.tile_id == TileId.new(10))
+    let .Some(sw_cell) = layer.get(0, 0) else {
+        assert(false)
+        return
+    }
+    assert(sw_cell.tile_id == TileId.new(11))
+}
+
+test "WFC solver zero-constraint-violation, determinism, and contradiction handling" {
+    // 3-biome terrain: 0 = Grass, 1 = Sand, 2 = Water.
+    // Grass can touch Grass or Sand; Sand can touch all 3; Water can touch Water or Sand.
+    // Grass may NEVER directly touch Water!
+    let rules = WfcRuleSet.new()
+    let p_grass = rules.add_pattern(TileId.new(1), TileTransform.identity(), 3.0)
+    let p_sand = rules.add_pattern(TileId.new(2), TileTransform.identity(), 2.0)
+    let p_water = rules.add_pattern(TileId.new(3), TileTransform.identity(), 3.0)
+
+    let dirs: [WfcDir; 4] = [.North, .East, .South, .West]
+    for i in 0..4 {
+        let d = dirs[i]
+        rules.allow(p_grass, d, p_grass)
+        rules.allow(p_grass, d, p_sand)
+        rules.allow(p_sand, d, p_sand)
+        rules.allow(p_sand, d, p_water)
+        rules.allow(p_water, d, p_water)
+    }
+
+    let solver = WfcSolver.new(move rules).with_max_retries(16)
+    let .Ok(grid1) = solver.solve(10, 10, 2026) else {
+        assert(false)
+        return
+    }
+    let .Ok(grid2) = solver.solve(10, 10, 2026) else {
+        assert(false)
+        return
+    }
+
+    // Zero constraint violations across all 10x10 adjacent pairs.
+    assert(verify_wfc_grid(solver.rules, grid1))
+
+    // Determinism: identical seed yields identical grid.
+    for i in 0..grid1.patterns.len() {
+        assert(grid1.patterns[i] == grid2.patterns[i])
+        assert(grid1.tile_ids[i] == grid2.tile_ids[i])
+    }
+
+    // Write solved grid into a TileLayer.
+    let out_layer = TileLayer.new("wfc", 0)
+    grid1.write_to_layer(mut out_layer, 0, 0)
+    assert(out_layer.len() == 100)
+
+    // Contradiction handling: 2 patterns with NO allowed adjacencies on a 2x2 grid must fail cleanly.
+    let bad_rules = WfcRuleSet.new()
+    let _ = bad_rules.add_pattern(TileId.new(1), TileTransform.identity(), 1.0)
+    let _ = bad_rules.add_pattern(TileId.new(2), TileTransform.identity(), 1.0)
+    let bad_solver = WfcSolver.new(move bad_rules).with_max_retries(4)
+    assert(bad_solver.solve(2, 2, 1).is_err())
+
+    // Empty rules / zero dimensions return explicit errors.
+    let empty_solver = WfcSolver.new(WfcRuleSet.new())
+    assert(empty_solver.solve(4, 4, 1).is_err())
+    assert(solver.solve(0, 4, 1).is_err())
+}
+
+test "greedy TileColliderBuilder area and coverage equivalence" {
+    let ts = TileSet.new(vogelleiche_math.Vec2.new(10.0, 10.0))
+    ts.add_tile(TileDefinition.new(TileId.new(1)).with_collision(CollisionFlags.solid_box()))
+    ts.add_tile(TileDefinition.new(TileId.new(2)).with_collision(CollisionFlags.none()))
+
+    // Case 1: 4x3 solid block merges into 1 single Aabb2d instead of 12.
+    let block_layer = TileLayer.new("block", 0)
+    block_layer.fill_rect(0, 0, 3, 2, TileCell.new(TileId.new(1)))
+    let block_boxes = TileColliderBuilder.build_aabb2d(block_layer, ts)
+    assert(block_boxes.len() == 1)
+    assert(vogelleiche_math.approx_eq(block_boxes[0].visible_area(), 1200.0, 1e-4))
+
+    // Case 2: Hollow 5x5 ring with non-solid interior (16 solid tiles -> <= 4 boxes).
+    let ring = TileLayer.new("ring", 0)
+    ring.fill_rect(-2, -2, 2, 2, TileCell.new(TileId.new(1)))
+    ring.fill_rect(-1, -1, 1, 1, TileCell.new(TileId.new(2)))
+    let ring_boxes = TileColliderBuilder.build_aabb2d(ring, ts)
+    assert(ring_boxes.len() <= 4)
+
+    // Total area must equal 16 solid tiles * 100 = 1600.
+    let total_area: f32 = 0.0
+    for i in 0..ring_boxes.len() {
+        total_area = total_area + ring_boxes[i].visible_area()
+    }
+    assert(vogelleiche_math.approx_eq(total_area, 1600.0, 1e-3))
+
+    // Differential equivalence: every cell center in [-2..=2]^2 is covered by exactly 1 box iff solid.
+    let y: i32 = -2
+    while y <= 2 {
+        let x: i32 = -2
+        while x <= 2 {
+            let cx = (x.to_f32() + 0.5) * 10.0
+            let cy = (y.to_f32() + 0.5) * 10.0
+            let hits: u64 = 0
+            for i in 0..ring_boxes.len() {
+                let b = ring_boxes[i]
+                if cx > b.min.x && cx < b.max.x && cy > b.min.y && cy < b.max.y {
+                    hits = hits + 1
+                }
+            }
+            let expected_solid = match ring.get(x, y) {
+                .Some(c) => ts.is_solid(c.tile_id)
+                .None => false
+            }
+            if expected_solid {
+                assert(hits == 1)
+            } else {
+                assert(hits == 0)
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+test "tilemap plugin registers on app" {
+    let app = vogelleiche_app.App.new()
+    let res = try app.add_plugin(TilemapPlugin.entry())
+    assert(res.is_ok())
+
+    let store = TileMaps.new()
+    let e = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let _ = store.insert(e, TileMap.new(vogelleiche_math.Vec2.splat(32.0)), vogelleiche_ecs.change_detection.Tick.new(1))
+    assert(store.len() == 1)
+}

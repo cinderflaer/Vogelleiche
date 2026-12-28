@@ -1,0 +1,184 @@
+namespace vogelleiche_tilemap
+
+/// Neighbor bitmask flags (Y-up: North = +Y, East = +X, South = -Y, West = -X).
+pub const MASK_N: u8 = 1
+pub const MASK_E: u8 = 2
+pub const MASK_S: u8 = 4
+pub const MASK_W: u8 = 8
+pub const MASK_NE: u8 = 16
+pub const MASK_SE: u8 = 32
+pub const MASK_SW: u8 = 64
+pub const MASK_NW: u8 = 128
+
+/// Bitmask autotiling mode.
+@derive(Copy, Eq, Hash)
+pub enum AutoTileMode {
+    /// 4-bit cardinal neighbor bitmask (`0..15`).
+    Mask4
+    /// 8-bit Wang/blob bitmask where diagonal corners only activate when both adjacent cardinals match.
+    Mask8
+}
+
+/// Resolved tile placement produced by `AutoTiler`.
+@derive(Copy, Eq)
+pub struct AutoTileResult {
+    pub tile_id: TileId
+    pub transform: TileTransform
+}
+
+/// Rule matching a neighbor bitmask: `(mask & required) == required && (mask & forbidden) == 0`.
+@derive(Copy, Eq)
+pub struct AutoTileRule {
+    pub required_mask: u8
+    pub forbidden_mask: u8
+    pub result: AutoTileResult
+}
+
+/// Rule-based 4-bit / 8-bit Wang bitmask autotiler.
+pub struct AutoTiler {
+    pub mode: AutoTileMode
+    priv exact_map: Map<u8, AutoTileResult>
+    priv rules: Vec<AutoTileRule>
+    pub fallback: Option<AutoTileResult>
+}
+
+/// Creates a new `AutoTiler` in `mode`.
+pub fn AutoTiler.new(mode: AutoTileMode) -> AutoTiler {
+    AutoTiler {
+        mode
+        exact_map: Map.new()
+        rules: []
+        fallback: .None
+    }
+}
+
+/// Registers an exact bitmask-to-tile mapping.
+pub fn AutoTiler.add_mask_mapping(
+    mut tiler: AutoTiler,
+    mask: u8,
+    tile_id: TileId,
+    transform: TileTransform,
+) {
+    let _ = tiler.exact_map.insert(mask, AutoTileResult { tile_id, transform })
+}
+
+/// Appends a prioritized mask rule evaluated if no exact mask mapping matches.
+pub fn AutoTiler.add_rule(
+    mut tiler: AutoTiler,
+    required_mask: u8,
+    forbidden_mask: u8,
+    tile_id: TileId,
+    transform: TileTransform,
+) {
+    tiler.rules.push(AutoTileRule {
+        required_mask
+        forbidden_mask
+        result: AutoTileResult { tile_id, transform }
+    })
+}
+
+/// Sets the fallback tile returned when no exact mapping or rule matches.
+pub fn AutoTiler.set_fallback(
+    mut tiler: AutoTiler,
+    tile_id: TileId,
+    transform: TileTransform,
+) {
+    tiler.fallback = .Some(AutoTileResult { tile_id, transform })
+}
+
+priv fn cell_matches(layer: TileLayer, x: i32, y: i32, terrain_ids: Set<u32>) -> bool {
+    match layer.get(x, y) {
+        .Some(c) => terrain_ids.contains(c.tile_id.id)
+        .None => false
+    }
+}
+
+/// Computes the 4-bit or 8-bit neighbor bitmask at `(x, y)` for cells whose `TileId` is in `terrain_ids`.
+pub fn AutoTiler.compute_mask(
+    tiler: AutoTiler,
+    layer: TileLayer,
+    x: i32,
+    y: i32,
+    terrain_ids: Set<u32>,
+) -> u8 {
+    let has_n = cell_matches(layer, x, y + 1, terrain_ids)
+    let has_e = cell_matches(layer, x + 1, y, terrain_ids)
+    let has_s = cell_matches(layer, x, y - 1, terrain_ids)
+    let has_w = cell_matches(layer, x - 1, y, terrain_ids)
+
+    let mask: u8 = 0
+    if has_n { mask = mask | MASK_N }
+    if has_e { mask = mask | MASK_E }
+    if has_s { mask = mask | MASK_S }
+    if has_w { mask = mask | MASK_W }
+
+    match tiler.mode {
+        .Mask4 => mask
+        .Mask8 => {
+            if has_n && has_e && cell_matches(layer, x + 1, y + 1, terrain_ids) {
+                mask = mask | MASK_NE
+            }
+            if has_s && has_e && cell_matches(layer, x + 1, y - 1, terrain_ids) {
+                mask = mask | MASK_SE
+            }
+            if has_s && has_w && cell_matches(layer, x - 1, y - 1, terrain_ids) {
+                mask = mask | MASK_SW
+            }
+            if has_n && has_w && cell_matches(layer, x - 1, y + 1, terrain_ids) {
+                mask = mask | MASK_NW
+            }
+            mask
+        }
+    }
+}
+
+/// Resolves `mask` into a matching `AutoTileResult`.
+pub fn AutoTiler.resolve(tiler: AutoTiler, mask: u8) -> Option<AutoTileResult> {
+    match try tiler.exact_map.get(mask) {
+        .Ok(res) => return .Some(res)
+        .Err(_) => {}
+    }
+    for i in 0..tiler.rules.len() {
+        let r = tiler.rules[i]
+        if (mask & r.required_mask) == r.required_mask && (mask & r.forbidden_mask) == 0 {
+            return .Some(r.result)
+        }
+    }
+    tiler.fallback
+}
+
+/// Applies `tiler` across all cells in `layer` matching `terrain_ids`.
+///
+/// Computes all neighbor bitmasks before writing back so updates do not interfere with
+/// neighboring mask evaluations. Returns the number of cells updated.
+pub fn AutoTiler.apply_to_layer(
+    tiler: AutoTiler,
+    mut layer: TileLayer,
+    terrain_ids: Set<u32>,
+) -> u64 {
+    let coords = layer.coords()
+    let pending_coords: Vec<TileCoord> = []
+    let pending_results: Vec<AutoTileResult> = []
+
+    for i in 0..coords.len() {
+        let c = coords[i]
+        if !cell_matches(layer, c.x, c.y, terrain_ids) {
+            continue
+        }
+        let mask = tiler.compute_mask(layer, c.x, c.y, terrain_ids)
+        match tiler.resolve(mask) {
+            .Some(res) => {
+                pending_coords.push(c)
+                pending_results.push(res)
+            }
+            .None => {}
+        }
+    }
+
+    for i in 0..pending_coords.len() {
+        let c = pending_coords[i]
+        let r = pending_results[i]
+        layer.set(c.x, c.y, TileCell.with_transform(r.tile_id, r.transform))
+    }
+    pending_coords.len()
+}

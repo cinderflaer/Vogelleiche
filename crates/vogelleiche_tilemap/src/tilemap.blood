@@ -1,0 +1,354 @@
+namespace vogelleiche_tilemap
+
+/// Integer 2D grid coordinate `(x, y)` supporting negative and positive indices.
+@derive(Copy, Eq, Hash)
+pub struct TileCoord {
+    pub x: i32
+    pub y: i32
+}
+
+/// Constructs a `TileCoord`.
+pub fn TileCoord.new(x: i32, y: i32) -> TileCoord {
+    TileCoord { x, y }
+}
+
+/// Placed tile instance stored in a `TileLayer` cell.
+@derive(Copy, Eq)
+pub struct TileCell {
+    pub tile_id: TileId
+    pub transform: TileTransform
+    pub tint: vogelleiche_color.LinearRgba
+}
+
+/// Constructs a `TileCell` with identity transform and white tint.
+pub fn TileCell.new(tile_id: TileId) -> TileCell {
+    TileCell {
+        tile_id
+        transform: TileTransform.identity()
+        tint: vogelleiche_color.LINEAR_WHITE
+    }
+}
+
+/// Constructs a `TileCell` with a specific `TileTransform` and white tint.
+pub fn TileCell.with_transform(tile_id: TileId, transform: TileTransform) -> TileCell {
+    TileCell {
+        tile_id
+        transform
+        tint: vogelleiche_color.LINEAR_WHITE
+    }
+}
+
+/// Inclusive integer bounding rectangle of occupied tile coordinates.
+@derive(Copy, Eq)
+pub struct TileBounds {
+    pub min_x: i32
+    pub min_y: i32
+    pub max_x: i32
+    pub max_y: i32
+}
+
+/// Returns the inclusive width (`max_x - min_x + 1`).
+pub fn TileBounds.width(b: TileBounds) -> i32 {
+    b.max_x - b.min_x + 1
+}
+
+/// Returns the inclusive height (`max_y - min_y + 1`).
+pub fn TileBounds.height(b: TileBounds) -> i32 {
+    b.max_y - b.min_y + 1
+}
+
+/// Returns `true` if `(x, y)` lies inside `b` (inclusive).
+pub fn TileBounds.contains(b: TileBounds, x: i32, y: i32) -> bool {
+    x >= b.min_x && x <= b.max_x && y >= b.min_y && y <= b.max_y
+}
+
+/// A single sparse 2D tile layer with a `z_order` and visibility toggle.
+pub struct TileLayer {
+    pub name: str
+    pub z_order: i32
+    pub visible: bool
+    priv cells: Map<TileCoord, TileCell>
+    priv keys: Vec<TileCoord>
+}
+
+/// Creates an empty visible `TileLayer`.
+pub fn TileLayer.new(name: str, z_order: i32) -> TileLayer {
+    TileLayer {
+        name: name.clone()
+        z_order
+        visible: true
+        cells: Map.new()
+        keys: []
+    }
+}
+
+/// Gets the tile cell at `(x, y)`, if occupied.
+pub fn TileLayer.get(layer: TileLayer, x: i32, y: i32) -> Option<TileCell> {
+    match try layer.cells.get(TileCoord.new(x, y)) {
+        .Ok(c) => .Some(c)
+        .Err(_) => .None
+    }
+}
+
+/// Sets the tile cell at `(x, y)`.
+pub fn TileLayer.set(mut layer: TileLayer, x: i32, y: i32, cell: TileCell) {
+    let coord = TileCoord.new(x, y)
+    if !layer.cells.contains(coord) {
+        layer.keys.push(coord)
+    }
+    let _ = layer.cells.insert(coord, cell)
+}
+
+/// Removes and returns the tile cell at `(x, y)`, if present.
+pub fn TileLayer.remove(mut layer: TileLayer, x: i32, y: i32) -> Option<TileCell> {
+    let coord = TileCoord.new(x, y)
+    let removed = layer.cells.remove(coord)
+    if removed.is_some() {
+        let i: u64 = 0
+        while i < layer.keys.len() {
+            if layer.keys[i] == coord {
+                let last = layer.keys.len() - 1
+                if i != last {
+                    layer.keys[i] = layer.keys[last]
+                }
+                match try layer.keys.pop() {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+                break
+            }
+            i = i + 1
+        }
+    }
+    removed
+}
+
+/// Clears all cells from `layer`.
+pub fn TileLayer.clear(mut layer: TileLayer) {
+    layer.cells.clear()
+    layer.keys.clear()
+}
+
+/// Returns the number of occupied cells in `layer`.
+pub fn TileLayer.len(layer: TileLayer) -> u64 {
+    layer.keys.len()
+}
+
+/// Returns `true` if `layer` has no occupied cells.
+pub fn TileLayer.is_empty(layer: TileLayer) -> bool {
+    layer.keys.is_empty()
+}
+
+/// Returns all occupied coordinates in `layer`.
+pub fn TileLayer.coords(layer: TileLayer) -> Vec<TileCoord> {
+    let out: Vec<TileCoord> = Vec.with_capacity(layer.keys.len())
+    for i in 0..layer.keys.len() {
+        out.push(layer.keys[i])
+    }
+    out
+}
+
+/// Fills the inclusive rectangle `[min(x0,x1)..=max(x0,x1)] x [min(y0,y1)..=max(y0,y1)]` with `cell`.
+pub fn TileLayer.fill_rect(
+    mut layer: TileLayer,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    cell: TileCell,
+) {
+    let lo_x = if x0 < x1 { x0 } else { x1 }
+    let hi_x = if x0 > x1 { x0 } else { x1 }
+    let lo_y = if y0 < y1 { y0 } else { y1 }
+    let hi_y = if y0 > y1 { y0 } else { y1 }
+    let y = lo_y
+    while y <= hi_y {
+        let x = lo_x
+        while x <= hi_x {
+            layer.set(x, y, cell)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+/// 4-connected BFS flood fill starting at `(start_x, start_y)`, replacing all connected cells
+/// that share the starting cell's `Option<TileId>` with `replacement`, up to `max_cells`.
+///
+/// Returns the number of cells modified.
+pub fn TileLayer.flood_fill(
+    mut layer: TileLayer,
+    start_x: i32,
+    start_y: i32,
+    replacement: TileCell,
+    max_cells: u64,
+) -> u64 {
+    if max_cells == 0 {
+        return 0
+    }
+    let start_opt = layer.get(start_x, start_y)
+    let target_id: Option<TileId> = match start_opt {
+        .Some(c) => .Some(c.tile_id)
+        .None => .None
+    }
+    if target_id == .Some(replacement.tile_id) {
+        return 0
+    }
+
+    let visited: Set<TileCoord> = Set.new()
+    let queue: Vec<TileCoord> = [TileCoord.new(start_x, start_y)]
+    let _ = visited.insert(TileCoord.new(start_x, start_y))
+
+    let head: u64 = 0
+    let filled: u64 = 0
+    while head < queue.len() && filled < max_cells {
+        let cur = queue[head]
+        head = head + 1
+
+        let cur_id: Option<TileId> = match layer.get(cur.x, cur.y) {
+            .Some(c) => .Some(c.tile_id)
+            .None => .None
+        }
+        if cur_id != target_id {
+            continue
+        }
+
+        layer.set(cur.x, cur.y, replacement)
+        filled = filled + 1
+
+        let neighbors: [TileCoord; 4] = [
+            TileCoord.new(cur.x + 1, cur.y)
+            TileCoord.new(cur.x - 1, cur.y)
+            TileCoord.new(cur.x, cur.y + 1)
+            TileCoord.new(cur.x, cur.y - 1)
+        ]
+        for k in 0..4 {
+            let nb = neighbors[k]
+            if !visited.contains(nb) {
+                let nb_id: Option<TileId> = match layer.get(nb.x, nb.y) {
+                    .Some(c) => .Some(c.tile_id)
+                    .None => .None
+                }
+                if nb_id == target_id {
+                    let _ = visited.insert(nb)
+                    queue.push(nb)
+                }
+            }
+        }
+    }
+    filled
+}
+
+/// Computes the inclusive bounding box of all occupied cells in `layer`.
+pub fn TileLayer.bounds(layer: TileLayer) -> Option<TileBounds> {
+    if layer.keys.is_empty() {
+        return .None
+    }
+    let first = layer.keys[0]
+    let min_x = first.x
+    let max_x = first.x
+    let min_y = first.y
+    let max_y = first.y
+    for i in 1..layer.keys.len() {
+        let c = layer.keys[i]
+        if c.x < min_x { min_x = c.x }
+        if c.x > max_x { max_x = c.x }
+        if c.y < min_y { min_y = c.y }
+        if c.y > max_y { max_y = c.y }
+    }
+    .Some(TileBounds { min_x, min_y, max_x, max_y })
+}
+
+/// Multi-layer 2D tilemap ordered by ascending `z_order`.
+pub struct TileMap {
+    pub tile_size: vogelleiche_math.Vec2
+    pub layers: Vec<TileLayer>
+}
+
+/// Creates an empty `TileMap` with the given world-space `tile_size`.
+pub fn TileMap.new(tile_size: vogelleiche_math.Vec2) -> TileMap {
+    TileMap {
+        tile_size
+        layers: []
+    }
+}
+
+/// Inserts a `TileLayer` while keeping `layers` sorted by ascending `z_order`.
+/// Returns the index at which the layer was inserted.
+pub fn TileMap.add_layer(mut map: TileMap, move layer: TileLayer) -> u64 {
+    let target_z = layer.z_order
+    map.layers.push(move layer)
+    let idx = map.layers.len() - 1
+    while idx > 0 && map.layers[idx - 1].z_order > target_z {
+        map.layers.swap(idx - 1, idx)
+        idx = idx - 1
+    }
+    idx
+}
+
+/// Returns the number of layers in `map`.
+pub fn TileMap.layer_count(map: TileMap) -> u64 {
+    map.layers.len()
+}
+
+/// Gets a cell from layer `layer_idx` at `(x, y)`.
+pub fn TileMap.get_cell(map: TileMap, layer_idx: u64, x: i32, y: i32) -> Option<TileCell> {
+    if layer_idx >= map.layers.len() {
+        return .None
+    }
+    map.layers[layer_idx].get(x, y)
+}
+
+/// Sets a cell in layer `layer_idx` at `(x, y)`.
+pub fn TileMap.set_cell(mut map: TileMap, layer_idx: u64, x: i32, y: i32, cell: TileCell) -> bool {
+    if layer_idx >= map.layers.len() {
+        return false
+    }
+    map.layers[layer_idx].set(x, y, cell)
+    true
+}
+
+/// Computes the combined bounding box across all layers.
+pub fn TileMap.bounds(map: TileMap) -> Option<TileBounds> {
+    let acc: Option<TileBounds> = .None
+    for i in 0..map.layers.len() {
+        match map.layers[i].bounds() {
+            .Some(b) => match acc {
+                .None => acc = .Some(b)
+                .Some(cur) => {
+                    acc = .Some(TileBounds {
+                        min_x: if b.min_x < cur.min_x { b.min_x } else { cur.min_x }
+                        min_y: if b.min_y < cur.min_y { b.min_y } else { cur.min_y }
+                        max_x: if b.max_x > cur.max_x { b.max_x } else { cur.max_x }
+                        max_y: if b.max_y > cur.max_y { b.max_y } else { cur.max_y }
+                    })
+                }
+            }
+            .None => {}
+        }
+    }
+    acc
+}
+
+/// Converts a grid coordinate `(x, y)` to the world-space minimum corner of that cell.
+pub fn TileMap.cell_to_world(map: TileMap, x: i32, y: i32) -> vogelleiche_math.Vec2 {
+    vogelleiche_math.Vec2.new(
+        x.to_f32() * map.tile_size.x
+        y.to_f32() * map.tile_size.y
+    )
+}
+
+/// Converts a world-space position into the containing `TileCoord`.
+pub fn TileMap.world_to_cell(map: TileMap, world_pos: vogelleiche_math.Vec2) -> TileCoord {
+    let tx = if map.tile_size.x > 0.0 {
+        std.f32.floor(world_pos.x / map.tile_size.x).to_i32()
+    } else {
+        0
+    }
+    let ty = if map.tile_size.y > 0.0 {
+        std.f32.floor(world_pos.y / map.tile_size.y).to_i32()
+    } else {
+        0
+    }
+    TileCoord.new(tx, ty)
+}
