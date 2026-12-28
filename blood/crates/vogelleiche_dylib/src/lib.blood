@@ -1,0 +1,240 @@
+namespace vogelleiche_dylib
+
+/// Dynamic-linking ABI version descriptor for `libvogelleiche_dylib`.
+@derive(Eq, Hash)
+pub struct DylibAbiVersion {
+    pub major: u32
+    pub minor: u32
+    pub patch: u32
+    pub blood_toolchain: str
+    pub symbol_prefix: str
+}
+
+/// Returns the current `DylibAbiVersion` (`0.20.0` on Blood `0.0.25`).
+pub fn DylibAbiVersion.current() -> DylibAbiVersion {
+    DylibAbiVersion {
+        major: 0
+        minor: 20
+        patch: 0
+        blood_toolchain: "0.0.25"
+        symbol_prefix: "vogelleiche_abi_v0_"
+    }
+}
+
+/// Constructs a custom `DylibAbiVersion`.
+pub fn DylibAbiVersion.new(
+    major: u32,
+    minor: u32,
+    patch: u32,
+    blood_toolchain: str,
+    symbol_prefix: str,
+) -> DylibAbiVersion {
+    DylibAbiVersion {
+        major
+        minor
+        patch
+        blood_toolchain: blood_toolchain.clone()
+        symbol_prefix: symbol_prefix.clone()
+    }
+}
+
+/// Formats `abi` as `"major.minor.patch+blood-<toolchain>"`.
+pub fn DylibAbiVersion.as_str(abi: DylibAbiVersion) -> str {
+    "${abi.major}.${abi.minor}.${abi.patch}+blood-${abi.blood_toolchain}"
+}
+
+/// Returns a deep copy of `abi`.
+pub fn DylibAbiVersion.clone_abi(abi: DylibAbiVersion) -> DylibAbiVersion {
+    DylibAbiVersion {
+        major: abi.major
+        minor: abi.minor
+        patch: abi.patch
+        blood_toolchain: abi.blood_toolchain.clone()
+        symbol_prefix: abi.symbol_prefix.clone()
+    }
+}
+
+/// Returns `true` if `library` is ABI-compatible with a host expecting `host`.
+pub fn DylibAbiVersion.is_compatible_with(
+    library: DylibAbiVersion,
+    host: DylibAbiVersion,
+) -> bool {
+    library.major == host.major
+        && library.minor >= host.minor
+        && library.blood_toolchain == host.blood_toolchain
+        && library.symbol_prefix == host.symbol_prefix
+}
+
+/// Error returned when verifying dynamic library ABI compatibility.
+@derive(Eq)
+pub enum AbiCompatibilityError {
+    MajorMismatch { host: u32, library: u32 }
+    MinorTooOld { host: u32, library: u32 }
+    ToolchainMismatch { host: str, library: str }
+    SymbolPrefixMismatch { host: str, library: str }
+    MissingRequiredSubsystem(str)
+}
+
+/// Descriptor for a single engine subsystem exported across the dynamic-linking facade.
+@derive(Eq, Hash)
+pub struct ExportedSubsystem {
+    pub name: str
+    pub symbol: str
+    pub category: vogelleiche_internal.PluginCategory
+    pub required: bool
+    pub abi_tag: str
+}
+
+/// Returns a deep copy of `sub`.
+pub fn ExportedSubsystem.clone_sub(sub: ExportedSubsystem) -> ExportedSubsystem {
+    ExportedSubsystem {
+        name: sub.name.clone()
+        symbol: sub.symbol.clone()
+        category: sub.category
+        required: sub.required
+        abi_tag: sub.abi_tag.clone()
+    }
+}
+
+/// Complete manifest of the Vogelleiche dynamic-linking library.
+pub struct DylibDescriptor {
+    pub library_name: str
+    pub abi: DylibAbiVersion
+    pub engine_version: vogelleiche_internal.VogelleicheVersion
+    pub subsystems: Vec<ExportedSubsystem>
+    pub supports_hot_reload: bool
+}
+
+/// Returns the number of exported subsystems in `desc`.
+pub fn DylibDescriptor.subsystem_count(desc: DylibDescriptor) -> u64 {
+    desc.subsystems.len()
+}
+
+/// Returns `true` if `desc` exports a subsystem named `name`.
+pub fn DylibDescriptor.has_subsystem(desc: DylibDescriptor, name: str) -> bool {
+    for i in 0..desc.subsystems.len() {
+        if desc.subsystems[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Counts how many exported subsystems in `desc` are marked `required`.
+pub fn DylibDescriptor.required_count(desc: DylibDescriptor) -> u64 {
+    let n: u64 = 0
+    for i in 0..desc.subsystems.len() {
+        if desc.subsystems[i].required {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Looks up an exported subsystem by `name`.
+pub fn DylibDescriptor.find_subsystem(
+    desc: DylibDescriptor,
+    name: str,
+) -> Option<ExportedSubsystem> {
+    for i in 0..desc.subsystems.len() {
+        if desc.subsystems[i].name == name {
+            return .Some(desc.subsystems[i].clone_sub())
+        }
+    }
+    .None
+}
+
+/// Runtime state returned after successful dynamic-linking facade initialization.
+pub struct DylibRuntimeState {
+    pub initialized: bool
+    pub descriptor: DylibDescriptor
+    pub loaded_plugins: Vec<str>
+    pub active_capabilities: vogelleiche_internal.EngineCapabilities
+}
+
+priv fn is_required_subsystem(name: str) -> bool {
+    name == "vogelleiche_app"
+        || name == "vogelleiche_time"
+        || name == "vogelleiche_transform"
+        || name == "vogelleiche_diagnostic"
+}
+
+/// Builds the canonical `DylibDescriptor` from `vogelleiche_internal.DefaultPlugins`.
+pub fn dylib_manifest() -> DylibDescriptor {
+    let abi = DylibAbiVersion.current()
+    let engine_version = vogelleiche_internal.VogelleicheVersion.current()
+    let specs = vogelleiche_internal.DefaultPlugins.build().specs()
+    let seen: Set<str> = Set.new()
+    let subsystems: Vec<ExportedSubsystem> = []
+
+    for i in 0..specs.len() {
+        let sub_name = specs[i].subsystem.clone()
+        if !seen.contains(sub_name) {
+            let _ = seen.insert(sub_name.clone())
+            let sym = "${abi.symbol_prefix}${sub_name}"
+            subsystems.push(ExportedSubsystem {
+                name: sub_name.clone()
+                symbol: move sym
+                category: specs[i].category
+                required: is_required_subsystem(sub_name)
+                abi_tag: abi.as_str()
+            })
+        }
+    }
+
+    DylibDescriptor {
+        library_name: "vogelleiche_dylib"
+        abi
+        engine_version
+        subsystems
+        supports_hot_reload: true
+    }
+}
+
+/// Verifies that `library` ABI satisfies `host` ABI requirements.
+pub fn verify_abi_compatibility(
+    host: DylibAbiVersion,
+    library: DylibAbiVersion,
+) fails { AbiCompatibilityError } {
+    if host.major != library.major {
+        fail .MajorMismatch { host: host.major, library: library.major }
+    }
+    if library.minor < host.minor {
+        fail .MinorTooOld { host: host.minor, library: library.minor }
+    }
+    if host.blood_toolchain != library.blood_toolchain {
+        fail .ToolchainMismatch {
+            host: host.blood_toolchain.clone()
+            library: library.blood_toolchain.clone()
+        }
+    }
+    if host.symbol_prefix != library.symbol_prefix {
+        fail .SymbolPrefixMismatch {
+            host: host.symbol_prefix.clone()
+            library: library.symbol_prefix.clone()
+        }
+    }
+}
+
+/// Initializes the Pure-Blood dynamic-linking runtime facade after verifying host ABI compatibility.
+pub fn init_dylib_runtime(
+    host_abi: DylibAbiVersion,
+) -> DylibRuntimeState fails { AbiCompatibilityError } {
+    let desc = dylib_manifest()
+    verify_abi_compatibility(host_abi, desc.abi.clone_abi())?
+
+    if !desc.has_subsystem("vogelleiche_app") {
+        fail .MissingRequiredSubsystem("vogelleiche_app")
+    }
+    if !desc.has_subsystem("vogelleiche_time") {
+        fail .MissingRequiredSubsystem("vogelleiche_time")
+    }
+
+    let loaded_plugins = vogelleiche_internal.DefaultPlugins.build().enabled_names()
+    DylibRuntimeState {
+        initialized: true
+        descriptor: move desc
+        loaded_plugins
+        active_capabilities: vogelleiche_internal.EngineCapabilities.full()
+    }
+}
