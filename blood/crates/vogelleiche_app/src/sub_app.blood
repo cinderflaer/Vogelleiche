@@ -1,0 +1,217 @@
+namespace vogelleiche_app
+
+/// An isolated execution unit owning its own `World`, named `Schedule`s, and optional
+/// extract callback for synchronizing state from the main `World`.
+pub struct SubApp {
+    pub name: str
+    pub world: vogelleiche_ecs.world.World
+    pub schedules: Map<str, vogelleiche_ecs.schedule.Schedule>
+    pub update_schedule: Option<vogelleiche_ecs.schedule.ScheduleLabel>
+    pub extract_fn: Option<fn(mut vogelleiche_ecs.world.World, mut vogelleiche_ecs.world.World) -> ()>
+}
+
+/// Creates a new empty `SubApp` with the given `name`.
+pub fn SubApp.new(name: str) -> SubApp {
+    SubApp {
+        name: name.clone()
+        world: vogelleiche_ecs.world.World.new()
+        schedules: Map.new()
+        update_schedule: .None
+        extract_fn: .None
+    }
+}
+
+/// Sets the extract callback invoked with `(mut main_world, mut sub_app_world)` before `update()`.
+pub fn SubApp.set_extract(
+    mut sub: SubApp,
+    extract_fn: fn(mut vogelleiche_ecs.world.World, mut vogelleiche_ecs.world.World) -> (),
+) {
+    sub.extract_fn = .Some(extract_fn)
+}
+
+/// Runs the configured extract callback (if any) to transfer data from `main_world` into `sub.world`.
+pub fn SubApp.extract(mut sub: SubApp, mut main_world: vogelleiche_ecs.world.World) {
+    if sub.extract_fn is .Some(f) {
+        f(mut main_world, mut sub.world)
+    }
+}
+
+/// Ensures a `Schedule` with `label` exists in `sub.schedules`.
+pub fn SubApp.init_schedule(mut sub: SubApp, label: vogelleiche_ecs.schedule.ScheduleLabel) {
+    let key = label.as_str()
+    if !sub.schedules.contains(key) {
+        let lbl = vogelleiche_ecs.schedule.ScheduleLabel.new(label.as_str())
+        sub.schedules.insert(move key, vogelleiche_ecs.schedule.Schedule.new(move lbl))
+    }
+}
+
+/// Returns `true` if a `Schedule` with `label` is registered in this `SubApp`.
+pub fn SubApp.has_schedule(sub: SubApp, label: vogelleiche_ecs.schedule.ScheduleLabel) -> bool {
+    sub.schedules.contains(label.as_str())
+}
+
+/// Adds a single system function to `label` (creating the schedule if needed).
+pub fn SubApp.add_system(
+    mut sub: SubApp,
+    label: vogelleiche_ecs.schedule.ScheduleLabel,
+    name: str,
+    func: fn(mut vogelleiche_ecs.world.World) -> (),
+) -> vogelleiche_ecs.schedule.SystemId {
+    sub.init_schedule(vogelleiche_ecs.schedule.ScheduleLabel.new(label.as_str()))
+    let key = label.as_str()
+    let sched = match sub.schedules.remove(key) {
+        .Some(s) => s
+        .None => {
+            let lbl = vogelleiche_ecs.schedule.ScheduleLabel.new(label.as_str())
+            vogelleiche_ecs.schedule.Schedule.new(move lbl)
+        }
+    }
+    let id = sched.add_system(name, func)
+    sub.schedules.insert(move key, move sched)
+    id
+}
+
+/// Adds a batch of pre-configured `SystemNode`s to `label` (creating the schedule if needed).
+pub fn SubApp.add_systems(
+    mut sub: SubApp,
+    label: vogelleiche_ecs.schedule.ScheduleLabel,
+    move nodes: Vec<vogelleiche_ecs.schedule.SystemNode>,
+) -> Vec<vogelleiche_ecs.schedule.SystemId> {
+    sub.init_schedule(vogelleiche_ecs.schedule.ScheduleLabel.new(label.as_str()))
+    let key = label.as_str()
+    let sched = match sub.schedules.remove(key) {
+        .Some(s) => s
+        .None => {
+            let lbl = vogelleiche_ecs.schedule.ScheduleLabel.new(label.as_str())
+            vogelleiche_ecs.schedule.Schedule.new(move lbl)
+        }
+    }
+    let ids: Vec<vogelleiche_ecs.schedule.SystemId> = Vec.with_capacity(nodes.len())
+    let rev: Vec<vogelleiche_ecs.schedule.SystemNode> = Vec.with_capacity(nodes.len())
+    while !nodes.is_empty() {
+        let n = try { nodes.pop()? } catch { NotFound => break }
+        rev.push(move n)
+    }
+    while !rev.is_empty() {
+        let n = try { rev.pop()? } catch { NotFound => break }
+        ids.push(sched.add_system_node(move n))
+    }
+    sub.schedules.insert(move key, move sched)
+    ids
+}
+
+/// Constrains `system_name` to run before `target_name` in `label`.
+pub fn SubApp.configure_before(
+    mut sub: SubApp,
+    label: vogelleiche_ecs.schedule.ScheduleLabel,
+    system_name: str,
+    target_name: str,
+) {
+    let key = label.as_str()
+    if sub.schedules.remove(key) is .Some(sched) {
+        sched.configure_before(system_name, target_name)
+        sub.schedules.insert(move key, move sched)
+    }
+}
+
+/// Constrains `system_name` to run after `target_name` in `label`.
+pub fn SubApp.configure_after(
+    mut sub: SubApp,
+    label: vogelleiche_ecs.schedule.ScheduleLabel,
+    system_name: str,
+    target_name: str,
+) {
+    let key = label.as_str()
+    if sub.schedules.remove(key) is .Some(sched) {
+        sched.configure_after(system_name, target_name)
+        sub.schedules.insert(move key, move sched)
+    }
+}
+
+/// Adds `system_name` to `set` inside `label`.
+pub fn SubApp.add_system_to_set(
+    mut sub: SubApp,
+    label: vogelleiche_ecs.schedule.ScheduleLabel,
+    system_name: str,
+    move set: vogelleiche_ecs.schedule.SystemSet,
+) {
+    let key = label.as_str()
+    if sub.schedules.remove(key) is .Some(sched) {
+        sched.add_system_to_set(system_name, move set)
+        sub.schedules.insert(move key, move sched)
+    }
+}
+
+/// Configures `before_set` to execute before `after_set` inside `label`.
+pub fn SubApp.configure_sets(
+    mut sub: SubApp,
+    label: vogelleiche_ecs.schedule.ScheduleLabel,
+    before_set: vogelleiche_ecs.schedule.SystemSet,
+    after_set: vogelleiche_ecs.schedule.SystemSet,
+) {
+    sub.init_schedule(vogelleiche_ecs.schedule.ScheduleLabel.new(label.as_str()))
+    let key = label.as_str()
+    if sub.schedules.remove(key) is .Some(sched) {
+        sched.configure_set_before(before_set, after_set)
+        sub.schedules.insert(move key, move sched)
+    }
+}
+
+/// Attaches a `run_if` predicate to `system_name` inside `label`.
+pub fn SubApp.set_run_condition(
+    mut sub: SubApp,
+    label: vogelleiche_ecs.schedule.ScheduleLabel,
+    system_name: str,
+    cond: fn(vogelleiche_ecs.world.World) -> bool,
+) {
+    let key = label.as_str()
+    if sub.schedules.remove(key) is .Some(sched) {
+        sched.set_run_condition(system_name, cond)
+        sub.schedules.insert(move key, move sched)
+    }
+}
+
+/// Runs the `Schedule` identified by `label` on `sub.world`.
+/// Returns `true` if the schedule existed and ran, or `false` if no schedule was registered.
+pub fn SubApp.run_schedule(
+    mut sub: SubApp,
+    label: vogelleiche_ecs.schedule.ScheduleLabel,
+) -> bool fails { vogelleiche_ecs.schedule.ScheduleBuildError } {
+    let key = label.as_str()
+    match sub.schedules.remove(key) {
+        .Some(sched) => {
+            let res = try sched.run(mut sub.world)
+            sub.schedules.insert(move key, move sched)
+            match res {
+                .Ok(_) => true
+                .Err(e) => fail e
+            }
+        }
+        .None => false
+    }
+}
+
+/// Runs `sub.update_schedule` (if configured) on `sub.world`.
+pub fn SubApp.update(mut sub: SubApp) fails { vogelleiche_ecs.schedule.ScheduleBuildError } {
+    if sub.update_schedule is .Some(lbl) {
+        let label_copy = vogelleiche_ecs.schedule.ScheduleLabel.new(lbl.as_str())
+        let _ = sub.run_schedule(label_copy)?
+    }
+}
+
+/// Registers a resource descriptor in `sub.world`.
+pub fn SubApp.register_resource(
+    mut sub: SubApp,
+    move desc: vogelleiche_ecs.component.ComponentDescriptor,
+) -> vogelleiche_ecs.component.ComponentId {
+    sub.world.register_resource(move desc)
+}
+
+/// Inserts serialized resource bytes into `sub.world`.
+pub fn SubApp.insert_resource(
+    mut sub: SubApp,
+    id: vogelleiche_ecs.component.ComponentId,
+    bytes: [u8],
+) fails { vogelleiche_ecs.world.WorldError } {
+    sub.world.insert_resource(id, bytes)?
+}

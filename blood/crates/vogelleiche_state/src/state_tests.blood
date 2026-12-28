@@ -1,0 +1,349 @@
+namespace vogelleiche_state
+
+@derive(Copy, Eq, Hash)
+priv enum GameState {
+    Menu
+    Playing
+    Paused
+    GameOver
+}
+
+priv fn game_state_name(s: GameState) -> str {
+    match s {
+        .Menu => "Menu"
+        .Playing => "Playing"
+        .Paused => "Paused"
+        .GameOver => "GameOver"
+    }
+}
+
+priv fn game_state_tag(s: GameState) -> u64 {
+    match s {
+        .Menu => 1
+        .Playing => 2
+        .Paused => 3
+        .GameOver => 4
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ActivePlay {
+    Running
+    Frozen
+}
+
+priv fn active_play_name(s: ActivePlay) -> str {
+    match s {
+        .Running => "Running"
+        .Frozen => "Frozen"
+    }
+}
+
+priv fn compute_active_play(move src: Option<GameState>) -> Option<ActivePlay> {
+    match src {
+        .Some(.Playing) => .Some(.Running)
+        .Some(.Paused) => .Some(.Frozen)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum PlaySubState {
+    Exploring
+    Combat
+}
+
+priv fn play_sub_name(s: PlaySubState) -> str {
+    match s {
+        .Exploring => "Exploring"
+        .Combat => "Combat"
+    }
+}
+
+priv fn play_sub_exists(src: Option<GameState>) -> bool {
+    match src {
+        .Some(.Playing) => true
+        _ => false
+    }
+}
+
+priv fn play_sub_default() -> PlaySubState {
+    .Exploring
+}
+
+// Trace log helper stored as a resource in World
+priv const STATE_TRACE_NAME: str = "vogelleiche_state_tests::Trace"
+
+priv fn init_trace(mut world: vogelleiche_ecs.world.World) {
+    let cid = world.register_resource(
+        vogelleiche_ecs.component.ComponentDescriptor.new_resource(STATE_TRACE_NAME, 64, 1),
+    )
+    let buf: Vec<u8> = Vec.filled(64, 0)
+    let _ = try world.insert_resource(cid, buf.view_of())
+}
+
+priv fn record(mut world: vogelleiche_ecs.world.World, tag: u8) {
+    let tid = vogelleiche_platform.collections.TypeId.of_name(STATE_TRACE_NAME)
+    let cid = match world.components.resource_id(tid) {
+        .Some(id) => id
+        .None => return
+    }
+    let bytes = match world.get_resource(cid) {
+        .Some(b) => b
+        .None => return
+    }
+    let count = bytes[0].to_u64()
+    if count + 1 < 64 {
+        bytes[count + 1] = tag
+        bytes[0] = (count + 1).to_u8()
+    }
+    let _ = try world.insert_resource(cid, bytes.view_of())
+}
+
+priv fn read_trace(world: vogelleiche_ecs.world.World) -> Vec<u8> {
+    let tid = vogelleiche_platform.collections.TypeId.of_name(STATE_TRACE_NAME)
+    let cid = match world.components.resource_id(tid) {
+        .Some(id) => id
+        .None => return []
+    }
+    let bytes = match world.get_resource(cid) {
+        .Some(b) => b
+        .None => return []
+    }
+    let count = bytes[0].to_u64()
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(bytes[i + 1])
+    }
+    out
+}
+
+priv fn on_enter_menu(mut w: vogelleiche_ecs.world.World) { record(mut w, 1) }
+priv fn on_exit_menu(mut w: vogelleiche_ecs.world.World) { record(mut w, 2) }
+priv fn on_trans_menu_playing(mut w: vogelleiche_ecs.world.World) { record(mut w, 3) }
+priv fn on_enter_playing(mut w: vogelleiche_ecs.world.World) { record(mut w, 4) }
+priv fn on_enter_running(mut w: vogelleiche_ecs.world.World) { record(mut w, 20) }
+priv fn on_exit_running(mut w: vogelleiche_ecs.world.World) { record(mut w, 21) }
+priv fn on_enter_frozen(mut w: vogelleiche_ecs.world.World) { record(mut w, 22) }
+priv fn on_exit_frozen(mut w: vogelleiche_ecs.world.World) { record(mut w, 23) }
+priv fn on_enter_exploring(mut w: vogelleiche_ecs.world.World) { record(mut w, 30) }
+priv fn on_exit_exploring(mut w: vogelleiche_ecs.world.World) { record(mut w, 31) }
+priv fn on_enter_combat(mut w: vogelleiche_ecs.world.World) { record(mut w, 32) }
+priv fn on_exit_combat(mut w: vogelleiche_ecs.world.World) { record(mut w, 33) }
+priv fn sys_only_when_playing(mut w: vogelleiche_ecs.world.World) { record(mut w, 77) }
+
+priv fn cond_in_playing(w: vogelleiche_ecs.world.World) -> bool {
+    in_state_tag(w, "GameState", 2)
+}
+
+test "state resources and NextState transitions" {
+    let st = State.new(GameState.Menu)
+    assert(st.get() == .Menu)
+    assert(st.eq_value(.Menu))
+    assert(!st.eq_value(.Playing))
+
+    let next = NextState.default<GameState>()
+    assert(!next.is_pending())
+    next.set(.Playing)
+    assert(next.is_pending())
+    assert(next == .Pending(.Playing))
+    next.set_if_neq(.Paused)
+    assert(next == .PendingIfNeq(.Paused))
+    next.reset()
+    assert(!next.is_pending())
+    assert(next == .Unchanged)
+
+    let steps = StateTransitionSteps.ordered()
+    assert(steps.len() == 4)
+    assert(steps[0] == .DependentTransitions)
+    assert(steps[1] == .ExitSchedules)
+    assert(steps[2] == .TransitionSchedules)
+    assert(steps[3] == .EnterSchedules)
+}
+
+test "state machine OnExit -> OnTransition -> OnEnter ordering and no-op set_if_neq" {
+    let app = vogelleiche_app.App.new()
+    init_trace(mut app.main.world)
+
+    let sm = init_state(mut app, "GameState", GameState.Menu, game_state_name)
+    let _ = add_on_enter(mut app, sm, .Menu, "enter_menu", on_enter_menu)
+    let _ = add_on_exit(mut app, sm, .Menu, "exit_menu", on_exit_menu)
+    let _ = add_on_transition(mut app, sm, .Menu, .Playing, "trans_m_p", on_trans_menu_playing)
+    let _ = add_on_enter(mut app, sm, .Playing, "enter_playing", on_enter_playing)
+
+    // Initial transition runs OnEnter(Menu).
+    let ev0 = try { apply_state_transition(mut app, mut sm)? } catch { _ => return assert(false) }
+    assert(ev0.is_some())
+    assert(in_state(sm, .Menu))
+    assert(sm.previous_state().is_none())
+
+    // No-op set_if_neq to current state must not run schedules or emit an event.
+    sm.set_next_if_neq(.Menu)
+    let ev_noop = try { apply_state_transition(mut app, mut sm)? } catch { _ => return assert(false) }
+    assert(ev_noop.is_none())
+
+    // Transition Menu -> Playing: OnExit(Menu) [2] -> OnTransition [3] -> OnEnter(Playing) [4].
+    sm.set_next(.Playing)
+    let ev1 = try { apply_state_transition(mut app, mut sm)? } catch { _ => return assert(false) }
+    match ev1 {
+        .Some(e) => {
+            assert(e.exited == .Some(.Menu))
+            assert(e.entered == .Some(.Playing))
+            assert(!e.is_same_state())
+        }
+        .None => assert(false)
+    }
+    assert(in_state(sm, .Playing))
+    assert(sm.previous_state() == .Some(.Menu))
+
+    let log = read_trace(app.main.world)
+    assert(log.len() == 4)
+    assert(log[0] == 1)
+    assert(log[1] == 2)
+    assert(log[2] == 3)
+    assert(log[3] == 4)
+}
+
+test "DespawnOnExit and DespawnOnEnter clean up matching entities only" {
+    let app = vogelleiche_app.App.new()
+    let sm = try {
+        insert_state(mut app, "GameState", GameState.Menu, game_state_name)?
+    } catch { _ => return assert(false) }
+
+    let menu_ui = sm.spawn_despawn_on_exit(mut app.main.world, .Menu)
+    let persistent_other = sm.spawn_despawn_on_exit(mut app.main.world, .Playing)
+    let splash = sm.spawn_despawn_on_enter(mut app.main.world, .Playing)
+
+    assert(app.main.world.contains_entity(menu_ui))
+    assert(app.main.world.contains_entity(persistent_other))
+    assert(app.main.world.contains_entity(splash))
+
+    // Transition Menu -> Playing: despawns menu_ui (OnExit Menu) and splash (OnEnter Playing),
+    // but preserves persistent_other (OnExit Playing).
+    sm.set_next(.Playing)
+    let _ = try { apply_state_transition(mut app, mut sm)? } catch { _ => return assert(false) }
+
+    assert(!app.main.world.contains_entity(menu_ui))
+    assert(!app.main.world.contains_entity(splash))
+    assert(app.main.world.contains_entity(persistent_other))
+
+    // Transition Playing -> GameOver: now despawns persistent_other.
+    sm.set_next(.GameOver)
+    let _ = try { apply_state_transition(mut app, mut sm)? } catch { _ => return assert(false) }
+    assert(!app.main.world.contains_entity(persistent_other))
+}
+
+test "ComputedStateMachine tracks parent transitions and exits to None" {
+    let app = vogelleiche_app.App.new()
+    init_trace(mut app.main.world)
+
+    let game = try {
+        insert_state(mut app, "GameState", GameState.Menu, game_state_name)?
+    } catch { _ => return assert(false) }
+    let computed = ComputedStateMachine.new("ActivePlay", compute_active_play, active_play_name)
+
+    let _ = add_on_enter(mut app, computed.machine, .Running, "enter_run", on_enter_running)
+    let _ = add_on_exit(mut app, computed.machine, .Running, "exit_run", on_exit_running)
+    let _ = add_on_enter(mut app, computed.machine, .Frozen, "enter_frz", on_enter_frozen)
+    let _ = add_on_exit(mut app, computed.machine, .Frozen, "exit_frz", on_exit_frozen)
+
+    // In Menu -> ActivePlay is None.
+    let ev0 = try { computed.sync(game.current_state(), mut app)? } catch { _ => return assert(false) }
+    assert(ev0.is_none())
+    assert(!state_exists(computed.machine))
+
+    // Menu -> Playing -> ActivePlay becomes Some(Running).
+    game.set_next(.Playing)
+    let _ = try { game.apply_transition(mut app)? } catch { _ => return assert(false) }
+    let ev1 = try { computed.sync(game.current_state(), mut app)? } catch { _ => return assert(false) }
+    assert(ev1.is_some())
+    assert(in_state(computed.machine, .Running))
+
+    // Playing -> Paused -> ActivePlay transitions Running -> Frozen.
+    game.set_next(.Paused)
+    let _ = try { game.apply_transition(mut app)? } catch { _ => return assert(false) }
+    let ev2 = try { computed.sync(game.current_state(), mut app)? } catch { _ => return assert(false) }
+    assert(ev2.is_some())
+    assert(in_state(computed.machine, .Frozen))
+
+    // Paused -> GameOver -> ActivePlay exits to None.
+    game.set_next(.GameOver)
+    let _ = try { game.apply_transition(mut app)? } catch { _ => return assert(false) }
+    let ev3 = try { computed.sync(game.current_state(), mut app)? } catch { _ => return assert(false) }
+    assert(ev3.is_some())
+    assert(!state_exists(computed.machine))
+
+    let log = read_trace(app.main.world)
+    // Enter Running (20), Exit Running (21), Enter Frozen (22), Exit Frozen (23)
+    assert(log.len() == 4)
+    assert(log[0] == 20)
+    assert(log[1] == 21)
+    assert(log[2] == 22)
+    assert(log[3] == 23)
+}
+
+test "SubStateMachine activates, transitions while active, and cleans up on parent exit" {
+    let app = vogelleiche_app.App.new()
+    init_trace(mut app.main.world)
+
+    let game = try {
+        insert_state(mut app, "GameState", GameState.Menu, game_state_name)?
+    } catch { _ => return assert(false) }
+    let sub = SubStateMachine.new("PlaySub", play_sub_exists, play_sub_default, play_sub_name)
+    let _ = add_on_enter(mut app, sub.machine, .Exploring, "enter_exp", on_enter_exploring)
+    let _ = add_on_exit(mut app, sub.machine, .Exploring, "exit_exp", on_exit_exploring)
+    let _ = add_on_enter(mut app, sub.machine, .Combat, "enter_cmb", on_enter_combat)
+    let _ = add_on_exit(mut app, sub.machine, .Combat, "exit_cmb", on_exit_combat)
+
+    // Menu: sub-state does not exist.
+    let _ = try { sub.sync(game.current_state(), mut app)? } catch { _ => return assert(false) }
+    assert(!state_exists(sub.machine))
+
+    // Playing: sub-state enters default Exploring.
+    game.set_next(.Playing)
+    let _ = try { game.apply_transition(mut app)? } catch { _ => return assert(false) }
+    let _ = try { sub.sync(game.current_state(), mut app)? } catch { _ => return assert(false) }
+    assert(in_state(sub.machine, .Exploring))
+
+    // Transition sub-state Exploring -> Combat while still Playing.
+    sub.machine.set_next(.Combat)
+    let _ = try { sub.sync(game.current_state(), mut app)? } catch { _ => return assert(false) }
+    assert(in_state(sub.machine, .Combat))
+
+    // Leave Playing -> GameOver: sub-state exits Combat to None.
+    game.set_next(.GameOver)
+    let _ = try { game.apply_transition(mut app)? } catch { _ => return assert(false) }
+    let _ = try { sub.sync(game.current_state(), mut app)? } catch { _ => return assert(false) }
+    assert(!state_exists(sub.machine))
+
+    let log = read_trace(app.main.world)
+    assert(log.len() == 4)
+    assert(log[0] == 30)
+    assert(log[1] == 31)
+    assert(log[2] == 32)
+    assert(log[3] == 33)
+}
+
+test "in_state_tag run_if condition gates Update systems on App" {
+    let app = vogelleiche_app.App.new()
+    init_trace(mut app.main.world)
+
+    let sm = init_state(mut app, "GameState", GameState.Menu, game_state_name)
+        .with_tag_fn(game_state_tag)
+
+    let _ = app.add_system(vogelleiche_app.Update.label(), "play_only", sys_only_when_playing)
+    app.set_run_condition(vogelleiche_app.Update.label(), "play_only", cond_in_playing)
+
+    // Initial state is Menu: play_only must NOT run.
+    let _ = try { sm.apply_transition(mut app)? } catch { _ => return assert(false) }
+    try { app.update()? } catch { _ => return assert(false) }
+    assert(read_trace(app.main.world).is_empty())
+
+    // Transition to Playing: play_only MUST run on Update.
+    sm.set_next(.Playing)
+    let _ = try { sm.apply_transition(mut app)? } catch { _ => return assert(false) }
+    try { app.update()? } catch { _ => return assert(false) }
+    let log = read_trace(app.main.world)
+    assert(log.len() == 1)
+    assert(log[0] == 77)
+}

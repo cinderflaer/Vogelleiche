@@ -1,0 +1,395 @@
+namespace vogelleiche_state
+
+/// Finite state machine managing `State<S>`, `PreviousState<S>`, `NextState<S>`,
+/// `StateTransitionEvent<S>`, scoped entity despawns (`DespawnOnExit`/`DespawnOnEnter`),
+/// and deterministic schedule execution (`OnExit` -> `OnTransition` -> `OnEnter`).
+pub struct StateMachine<S> {
+    pub machine_name: str
+    pub current: Option<State<S>>
+    pub previous: Option<PreviousState<S>>
+    pub next: NextState<S>
+    pub events: vogelleiche_ecs.event.Events<StateTransitionEvent<S>>
+    pub initialized: bool
+    priv despawn_on_exit: Vec<ScopedEntity<S>>
+    priv despawn_on_enter: Vec<ScopedEntity<S>>
+    priv name_fn: fn(S) -> str
+    priv tag_fn: Option<fn(S) -> u64>
+}
+
+/// Creates a `StateMachine<S>` initialized with `initial` (pending its first `OnEnter` run).
+pub fn StateMachine.new<S>(
+    machine_name: str,
+    move initial: S,
+    name_fn: fn(S) -> str,
+) -> StateMachine<S> {
+    StateMachine {
+        machine_name: machine_name.clone()
+        current: .Some(State.new(move initial))
+        previous: .None
+        next: .Unchanged
+        events: vogelleiche_ecs.event.Events.new()
+        initialized: false
+        despawn_on_exit: []
+        despawn_on_enter: []
+        name_fn
+        tag_fn: .None
+    }
+}
+
+/// Creates an empty `StateMachine<S>` with `current = .None` (for `ComputedStates`/`SubStates`).
+pub fn StateMachine.empty<S>(
+    machine_name: str,
+    name_fn: fn(S) -> str,
+) -> StateMachine<S> {
+    StateMachine {
+        machine_name: machine_name.clone()
+        current: .None
+        previous: .None
+        next: .Unchanged
+        events: vogelleiche_ecs.event.Events.new()
+        initialized: true
+        despawn_on_exit: []
+        despawn_on_enter: []
+        name_fn
+        tag_fn: .None
+    }
+}
+
+/// Attaches a `tag_fn` that mirrors the active state's numeric tag into `World` for `in_state_tag`.
+pub fn StateMachine.with_tag_fn<S>(
+    move sm: StateMachine<S>,
+    tag_fn: fn(S) -> u64,
+) -> StateMachine<S> {
+    let m = sm
+    m.tag_fn = .Some(tag_fn)
+    m
+}
+
+/// Returns the current state value, if any.
+pub fn StateMachine.current_state<S: std.Clone>(sm: StateMachine<S>) -> Option<S> {
+    match sm.current {
+        .Some(st) => .Some(st.get())
+        .None => .None
+    }
+}
+
+/// Returns the previous state value, if any.
+pub fn StateMachine.previous_state<S: std.Clone>(sm: StateMachine<S>) -> Option<S> {
+    match sm.previous {
+        .Some(st) => .Some(st.get())
+        .None => .None
+    }
+}
+
+/// Queues a transition to `state` (always triggers schedules, even on same-state transition).
+pub fn StateMachine.set_next<S>(mut sm: StateMachine<S>, move state: S) {
+    sm.next.set(move state)
+}
+
+/// Queues a transition to `state` only if it differs from the current state.
+pub fn StateMachine.set_next_if_neq<S>(mut sm: StateMachine<S>, move state: S) {
+    sm.next.set_if_neq(move state)
+}
+
+/// Clears any pending transition.
+pub fn StateMachine.reset_next<S>(mut sm: StateMachine<S>) {
+    sm.next.reset()
+}
+
+/// Returns the `ScheduleLabel` for `OnEnter(state)` on this state machine.
+pub fn StateMachine.on_enter_schedule<S>(
+    sm: StateMachine<S>,
+    state: S,
+) -> vogelleiche_ecs.schedule.ScheduleLabel {
+    let f = sm.name_fn
+    on_enter_label(sm.machine_name, f(state))
+}
+
+/// Returns the `ScheduleLabel` for `OnExit(state)` on this state machine.
+pub fn StateMachine.on_exit_schedule<S>(
+    sm: StateMachine<S>,
+    state: S,
+) -> vogelleiche_ecs.schedule.ScheduleLabel {
+    let f = sm.name_fn
+    on_exit_label(sm.machine_name, f(state))
+}
+
+/// Returns the `ScheduleLabel` for `OnTransition { exited, entered }` on this state machine.
+pub fn StateMachine.on_transition_schedule<S>(
+    sm: StateMachine<S>,
+    exited: S,
+    entered: S,
+) -> vogelleiche_ecs.schedule.ScheduleLabel {
+    let f = sm.name_fn
+    on_transition_label(sm.machine_name, f(exited), f(entered))
+}
+
+/// Tracks `entity` to be despawned when exiting `state`.
+pub fn StateMachine.track_despawn_on_exit<S>(
+    mut sm: StateMachine<S>,
+    entity: vogelleiche_ecs.entity.Entity,
+    move state: S,
+) {
+    sm.despawn_on_exit.push(ScopedEntity { entity, state: move state })
+}
+
+/// Tracks `entity` to be despawned when entering `state`.
+pub fn StateMachine.track_despawn_on_enter<S>(
+    mut sm: StateMachine<S>,
+    entity: vogelleiche_ecs.entity.Entity,
+    move state: S,
+) {
+    sm.despawn_on_enter.push(ScopedEntity { entity, state: move state })
+}
+
+/// Spawns an empty entity in `world` and registers it with `DespawnOnExit(state)`.
+pub fn StateMachine.spawn_despawn_on_exit<S>(
+    mut sm: StateMachine<S>,
+    mut world: vogelleiche_ecs.world.World,
+    move state: S,
+) -> vogelleiche_ecs.entity.Entity {
+    let e = world.spawn_empty()
+    sm.track_despawn_on_exit(e, move state)
+    e
+}
+
+/// Spawns an empty entity in `world` and registers it with `DespawnOnEnter(state)`.
+pub fn StateMachine.spawn_despawn_on_enter<S>(
+    mut sm: StateMachine<S>,
+    mut world: vogelleiche_ecs.world.World,
+    move state: S,
+) -> vogelleiche_ecs.entity.Entity {
+    let e = world.spawn_empty()
+    sm.track_despawn_on_enter(e, move state)
+    e
+}
+
+priv fn despawn_matching_entities<S: std.Eq + std.Clone>(
+    mut list: Vec<ScopedEntity<S>>,
+    target: S,
+    mut world: vogelleiche_ecs.world.World,
+) -> u64 {
+    let kept: Vec<ScopedEntity<S>> = []
+    let despawned: u64 = 0
+    for i in 0..list.len() {
+        if list[i].state == target {
+            if world.despawn(list[i].entity) {
+                despawned += 1
+            }
+        } else {
+            kept.push(ScopedEntity {
+                entity: list[i].entity
+                state: list[i].state.clone()
+            })
+        }
+    }
+    list = move kept
+    despawned
+}
+
+priv fn sync_tag_to_world<S>(
+    sm: StateMachine<S>,
+    mut world: vogelleiche_ecs.world.World,
+) {
+    if sm.tag_fn is .Some(tf) {
+        match sm.current {
+            .Some(st) => write_state_tag(mut world, sm.machine_name, tf(st.value))
+            .None => clear_state_tag(mut world, sm.machine_name)
+        }
+    }
+}
+
+/// Executes a pending state transition (or initial `OnEnter` on first run) on `app`:
+/// 1. `ExitSchedules`: despawns `DespawnOnExit(exited)` entities & runs `OnExit(exited)`.
+/// 2. `TransitionSchedules`: runs `OnTransition(exited, entered)`.
+/// 3. `EnterSchedules`: despawns `DespawnOnEnter(entered)` entities & runs `OnEnter(entered)`.
+///
+/// Returns `.Some(event)` if a transition occurred, or `.None` if unchanged / no-op `PendingIfNeq`.
+pub fn StateMachine.apply_transition<S: std.Eq + std.Clone + std.Storable>(
+    mut sm: StateMachine<S>,
+    mut app: vogelleiche_app.App,
+) -> Option<StateTransitionEvent<S>> fails { vogelleiche_ecs.schedule.ScheduleBuildError } {
+    // Initial entry: fire OnEnter for the starting state once.
+    if !sm.initialized {
+        sm.initialized = true
+        if sm.current is .Some(init_st) {
+            let entered = init_st.get()
+            sync_tag_to_world(sm, mut app.main.world)
+            let ev = StateTransitionEvent.new(.None, .Some(entered.clone()))
+            let _ = sm.events.send(StateTransitionEvent.new(.None, .Some(entered.clone())))
+            let _ = despawn_matching_entities(mut sm.despawn_on_enter, entered.clone(), mut app.main.world)
+            let enter_lbl = sm.on_enter_schedule(entered)
+            let _ = app.run_schedule(enter_lbl)?
+            return .Some(move ev)
+        }
+    }
+
+    let pending = std.mem.replace(mut sm.next, .Unchanged)
+    let (target, allow_same) = match pending {
+        .Unchanged => return .None
+        .Pending(t) => (move t, true)
+        .PendingIfNeq(t) => {
+            if sm.current is .Some(cur) {
+                if cur.value == t {
+                    return .None
+                }
+            }
+            (move t, false)
+        }
+    }
+
+    let old_opt = sm.current_state()
+    let same_state = match old_opt {
+        .Some(old_val) => old_val == target
+        .None => false
+    }
+
+    if old_opt is .Some(prev_val) {
+        sm.previous = .Some(PreviousState.new(prev_val.clone()))
+    }
+    sm.current = .Some(State.new(target.clone()))
+    sync_tag_to_world(sm, mut app.main.world)
+
+    let ev_exited: Option<S> = match old_opt {
+        .Some(v) => .Some(v.clone())
+        .None => .None
+    }
+    let ev = StateTransitionEvent.with_same_state(
+        move ev_exited,
+        .Some(target.clone()),
+        allow_same,
+    )
+    let ev_copy_exited: Option<S> = match old_opt {
+        .Some(v) => .Some(v.clone())
+        .None => .None
+    }
+    let _ = sm.events.send(StateTransitionEvent.with_same_state(
+        move ev_copy_exited,
+        .Some(target.clone()),
+        allow_same,
+    ))
+
+    let run_exit_enter = allow_same || !same_state
+
+    // 1. ExitSchedules: DespawnOnExit + OnExit
+    if old_opt is .Some(exited) {
+        if run_exit_enter {
+            let _ = despawn_matching_entities(mut sm.despawn_on_exit, exited.clone(), mut app.main.world)
+            let exit_lbl = sm.on_exit_schedule(exited.clone())
+            let _ = app.run_schedule(exit_lbl)?
+        }
+        // 2. TransitionSchedules: OnTransition
+        let trans_lbl = sm.on_transition_schedule(exited, target.clone())
+        let _ = app.run_schedule(trans_lbl)?
+    }
+
+    // 3. EnterSchedules: DespawnOnEnter + OnEnter
+    if run_exit_enter {
+        let _ = despawn_matching_entities(mut sm.despawn_on_enter, target.clone(), mut app.main.world)
+        let enter_lbl = sm.on_enter_schedule(target)
+        let _ = app.run_schedule(enter_lbl)?
+    }
+
+    .Some(move ev)
+}
+
+/// Transitions this state machine to `.None` (exiting any active state, running `OnExit` and
+/// `DespawnOnExit`, and clearing the world state tag). Used by `ComputedStates` and `SubStates`.
+pub fn StateMachine.transition_to_none<S: std.Eq + std.Clone + std.Storable>(
+    mut sm: StateMachine<S>,
+    mut app: vogelleiche_app.App,
+) -> Option<StateTransitionEvent<S>> fails { vogelleiche_ecs.schedule.ScheduleBuildError } {
+    sm.next = .Unchanged
+    let old_val = match sm.current_state() {
+        .Some(v) => v
+        .None => return .None
+    }
+    sm.previous = .Some(PreviousState.new(old_val.clone()))
+    sm.current = .None
+    sync_tag_to_world(sm, mut app.main.world)
+
+    let ev = StateTransitionEvent.new(.Some(old_val.clone()), .None)
+    let _ = sm.events.send(StateTransitionEvent.new(.Some(old_val.clone()), .None))
+
+    let _ = despawn_matching_entities(mut sm.despawn_on_exit, old_val.clone(), mut app.main.world)
+    let exit_lbl = sm.on_exit_schedule(old_val)
+    let _ = app.run_schedule(exit_lbl)?
+    .Some(move ev)
+}
+
+/// Derived state machine implementing `ComputedStates` semantics: its value is purely computed
+/// from an upstream `Source` state via `compute_fn`.
+pub struct ComputedStateMachine<Source, Derived> {
+    pub machine: StateMachine<Derived>
+    priv compute_fn: fn(move Option<Source>) -> Option<Derived>
+}
+
+/// Creates a new `ComputedStateMachine<Source, Derived>`.
+pub fn ComputedStateMachine.new<Source, Derived>(
+    machine_name: str,
+    compute_fn: fn(move Option<Source>) -> Option<Derived>,
+    name_fn: fn(Derived) -> str,
+) -> ComputedStateMachine<Source, Derived> {
+    ComputedStateMachine {
+        machine: StateMachine.empty(machine_name, name_fn)
+        compute_fn
+    }
+}
+
+/// Recomputes the derived state from `source` and executes any resulting transition on `app`.
+pub fn ComputedStateMachine.sync<Source, Derived: std.Eq + std.Clone + std.Storable>(
+    mut csm: ComputedStateMachine<Source, Derived>,
+    move source: Option<Source>,
+    mut app: vogelleiche_app.App,
+) -> Option<StateTransitionEvent<Derived>> fails { vogelleiche_ecs.schedule.ScheduleBuildError } {
+    let f = csm.compute_fn
+    let desired = f(move source)
+    match desired {
+        .Some(target) => {
+            csm.machine.set_next_if_neq(move target)
+            csm.machine.apply_transition(mut app)?
+        }
+        .None => csm.machine.transition_to_none(mut app)?
+    }
+}
+
+/// Sub-state machine implementing `SubStates` semantics: exists only when `should_exist(source)`
+/// returns `true`, enters `default_fn()` when activated, exits when deactivated, and allows free
+/// transitions via `ssm.machine.set_next(...)` while active.
+pub struct SubStateMachine<Source, Sub> {
+    pub machine: StateMachine<Sub>
+    priv should_exist: fn(Option<Source>) -> bool
+    priv default_fn: fn() -> Sub
+}
+
+/// Creates a new `SubStateMachine<Source, Sub>`.
+pub fn SubStateMachine.new<Source, Sub>(
+    machine_name: str,
+    should_exist: fn(Option<Source>) -> bool,
+    default_fn: fn() -> Sub,
+    name_fn: fn(Sub) -> str,
+) -> SubStateMachine<Source, Sub> {
+    SubStateMachine {
+        machine: StateMachine.empty(machine_name, name_fn)
+        should_exist
+        default_fn
+    }
+}
+
+/// Synchronizes sub-state existence against `source` and applies any pending sub-state transition.
+pub fn SubStateMachine.sync<Source, Sub: std.Eq + std.Clone + std.Storable>(
+    mut ssm: SubStateMachine<Source, Sub>,
+    source: Option<Source>,
+    mut app: vogelleiche_app.App,
+) -> Option<StateTransitionEvent<Sub>> fails { vogelleiche_ecs.schedule.ScheduleBuildError } {
+    let pred = ssm.should_exist
+    if pred(source) {
+        if ssm.machine.current.is_none() {
+            let mk = ssm.default_fn
+            ssm.machine.set_next(mk())
+        }
+        ssm.machine.apply_transition(mut app)?
+    } else {
+        ssm.machine.transition_to_none(mut app)?
+    }
+}
