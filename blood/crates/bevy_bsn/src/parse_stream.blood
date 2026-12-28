@@ -1,0 +1,170 @@
+namespace bevy_bsn
+
+/// A `Token` coupled with the `OwnedSpan` that produced it.
+@derive(Eq)
+pub struct OwnedSpannedToken {
+    /// A `Token`.
+    pub token: Token
+    /// The `OwnedSpan` that produced the `Token`.
+    pub span: OwnedSpan
+}
+
+/// Converts a `SpannedToken` into an `OwnedSpannedToken`.
+pub fn SpannedToken.to_owned(st: SpannedToken) -> OwnedSpannedToken {
+    OwnedSpannedToken {
+        token: st.token.clone()
+        span: st.span.to_owned()
+    }
+}
+
+/// An error that occurs while parsing BSN.
+@derive(Eq)
+pub enum ParseError {
+    /// A lex error.
+    LexError(LexError)
+    /// Occurs when an unexpected token is encountered.
+    UnexpectedToken(OwnedSpannedToken)
+    /// Occurs when the end of input was reached unexpectedly.
+    EndOfInput
+    /// An error that occurred for a given spanned token.
+    SpannedMessage {
+        /// The message providing user-facing context for the error.
+        message: str
+        /// The spanned token that produced the error.
+        token: OwnedSpannedToken
+    }
+    /// A span-less error occurred.
+    Message(str)
+}
+
+/// Formats a `ParseError` into a human-readable string.
+pub fn ParseError.format(e: ParseError) -> str {
+    match e {
+        ParseError.LexError(LexError.UnexpectedChar { ch }) => "Unexpected character: $ch"
+        ParseError.UnexpectedToken(tok) => tok.span.as_span().message("Unexpected token")
+        ParseError.EndOfInput => "Unexpected end of input."
+        ParseError.SpannedMessage { message, token } => token.span.as_span().message(message)
+        ParseError.Message(msg) => msg.clone()
+    }
+}
+
+/// A peek-able stream of tokens to be parsed.
+pub struct ParseStream {
+    priv span: Span
+    priv peeked: Option<SpannedToken>
+    priv peek_err: Option<LexError>
+}
+
+/// Creates a `ParseStream` from a `Span`.
+pub fn ParseStream.from_span(move span: Span) -> ParseStream {
+    ParseStream {
+        span
+        peeked: .None
+        peek_err: .None
+    }
+}
+
+/// Creates a `ParseStream` directly from a source string.
+pub fn ParseStream.from_str(source: str) -> ParseStream {
+    ParseStream.from_span(Span.from_str(source))
+}
+
+/// Peeks the next token without advancing the stream.
+/// Returns `.Some` if a valid token is present, otherwise `.None`.
+pub fn ParseStream.peek_token(mut ps: ParseStream) -> Option<SpannedToken> {
+    if ps.peeked is .Some(tok) {
+        return .Some(tok.clone())
+    }
+    if ps.peek_err.is_some() {
+        return .None
+    }
+    let next_res = try ps.span.next_token()
+    match next_res {
+        .Ok(.Some(tok)) => {
+            ps.peeked = .Some(tok.clone())
+            .Some(tok)
+        }
+        .Ok(.None) => .None
+        .Err(err) => {
+            ps.peek_err = .Some(err)
+            .None
+        }
+    }
+}
+
+/// Retrieves the next `SpannedToken` in the parse stream, advancing the stream forward.
+pub fn ParseStream.next_token(mut ps: ParseStream) -> Option<SpannedToken> fails { LexError } {
+    if ps.peeked is .Some(tok) {
+        let out = tok.clone()
+        ps.peeked = .None
+        return .Some(out)
+    }
+    if ps.peek_err is .Some(err) {
+        ps.peek_err = .None
+        fail err
+    }
+    ps.span.next_token()?
+}
+
+/// Retrieves the next `SpannedToken`, wrapping any `LexError` as `ParseError.LexError`.
+pub fn ParseStream.next_token_parse(mut ps: ParseStream) -> Option<SpannedToken> fails { ParseError } {
+    let res = try ps.next_token()
+    match res {
+        .Ok(opt) => opt
+        .Err(err) => fail ParseError.LexError(err)
+    }
+}
+
+/// Returns `true` if the parse stream has no more tokens.
+pub fn ParseStream.is_empty(mut ps: ParseStream) -> bool {
+    ps.peek_token().is_none()
+}
+
+/// Returns `true` if the parse stream is empty or `]`, `)`, or `}` is next.
+pub fn ParseStream.is_empty_or_closing_delimiter(mut ps: ParseStream) -> bool {
+    let .Some(tok) = ps.peek_token() else {
+        return true
+    }
+    match tok.token {
+        Token.RBracket => true
+        Token.RParen => true
+        Token.RBrace => true
+        _ => false
+    }
+}
+
+/// Returns a `ParseError` with the given `message`. If there is a next token in the stream,
+/// its `Span` will be attached.
+pub fn ParseStream.error(mut ps: ParseStream, message: str) -> ParseError {
+    match ps.peek_token() {
+        .Some(tok) => ParseError.SpannedMessage {
+            message: message.clone()
+            token: tok.to_owned()
+        }
+        .None => ParseError.Message(message.clone())
+    }
+}
+
+/// Parses a value contained within brackets `[ ... ]`.
+pub fn ParseStream.bracketed<T>(mut ps: ParseStream, inner: (mut ParseStream) -> T fails E) -> T fails { ParseError, E } {
+    let _ = LBracket.parse(mut ps)?
+    let p = inner(mut ps)?
+    let _ = RBracket.parse(mut ps)?
+    p
+}
+
+/// Parses a value contained within parentheses `( ... )`.
+pub fn ParseStream.parenthesized<T>(mut ps: ParseStream, inner: (mut ParseStream) -> T fails E) -> T fails { ParseError, E } {
+    let _ = LParen.parse(mut ps)?
+    let p = inner(mut ps)?
+    let _ = RParen.parse(mut ps)?
+    p
+}
+
+/// Parses a value contained within braces `{ ... }`.
+pub fn ParseStream.braced<T>(mut ps: ParseStream, inner: (mut ParseStream) -> T fails E) -> T fails { ParseError, E } {
+    let _ = LBrace.parse(mut ps)?
+    let p = inner(mut ps)?
+    let _ = RBrace.parse(mut ps)?
+    p
+}
