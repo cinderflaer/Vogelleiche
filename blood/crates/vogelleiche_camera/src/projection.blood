@@ -1,0 +1,536 @@
+namespace vogelleiche_camera
+
+/// Creates a right-handed infinite reverse-Z perspective projection matrix.
+///
+/// Maps view-space `z = -z_near` to NDC `z = 1.0` and `z = -infinity` to NDC `z = 0.0`.
+pub fn perspective_infinite_reverse(
+    fov_y_radians: f32,
+    aspect_ratio: f32,
+    z_near: f32,
+) -> vogelleiche_math.Mat4 {
+    let (sin_fov, cos_fov) = vogelleiche_math.sin_cos(0.5 * fov_y_radians)
+    let h = cos_fov / sin_fov
+    let w = h / aspect_ratio
+    vogelleiche_math.Mat4.from_cols(
+        vogelleiche_math.Vec4.new(w, 0.0, 0.0, 0.0)
+        vogelleiche_math.Vec4.new(0.0, h, 0.0, 0.0)
+        vogelleiche_math.Vec4.new(0.0, 0.0, 0.0, -1.0)
+        vogelleiche_math.Vec4.new(0.0, 0.0, z_near, 0.0)
+    )
+}
+
+/// Describes a type that can generate a projection matrix and compute a camera `Frustum`.
+pub trait CameraProjection {
+    fn get_clip_from_view(p: Self) -> vogelleiche_math.Mat4
+    fn get_clip_from_view_for_sub(p: Self, sub_view: SubCameraView) -> vogelleiche_math.Mat4
+    fn update(mut p: Self, width: f32, height: f32)
+    fn far(p: Self) -> f32
+    fn get_frustum_corners(p: Self, z_near: f32, z_far: f32) -> [vogelleiche_math.Vec3; 8]
+}
+
+/// Computes a camera `Frustum` from a projection matrix, far plane distance, and `GlobalTransform`.
+pub fn compute_frustum_from_matrix(
+    clip_from_view: vogelleiche_math.Mat4,
+    far: f32,
+    camera_transform: vogelleiche_transform.GlobalTransform,
+) -> Frustum {
+    let view_from_world = camera_transform.affine().inverse().to_mat4()
+    let clip_from_world = clip_from_view.mul_mat4(view_from_world)
+    Frustum.from_clip_from_world_custom_far(
+        clip_from_world,
+        camera_transform.translation(),
+        camera_transform.back().as_vec3(),
+        far,
+    )
+}
+
+/// Scaling mode for `OrthographicProjection`.
+@derive(Copy, Eq)
+pub enum ScalingMode {
+    /// Match the viewport size 1:1 (scaled by `OrthographicProjection.scale`).
+    WindowSize
+    /// Manually specify the projection width and height in world units.
+    Fixed {
+        width: f32
+        height: f32
+    }
+    /// Keep aspect ratio while neither axis shrinks below the given minimum.
+    AutoMin {
+        min_width: f32
+        min_height: f32
+    }
+    /// Keep aspect ratio while neither axis grows above the given maximum.
+    AutoMax {
+        max_width: f32
+        max_height: f32
+    }
+    /// Keep projection height constant and adjust width for aspect ratio.
+    FixedVertical {
+        viewport_height: f32
+    }
+    /// Keep projection width constant and adjust height for aspect ratio.
+    FixedHorizontal {
+        viewport_width: f32
+    }
+}
+
+impl Default for ScalingMode {
+    fn default() -> ScalingMode {
+        .WindowSize
+    }
+}
+
+/// A 3D perspective camera projection with reverse-Z infinite far plane and optional oblique near clip plane.
+@derive(Copy, Eq)
+pub struct PerspectiveProjection {
+    /// Vertical field of view in radians (default `PI / 4.0`).
+    pub fov: f32
+    /// Aspect ratio (`width / height`, default `1.0`).
+    pub aspect_ratio: f32
+    /// Near clipping plane distance in world units (default `0.1`).
+    pub near: f32
+    /// Far clipping plane distance in world units used for frustum culling (default `1000.0`).
+    pub far: f32
+    /// Custom view-space near clipping plane `(nx, ny, nz, -(N · Q))` for portals/mirrors.
+    pub near_clip_plane: vogelleiche_math.Vec4
+}
+
+/// Returns the default `PerspectiveProjection`.
+pub fn PerspectiveProjection.default() -> PerspectiveProjection {
+    PerspectiveProjection {
+        fov: vogelleiche_math.FRAC_PI_4
+        aspect_ratio: 1.0
+        near: 0.1
+        far: 1000.0
+        near_clip_plane: vogelleiche_math.Vec4.new(0.0, 0.0, -1.0, -0.1)
+    }
+}
+
+impl Default for PerspectiveProjection {
+    fn default() -> PerspectiveProjection {
+        PerspectiveProjection.default()
+    }
+}
+
+priv fn adjust_perspective_matrix_for_clip_plane(
+    near_clip_plane: vogelleiche_math.Vec4,
+    matrix: vogelleiche_math.Mat4,
+) -> vogelleiche_math.Mat4 {
+    if near_clip_plane.x == 0.0
+        && near_clip_plane.y == 0.0
+        && near_clip_plane.z == -1.0
+    {
+        return matrix
+    }
+
+    // Lengyel 2005 oblique near clip plane adapted for reverse-Z (near = 1, far = 0).
+    let c = near_clip_plane
+    let q_prime = vogelleiche_math.Vec4.new(
+        vogelleiche_math.signum(c.x)
+        vogelleiche_math.signum(c.y)
+        0.0
+        1.0
+    )
+    let q = matrix.inverse().mul_vec4(q_prime)
+    let a = -q.z / c.dot(q)
+    let neg_z = vogelleiche_math.Vec4.new(0.0, 0.0, -1.0, 0.0)
+    let m3_prime = neg_z.sub(c.mul_scalar(a))
+
+    vogelleiche_math.Mat4.from_cols(
+        vogelleiche_math.Vec4.new(matrix.x_axis.x, matrix.x_axis.y, m3_prime.x, matrix.x_axis.w)
+        vogelleiche_math.Vec4.new(matrix.y_axis.x, matrix.y_axis.y, m3_prime.y, matrix.y_axis.w)
+        vogelleiche_math.Vec4.new(matrix.z_axis.x, matrix.z_axis.y, m3_prime.z, matrix.z_axis.w)
+        vogelleiche_math.Vec4.new(matrix.w_axis.x, matrix.w_axis.y, m3_prime.w, matrix.w_axis.w)
+    )
+}
+
+/// Computes the reverse-Z infinite perspective `clip_from_view` matrix.
+pub fn PerspectiveProjection.get_clip_from_view(p: PerspectiveProjection) -> vogelleiche_math.Mat4 {
+    let matrix = perspective_infinite_reverse(p.fov, p.aspect_ratio, p.near)
+    adjust_perspective_matrix_for_clip_plane(p.near_clip_plane, matrix)
+}
+
+/// Computes the reverse-Z perspective `clip_from_view` matrix for a `SubCameraView`.
+pub fn PerspectiveProjection.get_clip_from_view_for_sub(
+    p: PerspectiveProjection,
+    sub_view: SubCameraView,
+) -> vogelleiche_math.Mat4 {
+    let full_width = sub_view.full_size.x.to_f32()
+    let full_height = sub_view.full_size.y.to_f32()
+    let sub_width = sub_view.size.x.to_f32()
+    let sub_height = sub_view.size.y.to_f32()
+    let offset_x = sub_view.offset.x
+    // Y-axis increases from top to bottom in viewport coordinates.
+    let offset_y = full_height - (sub_view.offset.y + sub_height)
+
+    let full_aspect = full_width / full_height
+
+    let top = p.near * vogelleiche_math.tan(0.5 * p.fov)
+    let bottom = -top
+    let right = top * full_aspect
+    let left = -right
+
+    let width = right - left
+    let height = top - bottom
+
+    let left_prime = left + (width * offset_x) / full_width
+    let right_prime = left + (width * (offset_x + sub_width)) / full_width
+    let bottom_prime = bottom + (height * offset_y) / full_height
+    let top_prime = bottom + (height * (offset_y + sub_height)) / full_height
+
+    let x = (2.0 * p.near) / (right_prime - left_prime)
+    let y = (2.0 * p.near) / (top_prime - bottom_prime)
+    let a = (right_prime + left_prime) / (right_prime - left_prime)
+    let b = (top_prime + bottom_prime) / (top_prime - bottom_prime)
+
+    let matrix = vogelleiche_math.Mat4.from_cols(
+        vogelleiche_math.Vec4.new(x, 0.0, 0.0, 0.0)
+        vogelleiche_math.Vec4.new(0.0, y, 0.0, 0.0)
+        vogelleiche_math.Vec4.new(a, b, 0.0, -1.0)
+        vogelleiche_math.Vec4.new(0.0, 0.0, p.near, 0.0)
+    )
+    adjust_perspective_matrix_for_clip_plane(p.near_clip_plane, matrix)
+}
+
+/// Updates `aspect_ratio` from positive viewport dimensions `(width, height)`.
+pub fn PerspectiveProjection.update(mut p: PerspectiveProjection, width: f32, height: f32) {
+    if width > 0.0 && height > 0.0 {
+        p.aspect_ratio = width / height
+    }
+}
+
+/// Returns the far plane distance.
+pub fn PerspectiveProjection.far(p: PerspectiveProjection) -> f32 {
+    p.far
+}
+
+/// Returns the 8 frustum corners in view space for the `[z_near, z_far]` slice:
+/// `[near_br, near_tr, near_tl, near_bl, far_br, far_tr, far_tl, far_bl]`.
+pub fn PerspectiveProjection.get_frustum_corners(
+    p: PerspectiveProjection,
+    z_near: f32,
+    z_far: f32,
+) -> [vogelleiche_math.Vec3; 8] {
+    let tan_half_fov = vogelleiche_math.tan(p.fov * 0.5)
+    let a = vogelleiche_math.abs(z_near) * tan_half_fov
+    let b = vogelleiche_math.abs(z_far) * tan_half_fov
+    let ar = p.aspect_ratio
+    [
+        vogelleiche_math.Vec3.new(a * ar, -a, z_near)
+        vogelleiche_math.Vec3.new(a * ar, a, z_near)
+        vogelleiche_math.Vec3.new(-a * ar, a, z_near)
+        vogelleiche_math.Vec3.new(-a * ar, -a, z_near)
+        vogelleiche_math.Vec3.new(b * ar, -b, z_far)
+        vogelleiche_math.Vec3.new(b * ar, b, z_far)
+        vogelleiche_math.Vec3.new(-b * ar, b, z_far)
+        vogelleiche_math.Vec3.new(-b * ar, -b, z_far)
+    ]
+}
+
+/// Computes the world-space `Frustum` for this perspective projection and camera transform.
+pub fn PerspectiveProjection.compute_frustum(
+    p: PerspectiveProjection,
+    camera_transform: vogelleiche_transform.GlobalTransform,
+) -> Frustum {
+    compute_frustum_from_matrix(p.get_clip_from_view(), p.far, camera_transform)
+}
+
+impl CameraProjection for PerspectiveProjection {
+    fn get_clip_from_view(p: PerspectiveProjection) -> vogelleiche_math.Mat4 {
+        p.get_clip_from_view()
+    }
+    fn get_clip_from_view_for_sub(
+        p: PerspectiveProjection,
+        sub_view: SubCameraView,
+    ) -> vogelleiche_math.Mat4 {
+        p.get_clip_from_view_for_sub(sub_view)
+    }
+    fn update(mut p: PerspectiveProjection, width: f32, height: f32) {
+        p.update(width, height)
+    }
+    fn far(p: PerspectiveProjection) -> f32 {
+        p.far()
+    }
+    fn get_frustum_corners(
+        p: PerspectiveProjection,
+        z_near: f32,
+        z_far: f32,
+    ) -> [vogelleiche_math.Vec3; 8] {
+        p.get_frustum_corners(z_near, z_far)
+    }
+}
+
+/// An orthographic camera projection with reverse-Z depth (`[1, 0]` from `near` to `far`).
+@derive(Copy, Eq)
+pub struct OrthographicProjection {
+    pub near: f32
+    pub far: f32
+    pub viewport_origin: vogelleiche_math.Vec2
+    pub scaling_mode: ScalingMode
+    pub scale: f32
+    pub area: vogelleiche_math.Rect
+}
+
+/// Returns the default orthographic projection for a 3D context (`near = 0.0`, `far = 1000.0`).
+pub fn OrthographicProjection.default_3d() -> OrthographicProjection {
+    OrthographicProjection {
+        near: 0.0
+        far: 1000.0
+        viewport_origin: vogelleiche_math.Vec2.new(0.5, 0.5)
+        scaling_mode: .WindowSize
+        scale: 1.0
+        area: vogelleiche_math.Rect.new(-1.0, -1.0, 1.0, 1.0)
+    }
+}
+
+/// Returns the default orthographic projection for a 2D context (`near = -1000.0`, `far = 1000.0`).
+pub fn OrthographicProjection.default_2d() -> OrthographicProjection {
+    let base = OrthographicProjection.default_3d()
+    OrthographicProjection {
+        near: -1000.0
+        far: base.far
+        viewport_origin: base.viewport_origin
+        scaling_mode: base.scaling_mode
+        scale: base.scale
+        area: base.area
+    }
+}
+
+impl Default for OrthographicProjection {
+    fn default() -> OrthographicProjection {
+        OrthographicProjection.default_3d()
+    }
+}
+
+/// Computes the reverse-Z orthographic `clip_from_view` matrix.
+pub fn OrthographicProjection.get_clip_from_view(p: OrthographicProjection) -> vogelleiche_math.Mat4 {
+    // Near and far are swapped to invert depth range from [0, 1] to [1, 0].
+    vogelleiche_math.Mat4.orthographic_rh(
+        p.area.min.x,
+        p.area.max.x,
+        p.area.min.y,
+        p.area.max.y,
+        p.far,
+        p.near,
+    )
+}
+
+/// Computes the reverse-Z orthographic `clip_from_view` matrix for a `SubCameraView`.
+pub fn OrthographicProjection.get_clip_from_view_for_sub(
+    p: OrthographicProjection,
+    sub_view: SubCameraView,
+) -> vogelleiche_math.Mat4 {
+    let full_width = sub_view.full_size.x.to_f32()
+    let full_height = sub_view.full_size.y.to_f32()
+    let offset_x = sub_view.offset.x
+    let offset_y = sub_view.offset.y
+    let sub_width = sub_view.size.x.to_f32()
+    let sub_height = sub_view.size.y.to_f32()
+
+    let full_aspect = full_width / full_height
+
+    let top = p.area.max.y
+    let bottom = p.area.min.y
+    let ortho_height = top - bottom
+    let ortho_width = ortho_height * full_aspect
+
+    let center_x = (p.area.max.x + p.area.min.x) * 0.5
+    let left = center_x - ortho_width * 0.5
+    let right = center_x + ortho_width * 0.5
+
+    let scale_w = (right - left) / full_width
+    let scale_h = (top - bottom) / full_height
+
+    let left_prime = left + scale_w * offset_x
+    let right_prime = left_prime + scale_w * sub_width
+    let top_prime = top - scale_h * offset_y
+    let bottom_prime = top_prime - scale_h * sub_height
+
+    vogelleiche_math.Mat4.orthographic_rh(
+        left_prime,
+        right_prime,
+        bottom_prime,
+        top_prime,
+        p.far,
+        p.near,
+    )
+}
+
+/// Recomputes `area` based on `scaling_mode`, `viewport_origin`, `scale`, and viewport `(width, height)`.
+pub fn OrthographicProjection.update(mut p: OrthographicProjection, width: f32, height: f32) {
+    let (projection_width, projection_height) = match p.scaling_mode {
+        .WindowSize => (width, height)
+        .AutoMin { min_width, min_height } => {
+            if width * min_height > min_width * height {
+                (width * min_height / height, min_height)
+            } else {
+                (min_width, height * min_width / width)
+            }
+        }
+        .AutoMax { max_width, max_height } => {
+            if width * max_height < max_width * height {
+                (width * max_height / height, max_height)
+            } else {
+                (max_width, height * max_width / width)
+            }
+        }
+        .FixedVertical { viewport_height } => {
+            (width * viewport_height / height, viewport_height)
+        }
+        .FixedHorizontal { viewport_width } => {
+            (viewport_width, height * viewport_width / width)
+        }
+        .Fixed { width: fw, height: fh } => (fw, fh)
+    }
+
+    let origin_x = projection_width * p.viewport_origin.x
+    let origin_y = projection_height * p.viewport_origin.y
+
+    p.area = vogelleiche_math.Rect.new(
+        p.scale * -origin_x,
+        p.scale * -origin_y,
+        p.scale * (projection_width - origin_x),
+        p.scale * (projection_height - origin_y),
+    )
+}
+
+/// Returns the far plane distance.
+pub fn OrthographicProjection.far(p: OrthographicProjection) -> f32 {
+    p.far
+}
+
+/// Returns the 8 frustum corners in view space for `[z_near, z_far]`.
+pub fn OrthographicProjection.get_frustum_corners(
+    p: OrthographicProjection,
+    z_near: f32,
+    z_far: f32,
+) -> [vogelleiche_math.Vec3; 8] {
+    let area = p.area
+    [
+        vogelleiche_math.Vec3.new(area.max.x, area.min.y, z_near)
+        vogelleiche_math.Vec3.new(area.max.x, area.max.y, z_near)
+        vogelleiche_math.Vec3.new(area.min.x, area.max.y, z_near)
+        vogelleiche_math.Vec3.new(area.min.x, area.min.y, z_near)
+        vogelleiche_math.Vec3.new(area.max.x, area.min.y, z_far)
+        vogelleiche_math.Vec3.new(area.max.x, area.max.y, z_far)
+        vogelleiche_math.Vec3.new(area.min.x, area.max.y, z_far)
+        vogelleiche_math.Vec3.new(area.min.x, area.min.y, z_far)
+    ]
+}
+
+/// Computes the world-space `Frustum` for this orthographic projection and camera transform.
+pub fn OrthographicProjection.compute_frustum(
+    p: OrthographicProjection,
+    camera_transform: vogelleiche_transform.GlobalTransform,
+) -> Frustum {
+    compute_frustum_from_matrix(p.get_clip_from_view(), p.far, camera_transform)
+}
+
+impl CameraProjection for OrthographicProjection {
+    fn get_clip_from_view(p: OrthographicProjection) -> vogelleiche_math.Mat4 {
+        p.get_clip_from_view()
+    }
+    fn get_clip_from_view_for_sub(
+        p: OrthographicProjection,
+        sub_view: SubCameraView,
+    ) -> vogelleiche_math.Mat4 {
+        p.get_clip_from_view_for_sub(sub_view)
+    }
+    fn update(mut p: OrthographicProjection, width: f32, height: f32) {
+        p.update(width, height)
+    }
+    fn far(p: OrthographicProjection) -> f32 {
+        p.far()
+    }
+    fn get_frustum_corners(
+        p: OrthographicProjection,
+        z_near: f32,
+        z_far: f32,
+    ) -> [vogelleiche_math.Vec3; 8] {
+        p.get_frustum_corners(z_near, z_far)
+    }
+}
+
+/// Component defining how a `Camera` projects view space into clip space.
+@derive(Copy, Eq)
+pub enum Projection {
+    Perspective(PerspectiveProjection)
+    Orthographic(OrthographicProjection)
+}
+
+impl Default for Projection {
+    fn default() -> Projection {
+        .Perspective(PerspectiveProjection.default())
+    }
+}
+
+/// Returns `true` if this projection is perspective.
+pub fn Projection.is_perspective(p: Projection) -> bool {
+    match p {
+        .Perspective(_) => true
+        .Orthographic(_) => false
+    }
+}
+
+/// Computes the `clip_from_view` matrix for this projection.
+pub fn Projection.get_clip_from_view(p: Projection) -> vogelleiche_math.Mat4 {
+    match p {
+        .Perspective(persp) => persp.get_clip_from_view()
+        .Orthographic(ortho) => ortho.get_clip_from_view()
+    }
+}
+
+/// Computes the `clip_from_view` matrix for a `SubCameraView`.
+pub fn Projection.get_clip_from_view_for_sub(
+    p: Projection,
+    sub_view: SubCameraView,
+) -> vogelleiche_math.Mat4 {
+    match p {
+        .Perspective(persp) => persp.get_clip_from_view_for_sub(sub_view)
+        .Orthographic(ortho) => ortho.get_clip_from_view_for_sub(sub_view)
+    }
+}
+
+/// Updates this projection for viewport dimensions `(width, height)`.
+pub fn Projection.update(mut p: Projection, width: f32, height: f32) {
+    match p {
+        .Perspective(persp) => {
+            let updated = persp
+            updated.update(width, height)
+            p = .Perspective(updated)
+        }
+        .Orthographic(ortho) => {
+            let updated = ortho
+            updated.update(width, height)
+            p = .Orthographic(updated)
+        }
+    }
+}
+
+/// Returns the far clipping plane distance of this projection.
+pub fn Projection.far(p: Projection) -> f32 {
+    match p {
+        .Perspective(persp) => persp.far()
+        .Orthographic(ortho) => ortho.far()
+    }
+}
+
+/// Returns the 8 view-space frustum corners for `[z_near, z_far]`.
+pub fn Projection.get_frustum_corners(
+    p: Projection,
+    z_near: f32,
+    z_far: f32,
+) -> [vogelleiche_math.Vec3; 8] {
+    match p {
+        .Perspective(persp) => persp.get_frustum_corners(z_near, z_far)
+        .Orthographic(ortho) => ortho.get_frustum_corners(z_near, z_far)
+    }
+}
+
+/// Computes the world-space `Frustum` for this projection and camera transform.
+pub fn Projection.compute_frustum(
+    p: Projection,
+    camera_transform: vogelleiche_transform.GlobalTransform,
+) -> Frustum {
+    compute_frustum_from_matrix(p.get_clip_from_view(), p.far(), camera_transform)
+}

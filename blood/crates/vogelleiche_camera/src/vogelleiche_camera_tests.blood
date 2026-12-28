@@ -1,0 +1,551 @@
+namespace vogelleiche_camera
+
+priv fn assert_approx(a: f32, b: f32, eps: f32) {
+    assert(vogelleiche_math.abs(a - b) <= eps)
+}
+
+priv fn make_test_camera(proj: Projection, width: u32, height: u32, scale_factor: f32) -> Camera {
+    let p = proj
+    p.update(width.to_f32() / scale_factor, height.to_f32() / scale_factor)
+    let phys = vogelleiche_math.UVec2.new(width, height)
+    let cam = Camera.default()
+    cam.viewport = .Some(Viewport {
+        physical_position: vogelleiche_math.UVec2.zero()
+        physical_size: phys
+        depth_min: 0.0
+        depth_max: 1.0
+    })
+    cam.computed.target_info = .Some(RenderTargetInfo {
+        physical_size: phys
+        scale_factor
+    })
+    cam.computed.clip_from_view = p.get_clip_from_view()
+    cam
+}
+
+test "clear_color_defaults_and_configs" {
+    let cc = ClearColor.default()
+    let expected = vogelleiche_color.Color.srgb_u8(43, 44, 47)
+    assert(cc.color == expected)
+
+    let cfg_def = ClearColorConfig.Default
+    let cfg_custom = ClearColorConfig.Custom(vogelleiche_color.Color.srgb(1.0, 0.0, 0.0))
+    let cfg_none = ClearColorConfig.None
+    assert(cfg_def != cfg_none)
+    assert(cfg_custom != cfg_def)
+    assert(MsaaWriteback.Auto != MsaaWriteback.Off)
+}
+
+test "perspective_reverse_z_and_custom_near" {
+    let default_proj = PerspectiveProjection.default()
+    let custom_proj = PerspectiveProjection {
+        fov: default_proj.fov
+        aspect_ratio: 16.0 / 9.0
+        near: 0.05
+        far: 500.0
+        near_clip_plane: vogelleiche_math.Vec4.new(0.0, 0.0, -1.0, -0.05)
+    }
+
+    let default_m = default_proj.get_clip_from_view()
+    let custom_m = custom_proj.get_clip_from_view()
+    assert(default_m != custom_m)
+
+    // In infinite reverse-Z, w_axis.z equals near and z_axis.w equals -1.0.
+    assert_approx(custom_m.w_axis.z, 0.05, 1e-6)
+    assert_approx(custom_m.z_axis.w, -1.0, 1e-6)
+    assert_approx(custom_m.z_axis.z, 0.0, 1e-6)
+
+    // Point on near plane (-z = near) maps to NDC z = 1.0.
+    let ndc_near = custom_m.project_point3(vogelleiche_math.Vec3.new(0.0, 0.0, -0.05))
+    assert_approx(ndc_near.z, 1.0, 1e-5)
+
+    // Distant point maps to near/dist (approaching 0.0 as z -> -inf).
+    let ndc_far = custom_m.project_point3(vogelleiche_math.Vec3.new(0.0, 0.0, -50.0))
+    assert_approx(ndc_far.z, 0.05 / 50.0, 1e-5)
+
+    // Update changes aspect_ratio.
+    let updated = PerspectiveProjection.default()
+    updated.update(1920.0, 1080.0)
+    assert_approx(updated.aspect_ratio, 1920.0 / 1080.0, 1e-5)
+
+    // Frustum corners symmetry.
+    let corners = updated.get_frustum_corners(-1.0, -10.0)
+    assert_approx(corners[0].z, -1.0, 1e-6)
+    assert_approx(corners[4].z, -10.0, 1e-6)
+    assert_approx(corners[0].x, -corners[2].x, 1e-5)
+    assert_approx(corners[4].x, corners[0].x * 10.0, 1e-4)
+}
+
+test "perspective_oblique_clip_plane_and_sub_view" {
+    let p = PerspectiveProjection {
+        fov: vogelleiche_math.FRAC_PI_2
+        aspect_ratio: 1.0
+        near: 0.1
+        far: 100.0
+        near_clip_plane: vogelleiche_math.Vec4.new(0.0, 0.2, -0.9797959, -1.0)
+    }
+    let m = p.get_clip_from_view()
+    // Oblique clip plane modifies third row (m.*.z).
+    assert(vogelleiche_math.abs(m.y_axis.z) > 1e-4)
+
+    // Full-frame sub-view matches regular perspective matrix.
+    let p2 = PerspectiveProjection {
+        fov: vogelleiche_math.FRAC_PI_4
+        aspect_ratio: 2.0
+        near: 0.1
+        far: 100.0
+        near_clip_plane: vogelleiche_math.Vec4.new(0.0, 0.0, -1.0, -0.1)
+    }
+    let sub_full = SubCameraView {
+        full_size: vogelleiche_math.UVec2.new(1600, 800)
+        offset: vogelleiche_math.Vec2.zero()
+        size: vogelleiche_math.UVec2.new(1600, 800)
+    }
+    let m_reg = p2.get_clip_from_view()
+    let m_sub = p2.get_clip_from_view_for_sub(sub_full)
+    assert(m_reg.abs_diff_eq(m_sub, 1e-4))
+}
+
+test "orthographic_scaling_modes_and_reverse_z" {
+    // WindowSize
+    let o_win = OrthographicProjection.default_2d()
+    o_win.update(800.0, 600.0)
+    assert_approx(o_win.area.min.x, -400.0, 1e-4)
+    assert_approx(o_win.area.max.x, 400.0, 1e-4)
+    assert_approx(o_win.area.min.y, -300.0, 1e-4)
+    assert_approx(o_win.area.max.y, 300.0, 1e-4)
+
+    // Reverse-Z: z = -near maps to NDC 1.0, z = -far maps to NDC 0.0.
+    let m2d = o_win.get_clip_from_view()
+    let ndc_near = m2d.project_point3(vogelleiche_math.Vec3.new(0.0, 0.0, 1000.0))
+    let ndc_far = m2d.project_point3(vogelleiche_math.Vec3.new(0.0, 0.0, -1000.0))
+    assert_approx(ndc_near.z, 1.0, 1e-5)
+    assert_approx(ndc_far.z, 0.0, 1e-5)
+
+    // FixedVertical
+    let o_fv = OrthographicProjection.default_3d()
+    o_fv.scaling_mode = .FixedVertical { viewport_height: 10.0 }
+    o_fv.update(1600.0, 800.0)
+    assert_approx(o_fv.area.width(), 20.0, 1e-4)
+    assert_approx(o_fv.area.height(), 10.0, 1e-4)
+
+    // FixedHorizontal
+    let o_fh = OrthographicProjection.default_3d()
+    o_fh.scaling_mode = .FixedHorizontal { viewport_width: 20.0 }
+    o_fh.update(1600.0, 800.0)
+    assert_approx(o_fh.area.width(), 20.0, 1e-4)
+    assert_approx(o_fh.area.height(), 10.0, 1e-4)
+
+    // Fixed with scale = 2.0
+    let o_fixed = OrthographicProjection.default_3d()
+    o_fixed.scaling_mode = .Fixed { width: 100.0, height: 50.0 }
+    o_fixed.scale = 2.0
+    o_fixed.update(123.0, 456.0)
+    assert_approx(o_fixed.area.width(), 200.0, 1e-4)
+    assert_approx(o_fixed.area.height(), 100.0, 1e-4)
+
+    // AutoMin
+    let o_amin = OrthographicProjection.default_3d()
+    o_amin.scaling_mode = .AutoMin { min_width: 10.0, min_height: 10.0 }
+    o_amin.update(200.0, 100.0)
+    assert_approx(o_amin.area.width(), 20.0, 1e-4)
+    assert_approx(o_amin.area.height(), 10.0, 1e-4)
+
+    // AutoMax
+    let o_amax = OrthographicProjection.default_3d()
+    o_amax.scaling_mode = .AutoMax { max_width: 10.0, max_height: 10.0 }
+    o_amax.update(200.0, 100.0)
+    assert_approx(o_amax.area.width(), 10.0, 1e-4)
+    assert_approx(o_amax.area.height(), 5.0, 1e-4)
+}
+
+test "camera_viewport_clamp_and_rects" {
+    let vp = Viewport {
+        physical_position: vogelleiche_math.UVec2.new(900, 700)
+        physical_size: vogelleiche_math.UVec2.new(400, 300)
+        depth_min: 0.0
+        depth_max: 1.0
+    }
+    vp.clamp_to_size(vogelleiche_math.UVec2.new(1000, 600))
+    assert(vp.physical_position == vogelleiche_math.UVec2.new(900, 599))
+    assert(vp.physical_size == vogelleiche_math.UVec2.new(100, 1))
+
+    let vp_zero = Viewport.default()
+    vp_zero.clamp_to_size(vogelleiche_math.UVec2.zero())
+    assert(vp_zero.physical_size == vogelleiche_math.UVec2.zero())
+
+    let cam = make_test_camera(.Perspective(PerspectiveProjection.default()), 1600, 800, 2.0)
+    let .Some(logical_size) = cam.logical_viewport_size() else {
+        assert(false)
+        return
+    }
+    assert_approx(logical_size.x, 800.0, 1e-4)
+    assert_approx(logical_size.y, 400.0, 1e-4)
+    let .Some(phys_rect) = cam.physical_viewport_rect() else {
+        assert(false)
+        return
+    }
+    assert(phys_rect.width() == 1600 && phys_rect.height() == 800)
+}
+
+test "world_to_viewport_and_viewport_to_world_roundtrip_perspective" {
+    let cam = make_test_camera(.Perspective(PerspectiveProjection.default()), 1600, 900, 1.0)
+    let transform = vogelleiche_transform.GlobalTransform.from_xyz(3.0, 2.0, 10.0)
+
+    // Center of viewport shoots straight along forward (-Z) starting at near plane (0.1).
+    let center_ray = match cam.viewport_to_world(transform, vogelleiche_math.Vec2.new(800.0, 450.0)) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(center_ray.direction.as_vec3().abs_diff_eq(transform.forward().as_vec3(), 1e-4))
+    assert(center_ray.origin.abs_diff_eq(vogelleiche_math.Vec3.new(3.0, 2.0, 9.9), 1e-4))
+
+    // Round-trip an off-center 3D point in front of the camera.
+    let target_world = vogelleiche_math.Vec3.new(4.5, 1.2, 2.0)
+    let vp_pos = match cam.world_to_viewport(transform, target_world) {
+        .Ok(p) => p
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let ray = match cam.viewport_to_world(transform, vp_pos) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    // The ray must pass through target_world.
+    let t = target_world.sub(ray.origin).dot(ray.direction.as_vec3())
+    assert(t > 0.0)
+    let reconstructed = ray.get_point(t)
+    assert(reconstructed.abs_diff_eq(target_world, 1e-3))
+
+    // NDC <-> world round-trip.
+    let .Some(ndc) = cam.world_to_ndc(transform, target_world) else {
+        assert(false)
+        return
+    }
+    let .Some(back_world) = cam.ndc_to_world(transform, ndc) else {
+        assert(false)
+        return
+    }
+    assert(back_world.abs_diff_eq(target_world, 1e-3))
+
+    // Point behind camera triggers PastFarPlane (negative ndc.z in reverse-Z).
+    let behind = cam.world_to_viewport(transform, vogelleiche_math.Vec3.new(3.0, 2.0, 20.0))
+    assert(behind is .Err(.PastFarPlane))
+
+    // Point closer than near plane triggers PastNearPlane (ndc.z > 1.0).
+    let too_close = cam.world_to_viewport(transform, vogelleiche_math.Vec3.new(3.0, 2.0, 9.95))
+    assert(too_close is .Err(.PastNearPlane))
+}
+
+test "viewport_to_world_orthographic_2d_and_3d" {
+    let transform = vogelleiche_transform.GlobalTransform.identity()
+    let cam3d = make_test_camera(.Orthographic(OrthographicProjection.default_3d()), 1600, 900, 1.0)
+    let ray_tl = match cam3d.viewport_to_world(transform, vogelleiche_math.Vec2.zero()) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(ray_tl.direction.as_vec3().abs_diff_eq(transform.forward().as_vec3(), 1e-4))
+    assert(ray_tl.origin.abs_diff_eq(vogelleiche_math.Vec3.new(-800.0, 450.0, 0.0), 1e-3))
+
+    let cam2d = make_test_camera(.Orthographic(OrthographicProjection.default_2d()), 1600, 900, 1.0)
+    let world_2d_center = match cam2d.viewport_to_world_2d(transform, vogelleiche_math.Vec2.new(800.0, 450.0)) {
+        .Ok(p) => p
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(world_2d_center.abs_diff_eq(vogelleiche_math.Vec2.zero(), 1e-3))
+
+    let world_2d_tl = match cam2d.viewport_to_world_2d(transform, vogelleiche_math.Vec2.zero()) {
+        .Ok(p) => p
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(world_2d_tl.abs_diff_eq(vogelleiche_math.Vec2.new(-800.0, 450.0), 1e-3))
+}
+
+test "exposure_render_target_and_texture_usages" {
+    assert_approx(EXPOSURE_SUNLIGHT.ev100, 15.0, 1e-6)
+    assert_approx(EXPOSURE_OVERCAST.ev100, 12.0, 1e-6)
+    assert_approx(EXPOSURE_INDOOR.ev100, 7.0, 1e-6)
+    assert_approx(EXPOSURE_BLENDER.ev100, 9.7, 1e-6)
+    assert(EXPOSURE_INDOOR.exposure() > EXPOSURE_BLENDER.exposure())
+    assert(EXPOSURE_BLENDER.exposure() > EXPOSURE_SUNLIGHT.exposure())
+
+    let phys = PhysicalCameraParameters.default()
+    let exp_phys = Exposure.from_physical_camera(phys)
+    assert_approx(exp_phys.ev100, vogelleiche_math.log2(125.0), 1e-4)
+
+    let primary = vogelleiche_ecs.entity.Entity.from_raw(7)
+    let rt_win = RenderTarget.Window(vogelleiche_window.WindowRef.Primary)
+    let .Some(norm_win) = rt_win.normalize(.Some(primary)) else {
+        assert(false)
+        return
+    }
+    assert(norm_win == .Window(vogelleiche_window.NormalizedWindowRef.new(primary)))
+
+    let rt_none = RenderTarget.None { size: vogelleiche_math.UVec2.new(640, 480) }
+    assert(rt_none.normalize(.None) == .Some(.None { width: 640, height: 480 }))
+
+    let usages = CameraMainTextureUsages.default().with(TEXTURE_USAGE_COPY_DST)
+    assert(usages.contains(TEXTURE_USAGE_RENDER_ATTACHMENT))
+    assert(usages.contains(TEXTURE_USAGE_COPY_DST))
+}
+
+test "frustum_culling_aabb_sphere_and_mesh_aabb" {
+    let pts: Vec<vogelleiche_math.Vec3> = [
+        vogelleiche_math.Vec3.new(1.0, 0.0, 0.0)
+        vogelleiche_math.Vec3.new(0.0, 0.0, 2.0)
+        vogelleiche_math.Vec3.new(0.0, -0.5, 0.0)
+    ]
+    let .Some(bb) = Aabb.enclosing(pts.view_of()) else {
+        assert(false)
+        return
+    }
+    assert(bb.min().abs_diff_eq(vogelleiche_math.Vec3.new(0.0, -0.5, 0.0), 1e-5))
+    assert(bb.max().abs_diff_eq(vogelleiche_math.Vec3.new(1.0, 0.0, 2.0), 1e-5))
+
+    let proj = PerspectiveProjection {
+        fov: vogelleiche_math.FRAC_PI_2
+        aspect_ratio: 1.0
+        near: 0.1
+        far: 100.0
+        near_clip_plane: vogelleiche_math.Vec4.new(0.0, 0.0, -1.0, -0.1)
+    }
+    let cam_tf = vogelleiche_transform.GlobalTransform.identity()
+    let frustum = proj.compute_frustum(cam_tf)
+
+    // In front of camera at z = -10.
+    let unit_aabb = Aabb.new(vogelleiche_math.Vec3.zero(), vogelleiche_math.Vec3.splat(0.5))
+    let in_front = vogelleiche_math.Affine3A.from_translation(vogelleiche_math.Vec3.new(0.0, 0.0, -10.0))
+    assert(frustum.intersects_obb(unit_aabb, in_front, FRUSTUM_PLANES_ALL))
+    assert(frustum.contains_aabb(unit_aabb, in_front))
+
+    // Behind camera at z = +10.
+    let behind = vogelleiche_math.Affine3A.from_translation(vogelleiche_math.Vec3.new(0.0, 0.0, 10.0))
+    assert(!frustum.intersects_obb(unit_aabb, behind, FRUSTUM_PLANES_ALL))
+
+    // Beyond far plane at z = -150.
+    let beyond_far = vogelleiche_math.Affine3A.from_translation(vogelleiche_math.Vec3.new(0.0, 0.0, -150.0))
+    assert(!frustum.intersects_obb(unit_aabb, beyond_far, FRUSTUM_PLANES_ALL))
+    assert(frustum.intersects_obb(unit_aabb, beyond_far, FRUSTUM_PLANES_NO_FAR))
+
+    // Far off to the right at x = 50, z = -10 (outside 90 deg FOV).
+    let off_right = vogelleiche_math.Affine3A.from_translation(vogelleiche_math.Vec3.new(50.0, 0.0, -10.0))
+    assert(!frustum.intersects_obb(unit_aabb, off_right, FRUSTUM_PLANES_ALL))
+
+    // Sphere intersection tests.
+    let s_in = Sphere.new(vogelleiche_math.Vec3.new(0.0, 0.0, -5.0), 1.0)
+    let s_out = Sphere.new(vogelleiche_math.Vec3.new(0.0, 0.0, 5.0), 1.0)
+    assert(frustum.intersects_sphere(s_in, true))
+    assert(!frustum.intersects_sphere(s_out, true))
+    assert(s_in.intersects_obb(unit_aabb, vogelleiche_math.Affine3A.from_translation(vogelleiche_math.Vec3.new(0.0, 0.0, -5.5))))
+    assert(!s_in.intersects_obb(unit_aabb, behind))
+
+    // MeshAabb on a real vogelleiche_mesh.Mesh.
+    let mesh = vogelleiche_mesh.Mesh.new(.TriangleList)
+    let positions: Vec<vogelleiche_math.Vec3> = [
+        vogelleiche_math.Vec3.new(-1.0, -2.0, -3.0)
+        vogelleiche_math.Vec3.new(1.0, 2.0, 3.0)
+        vogelleiche_math.Vec3.zero()
+    ]
+    mesh.insert_attribute(vogelleiche_mesh.ATTRIBUTE_POSITION, .Float32x3(move positions))
+    let .Some(mesh_aabb) = mesh.get_aabb() else {
+        assert(false)
+        return
+    }
+    assert(mesh_aabb.center.abs_diff_eq(vogelleiche_math.Vec3.zero(), 1e-5))
+    assert(mesh_aabb.half_extents.abs_diff_eq(vogelleiche_math.Vec3.new(1.0, 2.0, 3.0), 1e-5))
+}
+
+test "render_layers_bitmask_operations" {
+    let l0 = RenderLayers.layer(0)
+    let l1 = RenderLayers.layer(1)
+    let l01 = l0.with(1)
+    assert(l01.intersects(l0))
+    assert(l01.intersects(l1))
+    assert(!l0.intersects(l1))
+
+    let removed = l01.without(0)
+    assert(removed == l1)
+
+    // Multi-block high layer index (2345 -> block 36).
+    let high = RenderLayers.layer(0).with(2345)
+    assert(high.blocks.len() == 37)
+    assert(high.intersects(l0))
+    let high_removed = high.without(2345)
+    assert(high_removed.blocks.len() == 1)
+    assert(high_removed == l0)
+
+    // Union, intersection, symmetric difference, none, all.
+    let u = l0.union(l1)
+    assert(u == l01)
+    assert(u.intersection(l1) == l1)
+    assert(u.symmetric_difference(l0) == l1)
+    assert(!RenderLayers.none().intersects(RenderLayers.none()))
+    assert(!RenderLayers.none().intersects(RenderLayers.all()))
+    assert(RenderLayers.all().intersects(RenderLayers.layer(63)))
+}
+
+test "visibility_range_lod_and_margins" {
+    let r = VisibilityRange.new(10.0, 15.0, 50.0, 60.0, false)
+    assert(!r.is_abrupt())
+    assert(r.is_culled(9.9))
+    assert(r.is_visible_at_all(10.0))
+    assert(r.is_visible_at_all(30.0))
+    assert(r.is_visible_at_all(59.9))
+    assert(r.is_culled(60.0))
+
+    let abrupt = VisibilityRange.abrupt(5.0, 20.0)
+    assert(abrupt.is_abrupt())
+    assert(abrupt.is_culled(4.9))
+    assert(abrupt.is_visible_at_all(5.0))
+    assert(abrupt.is_culled(20.0))
+}
+
+test "propagate_visibility_hierarchy" {
+    let world = vogelleiche_ecs.world.World.new()
+    let h = vogelleiche_ecs.hierarchy.register_hierarchy(mut world)
+    let vc = register_visibility_components(mut world, h) catch { _ => { assert(false); return } }
+
+    let root_hidden = world.spawn_empty()
+    let child_inh = world.spawn_empty()
+    let grandchild_inh = world.spawn_empty()
+    let child_forced_visible = world.spawn_empty()
+
+    set_visibility(mut world, vc, root_hidden, .Hidden) catch { _ => { assert(false); return } }
+    set_visibility(mut world, vc, child_inh, .Inherited) catch { _ => { assert(false); return } }
+    set_visibility(mut world, vc, grandchild_inh, .Inherited) catch { _ => { assert(false); return } }
+    set_visibility(mut world, vc, child_forced_visible, .Visible) catch { _ => { assert(false); return } }
+
+    vogelleiche_ecs.hierarchy.set_parent(mut world, h, child_inh, root_hidden) catch { _ => { assert(false); return } }
+    vogelleiche_ecs.hierarchy.set_parent(mut world, h, grandchild_inh, child_inh) catch { _ => { assert(false); return } }
+    vogelleiche_ecs.hierarchy.set_parent(mut world, h, child_forced_visible, root_hidden) catch { _ => { assert(false); return } }
+
+    propagate_visibility(mut world, vc) catch { _ => { assert(false); return } }
+
+    assert(!get_inherited_visibility(world, vc, root_hidden).unwrap_or(INHERITED_VISIBILITY_VISIBLE).get())
+    assert(!get_inherited_visibility(world, vc, child_inh).unwrap_or(INHERITED_VISIBILITY_VISIBLE).get())
+    assert(!get_inherited_visibility(world, vc, grandchild_inh).unwrap_or(INHERITED_VISIBILITY_VISIBLE).get())
+    // Unconditional Visible overrides Hidden parent.
+    assert(get_inherited_visibility(world, vc, child_forced_visible).unwrap_or(INHERITED_VISIBILITY_HIDDEN).get())
+
+    // Detaching child_inh makes it a root -> becomes visible on next propagation.
+    vogelleiche_ecs.hierarchy.remove_parent(mut world, h, child_inh) catch { _ => { assert(false); return } }
+    propagate_visibility(mut world, vc) catch { _ => { assert(false); return } }
+    assert(get_inherited_visibility(world, vc, child_inh).unwrap_or(INHERITED_VISIBILITY_HIDDEN).get())
+    assert(get_inherited_visibility(world, vc, grandchild_inh).unwrap_or(INHERITED_VISIBILITY_HIDDEN).get())
+}
+
+test "check_visibility_frustum_layers_range_and_opt_outs" {
+    let world = vogelleiche_ecs.world.World.new()
+    let h = vogelleiche_ecs.hierarchy.register_hierarchy(mut world)
+    let tc = vogelleiche_transform.register_transform_components(mut world, h) catch { _ => { assert(false); return } }
+    let vc = register_visibility_components(mut world, h) catch { _ => { assert(false); return } }
+
+    let unit_aabb = Aabb.new(vogelleiche_math.Vec3.zero(), vogelleiche_math.Vec3.splat(0.5))
+
+    // 1. Visible entity directly in front of camera at z = -10.
+    let e_visible = world.spawn_empty()
+    set_visibility(mut world, vc, e_visible, .Inherited) catch { _ => { assert(false); return } }
+    set_aabb(mut world, vc, e_visible, unit_aabb) catch { _ => { assert(false); return } }
+    vogelleiche_transform.set_global_transform(
+        mut world,
+        tc,
+        e_visible,
+        vogelleiche_transform.GlobalTransform.from_xyz(0.0, 0.0, -10.0),
+    ) catch { _ => { assert(false); return } }
+
+    // 2. Behind camera -> frustum culled.
+    let e_behind = world.spawn_empty()
+    set_visibility(mut world, vc, e_behind, .Inherited) catch { _ => { assert(false); return } }
+    set_aabb(mut world, vc, e_behind, unit_aabb) catch { _ => { assert(false); return } }
+    vogelleiche_transform.set_global_transform(
+        mut world,
+        tc,
+        e_behind,
+        vogelleiche_transform.GlobalTransform.from_xyz(0.0, 0.0, 10.0),
+    ) catch { _ => { assert(false); return } }
+
+    // 3. Behind camera but with NoFrustumCulling -> visible.
+    let e_no_cull = world.spawn_empty()
+    set_visibility(mut world, vc, e_no_cull, .Inherited) catch { _ => { assert(false); return } }
+    set_aabb(mut world, vc, e_no_cull, unit_aabb) catch { _ => { assert(false); return } }
+    set_no_frustum_culling(mut world, vc, e_no_cull) catch { _ => { assert(false); return } }
+    vogelleiche_transform.set_global_transform(
+        mut world,
+        tc,
+        e_no_cull,
+        vogelleiche_transform.GlobalTransform.from_xyz(0.0, 0.0, 10.0),
+    ) catch { _ => { assert(false); return } }
+
+    // 4. In front of camera, wrong RenderLayers (layer 2 vs camera layer 0) -> culled.
+    let e_wrong_layer = world.spawn_empty()
+    set_visibility(mut world, vc, e_wrong_layer, .Inherited) catch { _ => { assert(false); return } }
+    set_aabb(mut world, vc, e_wrong_layer, unit_aabb) catch { _ => { assert(false); return } }
+    set_render_layers(mut world, vc, e_wrong_layer, RenderLayers.layer(2)) catch { _ => { assert(false); return } }
+    vogelleiche_transform.set_global_transform(
+        mut world,
+        tc,
+        e_wrong_layer,
+        vogelleiche_transform.GlobalTransform.from_xyz(0.0, 0.0, -10.0),
+    ) catch { _ => { assert(false); return } }
+
+    // 5. In front of camera, out of VisibilityRange (distance 10, range [0, 5)) -> culled.
+    let e_out_of_range = world.spawn_empty()
+    set_visibility(mut world, vc, e_out_of_range, .Inherited) catch { _ => { assert(false); return } }
+    set_aabb(mut world, vc, e_out_of_range, unit_aabb) catch { _ => { assert(false); return } }
+    set_visibility_range(mut world, vc, e_out_of_range, VisibilityRange.abrupt(0.0, 5.0)) catch { _ => { assert(false); return } }
+    vogelleiche_transform.set_global_transform(
+        mut world,
+        tc,
+        e_out_of_range,
+        vogelleiche_transform.GlobalTransform.from_xyz(0.0, 0.0, -10.0),
+    ) catch { _ => { assert(false); return } }
+
+    propagate_visibility(mut world, vc) catch { _ => { assert(false); return } }
+
+    let proj = PerspectiveProjection.default()
+    let cam_tf = vogelleiche_transform.GlobalTransform.identity()
+    let frustum = proj.compute_frustum(cam_tf)
+    let cam = Camera.default()
+    let visible = VisibleEntities.new()
+
+    check_visibility(
+        mut world,
+        vc,
+        tc,
+        cam,
+        cam_tf,
+        frustum,
+        RenderLayers.default(),
+        false,
+        mut visible,
+    ) catch { _ => { assert(false); return } }
+
+    assert(visible.contains(DEFAULT_VISIBILITY_CLASS, e_visible))
+    assert(!visible.contains(DEFAULT_VISIBILITY_CLASS, e_behind))
+    assert(visible.contains(DEFAULT_VISIBILITY_CLASS, e_no_cull))
+    assert(!visible.contains(DEFAULT_VISIBILITY_CLASS, e_wrong_layer))
+    assert(!visible.contains(DEFAULT_VISIBILITY_CLASS, e_out_of_range))
+
+    assert(get_view_visibility(world, vc, e_visible).unwrap_or(VIEW_VISIBILITY_HIDDEN).get())
+    assert(!get_view_visibility(world, vc, e_behind).unwrap_or(VIEW_VISIBILITY_VISIBLE).get())
+    assert(get_view_visibility(world, vc, e_no_cull).unwrap_or(VIEW_VISIBILITY_HIDDEN).get())
+    assert(!get_view_visibility(world, vc, e_wrong_layer).unwrap_or(VIEW_VISIBILITY_VISIBLE).get())
+    assert(!get_view_visibility(world, vc, e_out_of_range).unwrap_or(VIEW_VISIBILITY_VISIBLE).get())
+}

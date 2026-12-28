@@ -1,0 +1,792 @@
+namespace vogelleiche_camera
+
+/// Render viewport configuration for a `Camera`.
+@derive(Copy, Eq)
+pub struct Viewport {
+    /// Physical top-left position within the render target.
+    pub physical_position: vogelleiche_math.UVec2
+    /// Physical width and height of the viewport rectangle.
+    pub physical_size: vogelleiche_math.UVec2
+    /// Minimum depth value (typically `0.0`).
+    pub depth_min: f32
+    /// Maximum depth value (typically `1.0`).
+    pub depth_max: f32
+}
+
+/// Returns the default `Viewport` (`position = (0, 0)`, `size = (1, 1)`, `depth = [0.0, 1.0]`).
+pub fn Viewport.default() -> Viewport {
+    Viewport {
+        physical_position: vogelleiche_math.UVec2.zero()
+        physical_size: vogelleiche_math.UVec2.new(1, 1)
+        depth_min: 0.0
+        depth_max: 1.0
+    }
+}
+
+impl Default for Viewport {
+    fn default() -> Viewport {
+        Viewport.default()
+    }
+}
+
+/// Clamps this viewport rectangle so it fits within `size`.
+pub fn Viewport.clamp_to_size(mut vp: Viewport, size: vogelleiche_math.UVec2) {
+    if vp.physical_size.x.to_u64() + vp.physical_position.x.to_u64() > size.x.to_u64() {
+        if vp.physical_position.x < size.x {
+            vp.physical_size.x = size.x - vp.physical_position.x
+        } else if size.x > 0 {
+            vp.physical_position.x = size.x - 1
+            vp.physical_size.x = 1
+        } else {
+            vp.physical_position.x = 0
+            vp.physical_size.x = 0
+        }
+    }
+    if vp.physical_size.y.to_u64() + vp.physical_position.y.to_u64() > size.y.to_u64() {
+        if vp.physical_position.y < size.y {
+            vp.physical_size.y = size.y - vp.physical_position.y
+        } else if size.y > 0 {
+            vp.physical_position.y = size.y - 1
+            vp.physical_size.y = 1
+        } else {
+            vp.physical_position.y = 0
+            vp.physical_size.y = 0
+        }
+    }
+}
+
+/// Resolves an optional `Viewport` combined with an optional `MainPassResolutionOverride`.
+pub fn Viewport.from_viewport_and_override(
+    viewport: Option<Viewport>,
+    override_res: Option<MainPassResolutionOverride>,
+) -> Option<Viewport> {
+    match override_res {
+        .Some(ov) => {
+            let vp = match viewport {
+                .Some(v) => v
+                .None => Viewport.default()
+            }
+            vp.physical_size = ov.size
+            .Some(vp)
+        }
+        .None => viewport
+    }
+}
+
+/// Overrides the physical resolution a 3D camera's main pass is rendered at.
+@derive(Copy, Eq, Hash)
+pub struct MainPassResolutionOverride {
+    pub size: vogelleiche_math.UVec2
+}
+
+/// Defines a sub-view region of a larger virtual camera (e.g. for multi-monitor tiling).
+@derive(Copy, Eq)
+pub struct SubCameraView {
+    /// Size of the entire virtual camera view.
+    pub full_size: vogelleiche_math.UVec2
+    /// Top-left offset of this sub-view within `full_size`.
+    pub offset: vogelleiche_math.Vec2
+    /// Size of this sub-view.
+    pub size: vogelleiche_math.UVec2
+}
+
+/// Returns the default `SubCameraView`.
+pub fn SubCameraView.default() -> SubCameraView {
+    SubCameraView {
+        full_size: vogelleiche_math.UVec2.new(1, 1)
+        offset: vogelleiche_math.Vec2.zero()
+        size: vogelleiche_math.UVec2.new(1, 1)
+    }
+}
+
+impl Default for SubCameraView {
+    fn default() -> SubCameraView {
+        SubCameraView.default()
+    }
+}
+
+/// Information about the active `RenderTarget` dimensions and DPI scale factor.
+@derive(Copy, Eq)
+pub struct RenderTargetInfo {
+    pub physical_size: vogelleiche_math.UVec2
+    pub scale_factor: f32
+}
+
+/// Returns the default `RenderTargetInfo` (`physical_size = (0, 0)`, `scale_factor = 1.0`).
+pub fn RenderTargetInfo.default() -> RenderTargetInfo {
+    RenderTargetInfo {
+        physical_size: vogelleiche_math.UVec2.zero()
+        scale_factor: 1.0
+    }
+}
+
+impl Default for RenderTargetInfo {
+    fn default() -> RenderTargetInfo {
+        RenderTargetInfo.default()
+    }
+}
+
+/// Internally computed values for a `Camera`.
+@derive(Eq)
+pub struct ComputedCameraValues {
+    pub clip_from_view: vogelleiche_math.Mat4
+    pub target_info: Option<RenderTargetInfo>
+    pub old_viewport_size: Option<vogelleiche_math.UVec2>
+    pub old_sub_camera_view: Option<SubCameraView>
+}
+
+/// Returns default `ComputedCameraValues`.
+pub fn ComputedCameraValues.default() -> ComputedCameraValues {
+    ComputedCameraValues {
+        clip_from_view: vogelleiche_math.Mat4.identity()
+        target_info: .None
+        old_viewport_size: .None
+        old_sub_camera_view: .None
+    }
+}
+
+impl Default for ComputedCameraValues {
+    fn default() -> ComputedCameraValues {
+        ComputedCameraValues.default()
+    }
+}
+
+/// Physical camera parameters used to derive EV100 exposure values.
+@derive(Copy, Eq)
+pub struct PhysicalCameraParameters {
+    pub aperture_f_stops: f32
+    pub shutter_speed_s: f32
+    pub sensitivity_iso: f32
+    pub sensor_height: f32
+}
+
+/// Returns default `PhysicalCameraParameters` (f/1.0, 1/125s, ISO 100, 18.66mm Super 35 sensor).
+pub fn PhysicalCameraParameters.default() -> PhysicalCameraParameters {
+    PhysicalCameraParameters {
+        aperture_f_stops: 1.0
+        shutter_speed_s: 1.0 / 125.0
+        sensitivity_iso: 100.0
+        sensor_height: 0.01866
+    }
+}
+
+impl Default for PhysicalCameraParameters {
+    fn default() -> PhysicalCameraParameters {
+        PhysicalCameraParameters.default()
+    }
+}
+
+/// Computes the EV100 value from aperture, shutter speed, and ISO sensitivity.
+pub fn PhysicalCameraParameters.ev100(params: PhysicalCameraParameters) -> f32 {
+    vogelleiche_math.log2(
+        params.aperture_f_stops * params.aperture_f_stops * 100.0
+            / (params.shutter_speed_s * params.sensitivity_iso)
+    )
+}
+
+/// EV100 constant for bright direct sunlight (`15.0`).
+pub const EV100_SUNLIGHT: f32 = 15.0
+
+/// EV100 constant for overcast daylight (`12.0`).
+pub const EV100_OVERCAST: f32 = 12.0
+
+/// EV100 constant for indoor lighting (`7.0`).
+pub const EV100_INDOOR: f32 = 7.0
+
+/// EV100 constant calibrated to match Blender's default exposure (`9.7`).
+pub const EV100_BLENDER: f32 = 9.7
+
+/// Controls how much energy a `Camera3d` absorbs from incoming light using EV100.
+@derive(Copy, Eq)
+pub struct Exposure {
+    pub ev100: f32
+}
+
+/// Sunlight preset (`ev100 = 15.0`).
+pub const EXPOSURE_SUNLIGHT: Exposure = Exposure { ev100: EV100_SUNLIGHT }
+
+/// Overcast preset (`ev100 = 12.0`).
+pub const EXPOSURE_OVERCAST: Exposure = Exposure { ev100: EV100_OVERCAST }
+
+/// Indoor preset (`ev100 = 7.0`).
+pub const EXPOSURE_INDOOR: Exposure = Exposure { ev100: EV100_INDOOR }
+
+/// Blender-matched default preset (`ev100 = 9.7`).
+pub const EXPOSURE_BLENDER: Exposure = Exposure { ev100: EV100_BLENDER }
+
+/// Returns the sunlight `Exposure` preset.
+pub fn Exposure.sunlight() -> Exposure {
+    EXPOSURE_SUNLIGHT
+}
+
+/// Returns the overcast `Exposure` preset.
+pub fn Exposure.overcast() -> Exposure {
+    EXPOSURE_OVERCAST
+}
+
+/// Returns the indoor `Exposure` preset.
+pub fn Exposure.indoor() -> Exposure {
+    EXPOSURE_INDOOR
+}
+
+/// Returns the Blender-matched `Exposure` preset.
+pub fn Exposure.blender() -> Exposure {
+    EXPOSURE_BLENDER
+}
+
+/// Creates an `Exposure` from `PhysicalCameraParameters`.
+pub fn Exposure.from_physical_camera(params: PhysicalCameraParameters) -> Exposure {
+    Exposure { ev100: params.ev100() }
+}
+
+/// Converts `ev100` to linear exposure multiplier (`2^(-ev100) / 1.2`).
+pub fn Exposure.exposure(e: Exposure) -> f32 {
+    vogelleiche_math.exp2(-e.ev100) / 1.2
+}
+
+impl Default for Exposure {
+    fn default() -> Exposure {
+        EXPOSURE_BLENDER
+    }
+}
+
+/// Error returned when converting between world space and viewport space fails.
+@derive(Copy, Eq, Hash)
+pub enum ViewportConversionError {
+    /// Pre-computed viewport size is not available.
+    NoViewportSize
+    /// Point lies in front of the camera's near plane (`ndc.z > 1.0`).
+    PastNearPlane
+    /// Point lies beyond the camera's far plane (`ndc.z < 0.0`).
+    PastFarPlane
+    /// NaN or degenerate projection encountered during NDC computation.
+    InvalidData
+}
+
+/// Controls how a `Camera` writes its output to the render target.
+@derive(Copy, Eq)
+pub enum CameraOutputMode {
+    /// Write camera output to the configured render target.
+    Write {
+        clear_color: ClearColorConfig
+    }
+    /// Skip writing to the final render target (leave in intermediate textures).
+    Skip
+}
+
+impl Default for CameraOutputMode {
+    fn default() -> CameraOutputMode {
+        .Write { clear_color: .Default }
+    }
+}
+
+/// Handle identifying an externally managed texture view.
+@derive(Copy, Eq, Hash)
+pub struct ManualTextureViewHandle {
+    pub id: u32
+}
+
+impl Default for ManualTextureViewHandle {
+    fn default() -> ManualTextureViewHandle {
+        ManualTextureViewHandle { id: 0 }
+    }
+}
+
+/// Render target that writes to an image asset handle.
+@derive(Copy, Eq)
+pub struct ImageRenderTarget {
+    pub handle: vogelleiche_asset.handle.Handle
+    pub scale_factor: f32
+}
+
+/// Creates an `ImageRenderTarget` with `scale_factor = 1.0`.
+pub fn ImageRenderTarget.from_handle(handle: vogelleiche_asset.handle.Handle) -> ImageRenderTarget {
+    ImageRenderTarget {
+        handle
+        scale_factor: 1.0
+    }
+}
+
+/// Target surface that a `Camera` renders into.
+@derive(Copy, Eq)
+pub enum RenderTarget {
+    Window(vogelleiche_window.WindowRef)
+    Image(ImageRenderTarget)
+    TextureView(ManualTextureViewHandle)
+    None {
+        size: vogelleiche_math.UVec2
+    }
+}
+
+impl Default for RenderTarget {
+    fn default() -> RenderTarget {
+        .Window(vogelleiche_window.WindowRef.default())
+    }
+}
+
+/// Creates a `RenderTarget.Image` from an asset handle with default scale factor `1.0`.
+pub fn RenderTarget.from_image_handle(handle: vogelleiche_asset.handle.Handle) -> RenderTarget {
+    .Image(ImageRenderTarget.from_handle(handle))
+}
+
+/// Returns the image handle if this target is `RenderTarget.Image`.
+pub fn RenderTarget.as_image(target: RenderTarget) -> Option<vogelleiche_asset.handle.Handle> {
+    match target {
+        .Image(img) => .Some(img.handle)
+        _ => .None
+    }
+}
+
+/// Normalized render target with primary window resolved to a concrete `Entity`.
+@derive(Copy, Eq)
+pub enum NormalizedRenderTarget {
+    Window(vogelleiche_window.NormalizedWindowRef)
+    Image(ImageRenderTarget)
+    TextureView(ManualTextureViewHandle)
+    None {
+        width: u32
+        height: u32
+    }
+}
+
+/// Normalizes a `RenderTarget`, resolving `WindowRef.Primary` via `primary_window`.
+pub fn RenderTarget.normalize(
+    target: RenderTarget,
+    primary_window: Option<vogelleiche_ecs.entity.Entity>,
+) -> Option<NormalizedRenderTarget> {
+    match target {
+        .Window(window_ref) => match window_ref.normalize(primary_window) {
+            .Some(norm) => .Some(.Window(norm))
+            .None => .None
+        }
+        .Image(img) => .Some(.Image(img))
+        .TextureView(id) => .Some(.TextureView(id))
+        .None { size } => .Some(.None { width: size.x, height: size.y })
+    }
+}
+
+/// Texture usage bitflag: copy source.
+pub const TEXTURE_USAGE_COPY_SRC: u32 = 1
+
+/// Texture usage bitflag: copy destination.
+pub const TEXTURE_USAGE_COPY_DST: u32 = 2
+
+/// Texture usage bitflag: shader texture binding.
+pub const TEXTURE_USAGE_TEXTURE_BINDING: u32 = 4
+
+/// Texture usage bitflag: storage texture binding.
+pub const TEXTURE_USAGE_STORAGE_BINDING: u32 = 8
+
+/// Texture usage bitflag: render attachment.
+pub const TEXTURE_USAGE_RENDER_ATTACHMENT: u32 = 16
+
+/// Controls the texture usage bitmask of a camera's main render texture.
+@derive(Copy, Eq, Hash)
+pub struct CameraMainTextureUsages {
+    pub bits: u32
+}
+
+/// Returns the default `CameraMainTextureUsages` (`RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC`).
+pub fn CameraMainTextureUsages.default() -> CameraMainTextureUsages {
+    CameraMainTextureUsages {
+        bits: TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_TEXTURE_BINDING | TEXTURE_USAGE_COPY_SRC
+    }
+}
+
+impl Default for CameraMainTextureUsages {
+    fn default() -> CameraMainTextureUsages {
+        CameraMainTextureUsages.default()
+    }
+}
+
+/// Returns a new `CameraMainTextureUsages` with `usages` OR'd into the bitmask.
+pub fn CameraMainTextureUsages.with(u: CameraMainTextureUsages, usages: u32) -> CameraMainTextureUsages {
+    CameraMainTextureUsages { bits: u.bits | usages }
+}
+
+/// Returns `true` if all bits in `usages` are enabled.
+pub fn CameraMainTextureUsages.contains(u: CameraMainTextureUsages, usages: u32) -> bool {
+    (u.bits & usages) == usages
+}
+
+/// Core camera component defining viewpoint, viewport, ordering, and coordinate conversions.
+@derive(Eq)
+pub struct Camera {
+    /// Optional sub-rectangle within the render target.
+    pub viewport: Option<Viewport>
+    /// Rendering order (higher values render later, on top of lower orders).
+    pub order: i64
+    /// Whether this camera is active and should render.
+    pub is_active: bool
+    /// Computed projection matrix and render target info.
+    pub computed: ComputedCameraValues
+    /// Output write/skip mode.
+    pub output_mode: CameraOutputMode
+    /// MSAA writeback configuration.
+    pub msaa_writeback: MsaaWriteback
+    /// Clear color behavior for this camera.
+    pub clear_color: ClearColorConfig
+    /// Whether to invert front/back face culling (e.g. mirror cameras).
+    pub invert_culling: bool
+    /// Optional sub-camera view for multi-monitor or tiled rendering.
+    pub sub_camera_view: Option<SubCameraView>
+}
+
+/// Returns a default active `Camera`.
+pub fn Camera.default() -> Camera {
+    Camera {
+        viewport: .None
+        order: 0
+        is_active: true
+        computed: ComputedCameraValues.default()
+        output_mode: .Write { clear_color: .Default }
+        msaa_writeback: .Auto
+        clear_color: .Default
+        invert_culling: false
+        sub_camera_view: .None
+    }
+}
+
+impl Default for Camera {
+    fn default() -> Camera {
+        Camera.default()
+    }
+}
+
+/// Converts a physical size in this camera to a logical size using the target scale factor.
+pub fn Camera.to_logical(cam: Camera, physical_size: vogelleiche_math.UVec2) -> Option<vogelleiche_math.Vec2> {
+    let .Some(info) = cam.computed.target_info else { return .None }
+    .Some(physical_size.as_vec2().div_scalar(info.scale_factor))
+}
+
+/// Returns the full physical size of the render target, ignoring custom `viewport`.
+pub fn Camera.physical_target_size(cam: Camera) -> Option<vogelleiche_math.UVec2> {
+    match cam.computed.target_info {
+        .Some(info) => .Some(info.physical_size)
+        .None => .None
+    }
+}
+
+/// Returns the full logical size of the render target, ignoring custom `viewport`.
+pub fn Camera.logical_target_size(cam: Camera) -> Option<vogelleiche_math.Vec2> {
+    let .Some(info) = cam.computed.target_info else { return .None }
+    cam.to_logical(info.physical_size)
+}
+
+/// Returns the scale factor of the render target, if available.
+pub fn Camera.target_scaling_factor(cam: Camera) -> Option<f32> {
+    match cam.computed.target_info {
+        .Some(info) => .Some(info.scale_factor)
+        .None => .None
+    }
+}
+
+/// Returns the physical size of this camera's viewport (or full target size if `viewport` is `.None`).
+pub fn Camera.physical_viewport_size(cam: Camera) -> Option<vogelleiche_math.UVec2> {
+    match cam.viewport {
+        .Some(vp) => .Some(vp.physical_size)
+        .None => cam.physical_target_size()
+    }
+}
+
+/// Returns the logical size of this camera's viewport (or full logical target size if `viewport` is `.None`).
+pub fn Camera.logical_viewport_size(cam: Camera) -> Option<vogelleiche_math.Vec2> {
+    match cam.viewport {
+        .Some(vp) => cam.to_logical(vp.physical_size)
+        .None => cam.logical_target_size()
+    }
+}
+
+/// Returns the physical bounds `URect` of this camera's viewport.
+pub fn Camera.physical_viewport_rect(cam: Camera) -> Option<vogelleiche_math.URect> {
+    let .Some(size) = cam.physical_viewport_size() else { return .None }
+    let min = match cam.viewport {
+        .Some(vp) => vp.physical_position
+        .None => vogelleiche_math.UVec2.zero()
+    }
+    let max = min.add(size)
+    .Some(vogelleiche_math.URect { min, max })
+}
+
+/// Returns the logical bounds `Rect` of this camera's viewport.
+pub fn Camera.logical_viewport_rect(cam: Camera) -> Option<vogelleiche_math.Rect> {
+    let .Some(phys) = cam.physical_viewport_rect() else { return .None }
+    let .Some(min) = cam.to_logical(phys.min) else { return .None }
+    let .Some(max) = cam.to_logical(phys.max) else { return .None }
+    .Some(vogelleiche_math.Rect { min, max })
+}
+
+/// Returns the camera's computed `clip_from_view` projection matrix.
+pub fn Camera.clip_from_view(cam: Camera) -> vogelleiche_math.Mat4 {
+    cam.computed.clip_from_view
+}
+
+/// Projects a world-space point into Normalized Device Coordinates (`x, y in [-1, 1]`, `z in [0, 1]`).
+pub fn Camera.world_to_ndc(
+    cam: Camera,
+    camera_transform: vogelleiche_transform.GlobalTransform,
+    world_point: vogelleiche_math.Vec3,
+) -> Option<vogelleiche_math.Vec3> {
+    let view_from_world = camera_transform.affine().inverse()
+    let view_point = view_from_world.transform_point3(world_point)
+    let ndc_point = cam.computed.clip_from_view.project_point3(view_point)
+    if ndc_point.is_nan() {
+        return .None
+    }
+    .Some(ndc_point)
+}
+
+/// Unprojects a point from Normalized Device Coordinates back into world space.
+pub fn Camera.ndc_to_world(
+    cam: Camera,
+    camera_transform: vogelleiche_transform.GlobalTransform,
+    ndc_point: vogelleiche_math.Vec3,
+) -> Option<vogelleiche_math.Vec3> {
+    let view_point = cam.computed.clip_from_view.inverse().project_point3(ndc_point)
+    let world_point = camera_transform.affine().transform_point3(view_point)
+    if world_point.is_nan() {
+        return .None
+    }
+    .Some(world_point)
+}
+
+/// Converts NDC depth to linear view-space Z for perspective projections (negative in front of camera).
+pub fn Camera.depth_ndc_to_view_z(cam: Camera, ndc_depth: f32) -> f32 {
+    let near = cam.computed.clip_from_view.w_axis.z
+    -near / ndc_depth
+}
+
+/// Converts NDC depth to linear view-space Z for orthographic projections (negative in front of camera).
+pub fn Camera.depth_ndc_to_view_z_2d(cam: Camera, ndc_depth: f32) -> f32 {
+    -(cam.computed.clip_from_view.w_axis.z - ndc_depth) / cam.computed.clip_from_view.z_axis.z
+}
+
+/// Converts a logical viewport coordinate (origin top-left) to 2D NDC (`[-1, 1]`, origin center, +Y up).
+pub fn Camera.viewport_to_ndc(
+    cam: Camera,
+    viewport_position: vogelleiche_math.Vec2,
+) -> Result<vogelleiche_math.Vec2, ViewportConversionError> {
+    let .Some(target_rect) = cam.logical_viewport_rect() else {
+        return .Err(.NoViewportSize)
+    }
+    let rect_size = target_rect.size()
+    if rect_size.x == 0.0 || rect_size.y == 0.0 {
+        return .Err(.InvalidData)
+    }
+    let rect_relative = viewport_position.sub(target_rect.min).div(rect_size)
+    let ndc = rect_relative.mul_scalar(2.0).sub(vogelleiche_math.Vec2.one())
+    .Ok(vogelleiche_math.Vec2.new(ndc.x, -ndc.y))
+}
+
+priv fn world_to_viewport_core(
+    cam: Camera,
+    camera_transform: vogelleiche_transform.GlobalTransform,
+    world_position: vogelleiche_math.Vec3,
+) -> Result<(vogelleiche_math.Vec2, f32), ViewportConversionError> {
+    let .Some(target_rect) = cam.logical_viewport_rect() else {
+        return .Err(.NoViewportSize)
+    }
+    let .Some(ndc) = cam.world_to_ndc(camera_transform, world_position) else {
+        return .Err(.InvalidData)
+    }
+    if ndc.z < 0.0 {
+        return .Err(.PastFarPlane)
+    }
+    if ndc.z > 1.0 {
+        return .Err(.PastNearPlane)
+    }
+    let depth = ndc.z
+    let flipped = vogelleiche_math.Vec2.new(ndc.x, -ndc.y)
+    let viewport_pos = flipped
+        .add(vogelleiche_math.Vec2.one())
+        .mul_scalar(0.5)
+        .mul(target_rect.size())
+        .add(target_rect.min)
+    .Ok((viewport_pos, depth))
+}
+
+/// Converts a world-space 3D position into logical viewport coordinates (origin top-left).
+pub fn Camera.world_to_viewport(
+    cam: Camera,
+    camera_transform: vogelleiche_transform.GlobalTransform,
+    world_position: vogelleiche_math.Vec3,
+) -> Result<vogelleiche_math.Vec2, ViewportConversionError> {
+    match world_to_viewport_core(cam, camera_transform, world_position) {
+        .Ok((pos, _)) => .Ok(pos)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Converts a world-space 3D position into logical viewport coordinates plus positive view-space depth.
+pub fn Camera.world_to_viewport_with_depth(
+    cam: Camera,
+    camera_transform: vogelleiche_transform.GlobalTransform,
+    world_position: vogelleiche_math.Vec3,
+) -> Result<vogelleiche_math.Vec3, ViewportConversionError> {
+    match world_to_viewport_core(cam, camera_transform, world_position) {
+        .Ok((pos, ndc_depth)) => {
+            let depth = -cam.depth_ndc_to_view_z(ndc_depth)
+            .Ok(pos.extend(depth))
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Computes a 3D world-space `Ray3d` starting on the near plane and passing through `viewport_position`.
+pub fn Camera.viewport_to_world(
+    cam: Camera,
+    camera_transform: vogelleiche_transform.GlobalTransform,
+    viewport_position: vogelleiche_math.Vec2,
+) -> Result<vogelleiche_shape.Ray3d, ViewportConversionError> {
+    let ndc_xy = match cam.viewport_to_ndc(viewport_position) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+
+    let ndc_point_near = ndc_xy.extend(1.0)
+    // Use EPSILON instead of 0.0 because an infinite reverse-Z projection maps Z = 0 to infinity/NaN.
+    let ndc_point_far = ndc_xy.extend(std.f32.EPSILON)
+    let view_from_clip = cam.computed.clip_from_view.inverse()
+    let world_from_view = camera_transform.affine()
+
+    let view_point_near = view_from_clip.project_point3(ndc_point_near)
+    let view_point_far = view_from_clip.project_point3(ndc_point_far)
+    let view_dir = view_point_far.sub(view_point_near)
+    let origin = world_from_view.transform_point3(view_point_near)
+    let direction_vec = world_from_view.transform_vector3(view_dir)
+
+    if origin.is_nan() {
+        return .Err(.InvalidData)
+    }
+
+    match vogelleiche_math.Dir3.new(direction_vec) {
+        .Ok(direction) => .Ok(vogelleiche_shape.Ray3d.new(origin, direction))
+        .Err(_) => .Err(.InvalidData)
+    }
+}
+
+/// Computes a 2D world-space point on the near plane corresponding to `viewport_position`.
+pub fn Camera.viewport_to_world_2d(
+    cam: Camera,
+    camera_transform: vogelleiche_transform.GlobalTransform,
+    viewport_position: vogelleiche_math.Vec2,
+) -> Result<vogelleiche_math.Vec2, ViewportConversionError> {
+    let ndc = match cam.viewport_to_ndc(viewport_position) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let .Some(world_near) = cam.ndc_to_world(camera_transform, ndc.extend(1.0)) else {
+        return .Err(.InvalidData)
+    }
+    .Ok(world_near.truncate())
+}
+
+/// Marker component enabling the 2D camera render graph.
+@derive(Copy, Eq, Hash)
+pub struct Camera2d {}
+
+impl Default for Camera2d {
+    fn default() -> Camera2d {
+        Camera2d {}
+    }
+}
+
+/// Depth clear operation performed for the main 3D render pass.
+@derive(Copy, Eq)
+pub enum Camera3dDepthLoadOp {
+    /// Clear depth buffer to the given value (`0.0` is the far plane under reverse-Z).
+    Clear(f32)
+    /// Load existing depth values from memory.
+    Load
+}
+
+impl Default for Camera3dDepthLoadOp {
+    fn default() -> Camera3dDepthLoadOp {
+        .Clear(0.0)
+    }
+}
+
+/// Texture usage bitmask for the main 3D depth texture.
+@derive(Copy, Eq, Hash)
+pub struct Camera3dDepthTextureUsage {
+    pub bits: u32
+}
+
+impl Default for Camera3dDepthTextureUsage {
+    fn default() -> Camera3dDepthTextureUsage {
+        Camera3dDepthTextureUsage { bits: TEXTURE_USAGE_RENDER_ATTACHMENT }
+    }
+}
+
+/// Component enabling the main 3D camera render graph (right-handed X-right, Y-up, -Z forward).
+@derive(Copy, Eq)
+pub struct Camera3d {
+    pub depth_load_op: Camera3dDepthLoadOp
+    pub depth_texture_usages: Camera3dDepthTextureUsage
+}
+
+/// Returns the default `Camera3d`.
+pub fn Camera3d.default() -> Camera3d {
+    Camera3d {
+        depth_load_op: .Clear(0.0)
+        depth_texture_usages: Camera3dDepthTextureUsage { bits: TEXTURE_USAGE_RENDER_ATTACHMENT }
+    }
+}
+
+impl Default for Camera3d {
+    fn default() -> Camera3d {
+        Camera3d.default()
+    }
+}
+
+/// Marker component enabling an intermediate HDR render texture for a camera.
+@derive(Copy, Eq, Hash)
+pub struct Hdr {}
+
+impl Default for Hdr {
+    fn default() -> Hdr {
+        Hdr {}
+    }
+}
+
+/// Marker component moving tonemapping into a separate fullscreen pass.
+@derive(Copy, Eq, Hash)
+pub struct TonemappingPass {}
+
+impl Default for TonemappingPass {
+    fn default() -> TonemappingPass {
+        TonemappingPass {}
+    }
+}
+
+/// Color space used for alpha compositing on a camera.
+@derive(Copy, Eq, Hash)
+pub enum CompositingSpace {
+    Srgb
+    Linear
+    Oklab
+}
+
+impl Default for CompositingSpace {
+    fn default() -> CompositingSpace {
+        .Srgb
+    }
+}
+
+/// Returns `true` if `space` is `CompositingSpace.Linear`.
+pub fn CompositingSpace.is_linear(space: CompositingSpace) -> bool {
+    match space {
+        .Linear => true
+        _ => false
+    }
+}
+
+/// Marker component identifying the LOD origin entity used for shadow-map visibility ranges.
+@derive(Copy, Eq, Hash)
+pub struct ShadowLodOrigin {}
+
+impl Default for ShadowLodOrigin {
+    fn default() -> ShadowLodOrigin {
+        ShadowLodOrigin {}
+    }
+}

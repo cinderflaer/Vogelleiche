@@ -1,0 +1,531 @@
+namespace vogelleiche_camera
+
+/// Trait for computing an axis-aligned bounding box from a mesh or geometry type.
+pub trait MeshAabb {
+    fn get_aabb(m: Self) -> Option<Aabb>
+}
+
+impl MeshAabb for vogelleiche_mesh.Mesh {
+    fn get_aabb(m: vogelleiche_mesh.Mesh) -> Option<Aabb> {
+        match m.compute_aabb() {
+            .Some(aabb3d) => .Some(Aabb.from_aabb3d(aabb3d))
+            .None => .None
+        }
+    }
+}
+
+/// An axis-aligned bounding box defined by its center and half-extents.
+@derive(Copy, Eq)
+pub struct Aabb {
+    pub center: vogelleiche_math.Vec3
+    pub half_extents: vogelleiche_math.Vec3
+}
+
+/// Byte size of an encoded `Aabb` (6 little-endian `f32`s = 24 bytes).
+pub const AABB_BYTES: u64 = 24
+
+impl Default for Aabb {
+    fn default() -> Aabb {
+        Aabb {
+            center: vogelleiche_math.Vec3.zero()
+            half_extents: vogelleiche_math.Vec3.zero()
+        }
+    }
+}
+
+/// Creates an `Aabb` from `center` and `half_extents`.
+pub fn Aabb.new(center: vogelleiche_math.Vec3, half_extents: vogelleiche_math.Vec3) -> Aabb {
+    Aabb { center, half_extents }
+}
+
+/// Creates an `Aabb` from minimum and maximum corners.
+pub fn Aabb.from_min_max(minimum: vogelleiche_math.Vec3, maximum: vogelleiche_math.Vec3) -> Aabb {
+    let center = maximum.add(minimum).mul_scalar(0.5)
+    let half_extents = maximum.sub(minimum).mul_scalar(0.5)
+    Aabb { center, half_extents }
+}
+
+/// Returns the tightest `Aabb` enclosing all `points`, or `.None` if `points` is empty.
+pub fn Aabb.enclosing(points: [vogelleiche_math.Vec3]) -> Option<Aabb> {
+    if points.len() == 0 {
+        return .None
+    }
+    let lo = points[0]
+    let hi = points[0]
+    let i: u64 = 1
+    while i < points.len() {
+        let p = points[i]
+        lo = vogelleiche_math.Vec3.min(lo, p)
+        hi = vogelleiche_math.Vec3.max(hi, p)
+        i += 1
+    }
+    .Some(Aabb.from_min_max(lo, hi))
+}
+
+/// Returns the minimum corner of the AABB (`center - half_extents`).
+pub fn Aabb.min(aabb: Aabb) -> vogelleiche_math.Vec3 {
+    aabb.center.sub(aabb.half_extents)
+}
+
+/// Returns the maximum corner of the AABB (`center + half_extents`).
+pub fn Aabb.max(aabb: Aabb) -> vogelleiche_math.Vec3 {
+    aabb.center.add(aabb.half_extents)
+}
+
+/// Calculates the relative radius of the AABB with respect to a plane normal
+/// under the linear basis `world_from_local`.
+pub fn Aabb.relative_radius(
+    aabb: Aabb,
+    p_normal: vogelleiche_math.Vec3,
+    world_from_local: vogelleiche_math.Mat3,
+) -> f32 {
+    let projected = vogelleiche_math.Vec3.new(
+        p_normal.dot(world_from_local.x_axis)
+        p_normal.dot(world_from_local.y_axis)
+        p_normal.dot(world_from_local.z_axis)
+    )
+    projected.abs().dot(aabb.half_extents)
+}
+
+/// Returns `true` if the transformed AABB lies strictly on the positive side of `half_space`.
+pub fn Aabb.is_in_half_space(
+    aabb: Aabb,
+    half_space: vogelleiche_shape.HalfSpace,
+    world_from_local: vogelleiche_math.Affine3A,
+) -> bool {
+    let m = world_from_local.matrix3
+    let abs_m = vogelleiche_math.Mat3.from_cols(
+        m.x_axis.abs()
+        m.y_axis.abs()
+        m.z_axis.abs()
+    )
+    let half_extents_world = abs_m.mul_vec3(aabb.half_extents.abs())
+    let p_normal = half_space.normal()
+    let r = half_extents_world.dot(p_normal.abs())
+    let aabb_center_world = world_from_local.transform_point3(aabb.center)
+    let signed_distance = p_normal.dot(aabb_center_world) + half_space.d()
+    signed_distance > r
+}
+
+/// Fast path of `is_in_half_space` when the AABB is already in world space.
+pub fn Aabb.is_in_half_space_identity(aabb: Aabb, half_space: vogelleiche_shape.HalfSpace) -> bool {
+    let p_normal = half_space.normal()
+    let r = aabb.half_extents.abs().dot(p_normal.abs())
+    let signed_distance = p_normal.dot(aabb.center) + half_space.d()
+    signed_distance > r
+}
+
+/// Converts a `vogelleiche_shape.Aabb3d` into an `Aabb`.
+pub fn Aabb.from_aabb3d(aabb: vogelleiche_shape.Aabb3d) -> Aabb {
+    Aabb {
+        center: aabb.center()
+        half_extents: aabb.half_size()
+    }
+}
+
+/// Converts this `Aabb` into a `vogelleiche_shape.Aabb3d`.
+pub fn Aabb.to_aabb3d(aabb: Aabb) -> vogelleiche_shape.Aabb3d {
+    vogelleiche_shape.Aabb3d.from_min_max(aabb.min(), aabb.max())
+}
+
+/// Creates an `Aabb` tightly enclosing a `Sphere`.
+pub fn Aabb.from_sphere(sphere: Sphere) -> Aabb {
+    Aabb {
+        center: sphere.center
+        half_extents: vogelleiche_math.Vec3.splat(sphere.radius)
+    }
+}
+
+priv fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    let bits = v.to_bits()
+    out.push((bits & 255).to_u8())
+    out.push(((bits >> 8) & 255).to_u8())
+    out.push(((bits >> 16) & 255).to_u8())
+    out.push(((bits >> 24) & 255).to_u8())
+}
+
+priv fn read_f32_le(bytes: [u8], offset: u64) -> f32 {
+    let b0 = bytes[offset].to_u32()
+    let b1 = bytes[offset + 1].to_u32()
+    let b2 = bytes[offset + 2].to_u32()
+    let b3 = bytes[offset + 3].to_u32()
+    let bits = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    std.f32.from_bits(bits)
+}
+
+/// Encodes an `Aabb` as 24 little-endian bytes for ECS component storage.
+pub fn Aabb.to_bytes(aabb: Aabb) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(AABB_BYTES)
+    push_f32_le(mut out, aabb.center.x)
+    push_f32_le(mut out, aabb.center.y)
+    push_f32_le(mut out, aabb.center.z)
+    push_f32_le(mut out, aabb.half_extents.x)
+    push_f32_le(mut out, aabb.half_extents.y)
+    push_f32_le(mut out, aabb.half_extents.z)
+    out
+}
+
+/// Decodes an `Aabb` from a 24-byte slice.
+pub fn Aabb.from_bytes(bytes: [u8]) -> Option<Aabb> {
+    if bytes.len() != AABB_BYTES {
+        return .None
+    }
+    .Some(Aabb {
+        center: vogelleiche_math.Vec3.new(
+            read_f32_le(bytes, 0)
+            read_f32_le(bytes, 4)
+            read_f32_le(bytes, 8)
+        )
+        half_extents: vogelleiche_math.Vec3.new(
+            read_f32_le(bytes, 12)
+            read_f32_le(bytes, 16)
+            read_f32_le(bytes, 20)
+        )
+    })
+}
+
+/// A bounding sphere defined by a center and a radius.
+@derive(Copy, Eq)
+pub struct Sphere {
+    pub center: vogelleiche_math.Vec3
+    pub radius: f32
+}
+
+/// Byte size of an encoded `Sphere` (4 little-endian `f32`s = 16 bytes).
+pub const SPHERE_BYTES: u64 = 16
+
+impl Default for Sphere {
+    fn default() -> Sphere {
+        Sphere {
+            center: vogelleiche_math.Vec3.zero()
+            radius: 0.0
+        }
+    }
+}
+
+/// Creates a `Sphere` from `center` and `radius`.
+pub fn Sphere.new(center: vogelleiche_math.Vec3, radius: f32) -> Sphere {
+    Sphere { center, radius }
+}
+
+/// Returns `true` if this sphere intersects the oriented bounding box formed by
+/// transforming `aabb` by `world_from_local`.
+pub fn Sphere.intersects_obb(
+    sphere: Sphere,
+    aabb: Aabb,
+    world_from_local: vogelleiche_math.Affine3A,
+) -> bool {
+    let aabb_center_world = world_from_local.transform_point3(aabb.center)
+    let v = aabb_center_world.sub(sphere.center)
+    let d_sq = v.length_squared()
+    let d = vogelleiche_math.sqrt(d_sq)
+    let relative_radius_unscaled = aabb.relative_radius(v, world_from_local.matrix3)
+    d_sq <= sphere.radius * d + relative_radius_unscaled
+}
+
+/// Encodes a `Sphere` as 16 little-endian bytes for ECS component storage.
+pub fn Sphere.to_bytes(sphere: Sphere) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(SPHERE_BYTES)
+    push_f32_le(mut out, sphere.center.x)
+    push_f32_le(mut out, sphere.center.y)
+    push_f32_le(mut out, sphere.center.z)
+    push_f32_le(mut out, sphere.radius)
+    out
+}
+
+/// Decodes a `Sphere` from a 16-byte slice.
+pub fn Sphere.from_bytes(bytes: [u8]) -> Option<Sphere> {
+    if bytes.len() != SPHERE_BYTES {
+        return .None
+    }
+    .Some(Sphere {
+        center: vogelleiche_math.Vec3.new(
+            read_f32_le(bytes, 0)
+            read_f32_le(bytes, 4)
+            read_f32_le(bytes, 8)
+        )
+        radius: read_f32_le(bytes, 12)
+    })
+}
+
+/// Controls which near/far clipping planes are tested during frustum OBB intersection.
+@derive(Copy, Eq, Hash)
+pub struct FrustumPlaneTest {
+    pub intersect_near: bool
+    pub intersect_far: bool
+}
+
+/// Test all 6 frustum planes including near and far.
+pub const FRUSTUM_PLANES_ALL: FrustumPlaneTest = FrustumPlaneTest {
+    intersect_near: true
+    intersect_far: true
+}
+
+/// Test left/right/top/bottom and near plane (skip far plane, standard for infinite reverse-Z).
+pub const FRUSTUM_PLANES_NO_FAR: FrustumPlaneTest = FrustumPlaneTest {
+    intersect_near: true
+    intersect_far: false
+}
+
+/// A 3D view frustum component used for camera frustum culling.
+///
+/// The 6 half-spaces are ordered `[left, right, top, bottom, near, far]`.
+@derive(Eq)
+pub struct Frustum {
+    pub half_spaces: [vogelleiche_shape.HalfSpace; 6]
+}
+
+impl Default for Frustum {
+    fn default() -> Frustum {
+        let hs = vogelleiche_shape.HalfSpace.default()
+        Frustum { half_spaces: [hs, hs, hs, hs, hs, hs] }
+    }
+}
+
+/// Wraps a `vogelleiche_shape.ViewFrustum` as a `Frustum`.
+pub fn Frustum.from_view_frustum(vf: vogelleiche_shape.ViewFrustum) -> Frustum {
+    Frustum {
+        half_spaces: [vf.left, vf.right, vf.top, vf.bottom, vf.near, vf.far]
+    }
+}
+
+/// Converts this `Frustum` into a `vogelleiche_shape.ViewFrustum`.
+pub fn Frustum.to_view_frustum(f: Frustum) -> vogelleiche_shape.ViewFrustum {
+    vogelleiche_shape.ViewFrustum {
+        left: f.half_spaces[0]
+        right: f.half_spaces[1]
+        top: f.half_spaces[2]
+        bottom: f.half_spaces[3]
+        near: f.half_spaces[4]
+        far: f.half_spaces[5]
+    }
+}
+
+/// Extracts a `Frustum` from a `clip_from_world` matrix.
+pub fn Frustum.from_clip_from_world(clip_from_world: vogelleiche_math.Mat4) -> Frustum {
+    Frustum.from_view_frustum(vogelleiche_shape.ViewFrustum.from_clip_from_world(clip_from_world))
+}
+
+/// Extracts a `Frustum` from a `clip_from_world` matrix without a far plane.
+pub fn Frustum.from_clip_from_world_no_far(clip_from_world: vogelleiche_math.Mat4) -> Frustum {
+    Frustum.from_view_frustum(vogelleiche_shape.ViewFrustum.from_clip_from_world_no_far(clip_from_world))
+}
+
+/// Extracts a `Frustum` from `clip_from_world` with a custom far plane.
+pub fn Frustum.from_clip_from_world_custom_far(
+    clip_from_world: vogelleiche_math.Mat4,
+    view_translation: vogelleiche_math.Vec3,
+    view_backward: vogelleiche_math.Vec3,
+    far: f32,
+) -> Frustum {
+    Frustum.from_view_frustum(
+        vogelleiche_shape.ViewFrustum.from_clip_from_world_custom_far(
+            clip_from_world,
+            view_translation,
+            view_backward,
+            far,
+        )
+    )
+}
+
+/// Returns the 8 corner points of this frustum, if all plane intersections exist.
+pub fn Frustum.corners(f: Frustum) -> Option<Vec<vogelleiche_math.Vec3>> {
+    f.to_view_frustum().corners()
+}
+
+/// Returns `true` if `sphere` intersects this frustum.
+pub fn Frustum.intersects_sphere(f: Frustum, sphere: Sphere, intersect_far: bool) -> bool {
+    let sphere_center = sphere.center.extend(1.0)
+    let limit: u64 = if intersect_far { 6 } else { 5 }
+    let i: u64 = 0
+    while i < limit {
+        let half_space = f.half_spaces[i]
+        if half_space.normal_d().dot(sphere_center) + sphere.radius <= 0.0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Returns `true` if the oriented bounding box (`aabb` transformed by `world_from_local`)
+/// intersects this frustum under `planes`.
+pub fn Frustum.intersects_obb(
+    f: Frustum,
+    aabb: Aabb,
+    world_from_local: vogelleiche_math.Affine3A,
+    planes: FrustumPlaneTest,
+) -> bool {
+    let aabb_center_world = world_from_local.transform_point3(aabb.center).extend(1.0)
+    let i: u64 = 0
+    while i < 6 {
+        let skip = (i == vogelleiche_shape.FRUSTUM_NEAR_PLANE_IDX && !planes.intersect_near)
+            || (i == vogelleiche_shape.FRUSTUM_FAR_PLANE_IDX && !planes.intersect_far)
+        if !skip {
+            let half_space = f.half_spaces[i]
+            let p_normal = half_space.normal()
+            let relative_radius = aabb.relative_radius(p_normal, world_from_local.matrix3)
+            if half_space.normal_d().dot(aabb_center_world) + relative_radius <= 0.0 {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+/// Fast path of `intersects_obb` for an already world-space `Aabb` testing all 6 planes.
+pub fn Frustum.intersects_obb_identity(f: Frustum, aabb: Aabb) -> bool {
+    let aabb_center_world = aabb.center.extend(1.0)
+    let i: u64 = 0
+    while i < 6 {
+        let half_space = f.half_spaces[i]
+        let p_normal = half_space.normal()
+        let relative_radius = aabb.half_extents.abs().dot(p_normal.abs())
+        if half_space.normal_d().dot(aabb_center_world) + relative_radius <= 0.0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Returns `true` if this frustum completely contains the transformed `Aabb`.
+pub fn Frustum.contains_aabb(
+    f: Frustum,
+    aabb: Aabb,
+    world_from_local: vogelleiche_math.Affine3A,
+) -> bool {
+    let i: u64 = 0
+    while i < 6 {
+        if !aabb.is_in_half_space(f.half_spaces[i], world_from_local) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Fast path of `contains_aabb` when the `Aabb` is already in world space.
+pub fn Frustum.contains_aabb_identity(f: Frustum, aabb: Aabb) -> bool {
+    let i: u64 = 0
+    while i < 6 {
+        if !aabb.is_in_half_space_identity(f.half_spaces[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Orientation of a single face of a cubemap (`+X, -X, +Y, -Y, +Z, -Z`).
+@derive(Copy, Eq)
+pub struct CubeMapFace {
+    pub target: vogelleiche_math.Vec3
+    pub up: vogelleiche_math.Vec3
+}
+
+/// Returns the 6 standard cubemap faces in `[+X, -X, +Y, -Y, +Z, -Z]` order.
+pub fn cube_map_faces() -> [CubeMapFace; 6] {
+    [
+        CubeMapFace { target: vogelleiche_math.Vec3.x_axis(), up: vogelleiche_math.Vec3.y_axis() }
+        CubeMapFace { target: vogelleiche_math.Vec3.neg_x(), up: vogelleiche_math.Vec3.y_axis() }
+        CubeMapFace { target: vogelleiche_math.Vec3.y_axis(), up: vogelleiche_math.Vec3.z_axis() }
+        CubeMapFace { target: vogelleiche_math.Vec3.neg_y(), up: vogelleiche_math.Vec3.neg_z() }
+        CubeMapFace { target: vogelleiche_math.Vec3.neg_z(), up: vogelleiche_math.Vec3.y_axis() }
+        CubeMapFace { target: vogelleiche_math.Vec3.z_axis(), up: vogelleiche_math.Vec3.y_axis() }
+    ]
+}
+
+/// Returns the human-readable name for a cubemap face index (`0..6`).
+pub fn face_index_to_name(face_index: u64) -> str {
+    match face_index {
+        0 => "+x"
+        1 => "-x"
+        2 => "+y"
+        3 => "-y"
+        4 => "+z"
+        5 => "-z"
+        _ => "invalid"
+    }
+}
+
+/// Six frusta for a point-light or reflection cubemap.
+@derive(Eq)
+pub struct CubemapFrusta {
+    pub frusta: [Frustum; 6]
+}
+
+impl Default for CubemapFrusta {
+    fn default() -> CubemapFrusta {
+        CubemapFrusta {
+            frusta: [
+                Frustum.default()
+                Frustum.default()
+                Frustum.default()
+                Frustum.default()
+                Frustum.default()
+                Frustum.default()
+            ]
+        }
+    }
+}
+
+/// Creates a `CubemapFrusta` from 6 frusta.
+pub fn CubemapFrusta.new(move frusta: [Frustum; 6]) -> CubemapFrusta {
+    CubemapFrusta { frusta }
+}
+
+/// Order of faces in a packed cubemap image.
+@derive(Copy, Eq, Hash)
+pub enum CubemapLayout {
+    CrossVertical
+    CrossHorizontal
+    SequenceVertical
+    SequenceHorizontal
+}
+
+impl Default for CubemapLayout {
+    fn default() -> CubemapLayout {
+        .CrossVertical
+    }
+}
+
+/// A directional light's per-view list of shadow cascade frusta.
+pub struct CascadesFrusta {
+    pub frusta: vogelleiche_ecs.entity.EntityHashMap<Vec<Frustum>>
+}
+
+/// Creates an empty `CascadesFrusta`.
+pub fn CascadesFrusta.new() -> CascadesFrusta {
+    CascadesFrusta {
+        frusta: vogelleiche_ecs.entity.EntityHashMap.new()
+    }
+}
+
+/// Inserts or replaces the cascade frusta for `view`.
+pub fn CascadesFrusta.insert(
+    mut cf: CascadesFrusta,
+    view: vogelleiche_ecs.entity.Entity,
+    move cascades: Vec<Frustum>,
+) {
+    let _ = cf.frusta.insert(view, move cascades)
+}
+
+/// Returns a read-only view of the cascade frusta for `view`, if present.
+pub fn CascadesFrusta.get_view(
+    cf: CascadesFrusta,
+    view: vogelleiche_ecs.entity.Entity,
+) -> Option<view Vec<Frustum>> {
+    cf.frusta.get_view(view)
+}
+
+/// Clears all stored cascade frusta.
+pub fn CascadesFrusta.clear(mut cf: CascadesFrusta) {
+    cf.frusta.clear()
+}
+
+/// Returns the number of views tracked by `cf`.
+pub fn CascadesFrusta.len(cf: CascadesFrusta) -> u64 {
+    cf.frusta.len()
+}
