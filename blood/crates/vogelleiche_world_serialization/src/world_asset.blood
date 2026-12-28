@@ -1,0 +1,588 @@
+namespace vogelleiche_world_serialization
+
+/// Serialization format metadata for a `WorldAsset`.
+@derive(Copy, Eq, Hash)
+pub enum WorldFormat {
+    Ron
+    Json
+}
+
+/// Infers a `WorldFormat` from a file extension (e.g. `"scn.ron"`, `"ron"`, `"scn"`, `"scn.json"`, `"json"`).
+pub fn WorldFormat.from_extension(ext: str) -> Option<WorldFormat> {
+    if ext == "scn.ron" || ext == "ron" || ext == "scn" {
+        return .Some(.Ron)
+    }
+    if ext == "scn.json" || ext == "json" {
+        return .Some(.Json)
+    }
+    .None
+}
+
+/// Returns the canonical multi-part file extension for `fmt`.
+pub fn WorldFormat.extension(fmt: WorldFormat) -> str {
+    match fmt {
+        .Ron => "scn.ron"
+        .Json => "scn.json"
+    }
+}
+
+/// Payload stored inside a `WorldAsset`: either a static `Scene` snapshot or a `DynamicScene`.
+pub enum WorldAssetData {
+    Scene(vogelleiche_scene.Scene)
+    Dynamic(vogelleiche_scene.DynamicScene)
+}
+
+/// Wrapper around a `vogelleiche_scene.Scene` or `vogelleiche_scene.DynamicScene`
+/// carrying its `WorldFormat` metadata.
+pub struct WorldAsset {
+    pub format: WorldFormat
+    pub data: WorldAssetData
+}
+
+/// Wraps a static `Scene` as a `WorldAsset` with `format` metadata.
+pub fn WorldAsset.from_scene(move scene: vogelleiche_scene.Scene, format: WorldFormat) -> WorldAsset {
+    WorldAsset {
+        format
+        data: .Scene(move scene)
+    }
+}
+
+/// Wraps a `DynamicScene` as a `WorldAsset` with `format` metadata.
+pub fn WorldAsset.from_dynamic_scene(
+    move scene: vogelleiche_scene.DynamicScene,
+    format: WorldFormat,
+) -> WorldAsset {
+    WorldAsset {
+        format
+        data: .Dynamic(move scene)
+    }
+}
+
+/// Returns `true` if this asset stores a `DynamicScene`.
+pub fn WorldAsset.is_dynamic(asset: WorldAsset) -> bool {
+    asset.data is .Dynamic(_)
+}
+
+/// Returns a cloned `DynamicScene` if this asset is dynamic, or `.None` if it is a static `Scene`.
+pub fn WorldAsset.as_dynamic_scene(asset: WorldAsset) -> Option<vogelleiche_scene.DynamicScene> {
+    match asset.data {
+        .Dynamic(ds) => .Some(ds.clone())
+        .Scene(_) => .None
+    }
+}
+
+/// Converts this `WorldAsset` into a `DynamicScene` (cloning if dynamic, or extracting from the `Scene` world).
+pub fn WorldAsset.to_dynamic_scene(asset: WorldAsset) -> vogelleiche_scene.DynamicScene {
+    match asset.data {
+        .Dynamic(ds) => ds.clone()
+        .Scene(sc) => vogelleiche_scene.DynamicScene.from_world(sc.world)
+    }
+}
+
+/// Serializes `asset` according to its `format` metadata (`Ron` or `Json`).
+pub fn WorldAsset.serialize(asset: WorldAsset) -> str fails { WorldSerializationError } {
+    let ds = asset.to_dynamic_scene()
+    match asset.format {
+        .Ron => serialize_dynamic_scene_ron_pretty(ds)
+        .Json => serialize_dynamic_scene_json_pretty(ds)?
+    }
+}
+
+/// Deserializes `text` into a dynamic `WorldAsset` using `format`.
+pub fn WorldAsset.deserialize(
+    text: str,
+    format: WorldFormat,
+) -> WorldAsset fails { WorldSerializationError } {
+    let ds = match format {
+        .Ron => deserialize_dynamic_scene_ron(text)?
+        .Json => deserialize_dynamic_scene_json(text)?
+    }
+    WorldAsset.from_dynamic_scene(move ds, format)
+}
+
+// ============================================================================
+// DynamicScene <-> RON Serialization
+// ============================================================================
+
+/// Converts a `vogelleiche_scene.DynamicScene` into its canonical `RonValue` tree:
+///
+/// ```ron
+/// (
+///     resources: {
+///         "type.Path": <value>,
+///     },
+///     entities: {
+///         <entity_bits>: (
+///             components: {
+///                 "type.Path": <value>,
+///             },
+///         ),
+///     },
+/// )
+/// ```
+pub fn dynamic_scene_to_ron_value(scene: vogelleiche_scene.DynamicScene) -> RonValue {
+    let res_entries: Vec<(RonValue, RonValue)> = Vec.with_capacity(scene.resources.len())
+    for i in 0..scene.resources.len() {
+        let res = scene.resources[i]
+        res_entries.push((.Str(res.type_path.clone()), reflect_to_ron(res.value)))
+    }
+
+    let ent_entries: Vec<(RonValue, RonValue)> = Vec.with_capacity(scene.entities.len())
+    for i in 0..scene.entities.len() {
+        let ent = scene.entities[i]
+        let comp_entries: Vec<(RonValue, RonValue)> = Vec.with_capacity(ent.components.len())
+        for j in 0..ent.components.len() {
+            let comp = ent.components[j]
+            comp_entries.push((.Str(comp.type_path.clone()), reflect_to_ron(comp.value)))
+        }
+        let ent_fields: Vec<(str, RonValue)> = [("components", .Map(move comp_entries))]
+        let ent_val = RonValue.Struct { name: .None, fields: move ent_fields }
+        ent_entries.push((.Int(ent.entity.to_bits().to_i64()), move ent_val))
+    }
+
+    let root_fields: Vec<(str, RonValue)> = [
+        ("resources", .Map(move res_entries))
+        ("entities", .Map(move ent_entries))
+    ]
+    .Struct { name: .None, fields: move root_fields }
+}
+
+/// Decodes a `vogelleiche_scene.DynamicScene` from a `RonValue`.
+///
+/// Accepts both map-keyed `entities: { <bits>: (components: { ... }) }` (canonical RON)
+/// and list-based `entities: [ (entity: <bits>, components: { ... }) ]`.
+pub fn dynamic_scene_from_ron_value(
+    value: RonValue,
+) -> vogelleiche_scene.DynamicScene fails { WorldSerializationError } {
+    let fields = match value {
+        .Struct { fields: f, .. } => f
+        _ => fail .InvalidStructure { reason: "world RON root must be a struct" }
+    }
+    let scene = vogelleiche_scene.DynamicScene.new()
+
+    for i in 0..fields.len() {
+        let (fname, fval) = fields[i]
+        if fname == "resources" {
+            let entries = match fval {
+                .Map(e) => e
+                _ => fail .InvalidStructure { reason: "'resources' must be a RON map" }
+            }
+            for j in 0..entries.len() {
+                let (k, v) = entries[j]
+                let type_path = match k {
+                    .Str(s) => s
+                    _ => fail .InvalidStructure { reason: "resource key must be a string type path" }
+                }
+                scene.add_resource(type_path, ron_to_reflect(v))
+            }
+        } else if fname == "entities" {
+            match fval {
+                .Map(ent_map) => {
+                    for j in 0..ent_map.len() {
+                        let (ek, ev) = ent_map[j]
+                        let bits = match ek {
+                            .Int(n) => {
+                                if n < 0 {
+                                    fail .InvalidStructure { reason: "entity ID cannot be negative" }
+                                }
+                                n.to_u64()
+                            }
+                            _ => fail .InvalidStructure { reason: "entity map key must be an integer" }
+                        }
+                        let dyn_ent = parse_ron_entity_body(bits, ev)?
+                        scene.add_entity(move dyn_ent)
+                    }
+                }
+                .List(ent_list) => {
+                    for j in 0..ent_list.len() {
+                        let dyn_ent = parse_ron_entity_list_entry(ent_list[j])?
+                        scene.add_entity(move dyn_ent)
+                    }
+                }
+                _ => fail .InvalidStructure { reason: "'entities' must be a RON map or list" }
+            }
+        }
+    }
+    scene
+}
+
+priv fn parse_ron_entity_body(
+    bits: u64,
+    body: RonValue,
+) -> vogelleiche_scene.DynamicEntity fails { WorldSerializationError } {
+    let ent_fields = match body {
+        .Struct { fields: f, .. } => f
+        _ => fail .InvalidStructure { reason: "entity entry body must be a RON struct" }
+    }
+    let dyn_ent = vogelleiche_scene.DynamicEntity.new(vogelleiche_ecs.entity.Entity.from_bits(bits))
+    for i in 0..ent_fields.len() {
+        let (fname, fval) = ent_fields[i]
+        if fname == "components" {
+            let comps = match fval {
+                .Map(entries) => entries
+                _ => fail .InvalidStructure { reason: "'components' must be a RON map" }
+            }
+            for j in 0..comps.len() {
+                let (ck, cv) = comps[j]
+                let type_path = match ck {
+                    .Str(s) => s
+                    _ => fail .InvalidStructure { reason: "component key must be a string type path" }
+                }
+                dyn_ent.insert_component(type_path, ron_to_reflect(cv))
+            }
+        }
+    }
+    dyn_ent
+}
+
+priv fn parse_ron_entity_list_entry(
+    entry: RonValue,
+) -> vogelleiche_scene.DynamicEntity fails { WorldSerializationError } {
+    let ent_fields = match entry {
+        .Struct { fields: f, .. } => f
+        _ => fail .InvalidStructure { reason: "entity list entry must be a RON struct" }
+    }
+    let bits_opt: Option<u64> = .None
+    let comps_opt: Option<Vec<(RonValue, RonValue)>> = .None
+    for i in 0..ent_fields.len() {
+        let (fname, fval) = ent_fields[i]
+        if fname == "entity" {
+            match fval {
+                .Int(n) => {
+                    if n < 0 {
+                        fail .InvalidStructure { reason: "entity ID cannot be negative" }
+                    }
+                    bits_opt = .Some(n.to_u64())
+                }
+                _ => fail .InvalidStructure { reason: "'entity' field must be an integer" }
+            }
+        } else if fname == "components" {
+            match fval {
+                .Map(entries) => comps_opt = .Some(entries.clone())
+                _ => fail .InvalidStructure { reason: "'components' must be a RON map" }
+            }
+        }
+    }
+    let .Some(bits) = bits_opt else {
+        fail .InvalidStructure { reason: "entity list entry missing 'entity' field" }
+    }
+    let dyn_ent = vogelleiche_scene.DynamicEntity.new(vogelleiche_ecs.entity.Entity.from_bits(bits))
+    if comps_opt is .Some(comps) {
+        for j in 0..comps.len() {
+            let (ck, cv) = comps[j]
+            let type_path = match ck {
+                .Str(s) => s
+                _ => fail .InvalidStructure { reason: "component key must be a string type path" }
+            }
+            dyn_ent.insert_component(type_path, ron_to_reflect(cv))
+        }
+    }
+    dyn_ent
+}
+
+/// Serializes a `DynamicScene` to compact RON text.
+pub fn serialize_dynamic_scene_ron(scene: vogelleiche_scene.DynamicScene) -> str {
+    format_ron(dynamic_scene_to_ron_value(scene))
+}
+
+/// Serializes a `DynamicScene` to pretty-printed RON text.
+pub fn serialize_dynamic_scene_ron_pretty(scene: vogelleiche_scene.DynamicScene) -> str {
+    format_ron_pretty(dynamic_scene_to_ron_value(scene))
+}
+
+/// Deserializes a `DynamicScene` from RON text.
+pub fn deserialize_dynamic_scene_ron(
+    text: str,
+) -> vogelleiche_scene.DynamicScene fails { WorldSerializationError } {
+    let ron_val = parse_ron(text) catch { e => fail .Ron(e) }
+    dynamic_scene_from_ron_value(ron_val)?
+}
+
+// ============================================================================
+// DynamicScene <-> JSON Serialization
+// ============================================================================
+
+/// Serializes a `DynamicScene` to compact JSON text.
+pub fn serialize_dynamic_scene_json(scene: vogelleiche_scene.DynamicScene) -> str {
+    scene.to_json()
+}
+
+/// Serializes a `DynamicScene` to pretty-printed JSON text.
+pub fn serialize_dynamic_scene_json_pretty(
+    scene: vogelleiche_scene.DynamicScene,
+) -> str fails { WorldSerializationError } {
+    scene.to_json_pretty() catch { e => fail .Scene(e) }
+}
+
+/// Deserializes a `DynamicScene` from JSON text.
+pub fn deserialize_dynamic_scene_json(
+    text: str,
+) -> vogelleiche_scene.DynamicScene fails { WorldSerializationError } {
+    vogelleiche_scene.DynamicScene.from_json(text) catch { e => fail .Scene(e) }
+}
+
+// ============================================================================
+// WorldAssetLoader (AssetServer integration for .scn.ron & .scn.json)
+// ============================================================================
+
+/// Asset loader registering `.scn.ron`, `.scn`, and `.scn.json` world serialization formats
+/// with `vogelleiche_asset.server.AssetServer`.
+@derive(Copy, Eq)
+pub struct WorldAssetLoader {
+    pub default_format: WorldFormat
+}
+
+/// Creates a new `WorldAssetLoader` defaulting to `WorldFormat.Ron`.
+pub fn WorldAssetLoader.new() -> WorldAssetLoader {
+    WorldAssetLoader { default_format: .Ron }
+}
+
+/// Returns the file extensions handled by `WorldAssetLoader`.
+pub fn WorldAssetLoader.extensions() -> Vec<str> {
+    ["scn.ron", "scn", "scn.json"]
+}
+
+/// Registers `.scn.ron`/`.scn` and `.scn.json` loaders on `server`.
+///
+/// At load time, raw bytes are validated as UTF-8 and parsed as RON or JSON `DynamicScene`s;
+/// invalid assets fail with `AssetLoadError.LoaderError`. Valid assets are stored as their
+/// validated canonical payload bytes for retrieval via `WorldAssetLoader.load_world_asset`.
+pub fn WorldAssetLoader.register(mut server: vogelleiche_asset.server.AssetServer) {
+    server.register_loader(
+        vogelleiche_asset.server.AssetLoaderEntry.new(
+            "vogelleiche_world_ron",
+            ["scn.ron", "scn"],
+            { raw, path => load_world_ron_bytes(raw, path) },
+        ),
+    )
+    server.register_loader(
+        vogelleiche_asset.server.AssetLoaderEntry.new(
+            "vogelleiche_world_json",
+            ["scn.json"],
+            { raw, path => load_world_json_bytes(raw, path) },
+        ),
+    )
+}
+
+/// Decodes raw UTF-8 bytes into a `WorldAsset` using `format`.
+pub fn WorldAssetLoader.decode_payload(
+    bytes: [u8],
+    format: WorldFormat,
+) -> WorldAsset fails { WorldSerializationError } {
+    let text = std.text.from_utf8_slice(bytes) catch {
+        _ => fail .InvalidUtf8 { reason: "world asset payload is not valid UTF-8" }
+    }
+    WorldAsset.deserialize(text, format)?
+}
+
+/// Retrieves and decodes a loaded `WorldAsset` from `server` by `AssetId`.
+pub fn WorldAssetLoader.load_world_asset(
+    server: vogelleiche_asset.server.AssetServer,
+    id: vogelleiche_asset.id.AssetId,
+) -> WorldAsset fails { WorldSerializationError } {
+    let .Some(payload) = server.get_loaded_payload(id) else {
+        fail .InvalidStructure { reason: "world asset is not loaded in AssetServer" }
+    }
+    let text = std.text.from_utf8(payload) catch {
+        _ => fail .InvalidUtf8 { reason: "loaded world asset payload is not valid UTF-8" }
+    }
+    let trimmed = text.trim()
+    let fmt: WorldFormat = if trimmed.starts_with("{") {
+        .Json
+    } else {
+        .Ron
+    }
+    WorldAsset.deserialize(text, fmt)?
+}
+
+priv fn load_world_ron_bytes(
+    raw: Vec<u8>,
+    _path: vogelleiche_asset.path.AssetPath,
+) -> Result<Vec<u8>, str> {
+    let text = std.text.from_utf8(raw) catch {
+        _ => return .Err("invalid UTF-8 in RON world asset")
+    }
+    let scene = deserialize_dynamic_scene_ron(text) catch {
+        e => return .Err(std.text.show(e))
+    }
+    let canonical = serialize_dynamic_scene_ron(scene)
+    .Ok(std.bytes.of_str(canonical))
+}
+
+priv fn load_world_json_bytes(
+    raw: Vec<u8>,
+    _path: vogelleiche_asset.path.AssetPath,
+) -> Result<Vec<u8>, str> {
+    let text = std.text.from_utf8(raw) catch {
+        _ => return .Err("invalid UTF-8 in JSON world asset")
+    }
+    let scene = deserialize_dynamic_scene_json(text) catch {
+        e => return .Err(std.text.show(e))
+    }
+    let canonical = serialize_dynamic_scene_json(scene)
+    .Ok(std.bytes.of_str(canonical))
+}
+
+// ============================================================================
+// WorldAssetSpawner (delegates to vogelleiche_scene.SceneSpawner)
+// ============================================================================
+
+/// Manages deferred spawning, child parenting, despawning, instance readiness events,
+/// and hot-reload re-spawning of `WorldAsset`s by delegating to `vogelleiche_scene.SceneSpawner`.
+pub struct WorldAssetSpawner {
+    priv inner: vogelleiche_scene.SceneSpawner
+}
+
+/// Creates a new empty `WorldAssetSpawner`.
+pub fn WorldAssetSpawner.new() -> WorldAssetSpawner {
+    WorldAssetSpawner { inner: vogelleiche_scene.SceneSpawner.new() }
+}
+
+/// Queues spawning a static `Scene` world asset, returning its `InstanceId`.
+pub fn WorldAssetSpawner.spawn(
+    mut spawner: WorldAssetSpawner,
+    handle: vogelleiche_asset.handle.Handle,
+) -> vogelleiche_scene.InstanceId {
+    spawner.inner.spawn(handle)
+}
+
+/// Queues spawning a `DynamicScene` world asset, returning its `InstanceId`.
+pub fn WorldAssetSpawner.spawn_dynamic(
+    mut spawner: WorldAssetSpawner,
+    handle: vogelleiche_asset.handle.Handle,
+) -> vogelleiche_scene.InstanceId {
+    spawner.inner.spawn_dynamic(handle)
+}
+
+/// Queues spawning a static `Scene` world asset parented beneath `parent`.
+pub fn WorldAssetSpawner.spawn_as_child(
+    mut spawner: WorldAssetSpawner,
+    handle: vogelleiche_asset.handle.Handle,
+    parent: vogelleiche_ecs.entity.Entity,
+) -> vogelleiche_scene.InstanceId {
+    spawner.inner.spawn_as_child(handle, parent)
+}
+
+/// Queues spawning a `DynamicScene` world asset parented beneath `parent`.
+pub fn WorldAssetSpawner.spawn_dynamic_as_child(
+    mut spawner: WorldAssetSpawner,
+    handle: vogelleiche_asset.handle.Handle,
+    parent: vogelleiche_ecs.entity.Entity,
+) -> vogelleiche_scene.InstanceId {
+    spawner.inner.spawn_dynamic_as_child(handle, parent)
+}
+
+/// Queues despawning all instances of asset `id`.
+pub fn WorldAssetSpawner.despawn(
+    mut spawner: WorldAssetSpawner,
+    id: vogelleiche_asset.id.AssetId,
+) {
+    spawner.inner.despawn(id)
+}
+
+/// Queues despawning a single instance `instance_id`.
+pub fn WorldAssetSpawner.despawn_instance(
+    mut spawner: WorldAssetSpawner,
+    instance_id: vogelleiche_scene.InstanceId,
+) {
+    spawner.inner.despawn_instance(instance_id)
+}
+
+/// Immediately despawns all instances of asset `id` in `world`.
+pub fn WorldAssetSpawner.despawn_sync(
+    mut spawner: WorldAssetSpawner,
+    mut world: vogelleiche_ecs.world.World,
+    id: vogelleiche_asset.id.AssetId,
+) {
+    spawner.inner.despawn_sync(mut world, id)
+}
+
+/// Immediately despawns a single instance `instance_id` in `world`.
+pub fn WorldAssetSpawner.despawn_instance_sync(
+    mut spawner: WorldAssetSpawner,
+    mut world: vogelleiche_ecs.world.World,
+    instance_id: vogelleiche_scene.InstanceId,
+) {
+    spawner.inner.despawn_instance_sync(mut world, instance_id)
+}
+
+/// Returns `true` if `instance_id` is currently spawned and ready.
+pub fn WorldAssetSpawner.instance_is_ready(
+    spawner: WorldAssetSpawner,
+    instance_id: vogelleiche_scene.InstanceId,
+) -> bool {
+    spawner.inner.instance_is_ready(instance_id)
+}
+
+/// Returns all entities spawned for `instance_id`.
+pub fn WorldAssetSpawner.iter_instance_entities(
+    spawner: WorldAssetSpawner,
+    instance_id: vogelleiche_scene.InstanceId,
+) -> Vec<vogelleiche_ecs.entity.Entity> {
+    spawner.inner.iter_instance_entities(instance_id)
+}
+
+/// Returns a `SceneInstance` snapshot for `instance_id`, if active.
+pub fn WorldAssetSpawner.get_instance(
+    spawner: WorldAssetSpawner,
+    instance_id: vogelleiche_scene.InstanceId,
+) -> Option<vogelleiche_scene.SceneInstance> {
+    spawner.inner.get_instance(instance_id)
+}
+
+/// Drains and returns all `SceneInstanceReady` events emitted since the last drain.
+pub fn WorldAssetSpawner.drain_ready_events(
+    mut spawner: WorldAssetSpawner,
+) -> Vec<vogelleiche_scene.SceneInstanceReady> {
+    spawner.inner.drain_ready_events()
+}
+
+/// Returns the number of currently active world instances.
+pub fn WorldAssetSpawner.active_instance_count(spawner: WorldAssetSpawner) -> u64 {
+    spawner.inner.active_instance_count()
+}
+
+/// Returns the number of queued spawns waiting for their assets to load.
+pub fn WorldAssetSpawner.pending_spawn_count(spawner: WorldAssetSpawner) -> u64 {
+    spawner.inner.pending_spawn_count()
+}
+
+/// Processes queued despawns, hot-reload `AssetEvent.Modified`/`Removed` events, and pending
+/// spawns using default codecs.
+pub fn WorldAssetSpawner.update_spawned_worlds(
+    mut spawner: WorldAssetSpawner,
+    mut world: vogelleiche_ecs.world.World,
+    scenes: vogelleiche_asset.assets.Assets<vogelleiche_scene.Scene>,
+    dynamic_scenes: vogelleiche_asset.assets.Assets<vogelleiche_scene.DynamicScene>,
+    scene_events: [vogelleiche_asset.assets.AssetEvent<vogelleiche_scene.Scene>],
+    dynamic_events: [vogelleiche_asset.assets.AssetEvent<vogelleiche_scene.DynamicScene>],
+) fails { WorldSerializationError } {
+    spawner.inner.update_spawned_scenes(
+        mut world,
+        scenes,
+        dynamic_scenes,
+        scene_events,
+        dynamic_events,
+    ) catch { e => fail .Scene(e) }
+}
+
+/// Processes queued despawns, hot-reload `AssetEvent.Modified`/`Removed` events, and pending
+/// spawns using custom `codecs`.
+pub fn WorldAssetSpawner.update_spawned_worlds_with_codecs(
+    mut spawner: WorldAssetSpawner,
+    mut world: vogelleiche_ecs.world.World,
+    scenes: vogelleiche_asset.assets.Assets<vogelleiche_scene.Scene>,
+    dynamic_scenes: vogelleiche_asset.assets.Assets<vogelleiche_scene.DynamicScene>,
+    scene_events: [vogelleiche_asset.assets.AssetEvent<vogelleiche_scene.Scene>],
+    dynamic_events: [vogelleiche_asset.assets.AssetEvent<vogelleiche_scene.DynamicScene>],
+    codecs: vogelleiche_scene.SceneCodecRegistry,
+) fails { WorldSerializationError } {
+    spawner.inner.update_spawned_scenes_with_codecs(
+        mut world,
+        scenes,
+        dynamic_scenes,
+        scene_events,
+        dynamic_events,
+        codecs,
+    ) catch { e => fail .Scene(e) }
+}
