@@ -1,0 +1,299 @@
+namespace vogelleiche_remote
+
+/// Maximum HTTP/1.1 header section size accepted by the live TCP transport (64 KiB).
+pub const MAX_HTTP_HEADER_BYTES: u64 = 65536
+
+/// Maximum HTTP/1.1 body size accepted by the live TCP transport (16 MiB).
+pub const MAX_HTTP_BODY_BYTES: u64 = 16777216
+
+/// Errors returned by the live TCP HTTP/1.1 VRP server and client.
+@derive(Eq)
+pub enum VrpTcpError {
+    InvalidAddress(str)
+    HttpParse(HttpParseError)
+    InvalidUtf8
+    ConnectionClosed
+    HeaderTooLarge
+    BodyTooLarge
+}
+
+impl std.Show for VrpTcpError {
+    fn show(err: VrpTcpError, mut s: str) {
+        match err {
+            .InvalidAddress(addr) => s.push("Invalid TCP address: $addr")
+            .HttpParse(pe) => {
+                s.push("HTTP parse error: ")
+                s.push(std.text.show(pe))
+            }
+            .InvalidUtf8 => s.push("TCP HTTP frame contained invalid UTF-8")
+            .ConnectionClosed => s.push("TCP peer closed connection before completing HTTP frame")
+            .HeaderTooLarge => s.push("HTTP header section exceeded 64 KiB limit")
+            .BodyTooLarge => s.push("HTTP body exceeded 16 MiB limit")
+        }
+    }
+}
+
+/// Summary of a single HTTP/1.1 JSON-RPC 2.0 exchange served by `VrpTcpListener.serve_one`.
+pub struct VrpServedRequest {
+    pub raw_request: str
+    pub response: HttpResponse
+    pub bytes_received: u64
+    pub bytes_sent: u64
+}
+
+/// Live OS TCP listener serving VRP JSON-RPC 2.0 over HTTP/1.1 using `std.sys.Net`.
+///
+/// `linear` so the underlying OS socket descriptor is always released via `VrpTcpListener.close`.
+pub linear struct VrpTcpListener {
+    priv fd: std.os.Fd
+    priv host: str
+    priv port: u16
+    priv config: RemoteHttpConfig
+}
+
+priv fn resolve_socket_addr(host: str, port: u16) -> std.sys.SocketAddr fails { VrpTcpError } {
+    let normalized = if host == "localhost" { "127.0.0.1" } else { host }
+    match try std.sys.SocketAddr.parse_ip(normalized, port) {
+        .Ok(addr) => addr
+        .Err(_) => fail .InvalidAddress("$host:$port")
+    }
+}
+
+/// Finds the byte index of `\r\n\r\n` inside `buf`, or `.None` if not yet present.
+priv fn find_crlf_crlf(buf: [u8]) -> Option<u64> {
+    let n = buf.len()
+    if n < 4 {
+        return .None
+    }
+    for i in 0..(n - 3) {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Extracts a `Content-Length` header value from a raw HTTP header block (case-insensitive).
+priv fn parse_content_length_from_head(head: str) -> Option<u64> fails { VrpTcpError } {
+    let lines = head.split("\r\n")
+    for i in 1..lines.len() {
+        let line = lines[i]
+        match try line.find(":") {
+            .Ok(colon) => {
+                let name = line[0..colon].trim()
+                let lower = std.bytes.Bytes.with_capacity(name.len())
+                for k in 0..name.len() {
+                    let b = name.byte(k)
+                    if b >= 'A' && b <= 'Z' {
+                        lower.push_byte(b + 32)
+                    } else {
+                        lower.push_byte(b)
+                    }
+                }
+                let key = match try lower.to_str() {
+                    .Ok(s) => s
+                    .Err(_) => fail .InvalidUtf8
+                }
+                if key == "content-length" {
+                    let val = line[colon + 1..line.len()].trim()
+                    let parsed: Option<u64> = try std.num.parse_u64(val)
+                    let .Some(n) = parsed else {
+                        fail .HttpParse(.InvalidContentLength)
+                    }
+                    return .Some(n)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+/// Reads a complete HTTP/1.1 frame (headers + `Content-Length` body, or until EOF when
+/// `Content-Length` is omitted) from an open TCP socket `fd`.
+pub fn read_http_frame_from_fd(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, VrpTcpError } {
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    let header_end: Option<u64> = .None
+    let expected_body: Option<u64> = .None
+
+    loop {
+        if header_end is .None {
+            if find_crlf_crlf(buf.view_of()) is .Some(pos) {
+                if pos > MAX_HTTP_HEADER_BYTES {
+                    fail .HeaderTooLarge
+                }
+                let head_slice = buf.view_of()[0..pos]
+                let head_str = match try std.text.from_utf8_slice(head_slice) {
+                    .Ok(s) => s
+                    .Err(_) => fail .InvalidUtf8
+                }
+                let cl = parse_content_length_from_head(head_str)?
+                if cl is .Some(n) {
+                    if n > MAX_HTTP_BODY_BYTES {
+                        fail .BodyTooLarge
+                    }
+                }
+                header_end = .Some(pos)
+                expected_body = cl
+            } else if buf.len() > MAX_HTTP_HEADER_BYTES {
+                fail .HeaderTooLarge
+            }
+        }
+
+        if header_end is .Some(pos) {
+            let body_start = pos + 4
+            let body_have = buf.len() - body_start
+            if expected_body is .Some(want) {
+                if body_have >= want {
+                    let frame_len = body_start + want
+                    let frame_slice = buf.view_of()[0..frame_len]
+                    return match try std.text.from_utf8_slice(frame_slice) {
+                        .Ok(s) => s
+                        .Err(_) => fail .InvalidUtf8
+                    }
+                }
+            }
+        }
+
+        let got = std.sys.Net.recv(fd, mut buf)?
+        if got == 0 {
+            if header_end is .Some(pos) {
+                let body_start = pos + 4
+                let body_have = buf.len() - body_start
+                if expected_body is .Some(want) {
+                    if body_have < want {
+                        fail .ConnectionClosed
+                    }
+                }
+                return match try buf.to_str() {
+                    .Ok(s) => s
+                    .Err(_) => fail .InvalidUtf8
+                }
+            }
+            fail .ConnectionClosed
+        }
+        if buf.len() > MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES {
+            fail .BodyTooLarge
+        }
+    }
+}
+
+/// Binds a live TCP listener on `host:port` (pass `port: 0` for an OS-assigned ephemeral port).
+pub fn VrpTcpListener.bind(
+    host: str,
+    port: u16,
+) -> VrpTcpListener needs { std.sys.Net } fails { std.sys.IoError, VrpTcpError } {
+    let config = RemoteHttpConfig.default().with_host(host).with_port(port)
+    VrpTcpListener.bind_with_config(move config)?
+}
+
+/// Binds a live TCP listener using a full `RemoteHttpConfig` (preserving custom headers).
+pub fn VrpTcpListener.bind_with_config(
+    move config: RemoteHttpConfig,
+) -> VrpTcpListener needs { std.sys.Net } fails { std.sys.IoError, VrpTcpError } {
+    let addr = resolve_socket_addr(config.host, config.port)?
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true
+        reuse_port: false
+        backlog: 128
+        v6_only: .None
+    }
+    let fd = std.sys.Net.listen(addr, opts)?
+    let bound_port = match try std.sys.Net.local_port(fd) {
+        .Ok(p) => p
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+    let host = config.host.clone()
+    let updated_cfg = config.with_port(bound_port)
+    VrpTcpListener {
+        fd: move fd
+        host
+        port: bound_port
+        config: move updated_cfg
+    }
+}
+
+/// Returns the actual bound TCP port (useful when bound with ephemeral port `0`).
+pub fn VrpTcpListener.local_port(listener: VrpTcpListener) -> u16 {
+    listener.port
+}
+
+/// Returns the configured bind host string.
+pub fn VrpTcpListener.host(listener: VrpTcpListener) -> str {
+    listener.host.clone()
+}
+
+/// Returns the HTTP URL `"http://<host>:<bound_port>/"`.
+pub fn VrpTcpListener.url(listener: VrpTcpListener) -> str {
+    listener.config.url()
+}
+
+/// Accepts one live TCP connection, reads its HTTP/1.1 JSON-RPC 2.0 request, dispatches it
+/// against `methods` and `bridge`, sends the serialized HTTP/1.1 response, and closes the client socket.
+pub fn VrpTcpListener.serve_one(
+    listener: VrpTcpListener,
+    methods: RemoteMethods,
+    mut bridge: RemoteWorldBridge,
+) -> VrpServedRequest needs { std.sys.Net } fails { std.sys.IoError, VrpTcpError } {
+    let client = std.sys.Net.accept(listener.fd)?
+    defer std.sys.Net.close_quiet(move client)
+    let raw_req = read_http_frame_from_fd(client)?
+    let bytes_received = raw_req.len()
+    let resp = handle_http_rpc(raw_req, methods, listener.config, mut bridge)
+    let wire_resp = format_http_response(resp)
+    let resp_bytes = std.bytes.of_str(wire_resp)
+    let bytes_sent = resp_bytes.len()
+    std.sys.Net.send(client, resp_bytes.view_of())?
+    VrpServedRequest {
+        raw_request: move raw_req
+        response: move resp
+        bytes_received
+        bytes_sent
+    }
+}
+
+/// Closes the underlying listening OS socket cleanly.
+pub fn VrpTcpListener.close(move listener: VrpTcpListener) needs { std.sys.Net } {
+    let VrpTcpListener { fd, host: _, port: _, config: _ } = move listener
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Builds a wire-ready HTTP/1.1 POST request frame for a VRP JSON-RPC 2.0 call.
+pub fn build_vrp_http_post(host: str, port: u16, json_body: str) -> str {
+    let headers = HttpHeaders.new()
+    headers.insert("Host", "$host:$port")
+    headers.insert("Content-Type", "application/json")
+    headers.insert("Connection", "close")
+    headers.insert("Content-Length", "${json_body.len()}")
+    let req = HttpRequest {
+        method: "POST"
+        path: "/"
+        version: "HTTP/1.1"
+        headers
+        body: json_body.clone()
+    }
+    format_http_request(req)
+}
+
+/// Connects over live TCP to `host:port`, sends an HTTP/1.1 `POST /` JSON-RPC 2.0 request,
+/// reads and parses the full HTTP/1.1 response, and closes the socket.
+pub fn vrp_tcp_post(
+    host: str,
+    port: u16,
+    json_body: str,
+) -> HttpResponse needs { std.sys.Net } fails { std.sys.IoError, VrpTcpError } {
+    let addr = resolve_socket_addr(host, port)?
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let wire_req = build_vrp_http_post(host, port, json_body)
+    let req_bytes = std.bytes.of_str(wire_req)
+    std.sys.Net.send(fd, req_bytes.view_of())?
+    let raw_resp = read_http_frame_from_fd(fd)?
+    match try parse_http_response(raw_resp) {
+        .Ok(resp) => resp
+        .Err(pe) => fail .HttpParse(pe)
+    }
+}
