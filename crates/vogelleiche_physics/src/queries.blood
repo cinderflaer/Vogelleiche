@@ -1,0 +1,627 @@
+namespace vogelleiche_physics
+
+/// Result of a 2D raycast hit.
+@derive(Copy, Eq)
+pub struct RayHit2d {
+    pub body_id: BodyId
+    pub collider_id: ColliderId
+    pub toi: f32
+    pub point: vogelleiche_math.Vec2
+    pub normal: vogelleiche_math.Vec2
+}
+
+/// Result of a 3D raycast hit.
+@derive(Copy, Eq)
+pub struct RayHit3d {
+    pub body_id: BodyId
+    pub collider_id: ColliderId
+    pub toi: f32
+    pub point: vogelleiche_math.Vec3
+    pub normal: vogelleiche_math.Vec3
+}
+
+/// Result of a 2D closest-point projection query.
+@derive(Copy, Eq)
+pub struct PointProjection2d {
+    pub body_id: BodyId
+    pub collider_id: ColliderId
+    pub point: vogelleiche_math.Vec2
+    pub is_inside: bool
+    pub distance: f32
+}
+
+/// Result of a 3D closest-point projection query.
+@derive(Copy, Eq)
+pub struct PointProjection3d {
+    pub body_id: BodyId
+    pub collider_id: ColliderId
+    pub point: vogelleiche_math.Vec3
+    pub is_inside: bool
+    pub distance: f32
+}
+
+priv fn ray_vs_circle_2d(
+    origin: vogelleiche_math.Vec2,
+    dir: vogelleiche_math.Vec2,
+    center: vogelleiche_math.Vec2,
+    radius: f32,
+    max_toi: f32,
+) -> Option<(f32, vogelleiche_math.Vec2)> {
+    let m = origin.sub(center)
+    let b = m.dot(dir)
+    let c = m.dot(m) - radius * radius
+    if c > 0.0 && b > 0.0 {
+        return .None
+    }
+    let discr = b * b - c
+    if discr < 0.0 {
+        return .None
+    }
+    let t = std.f32.max(0.0, -b - std.f32.sqrt(discr))
+    if t > max_toi {
+        return .None
+    }
+    let hit = origin.add(dir.mul_scalar(t))
+    let diff = hit.sub(center)
+    let n = if diff.length_squared() > 1e-8 { diff.normalize() } else { dir.neg() }
+    .Some((t, n))
+}
+
+priv fn ray_vs_aabb_local_2d(
+    origin: vogelleiche_math.Vec2,
+    dir: vogelleiche_math.Vec2,
+    he: vogelleiche_math.Vec2,
+    max_toi: f32,
+) -> Option<(f32, vogelleiche_math.Vec2)> {
+    let tmin: f32 = 0.0
+    let tmax = max_toi
+    let hit_n = dir.neg()
+
+    // X slab
+    if std.f32.abs(dir.x) < 1e-8 {
+        if origin.x < -he.x || origin.x > he.x {
+            return .None
+        }
+    } else {
+        let inv_d = 1.0 / dir.x
+        let t1 = (-he.x - origin.x) * inv_d
+        let t2 = (he.x - origin.x) * inv_d
+        let (lo, hi, n_x): (f32, f32, f32) = if t1 <= t2 { (t1, t2, -1.0) } else { (t2, t1, 1.0) }
+        if lo > tmin {
+            tmin = lo
+            hit_n = vogelleiche_math.Vec2.new(n_x, 0.0)
+        }
+        tmax = std.f32.min(tmax, hi)
+        if tmin > tmax {
+            return .None
+        }
+    }
+
+    // Y slab
+    if std.f32.abs(dir.y) < 1e-8 {
+        if origin.y < -he.y || origin.y > he.y {
+            return .None
+        }
+    } else {
+        let inv_d = 1.0 / dir.y
+        let t1 = (-he.y - origin.y) * inv_d
+        let t2 = (he.y - origin.y) * inv_d
+        let (lo, hi, n_y): (f32, f32, f32) = if t1 <= t2 { (t1, t2, -1.0) } else { (t2, t1, 1.0) }
+        if lo > tmin {
+            tmin = lo
+            hit_n = vogelleiche_math.Vec2.new(0.0, n_y)
+        }
+        tmax = std.f32.min(tmax, hi)
+        if tmin > tmax {
+            return .None
+        }
+    }
+
+    .Some((tmin, hit_n))
+}
+
+priv fn ray_vs_segment_2d(
+    origin: vogelleiche_math.Vec2,
+    dir: vogelleiche_math.Vec2,
+    a: vogelleiche_math.Vec2,
+    b: vogelleiche_math.Vec2,
+    max_toi: f32,
+) -> Option<(f32, vogelleiche_math.Vec2)> {
+    let e = b.sub(a)
+    let denom = dir.perp_dot(e)
+    if std.f32.abs(denom) < 1e-8 {
+        return .None
+    }
+    let ao = a.sub(origin)
+    let t = ao.perp_dot(e) / denom
+    let u = ao.perp_dot(dir) / denom
+    if t >= 0.0 && t <= max_toi && u >= 0.0 && u <= 1.0 {
+        let n_raw = e.perp()
+        let n_len = n_raw.length()
+        let n = if n_len > 1e-8 {
+            let un = n_raw.div_scalar(n_len)
+            if un.dot(dir) <= 0.0 { un } else { un.neg() }
+        } else {
+            dir.neg()
+        }
+        return .Some((t, n))
+    }
+    .None
+}
+
+/// Raycasts a single 2D collider (with optional inflation radius for sphere/circle shapecast).
+pub fn raycast_collider_2d(
+    col: Collider2d,
+    body_pos: vogelleiche_math.Vec2,
+    body_rot: f32,
+    origin: vogelleiche_math.Vec2,
+    dir: vogelleiche_math.Vec2,
+    max_toi: f32,
+    inflate: f32,
+) -> Option<RayHit2d> {
+    let (pos, rot) = collider_world_pose_2d(col, body_pos, body_rot)
+    let local_o = rot2d(origin.sub(pos), -rot)
+    let local_d = rot2d(dir, -rot)
+
+    let res: Option<(f32, vogelleiche_math.Vec2)> = match col.shape {
+        .Ball { radius } => ray_vs_circle_2d(origin, dir, pos, radius + inflate, max_toi)
+        .Cuboid { half_extents } => {
+            let inf = vogelleiche_math.Vec2.new(half_extents.x + inflate, half_extents.y + inflate)
+            if ray_vs_aabb_local_2d(local_o, local_d, inf, max_toi) is .Some((t, ln)) {
+                .Some((t, rot2d(ln, rot)))
+            } else {
+                .None
+            }
+        }
+        .Capsule { half_height, radius } => {
+            let inf = vogelleiche_math.Vec2.new(radius + inflate, half_height + radius + inflate)
+            if ray_vs_aabb_local_2d(local_o, local_d, inf, max_toi) is .Some((t, ln)) {
+                .Some((t, rot2d(ln, rot)))
+            } else {
+                .None
+            }
+        }
+        .Segment { a, b } => {
+            ray_vs_segment_2d(origin, dir, pos.add(rot2d(a, rot)), pos.add(rot2d(b, rot)), max_toi)
+        }
+        .ConvexPolygon { vertices } => {
+            let best: Option<(f32, vogelleiche_math.Vec2)> = .None
+            let best_t = max_toi
+            let n = vertices.len()
+            if n >= 2 {
+                for i in 0..n {
+                    let wa = pos.add(rot2d(vertices[i], rot))
+                    let wb = pos.add(rot2d(vertices[(i + 1) % n], rot))
+                    if ray_vs_segment_2d(origin, dir, wa, wb, best_t) is .Some((t, hn)) {
+                        best_t = t
+                        best = .Some((t, hn))
+                    }
+                }
+            }
+            best
+        }
+        .Heightfield2d { heights, spacing } => {
+            let best: Option<(f32, vogelleiche_math.Vec2)> = .None
+            let best_t = max_toi
+            if heights.len() >= 2 && spacing > 0.0 {
+                let half_w = 0.5 * (heights.len() - 1).to_f32() * spacing
+                for i in 0..(heights.len() - 1) {
+                    let x0 = pos.x - half_w + i.to_f32() * spacing
+                    let x1 = x0 + spacing
+                    let wa = vogelleiche_math.Vec2.new(x0, pos.y + heights[i])
+                    let wb = vogelleiche_math.Vec2.new(x1, pos.y + heights[i + 1])
+                    if ray_vs_segment_2d(origin, dir, wa, wb, best_t) is .Some((t, hn)) {
+                        best_t = t
+                        best = .Some((t, hn))
+                    }
+                }
+            }
+            best
+        }
+    }
+
+    if res is .Some((toi, normal)) {
+        .Some(RayHit2d {
+            body_id: col.body_id
+            collider_id: col.id
+            toi
+            point: origin.add(dir.mul_scalar(toi))
+            normal
+        })
+    } else {
+        .None
+    }
+}
+
+/// Projects a 2D point onto a collider's surface.
+pub fn point_project_collider_2d(
+    col: Collider2d,
+    body_pos: vogelleiche_math.Vec2,
+    body_rot: f32,
+    query: vogelleiche_math.Vec2,
+) -> PointProjection2d {
+    let (pos, rot) = collider_world_pose_2d(col, body_pos, body_rot)
+    let (pt, inside) = match col.shape {
+        .Ball { radius } => {
+            let d = query.sub(pos)
+            let len = d.length()
+            if len <= radius {
+                (query, true)
+            } else {
+                (pos.add(d.mul_scalar(radius / len)), false)
+            }
+        }
+        .Cuboid { half_extents } => {
+            let local = rot2d(query.sub(pos), -rot)
+            let inside_x = std.f32.abs(local.x) <= half_extents.x
+            let inside_y = std.f32.abs(local.y) <= half_extents.y
+            let clamped = vogelleiche_math.Vec2.new(
+                vogelleiche_math.clamp_f32(local.x, -half_extents.x, half_extents.x)
+                vogelleiche_math.clamp_f32(local.y, -half_extents.y, half_extents.y)
+            )
+            (pos.add(rot2d(clamped, rot)), inside_x && inside_y)
+        }
+        .Capsule { half_height, radius } => {
+            let axis = rot2d(vogelleiche_math.Vec2.new(0.0, half_height), rot)
+            let seg_pt = closest_point_on_segment_2d(pos.sub(axis), pos.add(axis), query)
+            let d = query.sub(seg_pt)
+            let len = d.length()
+            if len <= radius {
+                (query, true)
+            } else {
+                (seg_pt.add(d.mul_scalar(radius / len)), false)
+            }
+        }
+        .Segment { a, b } => {
+            let wa = pos.add(rot2d(a, rot))
+            let wb = pos.add(rot2d(b, rot))
+            (closest_point_on_segment_2d(wa, wb, query), false)
+        }
+        _ => {
+            let aabb = compute_aabb_2d(col, body_pos, body_rot)
+            let clamped = aabb.closest_point(query)
+            let is_in = query.x >= aabb.min.x && query.x <= aabb.max.x && query.y >= aabb.min.y && query.y <= aabb.max.y
+            (clamped, is_in)
+        }
+    }
+    PointProjection2d {
+        body_id: col.body_id
+        collider_id: col.id
+        point: pt
+        is_inside: inside
+        distance: query.distance(pt)
+    }
+}
+
+priv fn ray_vs_sphere_3d(
+    origin: vogelleiche_math.Vec3,
+    dir: vogelleiche_math.Vec3,
+    center: vogelleiche_math.Vec3,
+    radius: f32,
+    max_toi: f32,
+) -> Option<(f32, vogelleiche_math.Vec3)> {
+    let m = origin.sub(center)
+    let b = m.dot(dir)
+    let c = m.dot(m) - radius * radius
+    if c > 0.0 && b > 0.0 {
+        return .None
+    }
+    let discr = b * b - c
+    if discr < 0.0 {
+        return .None
+    }
+    let t = std.f32.max(0.0, -b - std.f32.sqrt(discr))
+    if t > max_toi {
+        return .None
+    }
+    let hit = origin.add(dir.mul_scalar(t))
+    let diff = hit.sub(center)
+    let n = if diff.length_squared() > 1e-8 { diff.normalize() } else { dir.neg() }
+    .Some((t, n))
+}
+
+priv fn ray_vs_aabb_local_3d(
+    origin: vogelleiche_math.Vec3,
+    dir: vogelleiche_math.Vec3,
+    he: vogelleiche_math.Vec3,
+    max_toi: f32,
+) -> Option<(f32, vogelleiche_math.Vec3)> {
+    let tmin: f32 = 0.0
+    let tmax = max_toi
+    let hit_n = dir.neg()
+
+    if std.f32.abs(dir.x) < 1e-8 {
+        if origin.x < -he.x || origin.x > he.x {
+            return .None
+        }
+    } else {
+        let inv_d = 1.0 / dir.x
+        let t1 = (-he.x - origin.x) * inv_d
+        let t2 = (he.x - origin.x) * inv_d
+        let (lo, hi, nx): (f32, f32, f32) = if t1 <= t2 { (t1, t2, -1.0) } else { (t2, t1, 1.0) }
+        if lo > tmin {
+            tmin = lo
+            hit_n = vogelleiche_math.Vec3.new(nx, 0.0, 0.0)
+        }
+        tmax = std.f32.min(tmax, hi)
+        if tmin > tmax {
+            return .None
+        }
+    }
+
+    if std.f32.abs(dir.y) < 1e-8 {
+        if origin.y < -he.y || origin.y > he.y {
+            return .None
+        }
+    } else {
+        let inv_d = 1.0 / dir.y
+        let t1 = (-he.y - origin.y) * inv_d
+        let t2 = (he.y - origin.y) * inv_d
+        let (lo, hi, ny): (f32, f32, f32) = if t1 <= t2 { (t1, t2, -1.0) } else { (t2, t1, 1.0) }
+        if lo > tmin {
+            tmin = lo
+            hit_n = vogelleiche_math.Vec3.new(0.0, ny, 0.0)
+        }
+        tmax = std.f32.min(tmax, hi)
+        if tmin > tmax {
+            return .None
+        }
+    }
+
+    if std.f32.abs(dir.z) < 1e-8 {
+        if origin.z < -he.z || origin.z > he.z {
+            return .None
+        }
+    } else {
+        let inv_d = 1.0 / dir.z
+        let t1 = (-he.z - origin.z) * inv_d
+        let t2 = (he.z - origin.z) * inv_d
+        let (lo, hi, nz): (f32, f32, f32) = if t1 <= t2 { (t1, t2, -1.0) } else { (t2, t1, 1.0) }
+        if lo > tmin {
+            tmin = lo
+            hit_n = vogelleiche_math.Vec3.new(0.0, 0.0, nz)
+        }
+        tmax = std.f32.min(tmax, hi)
+        if tmin > tmax {
+            return .None
+        }
+    }
+
+    .Some((tmin, hit_n))
+}
+
+/// Möller–Trumbore ray-triangle intersection.
+priv fn ray_vs_triangle_3d(
+    origin: vogelleiche_math.Vec3,
+    dir: vogelleiche_math.Vec3,
+    v0: vogelleiche_math.Vec3,
+    v1: vogelleiche_math.Vec3,
+    v2: vogelleiche_math.Vec3,
+    max_toi: f32,
+) -> Option<(f32, vogelleiche_math.Vec3)> {
+    let e1 = v1.sub(v0)
+    let e2 = v2.sub(v0)
+    let h = dir.cross(e2)
+    let a = e1.dot(h)
+    if std.f32.abs(a) < 1e-8 {
+        return .None
+    }
+    let f = 1.0 / a
+    let s = origin.sub(v0)
+    let u = f * s.dot(h)
+    if u < 0.0 || u > 1.0 {
+        return .None
+    }
+    let q = s.cross(e1)
+    let v = f * dir.dot(q)
+    if v < 0.0 || u + v > 1.0 {
+        return .None
+    }
+    let t = f * e2.dot(q)
+    if t < 0.0 || t > max_toi {
+        return .None
+    }
+    let n_raw = e1.cross(e2)
+    let n_len = n_raw.length()
+    let n = if n_len > 1e-8 {
+        let un = n_raw.div_scalar(n_len)
+        if un.dot(dir) <= 0.0 { un } else { un.neg() }
+    } else {
+        dir.neg()
+    }
+    .Some((t, n))
+}
+
+/// Raycasts a single 3D collider (with optional inflation radius for sphere/box shapecast).
+pub fn raycast_collider_3d(
+    col: Collider3d,
+    body_pos: vogelleiche_math.Vec3,
+    body_rot: vogelleiche_math.Quat,
+    origin: vogelleiche_math.Vec3,
+    dir: vogelleiche_math.Vec3,
+    max_toi: f32,
+    inflate: f32,
+) -> Option<RayHit3d> {
+    let (pos, rot) = collider_world_pose_3d(col, body_pos, body_rot)
+    let inv_rot = rot.conjugate()
+    let local_o = inv_rot.mul_vec3(origin.sub(pos))
+    let local_d = inv_rot.mul_vec3(dir)
+
+    let res: Option<(f32, vogelleiche_math.Vec3)> = match col.shape {
+        .Ball { radius } => ray_vs_sphere_3d(origin, dir, pos, radius + inflate, max_toi)
+        .Cuboid { half_extents } => {
+            let inf = vogelleiche_math.Vec3.new(
+                half_extents.x + inflate
+                half_extents.y + inflate
+                half_extents.z + inflate
+            )
+            if ray_vs_aabb_local_3d(local_o, local_d, inf, max_toi) is .Some((t, ln)) {
+                .Some((t, rot.mul_vec3(ln)))
+            } else {
+                .None
+            }
+        }
+        .Capsule { half_height, radius } => {
+            let inf = vogelleiche_math.Vec3.new(radius + inflate, half_height + radius + inflate, radius + inflate)
+            if ray_vs_aabb_local_3d(local_o, local_d, inf, max_toi) is .Some((t, ln)) {
+                .Some((t, rot.mul_vec3(ln)))
+            } else {
+                .None
+            }
+        }
+        .Cylinder { half_height, radius } => {
+            let inf = vogelleiche_math.Vec3.new(radius + inflate, half_height + inflate, radius + inflate)
+            if ray_vs_aabb_local_3d(local_o, local_d, inf, max_toi) is .Some((t, ln)) {
+                .Some((t, rot.mul_vec3(ln)))
+            } else {
+                .None
+            }
+        }
+        .Segment { a, b } => {
+            let wa = pos.add(rot.mul_vec3(a))
+            let wb = pos.add(rot.mul_vec3(b))
+            let mid = wa.add(wb).mul_scalar(0.5)
+            ray_vs_sphere_3d(origin, dir, mid, wa.distance(wb) * 0.5 + inflate, max_toi)
+        }
+        .TriMesh { vertices, indices } => {
+            let best: Option<(f32, vogelleiche_math.Vec3)> = .None
+            let best_t = max_toi
+            let tri_count = indices.len() / 3
+            for t in 0..tri_count {
+                let i0 = indices[t * 3].to_u64()
+                let i1 = indices[t * 3 + 1].to_u64()
+                let i2 = indices[t * 3 + 2].to_u64()
+                if i0 < vertices.len() && i1 < vertices.len() && i2 < vertices.len() {
+                    let v0 = pos.add(rot.mul_vec3(vertices[i0]))
+                    let v1 = pos.add(rot.mul_vec3(vertices[i1]))
+                    let v2 = pos.add(rot.mul_vec3(vertices[i2]))
+                    if ray_vs_triangle_3d(origin, dir, v0, v1, v2, best_t) is .Some((ht, hn)) {
+                        best_t = ht
+                        best = .Some((ht, hn))
+                    }
+                }
+            }
+            best
+        }
+        .Heightfield3d { rows, cols, heights, scale } => {
+            let best: Option<(f32, vogelleiche_math.Vec3)> = .None
+            let best_t = max_toi
+            if rows >= 2 && cols >= 2 && heights.len() >= rows * cols {
+                for r in 0..(rows - 1) {
+                    for c in 0..(cols - 1) {
+                        let v00 = heightfield_vertex_3d(pos, rows, cols, heights.view_of(), scale, r, c)
+                        let v10 = heightfield_vertex_3d(pos, rows, cols, heights.view_of(), scale, r, c + 1)
+                        let v01 = heightfield_vertex_3d(pos, rows, cols, heights.view_of(), scale, r + 1, c)
+                        let v11 = heightfield_vertex_3d(pos, rows, cols, heights.view_of(), scale, r + 1, c + 1)
+                        if ray_vs_triangle_3d(origin, dir, v00, v01, v10, best_t) is .Some((ht, hn)) {
+                            best_t = ht
+                            best = .Some((ht, hn))
+                        }
+                        if ray_vs_triangle_3d(origin, dir, v10, v01, v11, best_t) is .Some((ht, hn)) {
+                            best_t = ht
+                            best = .Some((ht, hn))
+                        }
+                    }
+                }
+            }
+            best
+        }
+    }
+
+    if res is .Some((toi, normal)) {
+        .Some(RayHit3d {
+            body_id: col.body_id
+            collider_id: col.id
+            toi
+            point: origin.add(dir.mul_scalar(toi))
+            normal
+        })
+    } else {
+        .None
+    }
+}
+
+/// Projects a 3D point onto a collider's surface.
+pub fn point_project_collider_3d(
+    col: Collider3d,
+    body_pos: vogelleiche_math.Vec3,
+    body_rot: vogelleiche_math.Quat,
+    query: vogelleiche_math.Vec3,
+) -> PointProjection3d {
+    let (pos, rot) = collider_world_pose_3d(col, body_pos, body_rot)
+    let (pt, inside) = match col.shape {
+        .Ball { radius } => {
+            let d = query.sub(pos)
+            let len = d.length()
+            if len <= radius {
+                (query, true)
+            } else {
+                (pos.add(d.mul_scalar(radius / len)), false)
+            }
+        }
+        .Cuboid { half_extents } => {
+            let local = rot.conjugate().mul_vec3(query.sub(pos))
+            let inside_x = std.f32.abs(local.x) <= half_extents.x
+            let inside_y = std.f32.abs(local.y) <= half_extents.y
+            let inside_z = std.f32.abs(local.z) <= half_extents.z
+            let clamped = vogelleiche_math.Vec3.new(
+                vogelleiche_math.clamp_f32(local.x, -half_extents.x, half_extents.x)
+                vogelleiche_math.clamp_f32(local.y, -half_extents.y, half_extents.y)
+                vogelleiche_math.clamp_f32(local.z, -half_extents.z, half_extents.z)
+            )
+            (pos.add(rot.mul_vec3(clamped)), inside_x && inside_y && inside_z)
+        }
+        .Capsule { half_height, radius } => {
+            let axis = rot.mul_vec3(vogelleiche_math.Vec3.new(0.0, half_height, 0.0))
+            let seg_pt = closest_point_on_segment_3d(pos.sub(axis), pos.add(axis), query)
+            let d = query.sub(seg_pt)
+            let len = d.length()
+            if len <= radius {
+                (query, true)
+            } else {
+                (seg_pt.add(d.mul_scalar(radius / len)), false)
+            }
+        }
+        .TriMesh { vertices, indices } => {
+            let best_pt = pos
+            let best_d_sq: f32 = 1e30
+            let tri_count = indices.len() / 3
+            for t in 0..tri_count {
+                let i0 = indices[t * 3].to_u64()
+                let i1 = indices[t * 3 + 1].to_u64()
+                let i2 = indices[t * 3 + 2].to_u64()
+                if i0 < vertices.len() && i1 < vertices.len() && i2 < vertices.len() {
+                    let v0 = pos.add(rot.mul_vec3(vertices[i0]))
+                    let v1 = pos.add(rot.mul_vec3(vertices[i1]))
+                    let v2 = pos.add(rot.mul_vec3(vertices[i2]))
+                    let cp = closest_point_on_triangle_3d(v0, v1, v2, query)
+                    let d_sq = query.distance_squared(cp)
+                    if d_sq < best_d_sq {
+                        best_d_sq = d_sq
+                        best_pt = cp
+                    }
+                }
+            }
+            (best_pt, false)
+        }
+        _ => {
+            let aabb = compute_aabb_3d(col, body_pos, body_rot)
+            let clamped = vogelleiche_math.Vec3.new(
+                vogelleiche_math.clamp_f32(query.x, aabb.min.x, aabb.max.x)
+                vogelleiche_math.clamp_f32(query.y, aabb.min.y, aabb.max.y)
+                vogelleiche_math.clamp_f32(query.z, aabb.min.z, aabb.max.z)
+            )
+            let is_in = query.x >= aabb.min.x && query.x <= aabb.max.x
+                && query.y >= aabb.min.y && query.y <= aabb.max.y
+                && query.z >= aabb.min.z && query.z <= aabb.max.z
+            (clamped, is_in)
+        }
+    }
+    PointProjection3d {
+        body_id: col.body_id
+        collider_id: col.id
+        point: pt
+        is_inside: inside
+        distance: query.distance(pt)
+    }
+}

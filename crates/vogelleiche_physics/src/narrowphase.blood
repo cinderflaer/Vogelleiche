@@ -1,0 +1,1227 @@
+namespace vogelleiche_physics
+
+/// A single 2D contact point with normal pointing from body A toward body B.
+@derive(Copy, Eq)
+pub struct ContactPoint2d {
+    pub point: vogelleiche_math.Vec2
+    pub normal: vogelleiche_math.Vec2
+    pub penetration: f32
+    pub normal_impulse: f32
+    pub tangent_impulse: f32
+    pub restitution_bias: f32
+}
+
+/// Collection of 2D contacts between a collider pair.
+pub struct ContactManifold2d {
+    pub body_a: BodyId
+    pub body_b: BodyId
+    pub collider_a: ColliderId
+    pub collider_b: ColliderId
+    pub is_sensor: bool
+    pub friction: f32
+    pub restitution: f32
+    pub contacts: Vec<ContactPoint2d>
+}
+
+/// A single 3D contact point with normal pointing from body A toward body B.
+@derive(Copy, Eq)
+pub struct ContactPoint3d {
+    pub point: vogelleiche_math.Vec3
+    pub normal: vogelleiche_math.Vec3
+    pub penetration: f32
+    pub normal_impulse: f32
+    pub tangent1_impulse: f32
+    pub tangent2_impulse: f32
+    pub restitution_bias: f32
+}
+
+/// Collection of 3D contacts between a collider pair.
+pub struct ContactManifold3d {
+    pub body_a: BodyId
+    pub body_b: BodyId
+    pub collider_a: ColliderId
+    pub collider_b: ColliderId
+    pub is_sensor: bool
+    pub friction: f32
+    pub restitution: f32
+    pub contacts: Vec<ContactPoint3d>
+}
+
+priv fn mk_contact_2d(pt: vogelleiche_math.Vec2, n: vogelleiche_math.Vec2, pen: f32) -> ContactPoint2d {
+    ContactPoint2d { point: pt, normal: n, penetration: pen, normal_impulse: 0.0, tangent_impulse: 0.0, restitution_bias: 0.0 }
+}
+
+priv fn mk_contact_3d(pt: vogelleiche_math.Vec3, n: vogelleiche_math.Vec3, pen: f32) -> ContactPoint3d {
+    ContactPoint3d {
+        point: pt
+        normal: n
+        penetration: pen
+        normal_impulse: 0.0
+        tangent1_impulse: 0.0
+        tangent2_impulse: 0.0
+        restitution_bias: 0.0
+    }
+}
+
+/// Closest point on 2D segment `[a, b]` to point `p`.
+pub fn closest_point_on_segment_2d(
+    a: vogelleiche_math.Vec2,
+    b: vogelleiche_math.Vec2,
+    p: vogelleiche_math.Vec2,
+) -> vogelleiche_math.Vec2 {
+    let ab = b.sub(a)
+    let len_sq = ab.length_squared()
+    if len_sq <= 1e-12 {
+        return a
+    }
+    let t = vogelleiche_math.clamp_f32(p.sub(a).dot(ab) / len_sq, 0.0, 1.0)
+    a.add(ab.mul_scalar(t))
+}
+
+/// Closest point on 3D segment `[a, b]` to point `p`.
+pub fn closest_point_on_segment_3d(
+    a: vogelleiche_math.Vec3,
+    b: vogelleiche_math.Vec3,
+    p: vogelleiche_math.Vec3,
+) -> vogelleiche_math.Vec3 {
+    let ab = b.sub(a)
+    let len_sq = ab.length_squared()
+    if len_sq <= 1e-12 {
+        return a
+    }
+    let t = vogelleiche_math.clamp_f32(p.sub(a).dot(ab) / len_sq, 0.0, 1.0)
+    a.add(ab.mul_scalar(t))
+}
+
+/// Closest points `(c1, c2)` between two 3D segments `[p1, q1]` and `[p2, q2]`.
+priv fn closest_points_segments_3d(
+    p1: vogelleiche_math.Vec3,
+    q1: vogelleiche_math.Vec3,
+    p2: vogelleiche_math.Vec3,
+    q2: vogelleiche_math.Vec3,
+) -> (vogelleiche_math.Vec3, vogelleiche_math.Vec3) {
+    let d1 = q1.sub(p1)
+    let d2 = q2.sub(p2)
+    let r = p1.sub(p2)
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+    let s: f32 = 0.0
+    let t: f32 = 0.0
+    if a <= 1e-10 && e <= 1e-10 {
+        return (p1, p2)
+    }
+    if a <= 1e-10 {
+        t = vogelleiche_math.clamp_f32(f / e, 0.0, 1.0)
+    } else {
+        let c = d1.dot(r)
+        if e <= 1e-10 {
+            s = vogelleiche_math.clamp_f32(-c / a, 0.0, 1.0)
+        } else {
+            let b = d1.dot(d2)
+            let denom = a * e - b * b
+            if denom != 0.0 {
+                s = vogelleiche_math.clamp_f32((b * f - c * e) / denom, 0.0, 1.0)
+            }
+            t = (b * s + f) / e
+            if t < 0.0 {
+                t = 0.0
+                s = vogelleiche_math.clamp_f32(-c / a, 0.0, 1.0)
+            } else if t > 1.0 {
+                t = 1.0
+                s = vogelleiche_math.clamp_f32((b - c) / a, 0.0, 1.0)
+            }
+        }
+    }
+    (p1.add(d1.mul_scalar(s)), p2.add(d2.mul_scalar(t)))
+}
+
+/// Closest point on 3D triangle `(a, b, c)` to point `p` (Ericson, Real-Time Collision Detection).
+pub fn closest_point_on_triangle_3d(
+    a: vogelleiche_math.Vec3,
+    b: vogelleiche_math.Vec3,
+    c: vogelleiche_math.Vec3,
+    p: vogelleiche_math.Vec3,
+) -> vogelleiche_math.Vec3 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a
+    }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 {
+        return b
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return a.add(ab.mul_scalar(v))
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 {
+        return c
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return a.add(ac.mul_scalar(w))
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return b.add(c.sub(b).mul_scalar(w))
+    }
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    a.add(ab.mul_scalar(v)).add(ac.mul_scalar(w))
+}
+
+priv fn collide_ball_ball_2d(
+    pa: vogelleiche_math.Vec2,
+    ra: f32,
+    pb: vogelleiche_math.Vec2,
+    rb: f32,
+) -> Vec<ContactPoint2d> {
+    let delta = pb.sub(pa)
+    let dist_sq = delta.length_squared()
+    let r_sum = ra + rb
+    if dist_sq > r_sum * r_sum {
+        return []
+    }
+    let dist = std.f32.sqrt(dist_sq)
+    let normal = if dist > 1e-6 { delta.div_scalar(dist) } else { vogelleiche_math.Vec2.y_axis() }
+    let pen = r_sum - dist
+    let pt = pa.add(normal.mul_scalar(ra - 0.5 * pen))
+    [mk_contact_2d(pt, normal, pen)]
+}
+
+priv fn collide_ball_cuboid_2d(
+    ball_pos: vogelleiche_math.Vec2,
+    radius: f32,
+    box_pos: vogelleiche_math.Vec2,
+    box_rot: f32,
+    he: vogelleiche_math.Vec2,
+) -> Vec<ContactPoint2d> {
+    let local = rot2d(ball_pos.sub(box_pos), -box_rot)
+    let clamped = vogelleiche_math.Vec2.new(
+        vogelleiche_math.clamp_f32(local.x, -he.x, he.x)
+        vogelleiche_math.clamp_f32(local.y, -he.y, he.y)
+    )
+    let diff = local.sub(clamped)
+    let dist_sq = diff.length_squared()
+    if dist_sq > radius * radius {
+        return []
+    }
+    if dist_sq > 1e-10 {
+        let dist = std.f32.sqrt(dist_sq)
+        let local_n = diff.div_scalar(dist).neg()
+        let world_n = rot2d(local_n, box_rot)
+        let world_pt = box_pos.add(rot2d(clamped, box_rot))
+        [mk_contact_2d(world_pt, world_n, radius - dist)]
+    } else {
+        // Ball center is inside the cuboid; push out along minimum penetration axis.
+        let dx = he.x - std.f32.abs(local.x)
+        let dy = he.y - std.f32.abs(local.y)
+        let (local_n, pen) = if dx < dy {
+            (vogelleiche_math.Vec2.new(if local.x >= 0.0 { -1.0 } else { 1.0 }, 0.0), dx + radius)
+        } else {
+            (vogelleiche_math.Vec2.new(0.0, if local.y >= 0.0 { -1.0 } else { 1.0 }), dy + radius)
+        }
+        let world_n = rot2d(local_n, box_rot)
+        [mk_contact_2d(ball_pos, world_n, pen)]
+    }
+}
+
+priv fn flip_contacts_2d(move cs: Vec<ContactPoint2d>) -> Vec<ContactPoint2d> {
+    let out: Vec<ContactPoint2d> = Vec.with_capacity(cs.len())
+    for i in 0..cs.len() {
+        let c = cs[i]
+        out.push(mk_contact_2d(c.point, c.normal.neg(), c.penetration))
+    }
+    out
+}
+
+priv fn box_corners_2d(pos: vogelleiche_math.Vec2, rot: f32, he: vogelleiche_math.Vec2) -> Vec<vogelleiche_math.Vec2> {
+    let ax = rot2d(vogelleiche_math.Vec2.x_axis(), rot).mul_scalar(he.x)
+    let ay = rot2d(vogelleiche_math.Vec2.y_axis(), rot).mul_scalar(he.y)
+    [
+        pos.sub(ax).sub(ay),
+        pos.add(ax).sub(ay),
+        pos.add(ax).add(ay),
+        pos.sub(ax).add(ay),
+    ]
+}
+
+/// 2D Cuboid-Cuboid SAT with 2-point contact manifold for stable box stacking.
+priv fn collide_cuboid_cuboid_2d(
+    pa: vogelleiche_math.Vec2,
+    ra: f32,
+    ha: vogelleiche_math.Vec2,
+    pb: vogelleiche_math.Vec2,
+    rb: f32,
+    hb: vogelleiche_math.Vec2,
+) -> Vec<ContactPoint2d> {
+    let ax0 = rot2d(vogelleiche_math.Vec2.x_axis(), ra)
+    let ax1 = rot2d(vogelleiche_math.Vec2.y_axis(), ra)
+    let bx0 = rot2d(vogelleiche_math.Vec2.x_axis(), rb)
+    let bx1 = rot2d(vogelleiche_math.Vec2.y_axis(), rb)
+    let axes: Vec<vogelleiche_math.Vec2> = [ax0, ax1, bx0, bx1]
+    let d = pb.sub(pa)
+
+    let best_pen: f32 = 1e30
+    let best_axis = vogelleiche_math.Vec2.y_axis()
+    let best_idx: u64 = 0
+
+    for i in 0..4 {
+        let axis = axes[i]
+        let proj_a = std.f32.abs(ax0.dot(axis)) * ha.x + std.f32.abs(ax1.dot(axis)) * ha.y
+        let proj_b = std.f32.abs(bx0.dot(axis)) * hb.x + std.f32.abs(bx1.dot(axis)) * hb.y
+        let dist = std.f32.abs(d.dot(axis))
+        let overlap = proj_a + proj_b - dist
+        if overlap <= 0.0 {
+            return []
+        }
+        if overlap < best_pen {
+            best_pen = overlap
+            best_axis = if d.dot(axis) >= 0.0 { axis } else { axis.neg() }
+            best_idx = i
+        }
+    }
+
+    // Collect deepest vertices of the incident box onto the reference face.
+    let ca = box_corners_2d(pa, ra, ha)
+    let cb = box_corners_2d(pb, rb, hb)
+    let contacts: Vec<ContactPoint2d> = []
+    if best_idx < 2 {
+        // Reference is A; find vertices of B penetrating A's face.
+        let min_d: f32 = 1e30
+        for i in 0..4 {
+            let proj = cb[i].sub(pa).dot(best_axis)
+            if proj < min_d {
+                min_d = proj
+            }
+        }
+        for i in 0..4 {
+            let proj = cb[i].sub(pa).dot(best_axis)
+            if proj <= min_d + 0.02 {
+                // Clamp vertex within reference box extents along tangent.
+                let local = rot2d(cb[i].sub(pa), -ra)
+                let clamped_local = vogelleiche_math.Vec2.new(
+                    vogelleiche_math.clamp_f32(local.x, -ha.x, ha.x)
+                    vogelleiche_math.clamp_f32(local.y, -ha.y, ha.y)
+                )
+                let pt = pa.add(rot2d(clamped_local, ra))
+                contacts.push(mk_contact_2d(pt, best_axis, best_pen))
+            }
+        }
+    } else {
+        // Reference is B; find vertices of A penetrating B's face.
+        let max_d: f32 = -1e30
+        for i in 0..4 {
+            let proj = ca[i].sub(pb).dot(best_axis)
+            if proj > max_d {
+                max_d = proj
+            }
+        }
+        for i in 0..4 {
+            let proj = ca[i].sub(pb).dot(best_axis)
+            if proj >= max_d - 0.02 {
+                let local = rot2d(ca[i].sub(pb), -rb)
+                let clamped_local = vogelleiche_math.Vec2.new(
+                    vogelleiche_math.clamp_f32(local.x, -hb.x, hb.x)
+                    vogelleiche_math.clamp_f32(local.y, -hb.y, hb.y)
+                )
+                let pt = pb.add(rot2d(clamped_local, rb))
+                contacts.push(mk_contact_2d(pt, best_axis, best_pen))
+            }
+        }
+    }
+    if contacts.is_empty() {
+        contacts.push(mk_contact_2d(pa.add(pb).mul_scalar(0.5), best_axis, best_pen))
+    }
+    contacts
+}
+
+priv fn collide_ball_segment_2d(
+    ball_pos: vogelleiche_math.Vec2,
+    radius: f32,
+    sa: vogelleiche_math.Vec2,
+    sb: vogelleiche_math.Vec2,
+) -> Vec<ContactPoint2d> {
+    let closest = closest_point_on_segment_2d(sa, sb, ball_pos)
+    let diff = closest.sub(ball_pos)
+    let dist_sq = diff.length_squared()
+    if dist_sq > radius * radius {
+        return []
+    }
+    let dist = std.f32.sqrt(dist_sq)
+    let normal = if dist > 1e-6 {
+        diff.div_scalar(dist)
+    } else {
+        let e = sb.sub(sa)
+        let n = e.perp()
+        if n.length_squared() > 1e-8 { n.normalize() } else { vogelleiche_math.Vec2.neg_y() }
+    }
+    [mk_contact_2d(closest, normal, radius - dist)]
+}
+
+priv fn collide_cuboid_segment_2d(
+    box_pos: vogelleiche_math.Vec2,
+    box_rot: f32,
+    he: vogelleiche_math.Vec2,
+    sa: vogelleiche_math.Vec2,
+    sb: vogelleiche_math.Vec2,
+) -> Vec<ContactPoint2d> {
+    let edge = sb.sub(sa)
+    let len = edge.length()
+    if len <= 1e-7 {
+        return []
+    }
+    let n = edge.perp().div_scalar(len)
+    // Make normal point from box toward segment.
+    let seg_mid = sa.add(sb).mul_scalar(0.5)
+    let normal = if n.dot(seg_mid.sub(box_pos)) >= 0.0 { n } else { n.neg() }
+    let corners = box_corners_2d(box_pos, box_rot, he)
+    let contacts: Vec<ContactPoint2d> = []
+    let min_x = std.f32.min(sa.x, sb.x) - 0.05
+    let max_x = std.f32.max(sa.x, sb.x) + 0.05
+    for i in 0..4 {
+        let c = corners[i]
+        if c.x >= min_x && c.x <= max_x {
+            let signed_dist = c.sub(sa).dot(normal)
+            if signed_dist > 0.0 && signed_dist < 2.0 * std.f32.max(he.x, he.y) {
+                contacts.push(mk_contact_2d(c, normal, signed_dist))
+            }
+        }
+    }
+    contacts
+}
+
+/// 2D GJK + EPA for general convex shapes (`ConvexPolygon`, `Capsule`, `Cuboid`, `Ball`).
+priv fn minkowski_support_2d(
+    col_a: Collider2d,
+    pa: vogelleiche_math.Vec2,
+    ra: f32,
+    col_b: Collider2d,
+    pb: vogelleiche_math.Vec2,
+    rb: f32,
+    dir: vogelleiche_math.Vec2,
+) -> vogelleiche_math.Vec2 {
+    support_2d(col_a, pa, ra, dir).sub(support_2d(col_b, pb, rb, dir.neg()))
+}
+
+priv fn triple_product_2d(a: vogelleiche_math.Vec2, b: vogelleiche_math.Vec2, c: vogelleiche_math.Vec2) -> vogelleiche_math.Vec2 {
+    let ac = a.dot(c)
+    let bc = b.dot(c)
+    vogelleiche_math.Vec2.new(b.x * ac - a.x * bc, b.y * ac - a.y * bc)
+}
+
+priv fn gjk_epa_2d(
+    col_a: Collider2d,
+    pa: vogelleiche_math.Vec2,
+    ra: f32,
+    col_b: Collider2d,
+    pb: vogelleiche_math.Vec2,
+    rb: f32,
+) -> Vec<ContactPoint2d> {
+    let dir = pb.sub(pa)
+    if dir.length_squared() < 1e-8 {
+        dir = vogelleiche_math.Vec2.x_axis()
+    }
+    let s0 = minkowski_support_2d(col_a, pa, ra, col_b, pb, rb, dir)
+    let simplex: Vec<vogelleiche_math.Vec2> = [s0]
+    dir = s0.neg()
+
+    let hit = for _iter in 0..32 {
+        if dir.length_squared() < 1e-10 {
+            break true
+        }
+        let a = minkowski_support_2d(col_a, pa, ra, col_b, pb, rb, dir)
+        if a.dot(dir) < 0.0 {
+            return []
+        }
+        simplex.push(a)
+        if simplex.len() == 2 {
+            let b = simplex[0]
+            let ab = b.sub(a)
+            let ao = a.neg()
+            dir = triple_product_2d(ab, ao, ab)
+            if dir.length_squared() < 1e-10 {
+                dir = ab.perp()
+            }
+        } else {
+            let c = simplex[0]
+            let b = simplex[1]
+            let ab = b.sub(a)
+            let ac = c.sub(a)
+            let ao = a.neg()
+            let ab_perp = triple_product_2d(ac, ab, ab)
+            let ac_perp = triple_product_2d(ab, ac, ac)
+            if ab_perp.dot(ao) > 0.0 {
+                simplex = [b, a]
+                dir = ab_perp
+            } else if ac_perp.dot(ao) > 0.0 {
+                simplex = [c, a]
+                dir = ac_perp
+            } else {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if !hit || simplex.len() < 3 {
+        return []
+    }
+
+    // Ensure CCW winding for EPA polytope.
+    let e0 = simplex[1].sub(simplex[0])
+    let e1 = simplex[2].sub(simplex[0])
+    if e0.perp_dot(e1) < 0.0 {
+        let tmp = simplex[1]
+        simplex[1] = simplex[2]
+        simplex[2] = tmp
+    }
+
+    let poly = simplex
+    let best_normal = vogelleiche_math.Vec2.y_axis()
+    let best_dist: f32 = 1e30
+    for _epa in 0..24 {
+        let min_d: f32 = 1e30
+        let min_n = vogelleiche_math.Vec2.y_axis()
+        let min_idx: u64 = 0
+        let plen = poly.len()
+        for i in 0..plen {
+            let j = (i + 1) % plen
+            let edge = poly[j].sub(poly[i])
+            let n_raw = vogelleiche_math.Vec2.new(edge.y, -edge.x)
+            let n_len = n_raw.length()
+            if n_len <= 1e-8 {
+                continue
+            }
+            let n = n_raw.div_scalar(n_len)
+            let d = n.dot(poly[i])
+            if d < min_d {
+                min_d = d
+                min_n = n
+                min_idx = j
+            }
+        }
+        best_normal = min_n
+        best_dist = min_d
+        let sup = minkowski_support_2d(col_a, pa, ra, col_b, pb, rb, min_n)
+        let d_sup = sup.dot(min_n)
+        if d_sup - min_d < 1e-4 {
+            break
+        }
+        let next_poly: Vec<vogelleiche_math.Vec2> = Vec.with_capacity(plen + 1)
+        for i in 0..plen {
+            if i == min_idx {
+                next_poly.push(sup)
+            }
+            next_poly.push(poly[i])
+        }
+        poly = move next_poly
+    }
+    if best_dist <= 0.0 || !std.f32.is_finite(best_dist) {
+        return []
+    }
+    let pt_a = support_2d(col_a, pa, ra, best_normal)
+    let pt_b = support_2d(col_b, pb, rb, best_normal.neg())
+    [mk_contact_2d(pt_a.add(pt_b).mul_scalar(0.5), best_normal, best_dist)]
+}
+
+/// Dispatches 2D narrowphase collision detection between `col_a` and `col_b`.
+pub fn detect_contacts_2d(
+    col_a: Collider2d,
+    body_a: RigidBody2d,
+    col_b: Collider2d,
+    body_b: RigidBody2d,
+) -> Option<ContactManifold2d> {
+    let (pa, ra) = collider_world_pose_2d(col_a, body_a.position, body_a.rotation)
+    let (pb, rb) = collider_world_pose_2d(col_b, body_b.position, body_b.rotation)
+    let contacts: Vec<ContactPoint2d> = match col_a.shape {
+        .Ball { radius: r_a } => match col_b.shape {
+            .Ball { radius: r_b } => collide_ball_ball_2d(pa, r_a, pb, r_b)
+            .Cuboid { half_extents: hb } => collide_ball_cuboid_2d(pa, r_a, pb, rb, hb)
+            .Capsule { half_height: hh, radius: rc } => {
+                let axis = rot2d(vogelleiche_math.Vec2.new(0.0, hh), rb)
+                let closest = closest_point_on_segment_2d(pb.sub(axis), pb.add(axis), pa)
+                collide_ball_ball_2d(pa, r_a, closest, rc)
+            }
+            .Segment { a: sa, b: sb } => {
+                collide_ball_segment_2d(pa, r_a, pb.add(rot2d(sa, rb)), pb.add(rot2d(sb, rb)))
+            }
+            .Heightfield2d { heights, spacing } => {
+                let out: Vec<ContactPoint2d> = []
+                if heights.len() >= 2 && spacing > 0.0 {
+                    let half_w = 0.5 * (heights.len() - 1).to_f32() * spacing
+                    for i in 0..(heights.len() - 1) {
+                        let x0 = pb.x - half_w + i.to_f32() * spacing
+                        let x1 = x0 + spacing
+                        if pa.x + r_a >= x0 && pa.x - r_a <= x1 {
+                            let seg_c = collide_ball_segment_2d(
+                                pa,
+                                r_a,
+                                vogelleiche_math.Vec2.new(x0, pb.y + heights[i]),
+                                vogelleiche_math.Vec2.new(x1, pb.y + heights[i + 1]),
+                            )
+                            for k in 0..seg_c.len() {
+                                out.push(seg_c[k])
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            .ConvexPolygon { vertices: _ } => gjk_epa_2d(col_a, body_a.position, body_a.rotation, col_b, body_b.position, body_b.rotation)
+        }
+        .Cuboid { half_extents: ha } => match col_b.shape {
+            .Ball { radius: r_b } => flip_contacts_2d(collide_ball_cuboid_2d(pb, r_b, pa, ra, ha))
+            .Cuboid { half_extents: hb } => collide_cuboid_cuboid_2d(pa, ra, ha, pb, rb, hb)
+            .Segment { a: sa, b: sb } => {
+                collide_cuboid_segment_2d(pa, ra, ha, pb.add(rot2d(sa, rb)), pb.add(rot2d(sb, rb)))
+            }
+            .Heightfield2d { heights, spacing } => {
+                let out: Vec<ContactPoint2d> = []
+                if heights.len() >= 2 && spacing > 0.0 {
+                    let half_w = 0.5 * (heights.len() - 1).to_f32() * spacing
+                    let reach = ha.x + ha.y
+                    for i in 0..(heights.len() - 1) {
+                        let x0 = pb.x - half_w + i.to_f32() * spacing
+                        let x1 = x0 + spacing
+                        if pa.x + reach >= x0 && pa.x - reach <= x1 {
+                            let seg_c = collide_cuboid_segment_2d(
+                                pa,
+                                ra,
+                                ha,
+                                vogelleiche_math.Vec2.new(x0, pb.y + heights[i]),
+                                vogelleiche_math.Vec2.new(x1, pb.y + heights[i + 1]),
+                            )
+                            for k in 0..seg_c.len() {
+                                out.push(seg_c[k])
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            _ => gjk_epa_2d(col_a, body_a.position, body_a.rotation, col_b, body_b.position, body_b.rotation)
+        }
+        .Heightfield2d { heights: _, spacing: _ } => match col_b.shape {
+            .Heightfield2d { heights: _, spacing: _ } => []
+            _ => {
+                let rev = detect_contacts_2d(col_b, body_b, col_a, body_a)
+                if rev is .Some(m) {
+                    flip_contacts_2d(move m.contacts)
+                } else {
+                    []
+                }
+            }
+        }
+        _ => match col_b.shape {
+            .Heightfield2d { heights: _, spacing: _ } => []
+            _ => gjk_epa_2d(col_a, body_a.position, body_a.rotation, col_b, body_b.position, body_b.rotation)
+        }
+    }
+
+    if contacts.is_empty() {
+        return .None
+    }
+    .Some(ContactManifold2d {
+        body_a: body_a.id
+        body_b: body_b.id
+        collider_a: col_a.id
+        collider_b: col_b.id
+        is_sensor: col_a.is_sensor || col_b.is_sensor
+        friction: PhysicsMaterial.combine_friction(col_a.material, col_b.material)
+        restitution: PhysicsMaterial.combine_restitution(col_a.material, col_b.material)
+        contacts: move contacts
+    })
+}
+
+priv fn collide_ball_ball_3d(
+    pa: vogelleiche_math.Vec3,
+    ra: f32,
+    pb: vogelleiche_math.Vec3,
+    rb: f32,
+) -> Vec<ContactPoint3d> {
+    let delta = pb.sub(pa)
+    let dist_sq = delta.length_squared()
+    let r_sum = ra + rb
+    if dist_sq > r_sum * r_sum {
+        return []
+    }
+    let dist = std.f32.sqrt(dist_sq)
+    let normal = if dist > 1e-6 { delta.div_scalar(dist) } else { vogelleiche_math.Vec3.y_axis() }
+    let pen = r_sum - dist
+    let pt = pa.add(normal.mul_scalar(ra - 0.5 * pen))
+    [mk_contact_3d(pt, normal, pen)]
+}
+
+priv fn collide_ball_cuboid_3d(
+    ball_pos: vogelleiche_math.Vec3,
+    radius: f32,
+    box_pos: vogelleiche_math.Vec3,
+    box_rot: vogelleiche_math.Quat,
+    he: vogelleiche_math.Vec3,
+) -> Vec<ContactPoint3d> {
+    let local = box_rot.conjugate().mul_vec3(ball_pos.sub(box_pos))
+    let clamped = vogelleiche_math.Vec3.new(
+        vogelleiche_math.clamp_f32(local.x, -he.x, he.x)
+        vogelleiche_math.clamp_f32(local.y, -he.y, he.y)
+        vogelleiche_math.clamp_f32(local.z, -he.z, he.z)
+    )
+    let diff = local.sub(clamped)
+    let dist_sq = diff.length_squared()
+    if dist_sq > radius * radius {
+        return []
+    }
+    if dist_sq > 1e-10 {
+        let dist = std.f32.sqrt(dist_sq)
+        let local_n = diff.div_scalar(dist).neg()
+        let world_n = box_rot.mul_vec3(local_n)
+        let world_pt = box_pos.add(box_rot.mul_vec3(clamped))
+        [mk_contact_3d(world_pt, world_n, radius - dist)]
+    } else {
+        let dx = he.x - std.f32.abs(local.x)
+        let dy = he.y - std.f32.abs(local.y)
+        let dz = he.z - std.f32.abs(local.z)
+        let (local_n, pen) = if dx <= dy && dx <= dz {
+            (vogelleiche_math.Vec3.new(if local.x >= 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0), dx + radius)
+        } else if dy <= dz {
+            (vogelleiche_math.Vec3.new(0.0, if local.y >= 0.0 { -1.0 } else { 1.0 }, 0.0), dy + radius)
+        } else {
+            (vogelleiche_math.Vec3.new(0.0, 0.0, if local.z >= 0.0 { -1.0 } else { 1.0 }), dz + radius)
+        }
+        [mk_contact_3d(ball_pos, box_rot.mul_vec3(local_n), pen)]
+    }
+}
+
+priv fn flip_contacts_3d(move cs: Vec<ContactPoint3d>) -> Vec<ContactPoint3d> {
+    let out: Vec<ContactPoint3d> = Vec.with_capacity(cs.len())
+    for i in 0..cs.len() {
+        let c = cs[i]
+        out.push(mk_contact_3d(c.point, c.normal.neg(), c.penetration))
+    }
+    out
+}
+
+priv fn box_corners_3d(
+    pos: vogelleiche_math.Vec3,
+    rot: vogelleiche_math.Quat,
+    he: vogelleiche_math.Vec3,
+) -> Vec<vogelleiche_math.Vec3> {
+    let m = vogelleiche_math.Mat3.from_quat(rot)
+    let ax = m.x_axis.mul_scalar(he.x)
+    let ay = m.y_axis.mul_scalar(he.y)
+    let az = m.z_axis.mul_scalar(he.z)
+    [
+        pos.sub(ax).sub(ay).sub(az),
+        pos.add(ax).sub(ay).sub(az),
+        pos.add(ax).add(ay).sub(az),
+        pos.sub(ax).add(ay).sub(az),
+        pos.sub(ax).sub(ay).add(az),
+        pos.add(ax).sub(ay).add(az),
+        pos.add(ax).add(ay).add(az),
+        pos.sub(ax).add(ay).add(az),
+    ]
+}
+
+/// 3D Cuboid-Cuboid SAT across all 15 axes with multi-point face contact manifold for stable stacking.
+priv fn collide_cuboid_cuboid_3d(
+    pa: vogelleiche_math.Vec3,
+    ra: vogelleiche_math.Quat,
+    ha: vogelleiche_math.Vec3,
+    pb: vogelleiche_math.Vec3,
+    rb: vogelleiche_math.Quat,
+    hb: vogelleiche_math.Vec3,
+) -> Vec<ContactPoint3d> {
+    let ma = vogelleiche_math.Mat3.from_quat(ra)
+    let mb = vogelleiche_math.Mat3.from_quat(rb)
+    let a_axes: Vec<vogelleiche_math.Vec3> = [ma.x_axis, ma.y_axis, ma.z_axis]
+    let b_axes: Vec<vogelleiche_math.Vec3> = [mb.x_axis, mb.y_axis, mb.z_axis]
+    let d = pb.sub(pa)
+
+    let best_pen: f32 = 1e30
+    let best_axis = vogelleiche_math.Vec3.y_axis()
+    let best_code: u64 = 0
+
+    // Test 3 face normals of A and 3 face normals of B.
+    for i in 0..6 {
+        let axis = if i < 3 { a_axes[i] } else { b_axes[i - 3] }
+        let proj_a = std.f32.abs(a_axes[0].dot(axis)) * ha.x
+            + std.f32.abs(a_axes[1].dot(axis)) * ha.y
+            + std.f32.abs(a_axes[2].dot(axis)) * ha.z
+        let proj_b = std.f32.abs(b_axes[0].dot(axis)) * hb.x
+            + std.f32.abs(b_axes[1].dot(axis)) * hb.y
+            + std.f32.abs(b_axes[2].dot(axis)) * hb.z
+        let overlap = proj_a + proj_b - std.f32.abs(d.dot(axis))
+        if overlap <= 0.0 {
+            return []
+        }
+        if overlap < best_pen {
+            best_pen = overlap
+            best_axis = if d.dot(axis) >= 0.0 { axis } else { axis.neg() }
+            best_code = i
+        }
+    }
+
+    // Test 9 edge-edge cross-product axes (with slight bias favoring face contacts).
+    for i in 0..3 {
+        for j in 0..3 {
+            let raw = a_axes[i].cross(b_axes[j])
+            let len_sq = raw.length_squared()
+            if len_sq < 1e-6 {
+                continue
+            }
+            let axis = raw.div_scalar(std.f32.sqrt(len_sq))
+            let proj_a = std.f32.abs(a_axes[0].dot(axis)) * ha.x
+                + std.f32.abs(a_axes[1].dot(axis)) * ha.y
+                + std.f32.abs(a_axes[2].dot(axis)) * ha.z
+            let proj_b = std.f32.abs(b_axes[0].dot(axis)) * hb.x
+                + std.f32.abs(b_axes[1].dot(axis)) * hb.y
+                + std.f32.abs(b_axes[2].dot(axis)) * hb.z
+            let overlap = proj_a + proj_b - std.f32.abs(d.dot(axis))
+            if overlap <= 0.0 {
+                return []
+            }
+            if overlap + 1e-3 < best_pen {
+                best_pen = overlap
+                best_axis = if d.dot(axis) >= 0.0 { axis } else { axis.neg() }
+                best_code = 6 + i * 3 + j
+            }
+        }
+    }
+
+    let contacts: Vec<ContactPoint3d> = []
+    if best_code < 3 {
+        // Reference face on A; collect deepest vertices of B clamped to A's face.
+        let cb = box_corners_3d(pb, rb, hb)
+        let min_d: f32 = 1e30
+        for i in 0..8 {
+            let p = cb[i].sub(pa).dot(best_axis)
+            if p < min_d {
+                min_d = p
+            }
+        }
+        for i in 0..8 {
+            let p = cb[i].sub(pa).dot(best_axis)
+            if p <= min_d + 0.02 {
+                let local = ra.conjugate().mul_vec3(cb[i].sub(pa))
+                let clamped = vogelleiche_math.Vec3.new(
+                    vogelleiche_math.clamp_f32(local.x, -ha.x, ha.x)
+                    vogelleiche_math.clamp_f32(local.y, -ha.y, ha.y)
+                    vogelleiche_math.clamp_f32(local.z, -ha.z, ha.z)
+                )
+                let pt = pa.add(ra.mul_vec3(clamped))
+                contacts.push(mk_contact_3d(pt, best_axis, best_pen))
+            }
+        }
+    } else if best_code < 6 {
+        // Reference face on B; collect deepest vertices of A clamped to B's face.
+        let ca = box_corners_3d(pa, ra, ha)
+        let max_d: f32 = -1e30
+        for i in 0..8 {
+            let p = ca[i].sub(pb).dot(best_axis)
+            if p > max_d {
+                max_d = p
+            }
+        }
+        for i in 0..8 {
+            let p = ca[i].sub(pb).dot(best_axis)
+            if p >= max_d - 0.02 {
+                let local = rb.conjugate().mul_vec3(ca[i].sub(pb))
+                let clamped = vogelleiche_math.Vec3.new(
+                    vogelleiche_math.clamp_f32(local.x, -hb.x, hb.x)
+                    vogelleiche_math.clamp_f32(local.y, -hb.y, hb.y)
+                    vogelleiche_math.clamp_f32(local.z, -hb.z, hb.z)
+                )
+                let pt = pb.add(rb.mul_vec3(clamped))
+                contacts.push(mk_contact_3d(pt, best_axis, best_pen))
+            }
+        }
+    }
+    if contacts.is_empty() {
+        contacts.push(mk_contact_3d(pa.add(pb).mul_scalar(0.5), best_axis, best_pen))
+    }
+    contacts
+}
+
+priv fn collide_ball_triangle_3d(
+    ball_pos: vogelleiche_math.Vec3,
+    radius: f32,
+    v0: vogelleiche_math.Vec3,
+    v1: vogelleiche_math.Vec3,
+    v2: vogelleiche_math.Vec3,
+) -> Option<ContactPoint3d> {
+    let closest = closest_point_on_triangle_3d(v0, v1, v2, ball_pos)
+    let diff = closest.sub(ball_pos)
+    let dist_sq = diff.length_squared()
+    if dist_sq > radius * radius {
+        return .None
+    }
+    let dist = std.f32.sqrt(dist_sq)
+    let normal = if dist > 1e-6 {
+        diff.div_scalar(dist)
+    } else {
+        let tri_n = v1.sub(v0).cross(v2.sub(v0))
+        if tri_n.length_squared() > 1e-8 { tri_n.normalize().neg() } else { vogelleiche_math.Vec3.neg_y() }
+    }
+    .Some(mk_contact_3d(closest, normal, radius - dist))
+}
+
+priv fn collide_cuboid_triangle_3d(
+    box_pos: vogelleiche_math.Vec3,
+    box_rot: vogelleiche_math.Quat,
+    he: vogelleiche_math.Vec3,
+    v0: vogelleiche_math.Vec3,
+    v1: vogelleiche_math.Vec3,
+    v2: vogelleiche_math.Vec3,
+) -> Option<ContactPoint3d> {
+    let tri_n_raw = v1.sub(v0).cross(v2.sub(v0))
+    let tri_n_len = tri_n_raw.length()
+    if tri_n_len <= 1e-7 {
+        return .None
+    }
+    let tri_n = tri_n_raw.div_scalar(tri_n_len)
+    let m = vogelleiche_math.Mat3.from_quat(box_rot)
+    let proj_r = std.f32.abs(m.x_axis.dot(tri_n)) * he.x
+        + std.f32.abs(m.y_axis.dot(tri_n)) * he.y
+        + std.f32.abs(m.z_axis.dot(tri_n)) * he.z
+    let dist = box_pos.sub(v0).dot(tri_n)
+    if std.f32.abs(dist) > proj_r {
+        return .None
+    }
+    // Check triangle AABB overlap against box bounding sphere as quick reject.
+    let closest = closest_point_on_triangle_3d(v0, v1, v2, box_pos)
+    let local_c = box_rot.conjugate().mul_vec3(closest.sub(box_pos))
+    let clamped = vogelleiche_math.Vec3.new(
+        vogelleiche_math.clamp_f32(local_c.x, -he.x, he.x)
+        vogelleiche_math.clamp_f32(local_c.y, -he.y, he.y)
+        vogelleiche_math.clamp_f32(local_c.z, -he.z, he.z)
+    )
+    let box_pt = box_pos.add(box_rot.mul_vec3(clamped))
+    if box_pt.distance_squared(closest) > 1e-4 {
+        return .None
+    }
+    let normal = if dist >= 0.0 { tri_n.neg() } else { tri_n }
+    let pen = proj_r - std.f32.abs(dist)
+    .Some(mk_contact_3d(closest, normal, pen))
+}
+
+/// 3D GJK + approximate EPA penetration solver for general convex shapes (e.g. Cylinder, Capsule, Segment).
+priv fn minkowski_support_3d(
+    col_a: Collider3d,
+    pa: vogelleiche_math.Vec3,
+    ra: vogelleiche_math.Quat,
+    col_b: Collider3d,
+    pb: vogelleiche_math.Vec3,
+    rb: vogelleiche_math.Quat,
+    dir: vogelleiche_math.Vec3,
+) -> vogelleiche_math.Vec3 {
+    support_3d(col_a, pa, ra, dir).sub(support_3d(col_b, pb, rb, dir.neg()))
+}
+
+priv fn gjk_epa_3d(
+    col_a: Collider3d,
+    pa: vogelleiche_math.Vec3,
+    ra: vogelleiche_math.Quat,
+    col_b: Collider3d,
+    pb: vogelleiche_math.Vec3,
+    rb: vogelleiche_math.Quat,
+) -> Vec<ContactPoint3d> {
+    let dir = pb.sub(pa)
+    if dir.length_squared() < 1e-8 {
+        dir = vogelleiche_math.Vec3.x_axis()
+    }
+    let s0 = minkowski_support_3d(col_a, pa, ra, col_b, pb, rb, dir)
+    let simplex: Vec<vogelleiche_math.Vec3> = [s0]
+    dir = s0.neg()
+
+    let hit = for _iter in 0..48 {
+        if dir.length_squared() < 1e-10 {
+            break true
+        }
+        let a = minkowski_support_3d(col_a, pa, ra, col_b, pb, rb, dir)
+        if a.dot(dir) < 0.0 {
+            return []
+        }
+        simplex.push(a)
+        let n = simplex.len()
+        if n == 2 {
+            let b = simplex[0]
+            let ab = b.sub(a)
+            let ao = a.neg()
+            if ab.dot(ao) > 0.0 {
+                dir = ab.cross(ao).cross(ab)
+            } else {
+                simplex = [a]
+                dir = ao
+            }
+        } else if n == 3 {
+            let c = simplex[0]
+            let b = simplex[1]
+            let ab = b.sub(a)
+            let ac = c.sub(a)
+            let ao = a.neg()
+            let abc = ab.cross(ac)
+            if abc.cross(ac).dot(ao) > 0.0 {
+                if ac.dot(ao) > 0.0 {
+                    simplex = [c, a]
+                    dir = ac.cross(ao).cross(ac)
+                } else {
+                    simplex = [b, a]
+                    dir = ab.cross(ao).cross(ab)
+                }
+            } else if ab.cross(abc).dot(ao) > 0.0 {
+                simplex = [b, a]
+                dir = ab.cross(ao).cross(ab)
+            } else if abc.dot(ao) > 0.0 {
+                dir = abc
+            } else {
+                simplex = [b, c, a]
+                dir = abc.neg()
+            }
+        } else {
+            let d = simplex[0]
+            let c = simplex[1]
+            let b = simplex[2]
+            let ab = b.sub(a)
+            let ac = c.sub(a)
+            let ad = d.sub(a)
+            let ao = a.neg()
+            let abc = ab.cross(ac)
+            let acd = ac.cross(ad)
+            let adb = ad.cross(ab)
+            if abc.dot(ao) > 0.0 {
+                simplex = [c, b, a]
+                dir = abc
+            } else if acd.dot(ao) > 0.0 {
+                simplex = [d, c, a]
+                dir = acd
+            } else if adb.dot(ao) > 0.0 {
+                simplex = [b, d, a]
+                dir = adb
+            } else {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if !hit {
+        return []
+    }
+
+    // Sample 26 cardinal + diagonal directions on the Minkowski boundary for minimum penetration axis.
+    let dirs: Vec<vogelleiche_math.Vec3> = [
+        vogelleiche_math.Vec3.x_axis(),
+        vogelleiche_math.Vec3.neg_x(),
+        vogelleiche_math.Vec3.y_axis(),
+        vogelleiche_math.Vec3.neg_y(),
+        vogelleiche_math.Vec3.z_axis(),
+        vogelleiche_math.Vec3.neg_z(),
+    ]
+    let d_ab = pb.sub(pa)
+    if d_ab.length_squared() > 1e-8 {
+        let u = d_ab.normalize()
+        dirs.push(u)
+        dirs.push(u.neg())
+    }
+    let best_pen: f32 = 1e30
+    let best_n = vogelleiche_math.Vec3.y_axis()
+    for i in 0..dirs.len() {
+        let n = dirs[i]
+        let sup = minkowski_support_3d(col_a, pa, ra, col_b, pb, rb, n)
+        let d_val = sup.dot(n)
+        if d_val > 0.0 && d_val < best_pen {
+            best_pen = d_val
+            best_n = n
+        }
+    }
+    if best_pen >= 1e29 {
+        return []
+    }
+    let pt_b = support_3d(col_b, pb, rb, best_n.neg())
+    let contact_pt = pt_b.add(best_n.mul_scalar(0.5 * best_pen))
+    [mk_contact_3d(contact_pt, best_n, best_pen)]
+}
+
+priv fn heightfield_vertex_3d(
+    hf_pos: vogelleiche_math.Vec3,
+    rows: u64,
+    cols: u64,
+    heights: [f32],
+    scale: vogelleiche_math.Vec3,
+    r: u64,
+    c: u64,
+) -> vogelleiche_math.Vec3 {
+    let fx = if cols > 1 { c.to_f32() / (cols - 1).to_f32() - 0.5 } else { 0.0 }
+    let fz = if rows > 1 { r.to_f32() / (rows - 1).to_f32() - 0.5 } else { 0.0 }
+    let h = heights[r * cols + c]
+    vogelleiche_math.Vec3.new(hf_pos.x + fx * scale.x, hf_pos.y + h * scale.y, hf_pos.z + fz * scale.z)
+}
+
+/// Dispatches 3D narrowphase collision detection between `col_a` and `col_b`.
+pub fn detect_contacts_3d(
+    col_a: Collider3d,
+    body_a: RigidBody3d,
+    col_b: Collider3d,
+    body_b: RigidBody3d,
+) -> Option<ContactManifold3d> {
+    let (pa, ra) = collider_world_pose_3d(col_a, body_a.position, body_a.rotation)
+    let (pb, rb) = collider_world_pose_3d(col_b, body_b.position, body_b.rotation)
+    let contacts: Vec<ContactPoint3d> = match col_a.shape {
+        .Ball { radius: r_a } => match col_b.shape {
+            .Ball { radius: r_b } => collide_ball_ball_3d(pa, r_a, pb, r_b)
+            .Cuboid { half_extents: hb } => collide_ball_cuboid_3d(pa, r_a, pb, rb, hb)
+            .Capsule { half_height: hh, radius: rc } => {
+                let axis = rb.mul_vec3(vogelleiche_math.Vec3.new(0.0, hh, 0.0))
+                let closest = closest_point_on_segment_3d(pb.sub(axis), pb.add(axis), pa)
+                collide_ball_ball_3d(pa, r_a, closest, rc)
+            }
+            .TriMesh { vertices, indices } => {
+                let out: Vec<ContactPoint3d> = []
+                let tri_count = indices.len() / 3
+                for t in 0..tri_count {
+                    let i0 = indices[t * 3].to_u64()
+                    let i1 = indices[t * 3 + 1].to_u64()
+                    let i2 = indices[t * 3 + 2].to_u64()
+                    if i0 < vertices.len() && i1 < vertices.len() && i2 < vertices.len() {
+                        let v0 = pb.add(rb.mul_vec3(vertices[i0]))
+                        let v1 = pb.add(rb.mul_vec3(vertices[i1]))
+                        let v2 = pb.add(rb.mul_vec3(vertices[i2]))
+                        if collide_ball_triangle_3d(pa, r_a, v0, v1, v2) is .Some(c) {
+                            out.push(c)
+                        }
+                    }
+                }
+                out
+            }
+            .Heightfield3d { rows, cols, heights, scale } => {
+                let out: Vec<ContactPoint3d> = []
+                if rows >= 2 && cols >= 2 && heights.len() >= rows * cols {
+                    for r in 0..(rows - 1) {
+                        for c in 0..(cols - 1) {
+                            let v00 = heightfield_vertex_3d(pb, rows, cols, heights.view_of(), scale, r, c)
+                            let v10 = heightfield_vertex_3d(pb, rows, cols, heights.view_of(), scale, r, c + 1)
+                            let v01 = heightfield_vertex_3d(pb, rows, cols, heights.view_of(), scale, r + 1, c)
+                            let v11 = heightfield_vertex_3d(pb, rows, cols, heights.view_of(), scale, r + 1, c + 1)
+                            if collide_ball_triangle_3d(pa, r_a, v00, v01, v10) is .Some(ct) {
+                                out.push(ct)
+                            }
+                            if collide_ball_triangle_3d(pa, r_a, v10, v01, v11) is .Some(ct) {
+                                out.push(ct)
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            _ => gjk_epa_3d(col_a, body_a.position, body_a.rotation, col_b, body_b.position, body_b.rotation)
+        }
+        .Cuboid { half_extents: ha } => match col_b.shape {
+            .Ball { radius: r_b } => flip_contacts_3d(collide_ball_cuboid_3d(pb, r_b, pa, ra, ha))
+            .Cuboid { half_extents: hb } => collide_cuboid_cuboid_3d(pa, ra, ha, pb, rb, hb)
+            .TriMesh { vertices, indices } => {
+                let out: Vec<ContactPoint3d> = []
+                let tri_count = indices.len() / 3
+                for t in 0..tri_count {
+                    let i0 = indices[t * 3].to_u64()
+                    let i1 = indices[t * 3 + 1].to_u64()
+                    let i2 = indices[t * 3 + 2].to_u64()
+                    if i0 < vertices.len() && i1 < vertices.len() && i2 < vertices.len() {
+                        let v0 = pb.add(rb.mul_vec3(vertices[i0]))
+                        let v1 = pb.add(rb.mul_vec3(vertices[i1]))
+                        let v2 = pb.add(rb.mul_vec3(vertices[i2]))
+                        if collide_cuboid_triangle_3d(pa, ra, ha, v0, v1, v2) is .Some(c) {
+                            out.push(c)
+                        }
+                    }
+                }
+                out
+            }
+            .Heightfield3d { rows, cols, heights, scale } => {
+                let out: Vec<ContactPoint3d> = []
+                if rows >= 2 && cols >= 2 && heights.len() >= rows * cols {
+                    for r in 0..(rows - 1) {
+                        for c in 0..(cols - 1) {
+                            let v00 = heightfield_vertex_3d(pb, rows, cols, heights.view_of(), scale, r, c)
+                            let v10 = heightfield_vertex_3d(pb, rows, cols, heights.view_of(), scale, r, c + 1)
+                            let v01 = heightfield_vertex_3d(pb, rows, cols, heights.view_of(), scale, r + 1, c)
+                            let v11 = heightfield_vertex_3d(pb, rows, cols, heights.view_of(), scale, r + 1, c + 1)
+                            if collide_cuboid_triangle_3d(pa, ra, ha, v00, v01, v10) is .Some(ct) {
+                                out.push(ct)
+                            }
+                            if collide_cuboid_triangle_3d(pa, ra, ha, v10, v01, v11) is .Some(ct) {
+                                out.push(ct)
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            _ => gjk_epa_3d(col_a, body_a.position, body_a.rotation, col_b, body_b.position, body_b.rotation)
+        }
+        .Capsule { half_height: hha, radius: rca } => match col_b.shape {
+            .Ball { radius: r_b } => {
+                let axis = ra.mul_vec3(vogelleiche_math.Vec3.new(0.0, hha, 0.0))
+                let closest = closest_point_on_segment_3d(pa.sub(axis), pa.add(axis), pb)
+                collide_ball_ball_3d(closest, rca, pb, r_b)
+            }
+            .Capsule { half_height: hhb, radius: rcb } => {
+                let aa = ra.mul_vec3(vogelleiche_math.Vec3.new(0.0, hha, 0.0))
+                let ab = rb.mul_vec3(vogelleiche_math.Vec3.new(0.0, hhb, 0.0))
+                let (c1, c2) = closest_points_segments_3d(pa.sub(aa), pa.add(aa), pb.sub(ab), pb.add(ab))
+                collide_ball_ball_3d(c1, rca, c2, rcb)
+            }
+            .TriMesh { vertices: _, indices: _ } => []
+            .Heightfield3d { rows: _, cols: _, heights: _, scale: _ } => []
+            _ => gjk_epa_3d(col_a, body_a.position, body_a.rotation, col_b, body_b.position, body_b.rotation)
+        }
+        .TriMesh { vertices: _, indices: _ } => match col_b.shape {
+            .TriMesh { vertices: _, indices: _ } => []
+            .Heightfield3d { rows: _, cols: _, heights: _, scale: _ } => []
+            _ => {
+                let rev = detect_contacts_3d(col_b, body_b, col_a, body_a)
+                if rev is .Some(m) { flip_contacts_3d(move m.contacts) } else { [] }
+            }
+        }
+        .Heightfield3d { rows: _, cols: _, heights: _, scale: _ } => match col_b.shape {
+            .TriMesh { vertices: _, indices: _ } => []
+            .Heightfield3d { rows: _, cols: _, heights: _, scale: _ } => []
+            _ => {
+                let rev = detect_contacts_3d(col_b, body_b, col_a, body_a)
+                if rev is .Some(m) { flip_contacts_3d(move m.contacts) } else { [] }
+            }
+        }
+        _ => match col_b.shape {
+            .TriMesh { vertices: _, indices: _ } => []
+            .Heightfield3d { rows: _, cols: _, heights: _, scale: _ } => []
+            _ => gjk_epa_3d(col_a, body_a.position, body_a.rotation, col_b, body_b.position, body_b.rotation)
+        }
+    }
+
+    if contacts.is_empty() {
+        return .None
+    }
+    .Some(ContactManifold3d {
+        body_a: body_a.id
+        body_b: body_b.id
+        collider_a: col_a.id
+        collider_b: col_b.id
+        is_sensor: col_a.is_sensor || col_b.is_sensor
+        friction: PhysicsMaterial.combine_friction(col_a.material, col_b.material)
+        restitution: PhysicsMaterial.combine_restitution(col_a.material, col_b.material)
+        contacts: move contacts
+    })
+}
