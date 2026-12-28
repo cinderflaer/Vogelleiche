@@ -26,6 +26,9 @@ Headless, accessible UI widgets for Vogelleiche following controlled external st
 | `src/scrollbar.blood` | `ControlOrientation`, `ScrollbarOrientation`, `Scrollbar`, `CoreScrollbarThumb`, `ScrollbarThumbLayout` (thumb size/offset, drag-to-scroll mapping, track paging) |
 | `src/menu.blood` | `MenuAction`, `MenuEvent`, `MenuLayout`, `MenuFocusState`, `MenuItem`, `MenuPopup` (open/close, focus sync with `InputFocus`, arrow navigation, Escape root restore) |
 | `src/popover.blood` | `PopoverSide`, `PopoverAlign`, `PopoverPlacement`, `PopoverAnchor`, `Popover`, `PopoverResolvedPosition` (ordered placements, opposite-side flip, viewport edge clamping) |
+| `src/text_input.blood` | `TextInput`, `TextInputSelection`, `TextInputEvent` (headless UTF-8 text editing, `max_len`, selection replace, password masking, submit) |
+| `src/progress_bar.blood` | `ProgressBar`, `ProgressDirection` (`Horizontal`/`Vertical`, range clamping, zero-range guard, indeterminate mode) |
+| `src/rich_text.blood` | `RichText`, `RichSpan`, `RichStyle` (zero-panic BBCode parser for `[b]`, `[i]`, `[u]`, `[color=#RRGGBB]`, `[size=N]`, plain-text extraction) |
 | `src/plugin.blood` | `UiWidgetsPlugins` (`plugin_entries`, `register` into `vogelleiche_app.App`) |
 | `src/vogelleiche_ui_widgets_tests.blood` | Unit tests covering all widgets, accessibility nodes, keyboard/pointer flows, and plugin registration |
 

@@ -1,0 +1,108 @@
+namespace vogelleiche_decal
+
+/// GPU/shader-ready std140-friendly decal payload matching `decal/forward.wesl` conventions.
+@derive(Eq)
+pub struct ExtractedDecal {
+    /// Inverse OBB model matrix mapping world space into local `[-1, 1]^3` projection coordinates.
+    pub inv_model: vogelleiche_math.Mat4
+    /// Linear RGBA color with lifetime alpha already applied.
+    pub color: vogelleiche_color.LinearRgba
+    /// Layer visibility bitmask.
+    pub layer_mask: u32
+    /// Albedo texture handle ID.
+    pub texture_id: u64
+    /// Optional normal texture handle ID.
+    pub normal_texture_id: Option<u64>
+    /// Depth bias offset.
+    pub depth_bias: f32
+    /// Angle fade cosine cutoff.
+    pub angle_fade_cos: f32
+    /// Inverse depth fade factor (`1.0 / half_extents.z`) matching `forward.wesl`.
+    pub inv_depth_fade_factor: f32
+}
+
+/// Render extraction buffer collecting culled, shader-ready decals for a frame.
+pub struct DecalExtractBuffer {
+    pub decals: Vec<ExtractedDecal>
+}
+
+/// Creates an empty `DecalExtractBuffer`.
+pub fn DecalExtractBuffer.new() -> DecalExtractBuffer {
+    DecalExtractBuffer { decals: [] }
+}
+
+/// Clears the buffer while keeping backing memory allocated.
+pub fn DecalExtractBuffer.clear(mut buf: DecalExtractBuffer) {
+    buf.decals.clear()
+}
+
+/// Returns the number of extracted decals.
+pub fn DecalExtractBuffer.len(buf: DecalExtractBuffer) -> u64 {
+    buf.decals.len()
+}
+
+/// Returns `true` if no decals are currently extracted.
+pub fn DecalExtractBuffer.is_empty(buf: DecalExtractBuffer) -> bool {
+    buf.decals.is_empty()
+}
+
+/// Attempts to cull and push a single `(transform, decal)` into `buf`.
+/// Returns `true` if the decal survived culling and was appended.
+pub fn DecalExtractBuffer.push_culled(
+    mut buf: DecalExtractBuffer,
+    transform: vogelleiche_transform.Transform,
+    decal: Decal,
+    frustum: Option<vogelleiche_shape.ViewFrustum>,
+    layer_mask: u32,
+) -> bool {
+    if !decal.enabled || decal.is_expired() {
+        return false
+    }
+    if !DecalProjector.matches_layer(decal, layer_mask) {
+        return false
+    }
+    match frustum {
+        .Some(f) => {
+            if !DecalProjector.intersects_frustum(transform, decal, f) {
+                return false
+            }
+        }
+        .None => {}
+    }
+    let .Some(inv_model) = DecalProjector.inv_model_matrix(transform, decal) else {
+        return false
+    }
+    let base = decal.color.to_linear()
+    let eff_color = vogelleiche_color.LinearRgba.new(
+        base.red,
+        base.green,
+        base.blue,
+        base.alpha * decal.lifetime_alpha(),
+    )
+    let depth_ext = std.f32.max(1e-4, std.f32.abs(transform.scale.z * decal.half_extents.z))
+    buf.decals.push(ExtractedDecal {
+        inv_model
+        color: eff_color
+        layer_mask: decal.layer_mask
+        texture_id: decal.texture_id
+        normal_texture_id: decal.normal_texture_id
+        depth_bias: decal.depth_bias
+        angle_fade_cos: decal.angle_fade_cos
+        inv_depth_fade_factor: 1.0 / depth_ext
+    })
+    true
+}
+
+/// Extracts all visible decals from `pool` matching `layer_mask` and optional `frustum`.
+pub fn DecalExtractBuffer.extract_from_pool(
+    mut buf: DecalExtractBuffer,
+    pool: DecalPool,
+    frustum: Option<vogelleiche_shape.ViewFrustum>,
+    layer_mask: u32,
+) {
+    buf.clear()
+    for i in 0..pool.len() {
+        let .Some(entry) = pool.get(i) else { continue }
+        let _ = buf.push_culled(entry.transform, entry.decal, frustum, layer_mask)
+    }
+}
