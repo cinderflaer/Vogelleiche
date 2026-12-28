@@ -2,8 +2,8 @@
 
 <p>
   <img src="https://img.shields.io/badge/Pure%20Blood-v0.0.25-e51e3b?style=flat-square" alt="Pure Blood v0.0.25">
-  <img src="https://img.shields.io/badge/LOC-7,343-b8142c?style=flat-square" alt="7,343 lines">
-  <img src="https://img.shields.io/badge/Tests-35%2F35-2f855a?style=flat-square" alt="35/35 tests">
+  <img src="https://img.shields.io/badge/LOC-8,611-b8142c?style=flat-square" alt="8,611 lines">
+  <img src="https://img.shields.io/badge/Tests-42%2F42-2f855a?style=flat-square" alt="42/42 tests">
   <img src="https://img.shields.io/badge/caps-%5B%5D%20%C2%B7%200%20Unsafe-2f855a?style=flat-square" alt="caps empty zero unsafe">
 </p>
 
@@ -11,7 +11,7 @@ Zero-unsafe Entity Component System kernel: generational entities, change ticks,
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
 - **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
-- **Stats:** `25` `.blood` files · `7,343` lines · `35/35` passing tests · `0` `std.Unsafe`
+- **Stats:** `27` `.blood` files · `8,611` lines · `42/42` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_ptr`](../vogelleiche_ptr/README.md), [`vogelleiche_platform`](../vogelleiche_platform/README.md), [`vogelleiche_utils`](../vogelleiche_utils/README.md), [`vogelleiche_tasks`](../vogelleiche_tasks/README.md)
 
 ## Modules
@@ -30,7 +30,8 @@ Zero-unsafe Entity Component System kernel: generational entities, change ticks,
 | `src/observer.blood` | Reactive observers (`ObserverId`, `ObserverTriggerKind`, `ObserverTarget`, `TriggerEvent`, `TriggerContext` with `stop_propagation`, `ObserverRegistry`, `trigger_with_hierarchy` bubbling, deferred `TriggerQueue`) |
 | `src/hooks.blood` | Component lifecycle hooks (`LifecyclePhase`, `HookContext`, `ComponentHooks`, `ComponentHookRegistry`, `insert_with_hooks`, `remove_with_hooks`, `despawn_with_hooks`) |
 | `src/parallel_executor.blood` | Conflict-free parallel wave scheduler (`SystemAccess`, `AccessConflict`, `conflicts_with`, `ParallelSystemNode`, `ExecutionWave`, `ParallelExecutionPlan`, `ParallelScheduleExecutor`, `ParallelRunStats` over `vogelleiche_tasks`) |
-| `src/*_tests.blood` | 35 dedicated unit tests across all 12 ECS subsystems |
+| `src/typed.blood` | Ergonomic typed ECS layer (`TypedStore<T>` generational sparse-set with change ticks, `TypedResource<T>`, `QueryItem1`/`2`/`3`, `TypedQuery` free & associated queries `query1`/`2`/`3`/`query2_without`/`query1_changed`/`for_each1`/`2`/`update_each2`, and `TypedWorld` facade over `World` + `ObserverRegistry` + `ComponentHookRegistry` + `TriggerQueue`) |
+| `src/*_tests.blood` | 42 dedicated unit tests across all 13 ECS subsystems |
 
 ## Verify
 
