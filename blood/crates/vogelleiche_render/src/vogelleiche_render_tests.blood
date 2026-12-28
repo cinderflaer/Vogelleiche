@@ -1,0 +1,457 @@
+namespace vogelleiche_render
+
+// ---------------------------------------------------------------------------
+// Settings, MSAA, Stages, and Shader Manifest
+// ---------------------------------------------------------------------------
+
+test "settings msaa and shader manifest" {
+    let settings = RenderSettings.default()
+    assert(settings.backends.is_primary())
+    assert(settings.power_preference == .HighPerformance)
+    assert(settings.creation == .Automatic)
+    assert(settings.msaa == .Sample4)
+    assert(settings.msaa.samples() == 4)
+
+    assert(Msaa.Off.samples() == 1)
+    assert(Msaa.Sample2.samples() == 2)
+    assert(Msaa.Sample4.samples() == 4)
+    assert(Msaa.Sample8.samples() == 8)
+    assert(Msaa.from_samples(4) == .Some(.Sample4))
+    assert(Msaa.from_samples(16) == .None)
+
+    let stages = RenderStages.ordered()
+    assert(stages.len() == 16)
+    assert(stages[0] == .ExtractCommands)
+    assert(stages[13] == .Render)
+    assert(stages[15] == .PostCleanup)
+    assert(render_schedule_label().as_str() == "Render")
+    assert(extract_schedule_label().as_str() == "ExtractSchedule")
+
+    let paths = render_shader_paths()
+    assert(paths.len() == RENDER_SHADER_COUNT)
+    assert(paths.len() == 11)
+    assert(paths[0] == "shaders/bindless.wesl")
+    assert(paths[9] == "shaders/view.wesl")
+    assert(paths[10] == "shaders/view/window/screenshot.wesl")
+}
+
+// ---------------------------------------------------------------------------
+// RenderGraph: Topological Execution, Slot Passing, Cycles, Mismatches, Sub-Graphs
+// ---------------------------------------------------------------------------
+
+priv fn producer_node(mut ctx: RenderGraphContext, mut _world: vogelleiche_ecs.world.World) {
+    match try { ctx.set_output(0, .TextureView(777))? } {
+        .Ok(_) => {}
+        .Err(_) => {
+            ctx.fail_node("producer failed")
+            return
+        }
+    }
+}
+
+priv fn consumer_node(mut ctx: RenderGraphContext, mut world: vogelleiche_ecs.world.World) {
+    let val = match try { ctx.get_input(0)? } {
+        .Ok(v) => v
+        .Err(_) => {
+            ctx.fail_node("missing input")
+            return
+        }
+    }
+    if val != .TextureView(777) {
+        ctx.fail_node("unexpected texture view id")
+        return
+    }
+    let _ = world.spawn_empty()
+    ctx.run_sub_graph("post_process")
+}
+
+priv fn noop_node(mut _ctx: RenderGraphContext, mut _world: vogelleiche_ecs.world.World) {}
+
+test "render graph topological order slot passing and sub graphs" {
+    let g = RenderGraph.new()
+
+    let n_prod = RenderGraphNode.new("shadow_pass", producer_node)
+        .with_outputs([SlotInfo.new("shadow_map", .TextureView)])
+    let n_cons = RenderGraphNode.new("main_pass", consumer_node)
+        .with_inputs([SlotInfo.new("shadow_in", .TextureView)])
+    let n_ui = RenderGraphNode.new("ui_pass", noop_node)
+
+    g.add_node(move n_ui)?
+    g.add_node(move n_cons)?
+    g.add_node(move n_prod)?
+
+    g.add_slot_edge("shadow_pass", SlotLabel.name("shadow_map"), "main_pass", SlotLabel.index(0))?
+    g.add_node_edge("main_pass", "ui_pass")?
+
+    let sub = RenderGraph.new()
+    sub.add_node(RenderGraphNode.new("bloom", noop_node))?
+    sub.add_node(RenderGraphNode.new("tonemap", noop_node))?
+    sub.add_node_edge("bloom", "tonemap")?
+    g.add_sub_graph("post_process", move sub)?
+
+    g.validate()?
+
+    let order = g.execution_order()?
+    assert(order.len() == 3)
+    assert(order[0] == "shadow_pass")
+    assert(order[1] == "main_pass")
+    assert(order[2] == "ui_pass")
+
+    let world = vogelleiche_ecs.world.World.new()
+    let trace = g.run(mut world)?
+    assert(trace.len() == 5)
+    assert(trace[0] == "shadow_pass")
+    assert(trace[1] == "main_pass")
+    assert(trace[2] == "post_process::bloom")
+    assert(trace[3] == "post_process::tonemap")
+    assert(trace[4] == "ui_pass")
+    assert(world.entity_count() == 1)
+}
+
+test "render graph cycle detection and slot type mismatch" {
+    let g = RenderGraph.new()
+    let a = RenderGraphNode.new("a", noop_node)
+        .with_outputs([SlotInfo.new("buf", .Buffer)])
+    let b = RenderGraphNode.new("b", noop_node)
+        .with_inputs([SlotInfo.new("tex", .TextureView)])
+
+    g.add_node(move a)?
+    g.add_node(move b)?
+
+    let mismatch_err = try {
+        g.add_slot_edge("a", SlotLabel.index(0), "b", SlotLabel.index(0))?
+    }
+    match mismatch_err {
+        .Err(.MismatchedSlotType { expected, actual, .. }) => {
+            assert(expected == .Buffer)
+            assert(actual == .TextureView)
+        }
+        _ => assert(false)
+    }
+
+    g.add_node_edge("a", "b")?
+    g.add_node_edge("b", "a")?
+
+    let cycle_res = try { g.execution_order()? }
+    match cycle_res {
+        .Err(.CycleDetected(nodes)) => {
+            assert(nodes.len() == 2)
+        }
+        _ => assert(false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Render Phases: SortedRenderPhase & BinnedRenderPhase
+// ---------------------------------------------------------------------------
+
+test "sorted render phase front to back back to front and batch merging" {
+    let phase = SortedRenderPhase.new()
+    let p1 = CachedRenderPipelineId.new(10)
+    let p2 = CachedRenderPipelineId.new(20)
+
+    phase.add(SortedPhaseItem.new(3.0, vogelleiche_ecs.entity.Entity.from_raw(3), p1, 1, BatchRange.new(2, 3), 0))
+    phase.add(SortedPhaseItem.new(1.0, vogelleiche_ecs.entity.Entity.from_raw(1), p1, 1, BatchRange.new(0, 1), 0))
+    phase.add(SortedPhaseItem.new(2.0, vogelleiche_ecs.entity.Entity.from_raw(2), p1, 1, BatchRange.new(1, 2), 0))
+    phase.add(SortedPhaseItem.new(4.0, vogelleiche_ecs.entity.Entity.from_raw(4), p2, 1, BatchRange.new(3, 4), 0))
+
+    phase.sort(.FrontToBack)
+    assert(phase.items[0].sort_key == 1.0)
+    assert(phase.items[1].sort_key == 2.0)
+    assert(phase.items[2].sort_key == 3.0)
+    assert(phase.items[3].sort_key == 4.0)
+
+    let merges = phase.merge_batches()
+    assert(merges == 2)
+    assert(phase.len() == 2)
+    assert(phase.items[0].batch_range == BatchRange.new(0, 3))
+    assert(phase.items[1].batch_range == BatchRange.new(3, 4))
+
+    phase.sort(.BackToFront)
+    assert(phase.items[0].sort_key == 4.0)
+    assert(phase.items[1].sort_key == 1.0)
+}
+
+test "binned render phase grouping non mesh items and batch merging" {
+    let phase = BinnedRenderPhase.new()
+    let p1 = CachedRenderPipelineId.new(1)
+    let p2 = CachedRenderPipelineId.new(2)
+
+    phase.add_bin_item(BinnedPhaseItem.new(200, vogelleiche_ecs.entity.Entity.from_raw(10), p2, 1, BatchRange.new(0, 1), 0))
+    phase.add_bin_item(BinnedPhaseItem.new(100, vogelleiche_ecs.entity.Entity.from_raw(2), p1, 1, BatchRange.new(1, 2), 0))
+    phase.add_bin_item(BinnedPhaseItem.new(100, vogelleiche_ecs.entity.Entity.from_raw(1), p1, 1, BatchRange.new(0, 1), 0))
+    phase.add_bin_item(BinnedPhaseItem.new(100, vogelleiche_ecs.entity.Entity.from_raw(3), p1, 1, BatchRange.new(2, 4), 0))
+
+    phase.add_non_mesh_item(BinnedPhaseItem.new(0, vogelleiche_ecs.entity.Entity.from_raw(50), p1, 9, BatchRange.new(0, 1), 0))
+    phase.add_non_mesh_item(BinnedPhaseItem.new(0, vogelleiche_ecs.entity.Entity.from_raw(51), p1, 9, BatchRange.new(1, 2), 0))
+
+    assert(phase.bin_count() == 2)
+    assert(phase.non_mesh_count() == 2)
+    assert(phase.total_item_count() == 6)
+
+    let merges = phase.merge_batches()
+    assert(merges == 3)
+
+    let keys = phase.sorted_bin_keys()
+    assert(keys.len() == 2)
+    assert(keys[0] == 100)
+    assert(keys[1] == 200)
+
+    let bin100 = phase.bin_items(100)
+    assert(bin100.len() == 1)
+    assert(bin100[0].batch_range == BatchRange.new(0, 4))
+
+    assert(phase.non_mesh_count() == 1)
+    assert(phase.non_mesh_items[0].batch_range == BatchRange.new(0, 2))
+}
+
+// ---------------------------------------------------------------------------
+// GPU Buffers & SlabAllocator
+// ---------------------------------------------------------------------------
+
+test "dynamic uniform buffer 256 byte alignment and staging buffers" {
+    let dub = DynamicUniformBuffer.new()
+    assert(dub.alignment() == MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT)
+    assert(dub.alignment() == 256)
+
+    let b0: Vec<u8> = [1, 2, 3, 4]
+    let b1: Vec<u8> = [5, 6, 7, 8, 9, 10]
+    let b2: Vec<u8> = [11]
+    let o0 = dub.push_bytes(b0.view_of())
+    let o1 = dub.push_bytes(b1.view_of())
+    let o2 = dub.push_bytes(b2.view_of())
+
+    assert(o0 == 0)
+    assert(o1 == 256)
+    assert(o2 == 512)
+    assert(dub.count() == 3)
+    assert(dub.byte_len() == 768)
+    assert(dub.as_bytes()[0] == 1)
+    assert(dub.as_bytes()[256] == 5)
+    assert(dub.as_bytes()[512] == 11)
+
+    let ub = UniformBuffer.new()
+    let ub_data: Vec<u8> = [42, 43, 44]
+    ub.set_bytes(ub_data.view_of())
+    assert(ub.len() == 16)
+    assert(ub.is_dirty())
+    ub.clear_dirty()
+    assert(!ub.is_dirty())
+
+    let bv = BufferVec.new(8, BUFFER_USAGE_VERTEX)
+    let v0: Vec<u8> = [1, 2, 3, 4]
+    let v1: Vec<u8> = [9, 8, 7, 6, 5, 4, 3, 2]
+    let idx0 = bv.push_raw(v0.view_of())
+    let idx1 = bv.push_raw(v1.view_of())
+    assert(idx0 == 0)
+    assert(idx1 == 1)
+    assert(bv.len() == 2)
+    assert(bv.byte_len() == 16)
+    if bv.get_raw(1) is .Some(raw) {
+        assert(raw.len() == 8)
+        assert(raw[0] == 9)
+        assert(raw[7] == 2)
+    } else {
+        assert(false)
+    }
+}
+
+test "slab allocator alloc free coalescing and utilization stats" {
+    let alloc = SlabAllocator.new(1024, 64)
+
+    let a = alloc.allocate(100)
+    let b = alloc.allocate(200)
+    let c = alloc.allocate(256)
+
+    assert(a.offset == 0 && a.size == 128)
+    assert(b.offset == 128 && b.size == 256)
+    assert(c.offset == 384 && c.size == 256)
+
+    let s1 = alloc.stats()
+    assert(s1.slab_count == 1)
+    assert(s1.total_capacity == 1024)
+    assert(s1.used_bytes == 640)
+    assert(s1.free_bytes == 384)
+    assert(s1.allocation_count == 3)
+    assert(s1.free_block_count == 1)
+
+    // Free a and c first (non-adjacent -> 2 free blocks: [0,128) and [384,1024))
+    assert(alloc.free(a))
+    assert(alloc.free(c))
+    assert(!alloc.free(a))
+    let s2 = alloc.stats()
+    assert(s2.free_block_count == 2)
+    assert(s2.used_bytes == 256)
+
+    // Free b in the middle -> coalesces all three into one single 1024-byte free block!
+    assert(alloc.free(b))
+    let s3 = alloc.stats()
+    assert(s3.free_block_count == 1)
+    assert(s3.used_bytes == 0)
+    assert(s3.free_bytes == 1024)
+    assert(s3.allocation_count == 0)
+
+    // Now a full 1024-byte allocation fits in slab 0 without creating a second slab
+    let full = alloc.allocate(1024)
+    assert(full.slab_id == SlabId.new(0))
+    assert(full.offset == 0)
+    assert(full.size == 1024)
+
+    // Next allocation overflows into slab 1
+    let spill = alloc.allocate(64)
+    assert(spill.slab_id == SlabId.new(1))
+    assert(alloc.stats().slab_count == 2)
+}
+
+// ---------------------------------------------------------------------------
+// PipelineCache & ShaderCache Invalidation
+// ---------------------------------------------------------------------------
+
+test "pipeline cache queueing compilation and shader invalidation cascade" {
+    let cache = PipelineCache.new()
+
+    let common_src = "#define_import_path render::common\nfn gain() -> f32 { return 1.0; }"
+    let vert_src = "#import render::common\nfn vertex() -> f32 { return gain(); }"
+    let comp_src = "#import render::common\nfn main() -> f32 { return gain(); }"
+
+    let _ = cache.set_shader(1, vogelleiche_shader.Shader.from_wgsl(common_src, "common.wgsl"))
+    let _ = cache.set_shader(2, vogelleiche_shader.Shader.from_wgsl(vert_src, "vert.wgsl"))
+    let _ = cache.set_shader(3, vogelleiche_shader.Shader.from_wgsl(comp_src, "comp.wgsl"))
+
+    let r_desc = RenderPipelineDescriptor.new(2, .None)
+    let r_id = cache.queue_render_pipeline(move r_desc)
+    let c_id = cache.queue_compute_pipeline(ComputePipelineDescriptor.new(3))
+
+    assert(cache.get_render_pipeline_state(r_id) == .Queued)
+    assert(cache.get_compute_pipeline_state(c_id) == .Queued)
+
+    let compiled = cache.process_queue()
+    assert(compiled == 2)
+    assert(cache.get_render_pipeline_state(r_id) == .Ok)
+    assert(cache.get_compute_pipeline_state(c_id) == .Ok)
+
+    if cache.get_processed_vertex_source(r_id) is .Some(src) {
+        assert(src.contains("return 1.0;"))
+    } else {
+        assert(false)
+    }
+
+    // Mutate imported common shader -> cascades invalidation to both dependent pipelines!
+    let updated_common = "#define_import_path render::common\nfn gain() -> f32 { return 2.5; }"
+    let dirty = cache.invalidate_shader(1, vogelleiche_shader.Shader.from_wgsl(updated_common, "common.wgsl"))
+    assert(dirty.len() == 2)
+    assert(cache.get_render_pipeline_state(r_id) == .Queued)
+    assert(cache.get_compute_pipeline_state(c_id) == .Queued)
+
+    let recompiled = cache.process_queue()
+    assert(recompiled == 2)
+    assert(cache.get_render_pipeline_state(r_id) == .Ok)
+    assert(cache.get_compute_pipeline_state(c_id) == .Ok)
+    if cache.get_processed_compute_source(c_id) is .Some(src) {
+        assert(src.contains("return 2.5;"))
+    } else {
+        assert(false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TextureCache: Pooling & Eviction
+// ---------------------------------------------------------------------------
+
+test "texture cache pooling reuse and eviction after N unused frames" {
+    let tc = TextureCache.with_evict_after_frames(2)
+    let desc = vogelleiche_image.TextureDescriptor.new_2d(1280, 720, .Rgba16Float)
+
+    // Frame 1: acquire two textures with the same descriptor -> distinct IDs
+    let t1 = tc.get(desc)
+    let t2 = tc.get(desc)
+    assert(t1.id != t2.id)
+    assert(tc.len() == 2)
+    assert(tc.active_count() == 2)
+    assert(tc.update() == 0)
+    assert(tc.active_count() == 0)
+
+    // Frame 2: only acquire one texture -> reuses t1, t2 becomes 1 frame stale
+    let t1_again = tc.get(desc)
+    assert(t1_again.id == t1.id)
+    assert(tc.update() == 0)
+    assert(tc.len() == 2)
+
+    // Frame 3: acquire one texture -> reuses t1, t2 hits 2 unused frames and is evicted!
+    let t1_third = tc.get(desc)
+    assert(t1_third.id == t1.id)
+    let evicted = tc.update()
+    assert(evicted == 1)
+    assert(tc.len() == 1)
+    assert(tc.evicted_total() == 1)
+
+    // Frame 4 & 5: acquire nothing -> t1 evicted after 2 unused frames
+    assert(tc.update() == 0)
+    assert(tc.update() == 1)
+    assert(tc.is_empty())
+    assert(tc.evicted_total() == 2)
+}
+
+// ---------------------------------------------------------------------------
+// ViewTarget Ping-Pong, ExtractedView, ExtractedWindows, and RenderApp
+// ---------------------------------------------------------------------------
+
+test "view target ping pong swaps and extracted windows" {
+    let vt = ViewTarget.new(101, 202, .Rgba16Float, 303, .Bgra8UnormSrgb)
+    assert(vt.main_texture() == 101)
+    assert(vt.main_texture_other() == 202)
+    assert(vt.out_texture() == 303)
+
+    let pass1 = vt.post_process_write()
+    assert(pass1.source == 101)
+    assert(pass1.destination == 202)
+    assert(vt.main_texture() == 202)
+    assert(vt.main_texture_other() == 101)
+
+    let pass2 = vt.post_process_write()
+    assert(pass2.source == 202)
+    assert(pass2.destination == 101)
+    assert(vt.main_texture() == 101)
+
+    let win_ent = vogelleiche_ecs.entity.Entity.from_raw(7)
+    let windows = ExtractedWindows.new()
+    windows.insert(ExtractedWindow.new(win_ent, 1920, 1080, 2.0), true)
+    assert(windows.len() == 1)
+    if windows.primary_window() is .Some(w) {
+        assert(w.physical_width == 1920)
+        assert(w.physical_height == 1080)
+    } else {
+        assert(false)
+    }
+
+    let view = ExtractedView.new(
+        vogelleiche_ecs.entity.Entity.from_raw(9),
+        vogelleiche_math.Mat4.identity(),
+        vogelleiche_transform.GlobalTransform.identity(),
+        vogelleiche_camera.Viewport.default(),
+        true,
+    )
+    assert(view.hdr)
+    assert(view.color_grading.with_exposure(1.5).global.exposure == 1.5)
+}
+
+test "render app sub app and extract pipeline frame execution" {
+    let ra = RenderApp.new(RenderSettings.default())
+    assert(ra.sub_app.name == "RenderApp")
+    assert(ra.sub_app.has_schedule(render_schedule_label()))
+    assert(ra.sub_app.has_schedule(extract_schedule_label()))
+
+    ra.render_graph.add_node(RenderGraphNode.new("clear", noop_node))?
+    ra.render_graph.add_node(RenderGraphNode.new("present", noop_node))?
+    ra.render_graph.add_node_edge("clear", "present")?
+
+    let main_world = vogelleiche_ecs.world.World.new()
+    let e = main_world.spawn_empty()
+    ra.extract_pipeline.pending.push_added(e)
+
+    let trace = ra.run_frame(main_world)?
+    assert(trace.len() == 2)
+    assert(trace[0] == "clear")
+    assert(trace[1] == "present")
+    assert(ra.extract_pipeline.sync_state.is_synced(e))
+}

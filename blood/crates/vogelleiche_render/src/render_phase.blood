@@ -1,0 +1,431 @@
+namespace vogelleiche_render
+
+/// Unique identifier for an item queued inside a render phase.
+@derive(Copy, Eq, Hash)
+pub struct PhaseItemId {
+    pub id: u64
+}
+
+/// Creates a new `PhaseItemId`.
+pub fn PhaseItemId.new(id: u64) -> PhaseItemId {
+    PhaseItemId { id }
+}
+
+/// Sentinel value representing an invalid or uncompiled pipeline ID.
+pub const INVALID_PIPELINE_ID: u64 = std.u64.MAX
+
+/// Handle to a cached render pipeline stored in `PipelineCache`.
+@derive(Copy, Eq, Hash)
+pub struct CachedRenderPipelineId {
+    pub id: u64
+}
+
+/// Creates a new `CachedRenderPipelineId`.
+pub fn CachedRenderPipelineId.new(id: u64) -> CachedRenderPipelineId {
+    CachedRenderPipelineId { id }
+}
+
+/// Returns the invalid sentinel `CachedRenderPipelineId`.
+pub fn CachedRenderPipelineId.invalid() -> CachedRenderPipelineId {
+    CachedRenderPipelineId { id: INVALID_PIPELINE_ID }
+}
+
+/// Returns `true` if this ID refers to a valid queued/cached render pipeline.
+pub fn CachedRenderPipelineId.is_valid(p: CachedRenderPipelineId) -> bool {
+    p.id != INVALID_PIPELINE_ID
+}
+
+/// Handle to a cached compute pipeline stored in `PipelineCache`.
+@derive(Copy, Eq, Hash)
+pub struct CachedComputePipelineId {
+    pub id: u64
+}
+
+/// Creates a new `CachedComputePipelineId`.
+pub fn CachedComputePipelineId.new(id: u64) -> CachedComputePipelineId {
+    CachedComputePipelineId { id }
+}
+
+/// Returns the invalid sentinel `CachedComputePipelineId`.
+pub fn CachedComputePipelineId.invalid() -> CachedComputePipelineId {
+    CachedComputePipelineId { id: INVALID_PIPELINE_ID }
+}
+
+/// Returns `true` if this ID refers to a valid queued/cached compute pipeline.
+pub fn CachedComputePipelineId.is_valid(p: CachedComputePipelineId) -> bool {
+    p.id != INVALID_PIPELINE_ID
+}
+
+/// Half-open instance range `[start, end)` for a batched draw call.
+@derive(Copy, Eq, Hash)
+pub struct BatchRange {
+    pub start: u32
+    pub end: u32
+}
+
+/// Creates a new `BatchRange` `[start, end)`.
+pub fn BatchRange.new(start: u32, end: u32) -> BatchRange {
+    BatchRange { start, end }
+}
+
+/// Creates a single-instance `BatchRange` `[index, index + 1)`.
+pub fn BatchRange.single(index: u32) -> BatchRange {
+    BatchRange { start: index, end: index + 1 }
+}
+
+/// Returns the number of instances covered by `r`.
+pub fn BatchRange.len(r: BatchRange) -> u32 {
+    if r.end > r.start {
+        r.end - r.start
+    } else {
+        0
+    }
+}
+
+/// Returns `true` if `r` covers zero instances.
+pub fn BatchRange.is_empty(r: BatchRange) -> bool {
+    r.end <= r.start
+}
+
+/// Returns `true` if `next` is immediately contiguous with `r` (`r.end == next.start`).
+pub fn BatchRange.can_merge_with(r: BatchRange, next: BatchRange) -> bool {
+    r.end == next.start
+}
+
+/// Merges two contiguous ranges into `[r.start, next.end)`.
+pub fn BatchRange.merge(r: BatchRange, next: BatchRange) -> BatchRange {
+    BatchRange { start: r.start, end: next.end }
+}
+
+/// Sorting direction for `SortedRenderPhase`.
+@derive(Copy, Eq, Hash)
+pub enum SortOrder {
+    /// Ascending `sort_key` order (e.g., opaque geometry front-to-back to maximize early-Z).
+    FrontToBack
+    /// Descending `sort_key` order (e.g., transparent geometry back-to-front for alpha blending).
+    BackToFront
+}
+
+/// A draw item stored in a `SortedRenderPhase`.
+@derive(Copy, Eq)
+pub struct SortedPhaseItem {
+    /// Floating-point sort key (typically camera distance or layer depth).
+    pub sort_key: f32
+    /// Render-world entity associated with this draw item.
+    pub entity: vogelleiche_ecs.entity.Entity
+    /// Main-world entity associated with this draw item.
+    pub main_entity: vogelleiche_ecs.entity.Entity
+    /// Pipeline used to render this item.
+    pub pipeline: CachedRenderPipelineId
+    /// Draw function identifier.
+    pub draw_function: u64
+    /// Instance batch range `[start, end)`.
+    pub batch_range: BatchRange
+    /// Secondary batching/indirect index (e.g., dynamic offset or indirect parameters index).
+    pub extra_index: u32
+}
+
+/// Creates a new `SortedPhaseItem`.
+pub fn SortedPhaseItem.new(
+    sort_key: f32,
+    entity: vogelleiche_ecs.entity.Entity,
+    pipeline: CachedRenderPipelineId,
+    draw_function: u64,
+    batch_range: BatchRange,
+    extra_index: u32,
+) -> SortedPhaseItem {
+    SortedPhaseItem {
+        sort_key
+        entity
+        main_entity: entity
+        pipeline
+        draw_function
+        batch_range
+        extra_index
+    }
+}
+
+/// Render phase whose items are ordered by floating-point `sort_key` and batch-merged.
+pub struct SortedRenderPhase {
+    pub items: Vec<SortedPhaseItem>
+}
+
+/// Creates an empty `SortedRenderPhase`.
+pub fn SortedRenderPhase.new() -> SortedRenderPhase {
+    SortedRenderPhase { items: [] }
+}
+
+/// Appends a `SortedPhaseItem` to the phase.
+pub fn SortedRenderPhase.add(mut phase: SortedRenderPhase, item: SortedPhaseItem) {
+    phase.items.push(item)
+}
+
+/// Returns the number of items currently in the phase.
+pub fn SortedRenderPhase.len(phase: SortedRenderPhase) -> u64 {
+    phase.items.len()
+}
+
+/// Returns `true` if the phase contains no items.
+pub fn SortedRenderPhase.is_empty(phase: SortedRenderPhase) -> bool {
+    phase.items.is_empty()
+}
+
+/// Removes all items from the phase.
+pub fn SortedRenderPhase.clear(mut phase: SortedRenderPhase) {
+    phase.items.clear()
+}
+
+priv fn cmp_f32_asc(a: f32, b: f32) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Sorts items in `phase` according to `order` (`FrontToBack` ascending or `BackToFront` descending),
+/// breaking ties deterministically by entity bits and batch start.
+pub fn SortedRenderPhase.sort(mut phase: SortedRenderPhase, order: SortOrder) {
+    phase.items.sort_by { a, b =>
+        let key_ord = match order {
+            .FrontToBack => cmp_f32_asc(a.sort_key, b.sort_key)
+            .BackToFront => cmp_f32_asc(b.sort_key, a.sort_key)
+        }
+        if key_ord != .Equal {
+            key_ord
+        } else if a.entity.to_bits() < b.entity.to_bits() {
+            .Less
+        } else if a.entity.to_bits() > b.entity.to_bits() {
+            .Greater
+        } else if a.batch_range.start < b.batch_range.start {
+            .Less
+        } else if a.batch_range.start > b.batch_range.start {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+/// Merges adjacent compatible items with identical `pipeline`, `draw_function`, and `extra_index`
+/// whose `batch_range`s are contiguous (`prev.end == next.start`).
+/// Returns the number of merges performed.
+pub fn SortedRenderPhase.merge_batches(mut phase: SortedRenderPhase) -> u64 {
+    if phase.items.len() <= 1 {
+        return 0
+    }
+    let merged: Vec<SortedPhaseItem> = Vec.with_capacity(phase.items.len())
+    let merges: u64 = 0
+    merged.push(phase.items[0])
+    for i in 1..phase.items.len() {
+        let next = phase.items[i]
+        let last_idx = merged.len() - 1
+        let prev = merged[last_idx]
+        if prev.pipeline == next.pipeline
+            && prev.draw_function == next.draw_function
+            && prev.extra_index == next.extra_index
+            && prev.batch_range.can_merge_with(next.batch_range)
+        {
+            merged[last_idx].batch_range = prev.batch_range.merge(next.batch_range)
+            merges += 1
+        } else {
+            merged.push(next)
+        }
+    }
+    phase.items = move merged
+    merges
+}
+
+/// A draw item stored in a `BinnedRenderPhase`, grouped by an opaque 64-bit `bin_key`.
+@derive(Copy, Eq, Hash)
+pub struct BinnedPhaseItem {
+    /// Bin key grouping compatible pipeline/material/mesh state.
+    pub bin_key: u64
+    /// Render-world entity associated with this draw item.
+    pub entity: vogelleiche_ecs.entity.Entity
+    /// Main-world entity associated with this draw item.
+    pub main_entity: vogelleiche_ecs.entity.Entity
+    /// Pipeline used to render this item.
+    pub pipeline: CachedRenderPipelineId
+    /// Draw function identifier.
+    pub draw_function: u64
+    /// Instance batch range `[start, end)`.
+    pub batch_range: BatchRange
+    /// Secondary batching/indirect index.
+    pub extra_index: u32
+}
+
+/// Creates a new `BinnedPhaseItem`.
+pub fn BinnedPhaseItem.new(
+    bin_key: u64,
+    entity: vogelleiche_ecs.entity.Entity,
+    pipeline: CachedRenderPipelineId,
+    draw_function: u64,
+    batch_range: BatchRange,
+    extra_index: u32,
+) -> BinnedPhaseItem {
+    BinnedPhaseItem {
+        bin_key
+        entity
+        main_entity: entity
+        pipeline
+        draw_function
+        batch_range
+        extra_index
+    }
+}
+
+/// Render phase that groups mesh draw items into deterministic bins by `bin_key`
+/// alongside unbinned non-mesh draw items, with per-bin batch range merging.
+pub struct BinnedRenderPhase {
+    priv bins: Map<u64, Vec<BinnedPhaseItem>>
+    priv bin_keys: Vec<u64>
+    pub non_mesh_items: Vec<BinnedPhaseItem>
+}
+
+/// Creates an empty `BinnedRenderPhase`.
+pub fn BinnedRenderPhase.new() -> BinnedRenderPhase {
+    BinnedRenderPhase {
+        bins: Map.new()
+        bin_keys: []
+        non_mesh_items: []
+    }
+}
+
+/// Adds a mesh draw item to the bin identified by `item.bin_key`.
+pub fn BinnedRenderPhase.add_bin_item(mut phase: BinnedRenderPhase, item: BinnedPhaseItem) {
+    let key = item.bin_key
+    if phase.bins.remove(key) is .Some(list) {
+        list.push(item)
+        phase.bins.insert(key, move list)
+    } else {
+        phase.bin_keys.push(key)
+        phase.bins.insert(key, [item])
+    }
+}
+
+/// Adds an unbinned non-mesh draw item to the phase.
+pub fn BinnedRenderPhase.add_non_mesh_item(mut phase: BinnedRenderPhase, item: BinnedPhaseItem) {
+    phase.non_mesh_items.push(item)
+}
+
+/// Returns the number of distinct bins in the phase.
+pub fn BinnedRenderPhase.bin_count(phase: BinnedRenderPhase) -> u64 {
+    phase.bin_keys.len()
+}
+
+/// Returns the number of non-mesh items in the phase.
+pub fn BinnedRenderPhase.non_mesh_count(phase: BinnedRenderPhase) -> u64 {
+    phase.non_mesh_items.len()
+}
+
+/// Returns the total number of items across all bins plus non-mesh items.
+pub fn BinnedRenderPhase.total_item_count(phase: BinnedRenderPhase) -> u64 {
+    let total = phase.non_mesh_items.len()
+    for i in 0..phase.bin_keys.len() {
+        let key = phase.bin_keys[i]
+        if phase.bins.get_view(key) is .Some(list) {
+            total += list.len()
+        }
+    }
+    total
+}
+
+/// Returns the sorted list of bin keys present in the phase.
+pub fn BinnedRenderPhase.sorted_bin_keys(phase: BinnedRenderPhase) -> Vec<u64> {
+    let keys: Vec<u64> = Vec.with_capacity(phase.bin_keys.len())
+    for i in 0..phase.bin_keys.len() {
+        keys.push(phase.bin_keys[i])
+    }
+    keys.sort()
+    keys
+}
+
+/// Returns a cloned list of items in the bin for `bin_key`, or an empty `Vec` if absent.
+pub fn BinnedRenderPhase.bin_items(phase: BinnedRenderPhase, bin_key: u64) -> Vec<BinnedPhaseItem> {
+    match phase.bins.get_view(bin_key) {
+        .Some(list) => {
+            let out: Vec<BinnedPhaseItem> = Vec.with_capacity(list.len())
+            for i in 0..list.len() {
+                out.push(list[i])
+            }
+            out
+        }
+        .None => []
+    }
+}
+
+/// Clears all bins and non-mesh items from the phase.
+pub fn BinnedRenderPhase.clear(mut phase: BinnedRenderPhase) {
+    phase.bins = Map.new()
+    phase.bin_keys.clear()
+    phase.non_mesh_items.clear()
+}
+
+priv fn merge_binned_vec(move items: Vec<BinnedPhaseItem>) -> (Vec<BinnedPhaseItem>, u64) {
+    if items.len() <= 1 {
+        return (move items, 0)
+    }
+    items.sort_by { a, b =>
+        if a.pipeline.id < b.pipeline.id {
+            .Less
+        } else if a.pipeline.id > b.pipeline.id {
+            .Greater
+        } else if a.draw_function < b.draw_function {
+            .Less
+        } else if a.draw_function > b.draw_function {
+            .Greater
+        } else if a.extra_index < b.extra_index {
+            .Less
+        } else if a.extra_index > b.extra_index {
+            .Greater
+        } else if a.batch_range.start < b.batch_range.start {
+            .Less
+        } else if a.batch_range.start > b.batch_range.start {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let merged: Vec<BinnedPhaseItem> = Vec.with_capacity(items.len())
+    let merges: u64 = 0
+    merged.push(items[0])
+    for i in 1..items.len() {
+        let next = items[i]
+        let last_idx = merged.len() - 1
+        let prev = merged[last_idx]
+        if prev.pipeline == next.pipeline
+            && prev.draw_function == next.draw_function
+            && prev.extra_index == next.extra_index
+            && prev.batch_range.can_merge_with(next.batch_range)
+        {
+            merged[last_idx].batch_range = prev.batch_range.merge(next.batch_range)
+            merges += 1
+        } else {
+            merged.push(next)
+        }
+    }
+    (move merged, merges)
+}
+
+/// Sorts bin keys and merges contiguous batch ranges inside every bin and in `non_mesh_items`.
+/// Returns the total number of batch merges performed.
+pub fn BinnedRenderPhase.merge_batches(mut phase: BinnedRenderPhase) -> u64 {
+    phase.bin_keys.sort()
+    let total_merges: u64 = 0
+    for i in 0..phase.bin_keys.len() {
+        let key = phase.bin_keys[i]
+        if phase.bins.remove(key) is .Some(list) {
+            let (merged, count) = merge_binned_vec(move list)
+            total_merges += count
+            phase.bins.insert(key, move merged)
+        }
+    }
+    let non_mesh = std.mem.take(mut phase.non_mesh_items)
+    let (merged_nm, nm_count) = merge_binned_vec(move non_mesh)
+    phase.non_mesh_items = move merged_nm
+    total_merges += nm_count
+    total_merges
+}

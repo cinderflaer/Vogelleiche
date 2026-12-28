@@ -1,0 +1,457 @@
+namespace vogelleiche_render
+
+/// Vertex buffer stepping mode (per-vertex or per-instance).
+@derive(Copy, Eq, Hash)
+pub enum VertexStepMode {
+    Vertex
+    Instance
+}
+
+/// Single attribute inside a `VertexBufferLayout`.
+@derive(Copy, Eq, Hash)
+pub struct VertexAttribute {
+    pub format: vogelleiche_mesh.VertexFormat
+    pub offset: u64
+    pub shader_location: u32
+}
+
+/// Layout describing how vertex buffer bytes map to shader input locations.
+@derive(Eq)
+pub struct VertexBufferLayout {
+    pub array_stride: u64
+    pub step_mode: VertexStepMode
+    pub attributes: Vec<VertexAttribute>
+}
+
+/// Creates a `VertexBufferLayout` with explicit stride, step mode, and attributes.
+pub fn VertexBufferLayout.new(
+    array_stride: u64,
+    step_mode: VertexStepMode,
+    move attributes: Vec<VertexAttribute>,
+) -> VertexBufferLayout {
+    VertexBufferLayout {
+        array_stride
+        step_mode
+        attributes: move attributes
+    }
+}
+
+/// Builds a tightly packed `VertexBufferLayout` from an ordered list of `VertexFormat`s.
+pub fn VertexBufferLayout.from_formats(
+    step_mode: VertexStepMode,
+    formats: [vogelleiche_mesh.VertexFormat],
+) -> VertexBufferLayout {
+    let attrs: Vec<VertexAttribute> = Vec.with_capacity(formats.len())
+    let offset: u64 = 0
+    for i in 0..formats.len() {
+        let fmt = formats[i]
+        attrs.push(VertexAttribute {
+            format: fmt
+            offset
+            shader_location: i.to_u32()
+        })
+        offset += fmt.byte_size()
+    }
+    VertexBufferLayout {
+        array_stride: offset
+        step_mode
+        attributes: move attrs
+    }
+}
+
+/// Descriptor for queuing a graphics render pipeline in `PipelineCache`.
+pub struct RenderPipelineDescriptor {
+    pub label: Option<str>
+    pub vertex_shader: u64
+    pub vertex_entry_point: str
+    pub vertex_defs: Vec<vogelleiche_shader.ShaderDefVal>
+    pub vertex_buffers: Vec<VertexBufferLayout>
+    pub fragment_shader: Option<u64>
+    pub fragment_entry_point: str
+    pub fragment_defs: Vec<vogelleiche_shader.ShaderDefVal>
+    pub primitive_topology: vogelleiche_mesh.PrimitiveTopology
+    pub sample_count: u32
+    pub color_targets: Vec<vogelleiche_image.TextureFormat>
+    pub depth_format: Option<vogelleiche_image.TextureFormat>
+}
+
+/// Creates a `RenderPipelineDescriptor` with standard defaults (`"vertex"` / `"fragment"`, `TriangleList`, 1x MSAA).
+pub fn RenderPipelineDescriptor.new(
+    vertex_shader: u64,
+    fragment_shader: Option<u64>,
+) -> RenderPipelineDescriptor {
+    RenderPipelineDescriptor {
+        label: .None
+        vertex_shader
+        vertex_entry_point: "vertex"
+        vertex_defs: []
+        vertex_buffers: []
+        fragment_shader
+        fragment_entry_point: "fragment"
+        fragment_defs: []
+        primitive_topology: .TriangleList
+        sample_count: 1
+        color_targets: [.Rgba8UnormSrgb]
+        depth_format: .None
+    }
+}
+
+/// Descriptor for queuing a compute pipeline in `PipelineCache`.
+pub struct ComputePipelineDescriptor {
+    pub label: Option<str>
+    pub shader: u64
+    pub entry_point: str
+    pub shader_defs: Vec<vogelleiche_shader.ShaderDefVal>
+    pub push_constant_size: u32
+}
+
+/// Creates a `ComputePipelineDescriptor` with default entry point `"main"`.
+pub fn ComputePipelineDescriptor.new(shader: u64) -> ComputePipelineDescriptor {
+    ComputePipelineDescriptor {
+        label: .None
+        shader
+        entry_point: "main"
+        shader_defs: []
+        push_constant_size: 0
+    }
+}
+
+/// Compilation state of a queued render or compute pipeline.
+@derive(Eq)
+pub enum PipelineState {
+    /// Waiting to be compiled or waiting for shader imports to load.
+    Queued
+    /// Successfully validated and compiled.
+    Ok
+    /// Compilation failed with a diagnostic message.
+    Err(str)
+}
+
+priv fn clone_pipeline_state(s: PipelineState) -> PipelineState {
+    match s {
+        .Queued => .Queued
+        .Ok => .Ok
+        .Err(msg) => .Err(msg.clone())
+    }
+}
+
+priv struct CachedRenderEntry {
+    pub id: CachedRenderPipelineId
+    pub desc: RenderPipelineDescriptor
+    pub state: PipelineState
+    pub processed_vertex: Option<str>
+    pub processed_fragment: Option<str>
+}
+
+priv struct CachedComputeEntry {
+    pub id: CachedComputePipelineId
+    pub desc: ComputePipelineDescriptor
+    pub state: PipelineState
+    pub processed_source: Option<str>
+}
+
+/// Asynchronous/queued render and compute pipeline cache backed by `vogelleiche_shader.ShaderCache`.
+pub struct PipelineCache {
+    pub shader_cache: vogelleiche_shader.ShaderCache
+    priv render_pipelines: Map<u64, CachedRenderEntry>
+    priv compute_pipelines: Map<u64, CachedComputeEntry>
+    priv render_ids: Vec<u64>
+    priv compute_ids: Vec<u64>
+    priv next_id: u64
+}
+
+/// Creates a new empty `PipelineCache`.
+pub fn PipelineCache.new() -> PipelineCache {
+    PipelineCache {
+        shader_cache: vogelleiche_shader.ShaderCache.new()
+        render_pipelines: Map.new()
+        compute_pipelines: Map.new()
+        render_ids: []
+        compute_ids: []
+        next_id: 1
+    }
+}
+
+/// Inserts or updates a shader in the underlying `ShaderCache` and marks all
+/// transitively dependent pipelines as `.Queued` for recompilation.
+/// Returns the IDs of all invalidated pipelines.
+pub fn PipelineCache.set_shader(
+    mut cache: PipelineCache,
+    shader_id: u64,
+    move shader: vogelleiche_shader.Shader,
+) -> Vec<u64> {
+    let dirty = cache.shader_cache.set_shader(shader_id, move shader)
+    let extra = cache.shader_cache.take_dirty_pipelines()
+    mark_pipelines_queued(mut cache, dirty.view_of())
+    mark_pipelines_queued(mut cache, extra.view_of())
+    dirty
+}
+
+/// Invalidates `shader_id` by replacing it with `updated` in `ShaderCache` and cascading
+/// `.Queued` state across every dependent render and compute pipeline.
+pub fn PipelineCache.invalidate_shader(
+    mut cache: PipelineCache,
+    shader_id: u64,
+    move updated: vogelleiche_shader.Shader,
+) -> Vec<u64> {
+    cache.set_shader(shader_id, move updated)
+}
+
+/// Removes `shader_id` from `ShaderCache` and marks all dependent pipelines as `.Queued`.
+pub fn PipelineCache.remove_shader(mut cache: PipelineCache, shader_id: u64) -> Vec<u64> {
+    let dirty = cache.shader_cache.remove_shader(shader_id)
+    let extra = cache.shader_cache.take_dirty_pipelines()
+    mark_pipelines_queued(mut cache, dirty.view_of())
+    mark_pipelines_queued(mut cache, extra.view_of())
+    dirty
+}
+
+priv fn mark_pipelines_queued(mut cache: PipelineCache, ids: [u64]) {
+    for i in 0..ids.len() {
+        let pid = ids[i]
+        if cache.render_pipelines.remove(pid) is .Some(entry) {
+            entry.state = .Queued
+            entry.processed_vertex = .None
+            entry.processed_fragment = .None
+            cache.render_pipelines.insert(pid, move entry)
+        } else if cache.compute_pipelines.remove(pid) is .Some(entry) {
+            entry.state = .Queued
+            entry.processed_source = .None
+            cache.compute_pipelines.insert(pid, move entry)
+        }
+    }
+}
+
+/// Queues a render pipeline for compilation and returns its `CachedRenderPipelineId`.
+pub fn PipelineCache.queue_render_pipeline(
+    mut cache: PipelineCache,
+    move desc: RenderPipelineDescriptor,
+) -> CachedRenderPipelineId {
+    let id = cache.next_id
+    cache.next_id += 1
+    let handle = CachedRenderPipelineId.new(id)
+    cache.render_ids.push(id)
+    cache.render_pipelines.insert(
+        id,
+        CachedRenderEntry {
+            id: handle
+            desc: move desc
+            state: .Queued
+            processed_vertex: .None
+            processed_fragment: .None
+        },
+    )
+    handle
+}
+
+/// Queues a compute pipeline for compilation and returns its `CachedComputePipelineId`.
+pub fn PipelineCache.queue_compute_pipeline(
+    mut cache: PipelineCache,
+    move desc: ComputePipelineDescriptor,
+) -> CachedComputePipelineId {
+    let id = cache.next_id
+    cache.next_id += 1
+    let handle = CachedComputePipelineId.new(id)
+    cache.compute_ids.push(id)
+    cache.compute_pipelines.insert(
+        id,
+        CachedComputeEntry {
+            id: handle
+            desc: move desc
+            state: .Queued
+            processed_source: .None
+        },
+    )
+    handle
+}
+
+/// Returns the current `PipelineState` of a queued render pipeline.
+pub fn PipelineCache.get_render_pipeline_state(
+    cache: PipelineCache,
+    id: CachedRenderPipelineId,
+) -> PipelineState {
+    match cache.render_pipelines.get_view(id.id) {
+        .Some(entry) => clone_pipeline_state(entry.state)
+        .None => .Err("unknown render pipeline id")
+    }
+}
+
+/// Returns the current `PipelineState` of a queued compute pipeline.
+pub fn PipelineCache.get_compute_pipeline_state(
+    cache: PipelineCache,
+    id: CachedComputePipelineId,
+) -> PipelineState {
+    match cache.compute_pipelines.get_view(id.id) {
+        .Some(entry) => clone_pipeline_state(entry.state)
+        .None => .Err("unknown compute pipeline id")
+    }
+}
+
+/// Returns the preprocessed vertex shader source for a compiled render pipeline, if available.
+pub fn PipelineCache.get_processed_vertex_source(
+    cache: PipelineCache,
+    id: CachedRenderPipelineId,
+) -> Option<str> {
+    match cache.render_pipelines.get_view(id.id) {
+        .Some(entry) => match entry.processed_vertex {
+            .Some(src) => .Some(src.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Returns the preprocessed compute shader source for a compiled compute pipeline, if available.
+pub fn PipelineCache.get_processed_compute_source(
+    cache: PipelineCache,
+    id: CachedComputePipelineId,
+) -> Option<str> {
+    match cache.compute_pipelines.get_view(id.id) {
+        .Some(entry) => match entry.processed_source {
+            .Some(src) => .Some(src.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn format_shader_error(err: vogelleiche_shader.ShaderCacheError) -> str {
+    match err {
+        .ShaderNotLoaded(id) => "shader not loaded: $id"
+        .ShaderImportNotYetAvailable(imp) => "shader import not yet available: $imp"
+        .Preprocess(_) => "shader preprocessing failed"
+        .SpirVNotText => "SPIR-V shader is binary, not text"
+    }
+}
+
+priv fn is_waiting_error(err: vogelleiche_shader.ShaderCacheError) -> bool {
+    match err {
+        .ShaderNotLoaded(_) => true
+        .ShaderImportNotYetAvailable(_) => true
+        _ => false
+    }
+}
+
+/// Processes all `.Queued` render and compute pipelines by validating and preprocessing
+/// their shaders through `ShaderCache`. Returns the number of pipelines transitioned to `.Ok`.
+pub fn PipelineCache.process_queue(mut cache: PipelineCache) -> u64 {
+    let dirty = cache.shader_cache.take_dirty_pipelines()
+    mark_pipelines_queued(mut cache, dirty.view_of())
+
+    let compiled: u64 = 0
+
+    for i in 0..cache.render_ids.len() {
+        let pid = cache.render_ids[i]
+        let is_queued = match cache.render_pipelines.get_view(pid) {
+            .Some(e) => e.state == .Queued
+            .None => false
+        }
+        if !is_queued {
+            continue
+        }
+        if cache.render_pipelines.remove(pid) is .Some(entry) {
+            let vert_res = try {
+                cache.shader_cache.get_processed_source(
+                    pid,
+                    entry.desc.vertex_shader,
+                    entry.desc.vertex_defs.view_of(),
+                )?
+            }
+            match vert_res {
+                .Err(e) => {
+                    if is_waiting_error(e) {
+                        entry.state = .Queued
+                    } else {
+                        entry.state = .Err(format_shader_error(e))
+                    }
+                }
+                .Ok(vert_src) => {
+                    entry.processed_vertex = .Some(move vert_src)
+                    match entry.desc.fragment_shader {
+                        .None => {
+                            entry.processed_fragment = .None
+                            entry.state = .Ok
+                            compiled += 1
+                        }
+                        .Some(frag_id) => {
+                            let frag_res = try {
+                                cache.shader_cache.get_processed_source(
+                                    pid,
+                                    frag_id,
+                                    entry.desc.fragment_defs.view_of(),
+                                )?
+                            }
+                            match frag_res {
+                                .Err(e) => {
+                                    if is_waiting_error(e) {
+                                        entry.state = .Queued
+                                    } else {
+                                        entry.state = .Err(format_shader_error(e))
+                                    }
+                                }
+                                .Ok(frag_src) => {
+                                    entry.processed_fragment = .Some(move frag_src)
+                                    entry.state = .Ok
+                                    compiled += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cache.render_pipelines.insert(pid, move entry)
+        }
+    }
+
+    for i in 0..cache.compute_ids.len() {
+        let pid = cache.compute_ids[i]
+        let is_queued = match cache.compute_pipelines.get_view(pid) {
+            .Some(e) => e.state == .Queued
+            .None => false
+        }
+        if !is_queued {
+            continue
+        }
+        if cache.compute_pipelines.remove(pid) is .Some(entry) {
+            let res = try {
+                cache.shader_cache.get_processed_source(
+                    pid,
+                    entry.desc.shader,
+                    entry.desc.shader_defs.view_of(),
+                )?
+            }
+            match res {
+                .Err(e) => {
+                    if is_waiting_error(e) {
+                        entry.state = .Queued
+                    } else {
+                        entry.state = .Err(format_shader_error(e))
+                    }
+                }
+                .Ok(src) => {
+                    entry.processed_source = .Some(move src)
+                    entry.state = .Ok
+                    compiled += 1
+                }
+            }
+            cache.compute_pipelines.insert(pid, move entry)
+        }
+    }
+
+    compiled
+}
+
+/// Returns the number of shaders currently registered in `PipelineCache.shader_cache`.
+pub fn PipelineCache.shader_count(cache: PipelineCache) -> u64 {
+    cache.shader_cache.shader_count()
+}
+
+/// Returns the total number of queued/cached render pipelines.
+pub fn PipelineCache.render_pipeline_count(cache: PipelineCache) -> u64 {
+    cache.render_ids.len()
+}
+
+/// Returns the total number of queued/cached compute pipelines.
+pub fn PipelineCache.compute_pipeline_count(cache: PipelineCache) -> u64 {
+    cache.compute_ids.len()
+}

@@ -1,0 +1,251 @@
+namespace vogelleiche_render
+
+/// GPU graphics API backend selection flags.
+@derive(Copy, Eq, Hash)
+pub enum WgpuBackend {
+    /// Vulkan API (Linux, Windows, Android).
+    Vulkan
+    /// Metal API (macOS, iOS).
+    Metal
+    /// Direct3D 12 API (Windows).
+    Dx12
+    /// OpenGL / OpenGL ES fallback API.
+    Gl
+    /// Browser WebGPU API (WASM).
+    BrowserWebGpu
+    /// Headless no-op backend for testing.
+    Noop
+    /// Primary platform backends (`Vulkan | Metal | Dx12 | BrowserWebGpu`).
+    Primary
+    /// All supported backends.
+    All
+}
+
+/// Returns a bitmask encoding the selected `WgpuBackend`.
+pub fn WgpuBackend.bits(backend: WgpuBackend) -> u32 {
+    match backend {
+        .Vulkan => 1 << 0
+        .Metal => 1 << 1
+        .Dx12 => 1 << 2
+        .Gl => 1 << 3
+        .BrowserWebGpu => 1 << 4
+        .Noop => 1 << 5
+        .Primary => (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4)
+        .All => (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)
+    }
+}
+
+/// Returns `true` if `backend` includes at least one primary graphics API.
+pub fn WgpuBackend.is_primary(backend: WgpuBackend) -> bool {
+    (backend.bits() & WgpuBackend.Primary.bits()) != 0
+}
+
+/// Adapter selection power preference when choosing a GPU.
+@derive(Copy, Eq, Hash)
+pub enum PowerPreference {
+    /// No specific preference; let the platform choose.
+    None
+    /// Prefer an integrated or power-efficient adapter.
+    LowPower
+    /// Prefer a discrete or highest-performance adapter.
+    HighPerformance
+}
+
+/// Controls how the renderer initializes its device and queue resources.
+@derive(Copy, Eq, Hash)
+pub enum RenderCreation {
+    /// Automatically create a graphics device using `RenderSettings`.
+    Automatic
+    /// Caller supplies pre-created graphics resources manually.
+    Manual
+    /// Disable GPU device creation (headless / simulation-only mode).
+    Disabled
+}
+
+/// Multisample anti-aliasing (MSAA) sample count configuration.
+@derive(Copy, Eq, Hash)
+pub enum Msaa {
+    /// No multisampling (1 sample per pixel).
+    Off
+    /// 2x multisampling.
+    Sample2
+    /// 4x multisampling (default).
+    Sample4
+    /// 8x multisampling.
+    Sample8
+}
+
+/// Returns the default MSAA level (`Sample4`).
+pub fn Msaa.default() -> Msaa {
+    .Sample4
+}
+
+/// Returns the numeric sample count (`1`, `2`, `4`, or `8`).
+pub fn Msaa.samples(m: Msaa) -> u32 {
+    match m {
+        .Off => 1
+        .Sample2 => 2
+        .Sample4 => 4
+        .Sample8 => 8
+    }
+}
+
+/// Converts a numeric sample count into an `Msaa` variant, or `.None` if unsupported.
+pub fn Msaa.from_samples(count: u32) -> Option<Msaa> {
+    match count {
+        1 => .Some(.Off)
+        2 => .Some(.Sample2)
+        4 => .Some(.Sample4)
+        8 => .Some(.Sample8)
+        _ => .None
+    }
+}
+
+/// Top-level configuration for the renderer backend and pipeline behavior.
+@derive(Copy, Eq)
+pub struct RenderSettings {
+    /// Graphics backend selection.
+    pub backends: WgpuBackend
+    /// GPU power preference.
+    pub power_preference: PowerPreference
+    /// Device initialization mode.
+    pub creation: RenderCreation
+    /// Default MSAA sample count for views.
+    pub msaa: Msaa
+    /// Whether pipelines are compiled synchronously on the main render thread.
+    pub synchronous_pipeline_compilation: bool
+    /// Default clear color used when a view does not specify one.
+    pub clear_color: vogelleiche_color.LinearRgba
+    /// Default swapchain presentation mode.
+    pub present_mode: vogelleiche_window.PresentMode
+}
+
+/// Returns default `RenderSettings` targeting primary backends and high-performance GPUs.
+pub fn RenderSettings.default() -> RenderSettings {
+    RenderSettings {
+        backends: .Primary
+        power_preference: .HighPerformance
+        creation: .Automatic
+        msaa: Msaa.default()
+        synchronous_pipeline_compilation: false
+        clear_color: vogelleiche_color.LinearRgba.new(0.0, 0.0, 0.0, 1.0)
+        present_mode: vogelleiche_window.PresentMode.default()
+    }
+}
+
+/// Ordered execution stages within the `Render` schedule.
+@derive(Copy, Eq, Hash)
+pub enum RenderStages {
+    /// Apply deferred commands generated during extraction.
+    ExtractCommands
+    /// Prepare extracted render assets for GPU upload.
+    PrepareAssets
+    /// Prepare mesh vertex and index buffers.
+    PrepareMeshes
+    /// Create, resize, and retire view targets and swapchains.
+    ManageViews
+    /// Queue draw items into render phases.
+    Queue
+    /// Queue mesh draw items into sorted or binned phases.
+    QueueMeshes
+    /// Sweep unused queued items before sorting.
+    QueueSweep
+    /// Sort and merge batches inside render phases.
+    PhaseSort
+    /// Prepare general GPU resources and uniforms.
+    Prepare
+    /// Allocate and update GPU buffers and textures.
+    PrepareResources
+    /// Collect phase-specific GPU buffer data.
+    PrepareResourcesCollectPhaseBuffers
+    /// Flush staged GPU buffers to the device.
+    PrepareResourcesFlush
+    /// Create and cache bind groups for prepared resources.
+    PrepareBindGroups
+    /// Execute the render graph to submit GPU work.
+    Render
+    /// Clean up per-frame transient resources.
+    Cleanup
+    /// Final cleanup after temporary render entities are despawned.
+    PostCleanup
+}
+
+/// Wrapper pairing a `RenderStages` value for system-set configuration in the `Render` schedule.
+@derive(Copy, Eq, Hash)
+pub struct RenderSystems {
+    pub stage: RenderStages
+}
+
+/// Wraps a `RenderStages` stage as a `RenderSystems` identifier.
+pub fn RenderSystems.new(stage: RenderStages) -> RenderSystems {
+    RenderSystems { stage }
+}
+
+/// Returns the canonical system-set name for `s`.
+pub fn RenderSystems.name(s: RenderSystems) -> str {
+    s.stage.name()
+}
+
+/// Converts `s` into an ECS `SystemSet`.
+pub fn RenderSystems.system_set(s: RenderSystems) -> vogelleiche_ecs.schedule.SystemSet {
+    s.stage.system_set()
+}
+
+/// Returns the canonical schedule name for the main render schedule (`"Render"`).
+pub fn render_schedule_label() -> vogelleiche_ecs.schedule.ScheduleLabel {
+    vogelleiche_ecs.schedule.ScheduleLabel.new("Render")
+}
+
+/// Returns the canonical schedule name for the frame extraction schedule (`"ExtractSchedule"`).
+pub fn extract_schedule_label() -> vogelleiche_ecs.schedule.ScheduleLabel {
+    vogelleiche_ecs.schedule.ScheduleLabel.new("ExtractSchedule")
+}
+
+/// Returns the canonical system-set name for a `RenderStages` variant.
+pub fn RenderStages.name(stage: RenderStages) -> str {
+    match stage {
+        .ExtractCommands => "RenderSystems::ExtractCommands"
+        .PrepareAssets => "RenderSystems::PrepareAssets"
+        .PrepareMeshes => "RenderSystems::PrepareMeshes"
+        .ManageViews => "RenderSystems::ManageViews"
+        .Queue => "RenderSystems::Queue"
+        .QueueMeshes => "RenderSystems::QueueMeshes"
+        .QueueSweep => "RenderSystems::QueueSweep"
+        .PhaseSort => "RenderSystems::PhaseSort"
+        .Prepare => "RenderSystems::Prepare"
+        .PrepareResources => "RenderSystems::PrepareResources"
+        .PrepareResourcesCollectPhaseBuffers => "RenderSystems::PrepareResourcesCollectPhaseBuffers"
+        .PrepareResourcesFlush => "RenderSystems::PrepareResourcesFlush"
+        .PrepareBindGroups => "RenderSystems::PrepareBindGroups"
+        .Render => "RenderSystems::Render"
+        .Cleanup => "RenderSystems::Cleanup"
+        .PostCleanup => "RenderSystems::PostCleanup"
+    }
+}
+
+/// Converts a `RenderStages` variant into an ECS `SystemSet`.
+pub fn RenderStages.system_set(stage: RenderStages) -> vogelleiche_ecs.schedule.SystemSet {
+    vogelleiche_ecs.schedule.SystemSet.new(stage.name())
+}
+
+/// Returns all `RenderStages` in their canonical frame execution order.
+pub fn RenderStages.ordered() -> Vec<RenderStages> {
+    [
+        .ExtractCommands,
+        .PrepareAssets,
+        .PrepareMeshes,
+        .ManageViews,
+        .Queue,
+        .QueueMeshes,
+        .QueueSweep,
+        .PhaseSort,
+        .Prepare,
+        .PrepareResources,
+        .PrepareResourcesCollectPhaseBuffers,
+        .PrepareResourcesFlush,
+        .PrepareBindGroups,
+        .Render,
+        .Cleanup,
+        .PostCleanup,
+    ]
+}
