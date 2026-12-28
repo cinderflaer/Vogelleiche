@@ -2,14 +2,14 @@
 
 ## Prerequisites
 
-- **Blood `v0.0.25`** (`blood --version`)
+- **Blood `v0.0.26`** (`blood --version`)
 - **Clang 16+** (native compilation)
 - **`wasm-ld`** (only needed to rebuild the browser demos via `./scripts/build-web.sh`)
 
 ## Development Workflow
 
 1. Fork the repository and create a feature branch or git worktree.
-2. Follow Blood `v0.0.25` conventions:
+2. Follow Blood `v0.0.26` conventions:
    - Explicit `pub` / `priv` visibility on items and fields.
    - No `let mut` (bindings are reassignable by default).
    - Line comments `//` / `///` only (no `/* */`).

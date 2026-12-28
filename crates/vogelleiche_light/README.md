@@ -1,7 +1,7 @@
 # `vogelleiche_light`
 
 <p>
-  <img src="https://img.shields.io/badge/Pure%20Blood-v0.0.25-e51e3b?style=flat-square" alt="Pure Blood v0.0.25">
+  <img src="https://img.shields.io/badge/Pure%20Blood-v0.0.26-e51e3b?style=flat-square" alt="Pure Blood v0.0.26">
   <img src="https://img.shields.io/badge/LOC-3,729-b8142c?style=flat-square" alt="3,729 lines">
   <img src="https://img.shields.io/badge/Tests-11%2F11-2f855a?style=flat-square" alt="11/11 tests">
   <img src="https://img.shields.io/badge/caps-%5B%5D%20%C2%B7%200%20Unsafe-2f855a?style=flat-square" alt="caps empty zero unsafe">

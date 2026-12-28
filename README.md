@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://cinderflaer.github.io/Vogelleiche/"><img src="https://img.shields.io/badge/Live%20WASM32%20Demos-Play%20in%20Browser-e51e3b?style=flat-square" alt="Play Live WASM32 Demos in Browser"></a>
-  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood-v0.0.25-18181b?style=flat-square" alt="Blood v0.0.25"></a>
+  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood-v0.0.26-18181b?style=flat-square" alt="Blood v0.0.26"></a>
   <!-- BLOOD-STATS:START -->
   <a href="#engine-packages"><img src="https://img.shields.io/badge/Packages-72%20lib%20%2B%207%20examples-18181b?style=flat-square" alt="72 Library Packages + 7 Examples"></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-579%2F579-2f855a?style=flat-square" alt="579/579 Tests Passing"></a>
@@ -24,13 +24,13 @@
   <a href="/docs/README.md">Docs</a>
 </p>
 
-**Vogelleiche** is a code-first, data-driven game engine and ECS library written in Pure Blood `v0.0.25`. You write games directly in Blood with no Rust/Cargo toolchain, no UI editor, no FFI, and no `std.Unsafe`.
+**Vogelleiche** is a code-first, data-driven game engine and ECS library written in Pure Blood `v0.0.26`. You write games directly in Blood with no Rust/Cargo toolchain, no UI editor, no FFI, and no `std.Unsafe`.
 
 Play the three Pure-Blood WebAssembly (`wasm32`, 640×360, `90.3 KB`) demos in your browser at **[cinderflaer.github.io/Vogelleiche](https://cinderflaer.github.io/Vogelleiche/)**: **Blood Arena** (first-person retro shooter with bunny-hop, slam-storage, rocket-jump, wall-kick, ground-dash, and pointer lock), **Space Arcade**, and **PBR 3D Orbit**.
 
 ### What Ships in the Workspace
 
-- **72 library packages and 7 runnable examples**: `614` `.blood` files (`156,626` LOC) and `168` `.wesl` shaders (`28,346` lines), pinned to Blood `v0.0.25`.
+- **72 library packages and 7 runnable examples**: `614` `.blood` files (`156,626` LOC) and `168` `.wesl` shaders (`28,346` lines), pinned to Blood `v0.0.26`.
 - **Zero-unsafe typed ECS**: Generational `TypedStore<T>`, `TypedWorld`, `query1..3`, `BlobVec` over linear `OwningPtr`, `Observer` bubbling via `ChildOf`, `ComponentHooks`, and `ParallelScheduleExecutor`.
 - **Simulation, world & audio subsystems**: 2D/3D rigid-body physics + joints/ragdolls (`vogelleiche_physics`), QuadTree/Octree/BVH (`vogelleiche_spatial`), A*/NavMesh/BehaviorTree (`vogelleiche_ai`), GPU-ready particles (`vogelleiche_particles`), WFC/autotile tilemaps (`vogelleiche_tilemap`), chunked LOD terrain + erosion (`vogelleiche_terrain`), OBB decals (`vogelleiche_decal`), CPU lightmap baker (`vogelleiche_lightmap`), audio DSP/Freeverb/HRTF/bus graph, and ABSM/BlendSpace animation.
 - **Native codecs and OS drivers without FFI**: Pure-Blood PNG (zlib/DEFLATE), TrueType (`.ttf`) glyph rasterizer, glTF 2.0/GLB, RON, WAV/PipeWire audio, Linux `evdev` gamepads, Wayland/X11 clipboard, and a live TCP VRP server.
@@ -75,7 +75,7 @@ pub fn main() -> u8 {
 
 ## Quick Start
 
-Requires **Blood `v0.0.25`** and **Clang 16+**. Run every command from the repository root:
+Requires **Blood `v0.0.26`** and **Clang 16+**. Run every command from the repository root:
 
 ```sh
 git clone https://github.com/cinderflaer/Vogelleiche.git
@@ -124,7 +124,7 @@ All **7** runnable examples live under [`/examples`](/examples):
   <img src="docs/assets/vogelleiche-architecture.svg" alt="Vogelleiche engine architecture" width="100%">
 </p>
 
-All `72` engine packages live under [`/crates/`](/crates) and share [`/workspace.blood`](/workspace.blood) pinned to `toolchain: "0.0.25"`. Packages use Blood's `buf<T>` buffers, linear ownership (`OwningPtr`, `MovingPtr<T>`, `MutexBox<T>`, `BufferedChannel<T>`), and explicit `needs`/`fails` effects.
+All `72` engine packages live under [`/crates/`](/crates) and share [`/workspace.blood`](/workspace.blood) pinned to `toolchain: "0.0.26"`. Packages use Blood's `buf<T>` buffers, linear ownership (`OwningPtr`, `MovingPtr<T>`, `MutexBox<T>`, `BufferedChannel<T>`), and explicit `needs`/`fails` effects.
 
 ---
 
@@ -215,7 +215,7 @@ All **72** Pure-Blood engine library packages on `main`:
 
 ```text
 Vogelleiche/
-├── workspace.blood              # Root Blood v0.0.25 workspace (crates/*, examples/*)
+├── workspace.blood              # Root Blood v0.0.26 workspace (crates/*, examples/*)
 ├── system.conf / system.lock    # Reproducible vsection toolchain manifest
 ├── crates/
 │   └── vogelleiche*/            # 72 Pure-Blood engine library packages + 168 .wesl shaders
@@ -240,5 +240,5 @@ Vogelleiche/
 ---
 
 <p align="center">
-  <a href="/LICENSE">MIT License</a> · Vogelleiche (Pure Blood <code>v0.0.25</code>)
+  <a href="/LICENSE">MIT License</a> · Vogelleiche (Pure Blood <code>v0.0.26</code>)
 </p>
