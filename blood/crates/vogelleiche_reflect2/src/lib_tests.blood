@@ -1,0 +1,628 @@
+namespace vogelleiche_reflect2
+
+priv fn make_vec2_meta() -> TypeMeta {
+    let x_attrs = vogelleiche_reflect.CustomAttributes.new()
+        .with_value_range(vogelleiche_annotations.ValueRange.new(-100.0, 100.0))
+        .with_step(vogelleiche_annotations.Step.new(0.5))
+        .with_unit(vogelleiche_annotations.Unit.new("m"))
+    let y_attrs = vogelleiche_reflect.CustomAttributes.new()
+        .with_precision(vogelleiche_annotations.Precision.new(3))
+        .with_tooltip(vogelleiche_annotations.Tooltip.new("Vertical offset"))
+    let fields: Vec<NamedFieldMeta> = [
+        NamedFieldMeta.new("x", "f64")
+            .with_offset(0)
+            .with_default(.F64 { value: 0.0 })
+            .with_attributes(move x_attrs),
+        NamedFieldMeta.new("y", "f64")
+            .with_offset(8)
+            .with_default(.F64 { value: 0.0 })
+            .with_attributes(move y_attrs),
+    ]
+    let layout = match try TypeLayout.new(16, 8) {
+        .Ok(l) => l
+        .Err(_) => TypeLayout.zst()
+    }
+    let type_attrs = vogelleiche_reflect.CustomAttributes.new()
+        .with_display_name(vogelleiche_annotations.DisplayName.new("2D Vector"))
+        .with_custom("category", .Str { value: "math" })
+    TypeMeta.struct_meta("game::math::Vec2", StructMeta.new(move fields))
+        .with_layout(layout)
+        .with_attributes(move type_attrs)
+        .with_docs("Two-dimensional position vector")
+}
+
+priv fn make_player_meta() -> TypeMeta {
+    let id_attrs = vogelleiche_reflect.CustomAttributes.new().with_read_only()
+    let fields: Vec<NamedFieldMeta> = [
+        NamedFieldMeta.new("id", "u64").with_attributes(move id_attrs),
+        NamedFieldMeta.new("name", "str").with_default(.Str { value: "Unnamed" }),
+        NamedFieldMeta.new("pos", "game::math::Vec2"),
+        NamedFieldMeta.new("scores", "alloc::vec::Vec<i64>"),
+        NamedFieldMeta.new("tags", "std::collections::HashSet<str>"),
+    ]
+    let ignored: Vec<NamedFieldMeta> = [
+        NamedFieldMeta.new("session_token", "i64")
+            .with_ignored(true)
+            .with_default(.I64 { value: 999 }),
+    ]
+    let sm = StructMeta.new(move fields).with_ignored_fields(move ignored)
+    TypeMeta.struct_meta("game::entities::Player", move sm)
+}
+
+priv fn make_action_enum_meta() -> TypeMeta {
+    let variants: Vec<VariantMeta> = [
+        VariantMeta.unit("Idle"),
+        VariantMeta.tuple(
+            "Move",
+            [
+                UnnamedFieldMeta.new(0, "f64"),
+                UnnamedFieldMeta.new(1, "f64"),
+            ],
+        ),
+        VariantMeta.struct_variant(
+            "Attack",
+            [
+                NamedFieldMeta.new("target", "str"),
+                NamedFieldMeta.new("damage", "i64").with_default(.I64 { value: 10 }),
+            ],
+        ),
+    ]
+    TypeMeta.enum_meta("game::combat::Action", EnumMeta.new(move variants))
+}
+
+priv fn default_vec2_factory() -> Reflect2Value {
+    let s = vogelleiche_reflect.DynamicStruct.new()
+    s.insert("x", .F64 { value: 1.0 })
+    s.insert("y", .F64 { value: 2.0 })
+    Reflect2Value.struct_val("game::math::Vec2", move s)
+}
+
+test "all nine type kinds metadata and v1 bridge" {
+    let opaque = TypeMeta.opaque("game::OpaqueHandle")
+    assert opaque.kind == .Opaque
+    assert opaque.type_path() == "game::OpaqueHandle"
+    assert opaque.short_type_path() == "OpaqueHandle"
+    assert opaque.crate_name() == .Some("game")
+    assert opaque.as_opaque() is .Some(om) && om.primitive == .Opaque
+
+    let vec2 = make_vec2_meta()
+    assert vec2.kind == .Struct
+    assert vec2.short_type_path() == "Vec2"
+    assert vec2.module_path() == .Some("game::math")
+    assert vec2.layout is .Some(lay) && lay.size == 16 && lay.align == 8
+    let sm = vec2.as_struct() ?? StructMeta.new([])
+    assert sm.field_len() == 2
+    assert sm.field_index("y") == .Some(1)
+    assert sm.field_names() == ["x", "y"]
+    assert vec2.to_type_info().kind() == .Struct
+
+    let ts = TypeMeta.tuple_struct_meta(
+        "game::Color",
+        TupleStructMeta.new([
+            UnnamedFieldMeta.new(0, "u8"),
+            UnnamedFieldMeta.new(1, "u8"),
+            UnnamedFieldMeta.new(2, "u8"),
+        ]),
+    )
+    assert ts.kind == .TupleStruct
+    assert ts.as_tuple_struct() is .Some(tsm) && tsm.field_len() == 3
+    assert ts.to_type_info().kind() == .TupleStruct
+
+    let tup = TypeMeta.tuple_meta(
+        "(i64, str)",
+        TupleMeta.new([
+            UnnamedFieldMeta.new(0, "i64"),
+            UnnamedFieldMeta.new(1, "str"),
+        ]),
+    )
+    assert tup.kind == .Tuple
+    assert tup.as_tuple() is .Some(tm) && tm.field_len() == 2
+    assert tup.to_type_info().kind() == .Tuple
+
+    let en = make_action_enum_meta()
+    assert en.kind == .Enum
+    let em = en.as_enum() ?? EnumMeta.new([])
+    assert em.variant_len() == 3
+    assert em.contains_variant("Idle")
+    assert em.variant_index("Attack") == .Some(2)
+    assert em.variant("Move") is .Some(vm) && vm.field_kind() == .Unnamed && vm.field_len() == 2
+    assert em.variant("Attack") is .Some(vm2) && vm2.field_kind() == .Named && vm2.field("damage").is_some()
+    assert en.to_type_info().kind() == .Enum
+
+    let list = TypeMeta.list_meta("alloc::vec::Vec<i64>", ListMeta.of_path("i64"))
+    assert list.kind == .List
+    assert list.as_list() is .Some(lm) && lm.item_type_path == "i64"
+    assert list.to_type_info().kind() == .List
+
+    let arr = TypeMeta.array_meta("[f64; 3]", ArrayMeta.of_path("f64", 3))
+    assert arr.kind == .Array
+    assert arr.as_array() is .Some(am) && am.len == 3
+    assert arr.to_type_info().kind() == .Array
+
+    let mp = TypeMeta.map_meta("std::collections::HashMap<str, i64>", MapMeta.of_paths("str", "i64"))
+    assert mp.kind == .Map
+    assert mp.as_map() is .Some(mm) && mm.key_type_path == "str" && mm.value_type_path == "i64"
+    assert mp.to_type_info().kind() == .Map
+
+    let st = TypeMeta.set_meta("std::collections::HashSet<str>", SetMeta.of_path("str"))
+    assert st.kind == .Set
+    assert st.as_set() is .Some(setm) && setm.value_type_path == "str"
+    assert st.to_type_info().kind() == .Set
+}
+
+test "type layout alignment validation" {
+    let valid = TypeLayout.new(12, 8) catch {
+        _ => {
+            assert false
+            TypeLayout.zst()
+        }
+    }
+    let stride: u64 = valid.stride() catch {
+        _ => {
+            assert false
+            0
+        }
+    }
+    assert stride == 16
+
+    let bad = try TypeLayout.new(12, 3)
+    assert bad is .Err(.InvalidAlignment)
+}
+
+test "reflect2 ref mut handles dirty tracking readonly and replace" {
+    let reg = Reflect2Registry.new()
+    let player_meta = make_player_meta()
+    assert reg.register(player_meta.clone())
+
+    let s = vogelleiche_reflect.DynamicStruct.new()
+    s.insert("id", .U64 { value: 42 })
+    s.insert("name", .Str { value: "Ada" })
+    let player = Reflect2Value.struct_val("game::entities::Player", move s)
+
+    let r = reg.reflect_ref(player)
+    assert r.kind() == .Struct
+    assert r.is_type(player_meta.type_id)
+    assert r.is_field_read_only("id")
+    assert !r.is_field_read_only("name")
+    assert r.field("name") is .Some(nf) && nf.as_str() == .Some("Ada")
+
+    let m = reg.reflect_mut(player)
+    assert !m.is_dirty()
+
+    // ReadOnly field rejects mutation
+    let ro_res = try m.set_field("id", Reflect2Value.u64(99))
+    assert ro_res is .Err(.ReadOnlyField { .. })
+    assert !m.is_dirty()
+
+    // Writable field succeeds and marks dirty
+    m.set_field("name", Reflect2Value.text("Grace")) catch {
+        _ => assert false
+    }
+    assert m.is_dirty()
+    assert m.as_ref().field("name") is .Some(nf2) && nf2.as_str() == .Some("Grace")
+
+    // Type-checked replace
+    let wrong_replace = try m.replace(Reflect2Value.i64(7))
+    assert wrong_replace is .Err(.TypeMismatch { .. })
+
+    let s2 = vogelleiche_reflect.DynamicStruct.new()
+    s2.insert("id", .U64 { value: 7 })
+    s2.insert("name", .Str { value: "Linus" })
+    let prev = m.replace(Reflect2Value.struct_val("game::entities::Player", move s2)) catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert prev.as_ref().field("name") is .Some(pn) && pn.as_str() == .Some("Grace")
+
+    let committed = m.commit()
+    assert committed.as_ref().field("name") is .Some(cn) && cn.as_str() == .Some("Linus")
+
+    // Seamless bridge back to vogelleiche_reflect.ReflectValue
+    let v1_val = committed.to_reflect_value()
+    assert v1_val.kind() == .Struct
+    let roundtrip = Reflect2Value.from_reflect_value("game::entities::Player", move v1_val)
+    assert roundtrip == committed
+}
+
+test "registry lookup ambiguity type data attributes and default factories" {
+    let reg = Reflect2Registry.new()
+    assert reg.contains(TypeId2.of_name("i64"))
+    assert reg.contains(TypeId2.of_name("str"))
+
+    let vec2 = make_vec2_meta()
+    let vec2_id = vec2.type_id
+    assert reg.register(vec2.clone())
+    assert !reg.register(vec2.clone())
+
+    // Short-path lookup works while unambiguous
+    assert reg.get_with_short_type_path("Vec2") is .Some(e1) && e1.type_id() == vec2_id
+    assert !reg.is_ambiguous("Vec2")
+
+    // Registering a second type with the same short name marks it ambiguous
+    let other_vec2 = TypeMeta.opaque("physics::Vec2")
+    assert reg.register(other_vec2.clone())
+    assert reg.is_ambiguous("Vec2")
+    assert reg.get_with_short_type_path("Vec2").is_none()
+    assert reg.get_with_type_path("game::math::Vec2").is_some()
+    assert reg.get_with_type_path("physics::Vec2").is_some()
+
+    // TypeData tags & payloads
+    assert reg.register_tag(vec2_id, "ReflectComponent")
+    assert reg.register_type_data(vec2_id, "ReflectVersion", .U64 { value: 2 })
+    assert reg.get_type_data(vec2_id, "ReflectVersion") == .Some(.U64 { value: 2 })
+    let comp_ids = reg.ids_with_type_data("ReflectComponent")
+    assert comp_ids.len() == 1 && comp_ids[0] == vec2_id
+
+    // Attribute queries
+    let cat_ids = reg.ids_with_attribute("category")
+    assert cat_ids.len() == 1 && cat_ids[0] == vec2_id
+
+    // Default factory instantiation
+    assert reg.register_default_factory(vec2_id, default_vec2_factory)
+    let def_vec = reg.instantiate_default(vec2_id) catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert def_vec.as_ref().field("x") is .Some(fx) && fx.as_f64() == .Some(1.0)
+    assert def_vec.as_ref().field("y") is .Some(fy) && fy.as_f64() == .Some(2.0)
+
+    // Ambiguous short path fails default lookup
+    let amb = try reg.instantiate_default_by_path("Vec2")
+    assert amb is .Err(.AmbiguousShortPath { .. })
+
+    // Built-in primitive default by path
+    let def_i64 = reg.instantiate_default_by_path("i64") catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert def_i64.as_i64() == .Some(0)
+
+    // Bridge to v1 TypeRegistry
+    let v1_reg = reg.to_v1_registry()
+    assert v1_reg.get_with_type_path("game::math::Vec2").is_some()
+    assert v1_reg.get_type_data(vec2_id.to_platform(), "ReflectVersion") == .Some(.U64 { value: 2 })
+}
+
+test "nested path navigation get_path and set_path" {
+    let reg = Reflect2Registry.new()
+    let _ = reg.register(make_player_meta())
+
+    let pos = vogelleiche_reflect.DynamicStruct.new().with_type_name("game::math::Vec2")
+    pos.insert("x", .F64 { value: 3.0 })
+    pos.insert("y", .F64 { value: 4.0 })
+
+    let scores = vogelleiche_reflect.DynamicList.from_vec([
+        .I64 { value: 10 },
+        .I64 { value: 20 },
+        .I64 { value: 30 },
+    ])
+
+    let meta_map = vogelleiche_reflect.DynamicMap.new()
+    let _ = meta_map.insert_str("hero.title", .Str { value: "Captain" })
+
+    let root_struct = vogelleiche_reflect.DynamicStruct.new()
+    root_struct.insert("id", .U64 { value: 1 })
+    root_struct.insert("name", .Str { value: "Nova" })
+    root_struct.insert("pos", .Struct { value: move pos })
+    root_struct.insert("scores", .List { value: move scores })
+    root_struct.insert("meta", .Map { value: move meta_map })
+
+    let player = Reflect2Value.struct_val("game::entities::Player", move root_struct)
+
+    // Deep reads
+    let y_val = reg.get_path(player, "pos.y") catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert y_val.as_f64() == .Some(4.0)
+
+    let score1 = reg.get_path(player, "scores[1]") catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert score1.as_i64() == .Some(20)
+
+    let title = reg.get_path(player, "meta[\"hero.title\"]") catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert title.as_str() == .Some("Captain")
+
+    // Deep writes via registry
+    reg.set_path(mut player, "pos.x", Reflect2Value.f64(9.5)) catch {
+        _ => assert false
+    }
+    reg.set_path(mut player, "scores[2]", Reflect2Value.i64(99)) catch {
+        _ => assert false
+    }
+    let updated_x = player.get_path("pos.x") catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    let updated_s2 = player.get_path("scores[2]") catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert updated_x.as_f64() == .Some(9.5)
+    assert updated_s2.as_i64() == .Some(99)
+
+    // Registry enforces ReadOnly on top-level field
+    let ro_err = try reg.set_path(mut player, "id", Reflect2Value.u64(500))
+    assert ro_err is .Err(.ReadOnlyField { .. })
+}
+
+test "apply patch and structural diff" {
+    let base_pos = vogelleiche_reflect.DynamicStruct.new().with_type_name("game::math::Vec2")
+    base_pos.insert("x", .F64 { value: 1.0 })
+    base_pos.insert("y", .F64 { value: 2.0 })
+    let base_s = vogelleiche_reflect.DynamicStruct.new()
+    base_s.insert("name", .Str { value: "UnitA" })
+    base_s.insert("pos", .Struct { value: move base_pos })
+    let base = Reflect2Value.struct_val("game::Entity", move base_s)
+
+    let next_pos = vogelleiche_reflect.DynamicStruct.new().with_type_name("game::math::Vec2")
+    next_pos.insert("x", .F64 { value: 1.0 })
+    next_pos.insert("y", .F64 { value: 8.5 })
+    let next_s = vogelleiche_reflect.DynamicStruct.new()
+    next_s.insert("name", .Str { value: "UnitA" })
+    next_s.insert("pos", .Struct { value: move next_pos })
+    let next = Reflect2Value.struct_val("game::Entity", move next_s)
+
+    // Minimal diff should contain only changed nested field `pos.y`
+    let .Some(delta) = Reflect2Value.diff(base, next) else {
+        assert false
+        return
+    }
+    assert delta.as_ref().field("name").is_none()
+    let patched = base.patch(delta) catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert patched == next
+    assert Reflect2Value.diff(patched, next).is_none()
+
+    // Kind mismatch error
+    let bad = try base.patch(Reflect2Value.i64(42))
+    assert bad is .Err(.KindMismatch { .. })
+}
+
+test "json round trip typed wrapped defaults and ignored fields" {
+    let reg = Reflect2Registry.new()
+    let vec2_meta = make_vec2_meta()
+    let player_meta = make_player_meta()
+    let action_meta = make_action_enum_meta()
+    let list_meta = TypeMeta.list_meta("alloc::vec::Vec<i64>", ListMeta.of_path("i64"))
+    let set_meta = TypeMeta.set_meta("std::collections::HashSet<str>", SetMeta.of_path("str"))
+    let arr_meta = TypeMeta.array_meta("[f64; 3]", ArrayMeta.of_path("f64", 3))
+    let map_meta = TypeMeta.map_meta("std::collections::HashMap<str, i64>", MapMeta.of_paths("str", "i64"))
+    let tup_meta = TypeMeta.tuple_meta(
+        "(i64, bool)",
+        TupleMeta.new([UnnamedFieldMeta.new(0, "i64"), UnnamedFieldMeta.new(1, "bool")]),
+    )
+    let ts_meta = TypeMeta.tuple_struct_meta(
+        "game::Meters",
+        TupleStructMeta.new([UnnamedFieldMeta.new(0, "f64")]),
+    )
+
+    let _ = reg.register(vec2_meta.clone())
+    let _ = reg.register(player_meta.clone())
+    let _ = reg.register(action_meta.clone())
+    let _ = reg.register(list_meta)
+    let _ = reg.register(set_meta)
+    let _ = reg.register(arr_meta.clone())
+    let _ = reg.register(map_meta.clone())
+    let _ = reg.register(tup_meta.clone())
+    let _ = reg.register(ts_meta.clone())
+    let _ = reg.register_default_factory(vec2_meta.type_id, default_vec2_factory)
+
+    // 1. Wrapped envelope round-trip for Vec2
+    let v = default_vec2_factory()
+    let wrapped = to_json_wrapped(v)
+    assert wrapped == "{\"game::math::Vec2\":{\"x\":1.0,\"y\":2.0}}"
+    let decoded_v = from_json_wrapped(wrapped, reg) catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert decoded_v == v
+
+    // 2. Missing field defaults + ignored field defaults
+    let partial_json = "{\"id\":7,\"scores\":[1,2],\"tags\":[\"alpha\"]}"
+    let decoded_player = from_json_typed_with_defaults(partial_json, player_meta, reg, true) catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert decoded_player.as_ref().field("name") is .Some(dn) && dn.as_str() == .Some("Unnamed")
+    assert decoded_player.as_ref().field("session_token") is .Some(st) && st.as_i64() == .Some(999)
+    let px = decoded_player.get_path("pos.x") catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert px.as_f64() == .Some(1.0)
+
+    // 3. Enum unit, tuple, and struct variants round-trip
+    let atk_s = vogelleiche_reflect.DynamicStruct.new()
+    atk_s.insert("target", .Str { value: "Boss" })
+    atk_s.insert("damage", .I64 { value: 55 })
+    let atk = Reflect2Value.enum_val(
+        "game::combat::Action",
+        vogelleiche_reflect.DynamicEnum.struct_variant("Attack", move atk_s).with_variant_index(2),
+    )
+    let atk_json = to_json_wrapped(atk)
+    let atk_back = from_json_wrapped(atk_json, reg) catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert atk_back == atk
+
+    let idle_back = from_json_typed("\"Idle\"", action_meta, reg) catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert idle_back.as_ref().variant_name() == .Some("Idle")
+
+    // 4. Fixed array, map, tuple, tuple struct
+    let arr_val = from_json_typed("[1.5,2.5,3.5]", arr_meta, reg) catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert arr_val.kind() == .Array
+    assert arr_val.as_ref().len() == 3
+
+    let bad_arr = try from_json_typed("[1.5,2.5]", arr_meta, reg)
+    assert bad_arr is .Err(.ArrayLengthMismatch { expected: 3, actual: 2 })
+
+    let map_val = from_json_typed("{\"a\":10,\"b\":20}", map_meta, reg) catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert map_val.kind() == .Map
+    assert map_val.as_ref().map_get_str("b") is .Some(mb) && mb.as_i64() == .Some(20)
+
+    let tup_val = from_json_typed("[42,true]", tup_meta, reg) catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert tup_val.kind() == .Tuple
+    assert tup_val.as_ref().field_at(1) is .Some(tf1) && tf1.as_bool() == .Some(true)
+
+    let ts_val = from_json_typed("[12.5]", ts_meta, reg) catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert ts_val.kind() == .TupleStruct
+    assert ts_val.as_ref().field_at(0) is .Some(ts0) && ts0.as_f64() == .Some(12.5)
+
+    // 5. Pretty JSON formatting and dynamic decode
+    let pretty = to_json_wrapped_pretty(v) catch {
+        _ => {
+            assert false
+            ""
+        }
+    }
+    assert pretty.contains("\"game::math::Vec2\"")
+    let dyn_val = from_json_dynamic("{\"ok\":true,\"count\":3}") catch {
+        _ => {
+            assert false
+            Reflect2Value.unit()
+        }
+    }
+    assert dyn_val.as_ref().field("ok") is .Some(okv) && okv.as_bool() == .Some(true)
+    assert dyn_val.as_ref().field("count") is .Some(cv) && cv.as_i64() == .Some(3)
+}
+
+test "mutable collection operations and enum patching" {
+    // List push/pop/set
+    let list_m = Reflect2Value.list_val("alloc::vec::Vec<i64>", vogelleiche_reflect.DynamicList.new()).as_mut()
+    list_m.push_element(Reflect2Value.i64(10)) catch { _ => assert false }
+    list_m.push_element(Reflect2Value.i64(20)) catch { _ => assert false }
+    list_m.set_element(0, Reflect2Value.i64(15)) catch { _ => assert false }
+    assert list_m.as_ref().element(0) is .Some(e0) && e0.as_i64() == .Some(15)
+    let popped = list_m.pop_element() catch {
+        _ => {
+            assert false
+            .None
+        }
+    }
+    assert popped is .Some(pv) && pv.as_i64() == .Some(20)
+    assert list_m.is_dirty()
+
+    // Map insert/remove
+    let map_m = Reflect2Value.map_val("std::collections::HashMap<str, i64>", vogelleiche_reflect.DynamicMap.new()).as_mut()
+    let prev = map_m.map_insert(Reflect2Value.text("hp"), Reflect2Value.i64(100)) catch {
+        _ => {
+            assert false
+            .None
+        }
+    }
+    assert prev.is_none()
+    assert map_m.as_ref().map_get_str("hp") is .Some(hp) && hp.as_i64() == .Some(100)
+    let rem = map_m.map_remove(Reflect2Value.text("hp")) catch {
+        _ => {
+            assert false
+            .None
+        }
+    }
+    assert rem is .Some(rv) && rv.as_i64() == .Some(100)
+
+    // Set insert/remove
+    let set_m = Reflect2Value.set_val("std::collections::HashSet<str>", vogelleiche_reflect.DynamicSet.new()).as_mut()
+    let ins1 = set_m.set_insert(Reflect2Value.text("tag_a")) catch {
+        _ => {
+            assert false
+            false
+        }
+    }
+    let ins2 = set_m.set_insert(Reflect2Value.text("tag_a")) catch {
+        _ => {
+            assert false
+            true
+        }
+    }
+    assert ins1 && !ins2
+    assert set_m.as_ref().set_contains(Reflect2Value.text("tag_a"))
+    let removed = set_m.set_remove(Reflect2Value.text("tag_a")) catch {
+        _ => {
+            assert false
+            false
+        }
+    }
+    assert removed && !set_m.as_ref().set_contains(Reflect2Value.text("tag_a"))
+
+    // Enum variant patching & variant switching
+    let move_t = vogelleiche_reflect.DynamicTuple.new()
+    move_t.insert(.F64 { value: 1.0 })
+    move_t.insert(.F64 { value: 2.0 })
+    let ev = Reflect2Value.enum_val(
+        "game::combat::Action",
+        vogelleiche_reflect.DynamicEnum.tuple("Move", move move_t).with_variant_index(1),
+    )
+    let mv_m = ev.as_mut()
+    mv_m.set_field_at(1, Reflect2Value.f64(5.5)) catch { _ => assert false }
+    let updated_ev = mv_m.commit()
+    assert updated_ev.as_ref().field_at(1) is .Some(f1) && f1.as_f64() == .Some(5.5)
+
+    // Switch variant via apply
+    let idle = Reflect2Value.enum_val(
+        "game::combat::Action",
+        vogelleiche_reflect.DynamicEnum.unit("Idle").with_variant_index(0),
+    )
+    updated_ev.apply(idle) catch { _ => assert false }
+    assert updated_ev.as_ref().variant_name() == .Some("Idle")
+    assert updated_ev.as_ref().variant_index() == .Some(0)
+}

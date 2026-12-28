@@ -1,0 +1,968 @@
+namespace vogelleiche_reflect2
+
+/// Errors returned by reflection v2 runtime operations, path queries, patching, and JSON codec.
+@derive(Eq)
+pub enum Reflect2Error {
+    TypeMismatch { expected: TypeId2, actual: TypeId2 }
+    KindMismatch { expected: TypeKind, actual: TypeKind }
+    UnknownType { path: str }
+    AmbiguousShortPath { short_path: str }
+    NoDefaultFactory { type_path: str }
+    MissingField { field: str }
+    MissingVariant { variant: str }
+    OutOfBounds { index: u64, len: u64 }
+    ArrayLengthMismatch { expected: u64, actual: u64 }
+    ReadOnlyField { field: str }
+    PathParse { message: str }
+    PathAccess { message: str }
+    ApplyFailed { message: str }
+    JsonError { message: str }
+}
+
+impl std.Show for Reflect2Error {
+    fn show(e: Reflect2Error, mut s: str) {
+        match e {
+            .TypeMismatch { expected, actual } => {
+                s.push("type mismatch: expected ")
+                s.push(std.text.show(expected))
+                s.push(", got ")
+                s.push(std.text.show(actual))
+            }
+            .KindMismatch { expected, actual } => {
+                s.push("kind mismatch: expected ")
+                s.push(std.text.show(expected))
+                s.push(", got ")
+                s.push(std.text.show(actual))
+            }
+            .UnknownType { path } => {
+                s.push("unknown reflected type: ")
+                s.push(path)
+            }
+            .AmbiguousShortPath { short_path } => {
+                s.push("ambiguous short type path: ")
+                s.push(short_path)
+            }
+            .NoDefaultFactory { type_path } => {
+                s.push("no default factory registered for type: ")
+                s.push(type_path)
+            }
+            .MissingField { field } => {
+                s.push("missing field: ")
+                s.push(field)
+            }
+            .MissingVariant { variant } => {
+                s.push("missing enum variant: ")
+                s.push(variant)
+            }
+            .OutOfBounds { index, len } => {
+                s.push("index ")
+                std.text.push_u64(mut s, index)
+                s.push(" out of bounds for len ")
+                std.text.push_u64(mut s, len)
+            }
+            .ArrayLengthMismatch { expected, actual } => {
+                s.push("array length mismatch: expected ")
+                std.text.push_u64(mut s, expected)
+                s.push(", got ")
+                std.text.push_u64(mut s, actual)
+            }
+            .ReadOnlyField { field } => {
+                s.push("field is marked ReadOnly: ")
+                s.push(field)
+            }
+            .PathParse { message } => {
+                s.push("path parse error: ")
+                s.push(message)
+            }
+            .PathAccess { message } => {
+                s.push("path access error: ")
+                s.push(message)
+            }
+            .ApplyFailed { message } => {
+                s.push("apply failed: ")
+                s.push(message)
+            }
+            .JsonError { message } => {
+                s.push("json error: ")
+                s.push(message)
+            }
+        }
+    }
+}
+
+/// Safe owned runtime reflection v2 value carrying its `TypeId2`, canonical `type_path`,
+/// and underlying `vogelleiche_reflect.ReflectValue` tree.
+pub struct Reflect2Value {
+    pub type_id: TypeId2
+    pub type_path: str
+    pub value: vogelleiche_reflect.ReflectValue
+}
+
+pub fn Reflect2Value.new(
+    type_id: TypeId2,
+    type_path: str,
+    move value: vogelleiche_reflect.ReflectValue,
+) -> Reflect2Value {
+    Reflect2Value { type_id, type_path: type_path.clone(), value }
+}
+
+pub fn Reflect2Value.of(
+    type_path: str,
+    move value: vogelleiche_reflect.ReflectValue,
+) -> Reflect2Value {
+    Reflect2Value {
+        type_id: TypeId2.of_name(type_path),
+        type_path: type_path.clone(),
+        value,
+    }
+}
+
+pub fn Reflect2Value.from_meta(
+    meta: TypeMeta,
+    move value: vogelleiche_reflect.ReflectValue,
+) -> Reflect2Value {
+    Reflect2Value {
+        type_id: meta.type_id,
+        type_path: meta.type_path(),
+        value,
+    }
+}
+
+pub fn Reflect2Value.from_reflect_value(
+    type_path: str,
+    move value: vogelleiche_reflect.ReflectValue,
+) -> Reflect2Value {
+    Reflect2Value.of(type_path, move value)
+}
+
+pub fn Reflect2Value.unit() -> Reflect2Value {
+    Reflect2Value.of("()", .Unit)
+}
+
+pub fn Reflect2Value.bool(value: bool) -> Reflect2Value {
+    Reflect2Value.of("bool", .Bool { value })
+}
+
+pub fn Reflect2Value.i64(value: i64) -> Reflect2Value {
+    Reflect2Value.of("i64", .I64 { value })
+}
+
+pub fn Reflect2Value.u64(value: u64) -> Reflect2Value {
+    Reflect2Value.of("u64", .U64 { value })
+}
+
+pub fn Reflect2Value.f64(value: f64) -> Reflect2Value {
+    Reflect2Value.of("f64", .F64 { value })
+}
+
+pub fn Reflect2Value.text(value: str) -> Reflect2Value {
+    Reflect2Value.of("str", .Str { value: value.clone() })
+}
+
+pub fn Reflect2Value.struct_val(
+    type_path: str,
+    move value: vogelleiche_reflect.DynamicStruct,
+) -> Reflect2Value {
+    Reflect2Value.of(type_path, .Struct { value: value.with_type_name(type_path) })
+}
+
+pub fn Reflect2Value.tuple_struct_val(
+    type_path: str,
+    move value: vogelleiche_reflect.DynamicTupleStruct,
+) -> Reflect2Value {
+    Reflect2Value.of(type_path, .TupleStruct { value: value.with_type_name(type_path) })
+}
+
+pub fn Reflect2Value.tuple_val(
+    type_path: str,
+    move value: vogelleiche_reflect.DynamicTuple,
+) -> Reflect2Value {
+    Reflect2Value.of(type_path, .Tuple { value })
+}
+
+pub fn Reflect2Value.list_val(
+    type_path: str,
+    move value: vogelleiche_reflect.DynamicList,
+) -> Reflect2Value {
+    Reflect2Value.of(type_path, .List { value })
+}
+
+pub fn Reflect2Value.array_val(
+    type_path: str,
+    move value: vogelleiche_reflect.DynamicArray,
+) -> Reflect2Value {
+    Reflect2Value.of(type_path, .Array { value })
+}
+
+pub fn Reflect2Value.map_val(
+    type_path: str,
+    move value: vogelleiche_reflect.DynamicMap,
+) -> Reflect2Value {
+    Reflect2Value.of(type_path, .Map { value })
+}
+
+pub fn Reflect2Value.set_val(
+    type_path: str,
+    move value: vogelleiche_reflect.DynamicSet,
+) -> Reflect2Value {
+    Reflect2Value.of(type_path, .Set { value })
+}
+
+pub fn Reflect2Value.enum_val(
+    type_path: str,
+    move value: vogelleiche_reflect.DynamicEnum,
+) -> Reflect2Value {
+    Reflect2Value.of(type_path, .Enum { value: value.with_type_name(type_path) })
+}
+
+pub fn Reflect2Value.kind(v: Reflect2Value) -> TypeKind {
+    TypeKind.from_reflect_kind(v.value.kind())
+}
+
+pub fn Reflect2Value.is_type(v: Reflect2Value, id: TypeId2) -> bool {
+    v.type_id == id
+}
+
+pub fn Reflect2Value.to_reflect_value(v: Reflect2Value) -> vogelleiche_reflect.ReflectValue {
+    v.value.clone()
+}
+
+pub fn Reflect2Value.into_reflect_value(move v: Reflect2Value) -> vogelleiche_reflect.ReflectValue {
+    v.value
+}
+
+pub fn Reflect2Value.as_ref(v: Reflect2Value) -> Reflect2Ref {
+    Reflect2Ref.of(v)
+}
+
+pub fn Reflect2Value.as_mut(move v: Reflect2Value) -> Reflect2Mut {
+    Reflect2Mut.of(move v)
+}
+
+pub fn Reflect2Value.as_bool(v: Reflect2Value) -> Option<bool> {
+    v.value.as_bool()
+}
+
+pub fn Reflect2Value.as_i64(v: Reflect2Value) -> Option<i64> {
+    v.value.as_i64()
+}
+
+pub fn Reflect2Value.as_u64(v: Reflect2Value) -> Option<u64> {
+    v.value.as_u64()
+}
+
+pub fn Reflect2Value.as_f64(v: Reflect2Value) -> Option<f64> {
+    v.value.as_f64()
+}
+
+pub fn Reflect2Value.as_str(v: Reflect2Value) -> Option<str> {
+    v.value.as_str()
+}
+
+/// Reads a nested element by reflection path (`a.b[0].c`, `.0`, `#1`, `m["key"]`).
+pub fn Reflect2Value.get_path(
+    v: Reflect2Value,
+    path: str,
+) -> Reflect2Value fails { Reflect2Error } {
+    let parsed = vogelleiche_reflect.ParsedPath.parse(path) catch {
+        e => fail .PathParse { message: std.text.show(e) }
+    }
+    let elem = parsed.reflect_element(v.value) catch {
+        e => fail .PathAccess { message: std.text.show(e) }
+    }
+    infer_reflect2_value(move elem)
+}
+
+/// Mutates a nested element at `path` inside `v`.
+pub fn Reflect2Value.set_path(
+    mut v: Reflect2Value,
+    path: str,
+    move new_val: Reflect2Value,
+) fails { Reflect2Error } {
+    let parsed = vogelleiche_reflect.ParsedPath.parse(path) catch {
+        e => fail .PathParse { message: std.text.show(e) }
+    }
+    let updated = v.value.clone()
+    parsed.set_element(mut updated, move new_val.value) catch {
+        e => fail .PathAccess { message: std.text.show(e) }
+    }
+    v.value = move updated
+}
+
+/// Mutates `target` in place by recursively applying `patch`.
+pub fn Reflect2Value.apply(
+    mut target: Reflect2Value,
+    patch: Reflect2Value,
+) fails { Reflect2Error } {
+    let inner = target.value.clone()
+    inner.apply(patch.value) catch {
+        e => match e {
+            .MismatchedKinds { expected, actual } => fail .KindMismatch {
+                expected: TypeKind.from_reflect_kind(expected),
+                actual: TypeKind.from_reflect_kind(actual),
+            }
+            .MismatchedArrayLength { expected, actual } => fail .ArrayLengthMismatch {
+                expected,
+                actual,
+            }
+        }
+    }
+    target.value = move inner
+}
+
+/// Functional patch: returns a new `Reflect2Value` with `patch` applied onto `target`.
+pub fn Reflect2Value.patch(
+    target: Reflect2Value,
+    patch: Reflect2Value,
+) -> Reflect2Value fails { Reflect2Error } {
+    let out = target.clone()
+    out.apply(patch)?
+    out
+}
+
+/// Computes a minimal patch transforming `before` into `after`, or `.None` if equal.
+pub fn Reflect2Value.diff(before: Reflect2Value, after: Reflect2Value) -> Option<Reflect2Value> {
+    if before == after {
+        return .None
+    }
+    if before.value is .Struct { value: bs } && after.value is .Struct { value: as_ } {
+        let delta = vogelleiche_reflect.DynamicStruct.new().with_type_name(after.type_path)
+        for i in 0..as_.fields.len() {
+            let fname = as_.field_names[i]
+            let aval = as_.fields[i].clone()
+            if bs.field(fname) is .Some(bval) {
+                if !vogelleiche_reflect.ReflectValue.equals(bval, aval) {
+                    if diff_raw(bval, aval) is .Some(sub) {
+                        delta.insert(fname, move sub)
+                    }
+                }
+            } else {
+                delta.insert(fname, move aval)
+            }
+        }
+        return .Some(Reflect2Value.new(after.type_id, after.type_path, .Struct { value: move delta }))
+    }
+    .Some(after.clone())
+}
+
+priv fn diff_raw(
+    before: vogelleiche_reflect.ReflectValue,
+    after: vogelleiche_reflect.ReflectValue,
+) -> Option<vogelleiche_reflect.ReflectValue> {
+    if vogelleiche_reflect.ReflectValue.equals(before, after) {
+        return .None
+    }
+    if before is .Struct { value: bs } && after is .Struct { value: as_ } {
+        let delta = vogelleiche_reflect.DynamicStruct.new()
+        if as_.type_name is .Some(tn) {
+            delta = delta.with_type_name(tn)
+        }
+        for i in 0..as_.fields.len() {
+            let fname = as_.field_names[i]
+            let aval = as_.fields[i].clone()
+            if bs.field(fname) is .Some(bval) {
+                if diff_raw(bval, aval) is .Some(sub) {
+                    delta.insert(fname, move sub)
+                }
+            } else {
+                delta.insert(fname, move aval)
+            }
+        }
+        return .Some(.Struct { value: move delta })
+    }
+    .Some(after.clone())
+}
+
+impl std.Eq for Reflect2Value {
+    fn eq(a: Reflect2Value, b: Reflect2Value) -> bool {
+        a.type_id == b.type_id && vogelleiche_reflect.ReflectValue.equals(a.value, b.value)
+    }
+}
+
+/// Safe read-only reflection handle over a reflected v2 value and its optional `TypeMeta`.
+pub struct Reflect2Ref {
+    pub type_id: TypeId2
+    pub type_path: str
+    priv value: vogelleiche_reflect.ReflectValue
+    pub meta: Option<TypeMeta>
+}
+
+pub fn Reflect2Ref.of(v: Reflect2Value) -> Reflect2Ref {
+    Reflect2Ref {
+        type_id: v.type_id,
+        type_path: v.type_path.clone(),
+        value: v.value.clone(),
+        meta: .None,
+    }
+}
+
+pub fn Reflect2Ref.with_meta(v: Reflect2Value, meta: TypeMeta) -> Reflect2Ref {
+    Reflect2Ref {
+        type_id: v.type_id,
+        type_path: v.type_path.clone(),
+        value: v.value.clone(),
+        meta: .Some(meta.clone()),
+    }
+}
+
+pub fn Reflect2Ref.kind(r: Reflect2Ref) -> TypeKind {
+    TypeKind.from_reflect_kind(r.value.kind())
+}
+
+pub fn Reflect2Ref.is_type(r: Reflect2Ref, id: TypeId2) -> bool {
+    r.type_id == id
+}
+
+pub fn Reflect2Ref.as_bool(r: Reflect2Ref) -> Option<bool> {
+    r.value.as_bool()
+}
+
+pub fn Reflect2Ref.as_i64(r: Reflect2Ref) -> Option<i64> {
+    r.value.as_i64()
+}
+
+pub fn Reflect2Ref.as_u64(r: Reflect2Ref) -> Option<u64> {
+    r.value.as_u64()
+}
+
+pub fn Reflect2Ref.as_f64(r: Reflect2Ref) -> Option<f64> {
+    r.value.as_f64()
+}
+
+pub fn Reflect2Ref.as_str(r: Reflect2Ref) -> Option<str> {
+    r.value.as_str()
+}
+
+pub fn Reflect2Ref.to_owned(r: Reflect2Ref) -> Reflect2Value {
+    Reflect2Value.new(r.type_id, r.type_path, r.value.clone())
+}
+
+pub fn Reflect2Ref.to_reflect_value(r: Reflect2Ref) -> vogelleiche_reflect.ReflectValue {
+    r.value.clone()
+}
+
+/// Accesses a named field on a struct or struct enum variant.
+pub fn Reflect2Ref.field(r: Reflect2Ref, name: str) -> Option<Reflect2Ref> {
+    let field_val: Option<vogelleiche_reflect.ReflectValue> = match r.value {
+        .Struct { value } => value.field(name)
+        .Enum { value } => value.field(name)
+        _ => .None
+    }
+    let .Some(fv) = field_val else {
+        return .None
+    }
+    let field_tp = lookup_named_field_type_path(r.meta, name)
+    match field_tp {
+        .Some(tp) => .Some(Reflect2Ref.of(Reflect2Value.of(tp, move fv)))
+        .None => .Some(Reflect2Ref.of(infer_reflect2_value(move fv)))
+    }
+}
+
+/// Accesses a field by index on a struct, tuple struct, tuple, or enum variant.
+pub fn Reflect2Ref.field_at(r: Reflect2Ref, index: u64) -> Option<Reflect2Ref> {
+    let field_val: Option<vogelleiche_reflect.ReflectValue> = match r.value {
+        .Struct { value } => value.field_at(index)
+        .TupleStruct { value } => value.field_at(index)
+        .Tuple { value } => value.field_at(index)
+        .Enum { value } => value.field_at(index)
+        _ => .None
+    }
+    let .Some(fv) = field_val else {
+        return .None
+    }
+    .Some(Reflect2Ref.of(infer_reflect2_value(move fv)))
+}
+
+/// Accesses an element by index on a list or array.
+pub fn Reflect2Ref.element(r: Reflect2Ref, index: u64) -> Option<Reflect2Ref> {
+    let elem_val: Option<vogelleiche_reflect.ReflectValue> = match r.value {
+        .List { value } => value.get(index)
+        .Array { value } => value.get(index)
+        _ => .None
+    }
+    let .Some(ev) = elem_val else {
+        return .None
+    }
+    .Some(Reflect2Ref.of(infer_reflect2_value(move ev)))
+}
+
+/// Looks up a string key in a map.
+pub fn Reflect2Ref.map_get_str(r: Reflect2Ref, key: str) -> Option<Reflect2Ref> {
+    match r.value {
+        .Map { value } => match value.get_str(key) {
+            .Some(v) => .Some(Reflect2Ref.of(infer_reflect2_value(move v)))
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+/// Returns `true` if a set contains `item`.
+pub fn Reflect2Ref.set_contains(r: Reflect2Ref, item: Reflect2Value) -> bool {
+    match r.value {
+        .Set { value } => value.contains(item.value)
+        _ => false
+    }
+}
+
+/// Returns the active variant name if this handle references an enum.
+pub fn Reflect2Ref.variant_name(r: Reflect2Ref) -> Option<str> {
+    match r.value {
+        .Enum { value } => .Some(value.variant_name.clone())
+        _ => .None
+    }
+}
+
+/// Returns the active variant index if this handle references an enum.
+pub fn Reflect2Ref.variant_index(r: Reflect2Ref) -> Option<u64> {
+    match r.value {
+        .Enum { value } => .Some(value.variant_index)
+        _ => .None
+    }
+}
+
+/// Returns the number of fields or elements in this reflected value.
+pub fn Reflect2Ref.len(r: Reflect2Ref) -> u64 {
+    match r.value {
+        .Struct { value } => value.field_len()
+        .TupleStruct { value } => value.field_len()
+        .Tuple { value } => value.field_len()
+        .List { value } => value.len()
+        .Array { value } => value.len()
+        .Map { value } => value.len()
+        .Set { value } => value.len()
+        .Enum { value } => value.field_len()
+        _ => 0
+    }
+}
+
+/// Returns custom attributes attached to named field `name` when `TypeMeta` is present.
+pub fn Reflect2Ref.field_attributes(
+    r: Reflect2Ref,
+    name: str,
+) -> Option<vogelleiche_reflect.CustomAttributes> {
+    let .Some(m) = r.meta else {
+        return .None
+    }
+    if m.as_struct() is .Some(sm) {
+        if sm.field(name) is .Some(fm) {
+            return .Some(fm.attributes.clone())
+        }
+    }
+    .None
+}
+
+/// Returns `true` if field `name` carries the `vogelleiche_annotations.ReadOnly` annotation.
+pub fn Reflect2Ref.is_field_read_only(r: Reflect2Ref, name: str) -> bool {
+    match r.field_attributes(name) {
+        .Some(attrs) => attrs.is_read_only()
+        .None => false
+    }
+}
+
+/// Evaluates a reflection path against this read-only handle.
+pub fn Reflect2Ref.get_path(r: Reflect2Ref, path: str) -> Reflect2Ref fails { Reflect2Error } {
+    let val = r.to_owned().get_path(path)?
+    Reflect2Ref.of(val)
+}
+
+/// Safe mutable reflection handle over a reflected v2 value with dirty tracking and
+/// `vogelleiche_annotations.ReadOnly` guard enforcement.
+pub struct Reflect2Mut {
+    pub type_id: TypeId2
+    pub type_path: str
+    priv value: vogelleiche_reflect.ReflectValue
+    pub meta: Option<TypeMeta>
+    priv dirty: bool
+}
+
+pub fn Reflect2Mut.of(move v: Reflect2Value) -> Reflect2Mut {
+    Reflect2Mut {
+        type_id: v.type_id,
+        type_path: v.type_path,
+        value: v.value,
+        meta: .None,
+        dirty: false,
+    }
+}
+
+pub fn Reflect2Mut.with_meta(move v: Reflect2Value, meta: TypeMeta) -> Reflect2Mut {
+    Reflect2Mut {
+        type_id: v.type_id,
+        type_path: v.type_path,
+        value: v.value,
+        meta: .Some(meta.clone()),
+        dirty: false,
+    }
+}
+
+pub fn Reflect2Mut.as_ref(m: Reflect2Mut) -> Reflect2Ref {
+    Reflect2Ref {
+        type_id: m.type_id,
+        type_path: m.type_path.clone(),
+        value: m.value.clone(),
+        meta: m.meta.clone(),
+    }
+}
+
+pub fn Reflect2Mut.kind(m: Reflect2Mut) -> TypeKind {
+    TypeKind.from_reflect_kind(m.value.kind())
+}
+
+pub fn Reflect2Mut.is_dirty(m: Reflect2Mut) -> bool {
+    m.dirty
+}
+
+pub fn Reflect2Mut.clear_dirty(mut m: Reflect2Mut) {
+    m.dirty = false
+}
+
+/// Consumes this mutable handle and returns the updated `Reflect2Value`.
+pub fn Reflect2Mut.commit(move m: Reflect2Mut) -> Reflect2Value {
+    Reflect2Value { type_id: m.type_id, type_path: m.type_path, value: m.value }
+}
+
+/// Consumes this mutable handle and writes the updated value back into `target`.
+pub fn Reflect2Mut.commit_into(move m: Reflect2Mut, mut target: Reflect2Value) {
+    target = m.commit()
+}
+
+/// Type-checked replacement of the underlying value (matching v2 `Reflect::replace`).
+pub fn Reflect2Mut.replace(
+    mut m: Reflect2Mut,
+    move replacement: Reflect2Value,
+) -> Reflect2Value fails { Reflect2Error } {
+    if replacement.type_id != m.type_id {
+        fail .TypeMismatch { expected: m.type_id, actual: replacement.type_id }
+    }
+    let prev = Reflect2Value.new(m.type_id, m.type_path, m.value.clone())
+    m.value = move replacement.value
+    m.dirty = true
+    prev
+}
+
+/// Sets a named field on a struct or struct enum variant, rejecting fields marked `ReadOnly`.
+pub fn Reflect2Mut.set_field(
+    mut m: Reflect2Mut,
+    name: str,
+    move new_val: Reflect2Value,
+) fails { Reflect2Error } {
+    if m.as_ref().is_field_read_only(name) {
+        fail .ReadOnlyField { field: name.clone() }
+    }
+    match m.value {
+        .Struct { value } => {
+            let s = value.clone()
+            if !s.set_field(name, move new_val.value) {
+                fail .MissingField { field: name.clone() }
+            }
+            m.value = .Struct { value: move s }
+            m.dirty = true
+        }
+        .Enum { value } => {
+            let e = value.clone()
+            match e.variant {
+                .Struct { value: sv } => {
+                    let s = sv.clone()
+                    if !s.set_field(name, move new_val.value) {
+                        fail .MissingField { field: name.clone() }
+                    }
+                    e.variant = .Struct { value: move s }
+                    m.value = .Enum { value: move e }
+                    m.dirty = true
+                }
+                _ => fail .KindMismatch { expected: .Struct, actual: .Enum }
+            }
+        }
+        _ => fail .KindMismatch { expected: .Struct, actual: m.kind() }
+    }
+}
+
+/// Sets a positional field on a struct, tuple struct, tuple, or tuple enum variant.
+pub fn Reflect2Mut.set_field_at(
+    mut m: Reflect2Mut,
+    index: u64,
+    move new_val: Reflect2Value,
+) fails { Reflect2Error } {
+    match m.value {
+        .Struct { value } => {
+            let s = value.clone()
+            let len = s.field_len()
+            if !s.set_field_at(index, move new_val.value) {
+                fail .OutOfBounds { index, len }
+            }
+            m.value = .Struct { value: move s }
+            m.dirty = true
+        }
+        .TupleStruct { value } => {
+            let ts = value.clone()
+            let len = ts.field_len()
+            if !ts.set_field_at(index, move new_val.value) {
+                fail .OutOfBounds { index, len }
+            }
+            m.value = .TupleStruct { value: move ts }
+            m.dirty = true
+        }
+        .Tuple { value } => {
+            let t = value.clone()
+            let len = t.field_len()
+            if !t.set_field_at(index, move new_val.value) {
+                fail .OutOfBounds { index, len }
+            }
+            m.value = .Tuple { value: move t }
+            m.dirty = true
+        }
+        .Enum { value } => {
+            let e = value.clone()
+            match e.variant {
+                .Tuple { value: tv } => {
+                    let t = tv.clone()
+                    let len = t.field_len()
+                    if !t.set_field_at(index, move new_val.value) {
+                        fail .OutOfBounds { index, len }
+                    }
+                    e.variant = .Tuple { value: move t }
+                    m.value = .Enum { value: move e }
+                    m.dirty = true
+                }
+                _ => fail .KindMismatch { expected: .Tuple, actual: .Enum }
+            }
+        }
+        _ => fail .KindMismatch { expected: .Tuple, actual: m.kind() }
+    }
+}
+
+/// Sets an element by index on a list or fixed-size array.
+pub fn Reflect2Mut.set_element(
+    mut m: Reflect2Mut,
+    index: u64,
+    move new_val: Reflect2Value,
+) fails { Reflect2Error } {
+    match m.value {
+        .List { value } => {
+            let l = value.clone()
+            let len = l.len()
+            if !l.set(index, move new_val.value) {
+                fail .OutOfBounds { index, len }
+            }
+            m.value = .List { value: move l }
+            m.dirty = true
+        }
+        .Array { value } => {
+            let a = value.clone()
+            let len = a.len()
+            if !a.set(index, move new_val.value) {
+                fail .OutOfBounds { index, len }
+            }
+            m.value = .Array { value: move a }
+            m.dirty = true
+        }
+        _ => fail .KindMismatch { expected: .List, actual: m.kind() }
+    }
+}
+
+/// Appends an element to a growable list.
+pub fn Reflect2Mut.push_element(
+    mut m: Reflect2Mut,
+    move new_val: Reflect2Value,
+) fails { Reflect2Error } {
+    match m.value {
+        .List { value } => {
+            let l = value.clone()
+            l.push(move new_val.value)
+            m.value = .List { value: move l }
+            m.dirty = true
+        }
+        _ => fail .KindMismatch { expected: .List, actual: m.kind() }
+    }
+}
+
+/// Pops the last element from a growable list.
+pub fn Reflect2Mut.pop_element(
+    mut m: Reflect2Mut,
+) -> Option<Reflect2Value> fails { Reflect2Error } {
+    match m.value {
+        .List { value } => {
+            let l = value.clone()
+            let popped = l.pop()
+            m.value = .List { value: move l }
+            match popped {
+                .Some(v) => {
+                    m.dirty = true
+                    .Some(infer_reflect2_value(move v))
+                }
+                .None => .None
+            }
+        }
+        _ => fail .KindMismatch { expected: .List, actual: m.kind() }
+    }
+}
+
+/// Inserts a key-value pair into a reflected map.
+pub fn Reflect2Mut.map_insert(
+    mut m: Reflect2Mut,
+    move key: Reflect2Value,
+    move val: Reflect2Value,
+) -> Option<Reflect2Value> fails { Reflect2Error } {
+    match m.value {
+        .Map { value } => {
+            let dm = value.clone()
+            let prev = dm.insert(move key.value, move val.value)
+            m.value = .Map { value: move dm }
+            m.dirty = true
+            match prev {
+                .Some(p) => .Some(infer_reflect2_value(move p))
+                .None => .None
+            }
+        }
+        _ => fail .KindMismatch { expected: .Map, actual: m.kind() }
+    }
+}
+
+/// Removes a key from a reflected map.
+pub fn Reflect2Mut.map_remove(
+    mut m: Reflect2Mut,
+    key: Reflect2Value,
+) -> Option<Reflect2Value> fails { Reflect2Error } {
+    match m.value {
+        .Map { value } => {
+            let dm = value.clone()
+            let removed = dm.remove(key.value)
+            m.value = .Map { value: move dm }
+            match removed {
+                .Some(r) => {
+                    m.dirty = true
+                    .Some(infer_reflect2_value(move r))
+                }
+                .None => .None
+            }
+        }
+        _ => fail .KindMismatch { expected: .Map, actual: m.kind() }
+    }
+}
+
+/// Inserts a value into a reflected set.
+pub fn Reflect2Mut.set_insert(
+    mut m: Reflect2Mut,
+    move item: Reflect2Value,
+) -> bool fails { Reflect2Error } {
+    match m.value {
+        .Set { value } => {
+            let ds = value.clone()
+            let inserted = ds.insert(move item.value)
+            m.value = .Set { value: move ds }
+            if inserted {
+                m.dirty = true
+            }
+            inserted
+        }
+        _ => fail .KindMismatch { expected: .Set, actual: m.kind() }
+    }
+}
+
+/// Removes a value from a reflected set.
+pub fn Reflect2Mut.set_remove(
+    mut m: Reflect2Mut,
+    item: Reflect2Value,
+) -> bool fails { Reflect2Error } {
+    match m.value {
+        .Set { value } => {
+            let ds = value.clone()
+            let removed = ds.remove(item.value)
+            m.value = .Set { value: move ds }
+            if removed {
+                m.dirty = true
+            }
+            removed
+        }
+        _ => fail .KindMismatch { expected: .Set, actual: m.kind() }
+    }
+}
+
+/// Evaluates a reflection path read-only against this mutable handle.
+pub fn Reflect2Mut.get_path(m: Reflect2Mut, path: str) -> Reflect2Ref fails { Reflect2Error } {
+    m.as_ref().get_path(path)?
+}
+
+/// Mutates a nested element at `path`, rejecting writes through a top-level `ReadOnly` field.
+pub fn Reflect2Mut.set_path(
+    mut m: Reflect2Mut,
+    path: str,
+    move new_val: Reflect2Value,
+) fails { Reflect2Error } {
+    let parsed = vogelleiche_reflect.ParsedPath.parse(path) catch {
+        e => fail .PathParse { message: std.text.show(e) }
+    }
+    if !parsed.segments.is_empty() {
+        if parsed.segments[0].access is .Field { name } {
+            if m.as_ref().is_field_read_only(name) {
+                fail .ReadOnlyField { field: name.clone() }
+            }
+        }
+    }
+    let updated = m.value.clone()
+    parsed.set_element(mut updated, move new_val.value) catch {
+        e => fail .PathAccess { message: std.text.show(e) }
+    }
+    m.value = move updated
+    m.dirty = true
+}
+
+/// Applies `patch` recursively onto this mutable handle.
+pub fn Reflect2Mut.apply(mut m: Reflect2Mut, patch: Reflect2Value) fails { Reflect2Error } {
+    let owned = Reflect2Value.new(m.type_id, m.type_path, m.value.clone())
+    owned.apply(patch)?
+    m.value = move owned.value
+    m.dirty = true
+}
+
+// --- Internal helpers ---
+
+priv fn lookup_named_field_type_path(meta: Option<TypeMeta>, name: str) -> Option<str> {
+    let .Some(m) = meta else {
+        return .None
+    }
+    if m.as_struct() is .Some(sm) {
+        if sm.field(name) is .Some(fm) {
+            return .Some(fm.type_path.clone())
+        }
+    }
+    .None
+}
+
+pub fn infer_reflect2_value(move v: vogelleiche_reflect.ReflectValue) -> Reflect2Value {
+    match v {
+        .Unit => Reflect2Value.of("()", .Unit)
+        .Bool { value } => Reflect2Value.of("bool", .Bool { value })
+        .I64 { value } => Reflect2Value.of("i64", .I64 { value })
+        .U64 { value } => Reflect2Value.of("u64", .U64 { value })
+        .F64 { value } => Reflect2Value.of("f64", .F64 { value })
+        .Str { value } => Reflect2Value.of("str", .Str { value })
+        .Struct { value } => {
+            let tp = match value.type_name {
+                .Some(n) => n.clone()
+                .None => "DynamicStruct"
+            }
+            Reflect2Value.of(tp, .Struct { value })
+        }
+        .TupleStruct { value } => {
+            let tp = match value.type_name {
+                .Some(n) => n.clone()
+                .None => "DynamicTupleStruct"
+            }
+            Reflect2Value.of(tp, .TupleStruct { value })
+        }
+        .Tuple { value } => Reflect2Value.of("DynamicTuple", .Tuple { value })
+        .List { value } => Reflect2Value.of("DynamicList", .List { value })
+        .Array { value } => Reflect2Value.of("DynamicArray", .Array { value })
+        .Map { value } => Reflect2Value.of("DynamicMap", .Map { value })
+        .Set { value } => Reflect2Value.of("DynamicSet", .Set { value })
+        .Enum { value } => {
+            let tp = match value.type_name {
+                .Some(n) => n.clone()
+                .None => "DynamicEnum"
+            }
+            Reflect2Value.of(tp, .Enum { value })
+        }
+    }
+}
