@@ -4,21 +4,17 @@
 
 <p align="center">
   <a href="https://cinderflaer.github.io/Vogelleiche/"><img src="https://img.shields.io/badge/Live%20WASM32%20Demos-Play%20in%20Browser-e51e3b?style=flat-square" alt="Play Live WASM32 Demos in Browser"></a>
-  <a href="/workspace.blood"><img src="https://img.shields.io/badge/100%25%20Pure%20Blood-v0.0.25-e51e3b?style=flat-square" alt="100% Pure Blood v0.0.25"></a>
+  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood-v0.0.25-18181b?style=flat-square" alt="Blood v0.0.25"></a>
   <!-- BLOOD-STATS:START -->
-  <a href="#engine-packages"><img src="https://img.shields.io/badge/Engine%20Packages-64%20%2B%206%20Ex-e51e3b?style=flat-square" alt="64 Engine Packages + 6 Examples"></a>
-  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood%20LOC-133,284-b8142c?style=flat-square" alt="133,284 lines of Pure Blood"></a>
-  <a href="#engine-packages"><img src="https://img.shields.io/badge/WESL%20Shaders-168-7c0719?style=flat-square" alt="168 WESL Shaders"></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-513%2F513%20Passing-2f855a?style=flat-square" alt="513/513 Tests Passing"></a>
+  <a href="#engine-packages"><img src="https://img.shields.io/badge/Packages-64%20lib%20%2B%206%20examples-18181b?style=flat-square" alt="64 Library Packages + 6 Examples"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-513%2F513-2f855a?style=flat-square" alt="513/513 Tests Passing"></a>
   <!-- BLOOD-STATS:END -->
-  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Pure%20Library-0%20Unsafe%20%C2%B7%200%20FFI%20%C2%B7%200%20Editor-2f855a?style=flat-square" alt="Pure Library Zero Unsafe Zero FFI Zero Editor"></a>
-  <a href="https://github.com/cinderflaer/rust2blood"><img src="https://img.shields.io/badge/Transpiler-rust2blood%200.1.2-4a5568?style=flat-square" alt="rust2blood 0.1.2"></a>
-  <a href="/LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-3a7ca5?style=flat-square" alt="MIT / Apache-2.0 License"></a>
+  <a href="/LICENSE"><img src="https://img.shields.io/badge/License-MIT-18181b?style=flat-square" alt="MIT License"></a>
 </p>
 
 <p align="center">
   <a href="https://cinderflaer.github.io/Vogelleiche/"><strong>Live Browser Demos</strong></a> ·
-  <a href="#write-a-game-in-blood">Write a Game in Blood</a> ·
+  <a href="#write-a-game-in-blood">Write a Game</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#examples">Examples</a> ·
   <a href="#architecture">Architecture</a> ·
@@ -28,40 +24,22 @@
   <a href="/docs/README.md">Docs</a>
 </p>
 
-<br>
+**Vogelleiche** is a code-first, data-driven game engine and ECS library written in Pure Blood `v0.0.25`. You write games directly in Blood with no Rust/Cargo toolchain, no UI editor, no FFI, and no `std.Unsafe`.
 
-**Vogelleiche** is a code-first, data-driven game engine and ECS library written in **100% Pure Blood `v0.0.25`** — built so you write games directly in **Blood** instead of Rust, with zero UI editor bloat, zero FFI, zero `std.Unsafe`, zero `TODO` stubs, and zero Rust/Cargo files anywhere in the repository.
+Play the three Pure-Blood WebAssembly (`wasm32`, 640×360, `90.3 KB`) demos in your browser at **[cinderflaer.github.io/Vogelleiche](https://cinderflaer.github.io/Vogelleiche/)**: **Blood Arena** (first-person retro shooter with bunny-hop, slam-storage, rocket-jump, wall-kick, ground-dash, and pointer lock), **Space Arcade**, and **PBR 3D Orbit**.
 
-> **Live Browser Demos:** Play all 3 Pure-Blood WebAssembly (`wasm32`, 640×360 HD) demos directly in your browser at **[cinderflaer.github.io/Vogelleiche](https://cinderflaer.github.io/Vogelleiche/)** — **Blood Arena** (Retro FPS Boomer-Shooter with Bunny-Hop, Slam-Storage, Rocket-Jump, Wall-Kick, Ground-Dash & Fullscreen Pointer Lock), **Space Arcade**, and **PBR 3D Orbit**.
+### What Ships in the Workspace
 
-> **Verified Workspace:** `64` engine library packages + `6` standalone runnable Blood examples (`533` `.blood` files · `133,284` lines of Pure Blood · `168` bundled `.wesl` shaders totaling `28,346` lines · `0` `.rs` files). Passes `blood test --all-reaching` (`513/513`), `blood check` (`ok`), `blood lint` (`0` findings), and compiles native `--release` ELF binaries plus the `89.8 KB` `wasm32` browser bundle cleanly.
-
-<table width="100%">
-  <tr>
-    <td width="25%" valign="top">
-      <strong>Write Games in Pure Blood</strong><br>
-      Top-level <code>vogelleiche</code> SDK with <code>Game</code>, <code>FrameRenderer</code> (2D/3D/UI z-buffer, 5×7 pixel font, 24-bit TrueColor <code>▀</code>, PNG/BMP/PPM export), and 6 runnable Blood examples — including a **89.8 KB Pure-Blood WebAssembly (`wasm32`, 640×360 HD) browser bundle** with 3 playable games live on GitHub Pages.
-    </td>
-    <td width="25%" valign="top">
-      <strong>Zero-Unsafe Typed ECS</strong><br>
-      Generational <code>TypedStore&lt;T&gt;</code>, <code>TypedWorld</code>, <code>query1..3</code>, <code>BlobVec</code> on linear <code>OwningPtr</code>, <code>Observer</code>s + <code>ChildOf</code> bubbling, lifecycle <code>ComponentHooks</code>, and <code>ParallelScheduleExecutor</code>.
-    </td>
-    <td width="25%" valign="top">
-      <strong>Codecs, OS Drivers &amp; 168 Shaders</strong><br>
-      Pure-Blood <strong>PNG</strong> (zlib/DEFLATE), <strong>TrueType (.ttf)</strong> rasterizer, glTF 2.0/GLB, RON, WAV/PipeWire, Linux <code>evdev</code> gamepads, Wayland clipboard, live TCP VRP, PBR, and Solari ReSTIR.
-    </td>
-    <td width="25%" valign="top">
-      <strong>Pure API / Library Only</strong><br>
-      Zero UI editor — modular offline-compiling Blood game engine library (<code>caps: []</code> across all <code>63</code> library crates) with Flexbox/Grid in-game HUDs, audio, physics shapes, and VRP JSON-RPC.
-    </td>
-  </tr>
-</table>
+- **64 library packages and 6 runnable examples**: `533` `.blood` files (`133,218` LOC) and `168` `.wesl` shaders (`28,346` lines), pinned to Blood `v0.0.25`.
+- **Zero-unsafe typed ECS**: Generational `TypedStore<T>`, `TypedWorld`, `query1..3`, `BlobVec` over linear `OwningPtr`, `Observer` bubbling via `ChildOf`, `ComponentHooks`, and `ParallelScheduleExecutor`.
+- **Native codecs and OS drivers without FFI**: Pure-Blood PNG (zlib/DEFLATE), TrueType (`.ttf`) glyph rasterizer, glTF 2.0/GLB, RON, WAV/PipeWire audio, Linux `evdev` gamepads, Wayland/X11 clipboard, and a live TCP VRP server.
+- **Modular library boundary**: `63` of `64` library packages declare `caps: []` (the top-level `vogelleiche` SDK requests `.Stdio`). All `513` tests pass under `blood test --all-reaching`, alongside clean `blood check` and `blood lint` runs.
 
 ---
 
 ## Write a Game in Blood
 
-Write your game directly in Pure Blood `v0.0.25` using the root [`workspace.blood`](/workspace.blood) and [`vogelleiche`](/crates/vogelleiche/README.md):
+Use the root [`workspace.blood`](/workspace.blood) and the top-level [`vogelleiche`](/crates/vogelleiche/README.md) SDK:
 
 ```blood
 namespace my_game
@@ -96,23 +74,22 @@ pub fn main() -> u8 {
 
 ## Quick Start
 
-Requires **Blood `v0.0.25`** and **Clang 16+**. Every command runs directly in the repository root:
+Requires **Blood `v0.0.25`** and **Clang 16+**. Run every command from the repository root:
 
 ```sh
 git clone https://github.com/cinderflaer/Vogelleiche.git
 cd Vogelleiche
 
-# Run all 513 unit & integration tests across all 70 workspace packages
+# Run all 513 unit and integration tests across all 70 workspace packages
 blood test --all-reaching
 
-# Type-check, ownership-check, and lint the entire Pure-Blood workspace
+# Type-check, ownership-check, and lint the workspace
 blood check && blood lint
 
-# Build and run Pure-Blood game examples natively (with 24-bit TrueColor & PNG export)
-# Compile Pure-Blood demos to WebAssembly (89.8 KB, 640x360 HD) and play in your browser
+# Build the WebAssembly demos (90.3 KB, 640x360) and open them locally
 ./scripts/build-web.sh && python3 -m http.server 8080 --directory web
 
-# Or run native release binaries
+# Build and run native release examples
 blood build --release blood_arena.main -o /tmp/blood_arena && /tmp/blood_arena --soak 600 --save-dir /tmp/arena_out
 blood build --release space_arcade.main -o /tmp/space_arcade && /tmp/space_arcade --ansi --save /tmp/space_arcade.png
 blood build --release pbr_3d_scene.main -o /tmp/pbr_3d_scene && /tmp/pbr_3d_scene --ansi --save /tmp/pbr_3d.png
@@ -123,26 +100,28 @@ blood build --release hello_game.main -o /tmp/hello_game && /tmp/hello_game --an
 
 ## Examples
 
-All **6** standalone Pure-Blood examples live under [`/examples`](/examples) and compile natively with `blood build --release`:
+All **6** runnable examples live under [`/examples`](/examples):
 
-| Example | Entrypoint | Files | LOC | Tests | What It Demonstrates |
+| Example | Target | Files | LOC | Tests | Description |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| [`hello_game`](/examples/hello_game/README.md) | `hello_game.main` | 3 | 170 | 1 | Minimal Pure-Blood game: `Game.new`, state transition, 2D sprite motion, pixel-font HUD, `--ansi` TrueColor & `--save` PNG/BMP/PPM |
-| [`space_arcade`](/examples/space_arcade/README.md) | `space_arcade.main` | 3 | 347 | 1 | 40-frame 2D arcade simulation: ship controls, lasers, alien wave, `Aabb2d` collisions, pixel-font HUD, WAV synth SFX, `--ansi` & `--save` PNG/BMP/PPM |
-| [`pbr_3d_scene`](/examples/pbr_3d_scene/README.md) | `pbr_3d_scene.main` | 3 | 306 | 1 | 3D PBR scene: procedural cuboid/sphere, `StandardMaterial`, clustered lighting, `RenderGraph` + Bloom/FXAA, Solari ReSTIR, GLB round-trip, `--ansi` & `--save` PNG/BMP/PPM |
-| [`web_demos`](/examples/web_demos/README.md) | `wasm32 cdylib` (`89.8 KB`) | 7 | 2,848 | 3 | **Playable Browser Bundle (`web/`, [Play Live](https://cinderflaer.github.io/Vogelleiche/))**: 3 Pure-Blood 640×360 HD games compiled to WebAssembly (`BLOOD ARENA` Retro FPS + `SPACE ARCADE` 2D + `PBR 3D ORBIT`) with Fullscreen, Pointer Lock & Web Audio |
-| [`blood_arena`](/examples/blood_arena/README.md) | `blood_arena.main` | 4 | 2,770 | 2 | **Retro First-Person Boomer-Shooter** (256×144 DDA raycaster, Bhop, Slam-Storage, Rocket-Jump, Wall-Kick, Grav-Flip, stereo WAV, RON save, live TCP VRP, 5,000+ FPS) |
-| [`ecs_remote_ron`](/examples/ecs_remote_ron/README.md) | `ecs_remote_ron.main` | 3 | 213 | 1 | Headless engine tooling: ECS `World`, `Reflect`/`Reflect2`, VRP JSON-RPC 2.0 mutations, pretty RON round-trip & deterministic `CiTestingRunner` |
+| [`hello_game`](/examples/hello_game/README.md) | `hello_game.main` | 2 | 170 | 1 | Minimal Blood game loop: `Game.new`, state transition, 2D sprite motion, pixel-font HUD, `--ansi` TrueColor and `--save` PNG/BMP/PPM |
+| [`space_arcade`](/examples/space_arcade/README.md) | `space_arcade.main` | 2 | 347 | 1 | 40-frame 2D arcade simulation: ship controls, lasers, alien wave, `Aabb2d` collisions, WAV synth SFX, `--ansi` and `--save` PNG/BMP/PPM |
+| [`pbr_3d_scene`](/examples/pbr_3d_scene/README.md) | `pbr_3d_scene.main` | 2 | 306 | 1 | 3D PBR scene: procedural cuboid/sphere, `StandardMaterial`, clustered lighting, `RenderGraph` + Bloom/FXAA, Solari ReSTIR, GLB round-trip |
+| [`web_demos`](/examples/web_demos/README.md) | `wasm32 cdylib` (`90.3 KB`) | 6 | 2,898 | 3 | Browser bundle ([play live](https://cinderflaer.github.io/Vogelleiche/)): three 640×360 games (`Blood Arena`, `Space Arcade`, `PBR 3D Orbit`) with fullscreen, pointer lock, and Web Audio |
+| [`blood_arena`](/examples/blood_arena/README.md) | `blood_arena.main` | 3 | 2,748 | 2 | First-person retro shooter: 256×144 DDA raycaster, bunny-hop, slam-storage, rocket-jump, wall-kick, grav-flip, stereo WAV, RON save, live TCP VRP |
+| [`ecs_remote_ron`](/examples/ecs_remote_ron/README.md) | `ecs_remote_ron.main` | 2 | 213 | 1 | Headless tooling: ECS `World`, `Reflect`/`Reflect2`, VRP JSON-RPC 2.0 mutations, pretty RON round-trip, and `CiTestingRunner` |
+
+*(File counts in this table reflect `.blood` source files; `examples/` contains `23` `.blood` files totaling `6,682` LOC.)*
 
 ---
 
 ## Architecture
 
 <p align="center">
-  <img src="docs/assets/vogelleiche-architecture.svg" alt="Vogelleiche 100% Pure Blood v0.0.25 engine architecture" width="100%">
+  <img src="docs/assets/vogelleiche-architecture.svg" alt="Vogelleiche engine architecture" width="100%">
 </p>
 
-All `64` engine packages live under [`/crates/`](/crates) and share the root [`/workspace.blood`](/workspace.blood) pinned to `toolchain: "0.0.25"`. All `62` library crates declare `caps: []` and rely on Blood's zero-RC `buf<T>` buffers, linear ownership (`OwningPtr`, `MovingPtr<T>`, `MutexBox<T>`, `BufferedChannel<T>`), and explicit `needs`/`fails` effects.
+All `64` engine packages live under [`/crates/`](/crates) and share [`/workspace.blood`](/workspace.blood) pinned to `toolchain: "0.0.25"`. Packages use Blood's `buf<T>` buffers, linear ownership (`OwningPtr`, `MovingPtr<T>`, `MutexBox<T>`, `BufferedChannel<T>`), and explicit `needs`/`fails` effects.
 
 ---
 
@@ -166,7 +145,7 @@ All **64** Pure-Blood engine library packages on `main`:
 | **2 · Math & Color** | [`vogelleiche_color`](/crates/vogelleiche_color/README.md) | 24 | 5,445 | 12 | — | All 13 color spaces (`Srgba`–`Xyza`), exact `okcolor_convert` gamut mapping, unified `Color` enum, `Alpha`/`Mix`/`Luminance`/`Hue`, 434 Basic/CSS/Tailwind colors |
 | **3–4 · Kernel** | [`vogelleiche_reflect`](/crates/vogelleiche_reflect/README.md) | 9 | 4,442 | 7 | — | `TypePathTable`, `TypeInfo` (9 kinds), `CustomAttributes`, recursive `ReflectValue`/`Dynamic*`, `ParsedPath`, `TypeRegistry`, schema JSON bridge |
 | **3–4 · Kernel** | [`vogelleiche_reflect2`](/crates/vogelleiche_reflect2/README.md) | 6 | 3,613 | 8 | — | v2 reflection metadata (`TypeMeta`, `TypeKind`, `StructMeta`/`EnumMeta`), safe `Reflect2Value` handles, `Reflect2Registry`, path access & patching, JSON codec |
-| **3–4 · Kernel** | [`vogelleiche_ecs`](/crates/vogelleiche_ecs/README.md) | 27 | 8,611 | 42 | — | Generational `Entities`, `BlobVec`/`Table`/`SparseSet`, `Archetypes`, `World`, `Schedule`, `Observer` + `ChildOf` bubbling, `ComponentHooks`, `ParallelScheduleExecutor`, ergonomic `TypedStore<T>`/`TypedResource<T>`/`TypedWorld`/`query1..3` |
+| **3–4 · Kernel** | [`vogelleiche_ecs`](/crates/vogelleiche_ecs/README.md) | 27 | 8,611 | 42 | — | Generational `Entities`, `BlobVec`/`Table`/`SparseSet`, `Archetypes`, `World`, `Schedule`, `Observer` + `ChildOf` bubbling, `ComponentHooks`, `ParallelScheduleExecutor`, `TypedStore<T>`/`TypedResource<T>`/`TypedWorld`/`query1..3` |
 | **5 · Runtime** | [`vogelleiche_app`](/crates/vogelleiche_app/README.md) | 9 | 1,921 | 8 | — | `App`, `SubApp`, `Plugin`/`PluginGroupBuilder`, `MainScheduleOrder`, `AppExit`, `ScheduleRunnerPlugin`, `TaskPoolPlugin` |
 | **5 · Runtime** | [`vogelleiche_state`](/crates/vogelleiche_state/README.md) | 8 | 1,165 | 6 | — | `State<S>`, `NextState<S>`, `StateMachine<S>`, `OnEnter`/`OnExit`/`OnTransition`, `DespawnOnExit`/`Enter`, `ComputedStateMachine`, `SubStateMachine` |
 | **5 · Runtime** | [`vogelleiche_time`](/crates/vogelleiche_time/README.md) | 8 | 1,297 | 8 | — | `TimeCore`, `RealTime`, `VirtualTime`, `FixedTime`, `Timer`, `Stopwatch`, `TimeUpdateStrategy` |
@@ -182,26 +161,26 @@ All **64** Pure-Blood engine library packages on `main`:
 | **6 · Media & Assets** | [`vogelleiche_winit`](/crates/vogelleiche_winit/README.md) | 7 | 1,301 | 6 | — | `WinitSettings`, `UpdateMode`, `WinitEventLoop`, wake-up scheduler, window lifecycle bridge & cursor/scale synchronization |
 | **6 · Media & Assets** | [`vogelleiche_gilrs`](/crates/vogelleiche_gilrs/README.md) | 8 | 1,278 | 6 | — | `GamepadMapping`, `RumbleQueue`, `GilrsBackend`, Linux 24-byte `evdev` binary input driver (`/dev/input/event*` -> `Gamepad`) |
 | **6 · Media & Assets** | [`vogelleiche_audio`](/crates/vogelleiche_audio/README.md) | 9 | 1,219 | 8 | — | `Volume`, `PlaybackSettings`, `SpatialListener`, RIFF WAV codec + disk export, stereo `AudioMixer`, PipeWire/ALSA playback adapter (`pw-play`/`aplay`) |
-| **6 · Media & Assets** | [`vogelleiche_image`](/crates/vogelleiche_image/README.md) | 9 | 3,100 | 12 | — | `Image` (10 formats, blit, mipmaps), Pure-Blood **PNG** (zlib/DEFLATE Stored/Fixed/Dynamic Huffman + 5 filters), PPM/BMP/TGA codecs, guillotine atlas |
+| **6 · Media & Assets** | [`vogelleiche_image`](/crates/vogelleiche_image/README.md) | 9 | 3,092 | 12 | — | `Image` (10 formats, blit, mipmaps), Pure-Blood PNG (zlib/DEFLATE Stored/Fixed/Dynamic Huffman + 5 filters), PPM/BMP/TGA codecs, guillotine atlas |
 | **6 · Media & Assets** | [`vogelleiche_mesh`](/crates/vogelleiche_mesh/README.md) | 7 | 2,330 | 7 | — | `Mesh`, `VertexAttributeValues`, `Indices`, 11 procedural 2D/3D builders, flat/smooth normals, tangents, packed vertex buffers, skinning & morphs |
 | **6 · Media & Assets** | [`vogelleiche_shader`](/crates/vogelleiche_shader/README.md) | 5 | 1,044 | 4 | — | `Shader` (WGSL/WESL/GLSL/SPIR-V), `ShaderPreprocessor` (`#ifdef`/`#if`/`#import` + cycle detection), `ShaderCache` with transitive invalidation |
 | **6 · Media & Assets** | [`vogelleiche_scene`](/crates/vogelleiche_scene/README.md) | 9 | 2,547 | 5 | — | `DynamicScene` (JSON via `vogelleiche_reflect`), `Scene` world snapshots, `EntityMap`, `SceneSpawner` + hot-reload, composable `ScenePatch`/`SceneList` |
-| **6 · Media & Assets** | [`vogelleiche_world_serialization`](/crates/vogelleiche_world_serialization/README.md) | 7 | 3,229 | 7 | — | Full Pure-Blood RON tokenizer/parser/formatter, `WorldFilter`, `DynamicWorldBuilder`, `WorldAssetLoader` & `WorldAssetSpawner` |
+| **6 · Media & Assets** | [`vogelleiche_world_serialization`](/crates/vogelleiche_world_serialization/README.md) | 7 | 3,201 | 7 | — | Pure-Blood RON tokenizer/parser/formatter, `WorldFilter`, `DynamicWorldBuilder`, `WorldAssetLoader` & `WorldAssetSpawner` |
 | **6 · Media & Assets** | [`vogelleiche_animation`](/crates/vogelleiche_animation/README.md) | 9 | 2,655 | 9 | — | `AnimationTargetId`, `KeyframeTrack` (linear/step/slerp/cubic Hermite), `AnimationClip`, `AnimationGraph` DAG + masks, `AnimationPlayer`, `AnimationTransitions` |
 | **6 · Media & Assets** | [`vogelleiche_material`](/crates/vogelleiche_material/README.md) | 8 | 1,391 | 5 | — | `AlphaMode`, `RenderPhaseType`, `MaterialBindGroupLayout`, `MaterialPipelineKey`, `MaterialDescriptor`, `MaterialRegistry` |
-| **6 · Media & Assets** | [`vogelleiche_text`](/crates/vogelleiche_text/README.md) | 12 | 4,071 | 9 | — | `Font`/`TextFont`, `TextPipeline` word-wrap & alignment, `FontAtlas`, Pure-Blood **TrueType (`.ttf`)** SFNT parser & anti-aliased Bezier glyph rasterizer, UTF-8 `TextEditBuffer` |
+| **6 · Media & Assets** | [`vogelleiche_text`](/crates/vogelleiche_text/README.md) | 12 | 4,059 | 9 | — | `Font`/`TextFont`, `TextPipeline` word-wrap & alignment, `FontAtlas`, Pure-Blood TrueType (`.ttf`) SFNT parser & anti-aliased Bezier glyph rasterizer, UTF-8 `TextEditBuffer` |
 | **6 · Media & Assets** | [`vogelleiche_gltf`](/crates/vogelleiche_gltf/README.md) | 8 | 3,008 | 7 | — | glTF 2.0 JSON + GLB binary container parser, base64 data URIs, buffer/accessor decoders, PBR material, mesh, skin, camera & animation loader |
 | **7–8 · Render & 3D** | [`vogelleiche_camera`](/crates/vogelleiche_camera/README.md) | 7 | 3,590 | 13 | — | Reverse-Z `Perspective`/`OrthographicProjection`, `Frustum`/`Aabb`/`Sphere` culling, `RenderLayers`, `VisibilityRange`, `Exposure`, `Camera` `world<->viewport` |
 | **7–8 · Render & 3D** | [`vogelleiche_camera_controller`](/crates/vogelleiche_camera_controller/README.md) | 4 | 624 | 5 | — | `FreeCamera` (WASD + mouselook + sprint/damping) and `PanCamera` (2D drag/zoom/rotate) controllers |
 | **7–8 · Render & 3D** | [`vogelleiche_extract`](/crates/vogelleiche_extract/README.md) | 4 | 1,245 | 3 | — | `MainEntity`/`RenderEntity` bidirectional `WorldSyncState`, `ExtractRule`, `ExtractSchedule` & `ExtractPipeline` |
 | **7–8 · Render & 3D** | [`vogelleiche_input_focus`](/crates/vogelleiche_input_focus/README.md) | 5 | 1,418 | 4 | — | `InputFocus`, bubbling `FocusedInput`, modal `TabNavigation`, explicit + 8-octant geometric 2D `DirectionalNavigation` |
-| **7–8 · Render & 3D** | [`vogelleiche_gizmos`](/crates/vogelleiche_gizmos/README.md) | 11 | 2,686 | 7 | — | `GizmoBuffer` (2D/3D lines, arrows, axes, shapes, grids, curves), 95-glyph Simplex Hershey stroke font, `GizmoConfigStore` & `GizmoAsset` |
+| **7–8 · Render & 3D** | [`vogelleiche_gizmos`](/crates/vogelleiche_gizmos/README.md) | 11 | 2,684 | 7 | — | `GizmoBuffer` (2D/3D lines, arrows, axes, shapes, grids, curves), 95-glyph Simplex Hershey stroke font, `GizmoConfigStore` & `GizmoAsset` |
 | **7–8 · Render & 3D** | [`vogelleiche_gizmos_render`](/crates/vogelleiche_gizmos_render/README.md) | 6 | 759 | 4 | 2 | std140 `LineGizmoUniform`, `LineGizmoVertex`, miter/bevel/round joint tessellation, 2D/3D extraction & `2` `.wesl` shaders |
 | **7–8 · Render & 3D** | [`vogelleiche_picking`](/crates/vogelleiche_picking/README.md) | 7 | 2,476 | 9 | — | `PointerInput`, `HoverMap` + `Pickable` blocking, full click/drag `PointerEventState`, Möller–Trumbore `MeshRayCast` |
-| **7–8 · Render & 3D** | [`vogelleiche_light`](/crates/vogelleiche_light/README.md) | 8 | 3,743 | 11 | — | `Ambient`/`Point`/`Spot`/`DirectionalLight`, `CascadeShadowConfig`, probes, Bruneton `Atmosphere`, `VolumetricFog`, 3D `ClusteredLightsGrid` |
+| **7–8 · Render & 3D** | [`vogelleiche_light`](/crates/vogelleiche_light/README.md) | 8 | 3,713 | 11 | — | `Ambient`/`Point`/`Spot`/`DirectionalLight`, `CascadeShadowConfig`, probes, Bruneton `Atmosphere`, `VolumetricFog`, 3D `ClusteredLightsGrid` |
 | **7–8 · Render & 3D** | [`vogelleiche_sprite`](/crates/vogelleiche_sprite/README.md) | 7 | 1,630 | 8 | — | `Anchor`, 9-slice & tiled `TextureSlicer`, `Sprite`, `Text2d`/`Text2dShadow`, `BoundingBox` & `AlphaThreshold` `pick_sprite` |
 | **7–8 · Render & 3D** | [`vogelleiche_sprite_render`](/crates/vogelleiche_sprite_render/README.md) | 7 | 1,215 | 5 | 16 | `SpriteBatcher` z-sorting & texture batching, `Mesh2dUniform`, `ColorMaterial2d`, `TilemapChunkRender` & `16` `.wesl` shaders |
-| **7–8 · Render & 3D** | [`vogelleiche_render`](/crates/vogelleiche_render/README.md) | 10 | 3,407 | 11 | 11 | `RenderGraph` DAG, `Sorted`/`BinnedRenderPhase`, `DynamicUniformBuffer`, `SlabAllocator`, `PipelineCache`, `TextureCache`, `ViewTarget`, `11` `.wesl` shaders |
+| **7–8 · Render & 3D** | [`vogelleiche_render`](/crates/vogelleiche_render/README.md) | 10 | 3,393 | 11 | 11 | `RenderGraph` DAG, `Sorted`/`BinnedRenderPhase`, `DynamicUniformBuffer`, `SlabAllocator`, `PipelineCache`, `TextureCache`, `ViewTarget`, `11` `.wesl` shaders |
 | **7–8 · Render & 3D** | [`vogelleiche_core_pipeline`](/crates/vogelleiche_core_pipeline/README.md) | 8 | 1,236 | 5 | 13 | Core 2D/3D render graph nodes, depth/normal/motion prepass, deferred lighting, OIT, skybox, 7 tonemappers & `13` `.wesl` shaders |
 | **7–8 · Render & 3D** | [`vogelleiche_anti_alias`](/crates/vogelleiche_anti_alias/README.md) | 7 | 484 | 5 | 4 | `Fxaa`, `SmaaPreset`, `TemporalAntiAliasing` (Halton jitter), `ContrastAdaptiveSharpening` & `4` `.wesl` shaders |
 | **7–8 · Render & 3D** | [`vogelleiche_post_process`](/crates/vogelleiche_post_process/README.md) | 9 | 794 | 6 | 9 | `Bloom`, `DepthOfField`, `MotionBlur`, `AutoExposure`, `ChromaticAberration`, `Vignette`, `LensDistortion` & `9` `.wesl` shaders |
@@ -215,9 +194,9 @@ All **64** Pure-Blood engine library packages on `main`:
 | **10 · Engine SDK & Tooling** | [`vogelleiche_internal`](/crates/vogelleiche_internal/README.md) | 4 | 983 | 4 | — | Umbrella engine integration: `DefaultPlugins` (46 plugins), `MinimalPlugins`, `EnginePreset` (`Headless`/`Minimal`/`Default2d`/`Default3d`/`Full`) & `EngineContext` |
 | **10 · Engine SDK & Tooling** | [`vogelleiche_dylib`](/crates/vogelleiche_dylib/README.md) | 3 | 323 | 2 | — | Dynamic-linking facade, `DylibAbiVersion`, compatibility verification & 40-subsystem export manifest |
 | **10 · Engine SDK & Tooling** | [`vogelleiche_web`](/crates/vogelleiche_web/README.md) | 6 | 679 | 4 | — | Freestanding Pure-Blood WebAssembly (`wasm32-unknown-unknown`) runtime: zero-`libm` trig, zero-alloc RGBA `u32` canvas + 5×7 font, `@repr(C)` input & SFX ring buffer |
-| **10 · Engine SDK & Tooling** | [`vogelleiche`](/crates/vogelleiche/README.md) | 8 | 1,986 | 9 | — | Top-level Blood Game Engine SDK: ergonomic `Game` facade, `FrameRenderer` (2D/3D/UI z-buffer, 5×7 pixel font, 24-bit ANSI TrueColor `▀`, PNG/BMP/PPM export) & E2E smoke |
-| **Examples** | **6 Standalone Blood Examples** | **26** | **6,654** | **9** | `web_demos` (WASM32), `blood_arena`, `hello_game`, `space_arcade`, `pbr_3d_scene`, `ecs_remote_ron` |
-| **Total** | **64 Library Packages + 6 Examples** | **533** | **133,284** | **513** | **168** | `blood test --all-reaching` (`513/513`) · `blood check` OK · `blood lint` (`0` findings) · `wasm32` (`89.8 KB`) |
+| **10 · Engine SDK & Tooling** | [`vogelleiche`](/crates/vogelleiche/README.md) | 8 | 1,986 | 9 | — | Top-level Blood Game Engine SDK: `Game` facade, `FrameRenderer` (2D/3D/UI z-buffer, 5×7 pixel font, 24-bit ANSI TrueColor `▀`, PNG/BMP/PPM export) & E2E smoke |
+| **Examples** | **6 Standalone Blood Examples** | **23** | **6,682** | **9** | — | `web_demos` (WASM32), `blood_arena`, `hello_game`, `space_arcade`, `pbr_3d_scene`, `ecs_remote_ron` |
+| **Total** | **64 Library Packages + 6 Examples** | **533** | **133,218** | **513** | **168** | `blood test --all-reaching` (`513/513`) · `blood check` · `blood lint` (`0` findings) · `wasm32` (`90.3 KB`) |
 
 ---
 
@@ -225,29 +204,28 @@ All **64** Pure-Blood engine library packages on `main`:
 
 ```text
 Vogelleiche/
-├── workspace.blood              # Root Pure Blood v0.0.25 workspace (crates/*, examples/*)
+├── workspace.blood              # Root Blood v0.0.25 workspace (crates/*, examples/*)
 ├── crates/
-│   └── vogelleiche*/            # 63 Pure-Blood engine library packages + 168 .wesl shaders
+│   └── vogelleiche*/            # 64 Pure-Blood engine library packages + 168 .wesl shaders
 ├── examples/
-│   ├── blood_arena/             # Retro FPS Boomer-Shooter (DDA raycaster, Bhop/Slam-Storage/Rocket-Jump/Wall-Kick/Grav-Flip)
+│   ├── web_demos/               # Browser WASM32 bundle (Blood Arena, Space Arcade, PBR 3D Orbit)
+│   ├── blood_arena/             # First-person retro shooter (DDA raycaster, movement tech, live TCP VRP)
 │   ├── hello_game/              # Minimal Blood game loop + 2D sprite & pixel-font HUD
 │   ├── space_arcade/            # 2D arcade game + AABB collision + WAV synth + TrueColor/PNG output
 │   ├── pbr_3d_scene/            # 3D PBR + clustered light + Solari ReSTIR + GLB + TrueColor/PNG output
 │   └── ecs_remote_ron/          # ECS + Reflect2 + VRP JSON-RPC 2.0 + RON + CiTesting
-├── web/                         # Playable Browser Host (index.html, vogelleiche_web.js, dist/vogelleiche_demos.wasm)
-├── scripts/build-web.sh         # One-command Blood -> wasm32-unknown-unknown release build
+├── web/                         # Static browser host (index.html, styles.css, vogelleiche_web.js, dist/)
+├── scripts/build-web.sh         # Builds examples/web_demos to wasm32-unknown-unknown
 ├── docs/
 │   ├── README.md                # Documentation index
-│   └── assets/                  # Header & architecture SVGs
-├── CONTRIBUTING.md              # Pure-Blood contributor & gate guidelines
-├── SECURITY.md                  # Safety invariants & vulnerability reporting
-├── CHANGELOG.md                 # Release changelog
-├── LICENSE-APACHE
-└── LICENSE-MIT
+│   └── assets/                  # Header and architecture SVGs
+├── CONTRIBUTING.md              # Contributor workflow and verification gate
+├── CHANGELOG.md                 # Release notes
+└── LICENSE                      # MIT License
 ```
 
 ---
 
 <p align="center">
-  <a href="/LICENSE-MIT">MIT</a> or <a href="/LICENSE-APACHE">Apache-2.0</a> · Vogelleiche (100% Pure Blood <code>v0.0.25</code>)
+  <a href="/LICENSE">MIT License</a> · Vogelleiche (Pure Blood <code>v0.0.25</code>)
 </p>
