@@ -1,0 +1,266 @@
+namespace vogelleiche_dev_tools
+
+@derive(Copy, Eq)
+priv enum DemoPhase {
+    Boot
+    Menu
+    Playing
+}
+
+impl std.Show for DemoPhase {
+    fn show(phase: DemoPhase, mut s: str) {
+        match phase {
+            .Boot => s.push("Boot")
+            .Menu => s.push("Menu")
+            .Playing => s.push("Playing")
+        }
+    }
+}
+
+test "fps overlay rolling stats and ring wraparound" {
+    let state = FpsOverlayState.new(4)
+    assert(state.is_empty())
+    assert(state.capacity() == 4)
+
+    state.record_frame_ms(16.0)
+    state.record_frame_ms(20.0)
+    state.record_frame_ms(10.0)
+    state.record_frame_ms(34.0)
+    assert(state.len() == 4)
+
+    let st1 = state.stats()
+    assert(st1.sample_count == 4)
+    assert(st1.min_frame_ms == 10.0)
+    assert(st1.max_frame_ms == 34.0)
+    assert(st1.avg_frame_ms == 20.0)
+    assert(st1.current_fps > 29.0 && st1.current_fps < 30.0)
+    assert(st1.smoothed_fps > 0.0)
+
+    // Overwrite oldest sample (16.0) with 25.0.
+    state.record_frame_ms(25.0)
+    let ordered = state.ordered_samples()
+    assert(ordered.len() == 4)
+    assert(ordered[0] == 20.0)
+    assert(ordered[1] == 10.0)
+    assert(ordered[2] == 34.0)
+    assert(ordered[3] == 25.0)
+
+    let cfg = FpsOverlayConfig.default()
+    assert(cfg.is_refresh_interval_safe())
+    assert(!state.tick_refresh(40.0, cfg))
+    assert(state.tick_refresh(70.0, cfg))
+    assert(state.formatted_text.starts_with("FPS: "))
+}
+
+test "fps overlay graph bar normalization and color mapping" {
+    let state = FpsOverlayState.new(4)
+    // 10ms -> 100 FPS (>= target 60), 25ms -> 40 FPS (mid), 100ms -> 10 FPS (<= min 20)
+    state.record_frame_ms(10.0)
+    state.record_frame_ms(25.0)
+    state.record_frame_ms(100.0)
+
+    let gcfg = FrameTimeGraphConfig.target_fps(60.0)
+    let bars = state.graph_bars(gcfg)
+    assert(bars.len() == 3)
+
+    // 10ms / 50ms budget = 0.2
+    assert(bars[0].normalized_height > 0.19 && bars[0].normalized_height < 0.21)
+    // 25ms / 50ms budget = 0.5
+    assert(bars[1].normalized_height > 0.49 && bars[1].normalized_height < 0.51)
+    // 100ms / 50ms budget clamped to 1.0
+    assert(bars[2].normalized_height == 1.0)
+    // Green bar for >= target_fps vs red bar for <= min_fps
+    assert(bars[0].color != bars[2].color)
+    assert(bars[0].color == vogelleiche_color.Color.srgb(0.18, 0.80, 0.44))
+    assert(bars[2].color == vogelleiche_color.Color.srgb(0.90, 0.22, 0.21))
+}
+
+test "state transition logger formats events and enforces ring capacity" {
+    let logger = StateTransitionLogger.new(2)
+    let ev1 = vogelleiche_state.StateTransitionEvent.new(.None, .Some(DemoPhase.Boot))
+    let line1 = logger.log_event("DemoPhase", ev1, 1)
+    assert(line1 == "DemoPhase transition: None => Boot")
+
+    let ev2 = vogelleiche_state.StateTransitionEvent.new(
+        .Some(DemoPhase.Boot),
+        .Some(DemoPhase.Menu),
+    )
+    let line2 = logger.log_event("DemoPhase", ev2, 5)
+    assert(line2 == "DemoPhase transition: Boot => Menu")
+
+    let ev3 = vogelleiche_state.StateTransitionEvent.with_same_state(
+        .Some(DemoPhase.Menu),
+        .Some(DemoPhase.Menu),
+        false,
+    )
+    let line3 = logger.log_event("DemoPhase", ev3, 9)
+    assert(line3 == "DemoPhase transition: Menu => Menu (disallowing same-state transitions)")
+
+    assert(logger.len() == 2)
+    assert(logger.total_logged() == 3)
+    let recs = logger.records()
+    assert(recs.len() == 2)
+    assert(recs[0].frame == 5)
+    assert(recs[1].frame == 9)
+    assert(recs[1].skipped_same_state)
+    let latest = logger.latest()
+    assert(latest is .Some(_))
+}
+
+test "debug picking mode filtering and event formatting" {
+    let log = DebugPickingLog.new(.Normal, 4)
+    let target = vogelleiche_ecs.entity.Entity.from_raw_and_generation(7, 2)
+    let loc = vogelleiche_picking.Location.new(
+        vogelleiche_camera.NormalizedRenderTarget.None { width: 1280, height: 720 },
+        vogelleiche_math.Vec2.new(120.0, 240.0),
+    )
+    let hit = vogelleiche_picking.HitData.new(
+        vogelleiche_ecs.entity.Entity.from_raw(0),
+        1.5,
+        .None,
+        .None,
+    )
+    let move_ev = vogelleiche_picking.PointerEvent {
+        kind: .Move
+        pointer_id: .Mouse
+        location: loc
+        target
+        hit
+        button: .None
+        delta: vogelleiche_math.Vec2.new(1.0, 0.0)
+        distance: vogelleiche_math.Vec2.new(0.0, 0.0)
+        dropped: .None
+        scroll_unit: .None
+    }
+    let click_ev = vogelleiche_picking.PointerEvent {
+        kind: .Click
+        pointer_id: .Mouse
+        location: loc
+        target
+        hit
+        button: .Some(.Primary)
+        delta: vogelleiche_math.Vec2.new(0.0, 0.0)
+        distance: vogelleiche_math.Vec2.new(0.0, 0.0)
+        dropped: .None
+        scroll_unit: .None
+    }
+
+    // Normal mode filters Move, accepts Click.
+    assert(!log.record_event(move_ev))
+    assert(log.record_event(click_ev))
+    assert(log.len() == 1)
+    let entries = log.entries()
+    assert(entries[0].message.contains("Click"))
+    assert(entries[0].message.contains("Primary"))
+    assert(entries[0].message.contains("7v2"))
+
+    // Noisy mode accepts Move.
+    log.mode = .Noisy
+    assert(log.record_event(move_ev))
+    assert(log.len() == 2)
+
+    // Disabled mode rejects everything.
+    log.mode = .Disabled
+    assert(!log.record_event(click_ev))
+}
+
+test "ci testing runner executes scripted events at target frames" {
+    let cfg = CiTestingConfig.default().with_fixed_frame_time(0.016)
+    cfg.add_event(0, .StartScreenRecording)
+    cfg.add_event(2, .CustomEvent { payload: "spawn_boss" })
+    cfg.add_event(3, .NamedScreenshot { name: "boss_arena" })
+    cfg.add_event(4, .StopScreenRecording)
+    cfg.add_event(5, .AppExit)
+
+    let runner = CiTestingRunner.new(move cfg)
+    let world = vogelleiche_ecs.world.World.new()
+
+    // Frame 0: StartScreenRecording
+    let a0 = runner.step_world(mut world)
+    assert(a0.len() == 1 && a0[0].kind == "StartScreenRecording")
+    assert(runner.is_recording)
+    assert(vogelleiche_app.read_app_exit(world).is_none())
+
+    // Frame 1: no events
+    let a1 = runner.step_world(mut world)
+    assert(a1.is_empty())
+
+    // Frame 2: CustomEvent
+    let a2 = runner.step_world(mut world)
+    assert(a2.len() == 1 && a2[0].detail == "spawn_boss")
+    assert(runner.custom_events.len() == 1)
+
+    // Frame 3: NamedScreenshot
+    let a3 = runner.step_world(mut world)
+    assert(a3.len() == 1 && a3[0].detail == "screenshot-boss_arena.png")
+    assert(runner.screenshots.len() == 1)
+
+    // Frame 4: StopScreenRecording
+    let a4 = runner.step_world(mut world)
+    assert(a4.len() == 1 && !runner.is_recording)
+
+    // Frame 5: AppExit propagates to World
+    let a5 = runner.step_world(mut world)
+    assert(a5.len() == 1 && a5[0].kind == "AppExit")
+    assert(runner.exit_requested == .Some(.Success))
+    assert(vogelleiche_app.read_app_exit(world) == .Some(.Success))
+}
+
+test "screenshot sequence naming and screen recorder state" {
+    let plugin = EasyScreenshotPlugin.default().with_format(.Jpeg).with_output_dir("captures")
+    let seq = plugin.create_sequence()
+    assert(seq.next_filename() == "captures/screenshot-0000.jpg")
+    assert(seq.next_filename() == "captures/screenshot-0001.jpg")
+    assert(seq.named_filename("title") == "captures/screenshot-title.jpg")
+    assert(seq.count() == 2)
+    assert(seq.history().len() == 3)
+
+    let rec = ScreenRecorderState.new()
+    assert(!rec.advance_frame())
+    rec.handle_command(.Start, .Some("videos"))
+    assert(rec.is_recording)
+    assert(rec.current_output_path == .Some("videos/recording-0000.mp4"))
+    assert(rec.advance_frame())
+    assert(rec.advance_frame())
+    assert(rec.recorded_frames == 2)
+    rec.handle_command(.Stop, .None)
+    assert(!rec.is_recording)
+    assert(!rec.advance_frame())
+}
+
+test "render layers overlay, ui debug overlay, plugins, and shader manifest" {
+    let rl = RenderLayersOverlay.default().with_layer(3).with_layer(7).without_layer(0)
+    assert(!rl.includes_layer(0))
+    assert(rl.includes_layer(3))
+    assert(rl.includes_layer(7))
+    rl.cycle_mode()
+    assert(rl.enabled && rl.mode == .Depth)
+    rl.set_opacity(1.5)
+    assert(rl.opacity == 1.0)
+
+    let ui_cfg = UiDebugOverlayConfig.default()
+    assert(ui_cfg.toggle())
+    let c0 = ui_cfg.color_for_entity(vogelleiche_ecs.entity.Entity.from_raw(1))
+    let c1 = ui_cfg.color_for_entity(vogelleiche_ecs.entity.Entity.from_raw(2))
+    assert(c0 != c1)
+
+    // Plugins register cleanly on App.
+    let app = vogelleiche_app.App.new()
+    assert((try FpsOverlayPlugin.default().build(mut app)).is_ok())
+    assert((try DebugPickingPlugin.default().build(mut app)).is_ok())
+    assert((try EasyScreenshotPlugin.default().build(mut app)).is_ok())
+    assert((try EasyScreenRecordPlugin.default().build(mut app)).is_ok())
+    assert((try CiTestingPlugin.default().build(mut app)).is_ok())
+    assert(app.is_plugin_added("vogelleiche_dev_tools.FpsOverlayPlugin"))
+    assert(app.is_plugin_added("vogelleiche_dev_tools.CiTestingPlugin"))
+
+    // Shader manifest matches bundled WESL files.
+    let paths = dev_tools_shader_paths()
+    assert(paths.len() == DEV_TOOLS_SHADER_COUNT)
+    assert(DEV_TOOLS_SHADER_COUNT == 3)
+    assert(has_dev_tools_shader("shaders/debug_overlay.wesl"))
+    assert(has_dev_tools_shader("shaders/frame_time_graph/frame_time_graph.wesl"))
+    assert(has_dev_tools_shader("shaders/infinite_grid.wesl"))
+    assert(!has_dev_tools_shader("shaders/nonexistent.wesl"))
+    assert(dev_tools_shader_stub("shaders/infinite_grid.wesl", "// stub") is .Some(_))
+}

@@ -1,0 +1,266 @@
+namespace vogelleiche_dev_tools
+
+/// Runtime verbosity mode for `DebugPickingPlugin`.
+@derive(Copy, Eq, Hash)
+pub enum DebugPickingMode {
+    /// Log non-noisy picking events (hover, press, release, click, drag start/end/drop).
+    Normal
+    /// Log all picking events including noisy per-frame `Move`, `Drag`, and `DragOver` events.
+    Noisy
+    /// Disable picking debug logging and overlay display.
+    Disabled
+}
+
+/// Returns the default `DebugPickingMode` (`Disabled`).
+pub fn DebugPickingMode.default() -> DebugPickingMode {
+    .Disabled
+}
+
+impl std.Default for DebugPickingMode {
+    fn default() -> DebugPickingMode {
+        DebugPickingMode.default()
+    }
+}
+
+/// Returns `true` when picking debug mode is `Normal` or `Noisy`.
+pub fn DebugPickingMode.is_enabled(mode: DebugPickingMode) -> bool {
+    match mode {
+        .Normal => true
+        .Noisy => true
+        .Disabled => false
+    }
+}
+
+/// Returns `true` when picking debug mode is `Disabled`.
+pub fn DebugPickingMode.is_disabled(mode: DebugPickingMode) -> bool {
+    mode is .Disabled
+}
+
+/// Returns `true` when picking debug mode is `Noisy`.
+pub fn DebugPickingMode.is_noisy(mode: DebugPickingMode) -> bool {
+    mode is .Noisy
+}
+
+/// Cycles `Disabled -> Normal -> Noisy -> Disabled`.
+pub fn DebugPickingMode.cycle(mode: DebugPickingMode) -> DebugPickingMode {
+    match mode {
+        .Disabled => .Normal
+        .Normal => .Noisy
+        .Noisy => .Disabled
+    }
+}
+
+/// Returns `true` for high-frequency pointer events suppressed in `Normal` mode.
+pub fn is_noisy_picking_event(kind: vogelleiche_picking.PointerEventKind) -> bool {
+    match kind {
+        .Move => true
+        .Drag => true
+        .DragOver => true
+        _ => false
+    }
+}
+
+/// Formats a `PointerEventKind` as a short display tag.
+pub fn picking_event_kind_label(kind: vogelleiche_picking.PointerEventKind) -> str {
+    match kind {
+        .Over => "Over"
+        .Out => "Out"
+        .Press => "Press"
+        .Release => "Release"
+        .Click => "Click"
+        .Move => "Move"
+        .DragStart => "DragStart"
+        .Drag => "Drag"
+        .DragEnd => "DragEnd"
+        .DragEnter => "DragEnter"
+        .DragOver => "DragOver"
+        .DragLeave => "DragLeave"
+        .DragDrop => "DragDrop"
+        .Cancel => "Cancel"
+        .Scroll => "Scroll"
+    }
+}
+
+priv fn format_pointer_id(id: vogelleiche_picking.PointerId) -> str {
+    if id.is_mouse() {
+        return "Mouse"
+    }
+    if id.get_touch_id() is .Some(tid) {
+        return "Touch($tid)"
+    }
+    if id.get_custom_id() is .Some(cid) {
+        return "Custom($cid)"
+    }
+    "Pointer"
+}
+
+priv fn format_pointer_button(btn: vogelleiche_picking.PointerButton) -> str {
+    match btn {
+        .Primary => "Primary"
+        .Secondary => "Secondary"
+        .Middle => "Middle"
+    }
+}
+
+/// Formats a `vogelleiche_picking.PointerEvent` into a single-line diagnostic string.
+pub fn format_picking_event(ev: vogelleiche_picking.PointerEvent) -> str {
+    let kind_str = picking_event_kind_label(ev.kind)
+    let ptr_str = format_pointer_id(ev.pointer_id)
+    let entity_idx = ev.target.index()
+    let entity_gen = ev.target.generation()
+    let pos_x = ev.location.position.x.to_i64()
+    let pos_y = ev.location.position.y.to_i64()
+    let btn_suffix = match ev.button {
+        .Some(b) => {
+            let bname = format_pointer_button(b)
+            " button=$bname"
+        }
+        .None => ""
+    }
+    "[picking] $kind_str pointer=$ptr_str target=${entity_idx}v${entity_gen} pos=($pos_x,$pos_y)$btn_suffix"
+}
+
+/// A recorded picking debug log entry.
+@derive(Eq)
+pub struct DebugPickingLogEntry {
+    pub kind: vogelleiche_picking.PointerEventKind
+    pub target: vogelleiche_ecs.entity.Entity
+    pub is_noisy: bool
+    pub message: str
+}
+
+/// Ring buffer capturing formatted picking debug events filtered by `DebugPickingMode`.
+pub struct DebugPickingLog {
+    pub mode: DebugPickingMode
+    priv capacity: u64
+    priv entries: Vec<DebugPickingLogEntry>
+}
+
+/// Creates a new `DebugPickingLog` with `mode` and ring `capacity` (`>= 1`).
+pub fn DebugPickingLog.new(mode: DebugPickingMode, capacity: u64) -> DebugPickingLog {
+    let cap = if capacity == 0 { 1 } else { capacity }
+    DebugPickingLog {
+        mode
+        capacity: cap
+        entries: Vec.with_capacity(cap)
+    }
+}
+
+/// Records `ev` if permitted by `log.mode`. Returns `true` when the event was recorded.
+pub fn DebugPickingLog.record_event(
+    mut log: DebugPickingLog,
+    ev: vogelleiche_picking.PointerEvent,
+) -> bool {
+    if log.mode.is_disabled() {
+        return false
+    }
+    let noisy = is_noisy_picking_event(ev.kind)
+    if noisy && !log.mode.is_noisy() {
+        return false
+    }
+    let msg = format_picking_event(ev)
+    let entry = DebugPickingLogEntry {
+        kind: ev.kind
+        target: ev.target
+        is_noisy: noisy
+        message: move msg
+    }
+    if log.entries.len() >= log.capacity {
+        let kept: Vec<DebugPickingLogEntry> = Vec.with_capacity(log.capacity)
+        for i in 1..log.entries.len() {
+            let e = log.entries[i]
+            kept.push(DebugPickingLogEntry {
+                kind: e.kind
+                target: e.target
+                is_noisy: e.is_noisy
+                message: e.message.clone()
+            })
+        }
+        log.entries = move kept
+    }
+    log.entries.push(move entry)
+    true
+}
+
+/// Returns the number of stored picking log entries.
+pub fn DebugPickingLog.len(log: DebugPickingLog) -> u64 {
+    log.entries.len()
+}
+
+/// Returns a cloned copy of all stored entries.
+pub fn DebugPickingLog.entries(log: DebugPickingLog) -> Vec<DebugPickingLogEntry> {
+    let out: Vec<DebugPickingLogEntry> = Vec.with_capacity(log.entries.len())
+    for i in 0..log.entries.len() {
+        let e = log.entries[i]
+        out.push(DebugPickingLogEntry {
+            kind: e.kind
+            target: e.target
+            is_noisy: e.is_noisy
+            message: e.message.clone()
+        })
+    }
+    out
+}
+
+/// Clears all recorded picking log entries.
+pub fn DebugPickingLog.clear(mut log: DebugPickingLog) {
+    log.entries.clear()
+}
+
+/// Plugin enabling picking debug logging and overlay visibility systems.
+@derive(Copy, Eq)
+pub struct DebugPickingPlugin {
+    /// Initial debug mode.
+    pub mode: DebugPickingMode
+}
+
+/// Creates a default `DebugPickingPlugin` (`Disabled`).
+pub fn DebugPickingPlugin.default() -> DebugPickingPlugin {
+    DebugPickingPlugin { mode: .Disabled }
+}
+
+/// Creates a `DebugPickingPlugin` with the given initial `mode`.
+pub fn DebugPickingPlugin.with_mode(mode: DebugPickingMode) -> DebugPickingPlugin {
+    DebugPickingPlugin { mode }
+}
+
+impl std.Default for DebugPickingPlugin {
+    fn default() -> DebugPickingPlugin {
+        DebugPickingPlugin.default()
+    }
+}
+
+/// Resource name registered by `DebugPickingPlugin`.
+pub const DEBUG_PICKING_RESOURCE_NAME: str = "vogelleiche_dev_tools.DebugPickingMode"
+
+priv fn debug_picking_noop_system(mut _world: vogelleiche_ecs.world.World) {}
+
+priv fn debug_picking_build_fn(mut app: vogelleiche_app.App) {
+    let desc = vogelleiche_ecs.component.ComponentDescriptor.new_resource(
+        DEBUG_PICKING_RESOURCE_NAME,
+        0,
+        1,
+    )
+    let _ = app.register_resource(move desc)
+    let _ = app.add_system(
+        vogelleiche_app.PreUpdate.label(),
+        "vogelleiche_dev_tools.debug_picking_log",
+        debug_picking_noop_system,
+    )
+}
+
+/// Converts this plugin into a `vogelleiche_app.PluginEntry`.
+pub fn DebugPickingPlugin.plugin_entry(_plugin: DebugPickingPlugin) -> vogelleiche_app.PluginEntry {
+    vogelleiche_app.PluginEntry.new(
+        "vogelleiche_dev_tools.DebugPickingPlugin",
+        debug_picking_build_fn,
+    )
+}
+
+/// Installs the debug picking plugin into `app`.
+pub fn DebugPickingPlugin.build(
+    plugin: DebugPickingPlugin,
+    mut app: vogelleiche_app.App,
+) fails { vogelleiche_app.PluginError } {
+    app.add_plugin(plugin.plugin_entry())?
+}

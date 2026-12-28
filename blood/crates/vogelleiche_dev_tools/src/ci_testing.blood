@@ -1,0 +1,335 @@
+namespace vogelleiche_dev_tools
+
+/// Setup parameters for a deterministic CI test run.
+@derive(Copy, Eq)
+pub struct CiTestingSetup {
+    /// Fixed delta time in seconds between simulated frames, if specified.
+    pub fixed_frame_time: Option<f32>
+}
+
+/// Returns the default `CiTestingSetup` (`fixed_frame_time: .None`).
+pub fn CiTestingSetup.default() -> CiTestingSetup {
+    CiTestingSetup { fixed_frame_time: .None }
+}
+
+impl std.Default for CiTestingSetup {
+    fn default() -> CiTestingSetup {
+        CiTestingSetup.default()
+    }
+}
+
+/// Scripted action executed by `CiTestingRunner` at a target frame number.
+@derive(Eq)
+pub enum CiTestingEvent {
+    /// Capture a screenshot saved as `screenshot-<frame>.png`.
+    Screenshot
+    /// Capture a screenshot saved as `screenshot-<frame>.png` and request `AppExit.Success`.
+    ScreenshotAndExit
+    /// Capture a screenshot saved as `screenshot-<name>.png`.
+    NamedScreenshot { name: str }
+    /// Request application exit with `AppExit.Success`.
+    AppExit
+    /// Start screen recording.
+    StartScreenRecording
+    /// Stop screen recording.
+    StopScreenRecording
+    /// Move the active camera to the given translation and rotation.
+    MoveCamera { translation: vogelleiche_math.Vec3, rotation: vogelleiche_math.Quat }
+    /// Emit a user-defined custom event payload.
+    CustomEvent { payload: str }
+}
+
+/// Associates a target `frame` index with a `CiTestingEvent`.
+@derive(Eq)
+pub struct CiTestingEventOnFrame {
+    pub frame: u32
+    pub event: CiTestingEvent
+}
+
+/// Creates a `CiTestingEventOnFrame`.
+pub fn CiTestingEventOnFrame.new(frame: u32, move event: CiTestingEvent) -> CiTestingEventOnFrame {
+    CiTestingEventOnFrame { frame, event }
+}
+
+/// Declarative script describing setup and frame-scheduled events for automated CI testing.
+@derive(Eq)
+pub struct CiTestingConfig {
+    pub setup: CiTestingSetup
+    pub events: Vec<CiTestingEventOnFrame>
+}
+
+/// Creates an empty `CiTestingConfig`.
+pub fn CiTestingConfig.default() -> CiTestingConfig {
+    CiTestingConfig {
+        setup: CiTestingSetup.default()
+        events: []
+    }
+}
+
+impl std.Default for CiTestingConfig {
+    fn default() -> CiTestingConfig {
+        CiTestingConfig.default()
+    }
+}
+
+/// Returns a copy with `setup.fixed_frame_time` set to `Some(seconds)`.
+pub fn CiTestingConfig.with_fixed_frame_time(
+    move cfg: CiTestingConfig,
+    seconds: f32,
+) -> CiTestingConfig {
+    CiTestingConfig {
+        setup: CiTestingSetup { fixed_frame_time: .Some(seconds) }
+        events: move cfg.events
+    }
+}
+
+/// Appends a frame-scheduled event to `cfg`.
+pub fn CiTestingConfig.add_event(
+    mut cfg: CiTestingConfig,
+    frame: u32,
+    move event: CiTestingEvent,
+) {
+    cfg.events.push(CiTestingEventOnFrame { frame, event })
+}
+
+/// Record of an executed CI testing action on a specific frame.
+@derive(Eq)
+pub struct CiTestingAction {
+    pub frame: u32
+    pub kind: str
+    pub detail: str
+}
+
+/// Deterministic frame-scripted executor for `CiTestingConfig`.
+pub struct CiTestingRunner {
+    pub config: CiTestingConfig
+    pub current_frame: u32
+    pub exit_requested: Option<vogelleiche_app.AppExit>
+    pub is_recording: bool
+    pub screenshots: Vec<str>
+    pub custom_events: Vec<str>
+    pub actions: Vec<CiTestingAction>
+    pub camera_translation: Option<vogelleiche_math.Vec3>
+    pub camera_rotation: Option<vogelleiche_math.Quat>
+}
+
+/// Creates a new `CiTestingRunner` positioned at frame `0`.
+pub fn CiTestingRunner.new(move config: CiTestingConfig) -> CiTestingRunner {
+    CiTestingRunner {
+        config: move config
+        current_frame: 0
+        exit_requested: .None
+        is_recording: false
+        screenshots: []
+        custom_events: []
+        actions: []
+        camera_translation: .None
+        camera_rotation: .None
+    }
+}
+
+/// Executes all events scheduled for `runner.current_frame`, then increments `current_frame`.
+/// Returns the list of actions executed on this frame.
+pub fn CiTestingRunner.step_frame(mut runner: CiTestingRunner) -> Vec<CiTestingAction> {
+    let frame = runner.current_frame
+    let fired: Vec<CiTestingAction> = []
+    for i in 0..runner.config.events.len() {
+        let scheduled = runner.config.events[i]
+        if scheduled.frame != frame {
+            continue
+        }
+        match scheduled.event {
+            .Screenshot => {
+                let path = "screenshot-$frame.png"
+                runner.screenshots.push(path.clone())
+                let act = CiTestingAction { frame, kind: "Screenshot", detail: move path }
+                fired.push(CiTestingAction {
+                    frame: act.frame
+                    kind: act.kind.clone()
+                    detail: act.detail.clone()
+                })
+                runner.actions.push(move act)
+            }
+            .ScreenshotAndExit => {
+                let path = "screenshot-$frame.png"
+                runner.screenshots.push(path.clone())
+                runner.exit_requested = .Some(.Success)
+                let act = CiTestingAction {
+                    frame
+                    kind: "ScreenshotAndExit"
+                    detail: move path
+                }
+                fired.push(CiTestingAction {
+                    frame: act.frame
+                    kind: act.kind.clone()
+                    detail: act.detail.clone()
+                })
+                runner.actions.push(move act)
+            }
+            .NamedScreenshot { name } => {
+                let path = "screenshot-$name.png"
+                runner.screenshots.push(path.clone())
+                let act = CiTestingAction {
+                    frame
+                    kind: "NamedScreenshot"
+                    detail: move path
+                }
+                fired.push(CiTestingAction {
+                    frame: act.frame
+                    kind: act.kind.clone()
+                    detail: act.detail.clone()
+                })
+                runner.actions.push(move act)
+            }
+            .AppExit => {
+                runner.exit_requested = .Some(.Success)
+                let act = CiTestingAction { frame, kind: "AppExit", detail: "Success" }
+                fired.push(CiTestingAction {
+                    frame: act.frame
+                    kind: act.kind.clone()
+                    detail: act.detail.clone()
+                })
+                runner.actions.push(move act)
+            }
+            .StartScreenRecording => {
+                runner.is_recording = true
+                let act = CiTestingAction {
+                    frame
+                    kind: "StartScreenRecording"
+                    detail: "started"
+                }
+                fired.push(CiTestingAction {
+                    frame: act.frame
+                    kind: act.kind.clone()
+                    detail: act.detail.clone()
+                })
+                runner.actions.push(move act)
+            }
+            .StopScreenRecording => {
+                runner.is_recording = false
+                let act = CiTestingAction {
+                    frame
+                    kind: "StopScreenRecording"
+                    detail: "stopped"
+                }
+                fired.push(CiTestingAction {
+                    frame: act.frame
+                    kind: act.kind.clone()
+                    detail: act.detail.clone()
+                })
+                runner.actions.push(move act)
+            }
+            .MoveCamera { translation, rotation } => {
+                runner.camera_translation = .Some(translation)
+                runner.camera_rotation = .Some(rotation)
+                let act = CiTestingAction {
+                    frame
+                    kind: "MoveCamera"
+                    detail: "moved"
+                }
+                fired.push(CiTestingAction {
+                    frame: act.frame
+                    kind: act.kind.clone()
+                    detail: act.detail.clone()
+                })
+                runner.actions.push(move act)
+            }
+            .CustomEvent { payload } => {
+                runner.custom_events.push(payload.clone())
+                let act = CiTestingAction {
+                    frame
+                    kind: "CustomEvent"
+                    detail: payload.clone()
+                }
+                fired.push(CiTestingAction {
+                    frame: act.frame
+                    kind: act.kind.clone()
+                    detail: act.detail.clone()
+                })
+                runner.actions.push(move act)
+            }
+        }
+    }
+    runner.current_frame += 1
+    fired
+}
+
+/// Steps one frame and propagates any `AppExit` request into `world` via `vogelleiche_app.write_app_exit`.
+pub fn CiTestingRunner.step_world(
+    mut runner: CiTestingRunner,
+    mut world: vogelleiche_ecs.world.World,
+) -> Vec<CiTestingAction> {
+    let fired = runner.step_frame()
+    if runner.exit_requested is .Some(exit) {
+        vogelleiche_app.write_app_exit(mut world, exit)
+    }
+    fired
+}
+
+/// Runs frames until `exit_requested` becomes `Some` or `max_frames` have executed.
+/// Returns the total number of frames executed.
+pub fn CiTestingRunner.run_until_exit(mut runner: CiTestingRunner, max_frames: u32) -> u32 {
+    let executed: u32 = 0
+    while executed < max_frames && runner.exit_requested.is_none() {
+        let _ = runner.step_frame()
+        executed += 1
+    }
+    executed
+}
+
+/// Plugin registering automated CI testing resources and frame-step systems.
+@derive(Eq)
+pub struct CiTestingPlugin {
+    pub config: CiTestingConfig
+}
+
+/// Creates a `CiTestingPlugin` with `config`.
+pub fn CiTestingPlugin.new(move config: CiTestingConfig) -> CiTestingPlugin {
+    CiTestingPlugin { config }
+}
+
+/// Creates a default empty `CiTestingPlugin`.
+pub fn CiTestingPlugin.default() -> CiTestingPlugin {
+    CiTestingPlugin { config: CiTestingConfig.default() }
+}
+
+impl std.Default for CiTestingPlugin {
+    fn default() -> CiTestingPlugin {
+        CiTestingPlugin.default()
+    }
+}
+
+/// Resource name registered by `CiTestingPlugin`.
+pub const CI_TESTING_RESOURCE_NAME: str = "vogelleiche_dev_tools.CiTestingConfig"
+
+priv fn ci_testing_noop_system(mut _world: vogelleiche_ecs.world.World) {}
+
+priv fn ci_testing_build_fn(mut app: vogelleiche_app.App) {
+    let desc = vogelleiche_ecs.component.ComponentDescriptor.new_resource(
+        CI_TESTING_RESOURCE_NAME,
+        0,
+        1,
+    )
+    let _ = app.register_resource(move desc)
+    let _ = app.add_system(
+        vogelleiche_app.Update.label(),
+        "vogelleiche_dev_tools.ci_testing_step",
+        ci_testing_noop_system,
+    )
+}
+
+/// Converts this plugin into a `vogelleiche_app.PluginEntry`.
+pub fn CiTestingPlugin.plugin_entry(_plugin: CiTestingPlugin) -> vogelleiche_app.PluginEntry {
+    vogelleiche_app.PluginEntry.new(
+        "vogelleiche_dev_tools.CiTestingPlugin",
+        ci_testing_build_fn,
+    )
+}
+
+/// Installs the CI testing plugin into `app`.
+pub fn CiTestingPlugin.build(
+    plugin: CiTestingPlugin,
+    mut app: vogelleiche_app.App,
+) fails { vogelleiche_app.PluginError } {
+    app.add_plugin(plugin.plugin_entry())?
+}

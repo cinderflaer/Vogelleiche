@@ -1,0 +1,695 @@
+namespace vogelleiche_inspector
+
+/// Classification of a reflected field value for inspector widget dispatch.
+@derive(Copy, Eq, Hash)
+pub enum FieldValueKind {
+    Unit
+    Bool
+    Int
+    Uint
+    Float
+    Str
+    Struct
+    TupleStruct
+    Tuple
+    List
+    Array
+    Map
+    Set
+    Enum
+}
+
+/// Recursive view tree describing a reflected component or resource field.
+@derive(Eq)
+pub struct ComponentFieldView {
+    pub path: str
+    pub label: str
+    pub type_name: str
+    pub kind: FieldValueKind
+    pub display_value: str
+    pub depth: u64
+    pub read_only: bool
+    pub children: Vec<ComponentFieldView>
+}
+
+/// Mutation command applied by `InspectorValueEditor` to a reflected field.
+@derive(Eq)
+pub enum FieldEditAction {
+    /// Flips a `Bool` value.
+    ToggleBool
+    /// Sets a `Bool` value explicitly.
+    SetBool { value: bool }
+    /// Steps an `I64` value by `delta` with optional `[min, max]` clamping.
+    StepInt { delta: i64, min: Option<i64>, max: Option<i64> }
+    /// Sets an `I64` value with optional `[min, max]` clamping.
+    SetInt { value: i64, min: Option<i64>, max: Option<i64> }
+    /// Steps a `U64` value by signed `delta` with saturating floor at `0` and optional `[min, max]` clamping.
+    StepUint { delta: i64, min: Option<u64>, max: Option<u64> }
+    /// Sets a `U64` value with optional `[min, max]` clamping.
+    SetUint { value: u64, min: Option<u64>, max: Option<u64> }
+    /// Steps an `F64` value by `delta` with optional `[min, max]` clamping.
+    StepFloat { delta: f64, min: Option<f64>, max: Option<f64> }
+    /// Sets an `F64` value with optional `[min, max]` clamping.
+    SetFloat { value: f64, min: Option<f64>, max: Option<f64> }
+    /// Replaces a `Str` value.
+    SetStr { value: str }
+    /// Advances an `Enum` to the next variant name in `variants` (wrapping around).
+    CycleEnumVariant { variants: Vec<str> }
+}
+
+/// Error returned when an inspector field edit cannot be applied.
+@derive(Eq)
+pub enum InspectorEditError {
+    PathNotFound { path: str }
+    TypeMismatch { expected: str, actual: str }
+    ReadOnly { path: str }
+    EmptyVariants
+    ReflectError { message: str }
+}
+
+/// Stateless editor & inspector utility for `ReflectValue` and `Reflect2Value` trees.
+@derive(Copy, Eq)
+pub struct InspectorValueEditor {}
+
+/// Formats a `vogelleiche_reflect.ReflectValue` into a concise single-line summary string.
+pub fn format_reflect_value(value: vogelleiche_reflect.ReflectValue) -> str {
+    match value {
+        .Unit => "()"
+        .Bool { value: b } => if b { "true" } else { "false" }
+        .I64 { value: n } => "$n"
+        .U64 { value: n } => "$n"
+        .F64 { value: f } => format_f64_compact(f)
+        .Str { value: s } => "\"$s\""
+        .Struct { value: st } => {
+            let name = st.type_name ?? "Struct"
+            let n = st.field_len()
+            "$name { $n fields }"
+        }
+        .TupleStruct { value: ts } => {
+            let name = ts.type_name ?? "TupleStruct"
+            let n = ts.fields.len()
+            "$name($n)"
+        }
+        .Tuple { value: t } => {
+            let n = t.fields.len()
+            "Tuple($n)"
+        }
+        .List { value: l } => {
+            let n = l.items.len()
+            "List[$n]"
+        }
+        .Array { value: a } => {
+            let n = a.items.len()
+            "Array[$n]"
+        }
+        .Map { value: m } => {
+            let n = m.entries.len()
+            "Map{$n}"
+        }
+        .Set { value: s } => {
+            let n = s.items.len()
+            "Set{$n}"
+        }
+        .Enum { value: e } => {
+            let vname = e.variant_name
+            let n = e.field_len()
+            if n == 0 {
+                vname.clone()
+            } else {
+                "$vname($n)"
+            }
+        }
+    }
+}
+
+priv fn format_f64_compact(v: f64) -> str {
+    let neg = v < 0.0
+    let abs_v = if neg { -v } else { v }
+    let scaled = (abs_v * 1000.0 + 0.5).to_u64()
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    let sign = if neg && (whole > 0 || frac > 0) { "-" } else { "" }
+    if frac == 0 {
+        "$sign$whole.0"
+    } else if frac < 10 {
+        "$sign$whole.00$frac"
+    } else if frac < 100 {
+        "$sign$whole.0$frac"
+    } else {
+        "$sign$whole.$frac"
+    }
+}
+
+priv fn child_field_path(parent_path: str, field_name: str) -> str {
+    if parent_path.is_empty() {
+        field_name.clone()
+    } else {
+        "$parent_path.$field_name"
+    }
+}
+
+priv fn child_index_path(parent_path: str, index: u64) -> str {
+    if parent_path.is_empty() {
+        "[$index]"
+    } else {
+        "$parent_path[$index]"
+    }
+}
+
+/// Builds a recursive `ComponentFieldView` tree from a `vogelleiche_reflect.ReflectValue`.
+pub fn InspectorValueEditor.inspect_reflect_value(
+    label: str,
+    path: str,
+    value: vogelleiche_reflect.ReflectValue,
+    depth: u64,
+    max_depth: u64,
+) -> ComponentFieldView {
+    let display_value = format_reflect_value(value)
+    let children: Vec<ComponentFieldView> = []
+    let kind: FieldValueKind = .Unit
+    let type_name: str = "()"
+
+    match value {
+        .Unit => {
+            kind = .Unit
+            type_name = "()"
+        }
+        .Bool { .. } => {
+            kind = .Bool
+            type_name = "bool"
+        }
+        .I64 { .. } => {
+            kind = .Int
+            type_name = "i64"
+        }
+        .U64 { .. } => {
+            kind = .Uint
+            type_name = "u64"
+        }
+        .F64 { .. } => {
+            kind = .Float
+            type_name = "f64"
+        }
+        .Str { .. } => {
+            kind = .Str
+            type_name = "str"
+        }
+        .Struct { value: st } => {
+            kind = .Struct
+            type_name = match st.type_name {
+                .Some(tn) => tn.clone()
+                .None => "Struct"
+            }
+            if depth < max_depth {
+                for i in 0..st.fields.len() {
+                    let fname = st.field_names[i].clone()
+                    let fpath = child_field_path(path, fname)
+                    let child_val = st.fields[i].clone()
+                    children.push(InspectorValueEditor.inspect_reflect_value(
+                        fname,
+                        fpath,
+                        child_val,
+                        depth + 1,
+                        max_depth,
+                    ))
+                }
+            }
+        }
+        .TupleStruct { value: ts } => {
+            kind = .TupleStruct
+            type_name = match ts.type_name {
+                .Some(tn) => tn.clone()
+                .None => "TupleStruct"
+            }
+            if depth < max_depth {
+                for i in 0..ts.fields.len() {
+                    let flabel = "$i"
+                    let fpath = child_field_path(path, flabel)
+                    let child_val = ts.fields[i].clone()
+                    children.push(InspectorValueEditor.inspect_reflect_value(
+                        flabel,
+                        fpath,
+                        child_val,
+                        depth + 1,
+                        max_depth,
+                    ))
+                }
+            }
+        }
+        .Tuple { value: t } => {
+            kind = .Tuple
+            type_name = "Tuple"
+            if depth < max_depth {
+                for i in 0..t.fields.len() {
+                    let flabel = "$i"
+                    let fpath = child_field_path(path, flabel)
+                    let child_val = t.fields[i].clone()
+                    children.push(InspectorValueEditor.inspect_reflect_value(
+                        flabel,
+                        fpath,
+                        child_val,
+                        depth + 1,
+                        max_depth,
+                    ))
+                }
+            }
+        }
+        .List { value: l } => {
+            kind = .List
+            type_name = "List"
+            if depth < max_depth {
+                for i in 0..l.items.len() {
+                    let flabel = "[$i]"
+                    let fpath = child_index_path(path, i)
+                    let child_val = l.items[i].clone()
+                    children.push(InspectorValueEditor.inspect_reflect_value(
+                        flabel,
+                        fpath,
+                        child_val,
+                        depth + 1,
+                        max_depth,
+                    ))
+                }
+            }
+        }
+        .Array { value: a } => {
+            kind = .Array
+            type_name = "Array"
+            if depth < max_depth {
+                for i in 0..a.items.len() {
+                    let flabel = "[$i]"
+                    let fpath = child_index_path(path, i)
+                    let child_val = a.items[i].clone()
+                    children.push(InspectorValueEditor.inspect_reflect_value(
+                        flabel,
+                        fpath,
+                        child_val,
+                        depth + 1,
+                        max_depth,
+                    ))
+                }
+            }
+        }
+        .Map { value: m } => {
+            kind = .Map
+            type_name = "Map"
+            if depth < max_depth {
+                for i in 0..m.entries.len() {
+                    let (k, v) = m.entries[i]
+                    let klabel = format_reflect_value(k)
+                    let fpath = child_index_path(path, i)
+                    let child_val = v.clone()
+                    children.push(InspectorValueEditor.inspect_reflect_value(
+                        klabel,
+                        fpath,
+                        child_val,
+                        depth + 1,
+                        max_depth,
+                    ))
+                }
+            }
+        }
+        .Set { value: s } => {
+            kind = .Set
+            type_name = "Set"
+            if depth < max_depth {
+                for i in 0..s.items.len() {
+                    let flabel = "[$i]"
+                    let fpath = child_index_path(path, i)
+                    let child_val = s.items[i].clone()
+                    children.push(InspectorValueEditor.inspect_reflect_value(
+                        flabel,
+                        fpath,
+                        child_val,
+                        depth + 1,
+                        max_depth,
+                    ))
+                }
+            }
+        }
+        .Enum { value: e } => {
+            kind = .Enum
+            type_name = match e.type_name {
+                .Some(tn) => tn.clone()
+                .None => "Enum"
+            }
+            if depth < max_depth {
+                match e.variant {
+                    .Unit => {}
+                    .Tuple { value: tup } => {
+                        for i in 0..tup.fields.len() {
+                            let flabel = "$i"
+                            let fpath = child_field_path(path, flabel)
+                            let child_val = tup.fields[i].clone()
+                            children.push(InspectorValueEditor.inspect_reflect_value(
+                                flabel,
+                                fpath,
+                                child_val,
+                                depth + 1,
+                                max_depth,
+                            ))
+                        }
+                    }
+                    .Struct { value: st } => {
+                        for i in 0..st.fields.len() {
+                            let fname = st.field_names[i].clone()
+                            let fpath = child_field_path(path, fname)
+                            children.push(InspectorValueEditor.inspect_reflect_value(
+                                fname,
+                                fpath,
+                                st.fields[i],
+                                depth + 1,
+                                max_depth,
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ComponentFieldView {
+        path: path.clone()
+        label: label.clone()
+        type_name: move type_name
+        kind
+        display_value: move display_value
+        depth
+        read_only: false
+        children: move children
+    }
+}
+
+/// Builds a recursive `ComponentFieldView` tree from a `vogelleiche_reflect2.Reflect2Value`.
+pub fn InspectorValueEditor.inspect_reflect2_value(
+    label: str,
+    path: str,
+    value: vogelleiche_reflect2.Reflect2Value,
+    max_depth: u64,
+) -> ComponentFieldView {
+    let view = InspectorValueEditor.inspect_reflect_value(label, path, value.value, 0, max_depth)
+    ComponentFieldView {
+        type_name: value.type_path.clone()
+        ..view
+    }
+}
+
+priv fn clamp_i64(val: i64, min: Option<i64>, max: Option<i64>) -> i64 {
+    let out = val
+    if min is .Some(lo) {
+        if out < lo {
+            out = lo
+        }
+    }
+    if max is .Some(hi) {
+        if out > hi {
+            out = hi
+        }
+    }
+    out
+}
+
+priv fn clamp_u64(val: u64, min: Option<u64>, max: Option<u64>) -> u64 {
+    let out = val
+    if min is .Some(lo) {
+        if out < lo {
+            out = lo
+        }
+    }
+    if max is .Some(hi) {
+        if out > hi {
+            out = hi
+        }
+    }
+    out
+}
+
+priv fn clamp_f64(val: f64, min: Option<f64>, max: Option<f64>) -> f64 {
+    let out = val
+    if min is .Some(lo) {
+        if out < lo {
+            out = lo
+        }
+    }
+    if max is .Some(hi) {
+        if out > hi {
+            out = hi
+        }
+    }
+    out
+}
+
+/// Applies `action` directly to a leaf `ReflectValue` (bool, int, uint, float, str, enum).
+pub fn InspectorValueEditor.apply_edit_to_reflect(
+    value: vogelleiche_reflect.ReflectValue,
+    action: FieldEditAction,
+) -> vogelleiche_reflect.ReflectValue fails { InspectorEditError } {
+    match action {
+        .ToggleBool => match value {
+            .Bool { value: b } => .Bool { value: !b }
+            _ => fail .TypeMismatch { expected: "bool", actual: format_reflect_value(value) }
+        }
+        .SetBool { value: b } => match value {
+            .Bool { .. } => .Bool { value: b }
+            _ => fail .TypeMismatch { expected: "bool", actual: format_reflect_value(value) }
+        }
+        .StepInt { delta, min, max } => match value {
+            .I64 { value: cur } => .I64 { value: clamp_i64(cur + delta, min, max) }
+            _ => fail .TypeMismatch { expected: "i64", actual: format_reflect_value(value) }
+        }
+        .SetInt { value: target, min, max } => match value {
+            .I64 { .. } => .I64 { value: clamp_i64(target, min, max) }
+            _ => fail .TypeMismatch { expected: "i64", actual: format_reflect_value(value) }
+        }
+        .StepUint { delta, min, max } => match value {
+            .U64 { value: cur } => {
+                let stepped: u64 = if delta < 0 {
+                    let mag = (-delta).to_u64()
+                    if mag >= cur { 0 } else { cur - mag }
+                } else {
+                    cur + delta.to_u64()
+                }
+                .U64 { value: clamp_u64(stepped, min, max) }
+            }
+            _ => fail .TypeMismatch { expected: "u64", actual: format_reflect_value(value) }
+        }
+        .SetUint { value: target, min, max } => match value {
+            .U64 { .. } => .U64 { value: clamp_u64(target, min, max) }
+            _ => fail .TypeMismatch { expected: "u64", actual: format_reflect_value(value) }
+        }
+        .StepFloat { delta, min, max } => match value {
+            .F64 { value: cur } => .F64 { value: clamp_f64(cur + delta, min, max) }
+            _ => fail .TypeMismatch { expected: "f64", actual: format_reflect_value(value) }
+        }
+        .SetFloat { value: target, min, max } => match value {
+            .F64 { .. } => .F64 { value: clamp_f64(target, min, max) }
+            _ => fail .TypeMismatch { expected: "f64", actual: format_reflect_value(value) }
+        }
+        .SetStr { value: s } => match value {
+            .Str { .. } => .Str { value: s.clone() }
+            _ => fail .TypeMismatch { expected: "str", actual: format_reflect_value(value) }
+        }
+        .CycleEnumVariant { variants } => {
+            if variants.is_empty() {
+                fail .EmptyVariants
+            }
+            match value {
+                .Enum { value: e } => {
+                    let found_idx: Option<u64> = .None
+                    for i in 0..variants.len() {
+                        if variants[i] == e.variant_name {
+                            found_idx = .Some(i)
+                            break
+                        }
+                    }
+                    let next_idx: u64 = match found_idx {
+                        .Some(idx) => (idx + 1) % variants.len()
+                        .None => 0
+                    }
+                    let next_enum = vogelleiche_reflect.DynamicEnum.unit(variants[next_idx])
+                        .with_variant_index(next_idx)
+                    let with_type = match e.type_name {
+                        .Some(tn) => next_enum.with_type_name(tn)
+                        .None => next_enum
+                    }
+                    .Enum { value: move with_type }
+                }
+                _ => fail .TypeMismatch { expected: "Enum", actual: format_reflect_value(value) }
+            }
+        }
+    }
+}
+
+priv enum PathSegment {
+    Field { name: str }
+    Index { index: u64 }
+}
+
+priv fn parse_field_path(path: str) -> Vec<PathSegment> fails { InspectorEditError } {
+    let segs: Vec<PathSegment> = []
+    if path.is_empty() {
+        return segs
+    }
+    let i: u64 = 0
+    let n = path.len()
+    while i < n {
+        let ch = path.byte(i)
+        if ch == 46 {
+            // '.'
+            i += 1
+            continue
+        }
+        if ch == 91 {
+            // '['
+            let start = i + 1
+            let close: Option<u64> = .None
+            let j = start
+            while j < n {
+                if path.byte(j) == 93 {
+                    // ']'
+                    close = .Some(j)
+                    break
+                }
+                j += 1
+            }
+            let .Some(end_idx) = close else {
+                fail .PathNotFound { path: path.clone() }
+            }
+            let num_str = path[start..end_idx]
+            let parsed = std.num.parse_u64(num_str) catch {
+                _ => fail .PathNotFound { path: path.clone() }
+            }
+            segs.push(.Index { index: parsed })
+            i = end_idx + 1
+            continue
+        }
+        let start = i
+        while i < n && path.byte(i) != 46 && path.byte(i) != 91 {
+            i += 1
+        }
+        let name = path[start..i].clone()
+        if !name.is_empty() {
+            segs.push(.Field { name: move name })
+        }
+    }
+    segs
+}
+
+priv fn apply_edit_segments(
+    current: vogelleiche_reflect.ReflectValue,
+    segs: Vec<PathSegment>,
+    pos: u64,
+    full_path: str,
+    action: FieldEditAction,
+) -> vogelleiche_reflect.ReflectValue fails { InspectorEditError } {
+    if pos >= segs.len() {
+        return InspectorValueEditor.apply_edit_to_reflect(current, action)?
+    }
+    match segs[pos] {
+        .Field { name } => match current {
+            .Struct { value: st } => {
+                let updated_struct = st.clone()
+                let .Some(child_val) = updated_struct.field(name) else {
+                    fail .PathNotFound { path: full_path.clone() }
+                }
+                let next_child = apply_edit_segments(
+                    child_val,
+                    segs,
+                    pos + 1,
+                    full_path,
+                    action,
+                )?
+                let _ = updated_struct.set_field(name, move next_child)
+                .Struct { value: move updated_struct }
+            }
+            .Enum { value: e } => match e.variant {
+                .Struct { value: st } => {
+                    let updated_struct = st.clone()
+                    let .Some(child_val) = updated_struct.field(name) else {
+                        fail .PathNotFound { path: full_path.clone() }
+                    }
+                    let next_child = apply_edit_segments(
+                        child_val,
+                        segs,
+                        pos + 1,
+                        full_path,
+                        action,
+                    )?
+                    let _ = updated_struct.set_field(name, move next_child)
+                    let next_enum = vogelleiche_reflect.DynamicEnum {
+                        type_name: e.type_name.clone()
+                        variant_name: e.variant_name.clone()
+                        variant_index: e.variant_index
+                        variant: .Struct { value: move updated_struct }
+                    }
+                    .Enum { value: move next_enum }
+                }
+                _ => fail .PathNotFound { path: full_path.clone() }
+            }
+            _ => fail .PathNotFound { path: full_path.clone() }
+        }
+        .Index { index } => match current {
+            .List { value: l } => {
+                if index >= l.items.len() {
+                    fail .PathNotFound { path: full_path.clone() }
+                }
+                let updated_list = l.clone()
+                let next_item = apply_edit_segments(
+                    updated_list.items[index].clone(),
+                    segs,
+                    pos + 1,
+                    full_path,
+                    action,
+                )?
+                updated_list.items[index] = move next_item
+                .List { value: move updated_list }
+            }
+            .Array { value: a } => {
+                if index >= a.items.len() {
+                    fail .PathNotFound { path: full_path.clone() }
+                }
+                let updated_arr = a.clone()
+                let next_item = apply_edit_segments(
+                    updated_arr.items[index].clone(),
+                    segs,
+                    pos + 1,
+                    full_path,
+                    action,
+                )?
+                updated_arr.items[index] = move next_item
+                .Array { value: move updated_arr }
+            }
+            .Map { value: m } => {
+                if index >= m.entries.len() {
+                    fail .PathNotFound { path: full_path.clone() }
+                }
+                let updated_map = m.clone()
+                let (k, v) = updated_map.entries[index]
+                let next_v = apply_edit_segments(v, segs, pos + 1, full_path, action)?
+                updated_map.entries[index] = (k.clone(), move next_v)
+                .Map { value: move updated_map }
+            }
+            _ => fail .PathNotFound { path: full_path.clone() }
+        }
+    }
+}
+
+/// Applies `action` at `path` (e.g. `"position.x"`, `"items[0]"`, or `""` for root) on a `ReflectValue`.
+pub fn InspectorValueEditor.apply_edit_at_path(
+    root: vogelleiche_reflect.ReflectValue,
+    path: str,
+    action: FieldEditAction,
+) -> vogelleiche_reflect.ReflectValue fails { InspectorEditError } {
+    let segs = parse_field_path(path)?
+    apply_edit_segments(root, segs, 0, path, action)?
+}
+
+/// Applies `action` at `path` on a `vogelleiche_reflect2.Reflect2Value`, preserving type metadata.
+pub fn InspectorValueEditor.apply_edit_to_reflect2(
+    root: vogelleiche_reflect2.Reflect2Value,
+    path: str,
+    action: FieldEditAction,
+) -> vogelleiche_reflect2.Reflect2Value fails { InspectorEditError } {
+    let updated = InspectorValueEditor.apply_edit_at_path(root.value, path, action)?
+    vogelleiche_reflect2.Reflect2Value.new(root.type_id, root.type_path, move updated)
+}
