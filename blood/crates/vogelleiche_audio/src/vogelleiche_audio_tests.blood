@@ -1,0 +1,234 @@
+namespace vogelleiche_audio
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "volume linear decibels scale and fade_towards" {
+    let half = Volume.Linear(0.5)
+    assert(approx_eq(half.to_linear(), 0.5, 0.0001))
+    assert(approx_eq(half.to_decibels(), -6.0206, 0.01))
+
+    let db_20 = Volume.Decibels(20.0)
+    assert(approx_eq(db_20.to_linear(), 10.0, 0.001))
+
+    let db_zero = Volume.Decibels(0.0)
+    assert(approx_eq(db_zero.to_linear(), 1.0, 0.0001))
+
+    assert(VOLUME_SILENT.to_linear() == 0.0)
+    assert(std.f32.is_infinite(VOLUME_SILENT.to_decibels()) && VOLUME_SILENT.to_decibels() < 0.0)
+    assert(Volume.Decibels(std.f32.NEG_INFINITY).to_linear() == 0.0)
+
+    let scaled = Volume.Linear(0.8).scale(1.25)
+    assert(approx_eq(scaled.to_linear(), 1.0, 0.0001))
+
+    let faded = Volume.Linear(1.0).fade_towards(Volume.Linear(0.0), 0.25)
+    assert(approx_eq(faded.to_linear(), 0.75, 0.0001))
+
+    let doubled = Volume.Linear(0.5).increase_by_percentage(100.0)
+    assert(approx_eq(doubled.to_linear(), 1.0, 0.0001))
+
+    let halved = Volume.Linear(1.0).decrease_by_percentage(50.0)
+    assert(approx_eq(halved.to_linear(), 0.5, 0.0001))
+}
+
+test "playback settings builders" {
+    let s = PlaybackSettings.looped()
+        .with_volume(Volume.Linear(0.5))
+        .with_speed(1.5)
+        .with_spatial(true)
+        .paused()
+        .muted()
+    assert(s.mode == .Loop)
+    assert(approx_eq(s.volume.to_linear(), 0.5, 0.0001))
+    assert(approx_eq(s.speed, 1.5, 0.0001))
+    assert(s.spatial)
+    assert(s.paused)
+    assert(s.muted)
+}
+
+test "wav encode and decode round-trip mono and stereo" {
+    let mono_in: Vec<f32> = [0.0, 0.5, -0.5, 1.0, -1.0, 0.25]
+    let .Ok(src) = try AudioSource.encode_wav(mono_in, 44100, 1) else {
+        assert(false)
+        return
+    }
+    let .Ok(decoded) = try src.decode_wav() else {
+        assert(false)
+        return
+    }
+    assert(decoded.sample_rate == 44100)
+    assert(decoded.channels == 1)
+    assert(decoded.frame_count() == 6)
+    for i in 0..mono_in.len() {
+        assert(approx_eq(decoded.samples[i], mono_in[i], 0.0002))
+    }
+
+    // Stereo round-trip
+    let stereo_in: Vec<f32> = [0.25, -0.25, 0.75, -0.75, 0.0, 0.5]
+    let .Ok(stereo_bytes) = try encode_wav(stereo_in, 48000, 2) else {
+        assert(false)
+        return
+    }
+    let .Ok(stereo_dec) = try decode_wav(stereo_bytes) else {
+        assert(false)
+        return
+    }
+    assert(stereo_dec.sample_rate == 48000)
+    assert(stereo_dec.channels == 2)
+    assert(stereo_dec.frame_count() == 3)
+    for i in 0..stereo_in.len() {
+        assert(approx_eq(stereo_dec.samples[i], stereo_in[i], 0.0002))
+    }
+}
+
+test "spatial stereo panning and inverse-distance attenuation" {
+    let listener = SpatialListener.from_gap(4.0)
+    let listener_tf = vogelleiche_transform.GlobalTransform.identity()
+    let scale = SpatialScale.new(1.0)
+
+    // Emitter directly on the right (+X = 4.0): closer to right ear (+2) than left ear (-2)
+    let right_emitter = vogelleiche_transform.GlobalTransform.from_xyz(4.0, 0.0, 0.0)
+    let right_spatial = SpatialSettings.new(listener, listener_tf, right_emitter, scale)
+    let gains_r = right_spatial.compute_gains()
+    assert(gains_r.right > gains_r.left)
+    assert(approx_eq(gains_r.right, 0.5, 0.001))
+    assert(approx_eq(gains_r.left, 1.0 / 6.0, 0.001))
+
+    // Emitter centered in front (0, 0, -5): equal gain in both ears
+    let center_emitter = vogelleiche_transform.GlobalTransform.from_xyz(0.0, 0.0, -5.0)
+    let center_spatial = SpatialSettings.new(listener, listener_tf, center_emitter, scale)
+    let gains_c = center_spatial.compute_gains()
+    assert(approx_eq(gains_c.left, gains_c.right, 0.0001))
+
+    // Farther emitter attenuates further
+    let far_emitter = vogelleiche_transform.GlobalTransform.from_xyz(0.0, 0.0, -20.0)
+    let far_spatial = SpatialSettings.new(listener, listener_tf, far_emitter, scale)
+    let gains_f = far_spatial.compute_gains()
+    assert(gains_f.left < gains_c.left)
+}
+
+test "audio mixer multi-sink mixing pause mute loop and spatial" {
+    let mixer = AudioMixer.new(1000)
+
+    // Sink 0: constant 0.4 mono, 4 frames, looping
+    let s0_samples: Vec<f32> = [0.4, 0.4, 0.4, 0.4]
+    let s0_audio = DecodedAudio { samples: move s0_samples, sample_rate: 1000, channels: 1 }
+    let sink0 = AudioSink.new(move s0_audio, PlaybackSettings.looped())
+
+    // Sink 1: constant 0.3 mono, 2 frames, once, volume 0.5 -> contributes 0.15 for 2 frames then stops
+    let s1_samples: Vec<f32> = [0.3, 0.3]
+    let s1_audio = DecodedAudio { samples: move s1_samples, sample_rate: 1000, channels: 1 }
+    let sink1 = AudioSink.new(
+        move s1_audio
+        PlaybackSettings.once().with_volume(Volume.Linear(0.5))
+    )
+
+    // Sink 2: paused (contributes 0.0)
+    let s2_samples: Vec<f32> = [0.9, 0.9, 0.9, 0.9]
+    let s2_audio = DecodedAudio { samples: move s2_samples, sample_rate: 1000, channels: 1 }
+    let sink2 = AudioSink.new(move s2_audio, PlaybackSettings.once().paused())
+
+    // Sink 3: muted (contributes 0.0 but advances cursor)
+    let s3_samples: Vec<f32> = [0.9, 0.9]
+    let s3_audio = DecodedAudio { samples: move s3_samples, sample_rate: 1000, channels: 1 }
+    let sink3 = AudioSink.new(move s3_audio, PlaybackSettings.once().muted())
+
+    let _ = mixer.add_sink(move sink0)
+    let _ = mixer.add_sink(move sink1)
+    let _ = mixer.add_sink(move sink2)
+    let _ = mixer.add_sink(move sink3)
+    assert(mixer.active_count() == 4)
+
+    // Render 6 frames:
+    // Frames 0..2: 0.4 + 0.15 = 0.55
+    // Frames 2..6: 0.4 only (sink0 loops, sink1 and sink3 finished, sink2 still paused)
+    let frames = mixer.mix_frames(6)
+    assert(frames.len() == 12)
+    assert(approx_eq(frames[0], 0.55, 0.001))
+    assert(approx_eq(frames[1], 0.55, 0.001))
+    assert(approx_eq(frames[2], 0.55, 0.001))
+    assert(approx_eq(frames[4], 0.4, 0.001))
+    assert(approx_eq(frames[10], 0.4, 0.001))
+
+    // Sink 0 is still active (looping), sink 1 & 3 are empty, sink 2 is still paused & non-empty
+    assert(!mixer.sinks[0].empty())
+    assert(mixer.sinks[1].empty())
+    assert(!mixer.sinks[2].empty())
+    assert(mixer.sinks[3].empty())
+    assert(mixer.active_count() == 2)
+
+    // Unpause sink 2 and verify playback control
+    mixer.sinks[2].toggle_playback()
+    assert(!mixer.sinks[2].is_paused())
+    let frames2 = mixer.mix_frames(1)
+    // 0.4 (sink0) + 0.9 (sink2) = 1.3 -> clamped to 1.0
+    assert(approx_eq(frames2[0], 1.0, 0.001))
+}
+
+test "audio sink controls speed resampling spatial mixing and 8-bit wav" {
+    // 8-bit unsigned PCM WAV decode (2 samples: 128 -> 0.0, 255 -> ~0.992)
+    let w8 = std.bytes.Bytes.with_capacity(46)
+    w8.push_str("RIFF")
+    w8.push_u32_le(38)
+    w8.push_str("WAVE")
+    w8.push_str("fmt ")
+    w8.push_u32_le(16)
+    w8.push_u16_le(1)
+    w8.push_u16_le(1)
+    w8.push_u32_le(8000)
+    w8.push_u32_le(8000)
+    w8.push_u16_le(1)
+    w8.push_u16_le(8)
+    w8.push_str("data")
+    w8.push_u32_le(2)
+    w8.push_byte(128)
+    w8.push_byte(255)
+    let w8_vec = std.bytes.Bytes.into_vec(move w8)
+    let .Ok(dec8) = try decode_wav(w8_vec) else {
+        assert(false)
+        return
+    }
+    assert(dec8.sample_rate == 8000 && dec8.channels == 1 && dec8.frame_count() == 2)
+    assert(approx_eq(dec8.samples[0], 0.0, 0.001))
+    assert(dec8.samples[1] > 0.98)
+
+    // Speed resampling (2x) + spatial panning in AudioMixer
+    let ramp: Vec<f32> = [0.2, 0.4, 0.6, 0.8]
+    let audio = DecodedAudio { samples: move ramp, sample_rate: 1000, channels: 1 }
+    let sink = AudioSink.new(move audio, PlaybackSettings.once().with_speed(2.0))
+    sink.set_volume(Volume.Linear(1.0))
+    sink.mute()
+    assert(sink.is_muted())
+    sink.unmute()
+    assert(!sink.is_muted())
+    sink.pause()
+    assert(sink.is_paused())
+    sink.play()
+    assert(!sink.is_paused())
+    assert(approx_eq(sink.speed(), 2.0, 0.001))
+
+    let listener = SpatialListener.new(4.0)
+    let listener_tf = vogelleiche_transform.GlobalTransform.identity()
+    let right_tf = vogelleiche_transform.GlobalTransform.from_xyz(4.0, 0.0, 0.0)
+    let spatial = SpatialSettings.new(listener, listener_tf, right_tf, SpatialScale.new(1.0))
+    sink.set_spatial(.Some(spatial))
+
+    let mixer = AudioMixer.new(1000)
+    mixer.global_volume = GlobalVolume.new(Volume.Linear(0.5))
+    let _ = mixer.add_sink(move sink)
+    let out = mixer.mix_frames(2)
+    // Frame 0 reads sample 0 (0.2), frame 1 reads sample 2 (0.6) due to 2x speed
+    // Right ear gain (0.5) > left ear gain (1/6)
+    assert(out[1] > out[0])
+    assert(out[3] > out[2])
+    assert(mixer.sinks[0].empty())
+    assert(approx_eq(mixer.sinks[0].position_secs(), 0.004, 0.0005))
+
+    // Stop marks a looping sink empty immediately
+    let loop_audio = DecodedAudio { samples: [0.5, 0.5], sample_rate: 1000, channels: 1 }
+    let loop_sink = AudioSink.new(move loop_audio, PlaybackSettings.looped())
+    assert(!loop_sink.empty())
+    loop_sink.stop()
+    assert(loop_sink.empty())
+}

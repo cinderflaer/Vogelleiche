@@ -1,0 +1,262 @@
+namespace vogelleiche_audio
+
+/// Controllable playback sink for a single decoded audio stream.
+pub struct AudioSink {
+    priv audio: DecodedAudio
+    priv cursor_frame: f64
+    priv volume_val: Volume
+    priv speed_val: f32
+    priv paused_flag: bool
+    priv muted_flag: bool
+    priv stopped_flag: bool
+    pub mode: PlaybackMode
+    pub spatial: Option<SpatialSettings>
+}
+
+/// Creates a new `AudioSink` from `DecodedAudio` and `PlaybackSettings`.
+pub fn AudioSink.new(move audio: DecodedAudio, settings: PlaybackSettings) -> AudioSink {
+    let start_frame: f64 = match settings.start_position_secs {
+        .Some(secs) => std.f64.max(secs.to_f64() * audio.sample_rate.to_f64(), 0.0)
+        .None => 0.0
+    }
+    AudioSink {
+        audio: move audio
+        cursor_frame: start_frame
+        volume_val: settings.volume
+        speed_val: std.f32.max(settings.speed, 0.001)
+        paused_flag: settings.paused
+        muted_flag: settings.muted
+        stopped_flag: false
+        mode: settings.mode
+        spatial: .None
+    }
+}
+
+/// Returns the current sink volume.
+pub fn AudioSink.volume(sink: AudioSink) -> Volume {
+    sink.volume_val
+}
+
+/// Sets the sink volume.
+pub fn AudioSink.set_volume(mut sink: AudioSink, volume: Volume) {
+    sink.volume_val = volume
+}
+
+/// Returns the current playback speed multiplier.
+pub fn AudioSink.speed(sink: AudioSink) -> f32 {
+    sink.speed_val
+}
+
+/// Sets the playback speed multiplier (clamped to `>= 0.001`).
+pub fn AudioSink.set_speed(mut sink: AudioSink, speed: f32) {
+    sink.speed_val = std.f32.max(speed, 0.001)
+}
+
+/// Returns `true` if playback is paused.
+pub fn AudioSink.is_paused(sink: AudioSink) -> bool {
+    sink.paused_flag
+}
+
+/// Returns `true` if the sink is muted.
+pub fn AudioSink.is_muted(sink: AudioSink) -> bool {
+    sink.muted_flag
+}
+
+/// Returns `true` if the sink has stopped or finished playing all frames.
+pub fn AudioSink.empty(sink: AudioSink) -> bool {
+    if sink.stopped_flag {
+        return true
+    }
+    let total = sink.audio.frame_count()
+    if total == 0 {
+        return true
+    }
+    match sink.mode {
+        .Loop => false
+        _ => sink.cursor_frame >= total.to_f64()
+    }
+}
+
+/// Returns the current playback position in seconds.
+pub fn AudioSink.position_secs(sink: AudioSink) -> f32 {
+    if sink.audio.sample_rate == 0 {
+        return 0.0
+    }
+    (sink.cursor_frame / sink.audio.sample_rate.to_f64()).to_f32()
+}
+
+/// Resumes playback.
+pub fn AudioSink.play(mut sink: AudioSink) {
+    sink.paused_flag = false
+}
+
+/// Pauses playback.
+pub fn AudioSink.pause(mut sink: AudioSink) {
+    sink.paused_flag = true
+}
+
+/// Toggles between playing and paused states.
+pub fn AudioSink.toggle_playback(mut sink: AudioSink) {
+    sink.paused_flag = !sink.paused_flag
+}
+
+/// Mutes the sink (playback continues advancing silently).
+pub fn AudioSink.mute(mut sink: AudioSink) {
+    sink.muted_flag = true
+}
+
+/// Unmutes the sink.
+pub fn AudioSink.unmute(mut sink: AudioSink) {
+    sink.muted_flag = false
+}
+
+/// Toggles between muted and unmuted states.
+pub fn AudioSink.toggle_mute(mut sink: AudioSink) {
+    sink.muted_flag = !sink.muted_flag
+}
+
+/// Stops playback immediately and marks the sink empty.
+pub fn AudioSink.stop(mut sink: AudioSink) {
+    sink.stopped_flag = true
+}
+
+/// Attaches or clears `SpatialSettings` on this sink.
+pub fn AudioSink.set_spatial(mut sink: AudioSink, spatial: Option<SpatialSettings>) {
+    sink.spatial = spatial
+}
+
+priv fn sample_frame_stereo(audio: DecodedAudio, frame_pos: f64, looping: bool) -> (f32, f32) {
+    let total = audio.frame_count()
+    if total == 0 {
+        return (0.0, 0.0)
+    }
+    let idx0_i = std.f64.floor(frame_pos).to_u64()
+    let frac = (frame_pos - idx0_i.to_f64()).to_f32()
+    let idx0 = if idx0_i < total { idx0_i } else { total - 1 }
+    let idx1 = if idx0 + 1 < total {
+        idx0 + 1
+    } else if looping {
+        0
+    } else {
+        total - 1
+    }
+
+    if audio.channels == 1 {
+        let s0 = audio.samples[idx0]
+        let s1 = audio.samples[idx1]
+        let s = s0 + (s1 - s0) * frac
+        (s, s)
+    } else {
+        let l0 = audio.samples[idx0 * 2]
+        let r0 = audio.samples[idx0 * 2 + 1]
+        let l1 = audio.samples[idx1 * 2]
+        let r1 = audio.samples[idx1 * 2 + 1]
+        (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+    }
+}
+
+/// Software stereo audio mixer rendering multiple `AudioSink` instances into interleaved stereo `f32` frames.
+pub struct AudioMixer {
+    pub sample_rate: u32
+    pub global_volume: GlobalVolume
+    pub sinks: Vec<AudioSink>
+}
+
+/// Creates a new `AudioMixer` running at `sample_rate` Hz with unity `GlobalVolume`.
+pub fn AudioMixer.new(sample_rate: u32) -> AudioMixer {
+    AudioMixer {
+        sample_rate
+        global_volume: GlobalVolume.default()
+        sinks: []
+    }
+}
+
+/// Adds an `AudioSink` to the mixer and returns its index.
+pub fn AudioMixer.add_sink(mut mixer: AudioMixer, move sink: AudioSink) -> u64 {
+    mixer.sinks.push(move sink)
+    mixer.sinks.len() - 1
+}
+
+/// Returns the number of non-empty sinks currently tracked by the mixer.
+pub fn AudioMixer.active_count(mixer: AudioMixer) -> u64 {
+    let count: u64 = 0
+    for i in 0..mixer.sinks.len() {
+        if !mixer.sinks[i].empty() {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Renders `frame_count` stereo frames (`frame_count * 2` interleaved `f32` samples `[L0, R0, ...]`),
+/// advancing all unpaused sinks with volume, speed resampling, looping, and spatial panning.
+pub fn AudioMixer.mix_frames(mut mixer: AudioMixer, frame_count: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(frame_count * 2, 0.0)
+    if frame_count == 0 || mixer.sample_rate == 0 {
+        return out
+    }
+    let master_gain = mixer.global_volume.volume.to_linear()
+    let out_rate = mixer.sample_rate.to_f64()
+    let sink_count = mixer.sinks.len()
+
+    for s_idx in 0..sink_count {
+        if mixer.sinks[s_idx].empty() || mixer.sinks[s_idx].is_paused() {
+            continue
+        }
+        let total = mixer.sinks[s_idx].audio.frame_count()
+        let total_f = total.to_f64()
+        let looping = match mixer.sinks[s_idx].mode {
+            .Loop => true
+            _ => false
+        }
+        let step = (mixer.sinks[s_idx].audio.sample_rate.to_f64() / out_rate)
+            * mixer.sinks[s_idx].speed_val.to_f64()
+        let base_gain = if mixer.sinks[s_idx].muted_flag {
+            0.0
+        } else {
+            master_gain * mixer.sinks[s_idx].volume_val.to_linear()
+        }
+        let (gain_l, gain_r) = match mixer.sinks[s_idx].spatial {
+            .Some(sp) => {
+                let g = sp.compute_gains()
+                (base_gain * g.left, base_gain * g.right)
+            }
+            .None => (base_gain, base_gain)
+        }
+
+        for f in 0..frame_count {
+            let cursor = mixer.sinks[s_idx].cursor_frame
+            if cursor >= total_f {
+                if looping {
+                    mixer.sinks[s_idx].cursor_frame = cursor - total_f
+                } else {
+                    break
+                }
+            }
+            let cur = mixer.sinks[s_idx].cursor_frame
+            if base_gain > 0.0 {
+                let (l, r) = sample_frame_stereo(mixer.sinks[s_idx].audio, cur, looping)
+                if mixer.sinks[s_idx].spatial.is_some() {
+                    // Downmix stereo source to mono before spatial ear panning
+                    let mono = (l + r) * 0.5
+                    out[f * 2] = out[f * 2] + mono * gain_l
+                    out[f * 2 + 1] = out[f * 2 + 1] + mono * gain_r
+                } else {
+                    out[f * 2] = out[f * 2] + l * gain_l
+                    out[f * 2 + 1] = out[f * 2 + 1] + r * gain_r
+                }
+            }
+            let next_cur = cur + step
+            if looping && next_cur >= total_f {
+                mixer.sinks[s_idx].cursor_frame = std.f64.rem_euclid(next_cur, total_f)
+            } else {
+                mixer.sinks[s_idx].cursor_frame = next_cur
+            }
+        }
+    }
+
+    for i in 0..out.len() {
+        out[i] = std.f32.clamp(out[i], -1.0, 1.0)
+    }
+    out
+}

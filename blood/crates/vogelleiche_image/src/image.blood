@@ -1,0 +1,557 @@
+namespace vogelleiche_image
+
+/// Error returned when reading or writing a pixel in an `Image`.
+@derive(Copy, Eq, Hash)
+pub enum TextureAccessError {
+    OutOfBounds { x: u32, y: u32, z: u32 }
+    UnsupportedTextureFormat(TextureFormat)
+    Uninitialized
+}
+
+/// Error returned by higher-level `Image` operations (reinterpretation, blitting, mipmaps).
+@derive(Copy, Eq, Hash)
+pub enum ImageError {
+    Access(TextureAccessError)
+    InvalidDataLength { expected: u64, actual: u64 }
+    IncompatibleFormats { src: TextureFormat, dst: TextureFormat }
+    InvalidDimensions
+}
+
+/// CPU-side texture image with descriptor, optional pixel data, and sampler settings.
+@derive(Eq)
+pub struct Image {
+    pub data: Option<Vec<u8>>
+    pub texture_descriptor: TextureDescriptor
+    pub sampler: ImageSampler
+}
+
+priv fn clamp_u8(v: f32) -> u8 {
+    let clamped = std.f32.clamp(v, 0.0, 1.0)
+    (clamped * 255.0 + 0.5).to_u8()
+}
+
+priv fn write_u16_le(mut buf: Vec<u8>, offset: u64, v: u16) {
+    buf[offset] = (v & 0xFF).to_u8()
+    buf[offset + 1] = ((v >> 8) & 0xFF).to_u8()
+}
+
+priv fn write_u32_le(mut buf: Vec<u8>, offset: u64, v: u32) {
+    buf[offset] = (v & 0xFF).to_u8()
+    buf[offset + 1] = ((v >> 8) & 0xFF).to_u8()
+    buf[offset + 2] = ((v >> 16) & 0xFF).to_u8()
+    buf[offset + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+/// Creates a new `Image` from raw pixel bytes.
+pub fn Image.new(
+    size: Extent3d,
+    dimension: TextureDimension,
+    move data: Vec<u8>,
+    format: TextureFormat,
+) -> Image {
+    let expected = size.volume() * format.pixel_size_bytes()
+    assert(data.len() == expected)
+    Image {
+        data: .Some(move data)
+        texture_descriptor: TextureDescriptor {
+            label: .None
+            size
+            mip_level_count: 1
+            sample_count: 1
+            dimension
+            format
+            usage: TextureUsages.default()
+        }
+        sampler: ImageSampler.default()
+    }
+}
+
+/// Creates a new `Image` filled by repeating `pixel` bytes across all texels.
+pub fn Image.new_fill(
+    size: Extent3d,
+    dimension: TextureDimension,
+    pixel: [u8],
+    format: TextureFormat,
+) -> Image {
+    let pixel_size = format.pixel_size_bytes()
+    assert(pixel.len() == pixel_size)
+    let count = size.volume()
+    let data = Vec.with_capacity<u8>(count * pixel_size)
+    for _ in 0..count {
+        for b in 0..pixel_size {
+            data.push(pixel[b])
+        }
+    }
+    Image.new(size, dimension, move data, format)
+}
+
+/// Creates an uninitialized `Image` (`data: .None`) with the given descriptor parameters.
+pub fn Image.new_uninit(
+    size: Extent3d,
+    dimension: TextureDimension,
+    format: TextureFormat,
+) -> Image {
+    Image {
+        data: .None
+        texture_descriptor: TextureDescriptor {
+            label: .None
+            size
+            mip_level_count: 1
+            sample_count: 1
+            dimension
+            format
+            usage: TextureUsages.default()
+        }
+        sampler: ImageSampler.default()
+    }
+}
+
+/// Returns a 1x1 transparent `Rgba8UnormSrgb` image.
+pub fn Image.transparent() -> Image {
+    let px: Vec<u8> = [0, 0, 0, 0]
+    Image.new(Extent3d.new_2d(1, 1), .D2, move px, .Rgba8UnormSrgb)
+}
+
+/// Returns the default 1x1 opaque white `Rgba8UnormSrgb` image.
+pub fn Image.default() -> Image {
+    let px: Vec<u8> = [255, 255, 255, 255]
+    Image.new(Extent3d.new_2d(1, 1), .D2, move px, .Rgba8UnormSrgb)
+}
+
+/// Width of the image in pixels.
+pub fn Image.width(img: Image) -> u32 {
+    img.texture_descriptor.size.width
+}
+
+/// Height of the image in pixels.
+pub fn Image.height(img: Image) -> u32 {
+    img.texture_descriptor.size.height
+}
+
+/// Depth or array layer count of the image.
+pub fn Image.depth(img: Image) -> u32 {
+    img.texture_descriptor.size.depth_or_array_layers
+}
+
+/// 2D pixel dimensions `(width, height)`.
+pub fn Image.size(img: Image) -> vogelleiche_math.UVec2 {
+    vogelleiche_math.UVec2.new(img.width(), img.height())
+}
+
+/// 2D floating-point pixel dimensions `(width, height)`.
+pub fn Image.size_f32(img: Image) -> vogelleiche_math.Vec2 {
+    vogelleiche_math.Vec2.new(img.width().to_f32(), img.height().to_f32())
+}
+
+/// Aspect ratio of the image (`width / height`), failing if dimensions are zero.
+pub fn Image.aspect_ratio(
+    img: Image,
+) -> Result<vogelleiche_math.AspectRatio, vogelleiche_math.AspectRatioError> {
+    vogelleiche_math.AspectRatio.try_from_pixels(img.width(), img.height())
+}
+
+/// Returns the texture format of this image.
+pub fn Image.format(img: Image) -> TextureFormat {
+    img.texture_descriptor.format
+}
+
+/// Returns `true` if the image has backing CPU pixel data.
+pub fn Image.is_initialized(img: Image) -> bool {
+    img.data.is_some()
+}
+
+priv fn pixel_byte_offset(img: Image, x: u32, y: u32, z: u32) -> u64 fails { TextureAccessError } {
+    let w = img.width()
+    let h = img.height()
+    let d = img.depth()
+    if x >= w || y >= h || z >= d {
+        fail .OutOfBounds { x, y, z }
+    }
+    let pixel_size = img.texture_descriptor.format.pixel_size_bytes()
+    let idx = (z.to_u64() * h.to_u64() + y.to_u64()) * w.to_u64() + x.to_u64()
+    idx * pixel_size
+}
+
+/// Returns the raw bytes for the pixel at `(x, y, z)`, or `.None` if out of bounds or uninitialized.
+pub fn Image.pixel_bytes_3d(img: Image, x: u32, y: u32, z: u32) -> Option<Vec<u8>> {
+    let .Some(buf) = img.data else {
+        return .None
+    }
+    let offset = pixel_byte_offset(img, x, y, z) catch {
+        TextureAccessError.OutOfBounds { .. } => return .None
+        TextureAccessError.UnsupportedTextureFormat(_) => return .None
+        TextureAccessError.Uninitialized => return .None
+    }
+    let pixel_size = img.texture_descriptor.format.pixel_size_bytes()
+    if offset + pixel_size > buf.len() {
+        return .None
+    }
+    .Some(buf.slice(offset, offset + pixel_size))
+}
+
+/// Returns the raw bytes for the 2D pixel at `(x, y)`, or `.None` if out of bounds or uninitialized.
+pub fn Image.pixel_bytes(img: Image, x: u32, y: u32) -> Option<Vec<u8>> {
+    img.pixel_bytes_3d(x, y, 0)
+}
+
+priv fn decode_color_at_offset(
+    buf: [u8],
+    offset: u64,
+    format: TextureFormat,
+) -> vogelleiche_color.Color fails { TextureAccessError } {
+    match format {
+        .R8Unorm => {
+            let r = buf[offset].to_f32() / 255.0
+            vogelleiche_color.Color.linear_rgba(r, 0.0, 0.0, 1.0)
+        }
+        .Rg8Unorm => {
+            let r = buf[offset].to_f32() / 255.0
+            let g = buf[offset + 1].to_f32() / 255.0
+            vogelleiche_color.Color.linear_rgba(r, g, 0.0, 1.0)
+        }
+        .Rgba8Unorm => {
+            let r = buf[offset].to_f32() / 255.0
+            let g = buf[offset + 1].to_f32() / 255.0
+            let b = buf[offset + 2].to_f32() / 255.0
+            let a = buf[offset + 3].to_f32() / 255.0
+            vogelleiche_color.Color.linear_rgba(r, g, b, a)
+        }
+        .Rgba8UnormSrgb => {
+            vogelleiche_color.Color.srgba_u8(
+                buf[offset]
+                buf[offset + 1]
+                buf[offset + 2]
+                buf[offset + 3]
+            )
+        }
+        .Bgra8Unorm => {
+            let b = buf[offset].to_f32() / 255.0
+            let g = buf[offset + 1].to_f32() / 255.0
+            let r = buf[offset + 2].to_f32() / 255.0
+            let a = buf[offset + 3].to_f32() / 255.0
+            vogelleiche_color.Color.linear_rgba(r, g, b, a)
+        }
+        .Bgra8UnormSrgb => {
+            vogelleiche_color.Color.srgba_u8(
+                buf[offset + 2]
+                buf[offset + 1]
+                buf[offset]
+                buf[offset + 3]
+            )
+        }
+        .Rgba16Float => {
+            let r = std.f16.from_bits(std.bytes.load_u16_le(buf, offset)).to_f32()
+            let g = std.f16.from_bits(std.bytes.load_u16_le(buf, offset + 2)).to_f32()
+            let b = std.f16.from_bits(std.bytes.load_u16_le(buf, offset + 4)).to_f32()
+            let a = std.f16.from_bits(std.bytes.load_u16_le(buf, offset + 6)).to_f32()
+            vogelleiche_color.Color.linear_rgba(r, g, b, a)
+        }
+        .Rgba32Float => {
+            let r = std.f32.from_bits(std.bytes.load_u32_le(buf, offset))
+            let g = std.f32.from_bits(std.bytes.load_u32_le(buf, offset + 4))
+            let b = std.f32.from_bits(std.bytes.load_u32_le(buf, offset + 8))
+            let a = std.f32.from_bits(std.bytes.load_u32_le(buf, offset + 12))
+            vogelleiche_color.Color.linear_rgba(r, g, b, a)
+        }
+        .Depth32Float => {
+            let d = std.f32.from_bits(std.bytes.load_u32_le(buf, offset))
+            vogelleiche_color.Color.linear_rgba(d, 0.0, 0.0, 1.0)
+        }
+        .Depth24PlusStencil8 => fail .UnsupportedTextureFormat(format)
+    }
+}
+
+priv fn encode_color_at_offset(
+    mut buf: Vec<u8>,
+    offset: u64,
+    format: TextureFormat,
+    color: vogelleiche_color.Color,
+) fails { TextureAccessError } {
+    match format {
+        .R8Unorm => {
+            let lin = color.to_linear()
+            buf[offset] = clamp_u8(lin.red)
+        }
+        .Rg8Unorm => {
+            let lin = color.to_linear()
+            buf[offset] = clamp_u8(lin.red)
+            buf[offset + 1] = clamp_u8(lin.green)
+        }
+        .Rgba8Unorm => {
+            let lin = color.to_linear()
+            buf[offset] = clamp_u8(lin.red)
+            buf[offset + 1] = clamp_u8(lin.green)
+            buf[offset + 2] = clamp_u8(lin.blue)
+            buf[offset + 3] = clamp_u8(lin.alpha)
+        }
+        .Rgba8UnormSrgb => {
+            let srgb = color.to_srgba().to_u8_array()
+            buf[offset] = srgb[0]
+            buf[offset + 1] = srgb[1]
+            buf[offset + 2] = srgb[2]
+            buf[offset + 3] = srgb[3]
+        }
+        .Bgra8Unorm => {
+            let lin = color.to_linear()
+            buf[offset] = clamp_u8(lin.blue)
+            buf[offset + 1] = clamp_u8(lin.green)
+            buf[offset + 2] = clamp_u8(lin.red)
+            buf[offset + 3] = clamp_u8(lin.alpha)
+        }
+        .Bgra8UnormSrgb => {
+            let srgb = color.to_srgba().to_u8_array()
+            buf[offset] = srgb[2]
+            buf[offset + 1] = srgb[1]
+            buf[offset + 2] = srgb[0]
+            buf[offset + 3] = srgb[3]
+        }
+        .Rgba16Float => {
+            let lin = color.to_linear()
+            write_u16_le(mut buf, offset, std.f16.to_bits(lin.red.to_f16()))
+            write_u16_le(mut buf, offset + 2, std.f16.to_bits(lin.green.to_f16()))
+            write_u16_le(mut buf, offset + 4, std.f16.to_bits(lin.blue.to_f16()))
+            write_u16_le(mut buf, offset + 6, std.f16.to_bits(lin.alpha.to_f16()))
+        }
+        .Rgba32Float => {
+            let lin = color.to_linear()
+            write_u32_le(mut buf, offset, std.f32.to_bits(lin.red))
+            write_u32_le(mut buf, offset + 4, std.f32.to_bits(lin.green))
+            write_u32_le(mut buf, offset + 8, std.f32.to_bits(lin.blue))
+            write_u32_le(mut buf, offset + 12, std.f32.to_bits(lin.alpha))
+        }
+        .Depth32Float => {
+            let lin = color.to_linear()
+            write_u32_le(mut buf, offset, std.f32.to_bits(lin.red))
+        }
+        .Depth24PlusStencil8 => fail .UnsupportedTextureFormat(format)
+    }
+}
+
+/// Reads the pixel color at `(x, y, z)`.
+pub fn Image.get_color_at_3d(
+    img: Image,
+    x: u32,
+    y: u32,
+    z: u32,
+) -> vogelleiche_color.Color fails { TextureAccessError } {
+    let .Some(buf) = img.data else {
+        fail .Uninitialized
+    }
+    let offset = pixel_byte_offset(img, x, y, z)?
+    decode_color_at_offset(buf, offset, img.texture_descriptor.format)?
+}
+
+/// Reads the 2D pixel color at `(x, y)`.
+pub fn Image.get_color_at(
+    img: Image,
+    x: u32,
+    y: u32,
+) -> vogelleiche_color.Color fails { TextureAccessError } {
+    img.get_color_at_3d(x, y, 0)?
+}
+
+/// Writes `color` to the pixel at `(x, y, z)`.
+pub fn Image.set_color_at_3d(
+    mut img: Image,
+    x: u32,
+    y: u32,
+    z: u32,
+    color: vogelleiche_color.Color,
+) fails { TextureAccessError } {
+    let offset = pixel_byte_offset(img, x, y, z)?
+    let format = img.texture_descriptor.format
+    let .Some(buf) = std.mem.replace(mut img.data, .None) else {
+        fail .Uninitialized
+    }
+    let res = try encode_color_at_offset(mut buf, offset, format, color)
+    img.data = .Some(move buf)
+    res?
+}
+
+/// Writes `color` to the 2D pixel at `(x, y)`.
+pub fn Image.set_color_at(
+    mut img: Image,
+    x: u32,
+    y: u32,
+    color: vogelleiche_color.Color,
+) fails { TextureAccessError } {
+    img.set_color_at_3d(x, y, 0, color)?
+}
+
+/// Converts this image into a new `Image` with `new_format`, returning `.None` if
+/// uninitialized or if either format does not support color conversion.
+pub fn Image.convert(img: Image, new_format: TextureFormat) -> Option<Image> {
+    if img.texture_descriptor.format == new_format {
+        return .Some(img.clone())
+    }
+    let .Some(src_buf) = img.data else {
+        return .None
+    }
+    let src_fmt = img.texture_descriptor.format
+    let src_bpp = src_fmt.pixel_size_bytes()
+    let dst_bpp = new_format.pixel_size_bytes()
+    let count = img.texture_descriptor.size.volume()
+    let dst_buf = Vec.filled<u8>(count * dst_bpp, 0)
+    for i in 0..count {
+        let color = decode_color_at_offset(src_buf, i * src_bpp, src_fmt) catch {
+            TextureAccessError.OutOfBounds { .. } => return .None
+            TextureAccessError.UnsupportedTextureFormat(_) => return .None
+            TextureAccessError.Uninitialized => return .None
+        }
+        encode_color_at_offset(mut dst_buf, i * dst_bpp, new_format, color) catch {
+            TextureAccessError.OutOfBounds { .. } => return .None
+            TextureAccessError.UnsupportedTextureFormat(_) => return .None
+            TextureAccessError.Uninitialized => return .None
+        }
+    }
+    let desc = img.texture_descriptor.clone()
+    let new_desc = TextureDescriptor { format: new_format, ..desc }
+    .Some(Image {
+        data: .Some(move dst_buf)
+        texture_descriptor: new_desc
+        sampler: img.sampler.clone()
+    })
+}
+
+/// Resizes the image to `size`, replacing the backing buffer with zero-initialized bytes.
+pub fn Image.resize(mut img: Image, size: Extent3d) {
+    img.texture_descriptor.size = size
+    let total_bytes = size.volume() * img.texture_descriptor.format.pixel_size_bytes()
+    img.data = .Some(Vec.filled<u8>(total_bytes, 0))
+}
+
+/// Reinterprets the existing pixel buffer under a new `Extent3d` with identical byte length.
+pub fn Image.reinterpret_size(mut img: Image, new_size: Extent3d) fails { ImageError } {
+    let expected = new_size.volume() * img.texture_descriptor.format.pixel_size_bytes()
+    let .Some(buf) = img.data else {
+        fail .Access(.Uninitialized)
+    }
+    if buf.len() != expected {
+        fail .InvalidDataLength { expected, actual: buf.len() }
+    }
+    img.texture_descriptor.size = new_size
+}
+
+/// Copies a rectangular region `src_rect` from `src` into `dst` at `dst_offset`.
+pub fn Image.blit_rect(
+    mut dst: Image,
+    src: Image,
+    src_rect: vogelleiche_math.URect,
+    dst_offset: vogelleiche_math.UVec2,
+) fails { ImageError } {
+    if src.texture_descriptor.format != dst.texture_descriptor.format {
+        fail .IncompatibleFormats {
+            src: src.texture_descriptor.format
+            dst: dst.texture_descriptor.format
+        }
+    }
+    if src_rect.max.x > src.width() || src_rect.max.y > src.height() {
+        fail .Access(.OutOfBounds { x: src_rect.max.x, y: src_rect.max.y, z: 0 })
+    }
+    let rect_w = src_rect.width()
+    let rect_h = src_rect.height()
+    if dst_offset.x + rect_w > dst.width() || dst_offset.y + rect_h > dst.height() {
+        fail .Access(.OutOfBounds {
+            x: dst_offset.x + rect_w
+            y: dst_offset.y + rect_h
+            z: 0
+        })
+    }
+    let .Some(src_buf) = src.data else {
+        fail .Access(.Uninitialized)
+    }
+    let dst_w = dst.width().to_u64()
+    let src_w = src.width().to_u64()
+    let bpp = dst.texture_descriptor.format.pixel_size_bytes()
+    let row_bytes = rect_w.to_u64() * bpp
+    let .Some(dst_buf) = std.mem.replace(mut dst.data, .None) else {
+        fail .Access(.Uninitialized)
+    }
+    for row in 0..rect_h.to_u64() {
+        let src_start = ((src_rect.min.y.to_u64() + row) * src_w + src_rect.min.x.to_u64()) * bpp
+        let dst_start = ((dst_offset.y.to_u64() + row) * dst_w + dst_offset.x.to_u64()) * bpp
+        for b in 0..row_bytes {
+            dst_buf[dst_start + b] = src_buf[src_start + b]
+        }
+    }
+    dst.data = .Some(move dst_buf)
+}
+
+/// Flips the image vertically in-place across all layers.
+pub fn Image.flip_vertical(mut img: Image) fails { TextureAccessError } {
+    let w = img.width().to_u64()
+    let h = img.height().to_u64()
+    let d = img.depth().to_u64()
+    let bpp = img.texture_descriptor.format.pixel_size_bytes()
+    let row_bytes = w * bpp
+    let layer_bytes = row_bytes * h
+    let .Some(buf) = std.mem.replace(mut img.data, .None) else {
+        fail .Uninitialized
+    }
+    let half_h = h / 2
+    for z in 0..d {
+        let layer_base = z * layer_bytes
+        for y in 0..half_h {
+            let top = layer_base + y * row_bytes
+            let bot = layer_base + (h - 1 - y) * row_bytes
+            for b in 0..row_bytes {
+                let tmp = buf[top + b]
+                buf[top + b] = buf[bot + b]
+                buf[bot + b] = tmp
+            }
+        }
+    }
+    img.data = .Some(move buf)
+}
+
+/// Generates the next 2D mip level by 2x2 box-filter downsampling in linear color space.
+pub fn Image.generate_mip_level(img: Image) -> Image fails { ImageError } {
+    let src_w = img.width()
+    let src_h = img.height()
+    if src_w == 0 || src_h == 0 {
+        fail .InvalidDimensions
+    }
+    let .Some(src_buf) = img.data else {
+        fail .Access(.Uninitialized)
+    }
+    let dst_w = if src_w > 1 { src_w / 2 } else { 1 }
+    let dst_h = if src_h > 1 { src_h / 2 } else { 1 }
+    let format = img.texture_descriptor.format
+    let bpp = format.pixel_size_bytes()
+    let dst_buf = Vec.filled<u8>(dst_w.to_u64() * dst_h.to_u64() * bpp, 0)
+
+    for dy in 0..dst_h {
+        let sy0 = dy * 2
+        let sy1 = if sy0 + 1 < src_h { sy0 + 1 } else { sy0 }
+        for dx in 0..dst_w {
+            let sx0 = dx * 2
+            let sx1 = if sx0 + 1 < src_w { sx0 + 1 } else { sx0 }
+
+            let o00 = (sy0.to_u64() * src_w.to_u64() + sx0.to_u64()) * bpp
+            let o10 = (sy0.to_u64() * src_w.to_u64() + sx1.to_u64()) * bpp
+            let o01 = (sy1.to_u64() * src_w.to_u64() + sx0.to_u64()) * bpp
+            let o11 = (sy1.to_u64() * src_w.to_u64() + sx1.to_u64()) * bpp
+
+            let c00 = decode_color_at_offset(src_buf, o00, format) catch { e => fail .Access(e) }
+            let c10 = decode_color_at_offset(src_buf, o10, format) catch { e => fail .Access(e) }
+            let c01 = decode_color_at_offset(src_buf, o01, format) catch { e => fail .Access(e) }
+            let c11 = decode_color_at_offset(src_buf, o11, format) catch { e => fail .Access(e) }
+
+            let l00 = c00.to_linear()
+            let l10 = c10.to_linear()
+            let l01 = c01.to_linear()
+            let l11 = c11.to_linear()
+
+            let avg = vogelleiche_color.Color.linear_rgba(
+                (l00.red + l10.red + l01.red + l11.red) * 0.25
+                (l00.green + l10.green + l01.green + l11.green) * 0.25
+                (l00.blue + l10.blue + l01.blue + l11.blue) * 0.25
+                (l00.alpha + l10.alpha + l01.alpha + l11.alpha) * 0.25
+            )
+            let dst_off = (dy.to_u64() * dst_w.to_u64() + dx.to_u64()) * bpp
+            encode_color_at_offset(mut dst_buf, dst_off, format, avg) catch { e => fail .Access(e) }
+        }
+    }
+
+    Image.new(Extent3d.new_2d(dst_w, dst_h), .D2, move dst_buf, format)
+}
