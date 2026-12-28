@@ -1,0 +1,543 @@
+namespace vogelleiche_text
+
+/// Horizontal advance and raster box metrics for a single shaped glyph.
+@derive(Copy, Eq)
+pub struct GlyphMetrics {
+    pub advance: f32
+    pub width: f32
+    pub height: f32
+    pub bearing_y: f32
+}
+
+/// Computes deterministic proportional glyph metrics for a Unicode scalar value.
+pub fn measure_char_metrics(codepoint: u32, font_size: f32, weight: FontWeight) -> GlyphMetrics {
+    let bold_scale: f32 = if weight.is_bold() { 1.06 } else { 1.0 }
+    if codepoint == 0x09 {
+        // Tab: 4x space advance, invisible box.
+        return GlyphMetrics {
+            advance: font_size * 1.2
+            width: 0.0
+            height: 0.0
+            bearing_y: 0.0
+        }
+    }
+    if codepoint == 0x20 {
+        // ASCII space: advance only, invisible box.
+        return GlyphMetrics {
+            advance: font_size * 0.3
+            width: 0.0
+            height: 0.0
+            bearing_y: 0.0
+        }
+    }
+    let width_ratio: f32 = if codepoint == 0x69
+        || codepoint == 0x6C
+        || codepoint == 0x49
+        || codepoint == 0x21
+        || codepoint == 0x2E
+        || codepoint == 0x2C
+        || codepoint == 0x3A
+        || codepoint == 0x3B
+        || codepoint == 0x27
+        || codepoint == 0x7C
+    {
+        // Narrow punctuation and thin glyphs: i, l, I, !, ., ,, :, ;, ', |
+        0.35
+    } else if codepoint == 0x6D || codepoint == 0x77 || codepoint == 0x4D || codepoint == 0x57 {
+        // Wide glyphs: m, w, M, W
+        0.82
+    } else if codepoint >= 0x4E00 && codepoint <= 0x9FFF {
+        // CJK unified ideographs: full em square
+        1.0
+    } else {
+        // Standard Latin / symbol glyph
+        0.6
+    }
+    let advance = font_size * width_ratio * bold_scale
+    let glyph_w = std.f32.max(1.0, advance * 0.85)
+    let glyph_h = std.f32.max(1.0, font_size * 0.8)
+    GlyphMetrics {
+        advance
+        width: glyph_w
+        height: glyph_h
+        bearing_y: font_size * 0.1
+    }
+}
+
+priv fn is_break_whitespace(cp: u32) -> bool {
+    cp == 0x20 || cp == 0x09
+}
+
+@derive(Copy)
+priv struct ShapedChar {
+    priv codepoint: u32
+    priv span_index: u64
+    priv byte_index: u64
+    priv byte_length: u64
+    priv font_id: u64
+    priv font_size: f32
+    priv line_height: f32
+    priv font_smoothing: FontSmoothing
+    priv metrics: GlyphMetrics
+    priv is_newline: bool
+    priv is_space: bool
+}
+
+@derive(Copy)
+priv struct WrappedLine {
+    priv start: u64
+    priv end: u64
+    priv width: f32
+    priv height: f32
+    priv hard_break: bool
+}
+
+priv fn flatten_buffer_chars(buffer: TextBuffer, scale_factor: f32) -> Vec<ShapedChar> {
+    let chars: Vec<ShapedChar> = []
+    let global_byte: u64 = 0
+    let span_count = buffer.spans.len()
+    for span_idx in 0..span_count {
+        let s = buffer.spans[span_idx].text
+        let scaled_size = buffer.spans[span_idx].font.font_size * scale_factor
+        let scaled_lh = buffer.spans[span_idx].font.resolved_line_height() * scale_factor
+        let font_id = buffer.spans[span_idx].font.font_id
+        let font_weight = buffer.spans[span_idx].font.weight
+        let font_smoothing = buffer.spans[span_idx].font.font_smoothing
+        let slen = s.len()
+        let pos: u64 = 0
+        while pos < slen {
+            let dec = std.text.decode_char(s, pos)
+            let cp: u32 = dec.c
+            let clen = dec.len
+            if cp == 0x0D {
+                // Skip \r in \r\n sequences.
+                pos += clen
+                global_byte += clen
+                continue
+            }
+            let is_nl = cp == 0x0A
+            let is_sp = is_break_whitespace(cp)
+            let m = if is_nl {
+                GlyphMetrics { advance: 0.0, width: 0.0, height: 0.0, bearing_y: 0.0 }
+            } else {
+                measure_char_metrics(cp, scaled_size, font_weight)
+            }
+            chars.push(ShapedChar {
+                codepoint: cp
+                span_index: span_idx
+                byte_index: global_byte
+                byte_length: clen
+                font_id
+                font_size: scaled_size
+                line_height: scaled_lh
+                font_smoothing
+                metrics: m
+                is_newline: is_nl
+                is_space: is_sp
+            })
+            pos += clen
+            global_byte += clen
+        }
+    }
+    move chars
+}
+
+priv fn compute_line_width(chars: [ShapedChar], start: u64, end: u64) -> f32 {
+    // Exclude trailing whitespace from line width for alignment/measurement consistency.
+    let trimmed_end = end
+    while trimmed_end > start && chars[trimmed_end - 1].is_space {
+        trimmed_end -= 1
+    }
+    let w: f32 = 0.0
+    for i in start..trimmed_end {
+        w += chars[i].metrics.advance
+    }
+    w
+}
+
+priv fn compute_line_height(chars: [ShapedChar], start: u64, end: u64, fallback_lh: f32) -> f32 {
+    if start >= end {
+        return fallback_lh
+    }
+    let h: f32 = 0.0
+    for i in start..end {
+        if chars[i].line_height > h {
+            h = chars[i].line_height
+        }
+    }
+    if h <= 0.0 { fallback_lh } else { h }
+}
+
+priv fn wrap_chars(
+    chars: [ShapedChar],
+    linebreak: LineBreak,
+    max_width: Option<f32>,
+    fallback_lh: f32,
+) -> Vec<WrappedLine> {
+    let lines: Vec<WrappedLine> = []
+    let n = chars.len()
+    if n == 0 {
+        return move lines
+    }
+
+    let eff_max_w: Option<f32> = match linebreak {
+        .NoWrap => .None
+        _ => max_width
+    }
+
+    let line_start: u64 = 0
+    let cur_width: f32 = 0.0
+    let i: u64 = 0
+
+    while i < n {
+        let ch = chars[i]
+        if ch.is_newline {
+            let lh = compute_line_height(chars, line_start, i, ch.line_height)
+            let lw = compute_line_width(chars, line_start, i)
+            lines.push(WrappedLine {
+                start: line_start
+                end: i
+                width: lw
+                height: lh
+                hard_break: true
+            })
+            i += 1
+            line_start = i
+            cur_width = 0.0
+            continue
+        }
+
+        let next_width = cur_width + ch.metrics.advance
+        let overflows = match eff_max_w {
+            .Some(limit) => !ch.is_space && next_width > limit && i > line_start
+            .None => false
+        }
+
+        if !overflows {
+            cur_width = next_width
+            i += 1
+            continue
+        }
+
+        match linebreak {
+            .AnyCharacter => {
+                let lw = compute_line_width(chars, line_start, i)
+                let lh = compute_line_height(chars, line_start, i, fallback_lh)
+                lines.push(WrappedLine {
+                    start: line_start
+                    end: i
+                    width: lw
+                    height: lh
+                    hard_break: false
+                })
+                line_start = i
+                cur_width = 0.0
+            }
+            .WordBoundary | .WordOrCharacter => {
+                // Search backwards for the last whitespace on this line.
+                let found_space = false
+                let space_idx: u64 = line_start
+                let scan = i
+                while scan > line_start {
+                    scan -= 1
+                    if chars[scan].is_space {
+                        found_space = true
+                        space_idx = scan
+                        break
+                    }
+                }
+                if found_space {
+                    // Break right after the whitespace (trimming trailing spaces from the ended line).
+                    let lw = compute_line_width(chars, line_start, space_idx)
+                    let lh = compute_line_height(chars, line_start, space_idx + 1, fallback_lh)
+                    lines.push(WrappedLine {
+                        start: line_start
+                        end: space_idx
+                        width: lw
+                        height: lh
+                        hard_break: false
+                    })
+                    // Skip spaces at the start of the wrapped line.
+                    let next_start = space_idx + 1
+                    while next_start < n && chars[next_start].is_space {
+                        next_start += 1
+                    }
+                    line_start = next_start
+                    i = next_start
+                    cur_width = 0.0
+                } else {
+                    match linebreak {
+                        .WordOrCharacter => {
+                            let lw = compute_line_width(chars, line_start, i)
+                            let lh = compute_line_height(chars, line_start, i, fallback_lh)
+                            lines.push(WrappedLine {
+                                start: line_start
+                                end: i
+                                width: lw
+                                height: lh
+                                hard_break: false
+                            })
+                            line_start = i
+                            cur_width = 0.0
+                        }
+                        _ => {
+                            // WordBoundary keeps an unbreakable word intact until the next space or newline.
+                            cur_width = next_width
+                            i += 1
+                        }
+                    }
+                }
+            }
+            .NoWrap => {
+                cur_width = next_width
+                i += 1
+            }
+        }
+    }
+
+    // Emit final line (including trailing empty line after a final '\n').
+    if line_start < n || (n > 0 && chars[n - 1].is_newline) {
+        let lw = compute_line_width(chars, line_start, n)
+        let lh = compute_line_height(chars, line_start, n, fallback_lh)
+        lines.push(WrappedLine {
+            start: line_start
+            end: n
+            width: lw
+            height: lh
+            hard_break: true
+        })
+    }
+
+    move lines
+}
+
+/// Pure-Blood multi-line text layout, measurement, and glyph placement pipeline.
+@derive(Copy, Eq)
+pub struct TextPipeline {
+    pub default_line_height: f32
+}
+
+/// Creates a new `TextPipeline` with default 24px fallback line height.
+pub fn TextPipeline.new() -> TextPipeline {
+    TextPipeline {
+        default_line_height: 24.0
+    }
+}
+
+/// Measures the bounding size `(width, height)` of `buffer` in physical pixels at `scale_factor` without rasterizing glyphs.
+pub fn TextPipeline.measure(
+    pipeline: TextPipeline,
+    buffer: TextBuffer,
+    scale_factor: f32,
+) -> vogelleiche_math.Vec2 fails { TextError } {
+    if scale_factor <= 0.0 || !std.f32.is_finite(scale_factor) {
+        fail .DegenerateScaleFactor
+    }
+    let chars = flatten_buffer_chars(buffer, scale_factor)
+    if chars.is_empty() {
+        return vogelleiche_math.Vec2.zero()
+    }
+    let scaled_max_w: Option<f32> = match buffer.bounds.width {
+        .Some(w) => .Some(w * scale_factor)
+        .None => .None
+    }
+    let scaled_max_h: Option<f32> = match buffer.bounds.height {
+        .Some(h) => .Some(h * scale_factor)
+        .None => .None
+    }
+    let fallback_lh = if !buffer.spans.is_empty() {
+        buffer.spans[0].font.resolved_line_height() * scale_factor
+    } else {
+        pipeline.default_line_height * scale_factor
+    }
+    let lines = wrap_chars(chars.view_of(), buffer.layout.linebreak, scaled_max_w, fallback_lh)
+
+    let max_line_w: f32 = 0.0
+    let total_h: f32 = 0.0
+    let line_count = lines.len()
+    for li in 0..line_count {
+        let line = lines[li]
+        if scaled_max_h is .Some(h_limit) {
+            if total_h + line.height > h_limit && li > 0 {
+                break
+            }
+        }
+        if line.width > max_line_w {
+            max_line_w = line.width
+        }
+        total_h += line.height
+    }
+    vogelleiche_math.Vec2.new(max_line_w, total_h)
+}
+
+/// Performs multi-line layout, word wrapping, justification, glyph atlas rasterization/caching, and `PositionedGlyph` generation.
+pub fn TextPipeline.layout_text(
+    pipeline: TextPipeline,
+    buffer: TextBuffer,
+    mut atlases: FontAtlasSet,
+    scale_factor: f32,
+) -> TextLayoutInfo fails { TextError } {
+    if scale_factor <= 0.0 || !std.f32.is_finite(scale_factor) {
+        fail .DegenerateScaleFactor
+    }
+    let chars = flatten_buffer_chars(buffer, scale_factor)
+    if chars.is_empty() {
+        return TextLayoutInfo {
+            glyphs: []
+            section_rects: []
+            size: vogelleiche_math.Vec2.zero()
+            scale_factor
+        }
+    }
+
+    let scaled_max_w: Option<f32> = match buffer.bounds.width {
+        .Some(w) => .Some(w * scale_factor)
+        .None => .None
+    }
+    let scaled_max_h: Option<f32> = match buffer.bounds.height {
+        .Some(h) => .Some(h * scale_factor)
+        .None => .None
+    }
+    let fallback_lh = if !buffer.spans.is_empty() {
+        buffer.spans[0].font.resolved_line_height() * scale_factor
+    } else {
+        pipeline.default_line_height * scale_factor
+    }
+    let lines = wrap_chars(chars.view_of(), buffer.layout.linebreak, scaled_max_w, fallback_lh)
+
+    // Determine effective block width for justification alignment.
+    let measured_max_w: f32 = 0.0
+    let line_count = lines.len()
+    for li in 0..line_count {
+        if lines[li].width > measured_max_w {
+            measured_max_w = lines[li].width
+        }
+    }
+    let align_width = match scaled_max_w {
+        .Some(bw) => if bw > measured_max_w { bw } else { measured_max_w }
+        .None => measured_max_w
+    }
+
+    let glyphs: Vec<PositionedGlyph> = []
+    let section_rects: Vec<SectionRect> = []
+    let y_cursor: f32 = 0.0
+    let actual_max_w: f32 = 0.0
+
+    for li in 0..line_count {
+        let line = lines[li]
+        if scaled_max_h is .Some(h_limit) {
+            if y_cursor + line.height > h_limit && li > 0 {
+                break
+            }
+        }
+        if line.width > actual_max_w {
+            actual_max_w = line.width
+        }
+
+        // Trim trailing whitespace from rendering on this line.
+        let render_end = line.end
+        while render_end > line.start && chars[render_end - 1].is_space {
+            render_end -= 1
+        }
+
+        let extra_space = std.f32.max(0.0, align_width - line.width)
+        let x_start: f32 = match buffer.layout.justify {
+            .Left => 0.0
+            .Center => extra_space * 0.5
+            .Right => extra_space
+            .Justified => 0.0
+        }
+
+        // Count inter-word space gaps for Justified alignment on non-final wrapped lines.
+        let space_gaps: u64 = 0
+        if buffer.layout.justify == .Justified && !line.hard_break {
+            for ci in line.start..render_end {
+                if chars[ci].is_space {
+                    space_gaps += 1
+                }
+            }
+        }
+        let extra_per_space: f32 = if space_gaps > 0 {
+            extra_space / space_gaps.to_f32()
+        } else {
+            0.0
+        }
+
+        let x_cursor = x_start
+        let run_active = false
+        let run_span: u64 = 0
+        let run_min_x: f32 = 0.0
+
+        for ci in line.start..render_end {
+            let ch = chars[ci]
+            if !run_active {
+                run_active = true
+                run_span = ch.span_index
+                run_min_x = x_cursor
+            } else if ch.span_index != run_span {
+                section_rects.push(SectionRect {
+                    span_index: run_span
+                    rect: vogelleiche_math.Rect.new(
+                        run_min_x
+                        y_cursor
+                        x_cursor
+                        y_cursor + line.height
+                    )
+                })
+                run_span = ch.span_index
+                run_min_x = x_cursor
+            }
+
+            if !ch.is_space && ch.metrics.width > 0.0 && ch.metrics.height > 0.0 {
+                let font_key = FontAtlasKey.new(ch.font_id, ch.font_size, ch.font_smoothing)
+                let cache_key = GlyphCacheKey.new(ch.font_id, ch.codepoint, ch.font_size)
+                let gw = std.f32.ceil(ch.metrics.width).to_u32()
+                let gh = std.f32.ceil(ch.metrics.height).to_u32()
+                let atlas_info = atlases.rasterize_and_cache_glyph(
+                    font_key
+                    cache_key
+                    gw
+                    gh
+                    vogelleiche_math.Vec2.new(0.0, ch.metrics.bearing_y)
+                )?
+                let gx = x_cursor + ch.metrics.width * 0.5
+                let gy = y_cursor + ch.metrics.bearing_y + ch.metrics.height * 0.5
+                glyphs.push(PositionedGlyph {
+                    position: vogelleiche_math.Vec2.new(gx, gy)
+                    size: vogelleiche_math.Vec2.new(ch.metrics.width, ch.metrics.height)
+                    atlas_info: move atlas_info
+                    span_index: ch.span_index
+                    line_index: li
+                    byte_index: ch.byte_index
+                    byte_length: ch.byte_length
+                })
+            }
+
+            x_cursor += ch.metrics.advance
+            if ch.is_space && extra_per_space > 0.0 {
+                x_cursor += extra_per_space
+            }
+        }
+
+        if run_active && x_cursor > run_min_x {
+            section_rects.push(SectionRect {
+                span_index: run_span
+                rect: vogelleiche_math.Rect.new(
+                    run_min_x
+                    y_cursor
+                    x_cursor
+                    y_cursor + line.height
+                )
+            })
+        }
+
+        y_cursor += line.height
+    }
+
+    TextLayoutInfo {
+        glyphs: move glyphs
+        section_rects: move section_rects
+        size: vogelleiche_math.Vec2.new(actual_max_w, y_cursor)
+        scale_factor
+    }
+}
