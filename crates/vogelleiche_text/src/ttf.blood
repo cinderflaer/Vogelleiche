@@ -1,0 +1,1049 @@
+namespace vogelleiche_text
+
+/// Errors produced while parsing TrueType (`.ttf`) SFNT binaries or extracting glyph outlines.
+@derive(Copy, Eq, Hash)
+pub enum TtfError {
+    InvalidSignature
+    TruncatedData
+    MissingTable
+    UnsupportedFormat
+    InvalidGlyphId
+    InvalidContour
+    InvalidMetrics
+}
+
+/// Per-glyph horizontal metrics parsed from the TrueType `hmtx` table (in font design units).
+@derive(Copy, Eq, Hash)
+pub struct TtfHMetric {
+    pub advance_width: u16
+    pub left_side_bearing: i16
+}
+
+/// Single control point in a TrueType glyph contour (in font design units).
+@derive(Copy, Eq, Hash)
+pub struct OutlinePoint {
+    pub x: i16
+    pub y: i16
+    pub on_curve: bool
+}
+
+/// Closed contour of on-curve and off-curve quadratic Bezier control points.
+@derive(Eq)
+pub struct GlyphContour {
+    pub points: Vec<OutlinePoint>
+}
+
+/// Decoded `glyf` outline for a single glyph (bounding box in font units + closed contours).
+@derive(Eq)
+pub struct GlyphOutline {
+    pub x_min: i16
+    pub y_min: i16
+    pub x_max: i16
+    pub y_max: i16
+    pub contours: Vec<GlyphContour>
+}
+
+/// Rasterized anti-aliased grayscale alpha bitmap (`0..255`, row 0 = top) for a glyph.
+@derive(Eq)
+pub struct RasterizedGlyph {
+    pub glyph_id: u16
+    pub width: u32
+    pub height: u32
+    pub bearing_x: i32
+    pub bearing_y: i32
+    pub advance_width: f32
+    pub alpha: Vec<u8>
+}
+
+/// Converts a `RasterizedGlyph` alpha mask into an RGBA8 (`Rgba8UnormSrgb`) white-tinted `Image`
+/// suitable for blitting into a `FontAtlas`. Empty glyphs (`width == 0 || height == 0`) produce
+/// a 1x1 transparent image.
+pub fn RasterizedGlyph.to_rgba_image(glyph: RasterizedGlyph) -> vogelleiche_image.Image {
+    if glyph.width == 0 || glyph.height == 0 {
+        return vogelleiche_image.Image.transparent()
+    }
+    let count = glyph.width.to_u64() * glyph.height.to_u64()
+    let rgba = Vec.with_capacity<u8>(count * 4)
+    for i in 0..count {
+        rgba.push(255)
+        rgba.push(255)
+        rgba.push(255)
+        rgba.push(glyph.alpha[i])
+    }
+    vogelleiche_image.Image.new(
+        vogelleiche_image.Extent3d.new_2d(glyph.width, glyph.height)
+        .D2
+        move rgba
+        .Rgba8UnormSrgb
+    )
+}
+
+@derive(Copy, Eq)
+priv struct CmapFormat4Segment {
+    priv start_code: u16
+    priv end_code: u16
+    priv id_delta: i16
+    priv id_range_offset: u16
+}
+
+@derive(Eq)
+priv struct CmapFormat4 {
+    priv segments: Vec<CmapFormat4Segment>
+    priv glyph_id_array: Vec<u16>
+}
+
+@derive(Copy, Eq)
+priv struct CmapFormat12Group {
+    priv start_char_code: u32
+    priv end_char_code: u32
+    priv start_glyph_id: u32
+}
+
+@derive(Eq)
+priv struct CmapFormat12 {
+    priv groups: Vec<CmapFormat12Group>
+}
+
+/// Parsed TrueType (`.ttf`) SFNT font face supporting `head`, `maxp`, `hhea`, `hmtx`,
+/// `cmap` (Format 4 & Format 12), `loca` (16-bit & 32-bit), and `glyf` simple outlines.
+@derive(Eq)
+pub struct TtfFont {
+    pub units_per_em: u16
+    pub x_min: i16
+    pub y_min: i16
+    pub x_max: i16
+    pub y_max: i16
+    pub index_to_loc_format: i16
+    pub num_glyphs: u16
+    pub ascent: i16
+    pub descent: i16
+    pub line_gap: i16
+    pub num_h_metrics: u16
+    pub h_metrics: Vec<TtfHMetric>
+    priv cmap_format4: Option<CmapFormat4>
+    priv cmap_format12: Option<CmapFormat12>
+    priv loca_offsets: Vec<u32>
+    priv glyf_data: Vec<u8>
+}
+
+// ============================================================================
+// Big-Endian Binary Readers
+// ============================================================================
+
+priv fn be_u16(bytes: [u8], off: u64) -> u16 fails { TtfError } {
+    if off + 2 > bytes.len() {
+        fail .TruncatedData
+    }
+    (bytes[off].to_u16() << 8) | bytes[off + 1].to_u16()
+}
+
+priv fn be_i16(bytes: [u8], off: u64) -> i16 fails { TtfError } {
+    let u = be_u16(bytes, off)?
+    if u >= 0x8000 {
+        (u.to_i32() - 65536).to_i16()
+    } else {
+        u.to_i16()
+    }
+}
+
+priv fn be_u32(bytes: [u8], off: u64) -> u32 fails { TtfError } {
+    if off + 4 > bytes.len() {
+        fail .TruncatedData
+    }
+    (bytes[off].to_u32() << 24)
+        | (bytes[off + 1].to_u32() << 16)
+        | (bytes[off + 2].to_u32() << 8)
+        | bytes[off + 3].to_u32()
+}
+
+priv fn make_tag(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
+}
+
+@derive(Copy)
+priv struct TableSlice {
+    priv offset: u64
+    priv length: u64
+}
+
+priv fn find_table(bytes: [u8], num_tables: u16, target_tag: u32) -> TableSlice fails { TtfError } {
+    let n = bytes.len()
+    for i in 0..num_tables.to_u64() {
+        let rec = 12 + i * 16
+        let tag = be_u32(bytes, rec)?
+        if tag == target_tag {
+            let offset = be_u32(bytes, rec + 8)?.to_u64()
+            let length = be_u32(bytes, rec + 12)?.to_u64()
+            if offset + length > n {
+                fail .TruncatedData
+            }
+            return TableSlice { offset, length }
+        }
+    }
+    fail .MissingTable
+}
+
+// ============================================================================
+// cmap Format 4 & Format 12 Parsers
+// ============================================================================
+
+priv fn parse_cmap_format4(bytes: [u8], sub_off: u64, table_end: u64) -> CmapFormat4 fails { TtfError } {
+    let sub_len = be_u16(bytes, sub_off + 2)?.to_u64()
+    if sub_len < 16 || sub_off + sub_len > table_end {
+        fail .TruncatedData
+    }
+    let seg_count_x2 = be_u16(bytes, sub_off + 6)?.to_u64()
+    if seg_count_x2 == 0 || seg_count_x2 % 2 != 0 {
+        fail .InvalidMetrics
+    }
+    let seg_count = seg_count_x2 / 2
+    let end_code_off = sub_off + 14
+    let start_code_off = end_code_off + seg_count_x2 + 2
+    let id_delta_off = start_code_off + seg_count_x2
+    let id_range_off = id_delta_off + seg_count_x2
+    let glyph_arr_off = id_range_off + seg_count_x2
+    let sub_end = sub_off + sub_len
+    if glyph_arr_off > sub_end {
+        fail .TruncatedData
+    }
+
+    let segments = Vec.with_capacity<CmapFormat4Segment>(seg_count)
+    for i in 0..seg_count {
+        let idx = i * 2
+        segments.push(CmapFormat4Segment {
+            start_code: be_u16(bytes, start_code_off + idx)?
+            end_code: be_u16(bytes, end_code_off + idx)?
+            id_delta: be_i16(bytes, id_delta_off + idx)?
+            id_range_offset: be_u16(bytes, id_range_off + idx)?
+        })
+    }
+
+    let arr_count = (sub_end - glyph_arr_off) / 2
+    let glyph_id_array = Vec.with_capacity<u16>(arr_count)
+    for i in 0..arr_count {
+        glyph_id_array.push(be_u16(bytes, glyph_arr_off + i * 2)?)
+    }
+
+    CmapFormat4 {
+        segments: move segments
+        glyph_id_array: move glyph_id_array
+    }
+}
+
+priv fn parse_cmap_format12(bytes: [u8], sub_off: u64, table_end: u64) -> CmapFormat12 fails { TtfError } {
+    if sub_off + 16 > table_end {
+        fail .TruncatedData
+    }
+    let sub_len = be_u32(bytes, sub_off + 4)?.to_u64()
+    if sub_len < 16 || sub_off + sub_len > table_end {
+        fail .TruncatedData
+    }
+    let num_groups = be_u32(bytes, sub_off + 12)?.to_u64()
+    if sub_off + 16 + num_groups * 12 > sub_off + sub_len {
+        fail .TruncatedData
+    }
+    let groups = Vec.with_capacity<CmapFormat12Group>(num_groups)
+    for i in 0..num_groups {
+        let g = sub_off + 16 + i * 12
+        groups.push(CmapFormat12Group {
+            start_char_code: be_u32(bytes, g)?
+            end_char_code: be_u32(bytes, g + 4)?
+            start_glyph_id: be_u32(bytes, g + 8)?
+        })
+    }
+    CmapFormat12 { groups: move groups }
+}
+
+priv fn parse_cmap(
+    bytes: [u8],
+    cmap: TableSlice,
+) -> (Option<CmapFormat4>, Option<CmapFormat12>) fails { TtfError } {
+    if cmap.length < 4 {
+        fail .TruncatedData
+    }
+    let table_end = cmap.offset + cmap.length
+    let num_subtables = be_u16(bytes, cmap.offset + 2)?.to_u64()
+    if cmap.offset + 4 + num_subtables * 8 > table_end {
+        fail .TruncatedData
+    }
+
+    let fmt4: Option<CmapFormat4> = .None
+    let fmt12: Option<CmapFormat12> = .None
+    let fmt4_prio: u32 = 0
+    let fmt12_prio: u32 = 0
+
+    for i in 0..num_subtables {
+        let rec = cmap.offset + 4 + i * 8
+        let platform_id = be_u16(bytes, rec)?
+        let encoding_id = be_u16(bytes, rec + 2)?
+        let rel_off = be_u32(bytes, rec + 4)?.to_u64()
+        let sub_off = cmap.offset + rel_off
+        if sub_off + 2 > table_end {
+            continue
+        }
+        let format = be_u16(bytes, sub_off)?
+        if format == 4 {
+            let prio: u32 = if platform_id == 3 && encoding_id == 1 {
+                3
+            } else if platform_id == 0 {
+                2
+            } else {
+                1
+            }
+            if prio > fmt4_prio {
+                let parsed = parse_cmap_format4(bytes, sub_off, table_end)?
+                fmt4 = .Some(move parsed)
+                fmt4_prio = prio
+            }
+        } else if format == 12 {
+            let prio: u32 = if platform_id == 3 && encoding_id == 10 {
+                3
+            } else if platform_id == 0 && encoding_id == 4 {
+                2
+            } else {
+                1
+            }
+            if prio > fmt12_prio {
+                let parsed = parse_cmap_format12(bytes, sub_off, table_end)?
+                fmt12 = .Some(move parsed)
+                fmt12_prio = prio
+            }
+        }
+    }
+
+    if fmt4.is_none() && fmt12.is_none() {
+        fail .UnsupportedFormat
+    }
+    (move fmt4, move fmt12)
+}
+
+// ============================================================================
+// TtfFont.parse & Table Queries
+// ============================================================================
+
+/// Parses a TrueType (`.ttf`) SFNT binary buffer into a `TtfFont`.
+pub fn TtfFont.parse(bytes: [u8]) -> TtfFont fails { TtfError } {
+    if bytes.len() < 12 {
+        fail .TruncatedData
+    }
+    let sfnt_version = be_u32(bytes, 0)?
+    // 0x00010000 (TrueType) or 0x74727565 ("true")
+    if sfnt_version != 0x0001_0000 && sfnt_version != 0x7472_7565 {
+        fail .InvalidSignature
+    }
+    let num_tables = be_u16(bytes, 4)?
+    if 12 + num_tables.to_u64() * 16 > bytes.len() {
+        fail .TruncatedData
+    }
+
+    let head = find_table(bytes, num_tables, make_tag('h', 'e', 'a', 'd'))?
+    let maxp = find_table(bytes, num_tables, make_tag('m', 'a', 'x', 'p'))?
+    let hhea = find_table(bytes, num_tables, make_tag('h', 'h', 'e', 'a'))?
+    let hmtx = find_table(bytes, num_tables, make_tag('h', 'm', 't', 'x'))?
+    let cmap = find_table(bytes, num_tables, make_tag('c', 'm', 'a', 'p'))?
+    let loca = find_table(bytes, num_tables, make_tag('l', 'o', 'c', 'a'))?
+    let glyf = find_table(bytes, num_tables, make_tag('g', 'l', 'y', 'f'))?
+
+    // head (54 bytes)
+    if head.length < 54 {
+        fail .TruncatedData
+    }
+    let units_per_em = be_u16(bytes, head.offset + 18)?
+    if units_per_em == 0 {
+        fail .InvalidMetrics
+    }
+    let x_min = be_i16(bytes, head.offset + 36)?
+    let y_min = be_i16(bytes, head.offset + 38)?
+    let x_max = be_i16(bytes, head.offset + 40)?
+    let y_max = be_i16(bytes, head.offset + 42)?
+    let index_to_loc_format = be_i16(bytes, head.offset + 50)?
+    if index_to_loc_format != 0 && index_to_loc_format != 1 {
+        fail .UnsupportedFormat
+    }
+
+    // maxp (>= 6 bytes)
+    if maxp.length < 6 {
+        fail .TruncatedData
+    }
+    let num_glyphs = be_u16(bytes, maxp.offset + 4)?
+    if num_glyphs == 0 {
+        fail .InvalidMetrics
+    }
+
+    // hhea (>= 36 bytes)
+    if hhea.length < 36 {
+        fail .TruncatedData
+    }
+    let ascent = be_i16(bytes, hhea.offset + 4)?
+    let descent = be_i16(bytes, hhea.offset + 6)?
+    let line_gap = be_i16(bytes, hhea.offset + 8)?
+    let num_h_metrics = be_u16(bytes, hhea.offset + 34)?
+    if num_h_metrics == 0 || num_h_metrics > num_glyphs {
+        fail .InvalidMetrics
+    }
+
+    // hmtx
+    let nhm = num_h_metrics.to_u64()
+    let ng = num_glyphs.to_u64()
+    let expected_hmtx = nhm * 4 + (ng - nhm) * 2
+    if hmtx.length < expected_hmtx {
+        fail .TruncatedData
+    }
+    let h_metrics = Vec.with_capacity<TtfHMetric>(ng)
+    let last_advance: u16 = 0
+    for i in 0..nhm {
+        let off = hmtx.offset + i * 4
+        let adv = be_u16(bytes, off)?
+        let lsb = be_i16(bytes, off + 2)?
+        last_advance = adv
+        h_metrics.push(TtfHMetric { advance_width: adv, left_side_bearing: lsb })
+    }
+    for i in nhm..ng {
+        let off = hmtx.offset + nhm * 4 + (i - nhm) * 2
+        let lsb = be_i16(bytes, off)?
+        h_metrics.push(TtfHMetric { advance_width: last_advance, left_side_bearing: lsb })
+    }
+
+    // cmap
+    let (cmap_format4, cmap_format12) = parse_cmap(bytes, cmap)?
+
+    // loca (num_glyphs + 1 entries)
+    let loca_count = ng + 1
+    let loca_offsets = Vec.with_capacity<u32>(loca_count)
+    if index_to_loc_format == 0 {
+        if loca.length < loca_count * 2 {
+            fail .TruncatedData
+        }
+        for i in 0..loca_count {
+            let half = be_u16(bytes, loca.offset + i * 2)?
+            loca_offsets.push(half.to_u32() * 2)
+        }
+    } else {
+        if loca.length < loca_count * 4 {
+            fail .TruncatedData
+        }
+        for i in 0..loca_count {
+            loca_offsets.push(be_u32(bytes, loca.offset + i * 4)?)
+        }
+    }
+
+    // Copy glyf table bytes for on-demand contour decoding.
+    let glyf_data = Vec.with_capacity<u8>(glyf.length)
+    for i in 0..glyf.length {
+        glyf_data.push(bytes[glyf.offset + i])
+    }
+
+    TtfFont {
+        units_per_em
+        x_min
+        y_min
+        x_max
+        y_max
+        index_to_loc_format
+        num_glyphs
+        ascent
+        descent
+        line_gap
+        num_h_metrics
+        h_metrics: move h_metrics
+        cmap_format4: move cmap_format4
+        cmap_format12: move cmap_format12
+        loca_offsets: move loca_offsets
+        glyf_data: move glyf_data
+    }
+}
+
+/// Maps a Unicode scalar codepoint to its TrueType glyph ID (`0` = `.notdef` if unmapped).
+pub fn TtfFont.glyph_id(font: TtfFont, codepoint: u32) -> u16 {
+    if font.cmap_format12 is .Some(f12) {
+        let count = f12.groups.len()
+        for i in 0..count {
+            let g = f12.groups[i]
+            if codepoint >= g.start_char_code && codepoint <= g.end_char_code {
+                let gid = g.start_glyph_id + (codepoint - g.start_char_code)
+                if gid < font.num_glyphs.to_u32() {
+                    return gid.to_u16()
+                }
+                return 0
+            }
+        }
+    }
+
+    if codepoint <= 0xFFFF {
+        if font.cmap_format4 is .Some(f4) {
+            let cp16 = codepoint.to_u16()
+            let seg_count = f4.segments.len()
+            for i in 0..seg_count {
+                let seg = f4.segments[i]
+                if cp16 >= seg.start_code && cp16 <= seg.end_code {
+                    let raw_gid: u32 = if seg.id_range_offset == 0 {
+                        (cp16.to_i32() + seg.id_delta.to_i32() + 65536).to_u32() & 0xFFFF
+                    } else {
+                        let range_words = (seg.id_range_offset / 2).to_u64()
+                        let delta_cp = (cp16 - seg.start_code).to_u64()
+                        let remaining_segs = seg_count - i
+                        if range_words + delta_cp < remaining_segs {
+                            return 0
+                        }
+                        let arr_idx = range_words + delta_cp - remaining_segs
+                        if arr_idx >= f4.glyph_id_array.len() {
+                            return 0
+                        }
+                        let base = f4.glyph_id_array[arr_idx]
+                        if base == 0 {
+                            0
+                        } else {
+                            (base.to_i32() + seg.id_delta.to_i32() + 65536).to_u32() & 0xFFFF
+                        }
+                    }
+                    if raw_gid < font.num_glyphs.to_u32() {
+                        return raw_gid.to_u16()
+                    }
+                    return 0
+                }
+            }
+        }
+    }
+
+    0
+}
+
+/// Returns the horizontal metrics (`advance_width`, `left_side_bearing`) for `glyph_id`.
+pub fn TtfFont.h_metric(font: TtfFont, glyph_id: u16) -> TtfHMetric fails { TtfError } {
+    if glyph_id >= font.num_glyphs {
+        fail .InvalidGlyphId
+    }
+    font.h_metrics[glyph_id.to_u64()]
+}
+
+// ============================================================================
+// glyf Simple Glyph Contour Extraction
+// ============================================================================
+
+/// Extracts the simple `glyf` contours and font-unit bounding box for `glyph_id`.
+pub fn TtfFont.glyph_outline(font: TtfFont, glyph_id: u16) -> GlyphOutline fails { TtfError } {
+    if glyph_id >= font.num_glyphs {
+        fail .InvalidGlyphId
+    }
+    let gid = glyph_id.to_u64()
+    let start = font.loca_offsets[gid].to_u64()
+    let end = font.loca_offsets[gid + 1].to_u64()
+    if start == end {
+        return GlyphOutline {
+            x_min: 0
+            y_min: 0
+            x_max: 0
+            y_max: 0
+            contours: []
+        }
+    }
+    if start > end || end > font.glyf_data.len() || end - start < 10 {
+        fail .TruncatedData
+    }
+
+    let glyf = font.glyf_data.view_of()
+    let num_contours = be_i16(glyf, start)?
+    let x_min = be_i16(glyf, start + 2)?
+    let y_min = be_i16(glyf, start + 4)?
+    let x_max = be_i16(glyf, start + 6)?
+    let y_max = be_i16(glyf, start + 8)?
+
+    if num_contours < 0 {
+        fail .UnsupportedFormat
+    }
+    if num_contours == 0 {
+        return GlyphOutline {
+            x_min
+            y_min
+            x_max
+            y_max
+            contours: []
+        }
+    }
+
+    let nc = num_contours.to_u64()
+    let pos = start + 10
+    if pos + nc * 2 + 2 > end {
+        fail .TruncatedData
+    }
+    let end_pts = Vec.with_capacity<u16>(nc)
+    for i in 0..nc {
+        let ep = be_u16(glyf, pos + i * 2)?
+        if i > 0 && ep < end_pts[i - 1] {
+            fail .InvalidContour
+        }
+        end_pts.push(ep)
+    }
+    pos += nc * 2
+
+    let instr_len = be_u16(glyf, pos)?.to_u64()
+    pos += 2
+    if pos + instr_len > end {
+        fail .TruncatedData
+    }
+    pos += instr_len
+
+    let total_pts = end_pts[nc - 1].to_u64() + 1
+
+    // Decode point flags with REPEAT_FLAG (bit 3 = 0x08).
+    let flags = Vec.with_capacity<u8>(total_pts)
+    while flags.len() < total_pts {
+        if pos >= end {
+            fail .TruncatedData
+        }
+        let f = glyf[pos]
+        pos += 1
+        flags.push(f)
+        if (f & 0x08) != 0 {
+            if pos >= end {
+                fail .TruncatedData
+            }
+            let rep = glyf[pos].to_u64()
+            pos += 1
+            if flags.len() + rep > total_pts {
+                fail .InvalidContour
+            }
+            for _ in 0..rep {
+                flags.push(f)
+            }
+        }
+    }
+
+    // Decode X coordinates (relative deltas).
+    let xs = Vec.with_capacity<i16>(total_pts)
+    let cur_x: i32 = 0
+    for i in 0..total_pts {
+        let f = flags[i]
+        let x_short = (f & 0x02) != 0
+        let x_same_or_pos = (f & 0x10) != 0
+        if x_short {
+            if pos >= end {
+                fail .TruncatedData
+            }
+            let dx = glyf[pos].to_i32()
+            pos += 1
+            cur_x = if x_same_or_pos { cur_x + dx } else { cur_x - dx }
+        } else if !x_same_or_pos {
+            if pos + 2 > end {
+                fail .TruncatedData
+            }
+            let dx = be_i16(glyf, pos)?.to_i32()
+            pos += 2
+            cur_x += dx
+        }
+        xs.push(cur_x.to_i16())
+    }
+
+    // Decode Y coordinates (relative deltas).
+    let ys = Vec.with_capacity<i16>(total_pts)
+    let cur_y: i32 = 0
+    for i in 0..total_pts {
+        let f = flags[i]
+        let y_short = (f & 0x04) != 0
+        let y_same_or_pos = (f & 0x20) != 0
+        if y_short {
+            if pos >= end {
+                fail .TruncatedData
+            }
+            let dy = glyf[pos].to_i32()
+            pos += 1
+            cur_y = if y_same_or_pos { cur_y + dy } else { cur_y - dy }
+        } else if !y_same_or_pos {
+            if pos + 2 > end {
+                fail .TruncatedData
+            }
+            let dy = be_i16(glyf, pos)?.to_i32()
+            pos += 2
+            cur_y += dy
+        }
+        ys.push(cur_y.to_i16())
+    }
+
+    // Group points into contours.
+    let contours = Vec.with_capacity<GlyphContour>(nc)
+    let pt_start: u64 = 0
+    for c in 0..nc {
+        let pt_end = end_pts[c].to_u64()
+        let pts = Vec.with_capacity<OutlinePoint>(pt_end - pt_start + 1)
+        for p in pt_start..=pt_end {
+            pts.push(OutlinePoint {
+                x: xs[p]
+                y: ys[p]
+                on_curve: (flags[p] & 0x01) != 0
+            })
+        }
+        contours.push(GlyphContour { points: move pts })
+        pt_start = pt_end + 1
+    }
+
+    GlyphOutline {
+        x_min
+        y_min
+        x_max
+        y_max
+        contours: move contours
+    }
+}
+
+// ============================================================================
+// Quadratic Bezier Flattening & Anti-Aliased Scanline Rasterizer
+// ============================================================================
+
+@derive(Copy)
+priv struct FPoint {
+    priv x: f32
+    priv y: f32
+}
+
+@derive(Copy)
+priv struct LineEdge {
+    priv x0: f32
+    priv y0: f32
+    priv x1: f32
+    priv y1: f32
+}
+
+@derive(Copy)
+priv struct EdgeHit {
+    priv x: f32
+    priv dir: i32
+}
+
+priv fn floor_i32(v: f32) -> i32 {
+    let i = v.to_i32()
+    if v < i.to_f32() {
+        i - 1
+    } else {
+        i
+    }
+}
+
+priv fn ceil_i32(v: f32) -> i32 {
+    let i = v.to_i32()
+    if v > i.to_f32() {
+        i + 1
+    } else {
+        i
+    }
+}
+
+priv fn flatten_quad_bezier(
+    mut edges: Vec<LineEdge>,
+    p0: FPoint,
+    p1: FPoint,
+    p2: FPoint,
+    steps: u32,
+) {
+    let prev = p0
+    let inv = 1.0 / steps.to_f32()
+    for s in 1..=steps {
+        let t = s.to_f32() * inv
+        let mt = 1.0 - t
+        let nx = mt * mt * p0.x + 2.0 * mt * t * p1.x + t * t * p2.x
+        let ny = mt * mt * p0.y + 2.0 * mt * t * p1.y + t * t * p2.y
+        let cur = FPoint { x: nx, y: ny }
+        edges.push(LineEdge { x0: prev.x, y0: prev.y, x1: cur.x, y1: cur.y })
+        prev = cur
+    }
+}
+
+priv fn flatten_contour(mut edges: Vec<LineEdge>, contour: GlyphContour, scale: f32) {
+    let n = contour.points.len()
+    if n < 2 {
+        return
+    }
+
+    // Scale into Y-down pixel coordinates (x * scale, -y * scale).
+    let pts = Vec.with_capacity<FPoint>(n)
+    let on_flags = Vec.with_capacity<bool>(n)
+    for i in 0..n {
+        let p = contour.points[i]
+        pts.push(FPoint {
+            x: p.x.to_f32() * scale
+            y: -(p.y.to_f32() * scale)
+        })
+        on_flags.push(p.on_curve)
+    }
+
+    // Find first on-curve point; if all off-curve, start at the implicit midpoint between last and first.
+    let start_idx: u64 = 0
+    let found_on = for i in 0..n {
+        if on_flags[i] {
+            start_idx = i
+            break true
+        }
+    } else {
+        false
+    }
+
+    let start_pt = if found_on {
+        pts[start_idx]
+    } else {
+        let last = pts[n - 1]
+        let first = pts[0]
+        FPoint {
+            x: (last.x + first.x) * 0.5
+            y: (last.y + first.y) * 0.5
+        }
+    }
+
+    let cur_on = start_pt
+    let pending_off: Option<FPoint> = .None
+    let step_offset: u64 = if found_on { 1 } else { 0 }
+
+    for k in 0..n {
+        let idx = (start_idx + step_offset + k) % n
+        let p = pts[idx]
+        let is_on = on_flags[idx]
+        if is_on {
+            if pending_off is .Some(ctrl) {
+                flatten_quad_bezier(mut edges, cur_on, ctrl, p, 12)
+                pending_off = .None
+            } else {
+                edges.push(LineEdge { x0: cur_on.x, y0: cur_on.y, x1: p.x, y1: p.y })
+            }
+            cur_on = p
+        } else {
+            if pending_off is .Some(ctrl) {
+                // Consecutive off-curve points: insert implicit on-curve midpoint.
+                let mid = FPoint {
+                    x: (ctrl.x + p.x) * 0.5
+                    y: (ctrl.y + p.y) * 0.5
+                }
+                flatten_quad_bezier(mut edges, cur_on, ctrl, mid, 12)
+                cur_on = mid
+                pending_off = .Some(p)
+            } else {
+                pending_off = .Some(p)
+            }
+        }
+    }
+
+    // Close contour back to start_pt.
+    if pending_off is .Some(ctrl) {
+        flatten_quad_bezier(mut edges, cur_on, ctrl, start_pt, 12)
+    } else if cur_on.x != start_pt.x || cur_on.y != start_pt.y {
+        edges.push(LineEdge {
+            x0: cur_on.x
+            y0: cur_on.y
+            x1: start_pt.x
+            y1: start_pt.y
+        })
+    }
+}
+
+priv fn sort_edge_hits(mut hits: Vec<EdgeHit>) {
+    let n = hits.len()
+    for i in 1..n {
+        let key = hits[i]
+        let j = i
+        while j > 0 && hits[j - 1].x > key.x {
+            hits[j] = hits[j - 1]
+            j -= 1
+        }
+        hits[j] = key
+    }
+}
+
+/// Rasterizes a glyph into a tight-bounded anti-aliased grayscale coverage bitmap (`0..255`)
+/// using 8x vertical subpixel oversampling and exact analytical horizontal span coverage
+/// with the non-zero winding rule.
+pub fn rasterize_glyph(
+    font: TtfFont,
+    glyph_id: u16,
+    px_size: f32,
+) -> RasterizedGlyph fails { TtfError } {
+    if px_size <= 0.0 || !std.f32.is_finite(px_size) {
+        fail .InvalidMetrics
+    }
+    let hm = font.h_metric(glyph_id)?
+    let scale = px_size / font.units_per_em.to_f32()
+    let advance_width = hm.advance_width.to_f32() * scale
+    let outline = font.glyph_outline(glyph_id)?
+
+    if outline.contours.is_empty() {
+        return RasterizedGlyph {
+            glyph_id
+            width: 0
+            height: 0
+            bearing_x: 0
+            bearing_y: 0
+            advance_width
+            alpha: []
+        }
+    }
+
+    let edges: Vec<LineEdge> = []
+    let num_contours = outline.contours.len()
+    for c in 0..num_contours {
+        flatten_contour(mut edges, outline.contours[c], scale)
+    }
+    if edges.is_empty() {
+        return RasterizedGlyph {
+            glyph_id
+            width: 0
+            height: 0
+            bearing_x: 0
+            bearing_y: 0
+            advance_width
+            alpha: []
+        }
+    }
+
+    // Compute tight pixel bounding box from flattened edges.
+    let min_x = edges[0].x0
+    let max_x = edges[0].x0
+    let min_y = edges[0].y0
+    let max_y = edges[0].y0
+    let edge_count = edges.len()
+    for i in 0..edge_count {
+        let e = edges[i]
+        if e.x0 < min_x { min_x = e.x0 }
+        if e.x1 < min_x { min_x = e.x1 }
+        if e.x0 > max_x { max_x = e.x0 }
+        if e.x1 > max_x { max_x = e.x1 }
+        if e.y0 < min_y { min_y = e.y0 }
+        if e.y1 < min_y { min_y = e.y1 }
+        if e.y0 > max_y { max_y = e.y0 }
+        if e.y1 > max_y { max_y = e.y1 }
+    }
+
+    let ix0 = floor_i32(min_x)
+    let iy0 = floor_i32(min_y)
+    let ix1 = ceil_i32(max_x)
+    let iy1 = ceil_i32(max_y)
+    let width_i = if ix1 > ix0 { ix1 - ix0 } else { 1 }
+    let height_i = if iy1 > iy0 { iy1 - iy0 } else { 1 }
+    let width = width_i.to_u32()
+    let height = height_i.to_u32()
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+
+    let alpha = Vec.filled<u8>(w64 * h64, 0)
+    let row_cov = Vec.filled<f32>(w64, 0.0)
+    let hits: Vec<EdgeHit> = []
+    let subsamples: u32 = 8
+    let inv_sub = 1.0 / subsamples.to_f32()
+
+    for row in 0..h64 {
+        for col in 0..w64 {
+            row_cov[col] = 0.0
+        }
+        let py_base = (iy0 + row.to_i32()).to_f32()
+
+        for sub in 0..subsamples {
+            let sy = py_base + (sub.to_f32() + 0.5) * inv_sub
+            hits.clear()
+            for i in 0..edge_count {
+                let e = edges[i]
+                if e.y0 <= sy && sy < e.y1 {
+                    let t = (sy - e.y0) / (e.y1 - e.y0)
+                    let hx = e.x0 + t * (e.x1 - e.x0)
+                    hits.push(EdgeHit { x: hx, dir: 1 })
+                } else if e.y1 <= sy && sy < e.y0 {
+                    let t = (sy - e.y1) / (e.y0 - e.y1)
+                    let hx = e.x1 + t * (e.x0 - e.x1)
+                    hits.push(EdgeHit { x: hx, dir: -1 })
+                }
+            }
+
+            if hits.len() >= 2 {
+                sort_edge_hits(mut hits)
+                let winding: i32 = 0
+                let hit_count = hits.len()
+                for h in 0..(hit_count - 1) {
+                    winding += hits[h].dir
+                    if winding != 0 {
+                        let span_l = hits[h].x
+                        let span_r = hits[h + 1].x
+                        if span_r > span_l {
+                            let c0_i = floor_i32(span_l) - ix0
+                            let c1_i = ceil_i32(span_r) - ix0
+                            let c_start = if c0_i < 0 { 0 } else { c0_i }
+                            let c_end = if c1_i > width_i { width_i } else { c1_i }
+                            if c_start < c_end {
+                                for c in c_start..c_end {
+                                    let px_l = (ix0 + c).to_f32()
+                                    let px_r = px_l + 1.0
+                                    let ov_l = if span_l > px_l { span_l } else { px_l }
+                                    let ov_r = if span_r < px_r { span_r } else { px_r }
+                                    if ov_r > ov_l {
+                                        row_cov[c.to_u64()] += (ov_r - ov_l) * inv_sub
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let row_off = row * w64
+        for col in 0..w64 {
+            let clamped = std.f32.clamp(row_cov[col], 0.0, 1.0)
+            alpha[row_off + col] = (clamped * 255.0 + 0.5).to_u8()
+        }
+    }
+
+    RasterizedGlyph {
+        glyph_id
+        width
+        height
+        bearing_x: ix0
+        bearing_y: -iy0
+        advance_width
+        alpha: move alpha
+    }
+}
+
+/// Computes `GlyphMetrics` for `glyph_id` at `px_size` from the parsed TrueType font tables.
+pub fn TtfFont.glyph_metrics(
+    font: TtfFont,
+    glyph_id: u16,
+    px_size: f32,
+) -> GlyphMetrics fails { TtfError } {
+    if px_size <= 0.0 || !std.f32.is_finite(px_size) {
+        fail .InvalidMetrics
+    }
+    let hm = font.h_metric(glyph_id)?
+    let scale = px_size / font.units_per_em.to_f32()
+    let outline = font.glyph_outline(glyph_id)?
+    let width = if outline.contours.is_empty() {
+        0.0
+    } else {
+        (outline.x_max.to_i32() - outline.x_min.to_i32()).to_f32() * scale
+    }
+    let height = if outline.contours.is_empty() {
+        0.0
+    } else {
+        (outline.y_max.to_i32() - outline.y_min.to_i32()).to_f32() * scale
+    }
+    GlyphMetrics {
+        advance: hm.advance_width.to_f32() * scale
+        width
+        height
+        bearing_y: outline.y_max.to_f32() * scale
+    }
+}
+
+/// Maps `codepoint` in `font`, rasterizes its anti-aliased glyph bitmap at `px_size`,
+/// and packs it into `atlas`, returning its `GlyphAtlasLocation`.
+pub fn rasterize_into_atlas(
+    font: TtfFont,
+    mut atlas: FontAtlas,
+    font_id: u64,
+    codepoint: u32,
+    px_size: f32,
+) -> GlyphAtlasLocation fails { TextError } {
+    let gid = font.glyph_id(codepoint)
+    let cache_key = GlyphCacheKey.new(font_id, gid.to_u32(), px_size)
+    if atlas.get_glyph_location(cache_key) is .Some(existing) {
+        return existing
+    }
+    let rg = rasterize_glyph(font, gid, px_size) catch {
+        _ => fail .FailedToGetGlyphImage(gid)
+    }
+    let img = rg.to_rgba_image()
+    let offset = vogelleiche_math.Vec2.new(rg.bearing_x.to_f32(), rg.bearing_y.to_f32())
+    atlas.add_glyph(cache_key, img, offset, true)?
+}

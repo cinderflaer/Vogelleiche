@@ -1,0 +1,442 @@
+namespace vogelleiche_text
+
+// ============================================================================
+// Synthetic Spec-Compliant SFNT (.ttf) Builder for Unit Tests
+// ============================================================================
+
+priv fn push_i16_be(mut b: std.bytes.Bytes, v: i16) {
+    let u = if v < 0 { (v.to_i32() + 65536).to_u16() } else { v.to_u16() }
+    b.push_u16_be(u)
+}
+
+priv fn pad_table_4(mut b: std.bytes.Bytes) {
+    while b.len() % 4 != 0 {
+        b.push_byte(0)
+    }
+}
+
+/// Builds a simple `glyf` record for a single contour from `(x, y, on_curve)` points.
+priv fn build_simple_glyf(points: [OutlinePoint]) -> Vec<u8> {
+    let n = points.len()
+    let x_min = points[0].x
+    let x_max = points[0].x
+    let y_min = points[0].y
+    let y_max = points[0].y
+    for i in 1..n {
+        if points[i].x < x_min { x_min = points[i].x }
+        if points[i].x > x_max { x_max = points[i].x }
+        if points[i].y < y_min { y_min = points[i].y }
+        if points[i].y > y_max { y_max = points[i].y }
+    }
+
+    let b = std.bytes.Bytes.new()
+    // 10-byte glyph header
+    push_i16_be(mut b, 1)
+    push_i16_be(mut b, x_min)
+    push_i16_be(mut b, y_min)
+    push_i16_be(mut b, x_max)
+    push_i16_be(mut b, y_max)
+    // endPtsOfContours[0]
+    b.push_u16_be((n - 1).to_u16())
+    // instructionLength = 0
+    b.push_u16_be(0)
+    // Flags: 0x01 if on_curve, 0x00 if off_curve (using 16-bit signed deltas for X and Y)
+    for i in 0..n {
+        b.push_byte(if points[i].on_curve { 0x01 } else { 0x00 })
+    }
+    // X deltas (16-bit big-endian)
+    let prev_x: i16 = 0
+    for i in 0..n {
+        let dx = points[i].x - prev_x
+        push_i16_be(mut b, dx)
+        prev_x = points[i].x
+    }
+    // Y deltas (16-bit big-endian)
+    let prev_y: i16 = 0
+    for i in 0..n {
+        let dy = points[i].y - prev_y
+        push_i16_be(mut b, dy)
+        prev_y = points[i].y
+    }
+    // Pad to 2-byte boundary for short loca format.
+    if b.len() % 2 != 0 {
+        b.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds a complete, spec-compliant binary SFNT `.ttf` in memory with:
+/// - `units_per_em = 1000`, `ascent = 800`, `descent = -200`
+/// - Glyph 0 (`.notdef`): empty
+/// - Glyph 1 (`'A'`, U+0041): solid triangle `(100,0) -> (500,800) -> (900,0)`
+/// - Glyph 2 (`'O'`, U+004F): curved quadratic Bezier shape with 4 consecutive off-curve points
+///   (exercising implicit on-curve midpoint insertion!)
+/// - Glyph 3 (`' '`, U+0020): empty space glyph with advance width 400
+/// Supports `use_long_loca` (32-bit `loca` + Format 12 `cmap` for U+1F600 -> glyph 2) when `true`.
+priv fn build_minimal_test_ttf(use_long_loca: bool) -> Vec<u8> {
+    // 1. Build glyf records.
+    let tri_pts: Vec<OutlinePoint> = [
+        OutlinePoint { x: 100, y: 0, on_curve: true }
+        OutlinePoint { x: 500, y: 800, on_curve: true }
+        OutlinePoint { x: 900, y: 0, on_curve: true }
+    ]
+    let glyf_a = build_simple_glyf(tri_pts.view_of())
+
+    // All-off-curve 4-point quadratic diamond -> smooth rounded oval via implicit midpoints.
+    let oval_pts: Vec<OutlinePoint> = [
+        OutlinePoint { x: 100, y: 100, on_curve: false }
+        OutlinePoint { x: 100, y: 700, on_curve: false }
+        OutlinePoint { x: 700, y: 700, on_curve: false }
+        OutlinePoint { x: 700, y: 100, on_curve: false }
+    ]
+    let glyf_o = build_simple_glyf(oval_pts.view_of())
+
+    // Assemble glyf table and offsets for 4 glyphs (0: empty, 1: A, 2: O, 3: space empty).
+    let glyf_buf = std.bytes.Bytes.new()
+    let off0: u32 = 0
+    let off1: u32 = 0
+    glyf_buf.push_bytes(glyf_a.view_of())
+    let off2: u32 = glyf_buf.len().to_u32()
+    glyf_buf.push_bytes(glyf_o.view_of())
+    let off3: u32 = glyf_buf.len().to_u32()
+    let off4: u32 = off3
+    let glyf_bytes = std.bytes.Bytes.into_vec(move glyf_buf)
+
+    // 2. head (54 bytes)
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(0x0001_0000) // version
+    head.push_u32_be(0x0001_0000) // fontRevision
+    head.push_u32_be(0) // checkSumAdjustment
+    head.push_u32_be(0x5F0F_3CF5) // magicNumber
+    head.push_u16_be(0) // flags
+    head.push_u16_be(1000) // unitsPerEm (offset 18)
+    head.push_u32_be(0) // created hi
+    head.push_u32_be(0) // created lo
+    head.push_u32_be(0) // modified hi
+    head.push_u32_be(0) // modified lo
+    push_i16_be(mut head, 0) // xMin (36)
+    push_i16_be(mut head, -200) // yMin (38)
+    push_i16_be(mut head, 1000) // xMax (40)
+    push_i16_be(mut head, 800) // yMax (42)
+    head.push_u16_be(0) // macStyle
+    head.push_u16_be(8) // lowestRecPPEM
+    push_i16_be(mut head, 2) // fontDirectionHint
+    push_i16_be(mut head, if use_long_loca { 1 } else { 0 }) // indexToLocFormat (50)
+    push_i16_be(mut head, 0) // glyphDataFormat
+    let head_bytes = std.bytes.Bytes.into_vec(move head)
+
+    // 3. maxp (6 bytes)
+    let maxp = std.bytes.Bytes.new()
+    maxp.push_u32_be(0x0000_5000)
+    maxp.push_u16_be(4) // numGlyphs = 4
+    let maxp_bytes = std.bytes.Bytes.into_vec(move maxp)
+
+    // 4. hhea (36 bytes)
+    let hhea = std.bytes.Bytes.new()
+    hhea.push_u32_be(0x0001_0000)
+    push_i16_be(mut hhea, 800) // ascent (4)
+    push_i16_be(mut hhea, -200) // descent (6)
+    push_i16_be(mut hhea, 100) // lineGap (8)
+    hhea.push_u16_be(1000) // advanceWidthMax
+    for _ in 0..11 {
+        hhea.push_u16_be(0)
+    }
+    hhea.push_u16_be(4) // numberOfHMetrics (34)
+    let hhea_bytes = std.bytes.Bytes.into_vec(move hhea)
+
+    // 5. hmtx (4 glyphs * 4 bytes)
+    let hmtx = std.bytes.Bytes.new()
+    // gid 0 (.notdef)
+    hmtx.push_u16_be(500)
+    push_i16_be(mut hmtx, 0)
+    // gid 1 ('A')
+    hmtx.push_u16_be(1000)
+    push_i16_be(mut hmtx, 100)
+    // gid 2 ('O')
+    hmtx.push_u16_be(800)
+    push_i16_be(mut hmtx, 100)
+    // gid 3 (' ')
+    hmtx.push_u16_be(400)
+    push_i16_be(mut hmtx, 0)
+    let hmtx_bytes = std.bytes.Bytes.into_vec(move hmtx)
+
+    // 6. loca (5 entries)
+    let loca = std.bytes.Bytes.new()
+    let offs: Vec<u32> = [off0, off1, off2, off3, off4]
+    if use_long_loca {
+        for i in 0..5 {
+            loca.push_u32_be(offs[i])
+        }
+    } else {
+        for i in 0..5 {
+            loca.push_u16_be((offs[i] / 2).to_u16())
+        }
+    }
+    let loca_bytes = std.bytes.Bytes.into_vec(move loca)
+
+    // 7. cmap: Format 4 (always), plus Format 12 when use_long_loca is true.
+    // Format 4 segments:
+    //   seg 0: U+0020..U+0020 -> gid 3 (delta = 3 - 0x20 = -29)
+    //   seg 1: U+0041..U+0041 -> gid 1 (delta = 1 - 0x41 = -64)
+    //   seg 2: U+004F..U+004F -> gid 2 (delta = 2 - 0x4F = -77)
+    //   seg 3: U+FFFF..U+FFFF -> gid 0 (delta = 1)
+    let fmt4 = std.bytes.Bytes.new()
+    let seg_count: u16 = 4
+    let fmt4_len: u16 = 16 + seg_count * 8
+    fmt4.push_u16_be(4) // format
+    fmt4.push_u16_be(fmt4_len) // length
+    fmt4.push_u16_be(0) // language
+    fmt4.push_u16_be(seg_count * 2) // segCountX2
+    fmt4.push_u16_be(8) // searchRange
+    fmt4.push_u16_be(2) // entrySelector
+    fmt4.push_u16_be(0) // rangeShift
+    // endCode
+    fmt4.push_u16_be(0x0020)
+    fmt4.push_u16_be(0x0041)
+    fmt4.push_u16_be(0x004F)
+    fmt4.push_u16_be(0xFFFF)
+    // reservedPad
+    fmt4.push_u16_be(0)
+    // startCode
+    fmt4.push_u16_be(0x0020)
+    fmt4.push_u16_be(0x0041)
+    fmt4.push_u16_be(0x004F)
+    fmt4.push_u16_be(0xFFFF)
+    // idDelta
+    push_i16_be(mut fmt4, -29)
+    push_i16_be(mut fmt4, -64)
+    push_i16_be(mut fmt4, -77)
+    push_i16_be(mut fmt4, 1)
+    // idRangeOffset (all 0)
+    fmt4.push_u16_be(0)
+    fmt4.push_u16_be(0)
+    fmt4.push_u16_be(0)
+    fmt4.push_u16_be(0)
+    let fmt4_bytes = std.bytes.Bytes.into_vec(move fmt4)
+
+    let cmap = std.bytes.Bytes.new()
+    if use_long_loca {
+        // 2 subtables: Format 4 (platform 3, encoding 1) and Format 12 (platform 3, encoding 10).
+        let fmt4_off: u32 = 4 + 16
+        let fmt12_off: u32 = fmt4_off + fmt4_bytes.len().to_u32()
+        cmap.push_u16_be(0) // version
+        cmap.push_u16_be(2) // numTables
+        cmap.push_u16_be(3)
+        cmap.push_u16_be(1)
+        cmap.push_u32_be(fmt4_off)
+        cmap.push_u16_be(3)
+        cmap.push_u16_be(10)
+        cmap.push_u32_be(fmt12_off)
+        cmap.push_bytes(fmt4_bytes.view_of())
+
+        // Format 12 subtable: 1 group mapping U+1F600..U+1F600 -> gid 2
+        cmap.push_u16_be(12)
+        cmap.push_u16_be(0)
+        cmap.push_u32_be(16 + 12)
+        cmap.push_u32_be(0)
+        cmap.push_u32_be(1)
+        cmap.push_u32_be(0x1F600)
+        cmap.push_u32_be(0x1F600)
+        cmap.push_u32_be(2)
+    } else {
+        cmap.push_u16_be(0)
+        cmap.push_u16_be(1)
+        cmap.push_u16_be(3)
+        cmap.push_u16_be(1)
+        cmap.push_u32_be(12)
+        cmap.push_bytes(fmt4_bytes.view_of())
+    }
+    let cmap_bytes = std.bytes.Bytes.into_vec(move cmap)
+
+    // 8. Assemble SFNT container (7 tables).
+    let num_tables: u16 = 7
+    let header_len: u64 = 12 + num_tables.to_u64() * 16
+    let bodies: Vec<Vec<u8>> = [
+        move cmap_bytes,
+        move glyf_bytes,
+        move head_bytes,
+        move hhea_bytes,
+        move hmtx_bytes,
+        move loca_bytes,
+        move maxp_bytes,
+    ]
+    let tags: Vec<u32> = [
+        make_tag('c', 'm', 'a', 'p'),
+        make_tag('g', 'l', 'y', 'f'),
+        make_tag('h', 'e', 'a', 'd'),
+        make_tag('h', 'h', 'e', 'a'),
+        make_tag('h', 'm', 't', 'x'),
+        make_tag('l', 'o', 'c', 'a'),
+        make_tag('m', 'a', 'x', 'p'),
+    ]
+
+    let sfnt = std.bytes.Bytes.new()
+    sfnt.push_u32_be(0x0001_0000) // sfntVersion
+    sfnt.push_u16_be(num_tables)
+    sfnt.push_u16_be(64) // searchRange
+    sfnt.push_u16_be(2) // entrySelector
+    sfnt.push_u16_be(48) // rangeShift
+
+    let cur_off = header_len
+    for i in 0..7 {
+        let len = bodies[i].len()
+        sfnt.push_u32_be(tags[i])
+        sfnt.push_u32_be(0) // checksum
+        sfnt.push_u32_be(cur_off.to_u32())
+        sfnt.push_u32_be(len.to_u32())
+        let padded = ((len + 3) / 4) * 4
+        cur_off += padded
+    }
+
+    for i in 0..7 {
+        sfnt.push_bytes(bodies[i].view_of())
+        pad_table_4(mut sfnt)
+    }
+
+    std.bytes.Bytes.into_vec(move sfnt)
+}
+
+test "ttf parse sfnt tables, metrics, cmap format 4 and 12, and outlines" {
+    let ttf_bytes = build_minimal_test_ttf(false)
+    let parse_res = try TtfFont.parse(ttf_bytes.view_of())
+    assert(parse_res.is_ok())
+    let .Ok(font) = parse_res else { return }
+
+    assert(font.units_per_em == 1000)
+    assert(font.num_glyphs == 4)
+    assert(font.ascent == 800)
+    assert(font.descent == -200)
+    assert(font.line_gap == 100)
+    assert(font.index_to_loc_format == 0)
+
+    // cmap Format 4 lookups
+    assert(font.glyph_id(0x0041) == 1) // 'A'
+    assert(font.glyph_id(0x004F) == 2) // 'O'
+    assert(font.glyph_id(0x0020) == 3) // ' '
+    assert(font.glyph_id(0x005A) == 0) // unmapped -> .notdef
+
+    // hmtx metrics
+    let hm_a_res = try font.h_metric(1)
+    assert(hm_a_res.is_ok())
+    let .Ok(hm_a) = hm_a_res else { return }
+    assert(hm_a.advance_width == 1000 && hm_a.left_side_bearing == 100)
+
+    // glyf outline extraction for triangle 'A'
+    let out_a_res = try font.glyph_outline(1)
+    assert(out_a_res.is_ok())
+    let .Ok(out_a) = out_a_res else { return }
+    assert(out_a.contours.len() == 1)
+    assert(out_a.contours[0].points.len() == 3)
+    assert(out_a.x_min == 100 && out_a.x_max == 900 && out_a.y_min == 0 && out_a.y_max == 800)
+
+    // glyf outline extraction for curved 'O' (4 off-curve points)
+    let out_o_res = try font.glyph_outline(2)
+    assert(out_o_res.is_ok())
+    let .Ok(out_o) = out_o_res else { return }
+    assert(out_o.contours.len() == 1)
+    assert(out_o.contours[0].points.len() == 4)
+    assert(!out_o.contours[0].points[0].on_curve)
+
+    // Empty space glyph
+    let out_sp_res = try font.glyph_outline(3)
+    assert(out_sp_res.is_ok())
+    let .Ok(out_sp) = out_sp_res else { return }
+    assert(out_sp.contours.is_empty())
+
+    // Long 32-bit loca + cmap Format 12 (non-BMP U+1F600)
+    let ttf_long = build_minimal_test_ttf(true)
+    let long_res = try TtfFont.parse(ttf_long.view_of())
+    assert(long_res.is_ok())
+    let .Ok(font_long) = long_res else { return }
+    assert(font_long.index_to_loc_format == 1)
+    assert(font_long.glyph_id(0x1F600) == 2)
+    assert(font_long.glyph_id(0x0041) == 1)
+}
+
+test "ttf anti-aliased rasterizer coverage for triangle and bezier curve" {
+    let ttf_bytes = build_minimal_test_ttf(false)
+    let .Ok(font) = try TtfFont.parse(ttf_bytes.view_of()) else {
+        assert(false)
+        return
+    }
+
+    // Rasterize triangle 'A' at 40px.
+    let ra_res = try rasterize_glyph(font, 1, 40.0)
+    assert(ra_res.is_ok())
+    let .Ok(ra) = ra_res else { return }
+    assert(ra.width >= 30 && ra.height >= 30)
+    assert(ra.alpha.len() == ra.width.to_u64() * ra.height.to_u64())
+
+    // Center-bottom interior of triangle must have full or near-full coverage (255).
+    let cx = ra.width / 2
+    let cy = (ra.height * 3) / 4
+    let interior_alpha = ra.alpha[cy.to_u64() * ra.width.to_u64() + cx.to_u64()]
+    assert(interior_alpha == 255)
+
+    // Top-left corner outside the triangle apex must have 0 coverage.
+    assert(ra.alpha[0] == 0)
+
+    // Slanted triangle edges must produce intermediate anti-aliased alpha values (1..254).
+    let has_aa = false
+    for i in 0..ra.alpha.len() {
+        let a = ra.alpha[i]
+        if a > 0 && a < 255 {
+            has_aa = true
+            break
+        }
+    }
+    assert(has_aa)
+
+    // Rasterize all-off-curve quadratic Bezier 'O' at 40px (implicit midpoints).
+    let ro_res = try rasterize_glyph(font, 2, 40.0)
+    assert(ro_res.is_ok())
+    let .Ok(ro) = ro_res else { return }
+    assert(ro.width >= 20 && ro.height >= 20)
+    let ocx = ro.width / 2
+    let ocy = ro.height / 2
+    let oval_center = ro.alpha[ocy.to_u64() * ro.width.to_u64() + ocx.to_u64()]
+    assert(oval_center == 255)
+    // Corner outside the rounded Bezier curve must be empty.
+    assert(ro.alpha[0] == 0)
+
+    // Empty space glyph rasterizes to 0x0 with scaled advance width.
+    let rsp_res = try rasterize_glyph(font, 3, 40.0)
+    assert(rsp_res.is_ok())
+    let .Ok(rsp) = rsp_res else { return }
+    assert(rsp.width == 0 && rsp.height == 0 && rsp.alpha.is_empty())
+    assert(std.f32.abs(rsp.advance_width - 16.0) < 0.01)
+}
+
+test "ttf rasterize_into_atlas packs glyphs into FontAtlas and rejects bad sfnt" {
+    let ttf_bytes = build_minimal_test_ttf(false)
+    let .Ok(font) = try TtfFont.parse(ttf_bytes.view_of()) else {
+        assert(false)
+        return
+    }
+
+    let atlas = FontAtlas.new(0, vogelleiche_math.UVec2.new(256, 256), 1)
+    let loc_a_res = try rasterize_into_atlas(font, mut atlas, 7, 0x0041, 32.0)
+    assert(loc_a_res.is_ok())
+    let loc_o_res = try rasterize_into_atlas(font, mut atlas, 7, 0x004F, 32.0)
+    assert(loc_o_res.is_ok())
+    assert(atlas.glyph_count() == 2)
+
+    // Deduplication: re-inserting 'A' returns the same atlas location.
+    let loc_a2_res = try rasterize_into_atlas(font, mut atlas, 7, 0x0041, 32.0)
+    assert(loc_a2_res.is_ok())
+    assert(atlas.glyph_count() == 2)
+
+    // GlyphMetrics helper matches scaled design metrics.
+    let gm_res = try font.glyph_metrics(1, 32.0)
+    assert(gm_res.is_ok())
+    let .Ok(gm) = gm_res else { return }
+    assert(std.f32.abs(gm.advance - 32.0) < 0.01)
+
+    // Reject invalid SFNT signature and truncated buffers.
+    let bad_sig: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    let r_bad_sig = try TtfFont.parse(bad_sig.view_of())
+    assert(r_bad_sig == .Err(.InvalidSignature))
+    let too_short: Vec<u8> = [0, 1, 0, 0]
+    let r_too_short = try TtfFont.parse(too_short.view_of())
+    assert(r_too_short == .Err(.TruncatedData))
+}
