@@ -1,22 +1,23 @@
 # Vogelleiche Documentation
 
-Technical documentation for **Vogelleiche**: a data-driven game engine and ECS framework written in **100% Pure Blood `v0.0.25`**.
+Technical documentation for **Vogelleiche**: a code-first, data-driven game engine library written in **100% Pure Blood `v0.0.25`** (zero Rust, zero UI editor).
 
 ## Navigation
 
 | Document | Contents |
 | :--- | :--- |
-| [Root README](/README.md) | Project overview, verified stats (`65` packages, `121,709` Blood LOC, `171` `.wesl` shaders, `467/467` tests), architecture diagram, and wave summary. |
-| [Blood Workspace](/blood/README.md) | Complete dependency layers, workspace commands, package conventions, and links to all `65` per-package READMEs. |
-| [Workspace Manifest](/blood/workspace.blood) | Pinned Blood `0.0.25` toolchain configuration and member glob (`crates/*`). |
+| [Root README](/README.md) | Engine overview, Blood quick-start code, verified stats (`63` library packages + `4` runnable examples, `121,176` LOC, `168` `.wesl` shaders, `474/474` tests), and full package index. |
+| [Workspace Manifest](/workspace.blood) | Root Blood `0.0.25` workspace configuration (`crates/*`, `examples/*`). |
+| [Game SDK (`vogelleiche`)](/crates/vogelleiche/README.md) | Top-level Blood game authoring API (`Game`, `FrameRenderer`, E2E smoke suite). |
+| [Examples](/examples/hello_game/README.md) | 4 runnable Pure-Blood game examples (`hello_game`, `space_arcade`, `pbr_3d_scene`, `ecs_remote_ron`). |
 
 ## Verification Gate
 
-Run from [`/blood`](/blood):
+Run directly from the repository root:
 
 ```sh
 blood test --all-reaching && blood check && blood lint
-blood build vogelleiche.main -o /tmp/vogelleiche-smoke && /tmp/vogelleiche-smoke
+blood build --release hello_game.main -o /tmp/hello_game && /tmp/hello_game
 ```
 
-Expected verified output: `467/467` passing tests, `ok: check`, `ok: 0 lint findings`, and `8/8` passing E2E smoke checks.
+Expected verified output: `474/474` passing tests, `ok: check`, `ok: 0 lint findings`, and all 5 native `--release` binaries exiting `0`.
