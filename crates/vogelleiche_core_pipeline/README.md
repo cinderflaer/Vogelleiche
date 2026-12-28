@@ -10,7 +10,7 @@
 Core 2D and 3D rendering pipelines for Vogelleiche: `Core2d` and `Core3d` `RenderGraph` builders with typed `TextureView` slot routing (`Prepass`, `Deferred`, `StartMainPass`, `MainOpaquePass`, `MainTransparentPass`, `OitResolve`, `Tonemapping`, `EndMainPassPostProcessing`, `Upscaling`), HDR tonemapping operators and CPU reference curves (`Reinhard`, `ReinhardLuminance`, `AcesFitted`, `AgX`, `SomewhatBoringDisplayTransform`, `TonyMcMapface`, `BlenderFilmic`), `DebandDither`, prepass and Order Independent Transparency settings, `Skybox`, `FullscreenShader`, `BlitPipeline`, and `13` bundled WESL shaders.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `7` `.blood` files · `1,220` lines · `13` `.wesl` shaders · `5/5` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_color`](../vogelleiche_color/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_app`](../vogelleiche_app/README.md), [`vogelleiche_asset`](../vogelleiche_asset/README.md), [`vogelleiche_image`](../vogelleiche_image/README.md), [`vogelleiche_shader`](../vogelleiche_shader/README.md), [`vogelleiche_camera`](../vogelleiche_camera/README.md), [`vogelleiche_render`](../vogelleiche_render/README.md)
 

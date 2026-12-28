@@ -10,7 +10,7 @@
 Volume & decibel math, playback settings, 3D spatial stereo panning, pure-Blood RIFF/WAVE PCM codec, controllable `AudioSink`, software `AudioMixer`, and OS WAV file I/O & PipeWire/ALSA playback output.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `9` `.blood` files · `1,219` lines · `8/8` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** `vogelleiche_math`, `vogelleiche_transform`
 

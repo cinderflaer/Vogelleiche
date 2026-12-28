@@ -10,7 +10,7 @@
 Skeletal and property animation engine with keyframe tracks, timed clip events, hierarchical blend/additive DAG graphs with bone masking, playback control, smooth cross-fade transitions, and full pose evaluation.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `9` `.blood` files · `2,655` lines · `9/9` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_color`](../vogelleiche_color/README.md), [`vogelleiche_transform`](../vogelleiche_transform/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_asset`](../vogelleiche_asset/README.md)
 

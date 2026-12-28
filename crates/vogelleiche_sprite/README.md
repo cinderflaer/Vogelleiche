@@ -10,7 +10,7 @@
 2D sprites, normalized anchors, 9-slice & tiled texture subdivision, proportional scaling modes, `Text2d` world-space text components, and alpha-aware 2D sprite picking.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `6` `.blood` files · `1,616` lines · `8/8` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** `vogelleiche_math`, `vogelleiche_color`, `vogelleiche_image`, `vogelleiche_asset`, `vogelleiche_transform`, `vogelleiche_camera`, `vogelleiche_text`
 

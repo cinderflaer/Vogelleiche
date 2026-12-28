@@ -10,7 +10,7 @@
 Accessibility node tree, action request queues, and activation toggles for Vogelleiche.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `3` `.blood` files · `389` lines · `4/4` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_platform`](../vogelleiche_platform/README.md), [`vogelleiche_math`](../vogelleiche_math/README.md)
 

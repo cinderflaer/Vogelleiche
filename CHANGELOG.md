@@ -2,7 +2,7 @@
 
 All notable changes to **Vogelleiche** are recorded here.
 
-## `v0.20.0` (Fyrox-Port Expansion): Pure-Blood Simulation, World, Media & Tooling
+## `v0.21.0`: Pure-Blood Simulation, World, Media & Tooling (Fyrox-Port Expansion)
 
 - **8 new Pure-Blood library crates (`72` total, `71/72` `caps: []`, `0` `std.Unsafe`)**:
   - `vogelleiche_spatial`: `QuadTree`, `Octree`, `Bvh2d`/`Bvh3d` (SAH/midpoint + refit + ray queries), and 2D/3D ear-clipping `Triangulator`.

@@ -9,7 +9,7 @@
 Pure-Blood dynamic-linking facade and ABI metadata manifest for the Vogelleiche engine.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Workspace Dependencies:** [`vogelleiche_internal`](../vogelleiche_internal/README.md)
 
 ## Modules

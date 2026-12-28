@@ -10,7 +10,7 @@
 Task pools, thread assignment policies, parallel slice chunking, and scoped work queues.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `7` `.blood` files · `1,085` lines · `14/14` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** None (`std` only)
 

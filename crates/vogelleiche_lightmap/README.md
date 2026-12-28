@@ -3,7 +3,7 @@
 Automatic UV2 planar chart unwrapping + shelf atlas packing and deterministic CPU lightmap baking with `Bvh3d` shadow rays, hemisphere AO / 1-bounce GI, and conservative seam dilation.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_shape`](../vogelleiche_shape/README.md), [`vogelleiche_color`](../vogelleiche_color/README.md), [`vogelleiche_mesh`](../vogelleiche_mesh/README.md), [`vogelleiche_spatial`](../vogelleiche_spatial/README.md), [`vogelleiche_light`](../vogelleiche_light/README.md), [`vogelleiche_image`](../vogelleiche_image/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_app`](../vogelleiche_app/README.md)
 
 ## Modules

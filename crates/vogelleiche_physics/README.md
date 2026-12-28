@@ -10,7 +10,7 @@
 Deterministic Pure-Blood 2D and 3D rigid-body physics engine, joints, spatial queries, collision events, articulated ragdolls, and ECS plugin.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `11` `.blood` files · `6,078` lines · `13/13` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_shape`](../vogelleiche_shape/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_transform`](../vogelleiche_transform/README.md), [`vogelleiche_time`](../vogelleiche_time/README.md), [`vogelleiche_app`](../vogelleiche_app/README.md), [`vogelleiche_mesh`](../vogelleiche_mesh/README.md)
 

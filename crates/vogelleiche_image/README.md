@@ -10,7 +10,7 @@
 CPU-side texture images, GPU descriptor & sampler metadata, pure-Blood PNG (RFC 2083 + RFC 1950 zlib + RFC 1951 DEFLATE)/PPM/BMP/TGA codecs, magic-byte format detection, and guillotine dynamic texture atlases.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `8` `.blood` files · `3,091` lines · `12/12` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** `vogelleiche_math`, `vogelleiche_color`
 

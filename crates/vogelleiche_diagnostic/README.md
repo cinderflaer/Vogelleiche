@@ -10,7 +10,7 @@
 Runtime diagnostics store, bounded measurement history with EMA smoothing, and frame counters.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `5` `.blood` files · `555` lines · `4/4` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_platform`](../vogelleiche_platform/README.md)
 

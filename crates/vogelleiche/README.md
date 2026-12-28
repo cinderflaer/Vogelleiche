@@ -9,7 +9,7 @@
 Top-level Pure-Blood Vogelleiche Game Authoring SDK, 2D/3D/UI software framebuffer renderer, and headless E2E smoke binary.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `entry: "vogelleiche.main"`, `caps: [.Stdio]`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `entry: "vogelleiche.main"`, `caps: [.Stdio]`)
 
 ## Modules
 

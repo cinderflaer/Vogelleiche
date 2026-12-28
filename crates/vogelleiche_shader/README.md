@@ -10,7 +10,7 @@
 Shader source representation (WGSL/WESL/GLSL/SPIR-V), import directive parsing, conditional/import preprocessor with cycle detection, and dependency-tracking shader cache.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `4` `.blood` files · `1,038` lines · `4/4` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** none
 

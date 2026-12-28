@@ -10,7 +10,7 @@
 Zero-dependency lexer, span tracker, AST, and recursive-descent parser for Vogelleiche scene notation (BSN).
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `8` `.blood` files · `1,448` lines · `6/6` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** None (`std` only)
 

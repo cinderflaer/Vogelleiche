@@ -10,7 +10,7 @@
 Pure-Blood TrueType (`.ttf`) SFNT font parser & anti-aliased glyph rasterizer, multi-line text layout, RGBA8 dynamic glyph texture atlases, rich multi-span text buffers, password masking, viewport scrolling, and UTF-8 char-boundary-safe text editing.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `11` `.blood` files · `4,060` lines · `9/9` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** `vogelleiche_math`, `vogelleiche_color`, `vogelleiche_image`, `vogelleiche_asset`
 

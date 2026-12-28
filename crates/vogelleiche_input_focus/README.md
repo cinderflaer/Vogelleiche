@@ -10,7 +10,7 @@
 UI input focus tracking, bubbling focused input events, sequential tab-group navigation, and 2D compass-octant directional navigation.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `4` source `.blood` files · `1,408` lines · `4/4` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_input`](../vogelleiche_input/README.md)
 

@@ -10,7 +10,7 @@
 Parametric curves, intervals, 39 easing functions, cubic splines, and composable curve adaptors.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `8` `.blood` files · `1,788` lines · `4/4` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md)
 

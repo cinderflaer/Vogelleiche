@@ -10,7 +10,7 @@
 Pure-Blood implementation of the Vogelleiche Remote Protocol (VRP): JSON-RPC 2.0 single and batch framing, live ECS/reflection method routing (`world.*`, `registry.schema`, `rpc.discover`, and custom `vogelleiche/*` handlers), tick-to-tick watch delta subscriptions, JSON Schema & OpenRPC 1.3.2 discovery, pure-Blood HTTP/1.1 framing, live OS TCP HTTP/1.1 server & client (`std.sys.Net`), and `RemotePlugin` schedule integration.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`, `test_caps: [.Net]`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`, `test_caps: [.Net]`)
 - **Stats:** `11` `.blood` files · `4,498` lines · `9/9` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_app`](../vogelleiche_app/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_platform`](../vogelleiche_platform/README.md), [`vogelleiche_reflect`](../vogelleiche_reflect/README.md), [`vogelleiche_utils`](../vogelleiche_utils/README.md)
 

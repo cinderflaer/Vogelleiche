@@ -10,7 +10,7 @@
 Physically-based 3D rendering and material system for Vogelleiche: metallic-roughness `StandardMaterial` with std140 GPU uniform packing and `MaterialDescriptor` specialization, distance and atmospheric fog falloff curves, screen-space ambient occlusion (SSAO), screen-space reflections (SSR), and screen-space specular transmission settings, `MeshPipelineKey` shader-def generation, per-mesh 3x4 affine `MeshUniform` packing, wireframe/lightmap/decal components, a Pure-Blood Cook-Torrance PBR BRDF evaluator, and all 84 bundled PBR WESL shader modules.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `7` `.blood` files · `1,796` lines · `84` `.wesl` shaders · `9/9` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_color`](../vogelleiche_color/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_app`](../vogelleiche_app/README.md), [`vogelleiche_asset`](../vogelleiche_asset/README.md), [`vogelleiche_image`](../vogelleiche_image/README.md), [`vogelleiche_mesh`](../vogelleiche_mesh/README.md), [`vogelleiche_shader`](../vogelleiche_shader/README.md), [`vogelleiche_material`](../vogelleiche_material/README.md), [`vogelleiche_camera`](../vogelleiche_camera/README.md), [`vogelleiche_light`](../vogelleiche_light/README.md), [`vogelleiche_transform`](../vogelleiche_transform/README.md), [`vogelleiche_render`](../vogelleiche_render/README.md), [`vogelleiche_extract`](../vogelleiche_extract/README.md)
 

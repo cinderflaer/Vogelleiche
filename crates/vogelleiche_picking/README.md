@@ -10,7 +10,7 @@
 Pointer abstraction, multi-backend hit coalescing, hover & capture state, click/drag-and-drop event state machine, and Möller–Trumbore 3D mesh raycasting.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `6` `.blood` files · `2,461` lines · `9/9` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_shape`](../vogelleiche_shape/README.md), [`vogelleiche_transform`](../vogelleiche_transform/README.md), [`vogelleiche_mesh`](../vogelleiche_mesh/README.md), [`vogelleiche_camera`](../vogelleiche_camera/README.md), [`vogelleiche_window`](../vogelleiche_window/README.md), [`vogelleiche_input`](../vogelleiche_input/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md)
 

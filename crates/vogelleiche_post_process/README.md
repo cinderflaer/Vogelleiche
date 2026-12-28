@@ -10,7 +10,7 @@
 Post-processing effects and render-graph composition for Vogelleiche: HDR `Bloom` (`NATURAL`, `OLD_SCHOOL`, `ANAMORPHIC` presets, `BloomPrefilter`, `BloomCompositeMode`, `mip_chain_count`), `MotionBlur`, `DepthOfField` (`Bokeh`/`Gaussian`, `PhysicalCameraParameters`, `from_physical_camera`, `coc_scale_factor`), `ChromaticAberration`, `AutoExposure` (linear-to-exponential EV100 adaptation), `EffectStack`, `PostProcessGraphBuilder` wiring enabled effects into `vogelleiche_render.RenderGraph`, and `9` bundled WESL shaders.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `8` `.blood` files · `780` lines · `9` `.wesl` shaders · `6/6` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_asset`](../vogelleiche_asset/README.md), [`vogelleiche_image`](../vogelleiche_image/README.md), [`vogelleiche_shader`](../vogelleiche_shader/README.md), [`vogelleiche_render`](../vogelleiche_render/README.md), [`vogelleiche_core_pipeline`](../vogelleiche_core_pipeline/README.md)
 

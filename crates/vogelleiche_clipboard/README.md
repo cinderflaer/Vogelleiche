@@ -10,7 +10,7 @@
 Clipboard resource, pluggable backend hooks, and pure-Blood Linux Wayland (`wl-clipboard`) / X11 (`xclip`, `xsel`) OS clipboard adapter with automatic in-memory fallback.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `5` `.blood` files · `535` lines · `7/7` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** None (`std` only)
 

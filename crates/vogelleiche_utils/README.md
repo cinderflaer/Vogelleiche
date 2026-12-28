@@ -10,7 +10,7 @@
 Engine utilities: memory-size formatting, bloom filters, parallel slot queues, chunked channels, and type-name shorteners.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `11` `.blood` files · `1,315` lines · `11/11` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** None (`std` only)
 

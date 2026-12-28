@@ -10,7 +10,7 @@
 Structured logging levels, module-prefix filter parsing, ring-buffered sinks, and log-once helpers.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `3` `.blood` files · `456` lines · `4/4` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_utils`](../vogelleiche_utils/README.md), [`vogelleiche_platform`](../vogelleiche_platform/README.md)
 

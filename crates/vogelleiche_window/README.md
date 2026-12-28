@@ -10,7 +10,7 @@
 Platform-agnostic window configuration, DPI resolution scaling, monitor/video-mode descriptors, cursor icons/options, safe raw handle descriptors, window events, and exit policy plugin.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `7` `.blood` files · `1,533` lines · `6/6` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_app`](../vogelleiche_app/README.md), [`vogelleiche_input`](../vogelleiche_input/README.md), [`vogelleiche_platform`](../vogelleiche_platform/README.md)
 

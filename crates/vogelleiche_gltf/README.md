@@ -10,7 +10,7 @@
 Pure-Blood glTF 2.0 and GLB binary asset loader with Base64 / `data:` URI decoding, GLB container parsing and encoding, full glTF 2.0 JSON schema parsing, strided binary accessor reading, and conversion into `vogelleiche_mesh.Mesh`, `vogelleiche_transform.Transform`, `vogelleiche_material.AlphaMode`, `vogelleiche_camera.Projection`, and `vogelleiche_animation.AnimationClip`.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `7` `.blood` files · `2,994` lines · `7/7` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_color`](../vogelleiche_color/README.md), [`vogelleiche_transform`](../vogelleiche_transform/README.md), [`vogelleiche_mesh`](../vogelleiche_mesh/README.md), [`vogelleiche_material`](../vogelleiche_material/README.md), [`vogelleiche_animation`](../vogelleiche_animation/README.md), [`vogelleiche_camera`](../vogelleiche_camera/README.md)
 

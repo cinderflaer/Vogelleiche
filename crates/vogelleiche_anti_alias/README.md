@@ -10,7 +10,7 @@
 Post-process and temporal anti-aliasing and sharpening for Vogelleiche: Fast Approximate Anti-Aliasing (`Fxaa` + `Sensitivity`), Subpixel Morphological Anti-Aliasing (`Smaa` + `SmaaPreset`), Temporal Anti-Aliasing (`TemporalAntiAliasing` + `TemporalJitter` with Halton `(2, 3)` subpixel jitter generation), Contrast Adaptive Sharpening (`ContrastAdaptiveSharpening`), and `4` bundled WESL shaders.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
 - **Stats:** `6` `.blood` files · `472` lines · `4` `.wesl` shaders · `5/5` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_shader`](../vogelleiche_shader/README.md), [`vogelleiche_render`](../vogelleiche_render/README.md), [`vogelleiche_core_pipeline`](../vogelleiche_core_pipeline/README.md)
 
