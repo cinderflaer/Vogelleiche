@@ -1,0 +1,174 @@
+namespace vogelleiche_core_pipeline
+
+/// Canonical name of the 2D core render graph.
+pub const CORE_2D_GRAPH_NAME: str = "core_2d"
+
+/// Depth texture format used by the 2D core pipeline.
+pub const CORE_2D_DEPTH_FORMAT: vogelleiche_image.TextureFormat = .Depth32Float
+
+/// Slot name carrying the active color `TextureView` across 2D pipeline passes.
+pub const CORE_2D_VIEW_TARGET_SLOT: str = "view_target"
+
+/// Well-known render graph nodes in the `Core2d` pipeline.
+@derive(Copy, Eq, Hash)
+pub enum Core2dNode {
+    StartMainPass
+    MainOpaquePass
+    MainTransparentPass
+    Tonemapping
+    EndMainPassPostProcessing
+    Upscaling
+}
+
+/// Returns the canonical render graph node name for `node`.
+pub fn Core2dNode.as_str(node: Core2dNode) -> str {
+    match node {
+        .StartMainPass => "start_main_pass_2d"
+        .MainOpaquePass => "main_opaque_pass_2d"
+        .MainTransparentPass => "main_transparent_pass_2d"
+        .Tonemapping => "tonemapping_2d"
+        .EndMainPassPostProcessing => "end_main_pass_post_processing_2d"
+        .Upscaling => "upscaling_2d"
+    }
+}
+
+/// Returns the `RenderLabel` corresponding to `node`.
+pub fn Core2dNode.label(node: Core2dNode) -> vogelleiche_render.RenderLabel {
+    vogelleiche_render.RenderLabel.new(node.as_str())
+}
+
+priv fn core_2d_start_node_run(
+    mut ctx: vogelleiche_render.RenderGraphContext,
+    mut _world: vogelleiche_ecs.world.World,
+) {
+    match try { ctx.set_output(0, .TextureView(1))? } {
+        .Ok(_) => {}
+        .Err(_) => ctx.fail_node("failed to write start_main_pass_2d view_target output")
+    }
+}
+
+priv fn core_2d_passthrough_node_run(
+    mut ctx: vogelleiche_render.RenderGraphContext,
+    mut _world: vogelleiche_ecs.world.World,
+) {
+    match try { ctx.get_input(0)? } {
+        .Ok(incoming) => {
+            match try { ctx.set_output(0, incoming)? } {
+                .Ok(_) => {}
+                .Err(_) => ctx.fail_node("failed to forward view_target output")
+            }
+        }
+        .Err(_) => ctx.fail_node("missing view_target input")
+    }
+}
+
+priv fn core_2d_upscaling_node_run(
+    mut ctx: vogelleiche_render.RenderGraphContext,
+    mut _world: vogelleiche_ecs.world.World,
+) {
+    match try { ctx.get_input(0)? } {
+        .Ok(_) => {}
+        .Err(_) => ctx.fail_node("missing upscaling_2d view_target input")
+    }
+}
+
+/// 2D core pipeline render graph wrapper and builder.
+pub struct Core2d {
+    pub graph: vogelleiche_render.RenderGraph
+}
+
+/// Returns the `RenderLabel` identifying the `Core2d` render graph.
+pub fn Core2d.graph_label() -> vogelleiche_render.RenderLabel {
+    vogelleiche_render.RenderLabel.new(CORE_2D_GRAPH_NAME)
+}
+
+/// Builds and validates the standard `Core2d` `RenderGraph`:
+/// `StartMainPass -> MainOpaquePass -> MainTransparentPass -> Tonemapping -> EndMainPassPostProcessing -> Upscaling`.
+pub fn Core2d.build() -> vogelleiche_render.RenderGraph fails { vogelleiche_render.RenderGraphError } {
+    let graph = vogelleiche_render.RenderGraph.new()
+
+    let start = vogelleiche_render.RenderGraphNode.new(
+        Core2dNode.StartMainPass.as_str(),
+        core_2d_start_node_run,
+    ).with_outputs([vogelleiche_render.SlotInfo.new(CORE_2D_VIEW_TARGET_SLOT, .TextureView)])
+
+    let opaque = vogelleiche_render.RenderGraphNode.new(
+        Core2dNode.MainOpaquePass.as_str(),
+        core_2d_passthrough_node_run,
+    )
+        .with_inputs([vogelleiche_render.SlotInfo.new(CORE_2D_VIEW_TARGET_SLOT, .TextureView)])
+        .with_outputs([vogelleiche_render.SlotInfo.new(CORE_2D_VIEW_TARGET_SLOT, .TextureView)])
+
+    let transparent = vogelleiche_render.RenderGraphNode.new(
+        Core2dNode.MainTransparentPass.as_str(),
+        core_2d_passthrough_node_run,
+    )
+        .with_inputs([vogelleiche_render.SlotInfo.new(CORE_2D_VIEW_TARGET_SLOT, .TextureView)])
+        .with_outputs([vogelleiche_render.SlotInfo.new(CORE_2D_VIEW_TARGET_SLOT, .TextureView)])
+
+    let tonemapping = vogelleiche_render.RenderGraphNode.new(
+        Core2dNode.Tonemapping.as_str(),
+        core_2d_passthrough_node_run,
+    )
+        .with_inputs([vogelleiche_render.SlotInfo.new(CORE_2D_VIEW_TARGET_SLOT, .TextureView)])
+        .with_outputs([vogelleiche_render.SlotInfo.new(CORE_2D_VIEW_TARGET_SLOT, .TextureView)])
+
+    let end_pp = vogelleiche_render.RenderGraphNode.new(
+        Core2dNode.EndMainPassPostProcessing.as_str(),
+        core_2d_passthrough_node_run,
+    )
+        .with_inputs([vogelleiche_render.SlotInfo.new(CORE_2D_VIEW_TARGET_SLOT, .TextureView)])
+        .with_outputs([vogelleiche_render.SlotInfo.new(CORE_2D_VIEW_TARGET_SLOT, .TextureView)])
+
+    let upscaling = vogelleiche_render.RenderGraphNode.new(
+        Core2dNode.Upscaling.as_str(),
+        core_2d_upscaling_node_run,
+    ).with_inputs([vogelleiche_render.SlotInfo.new(CORE_2D_VIEW_TARGET_SLOT, .TextureView)])
+
+    graph.add_node(move start)?
+    graph.add_node(move opaque)?
+    graph.add_node(move transparent)?
+    graph.add_node(move tonemapping)?
+    graph.add_node(move end_pp)?
+    graph.add_node(move upscaling)?
+
+    let slot = vogelleiche_render.SlotLabel.name(CORE_2D_VIEW_TARGET_SLOT)
+    graph.add_slot_edge(
+        Core2dNode.StartMainPass.as_str(),
+        slot,
+        Core2dNode.MainOpaquePass.as_str(),
+        slot,
+    )?
+    graph.add_slot_edge(
+        Core2dNode.MainOpaquePass.as_str(),
+        slot,
+        Core2dNode.MainTransparentPass.as_str(),
+        slot,
+    )?
+    graph.add_slot_edge(
+        Core2dNode.MainTransparentPass.as_str(),
+        slot,
+        Core2dNode.Tonemapping.as_str(),
+        slot,
+    )?
+    graph.add_slot_edge(
+        Core2dNode.Tonemapping.as_str(),
+        slot,
+        Core2dNode.EndMainPassPostProcessing.as_str(),
+        slot,
+    )?
+    graph.add_slot_edge(
+        Core2dNode.EndMainPassPostProcessing.as_str(),
+        slot,
+        Core2dNode.Upscaling.as_str(),
+        slot,
+    )?
+
+    graph.validate()?
+    graph
+}
+
+/// Builds a `Core2d` wrapper containing the validated 2D `RenderGraph`.
+pub fn Core2d.build_graph() -> Core2d fails { vogelleiche_render.RenderGraphError } {
+    Core2d { graph: Core2d.build()? }
+}

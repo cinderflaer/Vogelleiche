@@ -1,0 +1,113 @@
+namespace vogelleiche_anti_alias
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "fxaa_defaults_and_sensitivity_ordering" {
+    let fxaa = Fxaa.default()
+    assert(fxaa.enabled)
+    assert(fxaa.is_active())
+    assert(fxaa.edge_threshold == .High)
+    assert(fxaa.edge_threshold_min == .High)
+    assert(Sensitivity.Low.as_str() == "LOW")
+    assert(Sensitivity.Extreme.as_str() == "EXTREME")
+
+    // Higher sensitivity lowers contrast threshold (detects softer edges)
+    assert(Sensitivity.Low.edge_threshold_value() > Sensitivity.Medium.edge_threshold_value())
+    assert(Sensitivity.Medium.edge_threshold_value() > Sensitivity.High.edge_threshold_value())
+    assert(Sensitivity.High.edge_threshold_value() > Sensitivity.Ultra.edge_threshold_value())
+    assert(Sensitivity.Ultra.edge_threshold_value() > Sensitivity.Extreme.edge_threshold_value())
+
+    let defs = fxaa.shader_defs()
+    assert(defs.len() == 2)
+    assert(!Fxaa.disabled().is_active())
+}
+
+test "smaa_presets_and_capabilities" {
+    let smaa = Smaa.default()
+    assert(smaa.preset == .High)
+    assert(SmaaPreset.Low.max_search_steps() == 4)
+    assert(SmaaPreset.Medium.max_search_steps() == 8)
+    assert(SmaaPreset.High.max_search_steps() == 16)
+    assert(SmaaPreset.Ultra.max_search_steps() == 32)
+    assert(!SmaaPreset.Low.corner_rounding_enabled())
+    assert(!SmaaPreset.Medium.corner_rounding_enabled())
+    assert(SmaaPreset.High.corner_rounding_enabled())
+    assert(SmaaPreset.Ultra.corner_rounding_enabled())
+    assert(SmaaPreset.Ultra.shader_def() == "SMAA_PRESET_ULTRA")
+}
+
+test "halton_sequence_and_temporal_jitter_distribution" {
+    let taa = TemporalAntiAliasing.default()
+    assert(taa.reset)
+    assert(!TemporalAntiAliasing.new(false).reset)
+
+    // Exact Halton base-2 and base-3 terms
+    assert(approx_eq(halton_sequence(1, 2), 0.5, 1.0e-6))
+    assert(approx_eq(halton_sequence(2, 2), 0.25, 1.0e-6))
+    assert(approx_eq(halton_sequence(3, 2), 0.75, 1.0e-6))
+    assert(approx_eq(halton_sequence(4, 2), 0.125, 1.0e-6))
+    assert(approx_eq(halton_sequence(1, 3), 1.0 / 3.0, 1.0e-5))
+    assert(approx_eq(halton_sequence(2, 3), 2.0 / 3.0, 1.0e-5))
+    assert(approx_eq(halton_sequence(3, 3), 1.0 / 9.0, 1.0e-5))
+
+    // Verify 16-frame Halton(2, 3) subpixel distribution
+    let jitter = TemporalJitter.default()
+    let samples: Vec<vogelleiche_math.Vec2> = []
+    let sum_x: f32 = 0.0
+    let sum_y: f32 = 0.0
+    for f in 0..16 {
+        let p = jitter.advance()
+        assert(p.x >= -0.5 && p.x <= 0.5)
+        assert(p.y >= -0.5 && p.y <= 0.5)
+        assert(p == jitter_for_frame(f.to_u32()))
+        sum_x += p.x
+        sum_y += p.y
+        for prev in 0..samples.len() {
+            let dx = std.f32.abs(samples[prev].x - p.x)
+            let dy = std.f32.abs(samples[prev].y - p.y)
+            assert(dx > 1.0e-5 || dy > 1.0e-5)
+        }
+        samples.push(p)
+    }
+
+    // Well-balanced around origin
+    let mean_x = sum_x / 16.0
+    let mean_y = sum_y / 16.0
+    assert(std.f32.abs(mean_x) < 0.1)
+    assert(std.f32.abs(mean_y) < 0.1)
+
+    // 16-frame periodic wrap
+    assert(jitter_for_frame(0) == jitter_for_frame(16))
+
+    // NDC offset conversion
+    let j = TemporalJitter.new(vogelleiche_math.Vec2.new(0.25, -0.5))
+    let ndc = j.ndc_offset(100.0, 200.0)
+    assert(approx_eq(ndc.x, 0.005, 1.0e-6))
+    assert(approx_eq(ndc.y, 0.005, 1.0e-6))
+}
+
+test "cas_settings_clamping_and_defs" {
+    let cas = ContrastAdaptiveSharpening.default()
+    assert(cas.is_active())
+    assert(approx_eq(cas.clamped_strength(), 0.6, 1.0e-6))
+    assert(cas.shader_defs().len() == 0)
+
+    let hot = ContrastAdaptiveSharpening.new(2.5, true)
+    assert(approx_eq(hot.clamped_strength(), 1.0, 1.0e-6))
+    assert(hot.shader_defs().len() == 1)
+
+    let zero = ContrastAdaptiveSharpening.new(0.0, false)
+    assert(!zero.is_active())
+    assert(!ContrastAdaptiveSharpening.disabled().is_active())
+}
+
+test "anti_alias_shader_manifest" {
+    let paths = anti_alias_shader_paths()
+    assert(paths.len() == ANTI_ALIAS_SHADER_COUNT)
+    assert(ANTI_ALIAS_SHADER_COUNT == 4)
+    for i in 0..paths.len() {
+        assert(paths[i].ends_with(".wesl"))
+    }
+}

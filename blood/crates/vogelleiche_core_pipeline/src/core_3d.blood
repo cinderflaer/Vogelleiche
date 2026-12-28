@@ -1,0 +1,303 @@
+namespace vogelleiche_core_pipeline
+
+/// Canonical name of the 3D core render graph.
+pub const CORE_3D_GRAPH_NAME: str = "core_3d"
+
+/// Depth texture format used by the 3D core pipeline.
+pub const CORE_3D_DEPTH_FORMAT: vogelleiche_image.TextureFormat = .Depth32Float
+
+/// Slot name carrying the active color `TextureView` across 3D pipeline passes.
+pub const CORE_3D_VIEW_TARGET_SLOT: str = "view_target"
+
+/// Slot name carrying the prepass depth/normal/motion `TextureView` into downstream 3D passes.
+pub const CORE_3D_PREPASS_SLOT: str = "prepass_target"
+
+/// Well-known render graph nodes in the `Core3d` pipeline.
+@derive(Copy, Eq, Hash)
+pub enum Core3dNode {
+    Prepass
+    Deferred
+    StartMainPass
+    MainOpaquePass
+    MainTransparentPass
+    OitResolve
+    Tonemapping
+    EndMainPassPostProcessing
+    Upscaling
+}
+
+/// Returns the canonical render graph node name for `node`.
+pub fn Core3dNode.as_str(node: Core3dNode) -> str {
+    match node {
+        .Prepass => "prepass"
+        .Deferred => "deferred"
+        .StartMainPass => "start_main_pass_3d"
+        .MainOpaquePass => "main_opaque_pass_3d"
+        .MainTransparentPass => "main_transparent_pass_3d"
+        .OitResolve => "oit_resolve"
+        .Tonemapping => "tonemapping_3d"
+        .EndMainPassPostProcessing => "end_main_pass_post_processing_3d"
+        .Upscaling => "upscaling_3d"
+    }
+}
+
+/// Returns the `RenderLabel` corresponding to `node`.
+pub fn Core3dNode.label(node: Core3dNode) -> vogelleiche_render.RenderLabel {
+    vogelleiche_render.RenderLabel.new(node.as_str())
+}
+
+/// Feature toggles controlling optional passes wired into a `Core3d` `RenderGraph`.
+@derive(Copy, Eq, Hash)
+pub struct Core3dConfig {
+    pub enable_prepass: bool
+    pub enable_deferred: bool
+    pub enable_oit: bool
+}
+
+/// Returns the full `Core3dConfig` with `Prepass`, `Deferred`, and `OitResolve` enabled.
+pub fn Core3dConfig.full() -> Core3dConfig {
+    Core3dConfig {
+        enable_prepass: true
+        enable_deferred: true
+        enable_oit: true
+    }
+}
+
+/// Returns a minimal forward-only `Core3dConfig` (no prepass, deferred, or OIT).
+pub fn Core3dConfig.forward_only() -> Core3dConfig {
+    Core3dConfig {
+        enable_prepass: false
+        enable_deferred: false
+        enable_oit: false
+    }
+}
+
+/// Returns the default `Core3dConfig` (all optional passes enabled).
+pub fn Core3dConfig.default() -> Core3dConfig {
+    Core3dConfig.full()
+}
+
+priv fn core_3d_prepass_node_run(
+    mut ctx: vogelleiche_render.RenderGraphContext,
+    mut _world: vogelleiche_ecs.world.World,
+) {
+    match try { ctx.set_output(0, .TextureView(10))? } {
+        .Ok(_) => {}
+        .Err(_) => ctx.fail_node("failed to write prepass_target output")
+    }
+}
+
+priv fn core_3d_start_node_run(
+    mut ctx: vogelleiche_render.RenderGraphContext,
+    mut _world: vogelleiche_ecs.world.World,
+) {
+    match try { ctx.set_output(0, .TextureView(1))? } {
+        .Ok(_) => {}
+        .Err(_) => ctx.fail_node("failed to write start_main_pass_3d view_target output")
+    }
+}
+
+priv fn core_3d_passthrough_node_run(
+    mut ctx: vogelleiche_render.RenderGraphContext,
+    mut _world: vogelleiche_ecs.world.World,
+) {
+    match try { ctx.get_input(0)? } {
+        .Ok(incoming) => {
+            match try { ctx.set_output(0, incoming)? } {
+                .Ok(_) => {}
+                .Err(_) => ctx.fail_node("failed to forward 3d slot output")
+            }
+        }
+        .Err(_) => ctx.fail_node("missing 3d slot input")
+    }
+}
+
+priv fn core_3d_upscaling_node_run(
+    mut ctx: vogelleiche_render.RenderGraphContext,
+    mut _world: vogelleiche_ecs.world.World,
+) {
+    match try { ctx.get_input(0)? } {
+        .Ok(_) => {}
+        .Err(_) => ctx.fail_node("missing upscaling_3d view_target input")
+    }
+}
+
+/// 3D core pipeline render graph wrapper and builder.
+pub struct Core3d {
+    pub config: Core3dConfig
+    pub graph: vogelleiche_render.RenderGraph
+}
+
+/// Returns the `RenderLabel` identifying the `Core3d` render graph.
+pub fn Core3d.graph_label() -> vogelleiche_render.RenderLabel {
+    vogelleiche_render.RenderLabel.new(CORE_3D_GRAPH_NAME)
+}
+
+/// Builds and validates the full `Core3d` `RenderGraph` with all standard 3D nodes:
+/// `Prepass -> Deferred -> StartMainPass -> MainOpaquePass -> MainTransparentPass -> OitResolve -> Tonemapping -> EndMainPassPostProcessing -> Upscaling`.
+pub fn Core3d.build() -> vogelleiche_render.RenderGraph fails { vogelleiche_render.RenderGraphError } {
+    Core3d.build_with_config(Core3dConfig.full())?
+}
+
+/// Builds and validates a `Core3d` `RenderGraph` tailored to `config`.
+pub fn Core3d.build_with_config(
+    config: Core3dConfig,
+) -> vogelleiche_render.RenderGraph fails { vogelleiche_render.RenderGraphError } {
+    let graph = vogelleiche_render.RenderGraph.new()
+
+    if config.enable_prepass {
+        let prepass = vogelleiche_render.RenderGraphNode.new(
+            Core3dNode.Prepass.as_str(),
+            core_3d_prepass_node_run,
+        ).with_outputs([vogelleiche_render.SlotInfo.new(CORE_3D_PREPASS_SLOT, .TextureView)])
+        graph.add_node(move prepass)?
+    }
+
+    if config.enable_deferred {
+        let deferred = if config.enable_prepass {
+            vogelleiche_render.RenderGraphNode.new(
+                Core3dNode.Deferred.as_str(),
+                core_3d_passthrough_node_run,
+            )
+                .with_inputs([vogelleiche_render.SlotInfo.new(CORE_3D_PREPASS_SLOT, .TextureView)])
+                .with_outputs([vogelleiche_render.SlotInfo.new(CORE_3D_PREPASS_SLOT, .TextureView)])
+        } else {
+            vogelleiche_render.RenderGraphNode.new(
+                Core3dNode.Deferred.as_str(),
+                core_3d_prepass_node_run,
+            ).with_outputs([vogelleiche_render.SlotInfo.new(CORE_3D_PREPASS_SLOT, .TextureView)])
+        }
+        graph.add_node(move deferred)?
+    }
+
+    let start = vogelleiche_render.RenderGraphNode.new(
+        Core3dNode.StartMainPass.as_str(),
+        core_3d_start_node_run,
+    ).with_outputs([vogelleiche_render.SlotInfo.new(CORE_3D_VIEW_TARGET_SLOT, .TextureView)])
+
+    let opaque = vogelleiche_render.RenderGraphNode.new(
+        Core3dNode.MainOpaquePass.as_str(),
+        core_3d_passthrough_node_run,
+    )
+        .with_inputs([vogelleiche_render.SlotInfo.new(CORE_3D_VIEW_TARGET_SLOT, .TextureView)])
+        .with_outputs([vogelleiche_render.SlotInfo.new(CORE_3D_VIEW_TARGET_SLOT, .TextureView)])
+
+    let transparent = vogelleiche_render.RenderGraphNode.new(
+        Core3dNode.MainTransparentPass.as_str(),
+        core_3d_passthrough_node_run,
+    )
+        .with_inputs([vogelleiche_render.SlotInfo.new(CORE_3D_VIEW_TARGET_SLOT, .TextureView)])
+        .with_outputs([vogelleiche_render.SlotInfo.new(CORE_3D_VIEW_TARGET_SLOT, .TextureView)])
+
+    graph.add_node(move start)?
+    graph.add_node(move opaque)?
+    graph.add_node(move transparent)?
+
+    if config.enable_oit {
+        let oit = vogelleiche_render.RenderGraphNode.new(
+            Core3dNode.OitResolve.as_str(),
+            core_3d_passthrough_node_run,
+        )
+            .with_inputs([vogelleiche_render.SlotInfo.new(CORE_3D_VIEW_TARGET_SLOT, .TextureView)])
+            .with_outputs([vogelleiche_render.SlotInfo.new(CORE_3D_VIEW_TARGET_SLOT, .TextureView)])
+        graph.add_node(move oit)?
+    }
+
+    let tonemapping = vogelleiche_render.RenderGraphNode.new(
+        Core3dNode.Tonemapping.as_str(),
+        core_3d_passthrough_node_run,
+    )
+        .with_inputs([vogelleiche_render.SlotInfo.new(CORE_3D_VIEW_TARGET_SLOT, .TextureView)])
+        .with_outputs([vogelleiche_render.SlotInfo.new(CORE_3D_VIEW_TARGET_SLOT, .TextureView)])
+
+    let end_pp = vogelleiche_render.RenderGraphNode.new(
+        Core3dNode.EndMainPassPostProcessing.as_str(),
+        core_3d_passthrough_node_run,
+    )
+        .with_inputs([vogelleiche_render.SlotInfo.new(CORE_3D_VIEW_TARGET_SLOT, .TextureView)])
+        .with_outputs([vogelleiche_render.SlotInfo.new(CORE_3D_VIEW_TARGET_SLOT, .TextureView)])
+
+    let upscaling = vogelleiche_render.RenderGraphNode.new(
+        Core3dNode.Upscaling.as_str(),
+        core_3d_upscaling_node_run,
+    ).with_inputs([vogelleiche_render.SlotInfo.new(CORE_3D_VIEW_TARGET_SLOT, .TextureView)])
+
+    graph.add_node(move tonemapping)?
+    graph.add_node(move end_pp)?
+    graph.add_node(move upscaling)?
+
+    let prepass_slot = vogelleiche_render.SlotLabel.name(CORE_3D_PREPASS_SLOT)
+    if config.enable_prepass && config.enable_deferred {
+        graph.add_slot_edge(
+            Core3dNode.Prepass.as_str(),
+            prepass_slot,
+            Core3dNode.Deferred.as_str(),
+            prepass_slot,
+        )?
+        graph.add_node_edge(Core3dNode.Deferred.as_str(), Core3dNode.StartMainPass.as_str())?
+    } else if config.enable_prepass {
+        graph.add_node_edge(Core3dNode.Prepass.as_str(), Core3dNode.StartMainPass.as_str())?
+    } else if config.enable_deferred {
+        graph.add_node_edge(Core3dNode.Deferred.as_str(), Core3dNode.StartMainPass.as_str())?
+    }
+
+    let view_slot = vogelleiche_render.SlotLabel.name(CORE_3D_VIEW_TARGET_SLOT)
+    graph.add_slot_edge(
+        Core3dNode.StartMainPass.as_str(),
+        view_slot,
+        Core3dNode.MainOpaquePass.as_str(),
+        view_slot,
+    )?
+    graph.add_slot_edge(
+        Core3dNode.MainOpaquePass.as_str(),
+        view_slot,
+        Core3dNode.MainTransparentPass.as_str(),
+        view_slot,
+    )?
+
+    if config.enable_oit {
+        graph.add_slot_edge(
+            Core3dNode.MainTransparentPass.as_str(),
+            view_slot,
+            Core3dNode.OitResolve.as_str(),
+            view_slot,
+        )?
+        graph.add_slot_edge(
+            Core3dNode.OitResolve.as_str(),
+            view_slot,
+            Core3dNode.Tonemapping.as_str(),
+            view_slot,
+        )?
+    } else {
+        graph.add_slot_edge(
+            Core3dNode.MainTransparentPass.as_str(),
+            view_slot,
+            Core3dNode.Tonemapping.as_str(),
+            view_slot,
+        )?
+    }
+
+    graph.add_slot_edge(
+        Core3dNode.Tonemapping.as_str(),
+        view_slot,
+        Core3dNode.EndMainPassPostProcessing.as_str(),
+        view_slot,
+    )?
+    graph.add_slot_edge(
+        Core3dNode.EndMainPassPostProcessing.as_str(),
+        view_slot,
+        Core3dNode.Upscaling.as_str(),
+        view_slot,
+    )?
+
+    graph.validate()?
+    graph
+}
+
+/// Builds a `Core3d` wrapper containing the validated 3D `RenderGraph` for `config`.
+pub fn Core3d.build_graph(config: Core3dConfig) -> Core3d fails { vogelleiche_render.RenderGraphError } {
+    Core3d {
+        config
+        graph: Core3d.build_with_config(config)?
+    }
+}

@@ -1,0 +1,260 @@
+namespace vogelleiche_core_pipeline
+
+/// Tonemapping operator applied to map HDR linear scene radiance into SDR display range.
+@derive(Copy, Eq, Hash)
+pub enum Tonemapping {
+    /// Bypass tonemapping (passes linear color through directly).
+    None
+    /// Per-channel Reinhard operator `c / (1 + c)`.
+    Reinhard
+    /// Luminance-preserving Reinhard operator using Rec. 709 luminance.
+    ReinhardLuminance
+    /// Stephen Hill's fitted ACES RRT + ODT curve.
+    AcesFitted
+    /// Troy Sobotka's AgX display transform.
+    AgX
+    /// Tomasz Stachowiak's SomewhatBoringDisplayTransform.
+    SomewhatBoringDisplayTransform
+    /// Tomasz Stachowiak's Tony McMapface 3D LUT transform.
+    TonyMcMapface
+    /// Blender Filmic 3D LUT transform.
+    BlenderFilmic
+}
+
+/// Returns the default `Tonemapping` method (`TonyMcMapface`).
+pub fn Tonemapping.default() -> Tonemapping {
+    .TonyMcMapface
+}
+
+/// Returns `true` if tonemapping is active (not `Tonemapping.None`).
+pub fn Tonemapping.is_enabled(tm: Tonemapping) -> bool {
+    tm != .None
+}
+
+/// Returns `true` if `tm` requires a 3D LUT texture on the GPU.
+pub fn Tonemapping.uses_lut(tm: Tonemapping) -> bool {
+    match tm {
+        .AgX => true
+        .TonyMcMapface => true
+        .BlenderFilmic => true
+        _ => false
+    }
+}
+
+/// Returns the shader `#define` identifier for `tm`.
+pub fn Tonemapping.shader_def(tm: Tonemapping) -> str {
+    match tm {
+        .None => "TONEMAP_METHOD_NONE"
+        .Reinhard => "TONEMAP_METHOD_REINHARD"
+        .ReinhardLuminance => "TONEMAP_METHOD_REINHARD_LUMINANCE"
+        .AcesFitted => "TONEMAP_METHOD_ACES_FITTED"
+        .AgX => "TONEMAP_METHOD_AGX"
+        .SomewhatBoringDisplayTransform => "TONEMAP_METHOD_SOMEWHAT_BORING_DISPLAY_TRANSFORM"
+        .TonyMcMapface => "TONEMAP_METHOD_TONY_MC_MAPFACE"
+        .BlenderFilmic => "TONEMAP_METHOD_BLENDER_FILMIC"
+    }
+}
+
+/// Controls whether debanding dither is applied after tonemapping to reduce 8-bit color banding.
+@derive(Copy, Eq, Hash)
+pub enum DebandDither {
+    Disabled
+    Enabled
+}
+
+/// Returns the default `DebandDither` setting (`Disabled`).
+pub fn DebandDither.default() -> DebandDither {
+    .Disabled
+}
+
+/// Returns `true` if debanding dither is enabled.
+pub fn DebandDither.is_enabled(dither: DebandDither) -> bool {
+    dither == .Enabled
+}
+
+/// Returns the shader `#define` flag when enabled, or `.None` when disabled.
+pub fn DebandDither.shader_def(dither: DebandDither) -> Option<str> {
+    match dither {
+        .Enabled => .Some("DEBAND_DITHER")
+        .Disabled => .None
+    }
+}
+
+priv fn clamp01(x: f32) -> f32 {
+    std.f32.clamp(x, 0.0, 1.0)
+}
+
+priv fn max0(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else { x }
+}
+
+/// Computes Rec. 709 relative luminance (`0.2126 * r + 0.7152 * g + 0.0722 * b`).
+pub fn tonemapping_luminance(color: vogelleiche_math.Vec3) -> f32 {
+    color.x * 0.2126 + color.y * 0.7152 + color.z * 0.0722
+}
+
+/// CPU reference implementation of per-channel Reinhard tonemapping: `c / (1 + c)`.
+pub fn tonemap_reinhard(color: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    let r = max0(color.x)
+    let g = max0(color.y)
+    let b = max0(color.z)
+    vogelleiche_math.Vec3.new(
+        r / (1.0 + r),
+        g / (1.0 + g),
+        b / (1.0 + b),
+    )
+}
+
+/// CPU reference implementation of luminance-preserving Reinhard tonemapping.
+pub fn tonemap_reinhard_luminance(color: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    let r = max0(color.x)
+    let g = max0(color.y)
+    let b = max0(color.z)
+    let l_old = r * 0.2126 + g * 0.7152 + b * 0.0722
+    if l_old <= 1.0e-6 {
+        return vogelleiche_math.Vec3.zero()
+    }
+    let l_new = l_old / (1.0 + l_old)
+    let scale = l_new / l_old
+    vogelleiche_math.Vec3.new(
+        clamp01(r * scale),
+        clamp01(g * scale),
+        clamp01(b * scale),
+    )
+}
+
+priv fn rrt_and_odt_fit_channel(v: f32) -> f32 {
+    let a = v * (v + 0.0245786) - 0.000090537
+    let b = v * (0.983729 * v + 0.4329510) + 0.238081
+    a / b
+}
+
+/// CPU reference implementation of Stephen Hill's ACES Fitted RRT + ODT curve
+/// (matching `ACESFitted` in `shaders/tonemapping.wesl`).
+pub fn tonemap_aces_fitted(color: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    let r = max0(color.x)
+    let g = max0(color.y)
+    let b = max0(color.z)
+
+    // sRGB => XYZ => D65_2_D60 => AP1 => RRT_SAT
+    let rrt_r = r * 0.59719 + g * 0.35458 + b * 0.04823
+    let rrt_g = r * 0.07600 + g * 0.90834 + b * 0.01566
+    let rrt_b = r * 0.02840 + g * 0.13383 + b * 0.83777
+
+    let fit_r = rrt_and_odt_fit_channel(rrt_r)
+    let fit_g = rrt_and_odt_fit_channel(rrt_g)
+    let fit_b = rrt_and_odt_fit_channel(rrt_b)
+
+    // ODT_SAT => XYZ => D60_2_D65 => sRGB
+    let out_r = fit_r * 1.60475 - fit_g * 0.53108 - fit_b * 0.07367
+    let out_g = -fit_r * 0.10208 + fit_g * 1.10813 - fit_b * 0.00605
+    let out_b = -fit_r * 0.00327 - fit_g * 0.07276 + fit_b * 1.07602
+
+    vogelleiche_math.Vec3.new(clamp01(out_r), clamp01(out_g), clamp01(out_b))
+}
+
+priv fn agx_log2_norm(v: f32) -> f32 {
+    let in_midgray: f32 = 0.18
+    let min_ev: f32 = -10.0
+    let max_ev: f32 = 6.5
+    let safe_v = if v < 0.00003051757 { v + 0.00001525878 } else { v }
+    let ev = std.f32.clamp(std.f32.log2(safe_v / in_midgray), min_ev, max_ev)
+    (ev - min_ev) / (max_ev - min_ev)
+}
+
+priv fn agx_default_contrast_approx(x: f32) -> f32 {
+    let x2 = x * x
+    let x4 = x2 * x2
+    15.5 * x4 * x2
+        - 40.14 * x4 * x
+        + 31.96 * x4
+        - 6.868 * x2 * x
+        + 0.4298 * x2
+        + 0.1191 * x
+        - 0.00232
+}
+
+/// CPU reference analytical approximation of Troy Sobotka's AgX display transform
+/// (AgX inset matrix -> normalized log2 [-10, 6.5] -> 6th-order contrast sigmoid -> AgX outset matrix).
+pub fn tonemap_agx_approx(color: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    let r = max0(color.x)
+    let g = max0(color.y)
+    let b = max0(color.z)
+
+    // AgX inset matrix (matching `applyAgXLog` in `shaders/tonemapping.wesl`)
+    let in_r = r * 0.84247906 + g * 0.0784336 + b * 0.07922375
+    let in_g = r * 0.04232824 + g * 0.87846864 + b * 0.07916613
+    let in_b = r * 0.04237565 + g * 0.0784336 + b * 0.87914297
+
+    let log_r = clamp01(agx_log2_norm(in_r))
+    let log_g = clamp01(agx_log2_norm(in_g))
+    let log_b = clamp01(agx_log2_norm(in_b))
+
+    let sig_r = agx_default_contrast_approx(log_r)
+    let sig_g = agx_default_contrast_approx(log_g)
+    let sig_b = agx_default_contrast_approx(log_b)
+
+    // AgX outset matrix (inverse of inset)
+    let out_r = sig_r * 1.1968790051201734 - sig_g * 0.0980208811401368 - sig_b * 0.0990297440797205
+    let out_g = -sig_r * 0.0528968517574562 + sig_g * 1.1519031299041727 - sig_b * 0.0989611768448433
+    let out_b = -sig_r * 0.0529716355144438 - sig_g * 0.0980434501171241 + sig_b * 1.1510736726411609
+
+    vogelleiche_math.Vec3.new(clamp01(out_r), clamp01(out_g), clamp01(out_b))
+}
+
+priv fn sbd_curve(v: f32) -> f32 {
+    1.0 - std.f32.exp(-max0(v))
+}
+
+/// CPU reference implementation of `SomewhatBoringDisplayTransform`.
+pub fn tonemap_somewhat_boring(color: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    let r = max0(color.x)
+    let g = max0(color.y)
+    let b = max0(color.z)
+
+    let y = r * 0.2126 + g * 0.7152 + b * 0.0722
+    let cb = -r * 0.1146 - g * 0.3854 + b * 0.5
+    let cr = r * 0.5 - g * 0.4542 - b * 0.0458
+
+    let chroma_len = std.f32.sqrt(cb * cb + cr * cr)
+    let bt = sbd_curve(chroma_len * 2.4)
+    let raw_desat = (bt - 0.7) * 0.8
+    let d = if raw_desat > 0.0 { raw_desat * raw_desat } else { 0.0 }
+
+    let desat_r = r + (y - r) * d
+    let desat_g = g + (y - g) * d
+    let desat_b = b + (y - b) * d
+
+    let tm_luma = sbd_curve(y)
+    let denom = if y > 1.0e-5 { y } else { 1.0e-5 }
+    let scale = max0(tm_luma / denom)
+    let tm0_r = r * scale
+    let tm0_g = g * scale
+    let tm0_b = b * scale
+
+    let tm1_r = sbd_curve(desat_r)
+    let tm1_g = sbd_curve(desat_g)
+    let tm1_b = sbd_curve(desat_b)
+
+    let t = bt * bt
+    let final_mult: f32 = 0.97
+    vogelleiche_math.Vec3.new(
+        clamp01((tm0_r + (tm1_r - tm0_r) * t) * final_mult),
+        clamp01((tm0_g + (tm1_g - tm0_g) * t) * final_mult),
+        clamp01((tm0_b + (tm1_b - tm0_b) * t) * final_mult),
+    )
+}
+
+/// Evaluates the CPU reference tonemapping operator for `tm` on linear RGB `color`.
+pub fn Tonemapping.apply_cpu(tm: Tonemapping, color: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    match tm {
+        .None => color
+        .Reinhard => tonemap_reinhard(color)
+        .ReinhardLuminance => tonemap_reinhard_luminance(color)
+        .AcesFitted => tonemap_aces_fitted(color)
+        .AgX => tonemap_agx_approx(color)
+        .SomewhatBoringDisplayTransform => tonemap_somewhat_boring(color)
+        .TonyMcMapface => tonemap_agx_approx(color)
+        .BlenderFilmic => tonemap_aces_fitted(color)
+    }
+}
