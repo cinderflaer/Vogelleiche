@@ -1,0 +1,170 @@
+namespace bevy_color
+
+/// A position in the CIE 1931 xy chromaticity diagram.
+@derive(Copy, Eq)
+pub struct Chromaticity {
+    /// The x chromaticity coordinate. Physical colors are in `[0.0, 0.8]`.
+    pub x: f32
+    /// The y chromaticity coordinate. Physical colors are in `(0.0, 0.9]`.
+    pub y: f32
+}
+
+/// CIE Standard Illuminant D65 white point (BT.709 / BT.2020 / sRGB).
+pub const CHROMATICITY_D65: Chromaticity = Chromaticity { x: 0.3127, y: 0.3290 }
+/// ACES white point (approximately CIE Standard Illuminant D60).
+pub const CHROMATICITY_D60: Chromaticity = Chromaticity { x: 0.32168, y: 0.33767 }
+
+/// Construct a new `Chromaticity` from CIE 1931 xy coordinates.
+pub fn Chromaticity.new(x: f32, y: f32) -> Chromaticity {
+    Chromaticity { x, y }
+}
+
+/// Returns the default `Chromaticity` (D65).
+pub fn Chromaticity.default() -> Chromaticity {
+    CHROMATICITY_D65
+}
+
+priv fn chromaticity_to_dxyz(c: Chromaticity) -> [f64; 3] {
+    let x = c.x.to_f64()
+    let y = c.y.to_f64()
+    [x / y, 1.0, (1.0 - x - y) / y]
+}
+
+/// Convert this chromaticity and a luminance to a CIE 1931 `Xyza` color with alpha `1.0`.
+pub fn Chromaticity.to_xyza(c: Chromaticity, luminance: f32) -> Xyza {
+    let xyz = chromaticity_to_dxyz(c)
+    let lum = luminance.to_f64()
+    Xyza.new((xyz[0] * lum).to_f32(), luminance, (xyz[2] * lum).to_f32(), 1.0)
+}
+
+/// A set of RGB primaries and a white point, given as `Chromaticity` coordinates.
+@derive(Copy, Eq)
+pub struct RgbPrimaries {
+    pub red: Chromaticity
+    pub green: Chromaticity
+    pub blue: Chromaticity
+    pub white: Chromaticity
+}
+
+/// ITU-R BT.709 / sRGB primaries with D65 white point.
+pub const PRIMARIES_BT709: RgbPrimaries = RgbPrimaries {
+    red: Chromaticity { x: 0.640, y: 0.330 }
+    green: Chromaticity { x: 0.300, y: 0.600 }
+    blue: Chromaticity { x: 0.150, y: 0.060 }
+    white: CHROMATICITY_D65
+}
+
+/// ITU-R BT.2020 (Rec. 2020) wide-gamut primaries with D65 white point.
+pub const PRIMARIES_BT2020: RgbPrimaries = RgbPrimaries {
+    red: Chromaticity { x: 0.708, y: 0.292 }
+    green: Chromaticity { x: 0.170, y: 0.797 }
+    blue: Chromaticity { x: 0.131, y: 0.046 }
+    white: CHROMATICITY_D65
+}
+
+/// Display P3 primaries with D65 white point.
+pub const PRIMARIES_DISPLAY_P3: RgbPrimaries = RgbPrimaries {
+    red: Chromaticity { x: 0.680, y: 0.320 }
+    green: Chromaticity { x: 0.265, y: 0.690 }
+    blue: Chromaticity { x: 0.150, y: 0.060 }
+    white: CHROMATICITY_D65
+}
+
+/// ACEScg (AP1) primaries with ACES D60 white point.
+pub const PRIMARIES_ACES_CG: RgbPrimaries = RgbPrimaries {
+    red: Chromaticity { x: 0.713, y: 0.293 }
+    green: Chromaticity { x: 0.165, y: 0.830 }
+    blue: Chromaticity { x: 0.128, y: 0.044 }
+    white: CHROMATICITY_D60
+}
+
+/// Returns the default `RgbPrimaries` (BT.709).
+pub fn RgbPrimaries.default() -> RgbPrimaries {
+    PRIMARIES_BT709
+}
+
+// Column-major 3x3 f64 matrix helpers: m[col][row]
+
+priv fn dmat3_mul_vec(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2]
+        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2]
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2]
+    ]
+}
+
+priv fn dmat3_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    [
+        dmat3_mul_vec(a, b[0])
+        dmat3_mul_vec(a, b[1])
+        dmat3_mul_vec(a, b[2])
+    ]
+}
+
+priv fn dmat3_inverse(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let a = m[0][0]
+    let d = m[0][1]
+    let g = m[0][2]
+    let b = m[1][0]
+    let e = m[1][1]
+    let h = m[1][2]
+    let c = m[2][0]
+    let f = m[2][1]
+    let i = m[2][2]
+
+    let c00 = e * i - f * h
+    let c01 = -(d * i - f * g)
+    let c02 = d * h - e * g
+    let c10 = -(b * i - c * h)
+    let c11 = a * i - c * g
+    let c12 = -(a * h - b * g)
+    let c20 = b * f - c * e
+    let c21 = -(a * f - c * d)
+    let c22 = a * e - b * d
+
+    let det = a * c00 + b * c01 + c * c02
+    let inv_det = 1.0 / det
+
+    // Adjugate is transpose of cofactor matrix; column-major storage:
+    // col k of adj(M) = row k of C.
+    [
+        [c00 * inv_det, c01 * inv_det, c02 * inv_det]
+        [c10 * inv_det, c11 * inv_det, c12 * inv_det]
+        [c20 * inv_det, c21 * inv_det, c22 * inv_det]
+    ]
+}
+
+priv fn rgb_to_xyz_dmat3(p: RgbPrimaries) -> [[f64; 3]; 3] {
+    let primaries: [[f64; 3]; 3] = [
+        chromaticity_to_dxyz(p.red)
+        chromaticity_to_dxyz(p.green)
+        chromaticity_to_dxyz(p.blue)
+    ]
+    let scale = dmat3_mul_vec(dmat3_inverse(primaries), chromaticity_to_dxyz(p.white))
+    let diag: [[f64; 3]; 3] = [
+        [scale[0], 0.0, 0.0]
+        [0.0, scale[1], 0.0]
+        [0.0, 0.0, scale[2]]
+    ]
+    dmat3_mul(primaries, diag)
+}
+
+/// Returns a column-major 3x3 `f32` matrix converting linear RGB from `src` primaries to `dst` primaries.
+pub fn RgbPrimaries.matrix_to(src: RgbPrimaries, dst: RgbPrimaries) -> [[f32; 3]; 3] {
+    let m = dmat3_mul(dmat3_inverse(rgb_to_xyz_dmat3(dst)), rgb_to_xyz_dmat3(src))
+    [
+        [m[0][0].to_f32(), m[0][1].to_f32(), m[0][2].to_f32()]
+        [m[1][0].to_f32(), m[1][1].to_f32(), m[1][2].to_f32()]
+        [m[2][0].to_f32(), m[2][1].to_f32(), m[2][2].to_f32()]
+    ]
+}
+
+/// Returns the column-major 3x3 `f32` RGB-to-XYZ matrix for these primaries.
+pub fn RgbPrimaries.rgb_to_xyz_mat3(p: RgbPrimaries) -> [[f32; 3]; 3] {
+    let m = rgb_to_xyz_dmat3(p)
+    [
+        [m[0][0].to_f32(), m[0][1].to_f32(), m[0][2].to_f32()]
+        [m[1][0].to_f32(), m[1][1].to_f32(), m[1][2].to_f32()]
+        [m[2][0].to_f32(), m[2][1].to_f32(), m[2][2].to_f32()]
+    ]
+}
