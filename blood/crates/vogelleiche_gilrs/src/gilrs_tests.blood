@@ -1,0 +1,147 @@
+namespace vogelleiche_gilrs
+
+test "gilrs_mapping_buttons_axes_and_deadzone" {
+    let mapping = GamepadMapping.standard()
+    assert(mapping.map_button(.South) == .South)
+    assert(mapping.map_button(.LeftTrigger2) == .LeftTrigger2)
+    assert(mapping.map_button(.Unknown(9)) == .Other(9))
+
+    mapping.override_button(9, .Start)
+    assert(mapping.map_button(.Unknown(9)) == .Start)
+
+    assert(mapping.map_axis(.LeftStickX) == .Some(.LeftStickX))
+    assert(mapping.map_axis(.DPadX) == .None)
+    assert(mapping.map_axis(.DPadY) == .None)
+    assert(mapping.map_axis(.Unknown(4)) == .Some(.Other(4)))
+
+    mapping.override_axis(4, .RightZ)
+    assert(mapping.map_axis(.Unknown(4)) == .Some(.RightZ))
+
+    // Deadzone normalization
+    assert(mapping.normalize_axis(.LeftStickX, 0.03) == 0.0)
+    assert(mapping.normalize_axis(.LeftStickX, -0.05) == 0.0)
+    assert(mapping.normalize_axis(.LeftStickX, 1.0) == 1.0)
+    assert(mapping.normalize_axis(.LeftStickX, 2.0) == 1.0)
+    assert(mapping.normalize_axis(.LeftStickX, -1.0) == -1.0)
+
+    mapping.invert_left_y = true
+    assert(mapping.normalize_axis(.LeftStickY, 1.0) == -1.0)
+}
+
+test "gilrs_rumble_magnitude_and_commands" {
+    assert(to_gilrs_magnitude(1.0) == 65535)
+    assert(to_gilrs_magnitude(0.0) == 0)
+    assert(to_gilrs_magnitude(2.0) == 65535)
+    assert(to_gilrs_magnitude(-0.5) == 0)
+
+    let strong = build_rumble_commands(vogelleiche_input.GamepadRumbleIntensity.strong(1.0))
+    assert(strong.len() == 1)
+    assert(strong[0] == .Strong { magnitude: 65535 })
+
+    let weak = build_rumble_commands(vogelleiche_input.GamepadRumbleIntensity.weak(1.0))
+    assert(weak.len() == 1)
+    assert(weak[0] == .Weak { magnitude: 65535 })
+
+    let both = build_rumble_commands(vogelleiche_input.GamepadRumbleIntensity.max())
+    assert(both.len() == 2)
+}
+
+test "gilrs_backend_connect_input_disconnect_and_rumble_sync" {
+    let backend = GilrsBackend.new()
+    let gamepads: Map<u64, vogelleiche_input.Gamepad> = Map.new()
+    let t0 = vogelleiche_platform.time.Duration.from_millis(100)
+
+    // Pluggable pump delivers connect + button + axis + dpad axis + dropped events
+    let pumped = backend.pump_events() {
+        let info = GamepadDeviceInfo.new(1, "Vogelleiche Pad").with_ids(
+            .Some(0x045E),
+            .Some(0x02EA),
+            Vec.filled(16, 7),
+        )
+        [
+            .Connected(move info),
+            .ButtonChanged { id: 1, button: .South, value: 0.9 },
+            .AxisChanged { id: 1, axis: .LeftStickX, value: 0.8 },
+            .AxisChanged { id: 1, axis: .DPadX, value: 1.0 },
+            .Dropped(1),
+        ]
+    }
+    assert(pumped == 5)
+
+    let processed = backend.update_gamepads(mut gamepads, t0)
+    assert(processed == 5)
+    assert(backend.dropped_events == 1)
+    assert(backend.is_connected(1))
+    assert(backend.connected_devices().len() == 1)
+
+    let info_opt = backend.device_info(1)
+    assert(info_opt.is_some())
+    if info_opt is .Some(info) {
+        assert(info.name == "Vogelleiche Pad")
+        assert(info.vendor_id == .Some(0x045E))
+        assert(info.product_id == .Some(0x02EA))
+    }
+
+    // Verify synced vogelleiche_input.Gamepad state
+    if gamepads.get_view(1) is .Some(pad) {
+        assert(pad.connected)
+        assert(pad.pressed(.South))
+        assert(pad.just_pressed(.South))
+        assert(pad.pressed(.DPadRight))
+        assert(pad.get_axis(.LeftStickX) > 0.7)
+    } else {
+        assert(false)
+    }
+
+    // Queue a rumble request on the Gamepad and sync it through GilrsBackend
+    if gamepads.remove(1) is .Some(pad) {
+        pad.request_rumble(.Add {
+            duration: vogelleiche_platform.time.Duration.from_millis(50)
+            intensity: vogelleiche_input.GamepadRumbleIntensity.max()
+            gamepad: 1
+        })
+        gamepads.insert(1, move pad)
+    }
+    let _ = backend.update_gamepads(mut gamepads, t0)
+    assert(backend.rumble.active_count_for(1) == 1)
+    let dispatched = backend.rumble.drain_dispatched()
+    assert(dispatched.len() == 1)
+    assert(dispatched[0].strong_magnitude == 65535)
+    assert(dispatched[0].weak_magnitude == 65535)
+
+    // Advance past rumble deadline (100 + 50 = 150ms -> check at 200ms)
+    let t1 = vogelleiche_platform.time.Duration.from_millis(200)
+    let _ = backend.update_gamepads(mut gamepads, t1)
+    assert(backend.rumble.active_count_for(1) == 0)
+
+    // Rumble error handling when unsupported or missing
+    backend.set_rumble_supported(1, false)
+    let unsup = try backend.dispatch_rumble(
+        .Add {
+            duration: vogelleiche_platform.time.Duration.from_millis(20)
+            intensity: vogelleiche_input.GamepadRumbleIntensity.strong(0.5)
+            gamepad: 1
+        },
+        t1,
+    )
+    assert(unsup.is_err())
+
+    let missing = try backend.dispatch_rumble(.Stop { gamepad: 999 }, t1)
+    assert(missing.is_err())
+
+    // Disconnect gamepad
+    backend.push_event(.Disconnected(1))
+    let _ = backend.update_gamepads(mut gamepads, t1)
+    assert(!backend.is_connected(1))
+    if gamepads.get_view(1) is .Some(pad) {
+        assert(!pad.connected)
+    } else {
+        assert(false)
+    }
+
+    // Plugin registration
+    let app = vogelleiche_app.App.new()
+    let added = try app.add_plugin(GilrsPlugin.plugin_entry())
+    assert(added.is_ok())
+    assert(app.is_plugin_added("vogelleiche_gilrs::GilrsPlugin"))
+}

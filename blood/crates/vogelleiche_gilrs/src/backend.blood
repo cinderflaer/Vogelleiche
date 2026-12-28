@@ -1,0 +1,242 @@
+namespace vogelleiche_gilrs
+
+/// Pluggable gamepad backend managing device connections, raw event pumping,
+/// control mapping, haptic rumble dispatch, and synchronization into `vogelleiche_input.Gamepad`.
+pub struct GilrsBackend {
+    priv devices: Map<u64, GamepadDeviceInfo>
+    priv pending_events: Vec<RawGamepadEvent>
+    pub mapping: GamepadMapping
+    pub rumble: RumbleQueue
+    priv rumble_supported: Map<u64, bool>
+    pub dropped_events: u64
+    pub rumble_errors: u64
+}
+
+pub fn GilrsBackend.new() -> GilrsBackend {
+    GilrsBackend {
+        devices: Map.new()
+        pending_events: []
+        mapping: GamepadMapping.standard()
+        rumble: RumbleQueue.new()
+        rumble_supported: Map.new()
+        dropped_events: 0
+        rumble_errors: 0
+    }
+}
+
+pub fn GilrsBackend.with_mapping(move mapping: GamepadMapping) -> GilrsBackend {
+    GilrsBackend {
+        devices: Map.new()
+        pending_events: []
+        mapping: move mapping
+        rumble: RumbleQueue.new()
+        rumble_supported: Map.new()
+        dropped_events: 0
+        rumble_errors: 0
+    }
+}
+
+/// Enqueues a single raw backend event for processing on the next `update_gamepads` tick.
+pub fn GilrsBackend.push_event(mut b: GilrsBackend, move event: RawGamepadEvent) {
+    b.pending_events.push(move event)
+}
+
+/// Enqueues a batch of raw backend events.
+pub fn GilrsBackend.push_events(mut b: GilrsBackend, move events: Vec<RawGamepadEvent>) {
+    for i in 0..events.len() {
+        b.pending_events.push(events[i].clone())
+    }
+}
+
+/// Pulls events from a pluggable event pump closure and appends them to the pending queue.
+/// Returns the number of events pumped.
+pub fn GilrsBackend.pump_events(
+    mut b: GilrsBackend,
+    pump: () -> Vec<RawGamepadEvent>,
+) -> u64 {
+    let pulled = pump()
+    let count = pulled.len()
+    b.push_events(move pulled)
+    count
+}
+
+/// Configures whether a device ID reports force-feedback / rumble capability.
+pub fn GilrsBackend.set_rumble_supported(mut b: GilrsBackend, id: u64, supported: bool) {
+    b.rumble_supported.insert(id, supported)
+}
+
+/// Returns `true` if `id` is currently registered and connected.
+pub fn GilrsBackend.is_connected(b: GilrsBackend, id: u64) -> bool {
+    match b.devices.get_view(id) {
+        .Some(info) => info.connected
+        .None => false
+    }
+}
+
+/// Returns a cloned `GamepadDeviceInfo` for `id`, if registered.
+pub fn GilrsBackend.device_info(b: GilrsBackend, id: u64) -> Option<GamepadDeviceInfo> {
+    match b.devices.get_view(id) {
+        .Some(info) => .Some(info.to_owned())
+        .None => .None
+    }
+}
+
+/// Returns all currently connected `GamepadDeviceInfo` entries.
+pub fn GilrsBackend.connected_devices(b: GilrsBackend) -> Vec<GamepadDeviceInfo> {
+    let result: Vec<GamepadDeviceInfo> = []
+    let keys = b.devices.keys_view()
+    for i in 0..keys.len() {
+        if b.devices.get_view(keys[i]) is .Some(info) {
+            if info.connected {
+                result.push(info.to_owned())
+            }
+        }
+    }
+    result
+}
+
+/// Dispatches a `GamepadRumbleRequest` against the backend's connected devices and rumble queue.
+pub fn GilrsBackend.dispatch_rumble(
+    mut b: GilrsBackend,
+    req: vogelleiche_input.GamepadRumbleRequest,
+    current_time: vogelleiche_platform.time.Duration,
+) fails { GamepadBackendError } {
+    match req {
+        .Add { duration, intensity, gamepad } => {
+            if !b.is_connected(gamepad) {
+                fail .DeviceNotFound(gamepad)
+            }
+            let supported = b.rumble_supported.lookup(gamepad) ?? true
+            if !supported {
+                fail .RumbleUnsupported(gamepad)
+            }
+            b.rumble.enqueue(gamepad, intensity, duration, current_time)
+        }
+        .Stop { gamepad } => {
+            if !b.is_connected(gamepad) {
+                fail .DeviceNotFound(gamepad)
+            }
+            b.rumble.stop(gamepad)
+        }
+    }
+}
+
+/// Processes all pending raw events, syncs state into `gamepads`, drains per-gamepad rumble
+/// requests into the rumble queue, and expires completed rumble effects.
+///
+/// Returns the number of raw events processed during this update.
+pub fn GilrsBackend.update_gamepads(
+    mut b: GilrsBackend,
+    mut gamepads: Map<u64, vogelleiche_input.Gamepad>,
+    current_time: vogelleiche_platform.time.Duration,
+) -> u64 {
+    b.rumble.expire_before(current_time)
+
+    let batch = std.mem.replace(mut b.pending_events, [])
+    let processed = batch.len()
+
+    for i in 0..batch.len() {
+        let ev = batch[i].clone()
+        match ev {
+            .Connected(info) => {
+                let id = info.id
+                let name = info.name.clone()
+                let connected_info = GamepadDeviceInfo {
+                    id: info.id
+                    name: info.name.clone()
+                    vendor_id: info.vendor_id
+                    product_id: info.product_id
+                    uuid: info.uuid.clone()
+                    connected: true
+                }
+                b.devices.insert(id, move connected_info)
+                if !b.rumble_supported.contains(id) {
+                    b.rumble_supported.insert(id, true)
+                }
+                if gamepads.remove(id) is .Some(existing) {
+                    existing.name = move name
+                    existing.connected = true
+                    gamepads.insert(id, move existing)
+                } else {
+                    gamepads.insert(id, vogelleiche_input.Gamepad.new(id, move name))
+                }
+            }
+            .Disconnected(id) => {
+                if b.devices.remove(id) is .Some(info) {
+                    let disc = GamepadDeviceInfo {
+                        id: info.id
+                        name: move info.name
+                        vendor_id: info.vendor_id
+                        product_id: info.product_id
+                        uuid: move info.uuid
+                        connected: false
+                    }
+                    b.devices.insert(id, move disc)
+                }
+                b.rumble.stop(id)
+                if gamepads.remove(id) is .Some(pad) {
+                    pad.connected = false
+                    gamepads.insert(id, move pad)
+                }
+            }
+            .ButtonChanged { id, button, value } => {
+                if gamepads.remove(id) is .Some(pad) {
+                    let _ = b.mapping.apply_event(
+                        mut pad,
+                        .ButtonChanged { id, button, value },
+                    )
+                    gamepads.insert(id, move pad)
+                }
+            }
+            .AxisChanged { id, axis, value } => {
+                if gamepads.remove(id) is .Some(pad) {
+                    let _ = b.mapping.apply_event(
+                        mut pad,
+                        .AxisChanged { id, axis, value },
+                    )
+                    gamepads.insert(id, move pad)
+                }
+            }
+            .Dropped(_) => {
+                b.dropped_events += 1
+            }
+        }
+    }
+
+    // Drain any queued rumble requests from connected gamepads into the backend rumble queue.
+    let ids: Vec<u64> = []
+    let keys = gamepads.keys_view()
+    for i in 0..keys.len() {
+        ids.push(keys[i])
+    }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if gamepads.remove(id) is .Some(pad) {
+            let reqs = pad.drain_rumble_requests()
+            for r in 0..reqs.len() {
+                b.dispatch_rumble(reqs[r], current_time) catch {
+                    GamepadBackendError.NotInitialized => b.rumble_errors += 1
+                    GamepadBackendError.DeviceNotFound(_) => b.rumble_errors += 1
+                    GamepadBackendError.RumbleUnsupported(_) => b.rumble_errors += 1
+                    GamepadBackendError.InvalidMapping(_) => b.rumble_errors += 1
+                    GamepadBackendError.BackendFault(_) => b.rumble_errors += 1
+                }
+            }
+            gamepads.insert(id, move pad)
+        }
+    }
+
+    processed
+}
+
+priv fn build_gilrs_plugin(mut app: vogelleiche_app.App) {
+    let _ = app.main.world.spawn_empty()
+}
+
+/// Plugin descriptor registering the gamepad backend with a `vogelleiche_app.App`.
+@derive(Copy, Eq)
+pub struct GilrsPlugin {}
+
+pub fn GilrsPlugin.plugin_entry() -> vogelleiche_app.PluginEntry {
+    vogelleiche_app.PluginEntry.new("vogelleiche_gilrs::GilrsPlugin", build_gilrs_plugin)
+}
