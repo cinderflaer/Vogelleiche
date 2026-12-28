@@ -1,0 +1,2495 @@
+namespace blood_arena
+
+pub const ARENA_WIDTH: u32 = 256
+pub const ARENA_HEIGHT: u32 = 144
+pub const HUD_HEIGHT: i32 = 18
+pub const MAP_SIZE: i32 = 16
+pub const CELL_SIZE: f32 = 2.0
+pub const WALL_HEIGHT: f32 = 3.2
+pub const FIXED_DT: f32 = 1.0 / 60.0
+pub const AUDIO_SAMPLE_RATE: u32 = 44100
+pub const BASE_GRAVITY: f32 = 26.0
+pub const UPS_SCALE: f32 = 50.0
+
+// ============================================================================
+// Typed ECS Components & Resources
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct Position3d {
+    pub pos: vogelleiche_math.Vec3
+}
+
+@derive(Copy, Eq)
+pub struct Velocity3d {
+    pub vel: vogelleiche_math.Vec3
+}
+
+@derive(Copy, Eq)
+pub struct Health {
+    pub hp: i32
+    pub max_hp: i32
+    pub invuln_timer: f32
+}
+
+@derive(Copy, Eq)
+pub struct Collider {
+    pub radius: f32
+}
+
+@derive(Copy, Eq, Hash)
+pub enum EnemyKind {
+    Imp
+    Drone
+    Turret
+}
+
+pub fn EnemyKind.label(kind: EnemyKind) -> str {
+    match kind {
+        .Imp => "Imp"
+        .Drone => "Drone"
+        .Turret => "Turret"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct EnemyAi {
+    pub kind: EnemyKind
+    pub cooldown: f32
+    pub phase: f32
+}
+
+@derive(Copy, Eq)
+pub struct Projectile {
+    pub from_player: bool
+    pub is_rocket: bool
+    pub damage: i32
+    pub ttl: f32
+}
+
+@derive(Copy, Eq)
+pub struct Pickup {
+    pub is_heal: bool
+    pub value: i32
+    pub ttl: f32
+}
+
+@derive(Copy, Eq)
+pub struct Particle {
+    pub color: vogelleiche_color.Color
+    pub life: f32
+    pub max_life: f32
+    pub size: f32
+}
+
+@derive(Eq)
+pub struct ArenaScore {
+    pub score: u64
+    pub wave: u32
+    pub waves_cleared: u32
+    pub kills: u64
+    pub shots_fired: u64
+    pub hits: u64
+    pub pickups_collected: u64
+    pub bhop_chains: u64
+    pub slam_storage_jumps: u64
+    pub rocket_jumps: u64
+    pub wall_kicks: u64
+    pub grav_flips: u64
+    pub max_speed_ups: u32
+    pub max_height_cm: u32
+    pub observer_events_fired: u64
+    pub hook_events_fired: u64
+}
+
+pub fn ArenaScore.new() -> ArenaScore {
+    ArenaScore {
+        score: 0
+        wave: 0
+        waves_cleared: 0
+        kills: 0
+        shots_fired: 0
+        hits: 0
+        pickups_collected: 0
+        bhop_chains: 0
+        slam_storage_jumps: 0
+        rocket_jumps: 0
+        wall_kicks: 0
+        grav_flips: 0
+        max_speed_ups: 0
+        max_height_cm: 0
+        observer_events_fired: 0
+        hook_events_fired: 0
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SfxKind {
+    RocketBoom
+    RailCrack
+    SlamShockwave
+    BhopChime
+    EnemyGib
+}
+
+@derive(Copy, Eq)
+pub struct SfxEvent {
+    pub kind: SfxKind
+    pub frame: u32
+    pub pan: f32
+}
+
+// ============================================================================
+// Player 3D Boomer-Shooter Movement State
+// ============================================================================
+
+@derive(Eq)
+pub struct PlayerController {
+    pub yaw: f32
+    pub pitch: f32
+    pub on_ground: bool
+    pub coyote_timer: f32
+    pub land_timer: f32
+    pub slam_active: bool
+    pub slam_charge: f32
+    pub bhop_chain: u32
+    pub wall_kicks_left: u32
+    pub wall_kick_cd: f32
+    pub dash_cooldown: f32
+    pub gravity_sign: f32
+    pub grav_flip_timer: f32
+    pub pad_cd: f32
+    pub weapon_bob: f32
+    pub weapon_recoil: f32
+    pub muzzle_flash: f32
+    pub fire_cd: f32
+    pub rocket_jump_cd: f32
+    pub slam_cd: f32
+    pub grav_cd: f32
+    pub speed_ups: u32
+    pub last_tech: str
+    pub tech_timer: f32
+}
+
+pub fn PlayerController.new() -> PlayerController {
+    PlayerController {
+        yaw: 0.25
+        pitch: 0.0
+        on_ground: true
+        coyote_timer: 0.0
+        land_timer: 0.0
+        slam_active: false
+        slam_charge: 0.0
+        bhop_chain: 0
+        wall_kicks_left: 2
+        wall_kick_cd: 0.0
+        dash_cooldown: 0.0
+        gravity_sign: 1.0
+        grav_flip_timer: 0.0
+        pad_cd: 0.0
+        weapon_bob: 0.0
+        weapon_recoil: 0.0
+        muzzle_flash: 0.0
+        fire_cd: 0.0
+        rocket_jump_cd: 1.35
+        slam_cd: 1.85
+        grav_cd: 2.35
+        speed_ups: 320
+        last_tech: "READY"
+        tech_timer: 0.0
+    }
+}
+
+// ============================================================================
+// RON Save State
+// ============================================================================
+
+@derive(Eq)
+pub struct ArenaSaveState {
+    pub wave: u32
+    pub waves_cleared: u32
+    pub score: u64
+    pub kills: u64
+    pub shots_fired: u64
+    pub hits: u64
+    pub bhop_chains: u64
+    pub slam_storage_jumps: u64
+    pub rocket_jumps: u64
+    pub wall_kicks: u64
+    pub grav_flips: u64
+    pub max_speed_ups: u32
+    pub player_x: f64
+    pub player_y: f64
+    pub player_z: f64
+    pub player_hp: i32
+    pub player_max_hp: i32
+    pub active_enemies: u64
+    pub state_name: str
+}
+
+pub fn ArenaSaveState.to_ron_value(s: ArenaSaveState) -> vogelleiche_world_serialization.RonValue {
+    let fields: Vec<(str, vogelleiche_world_serialization.RonValue)> = [
+        ("wave", .Int(s.wave.to_i64())),
+        ("waves_cleared", .Int(s.waves_cleared.to_i64())),
+        ("score", .Int(s.score.to_i64())),
+        ("kills", .Int(s.kills.to_i64())),
+        ("shots_fired", .Int(s.shots_fired.to_i64())),
+        ("hits", .Int(s.hits.to_i64())),
+        ("bhop_chains", .Int(s.bhop_chains.to_i64())),
+        ("slam_storage_jumps", .Int(s.slam_storage_jumps.to_i64())),
+        ("rocket_jumps", .Int(s.rocket_jumps.to_i64())),
+        ("wall_kicks", .Int(s.wall_kicks.to_i64())),
+        ("grav_flips", .Int(s.grav_flips.to_i64())),
+        ("max_speed_ups", .Int(s.max_speed_ups.to_i64())),
+        ("player_x", .Float(s.player_x)),
+        ("player_y", .Float(s.player_y)),
+        ("player_z", .Float(s.player_z)),
+        ("player_hp", .Int(s.player_hp.to_i64())),
+        ("player_max_hp", .Int(s.player_max_hp.to_i64())),
+        ("active_enemies", .Int(s.active_enemies.to_i64())),
+        ("state_name", .Str(s.state_name.clone())),
+    ]
+    .Struct {
+        name: .Some("ArenaSaveState")
+        fields: move fields
+    }
+}
+
+pub fn ArenaSaveState.to_ron_pretty(s: ArenaSaveState) -> str {
+    vogelleiche_world_serialization.format_ron_pretty(s.to_ron_value())
+}
+
+pub fn verify_save_ron_roundtrip(s: ArenaSaveState) -> bool {
+    let orig = s.to_ron_value()
+    let text = vogelleiche_world_serialization.format_ron_pretty(orig)
+    match try vogelleiche_world_serialization.parse_ron(text) {
+        .Ok(parsed) => vogelleiche_world_serialization.RonValue.equals(orig, parsed)
+        .Err(_) => false
+    }
+}
+
+// ============================================================================
+// Deterministic PRNG & Math Helpers
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct Rng {
+    pub state: u64
+}
+
+priv fn Rng.new(seed: u64) -> Rng {
+    let s = if seed == 0 { 0x9e3779b97f4a7c15 } else { seed }
+    Rng { state: s }
+}
+
+@overflow(wrap)
+priv fn Rng.next_u64(mut rng: Rng) -> u64 {
+    let x = rng.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    rng.state = x
+    x
+}
+
+priv fn Rng.next_f32(mut rng: Rng) -> f32 {
+    let v = rng.next_u64() & 0xFFFFFF
+    v.to_f32() / 16777216.0
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn abs_f32(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn horiz_len(x: f32, z: f32) -> f32 {
+    let d2 = x * x + z * z
+    if d2 <= 1.0e-8 { 0.0 } else { std.f32.sqrt(d2) }
+}
+
+priv fn vec3_dist(a: vogelleiche_math.Vec3, b: vogelleiche_math.Vec3) -> f32 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    let d2 = dx * dx + dy * dy + dz * dz
+    if d2 <= 1.0e-8 { 0.0 } else { std.f32.sqrt(d2) }
+}
+
+priv fn wrap_angle(a: f32) -> f32 {
+    let out = a
+    while out > vogelleiche_math.PI {
+        out -= vogelleiche_math.TAU
+    }
+    while out < -vogelleiche_math.PI {
+        out += vogelleiche_math.TAU
+    }
+    out
+}
+
+// ============================================================================
+// 16x16 Retro Boomer-Shooter Arena Map
+// 0 = floor, 1 = outer obsidian wall, 2 = crimson pillar, 3 = terracotta trim wall, 4 = jump pad
+// ============================================================================
+
+priv fn build_arena_map() -> Vec<u8> {
+    let m = Vec.filled<u8>((MAP_SIZE * MAP_SIZE).to_u64(), 0)
+    for z in 0..MAP_SIZE {
+        for x in 0..MAP_SIZE {
+            let idx = (z * MAP_SIZE + x).to_u64()
+            if x == 0 || z == 0 || x == MAP_SIZE - 1 || z == MAP_SIZE - 1 {
+                m[idx] = 1
+            } else if (x == 4 || x == 11) && (z == 4 || z == 11) {
+                m[idx] = 2
+            } else if (x == 7 || x == 8) && (z == 3 || z == 12) {
+                m[idx] = 3
+            } else if (x == 3 || x == 12) && (z == 7 || z == 8) {
+                m[idx] = 3
+            } else if (x == 2 || x == 13) && (z == 2 || z == 13) {
+                m[idx] = 4
+            } else if (x == 6 || x == 9) && (z == 6 || z == 9) {
+                m[idx] = 4
+            }
+        }
+    }
+    m
+}
+
+priv fn map_cell(grid: [u8], mx: i32, mz: i32) -> u8 {
+    if mx < 0 || mz < 0 || mx >= MAP_SIZE || mz >= MAP_SIZE {
+        return 1
+    }
+    grid[(mz * MAP_SIZE + mx).to_u64()]
+}
+
+priv fn map_is_solid(grid: [u8], mx: i32, mz: i32) -> bool {
+    let c = map_cell(grid, mx, mz)
+    c == 1 || c == 2 || c == 3
+}
+
+priv fn world_to_cell(v: f32) -> i32 {
+    std.f32.floor(v / CELL_SIZE).to_i32()
+}
+
+// ============================================================================
+// World Resource Counter Helpers for Observers & Lifecycle Hooks
+// ============================================================================
+
+priv fn encode_u64_le(v: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_u64_le(v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn read_world_u64_resource(
+    world: vogelleiche_ecs.world.World,
+    res_id: vogelleiche_ecs.component.ComponentId,
+) -> u64 {
+    match world.get_resource(res_id) {
+        .Some(bytes) => {
+            if bytes.len() >= 8 {
+                std.bytes.load_u64_le(bytes.view_of(), 0)
+            } else {
+                0
+            }
+        }
+        .None => 0
+    }
+}
+
+priv fn increment_named_world_counter(mut world: vogelleiche_ecs.world.World, res_name: str) {
+    let tid = vogelleiche_platform.collections.TypeId.of_name(res_name)
+    if world.components.resource_id(tid) is .Some(cid) {
+        let cur = read_world_u64_resource(world, cid)
+        if (try world.insert_resource(cid, encode_u64_le(cur + 1))).is_err() {
+            return
+        }
+    }
+}
+
+priv fn on_arena_observer_event(
+    mut _ctx: vogelleiche_ecs.observer.TriggerContext,
+    mut world: vogelleiche_ecs.world.World,
+) {
+    increment_named_world_counter(mut world, "blood_arena.ObserverCounter")
+}
+
+priv fn on_enemy_hook_event(
+    _ctx: vogelleiche_ecs.hooks.HookContext,
+    mut world: vogelleiche_ecs.world.World,
+) {
+    increment_named_world_counter(mut world, "blood_arena.HookCounter")
+}
+
+priv fn parallel_sys_noop(mut _world: vogelleiche_ecs.world.World) {}
+
+priv fn state_identity(s: str) -> str {
+    s.clone()
+}
+
+// ============================================================================
+// Core BloodArena Retro FPS Engine Struct
+// ============================================================================
+
+pub struct BloodArena {
+    pub tw: vogelleiche_ecs.typed.TypedWorld
+    pub positions: vogelleiche_ecs.typed.TypedStore<Position3d>
+    pub velocities: vogelleiche_ecs.typed.TypedStore<Velocity3d>
+    pub healths: vogelleiche_ecs.typed.TypedStore<Health>
+    pub colliders: vogelleiche_ecs.typed.TypedStore<Collider>
+    pub enemies: vogelleiche_ecs.typed.TypedStore<EnemyAi>
+    pub projectiles: vogelleiche_ecs.typed.TypedStore<Projectile>
+    pub pickups: vogelleiche_ecs.typed.TypedStore<Pickup>
+    pub particles: vogelleiche_ecs.typed.TypedStore<Particle>
+    pub score_res: vogelleiche_ecs.typed.TypedResource<ArenaScore>
+    pub state_machine: vogelleiche_state.StateMachine<str>
+    pub state_app: vogelleiche_app.App
+    pub parallel_exec: vogelleiche_ecs.parallel_executor.ParallelScheduleExecutor
+    pub renderer: vogelleiche.FrameRenderer
+    pub hud_tree: vogelleiche_ui.LayoutTree
+    pub hud_colors: Vec<vogelleiche_color.Color>
+    pub hud_hp_fill_idx: u64
+    pub map_grid: Vec<u8>
+    pub player: vogelleiche_ecs.entity.Entity
+    pub ctrl: PlayerController
+    pub wave_clear_timer: f32
+    pub frame: u32
+    pub virtual_time: vogelleiche_time.VirtualTime
+    pub parallel_waves_total: u64
+    pub parallel_max_width: u64
+    pub sfx_events: Vec<SfxEvent>
+    priv enemy_tag_cid: vogelleiche_ecs.component.ComponentId
+    priv observer_counter_cid: vogelleiche_ecs.component.ComponentId
+    priv hook_counter_cid: vogelleiche_ecs.component.ComponentId
+    priv rng: Rng
+}
+
+/// Initializes a complete Retro First-Person Boomer-Shooter `BloodArena` instance.
+pub fn BloodArena.new() -> BloodArena {
+    let tw = vogelleiche_ecs.typed.TypedWorld.new()
+    let init_tick = tw.change_tick()
+
+    // Register ECS components & resource counters for observers, hooks, and parallel planning.
+    let enemy_tag_cid = tw.world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("blood_arena.EnemyTag", .Table, 0, 1),
+    )
+    let pos_cid = tw.world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("blood_arena.Position3d", .Table, 12, 4),
+    )
+    let vel_cid = tw.world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("blood_arena.Velocity3d", .Table, 12, 4),
+    )
+    let hp_cid = tw.world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("blood_arena.Health", .Table, 12, 4),
+    )
+    let particle_cid = tw.world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("blood_arena.Particle", .Table, 16, 4),
+    )
+    let observer_counter_cid = tw.world.register_resource(
+        vogelleiche_ecs.component.ComponentDescriptor.new_resource(
+            "blood_arena.ObserverCounter",
+            8,
+            8,
+        ),
+    )
+    let hook_counter_cid = tw.world.register_resource(
+        vogelleiche_ecs.component.ComponentDescriptor.new_resource(
+            "blood_arena.HookCounter",
+            8,
+            8,
+        ),
+    )
+    let init_res_ok = (try tw.world.insert_resource(observer_counter_cid, encode_u64_le(0))).is_ok()
+        && (try tw.world.insert_resource(hook_counter_cid, encode_u64_le(0))).is_ok()
+    assert(init_res_ok)
+
+    // Register real Observers on enemy kills + every weird jump tech!
+    let _ = tw.observers.observe_global(
+        "enemy_killed_observer",
+        .Custom("enemy_killed"),
+        on_arena_observer_event,
+    )
+    let _ = tw.observers.observe_global(
+        "movement_tech_observer",
+        .Custom("movement_tech"),
+        on_arena_observer_event,
+    )
+
+    // Register real ComponentHooks on EnemyTag (OnAdd + OnDespawn).
+    tw.hooks.set_on_add(enemy_tag_cid, on_enemy_hook_event)
+    tw.hooks.set_on_despawn(enemy_tag_cid, on_enemy_hook_event)
+
+    // Build conflict-free ParallelScheduleExecutor over 5 arena systems.
+    let parallel_exec = vogelleiche_ecs.parallel_executor.ParallelScheduleExecutor.new(
+        vogelleiche_ecs.schedule.ScheduleLabel.new("BloodArenaFpsUpdate"),
+    )
+    let _ = parallel_exec.add_system(
+        "ai_steering",
+        vogelleiche_ecs.parallel_executor.SystemAccess.new()
+            .with_read_component(pos_cid)
+            .with_read_component(enemy_tag_cid)
+            .with_write_component(vel_cid),
+        parallel_sys_noop,
+    )
+    let _ = parallel_exec.add_system(
+        "particle_decay",
+        vogelleiche_ecs.parallel_executor.SystemAccess.new()
+            .with_write_component(particle_cid),
+        parallel_sys_noop,
+    )
+    let _ = parallel_exec.add_system(
+        "movement",
+        vogelleiche_ecs.parallel_executor.SystemAccess.new()
+            .with_write_component(pos_cid)
+            .with_read_component(vel_cid),
+        parallel_sys_noop,
+    )
+    let _ = parallel_exec.add_system(
+        "collision_sweep",
+        vogelleiche_ecs.parallel_executor.SystemAccess.new()
+            .with_read_component(pos_cid)
+            .with_write_component(hp_cid),
+        parallel_sys_noop,
+    )
+    let _ = parallel_exec.add_system(
+        "hud_sync",
+        vogelleiche_ecs.parallel_executor.SystemAccess.new()
+            .with_read_component(hp_cid)
+            .with_write_resource("ArenaScore"),
+        parallel_sys_noop,
+    )
+    parallel_exec.configure_after("movement", "ai_steering")
+    parallel_exec.configure_after("collision_sweep", "movement")
+    parallel_exec.configure_after("hud_sync", "collision_sweep")
+
+    // Build real Flexbox HUD LayoutTree (top 18px bar).
+    let hud_tree = vogelleiche_ui.LayoutTree.new(
+        1.0,
+        vogelleiche_math.Vec2.new(ARENA_WIDTH.to_f32(), ARENA_HEIGHT.to_f32()),
+    )
+    let hud_colors: Vec<vogelleiche_color.Color> = []
+
+    let root_node = vogelleiche_ui.Node.default()
+    root_node.display = .Flex
+    root_node.width = .Px(ARENA_WIDTH.to_f32())
+    root_node.height = .Px(HUD_HEIGHT.to_f32())
+    root_node.align_items = .Center
+    let root_ent = tw.spawn()
+    let root_idx = hud_tree.add_node(root_ent, move root_node)
+    hud_colors.push(vogelleiche_color.Color.srgba(0.06, 0.07, 0.11, 0.94))
+
+    let hp_track = vogelleiche_ui.Node.default()
+    hp_track.display = .Flex
+    hp_track.width = .Px(48.0)
+    hp_track.height = .Px(7.0)
+    hp_track.margin = vogelleiche_ui.UiRect.new(
+        .Px(5.0),
+        .Px(4.0),
+        .Px(5.0),
+        .Px(5.0),
+    )
+    let track_ent = tw.spawn()
+    let track_idx = hud_tree.add_node(track_ent, move hp_track)
+    hud_tree.add_child(root_idx, track_idx)
+    hud_colors.push(vogelleiche_color.Color.srgba(0.24, 0.08, 0.12, 0.98))
+
+    let hp_fill = vogelleiche_ui.Node.default()
+    hp_fill.width = .Px(48.0)
+    hp_fill.height = .Px(7.0)
+    let fill_ent = tw.spawn()
+    let hud_hp_fill_idx = hud_tree.add_node(fill_ent, move hp_fill)
+    hud_tree.add_child(track_idx, hud_hp_fill_idx)
+    hud_colors.push(vogelleiche_color.Color.srgb(0.18, 0.90, 0.48))
+
+    hud_tree.compute_layout()
+
+    // Initialize TypedStores & spawn player at arena center (16.0, 0.0, 16.0).
+    let positions = vogelleiche_ecs.typed.TypedStore.new<Position3d>()
+    let velocities = vogelleiche_ecs.typed.TypedStore.new<Velocity3d>()
+    let healths = vogelleiche_ecs.typed.TypedStore.new<Health>()
+    let colliders = vogelleiche_ecs.typed.TypedStore.new<Collider>()
+    let enemies = vogelleiche_ecs.typed.TypedStore.new<EnemyAi>()
+    let projectiles = vogelleiche_ecs.typed.TypedStore.new<Projectile>()
+    let pickups = vogelleiche_ecs.typed.TypedStore.new<Pickup>()
+    let particles = vogelleiche_ecs.typed.TypedStore.new<Particle>()
+
+    let player = tw.spawn()
+    let _ = positions.insert(
+        player,
+        Position3d { pos: vogelleiche_math.Vec3.new(16.0, 0.0, 16.0) },
+        init_tick,
+    )
+    let _ = velocities.insert(
+        player,
+        Velocity3d { vel: vogelleiche_math.Vec3.new(6.4, 0.0, 0.0) },
+        init_tick,
+    )
+    let _ = healths.insert(
+        player,
+        Health { hp: 100, max_hp: 100, invuln_timer: 0.0 },
+        init_tick,
+    )
+    let _ = colliders.insert(player, Collider { radius: 0.65 }, init_tick)
+
+    let state_machine = vogelleiche_state.StateMachine.new<str>(
+        "ArenaState",
+        "Title",
+        state_identity,
+    )
+    let state_app = vogelleiche_app.App.new()
+    let init_state_ok = (try state_machine.apply_transition(mut state_app)).is_ok()
+    assert(init_state_ok)
+
+    BloodArena {
+        tw: move tw
+        positions: move positions
+        velocities: move velocities
+        healths: move healths
+        colliders: move colliders
+        enemies: move enemies
+        projectiles: move projectiles
+        pickups: move pickups
+        particles: move particles
+        score_res: vogelleiche_ecs.typed.TypedResource.new(ArenaScore.new(), init_tick)
+        state_machine: move state_machine
+        state_app: move state_app
+        parallel_exec: move parallel_exec
+        renderer: vogelleiche.FrameRenderer.new(ARENA_WIDTH, ARENA_HEIGHT)
+        hud_tree: move hud_tree
+        hud_colors: move hud_colors
+        hud_hp_fill_idx
+        map_grid: build_arena_map()
+        player
+        ctrl: PlayerController.new()
+        wave_clear_timer: 0.0
+        frame: 0
+        virtual_time: vogelleiche_time.VirtualTime.new()
+        parallel_waves_total: 0
+        parallel_max_width: 0
+        sfx_events: []
+        enemy_tag_cid
+        observer_counter_cid
+        hook_counter_cid
+        rng: Rng.new(0xB100D_F95_2026)
+    }
+}
+
+pub fn BloodArena.current_state(arena: BloodArena) -> str {
+    arena.state_machine.current_state() ?? "Title"
+}
+
+priv fn BloodArena.transition_to(mut arena: BloodArena, next_state: str) {
+    arena.state_machine.set_next_if_neq(next_state.clone())
+    if (try arena.state_machine.apply_transition(mut arena.state_app)).is_err() {
+        return
+    }
+}
+
+priv fn BloodArena.record_sfx(mut arena: BloodArena, kind: SfxKind, world_pos: vogelleiche_math.Vec3) {
+    if arena.sfx_events.len() < 480 {
+        let p_pos = match arena.positions.get(arena.player) {
+            .Some(p) => p.pos
+            .None => vogelleiche_math.Vec3.new(16.0, 0.0, 16.0)
+        }
+        let (sy, cy) = vogelleiche_math.sin_cos(arena.ctrl.yaw)
+        let right_x = -sy
+        let right_z = cy
+        let dx = world_pos.x - p_pos.x
+        let dz = world_pos.z - p_pos.z
+        let lateral = clamp_f32((dx * right_x + dz * right_z) / 14.0, -1.0, 1.0)
+        let pan = clamp_f32(0.5 + lateral * 0.45, 0.05, 0.95)
+        arena.sfx_events.push(SfxEvent {
+            kind
+            frame: arena.frame
+            pan
+        })
+    }
+}
+
+priv fn BloodArena.trigger_tech(
+    mut arena: BloodArena,
+    label: str,
+    sfx: SfxKind,
+    p_pos: vogelleiche_math.Vec3,
+) {
+    arena.ctrl.last_tech = label.clone()
+    arena.ctrl.tech_timer = 1.25
+    arena.record_sfx(sfx, p_pos)
+    let _ = arena.tw.trigger(
+        vogelleiche_ecs.observer.TriggerEvent.new(.Custom("movement_tech"))
+            .with_entity(arena.player)
+            .with_payload_str(label),
+    )
+}
+
+priv fn BloodArena.spawn_particles(
+    mut arena: BloodArena,
+    origin: vogelleiche_math.Vec3,
+    count: u32,
+    color: vogelleiche_color.Color,
+    speed: f32,
+) {
+    let tick = arena.tw.change_tick()
+    for _ in 0..count {
+        let ang = arena.rng.next_f32() * vogelleiche_math.TAU
+        let (s, c) = vogelleiche_math.sin_cos(ang)
+        let spd = speed * (0.4 + arena.rng.next_f32() * 0.8)
+        let vy = (arena.rng.next_f32() * 1.4 - 0.2) * speed
+        let e = arena.tw.spawn()
+        let _ = arena.positions.insert(e, Position3d { pos: origin }, tick)
+        let _ = arena.velocities.insert(
+            e,
+            Velocity3d { vel: vogelleiche_math.Vec3.new(c * spd, vy, s * spd) },
+            tick,
+        )
+        let max_life = 0.22 + arena.rng.next_f32() * 0.30
+        let sz = 0.16 + arena.rng.next_f32() * 0.18
+        let _ = arena.particles.insert(
+            e,
+            Particle { color, life: max_life, max_life, size: sz },
+            tick,
+        )
+    }
+}
+
+priv fn BloodArena.spawn_enemy(
+    mut arena: BloodArena,
+    kind: EnemyKind,
+    pos: vogelleiche_math.Vec3,
+) {
+    let tick = arena.tw.change_tick()
+    let e = arena.tw.spawn()
+    let empty_bytes: Vec<u8> = []
+    if (try vogelleiche_ecs.hooks.insert_with_hooks(
+        mut arena.tw.world,
+        arena.tw.hooks,
+        e,
+        arena.enemy_tag_cid,
+        empty_bytes.view_of(),
+    )).is_err() {
+        return
+    }
+    let max_hp: i32 = match kind {
+        .Imp => 28
+        .Drone => 22
+        .Turret => 34
+    }
+    let radius: f32 = match kind {
+        .Imp => 0.72
+        .Drone => 0.65
+        .Turret => 0.80
+    }
+    let _ = arena.positions.insert(e, Position3d { pos }, tick)
+    let _ = arena.velocities.insert(e, Velocity3d { vel: vogelleiche_math.Vec3.zero() }, tick)
+    let _ = arena.healths.insert(e, Health { hp: max_hp, max_hp, invuln_timer: 0.0 }, tick)
+    let _ = arena.colliders.insert(e, Collider { radius }, tick)
+    let cd = 0.55 + arena.rng.next_f32() * 0.50
+    let _ = arena.enemies.insert(e, EnemyAi { kind, cooldown: cd, phase: 0.0 }, tick)
+}
+
+priv fn BloodArena.spawn_wave(mut arena: BloodArena, wave: u32) {
+    let tick = arena.tw.change_tick()
+    arena.score_res.modify(tick) { mut sc =>
+        sc.wave = wave
+    }
+    // Pre-validated open floor spawn points across the 16x16 arena.
+    let spawn_pts: Vec<(f32, f32)> = [
+        (23.0, 15.0),
+        (25.0, 21.0),
+        (21.0, 25.0),
+        (11.0, 25.0),
+        (7.0, 19.0),
+        (7.0, 11.0),
+        (11.0, 7.0),
+        (21.0, 7.0),
+        (25.0, 11.0),
+        (15.0, 23.0),
+        (17.0, 9.0),
+        (15.0, 11.0),
+    ]
+    let count: u32 = 4 + wave * 2
+    for i in 0..count {
+        let kind: EnemyKind = if i % 3 == 0 {
+            .Imp
+        } else if i % 3 == 1 {
+            .Drone
+        } else {
+            .Turret
+        }
+        let slot = ((i.to_u64() + wave.to_u64() * 2) % spawn_pts.len())
+        let (sx, sz) = spawn_pts[slot]
+        let sy: f32 = if kind is .Drone { 1.65 } else { 0.0 }
+        arena.spawn_enemy(kind, vogelleiche_math.Vec3.new(sx, sy, sz))
+    }
+}
+
+priv fn BloodArena.spawn_projectile(
+    mut arena: BloodArena,
+    origin: vogelleiche_math.Vec3,
+    dir: vogelleiche_math.Vec3,
+    speed: f32,
+    from_player: bool,
+    is_rocket: bool,
+    damage: i32,
+) {
+    let tick = arena.tw.change_tick()
+    let e = arena.tw.spawn()
+    let l = vec3_dist(dir, vogelleiche_math.Vec3.zero())
+    let n = if l > 1.0e-5 {
+        vogelleiche_math.Vec3.new(dir.x / l, dir.y / l, dir.z / l)
+    } else {
+        vogelleiche_math.Vec3.new(1.0, 0.0, 0.0)
+    }
+    let _ = arena.positions.insert(e, Position3d { pos: origin }, tick)
+    let _ = arena.velocities.insert(
+        e,
+        Velocity3d { vel: vogelleiche_math.Vec3.new(n.x * speed, n.y * speed, n.z * speed) },
+        tick,
+    )
+    let rad: f32 = if is_rocket { 0.55 } else { 0.38 }
+    let _ = arena.colliders.insert(e, Collider { radius: rad }, tick)
+    let _ = arena.projectiles.insert(
+        e,
+        Projectile { from_player, is_rocket, damage, ttl: 2.0 },
+        tick,
+    )
+}
+
+priv fn BloodArena.spawn_pickup(mut arena: BloodArena, pos: vogelleiche_math.Vec3) {
+    let tick = arena.tw.change_tick()
+    let is_heal = arena.rng.next_f32() < 0.40
+    let e = arena.tw.spawn()
+    let _ = arena.positions.insert(
+        e,
+        Position3d { pos: vogelleiche_math.Vec3.new(pos.x, 0.45, pos.z) },
+        tick,
+    )
+    let _ = arena.velocities.insert(e, Velocity3d { vel: vogelleiche_math.Vec3.zero() }, tick)
+    let _ = arena.colliders.insert(e, Collider { radius: 0.75 }, tick)
+    let value: i32 = if is_heal { 18 } else { 75 }
+    let _ = arena.pickups.insert(e, Pickup { is_heal, value, ttl: 9.0 }, tick)
+}
+
+priv fn BloodArena.despawn_entity_full(
+    mut arena: BloodArena,
+    e: vogelleiche_ecs.entity.Entity,
+) {
+    let _ = arena.tw.despawn(e)
+    let _ = arena.positions.remove(e)
+    let _ = arena.velocities.remove(e)
+    let _ = arena.healths.remove(e)
+    let _ = arena.colliders.remove(e)
+    let _ = arena.enemies.remove(e)
+    let _ = arena.projectiles.remove(e)
+    let _ = arena.pickups.remove(e)
+    let _ = arena.particles.remove(e)
+}
+
+priv fn BloodArena.sync_world_counters(mut arena: BloodArena) {
+    let obs_cnt = read_world_u64_resource(arena.tw.world, arena.observer_counter_cid)
+    let hook_cnt = read_world_u64_resource(arena.tw.world, arena.hook_counter_cid)
+    let tick = arena.tw.change_tick()
+    arena.score_res.modify(tick) { mut sc =>
+        sc.observer_events_fired = obs_cnt
+        sc.hook_events_fired = hook_cnt
+    }
+}
+
+/// Advances the retro FPS simulation by one fixed-timestep frame and renders the 256x144 view.
+pub fn BloodArena.step(mut arena: BloodArena, dt_secs: f32) {
+    let dt = if dt_secs > 0.0 { dt_secs } else { FIXED_DT }
+    arena.frame += 1
+    arena.virtual_time.advance_by(vogelleiche_platform.time.Duration.from_secs_f32(dt))
+    let _ = arena.tw.advance_tick()
+    let tick = arena.tw.change_tick()
+
+    // Execute conflict-free ParallelScheduleExecutor wave plan each frame.
+    if (try arena.parallel_exec.run(mut arena.tw.world)) is .Ok(pstats) {
+        arena.parallel_waves_total += pstats.wave_count
+        if pstats.max_parallelism > arena.parallel_max_width {
+            arena.parallel_max_width = pstats.max_parallelism
+        }
+    }
+
+    let state = arena.current_state()
+    if state == "Title" {
+        arena.transition_to("Playing")
+        arena.spawn_wave(1)
+    } else if state == "WaveClear" {
+        arena.wave_clear_timer -= dt
+        if arena.wave_clear_timer <= 0.0 {
+            let next_w = arena.score_res.get().wave + 1
+            arena.transition_to("Playing")
+            arena.spawn_wave(next_w)
+        }
+    }
+
+    let active_state = arena.current_state()
+    if active_state == "Playing" || active_state == "WaveClear" {
+        arena.step_player_pilot_and_physics(dt)
+        arena.step_enemy_ai(dt)
+        arena.step_non_player_kinematics(dt)
+        arena.step_combat_collisions(dt)
+        arena.step_pickups(dt)
+        arena.step_particles(dt)
+
+        if active_state == "Playing" {
+            let live_enemies = vogelleiche_ecs.typed.query2(
+                arena.tw.world,
+                arena.positions,
+                arena.enemies,
+            )
+            if live_enemies.is_empty() {
+                let sc = arena.score_res.get()
+                arena.score_res.modify(tick) { mut s =>
+                    s.waves_cleared += 1
+                    s.score += 400
+                }
+                let p_pos = match arena.positions.get(arena.player) {
+                    .Some(p) => p.pos
+                    .None => vogelleiche_math.Vec3.new(16.0, 0.0, 16.0)
+                }
+                arena.spawn_particles(
+                    vogelleiche_math.Vec3.new(p_pos.x, p_pos.y + 1.0, p_pos.z),
+                    12,
+                    vogelleiche_color.Color.srgb(0.25, 0.96, 0.90),
+                    7.0,
+                )
+                arena.record_sfx(.BhopChime, p_pos)
+                if sc.wave >= 4 {
+                    arena.transition_to("Victory")
+                } else {
+                    arena.wave_clear_timer = 0.25
+                    arena.transition_to("WaveClear")
+                }
+            }
+        }
+    } else {
+        arena.step_particles(dt)
+    }
+
+    arena.sync_world_counters()
+    arena.render_frame()
+}
+
+// ============================================================================
+// Aggressive Quake/Ultrakill Player Physics + 5 Weird Jump Mechanics
+// ============================================================================
+
+priv fn BloodArena.apply_rocket_splash(
+    mut arena: BloodArena,
+    center: vogelleiche_math.Vec3,
+    radius: f32,
+    damage: i32,
+) {
+    let tick = arena.tw.change_tick()
+    let enemy_items = vogelleiche_ecs.typed.query2(
+        arena.tw.world,
+        arena.positions,
+        arena.enemies,
+    )
+    let killed: Vec<(vogelleiche_ecs.entity.Entity, vogelleiche_math.Vec3, EnemyKind)> = []
+    let hit_count: u64 = 0
+    for i in 0..enemy_items.len() {
+        let ee = enemy_items[i].entity
+        let epos = enemy_items[i].a.pos
+        let d = vec3_dist(center, epos)
+        if d <= radius {
+            hit_count += 1
+            let died = false
+            if arena.healths.get(ee) is .Some(h) {
+                let next_hp = h.hp - damage
+                let _ = arena.healths.insert(
+                    ee,
+                    Health { hp: next_hp, max_hp: h.max_hp, invuln_timer: h.invuln_timer },
+                    tick,
+                )
+                if next_hp <= 0 {
+                    died = true
+                }
+            }
+            if died {
+                killed.push((ee, epos, enemy_items[i].b.kind))
+            }
+        }
+    }
+    if hit_count > 0 {
+        let sc = arena.score_res.get()
+        sc.hits += hit_count
+        arena.score_res.set(move sc, tick)
+    }
+    for i in 0..killed.len() {
+        let (ee, epos, kind) = killed[i]
+        if arena.tw.world.contains_entity(ee) {
+            arena.kill_enemy(ee, epos, kind)
+        }
+    }
+}
+
+priv fn BloodArena.kill_enemy(
+    mut arena: BloodArena,
+    ee: vogelleiche_ecs.entity.Entity,
+    epos: vogelleiche_math.Vec3,
+    kind: EnemyKind,
+) {
+    let tick = arena.tw.change_tick()
+    let pts: u64 = match kind {
+        .Imp => 120
+        .Drone => 180
+        .Turret => 240
+    }
+    let burst_col = match kind {
+        .Imp => vogelleiche_color.Color.srgb(0.98, 0.20, 0.30)
+        .Drone => vogelleiche_color.Color.srgb(1.0, 0.62, 0.14)
+        .Turret => vogelleiche_color.Color.srgb(0.84, 0.28, 0.98)
+    }
+    arena.spawn_particles(
+        vogelleiche_math.Vec3.new(epos.x, epos.y + 0.9, epos.z),
+        10,
+        burst_col,
+        6.5,
+    )
+    arena.spawn_pickup(epos)
+    arena.record_sfx(.EnemyGib, epos)
+    arena.score_res.modify(tick) { mut sc =>
+        sc.kills += 1
+        sc.score += pts
+    }
+    let _ = arena.tw.trigger(
+        vogelleiche_ecs.observer.TriggerEvent.new(.Custom("enemy_killed"))
+            .with_entity(ee)
+            .with_payload_str(kind.label()),
+    )
+    arena.despawn_entity_full(ee)
+}
+
+priv fn BloodArena.step_player_pilot_and_physics(mut arena: BloodArena, dt: f32) {
+    let tick = arena.tw.change_tick()
+    let p_pos = match arena.positions.get(arena.player) {
+        .Some(p) => p.pos
+        .None => return
+    }
+    let p_vel = match arena.velocities.get(arena.player) {
+        .Some(v) => v.vel
+        .None => vogelleiche_math.Vec3.zero()
+    }
+
+    // Decay timers.
+    let _ = arena.healths.get_mut(arena.player, tick) { mut h =>
+        if h.invuln_timer > 0.0 {
+            h.invuln_timer = vogelleiche_math.max_f32(0.0, h.invuln_timer - dt)
+        }
+    }
+    arena.ctrl.coyote_timer = vogelleiche_math.max_f32(0.0, arena.ctrl.coyote_timer - dt)
+    arena.ctrl.land_timer = vogelleiche_math.max_f32(0.0, arena.ctrl.land_timer - dt)
+    arena.ctrl.wall_kick_cd = vogelleiche_math.max_f32(0.0, arena.ctrl.wall_kick_cd - dt)
+    arena.ctrl.dash_cooldown = vogelleiche_math.max_f32(0.0, arena.ctrl.dash_cooldown - dt)
+    arena.ctrl.pad_cd = vogelleiche_math.max_f32(0.0, arena.ctrl.pad_cd - dt)
+    arena.ctrl.weapon_recoil = vogelleiche_math.max_f32(0.0, arena.ctrl.weapon_recoil - dt * 5.0)
+    arena.ctrl.muzzle_flash = vogelleiche_math.max_f32(0.0, arena.ctrl.muzzle_flash - dt * 12.0)
+    arena.ctrl.fire_cd = vogelleiche_math.max_f32(0.0, arena.ctrl.fire_cd - dt)
+    arena.ctrl.rocket_jump_cd = vogelleiche_math.max_f32(0.0, arena.ctrl.rocket_jump_cd - dt)
+    arena.ctrl.slam_cd = vogelleiche_math.max_f32(0.0, arena.ctrl.slam_cd - dt)
+    arena.ctrl.grav_cd = vogelleiche_math.max_f32(0.0, arena.ctrl.grav_cd - dt)
+    arena.ctrl.tech_timer = vogelleiche_math.max_f32(0.0, arena.ctrl.tech_timer - dt)
+
+    if arena.ctrl.grav_flip_timer > 0.0 {
+        arena.ctrl.grav_flip_timer -= dt
+        if arena.ctrl.grav_flip_timer <= 0.0 {
+            arena.ctrl.gravity_sign = 1.0
+        }
+    }
+
+    // Find nearest enemy to aim at.
+    let enemy_items = vogelleiche_ecs.typed.query2(arena.tw.world, arena.positions, arena.enemies)
+    let nearest_dist: f32 = 9999.0
+    let target_pos = vogelleiche_math.Vec3.new(22.0, 0.9, 16.0)
+    let has_enemy = false
+    for i in 0..enemy_items.len() {
+        let epos = enemy_items[i].a.pos
+        let d = vec3_dist(p_pos, epos)
+        if d < nearest_dist {
+            nearest_dist = d
+            target_pos = vogelleiche_math.Vec3.new(epos.x, epos.y + 0.85, epos.z)
+            has_enemy = true
+        }
+    }
+
+    // Smoothly turn yaw & pitch toward nearest enemy (looking down when soaring high!).
+    let dx_t = target_pos.x - p_pos.x
+    let dz_t = target_pos.z - p_pos.z
+    let eye_y = p_pos.y + 0.9
+    let dy_t = target_pos.y - eye_y
+    let horiz_t = horiz_len(dx_t, dz_t)
+    let desired_yaw = std.f32.atan2(dz_t, dx_t)
+    let yaw_diff = wrap_angle(desired_yaw - arena.ctrl.yaw)
+    arena.ctrl.yaw = wrap_angle(arena.ctrl.yaw + clamp_f32(yaw_diff, -5.5 * dt, 5.5 * dt))
+
+    let desired_pitch = if horiz_t > 0.5 {
+        clamp_f32(std.f32.atan2(dy_t, horiz_t), -0.52, 0.42)
+    } else {
+        0.0
+    }
+    arena.ctrl.pitch += clamp_f32(desired_pitch - arena.ctrl.pitch, -3.5 * dt, 3.5 * dt)
+
+    // Fast Quake-style air-strafe orbit around arena + enemy avoidance.
+    let (sy, cy) = vogelleiche_math.sin_cos(arena.ctrl.yaw)
+    let fwd_x = cy
+    let fwd_z = sy
+    let right_x = -sy
+    let right_z = cy
+
+    let strafe_sign: f32 = if (arena.frame / 90) % 2 == 0 { 1.0 } else { -1.0 }
+    let move_x = fwd_x * 0.72 + right_x * 0.72 * strafe_sign
+    let move_z = fwd_z * 0.72 + right_z * 0.72 * strafe_sign
+    // Pull gently away from dead-center if stuck, or toward arena ring.
+    let to_cx = 16.0 - p_pos.x
+    let to_cz = 16.0 - p_pos.z
+    let dist_c = horiz_len(to_cx, to_cz)
+    if dist_c > 11.0 {
+        move_x += (to_cx / dist_c) * 0.85
+        move_z += (to_cz / dist_c) * 0.85
+    }
+    let mlen = horiz_len(move_x, move_z)
+    let wish_x = if mlen > 0.01 { move_x / mlen } else { fwd_x }
+    let wish_z = if mlen > 0.01 { move_z / mlen } else { fwd_z }
+
+    let cur_hspeed = horiz_len(p_vel.x, p_vel.z)
+    let target_speed = vogelleiche_math.max_f32(7.2, cur_hspeed)
+    let accel: f32 = if arena.ctrl.on_ground { 28.0 } else { 15.0 }
+    p_vel.x += (wish_x * target_speed - p_vel.x) * clamp_f32(accel * dt, 0.0, 1.0)
+    p_vel.z += (wish_z * target_speed - p_vel.z) * clamp_f32(accel * dt, 0.0, 1.0)
+
+    // --- MECHANIC 1 & 2: BUNNY-HOPPING + SLAM-STORAGE SUPER-JUMP ---
+    if arena.ctrl.on_ground || arena.ctrl.coyote_timer > 0.0 {
+        if arena.ctrl.slam_charge > 0.25 && arena.ctrl.land_timer > 0.0 {
+            // Release SLAM-STORAGE SUPER-JUMP!
+            let launch_vy = 23.0 + arena.ctrl.slam_charge * 8.0
+            p_vel.y = launch_vy
+            p_vel.x *= 1.12
+            p_vel.z *= 1.12
+            arena.ctrl.on_ground = false
+            arena.ctrl.coyote_timer = 0.0
+            arena.ctrl.slam_charge = 0.0
+            arena.ctrl.slam_active = false
+            arena.ctrl.wall_kicks_left = 2
+            arena.score_res.modify(tick) { mut sc =>
+                sc.slam_storage_jumps += 1
+                sc.score += 150
+            }
+            arena.spawn_particles(p_pos, 10, vogelleiche_color.Color.srgb(0.20, 0.96, 1.0), 7.5)
+            arena.trigger_tech("SLAM STORAGE!", .SlamShockwave, p_pos)
+        } else {
+            // Execute BUNNY-HOP momentum stack!
+            let hspd = horiz_len(p_vel.x, p_vel.z)
+            let boosted = clamp_f32(vogelleiche_math.max_f32(7.2, hspd * 1.17), 7.2, 20.5)
+            if hspd > 0.1 {
+                p_vel.x = (p_vel.x / hspd) * boosted
+                p_vel.z = (p_vel.z / hspd) * boosted
+            } else {
+                p_vel.x = wish_x * boosted
+                p_vel.z = wish_z * boosted
+            }
+            p_vel.y = 11.2
+            arena.ctrl.on_ground = false
+            arena.ctrl.coyote_timer = 0.0
+            arena.ctrl.wall_kicks_left = 2
+            if arena.ctrl.land_timer > 0.0 || arena.ctrl.bhop_chain > 0 {
+                arena.ctrl.bhop_chain += 1
+                arena.score_res.modify(tick) { mut sc =>
+                    sc.bhop_chains += 1
+                    sc.score += 35
+                }
+                arena.trigger_tech("BHOP x${arena.ctrl.bhop_chain}", .BhopChime, p_pos)
+            } else {
+                arena.ctrl.bhop_chain = 1
+                arena.score_res.modify(tick) { mut sc =>
+                    sc.bhop_chains += 1
+                }
+                arena.trigger_tech("BHOP x1", .BhopChime, p_pos)
+            }
+        }
+    } else {
+        // Midair: periodically initiate Ground-Slam to arm Slam-Storage!
+        if !arena.ctrl.slam_active && p_pos.y > 1.7 && p_vel.y < 2.0 && arena.ctrl.slam_cd <= 0.0 {
+            arena.ctrl.slam_active = true
+            arena.ctrl.slam_cd = 1.65
+            p_vel.y = -28.0
+            arena.ctrl.slam_charge = 0.85
+            arena.ctrl.last_tech = "GROUND SLAM!"
+            arena.ctrl.tech_timer = 0.5
+        }
+    }
+
+    // --- MECHANIC 3: ROCKET / RECOIL JUMP ---
+    if arena.ctrl.rocket_jump_cd <= 0.0 && p_pos.y < 1.6 {
+        arena.ctrl.rocket_jump_cd = 1.9
+        p_vel.y = vogelleiche_math.max_f32(p_vel.y + 15.5, 16.5)
+        p_vel.x += fwd_x * 6.5
+        p_vel.z += fwd_z * 6.5
+        arena.ctrl.on_ground = false
+        arena.ctrl.weapon_recoil = 1.0
+        arena.ctrl.muzzle_flash = 1.0
+        arena.score_res.modify(tick) { mut sc =>
+            sc.rocket_jumps += 1
+            sc.shots_fired += 1
+            sc.score += 125
+        }
+        let blast = vogelleiche_math.Vec3.new(p_pos.x, 0.25, p_pos.z)
+        arena.spawn_particles(blast, 12, vogelleiche_color.Color.srgb(1.0, 0.58, 0.14), 8.0)
+        arena.apply_rocket_splash(blast, 5.5, 22)
+        arena.trigger_tech("ROCKET JUMP!", .RocketBoom, p_pos)
+    }
+
+    // --- MECHANIC 5: GRAVITY-FLIP / REPULSOR JUMP-PAD ---
+    let p_cx = world_to_cell(p_pos.x)
+    let p_cz = world_to_cell(p_pos.z)
+    let on_pad = map_cell(arena.map_grid.view_of(), p_cx, p_cz) == 4 && p_pos.y < 0.7 && arena.ctrl.pad_cd <= 0.0
+    let pulse_grav = !arena.ctrl.on_ground && p_pos.y > 1.2 && arena.ctrl.grav_cd <= 0.0
+    if on_pad || pulse_grav {
+        arena.ctrl.gravity_sign = -0.65
+        arena.ctrl.grav_flip_timer = 0.36
+        arena.ctrl.pad_cd = 0.9
+        arena.ctrl.grav_cd = 2.4
+        p_vel.y = vogelleiche_math.max_f32(p_vel.y, 11.5)
+        arena.ctrl.on_ground = false
+        arena.score_res.modify(tick) { mut sc =>
+            sc.grav_flips += 1
+            sc.score += 100
+        }
+        let label = if on_pad { "PAD BOOST!" } else { "GRAV FLIP!" }
+        arena.spawn_particles(p_pos, 8, vogelleiche_color.Color.srgb(0.66, 0.32, 1.0), 6.0)
+        arena.trigger_tech(label, .SlamShockwave, p_pos)
+    }
+
+    // Apply gravity (normal or flipped!) and integrate 3D position with wall sliding + Wall-Kick!
+    p_vel.y -= BASE_GRAVITY * arena.ctrl.gravity_sign * dt
+    let next_x = p_pos.x + p_vel.x * dt
+    let next_z = p_pos.z + p_vel.z * dt
+    let next_y = p_pos.y + p_vel.y * dt
+
+    let hit_wall = false
+    let wall_nx: f32 = 0.0
+    let wall_nz: f32 = 0.0
+    let rad: f32 = 0.58
+
+    // Check X collision against solid map cells (unless soaring above walls!).
+    if next_y < WALL_HEIGHT - 0.3 {
+        let test_x = if p_vel.x >= 0.0 { next_x + rad } else { next_x - rad }
+        if map_is_solid(arena.map_grid.view_of(), world_to_cell(test_x), world_to_cell(p_pos.z)) {
+            hit_wall = true
+            wall_nx = if p_vel.x >= 0.0 { -1.0 } else { 1.0 }
+            p_vel.x = -p_vel.x * 0.65
+            next_x = p_pos.x
+        }
+        let test_z = if p_vel.z >= 0.0 { next_z + rad } else { next_z - rad }
+        if map_is_solid(arena.map_grid.view_of(), world_to_cell(next_x), world_to_cell(test_z)) {
+            hit_wall = true
+            wall_nz = if p_vel.z >= 0.0 { -1.0 } else { 1.0 }
+            p_vel.z = -p_vel.z * 0.65
+            next_z = p_pos.z
+        }
+    }
+
+    // Keep strictly inside outer arena bounds even at high altitude.
+    let min_b = CELL_SIZE + rad
+    let max_b = (MAP_SIZE - 1).to_f32() * CELL_SIZE - rad
+    if next_x < min_b {
+        next_x = min_b
+        hit_wall = true
+        wall_nx = 1.0
+        p_vel.x = abs_f32(p_vel.x)
+    } else if next_x > max_b {
+        next_x = max_b
+        hit_wall = true
+        wall_nx = -1.0
+        p_vel.x = -abs_f32(p_vel.x)
+    }
+    if next_z < min_b {
+        next_z = min_b
+        hit_wall = true
+        wall_nz = 1.0
+        p_vel.z = abs_f32(p_vel.z)
+    } else if next_z > max_b {
+        next_z = max_b
+        hit_wall = true
+        wall_nz = -1.0
+        p_vel.z = -abs_f32(p_vel.z)
+    }
+
+    // --- MECHANIC 4: WALL-KICK / WALL-VAULT ---
+    if hit_wall && !arena.ctrl.on_ground && arena.ctrl.wall_kicks_left > 0 && arena.ctrl.wall_kick_cd <= 0.0 {
+        arena.ctrl.wall_kicks_left -= 1
+        arena.ctrl.wall_kick_cd = 0.28
+        p_vel.x += wall_nx * 9.5
+        p_vel.z += wall_nz * 9.5
+        p_vel.y = vogelleiche_math.max_f32(p_vel.y + 8.5, 12.5)
+        arena.score_res.modify(tick) { mut sc =>
+            sc.wall_kicks += 1
+            sc.score += 90
+        }
+        arena.spawn_particles(
+            vogelleiche_math.Vec3.new(next_x, next_y + 0.6, next_z),
+            8,
+            vogelleiche_color.Color.srgb(1.0, 0.86, 0.25),
+            6.5,
+        )
+        arena.trigger_tech("WALL KICK!", .BhopChime, vogelleiche_math.Vec3.new(next_x, next_y, next_z))
+    }
+
+    // Floor landing & Slam-Storage arming.
+    if next_y <= 0.0 {
+        next_y = 0.0
+        if !arena.ctrl.on_ground {
+            arena.ctrl.land_timer = 0.14
+            if arena.ctrl.slam_active {
+                arena.ctrl.slam_active = false
+                arena.ctrl.slam_charge = 1.0
+                arena.spawn_particles(
+                    vogelleiche_math.Vec3.new(next_x, 0.2, next_z),
+                    10,
+                    vogelleiche_color.Color.srgb(0.98, 0.30, 0.45),
+                    7.5,
+                )
+                arena.apply_rocket_splash(vogelleiche_math.Vec3.new(next_x, 0.2, next_z), 4.5, 18)
+                arena.record_sfx(.SlamShockwave, vogelleiche_math.Vec3.new(next_x, 0.0, next_z))
+            }
+        }
+        p_vel.y = 0.0
+        arena.ctrl.on_ground = true
+        arena.ctrl.coyote_timer = 0.10
+    } else {
+        if next_y > 7.5 {
+            next_y = 7.5
+            if p_vel.y > 0.0 {
+                p_vel.y = 0.0
+            }
+        }
+        arena.ctrl.on_ground = false
+    }
+
+    // Cap horizontal velocity to sane fast boomer-shooter max (22 m/s = 1100 UPS).
+    let final_h = horiz_len(p_vel.x, p_vel.z)
+    if final_h > 22.0 {
+        p_vel.x = (p_vel.x / final_h) * 22.0
+        p_vel.z = (p_vel.z / final_h) * 22.0
+        final_h = 22.0
+    }
+    let ups = (final_h * UPS_SCALE + 0.5).to_u32()
+    arena.ctrl.speed_ups = ups
+    arena.ctrl.weapon_bob += dt * (4.0 + final_h * 0.55)
+    let height_cm = (next_y * 100.0 + 0.5).to_u32()
+    arena.score_res.modify(tick) { mut sc =>
+        if ups > sc.max_speed_ups {
+            sc.max_speed_ups = ups
+        }
+        if height_cm > sc.max_height_cm {
+            sc.max_height_cm = height_cm
+        }
+    }
+
+    let final_pos = vogelleiche_math.Vec3.new(next_x, next_y, next_z)
+    let _ = arena.positions.insert(arena.player, Position3d { pos: final_pos }, tick)
+    let _ = arena.velocities.insert(arena.player, Velocity3d { vel: p_vel }, tick)
+
+    // Fire retro Rocket / Rail Launcher at nearest enemy.
+    if has_enemy && arena.ctrl.fire_cd <= 0.0 {
+        arena.ctrl.fire_cd = 0.14
+        arena.ctrl.weapon_recoil = 0.85
+        arena.ctrl.muzzle_flash = 1.0
+        let muzzle = vogelleiche_math.Vec3.new(
+            final_pos.x + fwd_x * 0.8,
+            final_pos.y + 0.78,
+            final_pos.z + fwd_z * 0.8,
+        )
+        let aim_dir = vogelleiche_math.Vec3.new(
+            target_pos.x - muzzle.x,
+            target_pos.y - muzzle.y,
+            target_pos.z - muzzle.z,
+        )
+        let is_rocket = (arena.frame % 3 == 0)
+        let spd: f32 = if is_rocket { 26.0 } else { 42.0 }
+        let dmg: i32 = if is_rocket { 24 } else { 15 }
+        arena.spawn_projectile(muzzle, aim_dir, spd, true, is_rocket, dmg)
+        arena.score_res.modify(tick) { mut sc =>
+            sc.shots_fired += 1
+        }
+        arena.record_sfx(if is_rocket { .RocketBoom } else { .RailCrack }, final_pos)
+    }
+}
+
+priv fn BloodArena.step_enemy_ai(mut arena: BloodArena, dt: f32) {
+    let tick = arena.tw.change_tick()
+    let p_pos = match arena.positions.get(arena.player) {
+        .Some(p) => p.pos
+        .None => return
+    }
+    let enemy_items = vogelleiche_ecs.typed.query2(arena.tw.world, arena.positions, arena.enemies)
+    for i in 0..enemy_items.len() {
+        let ent = enemy_items[i].entity
+        let epos = enemy_items[i].a.pos
+        let ai = enemy_items[i].b
+        let dx = p_pos.x - epos.x
+        let dz = p_pos.z - epos.z
+        let dist = horiz_len(dx, dz)
+        let dir_x = if dist > 0.05 { dx / dist } else { 1.0 }
+        let dir_z = if dist > 0.05 { dz / dist } else { 0.0 }
+
+        let next_phase = ai.phase + dt
+        let next_cd = ai.cooldown - dt
+
+        match ai.kind {
+            .Imp => {
+                let spd: f32 = 4.2
+                let _ = arena.velocities.insert(
+                    ent,
+                    Velocity3d { vel: vogelleiche_math.Vec3.new(dir_x * spd, 0.0, dir_z * spd) },
+                    tick,
+                )
+            }
+            .Drone => {
+                let (s_bob, _c_bob) = vogelleiche_math.sin_cos(next_phase * 3.5)
+                let spd: f32 = 3.8
+                let vx = dir_x * spd * 0.6 + (-dir_z) * 2.8
+                let vz = dir_z * spd * 0.6 + dir_x * 2.8
+                let _ = arena.velocities.insert(
+                    ent,
+                    Velocity3d { vel: vogelleiche_math.Vec3.new(vx, s_bob * 1.4, vz) },
+                    tick,
+                )
+                if next_cd <= 0.0 {
+                    next_cd = 1.25
+                    let muzzle = vogelleiche_math.Vec3.new(epos.x, epos.y + 0.4, epos.z)
+                    let aim = vogelleiche_math.Vec3.new(
+                        p_pos.x - epos.x,
+                        (p_pos.y + 0.7) - (epos.y + 0.4),
+                        p_pos.z - epos.z,
+                    )
+                    arena.spawn_projectile(muzzle, aim, 15.0, false, false, 7)
+                }
+            }
+            .Turret => {
+                let _ = arena.velocities.insert(
+                    ent,
+                    Velocity3d { vel: vogelleiche_math.Vec3.new((-dir_z) * 1.2, 0.0, dir_x * 1.2) },
+                    tick,
+                )
+                if next_cd <= 0.0 {
+                    next_cd = 1.05
+                    let muzzle = vogelleiche_math.Vec3.new(epos.x, 1.0, epos.z)
+                    let aim = vogelleiche_math.Vec3.new(
+                        p_pos.x - epos.x,
+                        (p_pos.y + 0.7) - 1.0,
+                        p_pos.z - epos.z,
+                    )
+                    arena.spawn_projectile(muzzle, aim, 17.5, false, false, 9)
+                }
+            }
+        }
+        let _ = arena.enemies.insert(
+            ent,
+            EnemyAi { kind: ai.kind, cooldown: next_cd, phase: next_phase },
+            tick,
+        )
+    }
+}
+
+priv fn BloodArena.step_non_player_kinematics(mut arena: BloodArena, dt: f32) {
+    let player_ent = arena.player
+    // Use real Typed ECS `update_each2` to integrate 3D Position from Velocity for all actors!
+    vogelleiche_ecs.typed.update_each2(
+        arena.tw.world,
+        mut arena.positions,
+        arena.velocities,
+    ) { ent, mut pos, vel =>
+        if ent != player_ent {
+            pos.pos = vogelleiche_math.Vec3.new(
+                pos.pos.x + vel.vel.x * dt,
+                pos.pos.y + vel.vel.y * dt,
+                pos.pos.z + vel.vel.z * dt,
+            )
+        }
+    }
+
+    // Keep enemies inside valid arena bounds.
+    let tick = arena.tw.change_tick()
+    let min_b = CELL_SIZE + 0.75
+    let max_b = (MAP_SIZE - 1).to_f32() * CELL_SIZE - 0.75
+    let enemy_ents = arena.enemies.entities()
+    for i in 0..enemy_ents.len() {
+        let e = enemy_ents[i]
+        let _ = arena.positions.get_mut(e, tick) { mut p =>
+            p.pos = vogelleiche_math.Vec3.new(
+                clamp_f32(p.pos.x, min_b, max_b),
+                clamp_f32(p.pos.y, 0.0, 3.2),
+                clamp_f32(p.pos.z, min_b, max_b),
+            )
+        }
+    }
+}
+
+priv fn BloodArena.step_combat_collisions(mut arena: BloodArena, dt: f32) {
+    let tick = arena.tw.change_tick()
+    let to_despawn: Vec<vogelleiche_ecs.entity.Entity> = []
+
+    let proj_items = vogelleiche_ecs.typed.query3(
+        arena.tw.world,
+        arena.positions,
+        arena.projectiles,
+        arena.colliders,
+    )
+    let enemy_items = vogelleiche_ecs.typed.query3(
+        arena.tw.world,
+        arena.positions,
+        arena.enemies,
+        arena.colliders,
+    )
+    let p_pos = match arena.positions.get(arena.player) {
+        .Some(p) => p.pos
+        .None => vogelleiche_math.Vec3.new(16.0, 0.0, 16.0)
+    }
+
+    for pi in 0..proj_items.len() {
+        let pe = proj_items[pi].entity
+        let ppos = proj_items[pi].a.pos
+        let proj = proj_items[pi].b
+        let prad = proj_items[pi].c.radius
+
+        let next_ttl = proj.ttl - dt
+        let hit_wall = ppos.y < WALL_HEIGHT && map_is_solid(
+            arena.map_grid.view_of(),
+            world_to_cell(ppos.x),
+            world_to_cell(ppos.z),
+        )
+        if next_ttl <= 0.0 || hit_wall || ppos.y < 0.0 {
+            if proj.from_player && proj.is_rocket {
+                arena.spawn_particles(ppos, 8, vogelleiche_color.Color.srgb(1.0, 0.56, 0.14), 6.0)
+                arena.apply_rocket_splash(ppos, 3.6, proj.damage)
+            }
+            to_despawn.push(pe)
+            continue
+        }
+        let _ = arena.projectiles.insert(
+            pe,
+            Projectile {
+                from_player: proj.from_player
+                is_rocket: proj.is_rocket
+                damage: proj.damage
+                ttl: next_ttl
+            },
+            tick,
+        )
+
+        if proj.from_player {
+            for ei in 0..enemy_items.len() {
+                let ee = enemy_items[ei].entity
+                if !arena.tw.is_alive(ee) {
+                    continue
+                }
+                let epos = enemy_items[ei].a.pos
+                let e_center = vogelleiche_math.Vec3.new(epos.x, epos.y + 0.85, epos.z)
+                let dist = vec3_dist(ppos, e_center)
+                if dist <= prad + enemy_items[ei].c.radius + 0.35 {
+                    to_despawn.push(pe)
+                    if proj.is_rocket {
+                        arena.spawn_particles(ppos, 10, vogelleiche_color.Color.srgb(1.0, 0.65, 0.15), 7.0)
+                        arena.apply_rocket_splash(ppos, 3.8, proj.damage)
+                    } else {
+                        arena.score_res.modify(tick) { mut sc =>
+                            sc.hits += 1
+                        }
+                        let died = false
+                        if arena.healths.get(ee) is .Some(h) {
+                            let next_hp = h.hp - proj.damage
+                            let _ = arena.healths.insert(
+                                ee,
+                                Health { hp: next_hp, max_hp: h.max_hp, invuln_timer: h.invuln_timer },
+                                tick,
+                            )
+                            if next_hp <= 0 {
+                                died = true
+                            }
+                        }
+                        if died {
+                            arena.kill_enemy(ee, epos, enemy_items[ei].b.kind)
+                        } else {
+                            arena.spawn_particles(
+                                ppos,
+                                4,
+                                vogelleiche_color.Color.srgb(1.0, 0.96, 0.55),
+                                4.5,
+                            )
+                        }
+                    }
+                    break
+                }
+            }
+        } else {
+            let p_center = vogelleiche_math.Vec3.new(p_pos.x, p_pos.y + 0.85, p_pos.z)
+            if vec3_dist(ppos, p_center) <= prad + 0.65 {
+                to_despawn.push(pe)
+                arena.damage_player(proj.damage, p_pos)
+            }
+        }
+    }
+
+    for i in 0..to_despawn.len() {
+        if arena.tw.is_alive(to_despawn[i]) {
+            arena.despawn_entity_full(to_despawn[i])
+        }
+    }
+}
+
+priv fn BloodArena.damage_player(
+    mut arena: BloodArena,
+    amount: i32,
+    p_pos: vogelleiche_math.Vec3,
+) {
+    let tick = arena.tw.change_tick()
+    let died = false
+    let _ = arena.healths.get_mut(arena.player, tick) { mut h =>
+        if h.invuln_timer <= 0.0 {
+            h.hp -= amount
+            h.invuln_timer = 0.60
+            if h.hp <= 0 {
+                h.hp = 0
+                died = true
+            }
+        }
+    }
+    if died {
+        arena.transition_to("GameOver")
+    } else {
+        arena.record_sfx(.SlamShockwave, p_pos)
+    }
+}
+
+priv fn BloodArena.step_pickups(mut arena: BloodArena, dt: f32) {
+    let tick = arena.tw.change_tick()
+    let p_pos = match arena.positions.get(arena.player) {
+        .Some(p) => p.pos
+        .None => return
+    }
+    let items = vogelleiche_ecs.typed.query2(arena.tw.world, arena.positions, arena.pickups)
+    for i in 0..items.len() {
+        let ent = items[i].entity
+        let kpos = items[i].a.pos
+        let pk = items[i].b
+        let next_ttl = pk.ttl - dt
+        if next_ttl <= 0.0 {
+            arena.despawn_entity_full(ent)
+            continue
+        }
+        let dist = horiz_len(p_pos.x - kpos.x, p_pos.z - kpos.z)
+        if dist < 2.2 {
+            if pk.is_heal {
+                let _ = arena.healths.get_mut(arena.player, tick) { mut h =>
+                    h.hp += pk.value
+                    if h.hp > h.max_hp {
+                        h.hp = h.max_hp
+                    }
+                }
+            } else {
+                arena.score_res.modify(tick) { mut sc =>
+                    sc.score += pk.value.to_u64()
+                }
+            }
+            arena.score_res.modify(tick) { mut sc =>
+                sc.pickups_collected += 1
+            }
+            arena.record_sfx(.BhopChime, kpos)
+            arena.despawn_entity_full(ent)
+        } else {
+            let _ = arena.pickups.insert(
+                ent,
+                Pickup { is_heal: pk.is_heal, value: pk.value, ttl: next_ttl },
+                tick,
+            )
+        }
+    }
+}
+
+priv fn BloodArena.step_particles(mut arena: BloodArena, dt: f32) {
+    let tick = arena.tw.change_tick()
+    let items = vogelleiche_ecs.typed.query2(arena.tw.world, arena.positions, arena.particles)
+    for i in 0..items.len() {
+        let ent = items[i].entity
+        let pt = items[i].b
+        let next_life = pt.life - dt
+        if next_life <= 0.0 {
+            arena.despawn_entity_full(ent)
+        } else {
+            let _ = arena.particles.insert(
+                ent,
+                Particle {
+                    color: pt.color
+                    life: next_life
+                    max_life: pt.max_life
+                    size: pt.size
+                },
+                tick,
+            )
+        }
+    }
+}
+
+// ============================================================================
+// First-Person Retro DDA Raycaster + Z-Buffered Billboard Sprites + Viewmodel
+// ============================================================================
+
+@derive(Copy)
+priv struct BillboardSprite {
+    pub pos: vogelleiche_math.Vec3
+    pub height: f32
+    pub width: f32
+    pub dist: f32
+    pub kind_tag: u8
+    pub hp_frac: f32
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+priv fn put_rgb_fast(mut buf: Vec<u8>, w: u64, x: i32, y: i32, r: u8, g: u8, b: u8) {
+    if x < 0 || y < 0 || x >= ARENA_WIDTH.to_i32() || y >= ARENA_HEIGHT.to_i32() {
+        return
+    }
+    let off = (y.to_u64() * w + x.to_u64()) * 4
+    buf[off] = r
+    buf[off + 1] = g
+    buf[off + 2] = b
+    buf[off + 3] = 255
+}
+
+priv fn BloodArena.render_frame(mut arena: BloodArena) {
+    let w = ARENA_WIDTH.to_i32()
+    let h = ARENA_HEIGHT.to_i32()
+    let w64 = ARENA_WIDTH.to_u64()
+    let p_pos = match arena.positions.get(arena.player) {
+        .Some(p) => p.pos
+        .None => vogelleiche_math.Vec3.new(16.0, 0.0, 16.0)
+    }
+    let eye_y = p_pos.y + 0.90
+    let (sy, cy) = vogelleiche_math.sin_cos(arena.ctrl.yaw)
+    let dir_x = cy
+    let dir_z = sy
+    let plane_scale: f32 = 0.78
+    let plane_x = -sy * plane_scale
+    let plane_z = cy * plane_scale
+    let horizon = (h / 2) + (arena.ctrl.pitch * 115.0).to_i32()
+    let proj: f32 = 118.0
+    let z_buf = Vec.filled<f32>(ARENA_WIDTH.to_u64(), 999.0)
+
+    // Pass 1: Direct framebuffer DDA Raycaster (ceiling, floor, textured walls + fog).
+    if std.mem.replace(mut arena.renderer.image.data, .None) is .Some(buf) {
+        // Fill ceiling & floor perspective gradients.
+        for py in HUD_HEIGHT..h {
+            let row_base = py.to_u64() * w64
+            let is_ceil = py < horizon
+            let dist_row = abs_f32((py - horizon).to_f32()) / 72.0
+            let fog = clamp_f32(dist_row, 0.0, 1.0)
+            let cr: u8 = if is_ceil {
+                (12.0 + fog * 28.0).to_u8()
+            } else {
+                (16.0 + fog * 24.0).to_u8()
+            }
+            let cg: u8 = if is_ceil {
+                (10.0 + fog * 14.0).to_u8()
+            } else {
+                (18.0 + fog * 20.0).to_u8()
+            }
+            let cb: u8 = if is_ceil {
+                (26.0 + fog * 36.0).to_u8()
+            } else {
+                (28.0 + fog * 32.0).to_u8()
+            }
+            for px in 0..w {
+                let off = (row_base + px.to_u64()) * 4
+                buf[off] = cr
+                buf[off + 1] = cg
+                buf[off + 2] = cb
+                buf[off + 3] = 255
+            }
+        }
+
+        // Cast 256 DDA rays across the viewport!
+        let pos_grid_x = p_pos.x / CELL_SIZE
+        let pos_grid_z = p_pos.z / CELL_SIZE
+        let map_view = arena.map_grid.view_of()
+
+        for col in 0..w {
+            let cam_x = (2.0 * col.to_f32() / w.to_f32()) - 1.0
+            let ray_x = dir_x + plane_x * cam_x
+            let ray_z = dir_z + plane_z * cam_x
+
+            let map_x = std.f32.floor(pos_grid_x).to_i32()
+            let map_z = std.f32.floor(pos_grid_z).to_i32()
+
+            let delta_x = if abs_f32(ray_x) < 1.0e-5 { 1.0e5 } else { abs_f32(1.0 / ray_x) }
+            let delta_z = if abs_f32(ray_z) < 1.0e-5 { 1.0e5 } else { abs_f32(1.0 / ray_z) }
+
+            let step_x: i32 = if ray_x < 0.0 { -1 } else { 1 }
+            let side_x = if ray_x < 0.0 {
+                (pos_grid_x - map_x.to_f32()) * delta_x
+            } else {
+                ((map_x + 1).to_f32() - pos_grid_x) * delta_x
+            }
+            let step_z: i32 = if ray_z < 0.0 { -1 } else { 1 }
+            let side_z = if ray_z < 0.0 {
+                (pos_grid_z - map_z.to_f32()) * delta_z
+            } else {
+                ((map_z + 1).to_f32() - pos_grid_z) * delta_z
+            }
+
+            let hit_cell: u8 = 0
+            let side: i32 = 0
+            for _step in 0..32 {
+                if side_x < side_z {
+                    side_x += delta_x
+                    map_x += step_x
+                    side = 0
+                } else {
+                    side_z += delta_z
+                    map_z += step_z
+                    side = 1
+                }
+                let cell = map_cell(map_view, map_x, map_z)
+                if cell == 1 || cell == 2 || cell == 3 {
+                    hit_cell = cell
+                    break
+                }
+            }
+
+            if hit_cell == 0 {
+                continue
+            }
+
+            let grid_dist = if side == 0 { side_x - delta_x } else { side_z - delta_z }
+            let perp_dist = vogelleiche_math.max_f32(0.18, grid_dist * CELL_SIZE)
+            z_buf[col.to_u64()] = perp_dist
+
+            // True 3D vertical projection with player jump height!
+            let wall_top_f = horizon.to_f32() - ((WALL_HEIGHT - eye_y) / perp_dist) * proj
+            let wall_bot_f = horizon.to_f32() + (eye_y / perp_dist) * proj
+            let y0 = wall_top_f.to_i32()
+            let y1 = wall_bot_f.to_i32()
+            let draw_y0 = if y0 < HUD_HEIGHT { HUD_HEIGHT } else { y0 }
+            let draw_y1 = if y1 >= h { h - 1 } else { y1 }
+            if draw_y0 > draw_y1 {
+                continue
+            }
+
+            // Procedural retro brick & neon-trim wall texture coordinate U.
+            let hit_u_raw = if side == 0 {
+                pos_grid_z + grid_dist * ray_z
+            } else {
+                pos_grid_x + grid_dist * ray_x
+            }
+            let hit_u = hit_u_raw - std.f32.floor(hit_u_raw)
+            let tx = (hit_u * 8.0).to_i32()
+
+            let shade_side: f32 = if side == 1 { 0.72 } else { 1.0 }
+            let fog_f = clamp_f32(1.0 - perp_dist / 30.0, 0.20, 1.0) * shade_side
+
+            let (base_r, base_g, base_b): (f32, f32, f32) = match hit_cell {
+                1 => (74.0, 82.0, 110.0)
+                2 => (210.0, 38.0, 62.0)
+                _ => (224.0, 108.0, 44.0)
+            }
+            let span_f = vogelleiche_math.max_f32(1.0, wall_bot_f - wall_top_f)
+
+            let py = draw_y0
+            while py <= draw_y1 {
+                let v = (py.to_f32() - wall_top_f) / span_f
+                let ty = (v * 8.0).to_i32()
+                let is_mortar = (ty == 0 || ty == 4) || (((tx + (ty / 4) * 2) % 4) == 0)
+                let is_trim = v < 0.08 || v > 0.92
+                let mul: f32 = if is_trim {
+                    1.28
+                } else if is_mortar {
+                    0.55
+                } else {
+                    1.0
+                }
+                let r = clamp_f32(base_r * fog_f * mul, 0.0, 255.0).to_u8()
+                let g = clamp_f32(base_g * fog_f * mul, 0.0, 255.0).to_u8()
+                let b = clamp_f32(base_b * fog_f * mul, 0.0, 255.0).to_u8()
+                let off = (py.to_u64() * w64 + col.to_u64()) * 4
+                buf[off] = r
+                buf[off + 1] = g
+                buf[off + 2] = b
+                buf[off + 3] = 255
+                py += 1
+            }
+        }
+
+        // Pass 2: Gather & Z-sort all 3D Billboard Sprites (Enemies, Projectiles, Pickups, Particles).
+        let sprites: Vec<BillboardSprite> = []
+        let enemy_items = vogelleiche_ecs.typed.query3(
+            arena.tw.world,
+            arena.positions,
+            arena.enemies,
+            arena.healths,
+        )
+        for i in 0..enemy_items.len() {
+            let epos = enemy_items[i].a.pos
+            let d = vec3_dist(p_pos, epos)
+            let hp = enemy_items[i].c
+            let hpf = if hp.max_hp > 0 {
+                clamp_f32(hp.hp.to_f32() / hp.max_hp.to_f32(), 0.0, 1.0)
+            } else {
+                0.0
+            }
+            match enemy_items[i].b.kind {
+                .Imp => sprites.push(BillboardSprite {
+                    pos: epos, height: 1.7, width: 1.1, dist: d, kind_tag: 1, hp_frac: hpf, r: 235, g: 40, b: 64
+                })
+                .Drone => sprites.push(BillboardSprite {
+                    pos: epos, height: 1.1, width: 1.1, dist: d, kind_tag: 2, hp_frac: hpf, r: 255, g: 138, b: 28
+                })
+                .Turret => sprites.push(BillboardSprite {
+                    pos: epos, height: 1.9, width: 1.35, dist: d, kind_tag: 3, hp_frac: hpf, r: 188, g: 52, b: 236
+                })
+            }
+        }
+        let proj_items = vogelleiche_ecs.typed.query2(arena.tw.world, arena.positions, arena.projectiles)
+        for i in 0..proj_items.len() {
+            let bpos = proj_items[i].a.pos
+            let d = vec3_dist(p_pos, bpos)
+            let pr = proj_items[i].b
+            if pr.from_player {
+                let sz: f32 = if pr.is_rocket { 0.55 } else { 0.35 }
+                sprites.push(BillboardSprite {
+                    pos: bpos, height: sz, width: sz, dist: d, kind_tag: 4, hp_frac: 0.0, r: 255, g: 245, b: 110
+                })
+            } else {
+                sprites.push(BillboardSprite {
+                    pos: bpos, height: 0.42, width: 0.42, dist: d, kind_tag: 4, hp_frac: 0.0, r: 255, g: 48, b: 120
+                })
+            }
+        }
+        let pk_items = vogelleiche_ecs.typed.query2(arena.tw.world, arena.positions, arena.pickups)
+        for i in 0..pk_items.len() {
+            let kpos = pk_items[i].a.pos
+            let d = vec3_dist(p_pos, kpos)
+            if pk_items[i].b.is_heal {
+                sprites.push(BillboardSprite {
+                    pos: kpos, height: 0.65, width: 0.65, dist: d, kind_tag: 5, hp_frac: 0.0, r: 34, g: 235, b: 140
+                })
+            } else {
+                sprites.push(BillboardSprite {
+                    pos: kpos, height: 0.60, width: 0.60, dist: d, kind_tag: 5, hp_frac: 0.0, r: 248, g: 198, b: 56
+                })
+            }
+        }
+        let pt_items = vogelleiche_ecs.typed.query2(arena.tw.world, arena.positions, arena.particles)
+        for i in 0..pt_items.len() {
+            let spos = pt_items[i].a.pos
+            let d = vec3_dist(p_pos, spos)
+            let srgb = pt_items[i].b.color.to_srgba().to_u8_array()
+            let sz = pt_items[i].b.size
+            sprites.push(BillboardSprite {
+                pos: spos, height: sz, width: sz, dist: d, kind_tag: 6, hp_frac: 0.0, r: srgb[0], g: srgb[1], b: srgb[2]
+            })
+        }
+
+        // Far-to-near painter sort.
+        sprites.sort_by { a, b =>
+            if a.dist > b.dist { .Less } else if a.dist < b.dist { .Greater } else { .Equal }
+        }
+
+        let inv_det = 1.0 / (plane_x * dir_z - dir_x * plane_z)
+        for si in 0..sprites.len() {
+            let sp = sprites[si]
+            let sx = sp.pos.x - p_pos.x
+            let sz = sp.pos.z - p_pos.z
+            let tf_x = inv_det * (dir_z * sx - dir_x * sz)
+            let tf_z = inv_det * (-plane_z * sx + plane_x * sz)
+            if tf_z <= 0.35 {
+                continue
+            }
+            let screen_x = ((w.to_f32() * 0.5) * (1.0 + tf_x / tf_z)).to_i32()
+            let top_y = (horizon.to_f32() - ((sp.pos.y + sp.height - eye_y) / tf_z) * proj).to_i32()
+            let bot_y = (horizon.to_f32() - ((sp.pos.y - eye_y) / tf_z) * proj).to_i32()
+            let half_w = ((sp.width * 0.5 / tf_z) * proj).to_i32()
+            if half_w < 1 {
+                half_w = 1
+            }
+            let x0 = if screen_x - half_w < 0 { 0 } else { screen_x - half_w }
+            let x1 = if screen_x + half_w >= w { w - 1 } else { screen_x + half_w }
+            let y0 = if top_y < HUD_HEIGHT { HUD_HEIGHT } else { top_y }
+            let y1 = if bot_y >= h { h - 1 } else { bot_y }
+            if x0 > x1 || y0 > y1 {
+                continue
+            }
+
+            let fog = clamp_f32(1.0 - tf_z / 28.0, 0.32, 1.0)
+            let span_y = vogelleiche_math.max_f32(1.0, (bot_y - top_y).to_f32())
+            let span_x = vogelleiche_math.max_f32(1.0, (half_w * 2).to_f32())
+
+            let px = x0
+            while px <= x1 {
+                if tf_z < z_buf[px.to_u64()] {
+                    let u = (px - (screen_x - half_w)).to_f32() / span_x
+                    let py = y0
+                    while py <= y1 {
+                        let v = (py - top_y).to_f32() / span_y
+                        let draw = true
+                        let cr = (sp.r.to_f32() * fog).to_u8()
+                        let cg = (sp.g.to_f32() * fog).to_u8()
+                        let cb = (sp.b.to_f32() * fog).to_u8()
+
+                        // Retro Doom/Quake procedural pixel-sprite silhouettes!
+                        if sp.kind_tag == 1 {
+                            // Imp: horned silhouette + glowing yellow eyes.
+                            let dx_c = abs_f32(u - 0.5)
+                            if v < 0.18 && dx_c < 0.20 {
+                                draw = false
+                            } else if v > 0.72 && dx_c < 0.12 {
+                                draw = false
+                            } else if v > 0.24 && v < 0.36 && (abs_f32(u - 0.34) < 0.09 || abs_f32(u - 0.66) < 0.09) {
+                                cr = 255
+                                cg = 235
+                                cb = 80
+                            }
+                        } else if sp.kind_tag == 2 {
+                            // Drone: circular hovering cyber-orb + cyan visor.
+                            let dx_c = u - 0.5
+                            let dy_c = v - 0.5
+                            if dx_c * dx_c + dy_c * dy_c > 0.24 {
+                                draw = false
+                            } else if v > 0.38 && v < 0.54 && abs_f32(dx_c) < 0.30 {
+                                cr = 70
+                                cg = 248
+                                cb = 255
+                            }
+                        } else if sp.kind_tag == 3 {
+                            // Turret: boxy armored core + bright magenta visor.
+                            if v > 0.22 && v < 0.45 && abs_f32(u - 0.5) < 0.26 {
+                                cr = 255
+                                cg = 175
+                                cb = 255
+                            }
+                        }
+
+                        if draw {
+                            put_rgb_fast(mut buf, w64, px, py, cr, cg, cb)
+                        }
+                        py += 1
+                    }
+
+                    // Overhead mini HP bar for enemies!
+                    if sp.kind_tag >= 1 && sp.kind_tag <= 3 && top_y - 4 >= HUD_HEIGHT {
+                        let bar_y = top_y - 4
+                        let filled = u <= sp.hp_frac
+                        let br: u8 = if filled { 245 } else { 42 }
+                        let bg: u8 = if filled { 56 } else { 22 }
+                        let bb: u8 = if filled { 74 } else { 32 }
+                        put_rgb_fast(mut buf, w64, px, bar_y, br, bg, bb)
+                        put_rgb_fast(mut buf, w64, px, bar_y + 1, br, bg, bb)
+                    }
+                }
+                px += 1
+            }
+        }
+
+        arena.renderer.image.data = .Some(move buf)
+        arena.renderer.draw_calls += 2
+    }
+
+    // Pass 3: Dynamic Radial Speed-Lines when speed > 450 UPS!
+    if arena.ctrl.speed_ups > 450 {
+        let streak_col = vogelleiche_color.Color.srgba(0.45, 0.94, 1.0, 0.42)
+        arena.renderer.draw_line(0, 26, 26, 40, streak_col)
+        arena.renderer.draw_line(0, 134, 28, 118, streak_col)
+        arena.renderer.draw_line(255, 26, 229, 40, streak_col)
+        arena.renderer.draw_line(255, 134, 227, 118, streak_col)
+        arena.renderer.draw_line(0, 80, 18, 76, streak_col)
+        arena.renderer.draw_line(255, 80, 237, 76, streak_col)
+    }
+
+    // Pass 4: Chunky Retro First-Person Rocket/Rail Launcher Viewmodel (bottom-right).
+    let (bob_s, bob_c) = vogelleiche_math.sin_cos(arena.ctrl.weapon_bob)
+    let gx = 166 + (bob_c * 4.0).to_i32()
+    let gy = 104 + (abs_f32(bob_s) * 4.0).to_i32() + (arena.ctrl.weapon_recoil * 10.0).to_i32()
+    if arena.ctrl.muzzle_flash > 0.25 {
+        arena.renderer.draw_circle(gx + 14, gy - 4, 10, vogelleiche_color.Color.srgba(1.0, 0.72, 0.18, 0.72))
+        arena.renderer.draw_circle(gx + 14, gy - 4, 5, vogelleiche_color.Color.srgb(1.0, 0.99, 0.80))
+    }
+    arena.renderer.fill_rect(gx + 8, gy - 6, 14, 18, vogelleiche_color.Color.srgb(0.24, 0.27, 0.34))
+    arena.renderer.fill_rect(gx + 11, gy - 8, 8, 6, vogelleiche_color.Color.srgb(0.10, 0.12, 0.16))
+    arena.renderer.fill_rect(gx, gy + 8, 36, 34, vogelleiche_color.Color.srgb(0.16, 0.18, 0.24))
+    arena.renderer.stroke_rect(gx, gy + 8, 36, 34, 1, vogelleiche_color.Color.srgb(0.45, 0.50, 0.60))
+    // Glowing plasma rail coils on weapon.
+    let coil_col = if arena.ctrl.gravity_sign < 0.0 {
+        vogelleiche_color.Color.srgb(0.75, 0.35, 1.0)
+    } else {
+        vogelleiche_color.Color.srgb(0.18, 0.94, 0.96)
+    }
+    arena.renderer.fill_rect(gx + 5, gy + 14, 26, 3, coil_col)
+    arena.renderer.fill_rect(gx + 5, gy + 21, 26, 3, vogelleiche_color.Color.srgb(0.94, 0.18, 0.30))
+
+    // Crisp retro crosshair at screen center.
+    let cx = w / 2
+    let cy_scr = h / 2
+    let ch_col = vogelleiche_color.Color.srgb(0.20, 0.98, 0.84)
+    arena.renderer.fill_rect(cx - 5, cy_scr, 3, 1, ch_col)
+    arena.renderer.fill_rect(cx + 3, cy_scr, 3, 1, ch_col)
+    arena.renderer.fill_rect(cx, cy_scr - 5, 1, 3, ch_col)
+    arena.renderer.fill_rect(cx, cy_scr + 3, 1, 3, ch_col)
+
+    // Pass 5: Live Top-Right 16x16 Mini-Radar (48x48px).
+    let rx0 = w - 52
+    let ry0 = HUD_HEIGHT + 4
+    arena.renderer.fill_rect(rx0 - 1, ry0 - 1, 50, 50, vogelleiche_color.Color.srgba(0.05, 0.06, 0.10, 0.86))
+    arena.renderer.stroke_rect(rx0 - 1, ry0 - 1, 50, 50, 1, vogelleiche_color.Color.srgb(0.85, 0.18, 0.28))
+    let mview = arena.map_grid.view_of()
+    for mz in 0..MAP_SIZE {
+        for mx in 0..MAP_SIZE {
+            let c = map_cell(mview, mx, mz)
+            if c == 1 || c == 2 || c == 3 {
+                let wcol = if c == 2 {
+                    vogelleiche_color.Color.srgb(0.82, 0.20, 0.30)
+                } else {
+                    vogelleiche_color.Color.srgb(0.32, 0.36, 0.48)
+                }
+                arena.renderer.fill_rect(rx0 + mx * 3, ry0 + mz * 3, 3, 3, wcol)
+            } else if c == 4 {
+                arena.renderer.fill_rect(rx0 + mx * 3, ry0 + mz * 3, 3, 3, vogelleiche_color.Color.srgb(0.16, 0.78, 0.50))
+            }
+        }
+    }
+    let radar_enemies = vogelleiche_ecs.typed.query2(arena.tw.world, arena.positions, arena.enemies)
+    for i in 0..radar_enemies.len() {
+        let ex = rx0 + ((radar_enemies[i].a.pos.x / CELL_SIZE) * 3.0).to_i32()
+        let ez = ry0 + ((radar_enemies[i].a.pos.z / CELL_SIZE) * 3.0).to_i32()
+        arena.renderer.fill_rect(ex - 1, ez - 1, 2, 2, vogelleiche_color.Color.srgb(1.0, 0.22, 0.34))
+    }
+    let rpx = rx0 + ((p_pos.x / CELL_SIZE) * 3.0).to_i32()
+    let rpz = ry0 + ((p_pos.z / CELL_SIZE) * 3.0).to_i32()
+    arena.renderer.fill_rect(rpx - 1, rpz - 1, 3, 3, vogelleiche_color.Color.srgb(0.20, 0.96, 1.0))
+    arena.renderer.draw_line(
+        rpx,
+        rpz,
+        rpx + (dir_x * 5.0).to_i32(),
+        rpz + (dir_z * 5.0).to_i32(),
+        vogelleiche_color.Color.srgb(1.0, 1.0, 1.0),
+    )
+
+    // Pass 6: Flexbox HUD bar + crisp 5x7 Boomer-Shooter telemetry!
+    let (hp_cur, hp_max): (i32, i32) = match arena.healths.get(arena.player) {
+        .Some(hp) => (hp.hp, hp.max_hp)
+        .None => (0, 100)
+    }
+    let hp_frac = if hp_max > 0 {
+        clamp_f32(hp_cur.to_f32() / hp_max.to_f32(), 0.0, 1.0)
+    } else {
+        0.0
+    }
+    arena.hud_tree.nodes[arena.hud_hp_fill_idx].style.width = .Px(48.0 * hp_frac)
+    arena.hud_colors[arena.hud_hp_fill_idx] = if hp_frac > 0.50 {
+        vogelleiche_color.Color.srgb(0.18, 0.90, 0.48)
+    } else if hp_frac > 0.25 {
+        vogelleiche_color.Color.srgb(0.96, 0.72, 0.16)
+    } else {
+        vogelleiche_color.Color.srgb(0.95, 0.20, 0.28)
+    }
+    arena.hud_tree.compute_layout()
+    arena.renderer.draw_ui_layout(arena.hud_tree, arena.hud_colors.view_of())
+    arena.renderer.fill_rect(0, HUD_HEIGHT - 1, w, 1, vogelleiche_color.Color.srgb(0.90, 0.14, 0.26))
+
+    let sc = arena.score_res.get()
+    arena.renderer.draw_text(
+        58,
+        5,
+        "W${sc.wave} HP ${hp_cur} UPS ${arena.ctrl.speed_ups} K ${sc.kills}",
+        1,
+        vogelleiche_color.Color.srgb(0.95, 0.98, 1.0),
+    )
+
+    // Bottom-left Boomer-Shooter tech banner & score readout!
+    arena.renderer.fill_rect(4, h - 22, 142, 19, vogelleiche_color.Color.srgba(0.06, 0.07, 0.11, 0.80))
+    arena.renderer.draw_text(
+        8,
+        h - 19,
+        "TECH ${arena.ctrl.last_tech}",
+        1,
+        vogelleiche_color.Color.srgb(0.24, 0.98, 0.90),
+    )
+    arena.renderer.draw_text(
+        8,
+        h - 10,
+        "SCR ${sc.score} BHOP x${arena.ctrl.bhop_chain}",
+        1,
+        vogelleiche_color.Color.srgb(1.0, 0.84, 0.30),
+    )
+}
+
+// ============================================================================
+// Stereo 44.1kHz Audio Synthesis & Mixing (vogelleiche_audio)
+// ============================================================================
+
+/// Mixes all recorded combat & movement-tech `SfxEvent`s into a stereo 44.1kHz PCM buffer.
+pub fn BloodArena.mix_stereo_sfx_pcm(arena: BloodArena) -> Vec<f32> {
+    let total_secs: f32 = 3.5
+    let total_frames: u64 = (AUDIO_SAMPLE_RATE.to_f32() * total_secs).to_u64()
+    let buf = Vec.filled<f32>(total_frames * 2, 0.0)
+    let noise_rng = Rng.new(0x5F8_B00AE4_2026)
+
+    let max_frame = if arena.frame > 0 { arena.frame.to_f32() } else { 1.0 }
+    let listener = vogelleiche_audio.SpatialListener.new(2.0)
+    let listener_tf = vogelleiche_transform.GlobalTransform.identity()
+    let scale = vogelleiche_audio.SpatialScale.new(1.0)
+
+    for ei in 0..arena.sfx_events.len() {
+        let ev = arena.sfx_events[ei]
+        let norm_t = clamp_f32(ev.frame.to_f32() / max_frame, 0.0, 0.90)
+        let start_frame = (norm_t * total_frames.to_f32()).to_u64()
+
+        let emitter_x = (ev.pan - 0.5) * 4.0
+        let emitter_tf = vogelleiche_transform.GlobalTransform.from_xyz(emitter_x, 0.0, 1.5)
+        let gains = vogelleiche_audio.SpatialSettings.new(
+            listener,
+            listener_tf,
+            emitter_tf,
+            scale,
+        ).compute_gains()
+
+        let dur_frames: u64 = match ev.kind {
+            .RocketBoom => 6400
+            .RailCrack => 3200
+            .SlamShockwave => 5200
+            .BhopChime => 2800
+            .EnemyGib => 4800
+        }
+
+        for s in 0..dur_frames {
+            let f_idx = start_frame + s
+            if f_idx >= total_frames {
+                break
+            }
+            let frac = s.to_f32() / dur_frames.to_f32()
+            let t = s.to_f32() / AUDIO_SAMPLE_RATE.to_f32()
+            let sample: f32 = match ev.kind {
+                .RocketBoom => {
+                    let noise = noise_rng.next_f32() * 2.0 - 1.0
+                    let (sub, _c) = vogelleiche_math.sin_cos(vogelleiche_math.TAU * (92.0 - 52.0 * frac) * t)
+                    let env = (1.0 - frac) * (1.0 - frac)
+                    (noise * 0.48 + sub * 0.52) * env * 0.34
+                }
+                .RailCrack => {
+                    let freq = 1420.0 - 980.0 * frac
+                    let (sv, _cv) = vogelleiche_math.sin_cos(vogelleiche_math.TAU * freq * t)
+                    sv * (1.0 - frac) * 0.24
+                }
+                .SlamShockwave => {
+                    let freq = 140.0 - 95.0 * frac
+                    let (sv, _cv) = vogelleiche_math.sin_cos(vogelleiche_math.TAU * freq * t)
+                    sv * (1.0 - frac) * 0.36
+                }
+                .BhopChime => {
+                    let freq = if frac < 0.45 { 540.0 } else { 880.0 }
+                    let (sv, _cv) = vogelleiche_math.sin_cos(vogelleiche_math.TAU * freq * t)
+                    sv * (1.0 - frac * 0.7) * 0.22
+                }
+                .EnemyGib => {
+                    let noise = noise_rng.next_f32() * 2.0 - 1.0
+                    let (low, _c) = vogelleiche_math.sin_cos(vogelleiche_math.TAU * (180.0 - 110.0 * frac) * t)
+                    (noise * 0.60 + low * 0.40) * (1.0 - frac) * 0.28
+                }
+            }
+            let out_idx = f_idx * 2
+            buf[out_idx] = clamp_f32(buf[out_idx] + sample * gains.left, -0.95, 0.95)
+            buf[out_idx + 1] = clamp_f32(buf[out_idx + 1] + sample * gains.right, -0.95, 0.95)
+        }
+    }
+    buf
+}
+
+// ============================================================================
+// Save State Snapshot & VRP RemoteWorldBridge Sync
+// ============================================================================
+
+pub fn BloodArena.build_save_state(arena: BloodArena) -> ArenaSaveState {
+    let sc = arena.score_res.get()
+    let p_pos = match arena.positions.get(arena.player) {
+        .Some(p) => p.pos
+        .None => vogelleiche_math.Vec3.zero()
+    }
+    let (hp, max_hp): (i32, i32) = match arena.healths.get(arena.player) {
+        .Some(h) => (h.hp, h.max_hp)
+        .None => (0, 100)
+    }
+    let live_enemies = vogelleiche_ecs.typed.query2(
+        arena.tw.world,
+        arena.positions,
+        arena.enemies,
+    )
+    ArenaSaveState {
+        wave: sc.wave
+        waves_cleared: sc.waves_cleared
+        score: sc.score
+        kills: sc.kills
+        shots_fired: sc.shots_fired
+        hits: sc.hits
+        bhop_chains: sc.bhop_chains
+        slam_storage_jumps: sc.slam_storage_jumps
+        rocket_jumps: sc.rocket_jumps
+        wall_kicks: sc.wall_kicks
+        grav_flips: sc.grav_flips
+        max_speed_ups: sc.max_speed_ups
+        player_x: p_pos.x.to_f64()
+        player_y: p_pos.y.to_f64()
+        player_z: p_pos.z.to_f64()
+        player_hp: hp
+        player_max_hp: max_hp
+        active_enemies: live_enemies.len()
+        state_name: arena.current_state()
+    }
+}
+
+/// Syncs the live 3D Player, active Enemies, and `ArenaScore` resource into a `RemoteWorldBridge`
+/// for live VRP JSON-RPC 2.0 inspection (`world.query`, `world.get_components`, etc.).
+pub fn BloodArena.build_vrp_bridge(arena: BloodArena) -> vogelleiche_remote.RemoteWorldBridge {
+    let bridge = vogelleiche_remote.RemoteWorldBridge.new()
+
+    let tf_fields: Vec<vogelleiche_reflect.NamedField> = [
+        vogelleiche_reflect.NamedField.new("x", vogelleiche_reflect.TypeRef.of("f64")),
+        vogelleiche_reflect.NamedField.new("y", vogelleiche_reflect.TypeRef.of("f64")),
+        vogelleiche_reflect.NamedField.new("z", vogelleiche_reflect.TypeRef.of("f64")),
+    ]
+    let _ = bridge.register_component_type(vogelleiche_reflect.TypeInfo.Struct {
+        info: vogelleiche_reflect.StructInfo.new(
+            vogelleiche_reflect.TypePathTable.from_full_path("blood_arena::Transform3d"),
+            move tf_fields,
+        )
+    })
+
+    let role_fields: Vec<vogelleiche_reflect.NamedField> = [
+        vogelleiche_reflect.NamedField.new("role", vogelleiche_reflect.TypeRef.of("str")),
+    ]
+    let _ = bridge.register_component_type(vogelleiche_reflect.TypeInfo.Struct {
+        info: vogelleiche_reflect.StructInfo.new(
+            vogelleiche_reflect.TypePathTable.from_full_path("blood_arena::ActorRole"),
+            move role_fields,
+        )
+    })
+
+    let hp_fields: Vec<vogelleiche_reflect.NamedField> = [
+        vogelleiche_reflect.NamedField.new("hp", vogelleiche_reflect.TypeRef.of("i64")),
+        vogelleiche_reflect.NamedField.new("max_hp", vogelleiche_reflect.TypeRef.of("i64")),
+    ]
+    let _ = bridge.register_component_type(vogelleiche_reflect.TypeInfo.Struct {
+        info: vogelleiche_reflect.StructInfo.new(
+            vogelleiche_reflect.TypePathTable.from_full_path("blood_arena::Health"),
+            move hp_fields,
+        )
+    })
+
+    let score_fields: Vec<vogelleiche_reflect.NamedField> = [
+        vogelleiche_reflect.NamedField.new("score", vogelleiche_reflect.TypeRef.of("i64")),
+        vogelleiche_reflect.NamedField.new("wave", vogelleiche_reflect.TypeRef.of("i64")),
+        vogelleiche_reflect.NamedField.new("kills", vogelleiche_reflect.TypeRef.of("i64")),
+        vogelleiche_reflect.NamedField.new("max_speed_ups", vogelleiche_reflect.TypeRef.of("i64")),
+        vogelleiche_reflect.NamedField.new("bhop_chains", vogelleiche_reflect.TypeRef.of("i64")),
+        vogelleiche_reflect.NamedField.new("slam_storage_jumps", vogelleiche_reflect.TypeRef.of("i64")),
+        vogelleiche_reflect.NamedField.new("rocket_jumps", vogelleiche_reflect.TypeRef.of("i64")),
+        vogelleiche_reflect.NamedField.new("wall_kicks", vogelleiche_reflect.TypeRef.of("i64")),
+        vogelleiche_reflect.NamedField.new("grav_flips", vogelleiche_reflect.TypeRef.of("i64")),
+        vogelleiche_reflect.NamedField.new("state", vogelleiche_reflect.TypeRef.of("str")),
+    ]
+    let _ = bridge.register_resource_type(vogelleiche_reflect.TypeInfo.Struct {
+        info: vogelleiche_reflect.StructInfo.new(
+            vogelleiche_reflect.TypePathTable.from_full_path("blood_arena::ArenaScore"),
+            move score_fields,
+        )
+    })
+
+    let sync_errors: u64 = 0
+
+    // Sync Player entity.
+    if arena.positions.get(arena.player) is .Some(ppos) {
+        let pe = bridge.spawn_entity()
+        let tf_ds = vogelleiche_reflect.DynamicStruct.new().with_type_name("blood_arena::Transform3d")
+        tf_ds.insert("x", .F64 { value: ppos.pos.x.to_f64() })
+        tf_ds.insert("y", .F64 { value: ppos.pos.y.to_f64() })
+        tf_ds.insert("z", .F64 { value: ppos.pos.z.to_f64() })
+        if (try bridge.insert_component(pe, "blood_arena::Transform3d", .Struct { value: move tf_ds })).is_err() {
+            sync_errors += 1
+        }
+
+        let role_ds = vogelleiche_reflect.DynamicStruct.new().with_type_name("blood_arena::ActorRole")
+        role_ds.insert("role", .Str { value: "Player" })
+        if (try bridge.insert_component(pe, "blood_arena::ActorRole", .Struct { value: move role_ds })).is_err() {
+            sync_errors += 1
+        }
+
+        if arena.healths.get(arena.player) is .Some(ph) {
+            let hp_ds = vogelleiche_reflect.DynamicStruct.new().with_type_name("blood_arena::Health")
+            hp_ds.insert("hp", .I64 { value: ph.hp.to_i64() })
+            hp_ds.insert("max_hp", .I64 { value: ph.max_hp.to_i64() })
+            if (try bridge.insert_component(pe, "blood_arena::Health", .Struct { value: move hp_ds })).is_err() {
+                sync_errors += 1
+            }
+        }
+    }
+
+    // Sync active Enemies.
+    let enemy_items = vogelleiche_ecs.typed.query3(
+        arena.tw.world,
+        arena.positions,
+        arena.enemies,
+        arena.healths,
+    )
+    for i in 0..enemy_items.len() {
+        let ee = bridge.spawn_entity()
+        let tf_ds = vogelleiche_reflect.DynamicStruct.new().with_type_name("blood_arena::Transform3d")
+        tf_ds.insert("x", .F64 { value: enemy_items[i].a.pos.x.to_f64() })
+        tf_ds.insert("y", .F64 { value: enemy_items[i].a.pos.y.to_f64() })
+        tf_ds.insert("z", .F64 { value: enemy_items[i].a.pos.z.to_f64() })
+        if (try bridge.insert_component(ee, "blood_arena::Transform3d", .Struct { value: move tf_ds })).is_err() {
+            sync_errors += 1
+        }
+
+        let role_ds = vogelleiche_reflect.DynamicStruct.new().with_type_name("blood_arena::ActorRole")
+        role_ds.insert("role", .Str { value: enemy_items[i].b.kind.label() })
+        if (try bridge.insert_component(ee, "blood_arena::ActorRole", .Struct { value: move role_ds })).is_err() {
+            sync_errors += 1
+        }
+
+        let hp_ds = vogelleiche_reflect.DynamicStruct.new().with_type_name("blood_arena::Health")
+        hp_ds.insert("hp", .I64 { value: enemy_items[i].c.hp.to_i64() })
+        hp_ds.insert("max_hp", .I64 { value: enemy_items[i].c.max_hp.to_i64() })
+        if (try bridge.insert_component(ee, "blood_arena::Health", .Struct { value: move hp_ds })).is_err() {
+            sync_errors += 1
+        }
+    }
+
+    // Sync ArenaScore resource.
+    let sc = arena.score_res.get()
+    let sc_ds = vogelleiche_reflect.DynamicStruct.new().with_type_name("blood_arena::ArenaScore")
+    sc_ds.insert("score", .I64 { value: sc.score.to_i64() })
+    sc_ds.insert("wave", .I64 { value: sc.wave.to_i64() })
+    sc_ds.insert("kills", .I64 { value: sc.kills.to_i64() })
+    sc_ds.insert("max_speed_ups", .I64 { value: sc.max_speed_ups.to_i64() })
+    sc_ds.insert("bhop_chains", .I64 { value: sc.bhop_chains.to_i64() })
+    sc_ds.insert("slam_storage_jumps", .I64 { value: sc.slam_storage_jumps.to_i64() })
+    sc_ds.insert("rocket_jumps", .I64 { value: sc.rocket_jumps.to_i64() })
+    sc_ds.insert("wall_kicks", .I64 { value: sc.wall_kicks.to_i64() })
+    sc_ds.insert("grav_flips", .I64 { value: sc.grav_flips.to_i64() })
+    sc_ds.insert("state", .Str { value: arena.current_state() })
+    if (try bridge.insert_resource("blood_arena::ArenaScore", .Struct { value: move sc_ds })).is_err() {
+        sync_errors += 1
+    }
+    assert(sync_errors == 0)
+
+    bridge
+}
