@@ -1,0 +1,138 @@
+namespace vogelleiche_post_process
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "bloom_presets_and_mip_chain_count" {
+    let natural = Bloom.natural()
+    assert(natural == Bloom.default())
+    assert(approx_eq(natural.intensity, 0.15, 1.0e-5))
+    assert(natural.composite_mode == .EnergyConserving)
+    assert(natural.max_mip_dimension == 512)
+    assert(natural.mip_chain_count(1920, 1080) == 9)
+    assert(natural.mip_chain_count(256, 128) == 8)
+    assert(natural.mip_chain_count(0, 1080) == 0)
+
+    let old_school = Bloom.old_school()
+    assert(old_school.composite_mode == .Additive)
+    assert(approx_eq(old_school.prefilter.threshold, 0.6, 1.0e-5))
+    let precomp = old_school.prefilter.threshold_precomputations()
+    assert(approx_eq(precomp.x, 0.6, 1.0e-5))
+    assert(approx_eq(precomp.y, 0.48, 1.0e-5))
+
+    let anamorphic = Bloom.anamorphic()
+    assert(anamorphic.max_mip_dimension == 1024)
+    assert(approx_eq(anamorphic.scale.x, 4.0, 1.0e-5))
+    assert(anamorphic.mip_chain_count(1920, 1080) == 10)
+}
+
+test "motion_blur_and_chromatic_aberration" {
+    let mb = MotionBlur.default()
+    assert(mb.is_active())
+    assert(mb.total_tap_count() == 3)
+    assert(MotionBlur.new(0.5, 3).total_tap_count() == 7)
+    assert(!MotionBlur.new(0.5, 0).is_active())
+    assert(MotionBlur.new(0.5, 0).total_tap_count() == 0)
+
+    let ca = ChromaticAberration.default()
+    assert(ca.is_active())
+    assert(ca.max_samples == 8)
+    assert(!ChromaticAberration.new(0.0, 8).is_active())
+}
+
+test "depth_of_field_physical_camera_and_coc" {
+    let dof = DepthOfField.default()
+    assert(dof.mode == .Gaussian)
+    assert(approx_eq(dof.focal_distance, 10.0, 1.0e-5))
+    assert(approx_eq(dof.max_circle_of_confusion_diameter, 64.0, 1.0e-5))
+
+    let cam = PhysicalCameraParameters {
+        aperture_f_stops: 2.8
+        shutter_speed_s: 1.0 / 60.0
+        sensitivity_iso: 400.0
+        sensor_height: 0.024
+    }
+    let from_cam = DepthOfField.from_physical_camera(cam)
+    assert(approx_eq(from_cam.aperture_f_stops, 2.8, 1.0e-5))
+    assert(approx_eq(from_cam.sensor_height, 0.024, 1.0e-5))
+    from_cam.mode = .Bokeh
+    assert(from_cam.mode == .Bokeh)
+
+    let coc = from_cam.coc_scale_factor(2.0)
+    assert(coc > 0.0)
+}
+
+test "auto_exposure_adaptation_dynamics" {
+    let ae = AutoExposure.default()
+    assert(ae.range.is_valid())
+    assert(approx_eq(ae.range.span(), 28.0, 1.0e-5))
+    assert(ae.filter.is_valid())
+
+    // Linear region: |10.0 - 0.0| > 1.5 -> steps by speed_brighten * dt = 3.0 * 0.5 = 1.5
+    let ev1 = ae.adapt_exposure(0.0, 10.0, 0.5)
+    assert(approx_eq(ev1, 1.5, 1.0e-5))
+
+    // Darkening is slower than brightening (speed_darken = 1.0)
+    let ev_dark = ae.adapt_exposure(10.0, 0.0, 0.5)
+    assert(approx_eq(ev_dark, 9.5, 1.0e-5))
+
+    // Exponential region: |1.0 - 0.0| <= 1.5 -> smooth approach strictly between 0 and 1
+    let ev_exp = ae.adapt_exposure(0.0, 1.0, 0.25)
+    assert(ev_exp > 0.0 && ev_exp < 1.0)
+
+    // Clamps target into configured EV100 range
+    let ev_clamped = ae.adapt_exposure(19.5, 50.0, 10.0)
+    assert(ev_clamped <= 20.0 + 1.0e-5)
+}
+
+priv fn check_post_process_graph() fails { vogelleiche_render.RenderGraphError } {
+    let empty_builder = PostProcessGraphBuilder.new(EffectStack.empty())
+    let empty_graph = empty_builder.build()?
+    assert(empty_graph.node_count() == 2)
+
+    let stack = EffectStack.empty()
+        .with_auto_exposure(AutoExposure.default())
+        .with_dof(DepthOfField.default())
+        .with_motion_blur(MotionBlur.default())
+        .with_bloom(Bloom.natural())
+        .with_chromatic_aberration(ChromaticAberration.default())
+    assert(stack.enabled_count() == 5)
+
+    let builder = PostProcessGraphBuilder.new(move stack)
+    let pp_graph = builder.build()?
+    assert(pp_graph.node_count() == 7)
+
+    let order = pp_graph.execution_order()?
+    assert(order.len() == 7)
+    assert(order[0] == NODE_POST_PROCESS_INPUT)
+    assert(order[1] == NODE_AUTO_EXPOSURE)
+    assert(order[2] == NODE_DEPTH_OF_FIELD)
+    assert(order[3] == NODE_MOTION_BLUR)
+    assert(order[4] == NODE_BLOOM)
+    assert(order[5] == NODE_CHROMATIC_ABERRATION)
+    assert(order[6] == NODE_POST_PROCESS_OUTPUT)
+
+    let world = vogelleiche_ecs.world.World.new()
+    let trace = pp_graph.run(mut world)?
+    assert(trace.len() == 7)
+
+    // Attach as a validated sub-graph inside Core3d
+    let core3d = vogelleiche_core_pipeline.Core3d.build()?
+    builder.attach_sub_graph(mut core3d)?
+    assert(core3d.sub_graph_count() == 1)
+}
+
+test "effect_stack_and_post_process_graph_builder" {
+    let res = try check_post_process_graph()
+    assert(res.is_ok())
+}
+
+test "post_process_shader_manifest" {
+    let paths = post_process_shader_paths()
+    assert(paths.len() == POST_PROCESS_SHADER_COUNT)
+    assert(POST_PROCESS_SHADER_COUNT == 9)
+    for i in 0..paths.len() {
+        assert(paths[i].ends_with(".wesl"))
+    }
+}

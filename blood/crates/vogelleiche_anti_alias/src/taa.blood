@@ -1,0 +1,103 @@
+namespace vogelleiche_anti_alias
+
+/// Temporal Anti-Aliasing (TAA) camera component.
+@derive(Copy, Eq, Hash)
+pub struct TemporalAntiAliasing {
+    /// When `true`, discards accumulated temporal history on the next frame (e.g. after a camera cut).
+    pub reset: bool
+}
+
+/// Returns the default `TemporalAntiAliasing` (`reset: true` on initial frame).
+pub fn TemporalAntiAliasing.default() -> TemporalAntiAliasing {
+    TemporalAntiAliasing { reset: true }
+}
+
+/// Creates a `TemporalAntiAliasing` component with explicit `reset` state.
+pub fn TemporalAntiAliasing.new(reset: bool) -> TemporalAntiAliasing {
+    TemporalAntiAliasing { reset }
+}
+
+/// Computes the 1D Halton low-discrepancy radical-inverse value for `index` in `base` (`base >= 2`).
+/// Returns a value in `[0.0, 1.0)`.
+pub fn halton_sequence(index: u32, base: u32) -> f32 {
+    if base < 2 || index == 0 {
+        return 0.0
+    }
+    let result: f64 = 0.0
+    let f: f64 = 1.0
+    let i: u32 = index
+    let b: f64 = base.to_f64()
+    while i > 0 {
+        f = f / b
+        let digit = i % base
+        result += f * digit.to_f64()
+        i = i / base
+    }
+    result.to_f32()
+}
+
+/// Computes the subpixel Halton (2, 3) jitter offset in `[-0.5, 0.5]` for `frame_index`.
+/// Uses 1-based sequence indexing `(frame_index % 16) + 1` to avoid the degenerate `(0, 0)` origin
+/// and repeat smoothly over a 16-frame TAA cycle.
+pub fn jitter_for_frame(frame_index: u32) -> vogelleiche_math.Vec2 {
+    let seq_idx = (frame_index % 16) + 1
+    let x = halton_sequence(seq_idx, 2) - 0.5
+    let y = halton_sequence(seq_idx, 3) - 0.5
+    vogelleiche_math.Vec2.new(x, y)
+}
+
+/// Subpixel projection jitter state driven by a Halton (2, 3) sequence for TAA.
+@derive(Copy, Eq)
+pub struct TemporalJitter {
+    /// Subpixel offset in `[-0.5, 0.5]` texels.
+    pub offset: vogelleiche_math.Vec2
+    /// Current frame counter used to sample the Halton (2, 3) sequence.
+    pub frame_index: u32
+}
+
+/// Returns a zero-initialized `TemporalJitter`.
+pub fn TemporalJitter.default() -> TemporalJitter {
+    TemporalJitter {
+        offset: vogelleiche_math.Vec2.zero()
+        frame_index: 0
+    }
+}
+
+/// Creates a `TemporalJitter` with an explicit subpixel `offset`.
+pub fn TemporalJitter.new(offset: vogelleiche_math.Vec2) -> TemporalJitter {
+    TemporalJitter {
+        offset
+        frame_index: 0
+    }
+}
+
+/// Creates a `TemporalJitter` sampled for `frame_index` using Halton (2, 3).
+pub fn TemporalJitter.for_frame(frame_index: u32) -> TemporalJitter {
+    TemporalJitter {
+        offset: jitter_for_frame(frame_index)
+        frame_index
+    }
+}
+
+/// Advances `jitter` to the next frame, updating `offset` from the Halton (2, 3) sequence and returning it.
+pub fn TemporalJitter.advance(mut jitter: TemporalJitter) -> vogelleiche_math.Vec2 {
+    let next_offset = jitter_for_frame(jitter.frame_index)
+    jitter.offset = next_offset
+    jitter.frame_index += 1
+    next_offset
+}
+
+/// Converts the subpixel `offset` into clip-space NDC translation for a viewport of `(width, height)`.
+pub fn TemporalJitter.ndc_offset(
+    jitter: TemporalJitter,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> vogelleiche_math.Vec2 {
+    if viewport_width <= 0.0 || viewport_height <= 0.0 {
+        return vogelleiche_math.Vec2.zero()
+    }
+    vogelleiche_math.Vec2.new(
+        (2.0 * jitter.offset.x) / viewport_width,
+        (-2.0 * jitter.offset.y) / viewport_height,
+    )
+}

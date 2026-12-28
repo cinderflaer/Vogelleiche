@@ -1,0 +1,213 @@
+namespace vogelleiche_post_process
+
+/// Canonical sub-graph name for the post-processing pipeline.
+pub const POST_PROCESS_GRAPH_NAME: str = "post_process"
+
+/// Slot name carrying the active color `TextureView` between post-process nodes.
+pub const POST_PROCESS_VIEW_SLOT: str = "view_target"
+
+/// Node name for the post-process entry passthrough node.
+pub const NODE_POST_PROCESS_INPUT: str = "post_process_input"
+
+/// Node name for the auto-exposure compute/adaptation pass.
+pub const NODE_AUTO_EXPOSURE: str = "auto_exposure"
+
+/// Node name for the depth-of-field pass.
+pub const NODE_DEPTH_OF_FIELD: str = "depth_of_field"
+
+/// Node name for the motion-blur pass.
+pub const NODE_MOTION_BLUR: str = "motion_blur"
+
+/// Node name for the bloom downsample/upsample pass.
+pub const NODE_BLOOM: str = "bloom"
+
+/// Node name for the chromatic aberration pass.
+pub const NODE_CHROMATIC_ABERRATION: str = "chromatic_aberration"
+
+/// Node name for the post-process exit passthrough node.
+pub const NODE_POST_PROCESS_OUTPUT: str = "post_process_output"
+
+/// Collection of optional post-processing effects enabled for a camera view.
+@derive(Eq)
+pub struct EffectStack {
+    pub auto_exposure: Option<AutoExposure>
+    pub dof: Option<DepthOfField>
+    pub motion_blur: Option<MotionBlur>
+    pub bloom: Option<Bloom>
+    pub chromatic_aberration: Option<ChromaticAberration>
+}
+
+/// Returns an `EffectStack` with all effects disabled.
+pub fn EffectStack.empty() -> EffectStack {
+    EffectStack {
+        auto_exposure: .None
+        dof: .None
+        motion_blur: .None
+        bloom: .None
+        chromatic_aberration: .None
+    }
+}
+
+/// Returns the default (empty) `EffectStack`.
+pub fn EffectStack.default() -> EffectStack {
+    EffectStack.empty()
+}
+
+/// Enables `AutoExposure` on `stack`.
+pub fn EffectStack.with_auto_exposure(move stack: EffectStack, move ae: AutoExposure) -> EffectStack {
+    stack.auto_exposure = .Some(move ae)
+    stack
+}
+
+/// Enables `DepthOfField` on `stack`.
+pub fn EffectStack.with_dof(move stack: EffectStack, dof: DepthOfField) -> EffectStack {
+    stack.dof = .Some(dof)
+    stack
+}
+
+/// Enables `MotionBlur` on `stack`.
+pub fn EffectStack.with_motion_blur(move stack: EffectStack, mb: MotionBlur) -> EffectStack {
+    stack.motion_blur = .Some(mb)
+    stack
+}
+
+/// Enables `Bloom` on `stack`.
+pub fn EffectStack.with_bloom(move stack: EffectStack, bloom: Bloom) -> EffectStack {
+    stack.bloom = .Some(bloom)
+    stack
+}
+
+/// Enables `ChromaticAberration` on `stack`.
+pub fn EffectStack.with_chromatic_aberration(
+    move stack: EffectStack,
+    ca: ChromaticAberration,
+) -> EffectStack {
+    stack.chromatic_aberration = .Some(ca)
+    stack
+}
+
+/// Returns the ordered list of active effect node names in `stack`.
+pub fn EffectStack.enabled_node_names(stack: EffectStack) -> Vec<str> {
+    let names: Vec<str> = []
+    if stack.auto_exposure is .Some(_) {
+        names.push(NODE_AUTO_EXPOSURE.clone())
+    }
+    if stack.dof is .Some(_) {
+        names.push(NODE_DEPTH_OF_FIELD.clone())
+    }
+    if stack.motion_blur is .Some(mb) {
+        if mb.is_active() {
+            names.push(NODE_MOTION_BLUR.clone())
+        }
+    }
+    if stack.bloom is .Some(b) {
+        if b.intensity > 0.0 {
+            names.push(NODE_BLOOM.clone())
+        }
+    }
+    if stack.chromatic_aberration is .Some(ca) {
+        if ca.is_active() {
+            names.push(NODE_CHROMATIC_ABERRATION.clone())
+        }
+    }
+    names
+}
+
+/// Returns the number of active effects in `stack`.
+pub fn EffectStack.enabled_count(stack: EffectStack) -> u64 {
+    stack.enabled_node_names().len()
+}
+
+priv fn pp_input_run(
+    mut ctx: vogelleiche_render.RenderGraphContext,
+    mut _world: vogelleiche_ecs.world.World,
+) {
+    match try { ctx.set_output(0, .TextureView(100))? } {
+        .Ok(_) => {}
+        .Err(_) => ctx.fail_node("failed to write post_process_input output")
+    }
+}
+
+priv fn pp_effect_run(
+    mut ctx: vogelleiche_render.RenderGraphContext,
+    mut _world: vogelleiche_ecs.world.World,
+) {
+    match try { ctx.get_input(0)? } {
+        .Ok(incoming) => {
+            match try { ctx.set_output(0, incoming)? } {
+                .Ok(_) => {}
+                .Err(_) => ctx.fail_node("failed to forward post-process view_target output")
+            }
+        }
+        .Err(_) => ctx.fail_node("missing post-process view_target input")
+    }
+}
+
+priv fn pp_output_run(
+    mut ctx: vogelleiche_render.RenderGraphContext,
+    mut _world: vogelleiche_ecs.world.World,
+) {
+    match try { ctx.get_input(0)? } {
+        .Ok(_) => {}
+        .Err(_) => ctx.fail_node("missing post_process_output input")
+    }
+}
+
+/// Builds a validated `vogelleiche_render.RenderGraph` wiring all active effects from an `EffectStack`.
+@derive(Eq)
+pub struct PostProcessGraphBuilder {
+    pub stack: EffectStack
+}
+
+/// Creates a `PostProcessGraphBuilder` for `stack`.
+pub fn PostProcessGraphBuilder.new(move stack: EffectStack) -> PostProcessGraphBuilder {
+    PostProcessGraphBuilder { stack: move stack }
+}
+
+/// Builds and validates a `RenderGraph` chaining `post_process_input` -> enabled effects -> `post_process_output`
+/// using typed `TextureView` slot edges.
+pub fn PostProcessGraphBuilder.build(
+    builder: PostProcessGraphBuilder,
+) -> vogelleiche_render.RenderGraph fails { vogelleiche_render.RenderGraphError } {
+    let graph = vogelleiche_render.RenderGraph.new()
+
+    let input_node = vogelleiche_render.RenderGraphNode.new(
+        NODE_POST_PROCESS_INPUT,
+        pp_input_run,
+    ).with_outputs([vogelleiche_render.SlotInfo.new(POST_PROCESS_VIEW_SLOT, .TextureView)])
+    graph.add_node(move input_node)?
+
+    let active = builder.stack.enabled_node_names()
+    let prev: str = NODE_POST_PROCESS_INPUT
+    let slot = vogelleiche_render.SlotLabel.name(POST_PROCESS_VIEW_SLOT)
+
+    for i in 0..active.len() {
+        let name = active[i]
+        let node = vogelleiche_render.RenderGraphNode.new(name, pp_effect_run)
+            .with_inputs([vogelleiche_render.SlotInfo.new(POST_PROCESS_VIEW_SLOT, .TextureView)])
+            .with_outputs([vogelleiche_render.SlotInfo.new(POST_PROCESS_VIEW_SLOT, .TextureView)])
+        graph.add_node(move node)?
+        graph.add_slot_edge(prev, slot, name, slot)?
+        prev = name.clone()
+    }
+
+    let output_node = vogelleiche_render.RenderGraphNode.new(
+        NODE_POST_PROCESS_OUTPUT,
+        pp_output_run,
+    ).with_inputs([vogelleiche_render.SlotInfo.new(POST_PROCESS_VIEW_SLOT, .TextureView)])
+    graph.add_node(move output_node)?
+    graph.add_slot_edge(prev, slot, NODE_POST_PROCESS_OUTPUT, slot)?
+
+    graph.validate()?
+    graph
+}
+
+/// Registers the built post-processing sub-graph on `graph` under `POST_PROCESS_GRAPH_NAME`.
+pub fn PostProcessGraphBuilder.attach_sub_graph(
+    builder: PostProcessGraphBuilder,
+    mut graph: vogelleiche_render.RenderGraph,
+) fails { vogelleiche_render.RenderGraphError } {
+    let sub = builder.build()?
+    graph.add_sub_graph(POST_PROCESS_GRAPH_NAME, move sub)?
+    graph.validate()?
+}

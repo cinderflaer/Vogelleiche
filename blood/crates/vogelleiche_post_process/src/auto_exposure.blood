@@ -1,0 +1,91 @@
+namespace vogelleiche_post_process
+
+/// Closed floating-point interval `[min, max]` used for EV100 luminance and histogram filter ranges.
+@derive(Copy, Eq)
+pub struct EvRange {
+    pub min: f32
+    pub max: f32
+}
+
+/// Creates an `EvRange` from `min` to `max`.
+pub fn EvRange.new(min: f32, max: f32) -> EvRange {
+    EvRange { min, max }
+}
+
+/// Returns `max - min`.
+pub fn EvRange.span(r: EvRange) -> f32 {
+    r.max - r.min
+}
+
+/// Returns `true` when `min <= max`.
+pub fn EvRange.is_valid(r: EvRange) -> bool {
+    r.min <= r.max
+}
+
+/// Histogram-based automatic exposure adaptation component for HDR cameras.
+@derive(Eq)
+pub struct AutoExposure {
+    /// Scene luminance range covered by the 128-bin histogram in EV100 (default: `-8.0..=20.0`).
+    pub range: EvRange
+    /// Fraction of the histogram considered when metering (default: `0.10..=0.90`).
+    pub filter: EvRange
+    /// Adaptation speed from dark to bright scenes in F-stops/sec (default: `3.0`).
+    pub speed_brighten: f32
+    /// Adaptation speed from bright to dark scenes in F-stops/sec (default: `1.0`).
+    pub speed_darken: f32
+    /// Distance in F-stops where adaptation transitions from linear to exponential (default: `1.5`).
+    pub exponential_transition_distance: f32
+    /// Optional screen-space metering weight mask image handle.
+    pub metering_mask: Option<vogelleiche_asset.handle.Handle>
+}
+
+/// Returns the default `AutoExposure` configuration.
+pub fn AutoExposure.default() -> AutoExposure {
+    AutoExposure {
+        range: EvRange.new(-8.0, 20.0)
+        filter: EvRange.new(0.10, 0.90)
+        speed_brighten: 3.0
+        speed_darken: 1.0
+        exponential_transition_distance: 1.5
+        metering_mask: .None
+    }
+}
+
+/// Advances `current_ev` toward `target_ev` over `delta_seconds` using linear adaptation
+/// outside `exponential_transition_distance` and smooth exponential decay inside it.
+pub fn AutoExposure.adapt_exposure(
+    ae: AutoExposure,
+    current_ev: f32,
+    target_ev: f32,
+    delta_seconds: f32,
+) -> f32 {
+    if delta_seconds <= 0.0 {
+        return current_ev
+    }
+    let clamped_target = std.f32.clamp(target_ev, ae.range.min, ae.range.max)
+    let diff = clamped_target - current_ev
+    let speed = if diff > 0.0 { ae.speed_brighten } else { ae.speed_darken }
+    if speed <= 0.0 {
+        return current_ev
+    }
+    let abs_diff = std.f32.abs(diff)
+    let trans = if ae.exponential_transition_distance > 1.0e-5 {
+        ae.exponential_transition_distance
+    } else {
+        1.0e-5
+    }
+    if abs_diff > trans {
+        let max_step = speed * delta_seconds
+        if max_step >= abs_diff {
+            clamped_target
+        } else if diff > 0.0 {
+            current_ev + max_step
+        } else {
+            current_ev - max_step
+        }
+    } else {
+        let k = speed / trans
+        let factor = 1.0 - std.f32.exp(-k * delta_seconds)
+        current_ev + diff * factor
+    }
+}
