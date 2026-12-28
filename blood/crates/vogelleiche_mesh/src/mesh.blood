@@ -1,0 +1,566 @@
+namespace vogelleiche_mesh
+
+/// Error returned by mesh geometry operations.
+@derive(Eq)
+pub enum MeshError {
+    UnsupportedTopology
+    MissingAttribute(str)
+    IncompatibleAttributes
+    AttributeLengthMismatch
+    EmptyMesh
+}
+
+/// A 3D/2D mesh storing per-vertex attributes, optional index buffer, and primitive topology.
+pub struct Mesh {
+    pub primitive_topology: PrimitiveTopology
+    priv attributes: Vec<VertexAttributeEntry>
+    priv indices: Option<Indices>
+}
+
+/// Creates an empty `Mesh` with `primitive_topology`.
+pub fn Mesh.new(primitive_topology: PrimitiveTopology) -> Mesh {
+    Mesh {
+        primitive_topology
+        attributes: []
+        indices: .None
+    }
+}
+
+/// Inserts or replaces a vertex attribute, maintaining ascending `MeshVertexAttributeId` order.
+pub fn Mesh.insert_attribute(
+    mut m: Mesh,
+    attribute: MeshVertexAttribute,
+    move values: VertexAttributeValues,
+) {
+    for i in 0..m.attributes.len() {
+        if m.attributes[i].attribute.id == attribute.id {
+            m.attributes[i] = VertexAttributeEntry {
+                attribute: attribute.clone_attr()
+                values
+            }
+            return
+        }
+    }
+    let entry = VertexAttributeEntry {
+        attribute: attribute.clone_attr()
+        values
+    }
+    m.attributes.push(move entry)
+    // Insertion-sort the newly appended element into ascending id order.
+    let idx = m.attributes.len() - 1
+    while idx > 0 && m.attributes[idx - 1].attribute.id.id > m.attributes[idx].attribute.id.id {
+        let prev = VertexAttributeEntry {
+            attribute: m.attributes[idx - 1].attribute.clone_attr()
+            values: m.attributes[idx - 1].values.clone_values()
+        }
+        let curr = VertexAttributeEntry {
+            attribute: m.attributes[idx].attribute.clone_attr()
+            values: m.attributes[idx].values.clone_values()
+        }
+        m.attributes[idx - 1] = move curr
+        m.attributes[idx] = move prev
+        idx -= 1
+    }
+}
+
+/// Builder-style variant of `insert_attribute`.
+pub fn Mesh.with_inserted_attribute(
+    move m: Mesh,
+    attribute: MeshVertexAttribute,
+    move values: VertexAttributeValues,
+) -> Mesh {
+    m.insert_attribute(attribute, move values)
+    m
+}
+
+/// Removes the vertex attribute with `id` and returns its values, if present.
+pub fn Mesh.remove_attribute(
+    mut m: Mesh,
+    id: MeshVertexAttributeId,
+) -> Option<VertexAttributeValues> {
+    let found: Option<u64> = .None
+    for i in 0..m.attributes.len() {
+        if m.attributes[i].attribute.id == id {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = found else {
+        return .None
+    }
+    let new_attrs: Vec<VertexAttributeEntry> = Vec.with_capacity(m.attributes.len() - 1)
+    let removed: Option<VertexAttributeValues> = .None
+    let old = std.mem.take(mut m.attributes)
+    let idx: u64 = 0
+    for entry in old {
+        if idx == pos {
+            removed = .Some(entry.values.clone_values())
+        } else {
+            new_attrs.push(VertexAttributeEntry {
+                attribute: entry.attribute.clone_attr()
+                values: entry.values.clone_values()
+            })
+        }
+        idx += 1
+    }
+    m.attributes = move new_attrs
+    removed
+}
+
+/// Returns a read-only view of the attribute values for `id`, if present.
+pub fn Mesh.attribute(m: Mesh, id: MeshVertexAttributeId) -> Option<view VertexAttributeValues> {
+    for i in 0..m.attributes.len() {
+        if m.attributes[i].attribute.id == id {
+            return .Some(m.attributes[i].values)
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `m` contains a vertex attribute with `id`.
+pub fn Mesh.contains_attribute(m: Mesh, id: MeshVertexAttributeId) -> bool {
+    for i in 0..m.attributes.len() {
+        if m.attributes[i].attribute.id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the number of vertex attributes stored in `m`.
+pub fn Mesh.attribute_count(m: Mesh) -> u64 {
+    m.attributes.len()
+}
+
+/// Sets or replaces the mesh's index buffer.
+pub fn Mesh.insert_indices(mut m: Mesh, move indices: Indices) {
+    m.indices = .Some(move indices)
+}
+
+/// Builder-style variant of `insert_indices`.
+pub fn Mesh.with_inserted_indices(move m: Mesh, move indices: Indices) -> Mesh {
+    m.insert_indices(move indices)
+    m
+}
+
+/// Removes and returns the mesh's index buffer, if present.
+pub fn Mesh.remove_indices(mut m: Mesh) -> Option<Indices> {
+    std.mem.replace(mut m.indices, .None)
+}
+
+/// Returns a read-only view of the mesh's index buffer, if present.
+pub fn Mesh.indices(m: Mesh) -> Option<view Indices> {
+    match m.indices {
+        .Some(idx) => .Some(idx)
+        .None => .None
+    }
+}
+
+/// Returns the vertex count of `m` (the minimum length across all attributes, or `0` if none).
+pub fn Mesh.count_vertices(m: Mesh) -> u64 {
+    if m.attributes.is_empty() {
+        return 0
+    }
+    let count = m.attributes[0].values.len()
+    for i in 1..m.attributes.len() {
+        let len = m.attributes[i].values.len()
+        if len < count {
+            count = len
+        }
+    }
+    count
+}
+
+/// Computes the axis-aligned bounding box of `m` from `ATTRIBUTE_POSITION`, or `.None` if absent/empty.
+pub fn Mesh.compute_aabb(m: Mesh) -> Option<vogelleiche_shape.Aabb3d> {
+    let .Some(vals) = m.attribute(ATTRIBUTE_POSITION.id) else {
+        return .None
+    }
+    if vals is .Float32x3(positions) {
+        if positions.is_empty() {
+            return .None
+        }
+        let min_p = positions[0]
+        let max_p = positions[0]
+        for i in 1..positions.len() {
+            let p = positions[i]
+            min_p = min_p.min(p)
+            max_p = max_p.max(p)
+        }
+        .Some(vogelleiche_shape.Aabb3d.from_min_max(min_p, max_p))
+    } else {
+        .None
+    }
+}
+
+/// Duplicates vertices according to the index buffer and removes the index buffer.
+///
+/// If the mesh is not indexed, this is a no-op.
+pub fn Mesh.duplicate_vertices(mut m: Mesh) {
+    let .Some(idx_buf) = m.remove_indices() else {
+        return
+    }
+    let flat_indices = idx_buf.iter_u32()
+    let old = std.mem.take(mut m.attributes)
+    let new_attrs: Vec<VertexAttributeEntry> = Vec.with_capacity(old.len())
+    for entry in old {
+        let gathered = entry.values.gather(flat_indices.view_of())
+        new_attrs.push(VertexAttributeEntry {
+            attribute: entry.attribute.clone_attr()
+            values: move gathered
+        })
+    }
+    m.attributes = move new_attrs
+}
+
+/// Computes per-face flat normals for a `TriangleList` mesh.
+///
+/// If the mesh is indexed, vertices are duplicated first so each triangle owns its own normal.
+pub fn Mesh.compute_flat_normals(mut m: Mesh) fails { MeshError } {
+    if m.primitive_topology != .TriangleList {
+        fail .UnsupportedTopology
+    }
+    if m.indices.is_some() {
+        m.duplicate_vertices()
+    }
+    let positions: Vec<vogelleiche_math.Vec3> = []
+    match m.attribute(ATTRIBUTE_POSITION.id) {
+        .Some(vals) => {
+            if vals is .Float32x3(ps) {
+                for p in ps {
+                    positions.push(p)
+                }
+            } else {
+                fail .MissingAttribute("Vertex_Position")
+            }
+        }
+        .None => fail .MissingAttribute("Vertex_Position")
+    }
+    let n = positions.len()
+    let normals: Vec<vogelleiche_math.Vec3> = Vec.filled(n, vogelleiche_math.Vec3.zero())
+    let tri_count = n / 3
+    for t in 0..tri_count {
+        let i0 = t * 3
+        let i1 = i0 + 1
+        let i2 = i0 + 2
+        let e1 = positions[i1].sub(positions[i0])
+        let e2 = positions[i2].sub(positions[i0])
+        let normal = e1.cross(e2).normalize_or_zero()
+        normals[i0] = normal
+        normals[i1] = normal
+        normals[i2] = normal
+    }
+    m.insert_attribute(ATTRIBUTE_NORMAL, .Float32x3(move normals))
+}
+
+/// Computes area-weighted smooth vertex normals for a `TriangleList` mesh.
+pub fn Mesh.compute_smooth_normals(mut m: Mesh) fails { MeshError } {
+    if m.primitive_topology != .TriangleList {
+        fail .UnsupportedTopology
+    }
+    let positions: Vec<vogelleiche_math.Vec3> = []
+    match m.attribute(ATTRIBUTE_POSITION.id) {
+        .Some(vals) => {
+            if vals is .Float32x3(ps) {
+                for p in ps {
+                    positions.push(p)
+                }
+            } else {
+                fail .MissingAttribute("Vertex_Position")
+            }
+        }
+        .None => fail .MissingAttribute("Vertex_Position")
+    }
+    let n = positions.len()
+    let accum: Vec<vogelleiche_math.Vec3> = Vec.filled(n, vogelleiche_math.Vec3.zero())
+    match m.indices {
+        .Some(idx_buf) => {
+            let idx = idx_buf.iter_u32()
+            let tri_count = idx.len() / 3
+            for t in 0..tri_count {
+                let i0 = idx[t * 3].to_u64()
+                let i1 = idx[t * 3 + 1].to_u64()
+                let i2 = idx[t * 3 + 2].to_u64()
+                let e1 = positions[i1].sub(positions[i0])
+                let e2 = positions[i2].sub(positions[i0])
+                let face_n = e1.cross(e2)
+                accum[i0] = accum[i0].add(face_n)
+                accum[i1] = accum[i1].add(face_n)
+                accum[i2] = accum[i2].add(face_n)
+            }
+        }
+        .None => {
+            let tri_count = n / 3
+            for t in 0..tri_count {
+                let i0 = t * 3
+                let i1 = i0 + 1
+                let i2 = i0 + 2
+                let e1 = positions[i1].sub(positions[i0])
+                let e2 = positions[i2].sub(positions[i0])
+                let face_n = e1.cross(e2)
+                accum[i0] = accum[i0].add(face_n)
+                accum[i1] = accum[i1].add(face_n)
+                accum[i2] = accum[i2].add(face_n)
+            }
+        }
+    }
+    for i in 0..n {
+        accum[i] = accum[i].normalize_or_zero()
+    }
+    m.insert_attribute(ATTRIBUTE_NORMAL, .Float32x3(move accum))
+}
+
+/// Generates per-vertex `ATTRIBUTE_TANGENT` (`Vec4`: xyz tangent, w handedness +/-1)
+/// using Lengyel's orthogonalized tangent-space basis from positions, normals, and UVs.
+pub fn Mesh.generate_tangents(mut m: Mesh) fails { MeshError } {
+    if m.primitive_topology != .TriangleList {
+        fail .UnsupportedTopology
+    }
+    let positions: Vec<vogelleiche_math.Vec3> = []
+    match m.attribute(ATTRIBUTE_POSITION.id) {
+        .Some(vals) => {
+            if vals is .Float32x3(ps) {
+                for p in ps {
+                    positions.push(p)
+                }
+            } else {
+                fail .MissingAttribute("Vertex_Position")
+            }
+        }
+        .None => fail .MissingAttribute("Vertex_Position")
+    }
+    let normals: Vec<vogelleiche_math.Vec3> = []
+    match m.attribute(ATTRIBUTE_NORMAL.id) {
+        .Some(vals) => {
+            if vals is .Float32x3(ns) {
+                for n in ns {
+                    normals.push(n)
+                }
+            } else {
+                fail .MissingAttribute("Vertex_Normal")
+            }
+        }
+        .None => fail .MissingAttribute("Vertex_Normal")
+    }
+    let uvs: Vec<vogelleiche_math.Vec2> = []
+    match m.attribute(ATTRIBUTE_UV_0.id) {
+        .Some(vals) => {
+            if vals is .Float32x2(us) {
+                for u in us {
+                    uvs.push(u)
+                }
+            } else {
+                fail .MissingAttribute("Vertex_Uv")
+            }
+        }
+        .None => fail .MissingAttribute("Vertex_Uv")
+    }
+    let n = positions.len()
+    if normals.len() != n || uvs.len() != n {
+        fail .AttributeLengthMismatch
+    }
+    let tan1: Vec<vogelleiche_math.Vec3> = Vec.filled(n, vogelleiche_math.Vec3.zero())
+    let tan2: Vec<vogelleiche_math.Vec3> = Vec.filled(n, vogelleiche_math.Vec3.zero())
+    let idx: Vec<u32> = match m.indices {
+        .Some(idx_buf) => idx_buf.iter_u32()
+        .None => {
+            let seq: Vec<u32> = Vec.with_capacity(n)
+            for i in 0..n {
+                seq.push(i.to_u32())
+            }
+            seq
+        }
+    }
+    let tri_count = idx.len() / 3
+    for t in 0..tri_count {
+        let i0 = idx[t * 3].to_u64()
+        let i1 = idx[t * 3 + 1].to_u64()
+        let i2 = idx[t * 3 + 2].to_u64()
+        let e1 = positions[i1].sub(positions[i0])
+        let e2 = positions[i2].sub(positions[i0])
+        let duv1 = uvs[i1].sub(uvs[i0])
+        let duv2 = uvs[i2].sub(uvs[i0])
+        let denom = duv1.x * duv2.y - duv2.x * duv1.y
+        if vogelleiche_math.abs(denom) > 1.0e-8 {
+            let r = 1.0 / denom
+            let sdir = vogelleiche_math.Vec3.new(
+                (duv2.y * e1.x - duv1.y * e2.x) * r,
+                (duv2.y * e1.y - duv1.y * e2.y) * r,
+                (duv2.y * e1.z - duv1.y * e2.z) * r,
+            )
+            let tdir = vogelleiche_math.Vec3.new(
+                (duv1.x * e2.x - duv2.x * e1.x) * r,
+                (duv1.x * e2.y - duv2.x * e1.y) * r,
+                (duv1.x * e2.z - duv2.x * e1.z) * r,
+            )
+            tan1[i0] = tan1[i0].add(sdir)
+            tan1[i1] = tan1[i1].add(sdir)
+            tan1[i2] = tan1[i2].add(sdir)
+            tan2[i0] = tan2[i0].add(tdir)
+            tan2[i1] = tan2[i1].add(tdir)
+            tan2[i2] = tan2[i2].add(tdir)
+        }
+    }
+    let tangents: Vec<vogelleiche_math.Vec4> = Vec.with_capacity(n)
+    for i in 0..n {
+        let normal = normals[i]
+        let t = tan1[i]
+        let ortho = t.sub(normal.mul_scalar(normal.dot(t))).normalize_or_zero()
+        let final_t = if ortho.length_squared() > 1.0e-8 {
+            ortho
+        } else {
+            normal.any_orthonormal_vector()
+        }
+        let w: f32 = if normal.cross(t).dot(tan2[i]) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        }
+        tangents.push(final_t.extend(w))
+    }
+    m.insert_attribute(ATTRIBUTE_TANGENT, .Float32x4(move tangents))
+}
+
+/// Merges `other` into `m`, appending vertex attributes and offsetting indices.
+///
+/// Both meshes must share the same `PrimitiveTopology` and identical attribute sets.
+pub fn Mesh.merge(mut m: Mesh, other: Mesh) fails { MeshError } {
+    if m.primitive_topology != other.primitive_topology {
+        fail .UnsupportedTopology
+    }
+    if m.attributes.len() != other.attributes.len() {
+        fail .IncompatibleAttributes
+    }
+    for i in 0..m.attributes.len() {
+        if m.attributes[i].attribute.id != other.attributes[i].attribute.id
+            || m.attributes[i].attribute.format != other.attributes[i].attribute.format
+        {
+            fail .IncompatibleAttributes
+        }
+    }
+    let base_vertex_count = m.count_vertices()
+    let other_vertex_count = other.count_vertices()
+
+    // Merge indices before mutating vertex counts.
+    match m.indices {
+        .Some(dst_idx) => {
+            let merged = dst_idx.iter_u32()
+            match other.indices {
+                .Some(src_idx) => {
+                    for x in src_idx.iter_u32() {
+                        merged.push(x + base_vertex_count.to_u32())
+                    }
+                }
+                .None => {
+                    for i in 0..other_vertex_count {
+                        merged.push((base_vertex_count + i).to_u32())
+                    }
+                }
+            }
+            m.indices = .Some(.U32(move merged))
+        }
+        .None => {
+            if other.indices is .Some(src_idx) {
+                let merged: Vec<u32> = Vec.with_capacity(base_vertex_count + src_idx.len())
+                for i in 0..base_vertex_count {
+                    merged.push(i.to_u32())
+                }
+                for x in src_idx.iter_u32() {
+                    merged.push(x + base_vertex_count.to_u32())
+                }
+                m.indices = .Some(.U32(move merged))
+            }
+        }
+    }
+
+    for i in 0..m.attributes.len() {
+        let ok = m.attributes[i].values.append(other.attributes[i].values)
+        if !ok {
+            fail .IncompatibleAttributes
+        }
+    }
+}
+
+/// Returns a transformed copy of `m` with `transform` applied to positions, normals, and tangents.
+pub fn Mesh.transformed_by(m: Mesh, transform: vogelleiche_transform.Transform) -> Mesh {
+    let out = Mesh.new(m.primitive_topology)
+    let mat = transform.compute_matrix()
+    let linear = vogelleiche_math.Mat3.from_cols(
+        mat.x_axis.truncate(),
+        mat.y_axis.truncate(),
+        mat.z_axis.truncate(),
+    )
+    let det = linear.determinant()
+    let normal_mat = if vogelleiche_math.abs(det) > 1.0e-8 {
+        linear.inverse().transpose()
+    } else {
+        vogelleiche_math.Mat3.from_quat(transform.rotation)
+    }
+    let det_sign: f32 = if det < 0.0 { -1.0 } else { 1.0 }
+
+    for i in 0..m.attributes.len() {
+        let attr = m.attributes[i].attribute
+        if attr.id == ATTRIBUTE_POSITION.id {
+            if m.attributes[i].values is .Float32x3(ps) {
+                let new_ps: Vec<vogelleiche_math.Vec3> = Vec.with_capacity(ps.len())
+                for p in ps {
+                    new_ps.push(transform.transform_point(p))
+                }
+                out.insert_attribute(attr, .Float32x3(move new_ps))
+            } else {
+                out.insert_attribute(attr, m.attributes[i].values.clone_values())
+            }
+        } else if attr.id == ATTRIBUTE_NORMAL.id {
+            if m.attributes[i].values is .Float32x3(ns) {
+                let new_ns: Vec<vogelleiche_math.Vec3> = Vec.with_capacity(ns.len())
+                for n in ns {
+                    new_ns.push(normal_mat.mul_vec3(n).normalize_or_zero())
+                }
+                out.insert_attribute(attr, .Float32x3(move new_ns))
+            } else {
+                out.insert_attribute(attr, m.attributes[i].values.clone_values())
+            }
+        } else if attr.id == ATTRIBUTE_TANGENT.id {
+            if m.attributes[i].values is .Float32x4(ts) {
+                let new_ts: Vec<vogelleiche_math.Vec4> = Vec.with_capacity(ts.len())
+                for t in ts {
+                    let xyz = linear.mul_vec3(t.truncate()).normalize_or_zero()
+                    new_ts.push(xyz.extend(t.w * det_sign))
+                }
+                out.insert_attribute(attr, .Float32x4(move new_ts))
+            } else {
+                out.insert_attribute(attr, m.attributes[i].values.clone_values())
+            }
+        } else {
+            out.insert_attribute(attr, m.attributes[i].values.clone_values())
+        }
+    }
+
+    if m.indices is .Some(idx_buf) {
+        out.insert_indices(idx_buf.clone_indices())
+    }
+    out
+}
+
+/// Returns the byte stride of a single interleaved vertex across all attributes in `m`.
+pub fn Mesh.vertex_stride(m: Mesh) -> u64 {
+    let stride: u64 = 0
+    for i in 0..m.attributes.len() {
+        stride += m.attributes[i].attribute.format.byte_size()
+    }
+    stride
+}
+
+/// Packs all vertex attributes into a single interleaved little-endian byte buffer,
+/// ordered by ascending `MeshVertexAttributeId` for each vertex `0..count_vertices()`.
+pub fn Mesh.create_packed_vertex_buffer_data(m: Mesh) -> Vec<u8> {
+    let vertex_count = m.count_vertices()
+    let stride = m.vertex_stride()
+    let buf = std.bytes.Bytes.with_capacity(vertex_count * stride)
+    for v in 0..vertex_count {
+        for a in 0..m.attributes.len() {
+            m.attributes[a].values.push_vertex_bytes(v, mut buf)
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
