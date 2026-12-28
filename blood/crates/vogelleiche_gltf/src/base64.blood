@@ -1,0 +1,154 @@
+namespace vogelleiche_gltf
+
+priv const BASE64_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// Decoded payload from a `data:<mime>;base64,<data>` URI.
+@derive(Eq)
+pub struct DataUri {
+    pub mime_type: str
+    pub data: Vec<u8>
+}
+
+priv fn decode_b64_char(b: u8) -> i32 {
+    if b >= 65 && b <= 90 {
+        (b - 65).to_i32()
+    } else if b >= 97 && b <= 122 {
+        (b - 97 + 26).to_i32()
+    } else if b >= 48 && b <= 57 {
+        (b - 48 + 52).to_i32()
+    } else if b == 43 {
+        62
+    } else if b == 47 {
+        63
+    } else {
+        -1
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+/// Encodes raw bytes `data` into standard RFC 4648 Base64 with `=` padding.
+pub fn encode_base64(data: [u8]) -> str {
+    let n = data.len()
+    if n == 0 {
+        return ""
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        let b0 = data[i].to_u32()
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = if has1 { data[i + 1].to_u32() } else { 0 }
+        let b2 = if has2 { data[i + 2].to_u32() } else { 0 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+
+        let i0 = ((triple >> 18) & 0x3F).to_u64()
+        let i1 = ((triple >> 12) & 0x3F).to_u64()
+        out.push(BASE64_ALPHABET[i0..(i0 + 1)])
+        out.push(BASE64_ALPHABET[i1..(i1 + 1)])
+        if has1 {
+            let i2 = ((triple >> 6) & 0x3F).to_u64()
+            out.push(BASE64_ALPHABET[i2..(i2 + 1)])
+        } else {
+            out.push("=")
+        }
+        if has2 {
+            let i3 = (triple & 0x3F).to_u64()
+            out.push(BASE64_ALPHABET[i3..(i3 + 1)])
+        } else {
+            out.push("=")
+        }
+        i += 3
+    }
+    out
+}
+
+/// Decodes a standard RFC 4648 Base64 string (ignoring ASCII whitespace) into raw bytes.
+pub fn decode_base64(input: str) -> Vec<u8> fails { GltfError } {
+    // Strip ASCII whitespace into a clean byte buffer first.
+    let clean: Vec<u8> = Vec.with_capacity(input.len())
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if !is_ascii_ws(b) {
+            clean.push(b)
+        }
+    }
+    let n = clean.len()
+    if n == 0 {
+        return []
+    }
+    if (n % 4) != 0 {
+        fail .InvalidBase64("length must be a multiple of 4")
+    }
+
+    let out: Vec<u8> = Vec.with_capacity((n / 4) * 3)
+    let i: u64 = 0
+    while i < n {
+        let c0 = clean[i]
+        let c1 = clean[i + 1]
+        let c2 = clean[i + 2]
+        let c3 = clean[i + 3]
+
+        let v0 = decode_b64_char(c0)
+        let v1 = decode_b64_char(c1)
+        if v0 < 0 || v1 < 0 {
+            fail .InvalidBase64("illegal character in first two quartet positions")
+        }
+
+        let pad2 = c2 == 61
+        let pad3 = c3 == 61
+        if pad2 && !pad3 {
+            fail .InvalidBase64("invalid padding sequence")
+        }
+        if (pad2 || pad3) && (i + 4 < n) {
+            fail .InvalidBase64("padding must appear only at end of stream")
+        }
+
+        let v2 = if pad2 { 0 } else { decode_b64_char(c2) }
+        let v3 = if pad3 { 0 } else { decode_b64_char(c3) }
+        if v2 < 0 || v3 < 0 {
+            fail .InvalidBase64("illegal character in base64 stream")
+        }
+
+        let triple = (v0.to_u32() << 18) | (v1.to_u32() << 12) | (v2.to_u32() << 6) | v3.to_u32()
+        out.push(((triple >> 16) & 0xFF).to_u8())
+        if !pad2 {
+            out.push(((triple >> 8) & 0xFF).to_u8())
+        }
+        if !pad3 {
+            out.push((triple & 0xFF).to_u8())
+        }
+        i += 4
+    }
+    out
+}
+
+/// Returns `true` if `uri` begins with the `data:` scheme.
+pub fn is_data_uri(uri: str) -> bool {
+    uri.starts_with("data:")
+}
+
+/// Decodes a `data:<mime>;base64,<payload>` URI into its MIME type and raw byte payload.
+pub fn decode_data_uri(uri: str) -> DataUri fails { GltfError } {
+    if !uri.starts_with("data:") {
+        fail .InvalidDataUri("URI does not start with data:")
+    }
+    let comma = uri.find(",") catch {
+        NotFound { .. } => fail .InvalidDataUri("missing ',' separator")
+    }
+    let header = uri[5..comma].clone()
+    if !header.ends_with(";base64") {
+        fail .InvalidDataUri("only ;base64 data URIs are supported")
+    }
+    let mime_len = header.len() - 7
+    let mime = header[0..mime_len].clone()
+    let payload = uri[(comma + 1)..uri.len()].clone()
+    let data = decode_base64(payload)?
+    DataUri {
+        mime_type: move mime
+        data: move data
+    }
+}

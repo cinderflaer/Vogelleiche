@@ -1,0 +1,699 @@
+namespace vogelleiche_gltf
+
+/// Sub-asset label identifying a specific item inside a glTF 2.0 / GLB asset.
+@derive(Copy, Eq, Hash)
+pub enum GltfAssetLabel {
+    Scene(u64)
+    Node(u64)
+    Mesh(u64)
+    Primitive(u64, u64)
+    Material(u64)
+    Texture(u64)
+    Animation(u64)
+    Skin(u64)
+}
+
+/// Formats `label` into its canonical glTF sub-asset label string (e.g. `"Scene0"`, `"Mesh0/Primitive1"`).
+pub fn GltfAssetLabel.to_label_str(label: GltfAssetLabel) -> str {
+    match label {
+        .Scene(i) => "Scene$i"
+        .Node(i) => "Node$i"
+        .Mesh(i) => "Mesh$i"
+        .Primitive(m, p) => "Mesh$m/Primitive$p"
+        .Material(i) => "Material$i"
+        .Texture(i) => "Texture$i"
+        .Animation(i) => "Animation$i"
+        .Skin(i) => "Skin$i"
+    }
+}
+
+/// Formats `asset_path` with `label` appended as a `#<label>` fragment.
+pub fn GltfAssetLabel.from_asset(label: GltfAssetLabel, asset_path: str) -> str {
+    "$asset_path#${label.to_label_str()}"
+}
+
+/// Configuration flags controlling which sections are decoded by the glTF loader.
+@derive(Copy, Eq)
+pub struct GltfLoaderSettings {
+    pub load_meshes: bool
+    pub load_materials: bool
+    pub load_cameras: bool
+    pub load_animations: bool
+    pub load_skins: bool
+}
+
+/// Returns default `GltfLoaderSettings` with all sections enabled.
+pub fn GltfLoaderSettings.default() -> GltfLoaderSettings {
+    GltfLoaderSettings {
+        load_meshes: true
+        load_materials: true
+        load_cameras: true
+        load_animations: true
+        load_skins: true
+    }
+}
+
+/// Resolved PBR metallic-roughness material loaded from a glTF asset.
+@derive(Eq)
+pub struct GltfMaterial {
+    pub index: u64
+    pub name: Option<str>
+    pub base_color: vogelleiche_color.LinearRgba
+    pub metallic: f32
+    pub roughness: f32
+    pub emissive: vogelleiche_color.LinearRgba
+    pub alpha_mode: vogelleiche_material.AlphaMode
+    pub double_sided: bool
+    pub base_color_texture: Option<u64>
+    pub metallic_roughness_texture: Option<u64>
+    pub normal_texture: Option<u64>
+    pub occlusion_texture: Option<u64>
+    pub emissive_texture: Option<u64>
+}
+
+/// Resolved scene-graph node loaded from a glTF asset.
+@derive(Eq)
+pub struct GltfNode {
+    pub index: u64
+    pub name: Option<str>
+    pub transform: vogelleiche_transform.Transform
+    pub children: Vec<u64>
+    pub mesh: Option<u64>
+    pub camera: Option<u64>
+    pub skin: Option<u64>
+}
+
+/// Resolved scene entry listing root node indices.
+@derive(Eq)
+pub struct GltfScene {
+    pub index: u64
+    pub name: Option<str>
+    pub nodes: Vec<u64>
+}
+
+/// Resolved camera loaded from a glTF asset.
+@derive(Eq)
+pub struct GltfCamera {
+    pub index: u64
+    pub name: Option<str>
+    pub projection: vogelleiche_camera.Projection
+}
+
+/// Resolved skinning rig loaded from a glTF asset.
+@derive(Eq)
+pub struct GltfSkin {
+    pub index: u64
+    pub name: Option<str>
+    pub joints: Vec<u64>
+    pub skeleton: Option<u64>
+    pub inverse_bind_matrices: Vec<vogelleiche_math.Mat4>
+}
+
+/// Mapping from a glTF mesh primitive to its index in `Gltf.meshes` and optional material index.
+@derive(Copy, Eq)
+pub struct GltfMeshPrimitiveRef {
+    pub mesh_index: u64
+    pub material: Option<u64>
+}
+
+/// Resolved glTF mesh grouping one or more primitive indices.
+@derive(Eq)
+pub struct GltfMesh {
+    pub index: u64
+    pub name: Option<str>
+    pub primitives: Vec<GltfMeshPrimitiveRef>
+}
+
+/// Complete loaded glTF 2.0 / GLB asset containing decoded meshes, materials, nodes,
+/// scenes, cameras, skins, and keyframe animations.
+pub struct Gltf {
+    pub scenes: Vec<GltfScene>
+    pub default_scene: Option<u64>
+    pub nodes: Vec<GltfNode>
+    pub meshes: Vec<vogelleiche_mesh.Mesh>
+    pub mesh_defs: Vec<GltfMesh>
+    pub materials: Vec<GltfMaterial>
+    pub cameras: Vec<GltfCamera>
+    pub skins: Vec<GltfSkin>
+    pub animations: Vec<vogelleiche_animation.AnimationClip>
+    pub named_scenes: Map<str, u64>
+    pub named_nodes: Map<str, u64>
+    pub named_meshes: Map<str, u64>
+    pub named_materials: Map<str, u64>
+    pub named_cameras: Map<str, u64>
+    pub named_skins: Map<str, u64>
+    pub named_animations: Map<str, u64>
+}
+
+priv fn clone_u8_vec(v: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        out.push(v[i])
+    }
+    out
+}
+
+priv fn clone_u64_vec(v: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        out.push(v[i])
+    }
+    out
+}
+
+priv fn clone_opt_str(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(v) => .Some(v.clone())
+        .None => .None
+    }
+}
+
+priv fn resolve_buffers(
+    doc: GltfDocument,
+    glb_bin: Option<Vec<u8>>,
+    external_buffers: Map<str, Vec<u8>>,
+) -> Vec<Vec<u8>> fails { GltfError } {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(doc.buffers.len())
+    for i in 0..doc.buffers.len() {
+        let bdef = doc.buffers[i]
+        let bytes: Vec<u8> = match bdef.uri {
+            .None => {
+                if i == 0 {
+                    match glb_bin {
+                        .Some(bin) => clone_u8_vec(bin.view_of())
+                        .None => fail .MissingBuffer(i)
+                    }
+                } else {
+                    fail .MissingBuffer(i)
+                }
+            }
+            .Some(uri) => {
+                if is_data_uri(uri) {
+                    let decoded = decode_data_uri(uri)?
+                    decoded.data
+                } else {
+                    match external_buffers.get_view(uri) {
+                        .Some(ext) => clone_u8_vec(ext.view_of())
+                        .None => fail .MissingBuffer(i)
+                    }
+                }
+            }
+        }
+        if bytes.len() < bdef.byte_length {
+            fail .BufferOutOfBounds("buffer $i length (${bytes.len()}) shorter than declared byteLength (${bdef.byte_length})")
+        }
+        out.push(move bytes)
+    }
+    out
+}
+
+priv fn mode_to_topology(mode: u32) -> vogelleiche_mesh.PrimitiveTopology fails { GltfError } {
+    match mode {
+        0 => .PointList
+        1 => .LineList
+        3 => .LineStrip
+        4 => .TriangleList
+        5 => .TriangleStrip
+        _ => fail .UnsupportedPrimitiveMode(mode)
+    }
+}
+
+priv fn build_primitive_mesh(
+    doc: GltfDocument,
+    buffers: [Vec<u8>],
+    prim: GltfPrimitive,
+) -> vogelleiche_mesh.Mesh fails { GltfError } {
+    let topo = mode_to_topology(prim.mode)?
+    let mesh = vogelleiche_mesh.Mesh.new(topo)
+
+    if prim.attributes.lookup("POSITION") is .Some(pos_acc) {
+        let positions = read_accessor_vec3(doc, buffers, pos_acc)?
+        mesh.insert_attribute(
+            vogelleiche_mesh.ATTRIBUTE_POSITION,
+            .Float32x3(move positions),
+        )
+    }
+    if prim.attributes.lookup("NORMAL") is .Some(norm_acc) {
+        let normals = read_accessor_vec3(doc, buffers, norm_acc)?
+        mesh.insert_attribute(
+            vogelleiche_mesh.ATTRIBUTE_NORMAL,
+            .Float32x3(move normals),
+        )
+    }
+    if prim.attributes.lookup("TEXCOORD_0") is .Some(uv0_acc) {
+        let uvs = read_accessor_vec2(doc, buffers, uv0_acc)?
+        mesh.insert_attribute(
+            vogelleiche_mesh.ATTRIBUTE_UV_0,
+            .Float32x2(move uvs),
+        )
+    }
+    if prim.attributes.lookup("TEXCOORD_1") is .Some(uv1_acc) {
+        let uvs = read_accessor_vec2(doc, buffers, uv1_acc)?
+        mesh.insert_attribute(
+            vogelleiche_mesh.ATTRIBUTE_UV_1,
+            .Float32x2(move uvs),
+        )
+    }
+    if prim.attributes.lookup("TANGENT") is .Some(tan_acc) {
+        let tangents = read_accessor_vec4(doc, buffers, tan_acc)?
+        mesh.insert_attribute(
+            vogelleiche_mesh.ATTRIBUTE_TANGENT,
+            .Float32x4(move tangents),
+        )
+    }
+    if prim.attributes.lookup("COLOR_0") is .Some(col_acc) {
+        if col_acc < doc.accessors.len() && doc.accessors[col_acc].accessor_type == .Vec3 {
+            let rgb = read_accessor_vec3(doc, buffers, col_acc)?
+            let rgba: Vec<vogelleiche_math.Vec4> = Vec.with_capacity(rgb.len())
+            for i in 0..rgb.len() {
+                let c = rgb[i]
+                rgba.push(vogelleiche_math.Vec4.new(c.x, c.y, c.z, 1.0))
+            }
+            mesh.insert_attribute(
+                vogelleiche_mesh.ATTRIBUTE_COLOR,
+                .Float32x4(move rgba),
+            )
+        } else {
+            let rgba = read_accessor_vec4(doc, buffers, col_acc)?
+            mesh.insert_attribute(
+                vogelleiche_mesh.ATTRIBUTE_COLOR,
+                .Float32x4(move rgba),
+            )
+        }
+    }
+    if prim.attributes.lookup("JOINTS_0") is .Some(joints_acc) {
+        let joints = read_accessor_u16x4(doc, buffers, joints_acc)?
+        mesh.insert_attribute(
+            vogelleiche_mesh.ATTRIBUTE_JOINT_INDEX,
+            .Uint16x4(move joints),
+        )
+    }
+    if prim.attributes.lookup("WEIGHTS_0") is .Some(weights_acc) {
+        let weights = read_accessor_vec4(doc, buffers, weights_acc)?
+        mesh.insert_attribute(
+            vogelleiche_mesh.ATTRIBUTE_JOINT_WEIGHT,
+            .Float32x4(move weights),
+        )
+    }
+
+    if prim.indices is .Some(idx_acc) {
+        let raw_indices = read_accessor_u32(doc, buffers, idx_acc)?
+        let use_u16 = idx_acc < doc.accessors.len()
+            && (doc.accessors[idx_acc].component_type == .U16 || doc.accessors[idx_acc].component_type == .U8)
+        if use_u16 {
+            let u16s: Vec<u16> = Vec.with_capacity(raw_indices.len())
+            for i in 0..raw_indices.len() {
+                u16s.push(raw_indices[i].to_u16())
+            }
+            mesh.insert_indices(.U16(move u16s))
+        } else {
+            mesh.insert_indices(.U32(move raw_indices))
+        }
+    }
+
+    mesh
+}
+
+priv fn parse_interpolation(s: str) -> vogelleiche_animation.KeyframeInterpolation {
+    if s == "STEP" {
+        .Step
+    } else if s == "CUBICSPLINE" {
+        .CubicSpline
+    } else {
+        .Linear
+    }
+}
+
+priv fn node_target_id(doc: GltfDocument, node_idx: u64) -> vogelleiche_animation.AnimationTargetId {
+    if node_idx < doc.nodes.len() {
+        match doc.nodes[node_idx].name {
+            .Some(name) => vogelleiche_animation.AnimationTargetId.from_name(name)
+            .None => vogelleiche_animation.AnimationTargetId.from_name("Node$node_idx")
+        }
+    } else {
+        vogelleiche_animation.AnimationTargetId.from_name("Node$node_idx")
+    }
+}
+
+priv fn build_animation_clip(
+    doc: GltfDocument,
+    buffers: [Vec<u8>],
+    anim: GltfAnimationDef,
+) -> vogelleiche_animation.AnimationClip fails { GltfError } {
+    let clip = vogelleiche_animation.AnimationClip.new()
+    for ch_idx in 0..anim.channels.len() {
+        let ch = anim.channels[ch_idx]
+        let .Some(node_idx) = ch.target.node else {
+            continue
+        }
+        if ch.sampler >= anim.samplers.len() {
+            fail .InvalidAccessor("animation channel sampler index ${ch.sampler} out of bounds")
+        }
+        let sampler = anim.samplers[ch.sampler]
+        let times = read_accessor_f32(doc, buffers, sampler.input)?
+        let interp = parse_interpolation(sampler.interpolation)
+        let target_id = node_target_id(doc, node_idx)
+        let track = vogelleiche_animation.KeyframeTrack.new(target_id, interp)
+        let count = times.len()
+
+        if ch.target.path == "translation" {
+            let vals = read_accessor_vec3(doc, buffers, sampler.output)?
+            if interp == .CubicSpline {
+                if vals.len() < count * 3 {
+                    fail .InvalidAccessor("CUBICSPLINE translation output too short")
+                }
+                for i in 0..count {
+                    track.add_cubic_keyframe(
+                        times[i],
+                        .Translation(vals[i * 3]),
+                        .Translation(vals[i * 3 + 1]),
+                        .Translation(vals[i * 3 + 2]),
+                    )
+                }
+            } else {
+                if vals.len() < count {
+                    fail .InvalidAccessor("translation output shorter than keyframe timestamps")
+                }
+                for i in 0..count {
+                    track.add_keyframe(times[i], .Translation(vals[i]))
+                }
+            }
+        } else if ch.target.path == "rotation" {
+            let vals = read_accessor_quat(doc, buffers, sampler.output)?
+            if interp == .CubicSpline {
+                if vals.len() < count * 3 {
+                    fail .InvalidAccessor("CUBICSPLINE rotation output too short")
+                }
+                for i in 0..count {
+                    let q = match vals[i * 3 + 1].try_normalize() {
+                        .Some(u) => u
+                        .None => vogelleiche_math.Quat.identity()
+                    }
+                    track.add_cubic_keyframe(
+                        times[i],
+                        .Rotation(vals[i * 3]),
+                        .Rotation(q),
+                        .Rotation(vals[i * 3 + 2]),
+                    )
+                }
+            } else {
+                if vals.len() < count {
+                    fail .InvalidAccessor("rotation output shorter than keyframe timestamps")
+                }
+                for i in 0..count {
+                    let q = match vals[i].try_normalize() {
+                        .Some(u) => u
+                        .None => vogelleiche_math.Quat.identity()
+                    }
+                    track.add_keyframe(times[i], .Rotation(q))
+                }
+            }
+        } else if ch.target.path == "scale" {
+            let vals = read_accessor_vec3(doc, buffers, sampler.output)?
+            if interp == .CubicSpline {
+                if vals.len() < count * 3 {
+                    fail .InvalidAccessor("CUBICSPLINE scale output too short")
+                }
+                for i in 0..count {
+                    track.add_cubic_keyframe(
+                        times[i],
+                        .Scale(vals[i * 3]),
+                        .Scale(vals[i * 3 + 1]),
+                        .Scale(vals[i * 3 + 2]),
+                    )
+                }
+            } else {
+                if vals.len() < count {
+                    fail .InvalidAccessor("scale output shorter than keyframe timestamps")
+                }
+                for i in 0..count {
+                    track.add_keyframe(times[i], .Scale(vals[i]))
+                }
+            }
+        } else if ch.target.path == "weights" {
+            let vals = read_accessor_f32(doc, buffers, sampler.output)?
+            if count > 0 {
+                let stride_mult: u64 = if interp == .CubicSpline { 3 } else { 1 }
+                let per_kf = vals.len() / (count * stride_mult)
+                if per_kf > 0 {
+                    for i in 0..count {
+                        if interp == .CubicSpline {
+                            let base = i * 3 * per_kf
+                            let in_t: Vec<f32> = Vec.with_capacity(per_kf)
+                            let val: Vec<f32> = Vec.with_capacity(per_kf)
+                            let out_t: Vec<f32> = Vec.with_capacity(per_kf)
+                            for k in 0..per_kf {
+                                in_t.push(vals[base + k])
+                                val.push(vals[base + per_kf + k])
+                                out_t.push(vals[base + per_kf * 2 + k])
+                            }
+                            track.add_cubic_keyframe(
+                                times[i],
+                                .MorphWeights(move in_t),
+                                .MorphWeights(move val),
+                                .MorphWeights(move out_t),
+                            )
+                        } else {
+                            let base = i * per_kf
+                            let ws: Vec<f32> = Vec.with_capacity(per_kf)
+                            for k in 0..per_kf {
+                                ws.push(vals[base + k])
+                            }
+                            track.add_keyframe(times[i], .MorphWeights(move ws))
+                        }
+                    }
+                }
+            }
+        }
+
+        if !track.is_empty() {
+            clip.add_track(move track)
+        }
+    }
+    clip
+}
+
+priv fn load_from_document(
+    doc: GltfDocument,
+    glb_bin: Option<Vec<u8>>,
+    external_buffers: Map<str, Vec<u8>>,
+    settings: GltfLoaderSettings,
+) -> Gltf fails { GltfError } {
+    let buffers = resolve_buffers(doc, glb_bin, external_buffers)?
+    let bufs_view = buffers.view_of()
+
+    // Scenes
+    let scenes: Vec<GltfScene> = Vec.with_capacity(doc.scenes.len())
+    let named_scenes: Map<str, u64> = Map.new()
+    for i in 0..doc.scenes.len() {
+        let s = doc.scenes[i]
+        if s.name is .Some(n) {
+            named_scenes.insert(n.clone(), i)
+        }
+        scenes.push(GltfScene {
+            index: i
+            name: clone_opt_str(s.name)
+            nodes: clone_u64_vec(s.nodes.view_of())
+        })
+    }
+
+    // Nodes
+    let nodes: Vec<GltfNode> = Vec.with_capacity(doc.nodes.len())
+    let named_nodes: Map<str, u64> = Map.new()
+    for i in 0..doc.nodes.len() {
+        let n = doc.nodes[i]
+        if n.name is .Some(nm) {
+            named_nodes.insert(nm.clone(), i)
+        }
+        nodes.push(GltfNode {
+            index: i
+            name: clone_opt_str(n.name)
+            transform: n.to_transform()
+            children: clone_u64_vec(n.children.view_of())
+            mesh: n.mesh
+            camera: n.camera
+            skin: n.skin
+        })
+    }
+
+    // Materials
+    let materials: Vec<GltfMaterial> = []
+    let named_materials: Map<str, u64> = Map.new()
+    if settings.load_materials {
+        for i in 0..doc.materials.len() {
+            let m = doc.materials[i]
+            if m.name is .Some(nm) {
+                named_materials.insert(nm.clone(), i)
+            }
+            let bcf = m.pbr.base_color_factor
+            let ef = m.emissive_factor
+            materials.push(GltfMaterial {
+                index: i
+                name: clone_opt_str(m.name)
+                base_color: vogelleiche_color.LinearRgba.new(bcf[0], bcf[1], bcf[2], bcf[3])
+                metallic: m.pbr.metallic_factor
+                roughness: m.pbr.roughness_factor
+                emissive: vogelleiche_color.LinearRgba.rgb(ef[0], ef[1], ef[2])
+                alpha_mode: m.to_alpha_mode()
+                double_sided: m.double_sided
+                base_color_texture: match m.pbr.base_color_texture {
+                    .Some(t) => .Some(t.index)
+                    .None => .None
+                }
+                metallic_roughness_texture: match m.pbr.metallic_roughness_texture {
+                    .Some(t) => .Some(t.index)
+                    .None => .None
+                }
+                normal_texture: match m.normal_texture {
+                    .Some(t) => .Some(t.index)
+                    .None => .None
+                }
+                occlusion_texture: match m.occlusion_texture {
+                    .Some(t) => .Some(t.index)
+                    .None => .None
+                }
+                emissive_texture: match m.emissive_texture {
+                    .Some(t) => .Some(t.index)
+                    .None => .None
+                }
+            })
+        }
+    }
+
+    // Meshes
+    let meshes: Vec<vogelleiche_mesh.Mesh> = []
+    let mesh_defs: Vec<GltfMesh> = []
+    let named_meshes: Map<str, u64> = Map.new()
+    if settings.load_meshes {
+        for i in 0..doc.meshes.len() {
+            let md = doc.meshes[i]
+            let first_mesh_idx = meshes.len()
+            let prim_refs: Vec<GltfMeshPrimitiveRef> = Vec.with_capacity(md.primitives.len())
+            for p in 0..md.primitives.len() {
+                let prim = md.primitives[p]
+                let mesh_idx = meshes.len()
+                let built = build_primitive_mesh(doc, bufs_view, prim)?
+                meshes.push(move built)
+                prim_refs.push(GltfMeshPrimitiveRef {
+                    mesh_index: mesh_idx
+                    material: prim.material
+                })
+            }
+            if md.name is .Some(nm) {
+                named_meshes.insert(nm.clone(), first_mesh_idx)
+            }
+            mesh_defs.push(GltfMesh {
+                index: i
+                name: clone_opt_str(md.name)
+                primitives: move prim_refs
+            })
+        }
+    }
+
+    // Cameras
+    let cameras: Vec<GltfCamera> = []
+    let named_cameras: Map<str, u64> = Map.new()
+    if settings.load_cameras {
+        for i in 0..doc.cameras.len() {
+            let c = doc.cameras[i]
+            if c.name is .Some(nm) {
+                named_cameras.insert(nm.clone(), i)
+            }
+            cameras.push(GltfCamera {
+                index: i
+                name: clone_opt_str(c.name)
+                projection: c.to_projection()
+            })
+        }
+    }
+
+    // Skins
+    let skins: Vec<GltfSkin> = []
+    let named_skins: Map<str, u64> = Map.new()
+    if settings.load_skins {
+        for i in 0..doc.skins.len() {
+            let sk = doc.skins[i]
+            if sk.name is .Some(nm) {
+                named_skins.insert(nm.clone(), i)
+            }
+            let ibms: Vec<vogelleiche_math.Mat4> = match sk.inverse_bind_matrices {
+                .Some(acc_idx) => read_accessor_mat4(doc, bufs_view, acc_idx)?
+                .None => []
+            }
+            skins.push(GltfSkin {
+                index: i
+                name: clone_opt_str(sk.name)
+                joints: clone_u64_vec(sk.joints.view_of())
+                skeleton: sk.skeleton
+                inverse_bind_matrices: move ibms
+            })
+        }
+    }
+
+    // Animations
+    let animations: Vec<vogelleiche_animation.AnimationClip> = []
+    let named_animations: Map<str, u64> = Map.new()
+    if settings.load_animations {
+        for i in 0..doc.animations.len() {
+            let a = doc.animations[i]
+            if a.name is .Some(nm) {
+                named_animations.insert(nm.clone(), i)
+            }
+            animations.push(build_animation_clip(doc, bufs_view, a)?)
+        }
+    }
+
+    Gltf {
+        scenes: move scenes
+        default_scene: doc.scene
+        nodes: move nodes
+        meshes: move meshes
+        mesh_defs: move mesh_defs
+        materials: move materials
+        cameras: move cameras
+        skins: move skins
+        animations: move animations
+        named_scenes: move named_scenes
+        named_nodes: move named_nodes
+        named_meshes: move named_meshes
+        named_materials: move named_materials
+        named_cameras: move named_cameras
+        named_skins: move named_skins
+        named_animations: move named_animations
+    }
+}
+
+/// Loads a glTF 2.0 JSON document with optional external binary buffers (keyed by URI)
+/// using default `GltfLoaderSettings`.
+pub fn load_gltf_json(
+    json_str: str,
+    external_buffers: Map<str, Vec<u8>>,
+) -> Gltf fails { GltfError } {
+    load_gltf_json_with_settings(json_str, external_buffers, GltfLoaderSettings.default())?
+}
+
+/// Loads a glTF 2.0 JSON document with optional external binary buffers and custom settings.
+pub fn load_gltf_json_with_settings(
+    json_str: str,
+    external_buffers: Map<str, Vec<u8>>,
+    settings: GltfLoaderSettings,
+) -> Gltf fails { GltfError } {
+    let doc = parse_gltf_document(json_str)?
+    load_from_document(doc, .None, external_buffers, settings)?
+}
+
+/// Loads a GLB 2.0 binary container using default `GltfLoaderSettings`.
+pub fn load_glb(bytes: [u8]) -> Gltf fails { GltfError } {
+    load_glb_with_settings(bytes, GltfLoaderSettings.default())?
+}
+
+/// Loads a GLB 2.0 binary container with custom `GltfLoaderSettings`.
+pub fn load_glb_with_settings(
+    bytes: [u8],
+    settings: GltfLoaderSettings,
+) -> Gltf fails { GltfError } {
+    let container = parse_glb(bytes)?
+    let doc = parse_gltf_document(container.json)?
+    let empty_ext: Map<str, Vec<u8>> = Map.new()
+    load_from_document(doc, container.bin, empty_ext, settings)?
+}
