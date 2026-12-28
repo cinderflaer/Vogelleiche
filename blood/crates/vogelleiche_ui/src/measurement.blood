@@ -1,0 +1,262 @@
+namespace vogelleiche_ui
+
+/// Available space constraint passed to a leaf measurement function.
+@derive(Copy, Eq)
+pub enum AvailableSpace {
+    /// A known finite available length in physical pixels.
+    Definite(f32)
+    /// Shrink-wrap to minimum intrinsic content size.
+    MinContent
+    /// Expand to maximum intrinsic content size without soft wrapping.
+    MaxContent
+}
+
+/// Arguments passed to leaf content measurement functions during layout.
+@derive(Copy, Eq)
+pub struct MeasureArgs {
+    pub known_width: Option<f32>
+    pub known_height: Option<f32>
+    pub available_width: AvailableSpace
+    pub available_height: AvailableSpace
+}
+
+/// Constructs `MeasureArgs` with no known dimensions and `MaxContent` available space.
+pub fn MeasureArgs.unconstrained() -> MeasureArgs {
+    MeasureArgs {
+        known_width: .None
+        known_height: .None
+        available_width: .MaxContent
+        available_height: .MaxContent
+    }
+}
+
+/// Fixed intrinsic size measure.
+@derive(Copy, Eq)
+pub struct FixedMeasure {
+    pub size: vogelleiche_math.Vec2
+}
+
+/// Creates a `FixedMeasure` with `size`.
+pub fn FixedMeasure.new(size: vogelleiche_math.Vec2) -> FixedMeasure {
+    FixedMeasure { size }
+}
+
+/// Measures a fixed-size leaf, honoring any explicit `known_width`/`known_height`.
+pub fn FixedMeasure.measure(m: FixedMeasure, args: MeasureArgs) -> vogelleiche_math.Vec2 {
+    vogelleiche_math.Vec2.new(
+        args.known_width ?? m.size.x,
+        args.known_height ?? m.size.y,
+    )
+}
+
+/// Image intrinsic size measure preserving aspect ratio when one axis is constrained.
+@derive(Copy, Eq)
+pub struct ImageMeasure {
+    pub size: vogelleiche_math.Vec2
+}
+
+/// Creates an `ImageMeasure` with intrinsic pixel `size`.
+pub fn ImageMeasure.new(size: vogelleiche_math.Vec2) -> ImageMeasure {
+    ImageMeasure { size }
+}
+
+/// Measures an image leaf, preserving aspect ratio when exactly one dimension is known.
+pub fn ImageMeasure.measure(m: ImageMeasure, args: MeasureArgs) -> vogelleiche_math.Vec2 {
+    let w = m.size.x
+    let h = m.size.y
+    match args.known_width {
+        .Some(kw) => match args.known_height {
+            .Some(kh) => vogelleiche_math.Vec2.new(kw, kh)
+            .None => {
+                let derived_h = if w > 0.0 { kw * (h / w) } else { h }
+                vogelleiche_math.Vec2.new(kw, derived_h)
+            }
+        }
+        .None => match args.known_height {
+            .Some(kh) => {
+                let derived_w = if h > 0.0 { kh * (w / h) } else { w }
+                vogelleiche_math.Vec2.new(derived_w, kh)
+            }
+            .None => vogelleiche_math.Vec2.new(w, h)
+        }
+    }
+}
+
+/// Text content measure supporting single-line, word-wrapped, and bounded measurement.
+@derive(Copy, Eq)
+pub struct TextMeasure {
+    /// Minimum width (typically the widest single word) in physical pixels.
+    pub min_width: f32
+    /// Unwrapped single-line width in physical pixels.
+    pub max_width: f32
+    /// Line height in physical pixels.
+    pub line_height: f32
+    /// Average character advance width in physical pixels.
+    pub char_width: f32
+    /// Number of characters in the measured text.
+    pub char_count: u64
+    /// Optional explicit text layout bounds.
+    pub bounds: vogelleiche_text.TextBounds
+}
+
+/// Constructs a `TextMeasure` with explicit metrics.
+pub fn TextMeasure.new(
+    min_width: f32,
+    max_width: f32,
+    line_height: f32,
+    char_width: f32,
+    char_count: u64,
+    bounds: vogelleiche_text.TextBounds,
+) -> TextMeasure {
+    TextMeasure {
+        min_width
+        max_width
+        line_height
+        char_width
+        char_count
+        bounds
+    }
+}
+
+/// Builds a deterministic monospace-estimated `TextMeasure` from `text`, `font_size`, and `bounds`.
+pub fn TextMeasure.from_text(
+    text: str,
+    font_size: f32,
+    bounds: vogelleiche_text.TextBounds,
+) -> TextMeasure {
+    let char_w = font_size * 0.6
+    let line_h = font_size * 1.2
+    let total_chars: u64 = 0
+    let max_word_chars: u64 = 0
+    let cur_word_chars: u64 = 0
+    let max_line_chars: u64 = 0
+    let cur_line_chars: u64 = 0
+
+    for ch in text.chars() {
+        total_chars += 1
+        if ch == 10 {
+            if cur_word_chars > max_word_chars {
+                max_word_chars = cur_word_chars
+            }
+            if cur_line_chars > max_line_chars {
+                max_line_chars = cur_line_chars
+            }
+            cur_word_chars = 0
+            cur_line_chars = 0
+        } else if ch == 32 || ch == 9 {
+            if cur_word_chars > max_word_chars {
+                max_word_chars = cur_word_chars
+            }
+            cur_word_chars = 0
+            cur_line_chars += 1
+        } else {
+            cur_word_chars += 1
+            cur_line_chars += 1
+        }
+    }
+    if cur_word_chars > max_word_chars {
+        max_word_chars = cur_word_chars
+    }
+    if cur_line_chars > max_line_chars {
+        max_line_chars = cur_line_chars
+    }
+
+    TextMeasure {
+        min_width: max_word_chars.to_f32() * char_w
+        max_width: max_line_chars.to_f32() * char_w
+        line_height: line_h
+        char_width: char_w
+        char_count: total_chars
+        bounds
+    }
+}
+
+/// Measures the text block under `args`, wrapping lines when constrained by width.
+pub fn TextMeasure.measure(m: TextMeasure, args: MeasureArgs) -> vogelleiche_math.Vec2 {
+    let target_w = match args.known_width {
+        .Some(kw) => kw
+        .None => match args.available_width {
+            .Definite(aw) => {
+                let bounded = match m.bounds.width {
+                    .Some(bw) => vogelleiche_math.min_f32(aw, bw)
+                    .None => aw
+                }
+                vogelleiche_math.min_f32(m.max_width, vogelleiche_math.max_f32(m.min_width, bounded))
+            }
+            .MinContent => m.min_width
+            .MaxContent => match m.bounds.width {
+                .Some(bw) => vogelleiche_math.min_f32(m.max_width, bw)
+                .None => m.max_width
+            }
+        }
+    }
+
+    let lines: f32 = if m.char_count == 0 {
+        0.0
+    } else if target_w <= 0.0 || m.max_width <= target_w {
+        1.0
+    } else {
+        vogelleiche_math.ceil(m.max_width / target_w)
+    }
+
+    let computed_h = lines * m.line_height
+    let final_h = match args.known_height {
+        .Some(kh) => kh
+        .None => match m.bounds.height {
+            .Some(bh) => vogelleiche_math.min_f32(computed_h, bh)
+            .None => computed_h
+        }
+    }
+    vogelleiche_math.Vec2.new(target_w, final_h)
+}
+
+/// Intrinsic content measurement attached to a UI leaf node.
+@derive(Copy, Eq)
+pub enum ContentSize {
+    /// No intrinsic content measure.
+    None
+    /// Fixed intrinsic dimensions.
+    Fixed(FixedMeasure)
+    /// Aspect-ratio-preserving image dimensions.
+    Image(ImageMeasure)
+    /// Wrappable text dimensions.
+    Text(TextMeasure)
+}
+
+/// Returns `ContentSize.None`.
+pub fn ContentSize.default() -> ContentSize {
+    .None
+}
+
+/// Constructs a fixed `ContentSize`.
+pub fn ContentSize.fixed(size: vogelleiche_math.Vec2) -> ContentSize {
+    .Fixed(FixedMeasure.new(size))
+}
+
+/// Constructs an image `ContentSize`.
+pub fn ContentSize.image(size: vogelleiche_math.Vec2) -> ContentSize {
+    .Image(ImageMeasure.new(size))
+}
+
+/// Constructs a text `ContentSize`.
+pub fn ContentSize.text(m: TextMeasure) -> ContentSize {
+    .Text(m)
+}
+
+/// Returns `true` if `cs` carries a measure function.
+pub fn ContentSize.is_some(cs: ContentSize) -> bool {
+    match cs {
+        .None => false
+        _ => true
+    }
+}
+
+/// Evaluates `cs` with `args`, returning `.None` if `cs` is `ContentSize.None`.
+pub fn ContentSize.measure(cs: ContentSize, args: MeasureArgs) -> Option<vogelleiche_math.Vec2> {
+    match cs {
+        .None => .None
+        .Fixed(f) => .Some(f.measure(args))
+        .Image(img) => .Some(img.measure(args))
+        .Text(t) => .Some(t.measure(args))
+    }
+}
