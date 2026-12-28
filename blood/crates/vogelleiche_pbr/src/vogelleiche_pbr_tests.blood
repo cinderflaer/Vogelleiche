@@ -1,0 +1,379 @@
+namespace vogelleiche_pbr
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    vogelleiche_math.abs(a - b) <= eps
+}
+
+priv fn f32_bits(x: f32) -> u32 {
+    x.to_bits()
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    let b0 = bytes[offset].to_u32()
+    let b1 = bytes[offset + 1].to_u32()
+    let b2 = bytes[offset + 2].to_u32()
+    let b3 = bytes[offset + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn has_shader_def(defs: [vogelleiche_shader.ShaderDefVal], name: str) -> bool {
+    for d in defs {
+        if d.name() == name && d.is_truthy() {
+            return true
+        }
+    }
+    false
+}
+
+test "standard material defaults and flags" {
+    let mat = StandardMaterial.default()
+    assert(approx_eq(mat.perceptual_roughness, 0.5, 0.0001))
+    assert(approx_eq(mat.metallic, 0.0, 0.0001))
+    assert(approx_eq(mat.reflectance, 0.5, 0.0001))
+    assert(approx_eq(mat.ior, 1.5, 0.0001))
+    assert(mat.fog_enabled)
+    assert(!mat.unlit)
+    assert(!mat.double_sided)
+    assert(mat.cull_mode == .Some(.Back))
+    assert(mat.alpha_mode == .Opaque)
+
+    let flags = mat.flags()
+    assert(flags.contains(STANDARD_MATERIAL_FLAGS_FOG_ENABLED))
+    assert(!flags.contains(STANDARD_MATERIAL_FLAGS_UNLIT))
+    assert(!flags.contains(STANDARD_MATERIAL_FLAGS_ATTENUATION_ENABLED))
+    assert(flags.alpha_mode_bits() == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_OPAQUE)
+
+    let dummy_handle = vogelleiche_asset.handle.Handle.weak_from_id(vogelleiche_asset.id.AssetId.default_id())
+    let custom = StandardMaterial {
+        base_color_texture: .Some(dummy_handle)
+        normal_map_texture: .Some(dummy_handle)
+        flip_normal_map_y: true
+        double_sided: true
+        unlit: true
+        attenuation_distance: 2.5
+        alpha_mode: .Mask(0.42)
+        ..mat
+    }
+    let cf = custom.flags()
+    assert(cf.contains(STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE))
+    assert(cf.contains(STANDARD_MATERIAL_FLAGS_FLIP_NORMAL_MAP_Y))
+    assert(cf.contains(STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED))
+    assert(cf.contains(STANDARD_MATERIAL_FLAGS_UNLIT))
+    assert(cf.contains(STANDARD_MATERIAL_FLAGS_ATTENUATION_ENABLED))
+    assert(cf.alpha_mode_bits() == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_MASK)
+}
+
+test "standard material std140 uniform packing" {
+    let base = StandardMaterial.from_color(vogelleiche_color.Color.linear_rgba(0.25, 0.5, 0.75, 1.0))
+    let mat = StandardMaterial {
+        emissive: vogelleiche_color.LinearRgba.rgb(2.0, 1.0, 0.5)
+        emissive_exposure_weight: 0.75
+        perceptual_roughness: 0.35
+        metallic: 0.8
+        reflectance: 0.5
+        specular_transmission: 0.6
+        ior: 1.45
+        clearcoat: 0.9
+        anisotropy_strength: 0.4
+        anisotropy_rotation: 0.0
+        alpha_mode: .Mask(0.33)
+        parallax_mapping_method: DEFAULT_RELIEF_MAPPING
+        lightmap_exposure: 1.25
+        ..base
+    }
+    let uni = mat.to_uniform()
+    let bytes = uni.to_gpu_bytes()
+    assert(bytes.len() == STANDARD_MATERIAL_UNIFORM_SIZE)
+    assert(bytes.len() % 16 == 0)
+
+    // Offset 0: base_color.r == 0.25
+    assert(read_u32_le(bytes.view_of(), 0) == f32_bits(0.25))
+    // Offset 16: emissive.r == 2.0, offset 28: emissive_exposure_weight == 0.75
+    assert(read_u32_le(bytes.view_of(), 16) == f32_bits(2.0))
+    assert(read_u32_le(bytes.view_of(), 28) == f32_bits(0.75))
+    // Offset 48..96: identity mat3x3 std140 columns (pad words at 60, 76, 92 are 0)
+    assert(read_u32_le(bytes.view_of(), 48) == f32_bits(1.0))
+    assert(read_u32_le(bytes.view_of(), 60) == 0)
+    assert(read_u32_le(bytes.view_of(), 68) == f32_bits(1.0))
+    assert(read_u32_le(bytes.view_of(), 76) == 0)
+    assert(read_u32_le(bytes.view_of(), 88) == f32_bits(1.0))
+    assert(read_u32_le(bytes.view_of(), 92) == 0)
+    // Offset 108: roughness == 0.35, offset 112: metallic == 0.8
+    assert(read_u32_le(bytes.view_of(), 108) == f32_bits(0.35))
+    assert(read_u32_le(bytes.view_of(), 112) == f32_bits(0.8))
+    // Offset 160: flags, offset 164: alpha_cutoff == 0.33
+    assert(read_u32_le(bytes.view_of(), 160) == uni.flags)
+    assert(read_u32_le(bytes.view_of(), 164) == f32_bits(0.33))
+    // Offset 176: lightmap_exposure == 1.25, offset 180: relief max_steps == 5
+    assert(read_u32_le(bytes.view_of(), 176) == f32_bits(1.25))
+    assert(read_u32_le(bytes.view_of(), 180) == 5)
+}
+
+test "standard material descriptor integration" {
+    let dummy_handle = vogelleiche_asset.handle.Handle.weak_from_id(vogelleiche_asset.id.AssetId.default_id())
+    let base = StandardMaterial.default()
+    let mat = StandardMaterial {
+        normal_map_texture: .Some(dummy_handle)
+        clearcoat: 0.7
+        anisotropy_strength: 0.5
+        specular_transmission: 0.8
+        double_sided: true
+        parallax_mapping_method: .Relief { max_steps: 8 }
+        ..base
+    }
+    let desc = mat.to_material_descriptor("pbr_glass")
+    assert(desc.effective_cull_mode() == .None)
+    assert(desc.reads_view_transmission_texture)
+    assert(desc.render_phase_type(.Forward) == .Transmissive)
+
+    let defs = desc.build_shader_defs(.Forward, [])
+    assert(has_shader_def(defs.view_of(), "STANDARD_MATERIAL_NORMAL_MAP"))
+    assert(has_shader_def(defs.view_of(), "STANDARD_MATERIAL_CLEARCOAT"))
+    assert(has_shader_def(defs.view_of(), "STANDARD_MATERIAL_ANISOTROPY"))
+    assert(has_shader_def(defs.view_of(), "STANDARD_MATERIAL_SPECULAR_TRANSMISSION"))
+    assert(has_shader_def(defs.view_of(), "RELIEF_MAPPING"))
+    assert(has_shader_def(defs.view_of(), "DOUBLE_SIDED"))
+    assert(has_shader_def(defs.view_of(), "VIEW_TRANSMISSION_TEXTURE"))
+}
+
+test "distance fog falloff curves" {
+    // Linear falloff
+    let lin = DistanceFog {
+        color: vogelleiche_color.COLOR_WHITE
+        directional_light_color: vogelleiche_color.COLOR_NONE
+        directional_light_exponent: 8.0
+        falloff: .Linear { start: 10.0, end: 50.0 }
+    }
+    assert(approx_eq(lin.compute_fog_factor(0.0), 0.0, 0.0001))
+    assert(approx_eq(lin.compute_fog_factor(10.0), 0.0, 0.0001))
+    assert(approx_eq(lin.compute_fog_factor(30.0), 0.5, 0.0001))
+    assert(approx_eq(lin.compute_fog_factor(50.0), 1.0, 0.0001))
+    assert(approx_eq(lin.compute_fog_factor(100.0), 1.0, 0.0001))
+
+    // Exponential falloff via Koschmieder visibility (at visibility distance, 1 - 0.05 = 0.95)
+    let exp_fog = DistanceFog {
+        falloff: FogFalloff.from_visibility(100.0)
+        ..DistanceFog.default()
+    }
+    assert(approx_eq(exp_fog.compute_fog_factor(0.0), 0.0, 0.0001))
+    assert(approx_eq(exp_fog.compute_fog_factor(100.0), 0.95, 0.001))
+    assert(exp_fog.compute_fog_factor(20.0) < exp_fog.compute_fog_factor(50.0))
+
+    // ExponentialSquared falloff (slower near camera, hits 0.95 at visibility distance)
+    let exp2_fog = DistanceFog {
+        falloff: FogFalloff.from_visibility_squared(100.0)
+        ..DistanceFog.default()
+    }
+    assert(approx_eq(exp2_fog.compute_fog_factor(0.0), 0.0, 0.0001))
+    assert(approx_eq(exp2_fog.compute_fog_factor(100.0), 0.95, 0.001))
+    assert(exp2_fog.compute_fog_factor(20.0) < exp_fog.compute_fog_factor(20.0))
+
+    // Atmospheric equivalence with Exponential when extinction == inscattering == (D, D, D)
+    let d: f32 = 0.05
+    let exp_eq = DistanceFog {
+        color: vogelleiche_color.Color.linear_rgba(0.6, 0.7, 0.8, 1.0)
+        falloff: .Exponential { density: d }
+        ..DistanceFog.default()
+    }
+    let atmo_eq = DistanceFog {
+        color: vogelleiche_color.Color.linear_rgba(0.6, 0.7, 0.8, 1.0)
+        falloff: .Atmospheric {
+            extinction: vogelleiche_math.Vec3.new(d, d, d)
+            inscattering: vogelleiche_math.Vec3.new(d, d, d)
+        }
+        ..DistanceFog.default()
+    }
+    let sample = vogelleiche_color.LinearRgba.rgb(0.9, 0.2, 0.1)
+    let c1 = exp_eq.apply_fog(sample, 25.0)
+    let c2 = atmo_eq.apply_fog(sample, 25.0)
+    assert(approx_eq(c1.red, c2.red, 0.0001))
+    assert(approx_eq(c1.green, c2.green, 0.0001))
+    assert(approx_eq(c1.blue, c2.blue, 0.0001))
+}
+
+test "mesh pipeline key bitflags and shader defs" {
+    let key = MeshPipelineKey.empty()
+    assert(key.is_empty())
+    key.insert(MESH_PIPELINE_KEY_MSAA)
+    key.insert(MESH_PIPELINE_KEY_HDR)
+    key.insert(MESH_PIPELINE_KEY_TONEMAP)
+    key.insert(MESH_PIPELINE_KEY_DEBAND)
+    key.insert(MESH_PIPELINE_KEY_NORMAL_PREPASS)
+    key.insert(MESH_PIPELINE_KEY_DEPTH_PREPASS)
+    key.insert(MESH_PIPELINE_KEY_MOTION_VECTOR_PREPASS)
+    key.insert(MESH_PIPELINE_KEY_DEFERRED_PREPASS)
+    key.insert(MESH_PIPELINE_KEY_SHADOW_FILTER_GAUSSIAN)
+    key.insert(MESH_PIPELINE_KEY_ATMOSPHERE)
+    key.insert(MESH_PIPELINE_KEY_SCREEN_SPACE_AMBIENT_OCCLUSION)
+    key.insert(MESH_PIPELINE_KEY_CLUSTERED_DECALS)
+    key.insert(MESH_PIPELINE_KEY_MORPH_TARGETS)
+    key.insert(MESH_PIPELINE_KEY_SKINNED)
+
+    let defs = key.to_shader_defs()
+    assert(defs.len() == 14)
+    assert(has_shader_def(defs.view_of(), "MULTISAMPLED"))
+    assert(has_shader_def(defs.view_of(), "HDR"))
+    assert(has_shader_def(defs.view_of(), "TONEMAP_IN_SHADER"))
+    assert(has_shader_def(defs.view_of(), "DEBAND_DITHER"))
+    assert(has_shader_def(defs.view_of(), "NORMAL_PREPASS"))
+    assert(has_shader_def(defs.view_of(), "DEPTH_PREPASS"))
+    assert(has_shader_def(defs.view_of(), "MOTION_VECTOR_PREPASS"))
+    assert(has_shader_def(defs.view_of(), "DEFERRED_PREPASS"))
+    assert(has_shader_def(defs.view_of(), "SHADOW_FILTER_METHOD_GAUSSIAN"))
+    assert(has_shader_def(defs.view_of(), "ATMOSPHERE"))
+    assert(has_shader_def(defs.view_of(), "SCREEN_SPACE_AMBIENT_OCCLUSION"))
+    assert(has_shader_def(defs.view_of(), "CLUSTERED_DECALS_ARE_USABLE"))
+    assert(has_shader_def(defs.view_of(), "MORPH_TARGETS"))
+    assert(has_shader_def(defs.view_of(), "SKINNED"))
+
+    key.remove(MESH_PIPELINE_KEY_SKINNED)
+    assert(!key.contains(MESH_PIPELINE_KEY_SKINNED))
+    assert(key.to_shader_defs().len() == 13)
+}
+
+test "mesh uniform packing and auxiliary components" {
+    let tf = vogelleiche_math.Affine3A.from_translation(vogelleiche_math.Vec3.new(3.0, 4.0, 5.0))
+    let prev = vogelleiche_math.Affine3A.identity()
+    let mu = MeshUniform.from_affine(tf, prev, MESH_FLAGS_SHADOW_RECEIVER, 77)
+    assert((mu.flags & MESH_FLAGS_SHADOW_RECEIVER) != 0)
+    assert((mu.flags & MESH_FLAGS_SIGN_DETERMINANT_MODEL_3X3) != 0)
+    assert(approx_eq(mu.world_from_local[0].w, 3.0, 0.0001))
+    assert(approx_eq(mu.world_from_local[1].w, 4.0, 0.0001))
+    assert(approx_eq(mu.world_from_local[2].w, 5.0, 0.0001))
+
+    let bytes = mu.to_gpu_bytes()
+    assert(bytes.len() == MESH_UNIFORM_SIZE)
+    assert(read_u32_le(bytes.view_of(), 96) == mu.flags)
+    assert(read_u32_le(bytes.view_of(), 100) == 77)
+
+    let wf_cfg = WireframeConfig.default()
+    assert(!wf_cfg.global)
+    let wf_col = WireframeColor.new(vogelleiche_color.COLOR_BLACK)
+    assert(wf_col.color == vogelleiche_color.COLOR_BLACK)
+    let decal = Decal.default()
+    assert(approx_eq(decal.forward.inv_depth_fade_factor(), 0.125, 0.0001))
+
+    let h = vogelleiche_asset.handle.Handle.weak_from_id(vogelleiche_asset.id.AssetId.default_id())
+    let mesh_mat = MeshMaterial3d.new(h)
+    assert(mesh_mat.handle == h)
+    let lm = Lightmap.new(h)
+    assert(!lm.bicubic_sampling)
+    assert(approx_eq(lm.uv_rect.width(), 1.0, 0.0001))
+    assert(approx_eq(lm.uv_rect.height(), 1.0, 0.0001))
+
+    let flipped = StandardMaterial.default()
+    flipped.flip_horizontal()
+    flipped.flip_vertical()
+    let uv = flipped.uv_transform.transform_point2(vogelleiche_math.Vec2.new(0.25, 0.75))
+    assert(approx_eq(uv.x, 0.75, 0.0001))
+    assert(approx_eq(uv.y, 0.25, 0.0001))
+}
+
+test "ssao ssr and transmission settings" {
+    let ssao = ScreenSpaceAmbientOcclusion.default()
+    assert(ssao.quality_level == .High)
+    assert(approx_eq(ssao.constant_object_thickness, 0.25, 0.0001))
+    assert(ScreenSpaceAmbientOcclusionQualityLevel.Low.slice_count() == 1)
+    assert(ScreenSpaceAmbientOcclusionQualityLevel.Medium.slice_count() == 2)
+    assert(ScreenSpaceAmbientOcclusionQualityLevel.High.slice_count() == 3)
+    assert(ScreenSpaceAmbientOcclusionQualityLevel.Ultra.slice_count() == 9)
+    assert(ssao.to_gpu_bytes().len() == 16)
+
+    let ssr = ScreenSpaceReflections.default()
+    assert(ssr.linear_steps == 16)
+    assert(ssr.bisection_steps == 4)
+    assert(ssr.use_secant)
+    let ssr_bytes = ssr.to_gpu_bytes()
+    assert(ssr_bytes.len() == 32)
+    assert(read_u32_le(ssr_bytes.view_of(), 8) == 16)
+    assert(read_u32_le(ssr_bytes.view_of(), 20) == 1)
+
+    let trans = ScreenSpaceTransmission.default()
+    assert(trans.is_enabled())
+    assert(trans.quality.num_taps() == 8)
+    assert(ScreenSpaceTransmissionQuality.Ultra.num_taps() == 32)
+}
+
+test "cook torrance brdf energy conservation and material response" {
+    let n = vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+    let v_up = vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+    let l_up = vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+    let l_back = vogelleiche_math.Vec3.new(0.0, -1.0, 0.0)
+    let white_light = vogelleiche_color.LINEAR_WHITE
+
+    // Fresnel Schlick: at normal incidence (cos=1) returns F0; at grazing (cos=0) approaches 1.0
+    let f0 = vogelleiche_math.Vec3.new(0.04, 0.04, 0.04)
+    let f_normal = fresnel_schlick(1.0, f0)
+    let f_grazing = fresnel_schlick(0.0, f0)
+    assert(approx_eq(f_normal.x, 0.04, 0.0001))
+    assert(approx_eq(f_grazing.x, 1.0, 0.0001))
+
+    // GGX: smoother surface has sharper (higher) peak at N == H
+    let d_smooth = distribution_ggx(1.0, 0.1)
+    let d_rough = distribution_ggx(1.0, 0.8)
+    assert(d_smooth > d_rough)
+
+    // Smith GGX: bounded in [0.0, 1.0]
+    let g_val = geometry_smith_ggx(0.7, 0.8, 0.5)
+    assert(g_val >= 0.0 && g_val <= 1.0)
+
+    // Dielectric vs Metallic direct response
+    let dielectric = StandardMaterial {
+        base_color: vogelleiche_color.Color.linear_rgb(0.8, 0.2, 0.1)
+        metallic: 0.0
+        perceptual_roughness: 0.5
+        ..StandardMaterial.default()
+    }
+    let metal = StandardMaterial {
+        base_color: vogelleiche_color.Color.linear_rgb(0.8, 0.2, 0.1)
+        metallic: 1.0
+        perceptual_roughness: 0.5
+        ..StandardMaterial.default()
+    }
+    let rad_d = evaluate_pbr_direct(dielectric, n, v_up, l_up, white_light)
+    let rad_m = evaluate_pbr_direct(metal, n, v_up, l_up, white_light)
+
+    // Both produce finite positive radiance; red dominates in both
+    assert(rad_d.red > rad_d.green && rad_d.green > rad_d.blue)
+    assert(rad_m.red > rad_m.green && rad_m.green > rad_m.blue)
+
+    // For a pure metal at off-peak angle (no diffuse), radiance drops far more than dielectric
+    let v_side = vogelleiche_math.Vec3.new(0.8, 0.6, 0.0).normalize_or_zero()
+    let l_other = vogelleiche_math.Vec3.new(0.8, 0.6, 0.0).normalize_or_zero()
+    let off_d = evaluate_pbr_direct(dielectric, n, v_side, l_other, white_light)
+    let off_m = evaluate_pbr_direct(metal, n, v_side, l_other, white_light)
+    assert(off_d.red > off_m.red)
+
+    // Energy conservation sanity: a 100% rough white dielectric under unit light has radiance <= 1.0
+    let rough_white = StandardMaterial {
+        base_color: vogelleiche_color.COLOR_WHITE
+        metallic: 0.0
+        perceptual_roughness: 1.0
+        ..StandardMaterial.default()
+    }
+    let rw = evaluate_pbr_direct(rough_white, n, v_up, l_up, white_light)
+    assert(rw.red > 0.0 && rw.red <= 1.0)
+
+    // Back-lit surface receives zero direct light
+    let back = evaluate_pbr_direct(dielectric, n, v_up, l_back, white_light)
+    assert(approx_eq(back.red, 0.0, 0.0001))
+    assert(approx_eq(back.green, 0.0, 0.0001))
+    assert(approx_eq(back.blue, 0.0, 0.0001))
+
+    // Unlit material bypasses lighting
+    let unlit_mat = StandardMaterial { unlit: true, ..dielectric }
+    let unlit_out = evaluate_pbr_direct(unlit_mat, n, v_up, l_back, white_light)
+    assert(approx_eq(unlit_out.red, 0.8, 0.0001))
+}
+
+test "pbr shader manifest count and paths" {
+    assert(PBR_SHADER_COUNT == 84)
+    let paths = pbr_shader_paths()
+    assert(paths.len() == 84)
+    assert(paths[0] == "shaders/atmosphere/aerial_view_lut.wesl")
+    assert(paths[83] == "shaders/volumetric_fog/volumetric_fog.wesl")
+    for p in paths {
+        assert(p.starts_with("shaders/"))
+        assert(p.ends_with(".wesl"))
+    }
+}

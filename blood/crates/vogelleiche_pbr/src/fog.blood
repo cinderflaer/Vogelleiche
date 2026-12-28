@@ -1,0 +1,202 @@
+namespace vogelleiche_pbr
+
+/// Revised Koschmieder 5% contrast threshold for visibility-based fog density helpers.
+pub const REVISED_KOSCHMIEDER_CONTRAST_THRESHOLD: f32 = 0.05
+
+/// Controls how distance fog intensity increases with camera distance.
+@derive(Copy, Eq)
+pub enum FogFalloff {
+    /// Linearly increases fog intensity from `0.0` at `start` to `1.0` at `end`.
+    Linear { start: f32, end: f32 }
+    /// Exponential falloff: `1.0 - exp(-(distance * density))`.
+    Exponential { density: f32 }
+    /// Squared exponential falloff: `1.0 - exp(-(distance * density)^2)`.
+    ExponentialSquared { density: f32 }
+    /// Per-channel atmospheric scattering with separate `extinction` and `inscattering` coefficients.
+    Atmospheric {
+        extinction: vogelleiche_math.Vec3
+        inscattering: vogelleiche_math.Vec3
+    }
+}
+
+/// Computes the Koschmieder extinction coefficient `-ln(contrast_threshold) / visibility`.
+pub fn FogFalloff.koschmieder(visibility: f32, contrast_threshold: f32) -> f32 {
+    -vogelleiche_math.ln(contrast_threshold) / visibility
+}
+
+/// Creates an `Exponential` fog falloff from a target visibility distance using the 5% contrast threshold.
+pub fn FogFalloff.from_visibility(visibility: f32) -> FogFalloff {
+    FogFalloff.from_visibility_contrast(visibility, REVISED_KOSCHMIEDER_CONTRAST_THRESHOLD)
+}
+
+/// Creates an `Exponential` fog falloff from `visibility` and `contrast_threshold` in `(0.0, 1.0]`.
+pub fn FogFalloff.from_visibility_contrast(visibility: f32, contrast_threshold: f32) -> FogFalloff {
+    .Exponential { density: FogFalloff.koschmieder(visibility, contrast_threshold) }
+}
+
+/// Creates an `ExponentialSquared` fog falloff from a target visibility distance using the 5% contrast threshold.
+pub fn FogFalloff.from_visibility_squared(visibility: f32) -> FogFalloff {
+    FogFalloff.from_visibility_contrast_squared(visibility, REVISED_KOSCHMIEDER_CONTRAST_THRESHOLD)
+}
+
+/// Creates an `ExponentialSquared` fog falloff from `visibility` and `contrast_threshold`.
+pub fn FogFalloff.from_visibility_contrast_squared(
+    visibility: f32,
+    contrast_threshold: f32,
+) -> FogFalloff {
+    .ExponentialSquared {
+        density: vogelleiche_math.sqrt(FogFalloff.koschmieder(visibility, contrast_threshold) / visibility)
+    }
+}
+
+/// Creates an `Atmospheric` fog falloff with shared extinction and inscattering color.
+pub fn FogFalloff.from_visibility_color(
+    visibility: f32,
+    extinction_inscattering_color: vogelleiche_color.Color,
+) -> FogFalloff {
+    FogFalloff.from_visibility_contrast_colors(
+        visibility
+        REVISED_KOSCHMIEDER_CONTRAST_THRESHOLD
+        extinction_inscattering_color
+        extinction_inscattering_color
+    )
+}
+
+/// Creates an `Atmospheric` fog falloff with separate extinction and inscattering colors.
+pub fn FogFalloff.from_visibility_colors(
+    visibility: f32,
+    extinction_color: vogelleiche_color.Color,
+    inscattering_color: vogelleiche_color.Color,
+) -> FogFalloff {
+    FogFalloff.from_visibility_contrast_colors(
+        visibility
+        REVISED_KOSCHMIEDER_CONTRAST_THRESHOLD
+        extinction_color
+        inscattering_color
+    )
+}
+
+/// Creates an `Atmospheric` fog falloff from visibility, contrast threshold, and separate colors.
+pub fn FogFalloff.from_visibility_contrast_colors(
+    visibility: f32,
+    contrast_threshold: f32,
+    extinction_color: vogelleiche_color.Color,
+    inscattering_color: vogelleiche_color.Color,
+) -> FogFalloff {
+    let e = std.f32.E
+    let ext = extinction_color.to_linear()
+    let insc = inscattering_color.to_linear()
+    let beta = FogFalloff.koschmieder(visibility, contrast_threshold)
+    let ext_scale = beta * vogelleiche_math.powf(ext.alpha, e)
+    let insc_scale = beta * vogelleiche_math.powf(insc.alpha, e)
+    .Atmospheric {
+        extinction: vogelleiche_math.Vec3.new(
+            vogelleiche_math.powf(1.0 - ext.red, e) * ext_scale
+            vogelleiche_math.powf(1.0 - ext.green, e) * ext_scale
+            vogelleiche_math.powf(1.0 - ext.blue, e) * ext_scale
+        )
+        inscattering: vogelleiche_math.Vec3.new(
+            vogelleiche_math.powf(insc.red, e) * insc_scale
+            vogelleiche_math.powf(insc.green, e) * insc_scale
+            vogelleiche_math.powf(insc.blue, e) * insc_scale
+        )
+    }
+}
+
+/// Distance fog settings attached to a 3D camera.
+@derive(Eq)
+pub struct DistanceFog {
+    pub color: vogelleiche_color.Color
+    pub directional_light_color: vogelleiche_color.Color
+    pub directional_light_exponent: f32
+    pub falloff: FogFalloff
+}
+
+/// Returns the default `DistanceFog` (white linear fog from `0.0` to `100.0`, no directional glow).
+pub fn DistanceFog.default() -> DistanceFog {
+    DistanceFog {
+        color: vogelleiche_color.COLOR_WHITE
+        directional_light_color: vogelleiche_color.COLOR_NONE
+        directional_light_exponent: 8.0
+        falloff: .Linear { start: 0.0, end: 100.0 }
+    }
+}
+
+/// Evaluates the scalar fog blend factor in `[0.0, 1.0]` at world-space `distance`.
+///
+/// The result is modulated by `fog.color`'s alpha channel. For `Atmospheric` falloff,
+/// returns the mean RGB extinction factor modulated by `fog.color`'s alpha.
+pub fn DistanceFog.compute_fog_factor(fog: DistanceFog, distance: f32) -> f32 {
+    let d = if distance < 0.0 { 0.0 } else { distance }
+    let alpha = std.f32.clamp(fog.color.to_linear().alpha, 0.0, 1.0)
+    let raw = match fog.falloff {
+        .Linear { start, end } => {
+            let span = end - start
+            if span <= 0.0 {
+                if d >= end { 1.0 } else { 0.0 }
+            } else {
+                1.0 - std.f32.clamp((end - d) / span, 0.0, 1.0)
+            }
+        }
+        .Exponential { density } => {
+            if density <= 0.0 {
+                0.0
+            } else {
+                1.0 - (1.0 / vogelleiche_math.exp(d * density))
+            }
+        }
+        .ExponentialSquared { density } => {
+            if density <= 0.0 {
+                0.0
+            } else {
+                let x = d * density
+                1.0 - (1.0 / vogelleiche_math.exp(x * x))
+            }
+        }
+        .Atmospheric { extinction, inscattering: _ } => {
+            let er = 1.0 - (1.0 / vogelleiche_math.exp(d * std.f32.max(extinction.x, 0.0)))
+            let eg = 1.0 - (1.0 / vogelleiche_math.exp(d * std.f32.max(extinction.y, 0.0)))
+            let eb = 1.0 - (1.0 / vogelleiche_math.exp(d * std.f32.max(extinction.z, 0.0)))
+            (er + eg + eb) / 3.0
+        }
+    }
+    std.f32.clamp(raw * alpha, 0.0, 1.0)
+}
+
+/// Applies `fog` to `input_color` at camera `distance`, supporting full per-channel
+/// extinction and inscattering for `FogFalloff.Atmospheric`.
+pub fn DistanceFog.apply_fog(
+    fog: DistanceFog,
+    input_color: vogelleiche_color.LinearRgba,
+    distance: f32,
+) -> vogelleiche_color.LinearRgba {
+    let d = if distance < 0.0 { 0.0 } else { distance }
+    let fc = fog.color.to_linear()
+    let alpha = std.f32.clamp(fc.alpha, 0.0, 1.0)
+    match fog.falloff {
+        .Atmospheric { extinction, inscattering } => {
+            let ext_r = (1.0 - (1.0 / vogelleiche_math.exp(d * std.f32.max(extinction.x, 0.0)))) * alpha
+            let ext_g = (1.0 - (1.0 / vogelleiche_math.exp(d * std.f32.max(extinction.y, 0.0)))) * alpha
+            let ext_b = (1.0 - (1.0 / vogelleiche_math.exp(d * std.f32.max(extinction.z, 0.0)))) * alpha
+            let ins_r = (1.0 - (1.0 / vogelleiche_math.exp(d * std.f32.max(inscattering.x, 0.0)))) * alpha
+            let ins_g = (1.0 - (1.0 / vogelleiche_math.exp(d * std.f32.max(inscattering.y, 0.0)))) * alpha
+            let ins_b = (1.0 - (1.0 / vogelleiche_math.exp(d * std.f32.max(inscattering.z, 0.0)))) * alpha
+            vogelleiche_color.LinearRgba.new(
+                input_color.red * (1.0 - ext_r) + fc.red * ins_r
+                input_color.green * (1.0 - ext_g) + fc.green * ins_g
+                input_color.blue * (1.0 - ext_b) + fc.blue * ins_b
+                input_color.alpha
+            )
+        }
+        _ => {
+            let t = fog.compute_fog_factor(d)
+            let inv = 1.0 - t
+            vogelleiche_color.LinearRgba.new(
+                input_color.red * inv + fc.red * t
+                input_color.green * inv + fc.green * t
+                input_color.blue * inv + fc.blue * t
+                input_color.alpha
+            )
+        }
+    }
+}
