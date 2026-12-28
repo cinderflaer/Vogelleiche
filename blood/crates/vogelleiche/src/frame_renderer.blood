@@ -1,0 +1,558 @@
+namespace vogelleiche
+
+/// Pure-Blood 2D/3D/UI software framebuffer renderer backed by `vogelleiche_image.Image`
+/// (`Rgba8UnormSrgb`) and a `Vec<f32>` depth buffer (zero `std.Unsafe`, zero FFI).
+pub struct FrameRenderer {
+    pub width: u32
+    pub height: u32
+    pub image: vogelleiche_image.Image
+    pub depth: Vec<f32>
+    pub draw_calls: u64
+    pub triangles_drawn: u64
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn clamp_u8_f32(v: f32) -> u8 {
+    let c = clamp_f32(v, 0.0, 1.0)
+    (c * 255.0 + 0.5).to_u8()
+}
+
+priv fn blend_rgba8_at(mut buf: Vec<u8>, offset: u64, sr: u8, sg: u8, sb: u8, sa: u8) {
+    if sa == 0 {
+        return
+    }
+    if sa == 255 {
+        buf[offset] = sr
+        buf[offset + 1] = sg
+        buf[offset + 2] = sb
+        buf[offset + 3] = 255
+        return
+    }
+    let alpha = sa.to_u32()
+    let inv = 255 - alpha
+    let dr = buf[offset].to_u32()
+    let dg = buf[offset + 1].to_u32()
+    let db = buf[offset + 2].to_u32()
+    let da = buf[offset + 3].to_u32()
+    buf[offset] = ((sr.to_u32() * alpha + dr * inv + 127) / 255).to_u8()
+    buf[offset + 1] = ((sg.to_u32() * alpha + dg * inv + 127) / 255).to_u8()
+    buf[offset + 2] = ((sb.to_u32() * alpha + db * inv + 127) / 255).to_u8()
+    let out_a = alpha + (da * inv + 127) / 255
+    buf[offset + 3] = if out_a > 255 { 255 } else { out_a.to_u8() }
+}
+
+/// Creates a new `FrameRenderer` with an RGBA8 sRGB framebuffer of `width x height` pixels.
+pub fn FrameRenderer.new(width: u32, height: u32) -> FrameRenderer {
+    let w = if width == 0 { 1 } else { width }
+    let h = if height == 0 { 1 } else { height }
+    let pixel_count = w.to_u64() * h.to_u64()
+    let bg: Vec<u8> = [0, 0, 0, 255]
+    let img = vogelleiche_image.Image.new_fill(
+        vogelleiche_image.Extent3d.new_2d(w, h),
+        .D2,
+        bg.view_of(),
+        .Rgba8UnormSrgb,
+    )
+    let depth = Vec.filled<f32>(pixel_count, 1.0)
+    FrameRenderer {
+        width: w
+        height: h
+        image: move img
+        depth: move depth
+        draw_calls: 0
+        triangles_drawn: 0
+    }
+}
+
+/// Clears the RGBA8 framebuffer to `color`, resets the depth buffer to `1.0`,
+/// and resets per-frame draw statistics.
+pub fn FrameRenderer.clear(mut r: FrameRenderer, color: vogelleiche_color.Color) {
+    let rgba = color.to_srgba().to_u8_array()
+    let pixel_count = r.width.to_u64() * r.height.to_u64()
+    let .Some(buf) = std.mem.replace(mut r.image.data, .None) else {
+        return
+    }
+    for i in 0..pixel_count {
+        let off = i * 4
+        buf[off] = rgba[0]
+        buf[off + 1] = rgba[1]
+        buf[off + 2] = rgba[2]
+        buf[off + 3] = rgba[3]
+        r.depth[i] = 1.0
+    }
+    r.image.data = .Some(move buf)
+    r.draw_calls = 0
+    r.triangles_drawn = 0
+}
+
+/// Alpha-blends a single pixel at `(x, y)`, ignoring out-of-bounds coordinates.
+pub fn FrameRenderer.put_pixel(mut r: FrameRenderer, x: i32, y: i32, color: vogelleiche_color.Color) {
+    if x < 0 || y < 0 || x >= r.width.to_i32() || y >= r.height.to_i32() {
+        return
+    }
+    let rgba = color.to_srgba().to_u8_array()
+    let .Some(buf) = std.mem.replace(mut r.image.data, .None) else {
+        return
+    }
+    let off = (y.to_u64() * r.width.to_u64() + x.to_u64()) * 4
+    blend_rgba8_at(mut buf, off, rgba[0], rgba[1], rgba[2], rgba[3])
+    r.image.data = .Some(move buf)
+}
+
+/// Fills an axis-aligned rectangle `(x, y, w, h)` with alpha blending and bounds clipping.
+pub fn FrameRenderer.fill_rect(
+    mut r: FrameRenderer,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: vogelleiche_color.Color,
+) {
+    if w <= 0 || h <= 0 {
+        return
+    }
+    let rw = r.width.to_i32()
+    let rh = r.height.to_i32()
+    let x0 = if x < 0 { 0 } else { x }
+    let y0 = if y < 0 { 0 } else { y }
+    let x1 = if x + w > rw { rw } else { x + w }
+    let y1 = if y + h > rh { rh } else { y + h }
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let rgba = color.to_srgba().to_u8_array()
+    let .Some(buf) = std.mem.replace(mut r.image.data, .None) else {
+        return
+    }
+    let stride = r.width.to_u64()
+    let py = y0
+    while py < y1 {
+        let row_base = py.to_u64() * stride
+        let px = x0
+        while px < x1 {
+            let off = (row_base + px.to_u64()) * 4
+            blend_rgba8_at(mut buf, off, rgba[0], rgba[1], rgba[2], rgba[3])
+            px += 1
+        }
+        py += 1
+    }
+    r.image.data = .Some(move buf)
+    r.draw_calls += 1
+}
+
+/// Draws the border outline of rectangle `(x, y, w, h)` with stroke width `thickness`.
+pub fn FrameRenderer.stroke_rect(
+    mut r: FrameRenderer,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    thickness: i32,
+    color: vogelleiche_color.Color,
+) {
+    if w <= 0 || h <= 0 || thickness <= 0 {
+        return
+    }
+    let t = if thickness * 2 >= w || thickness * 2 >= h {
+        r.fill_rect(x, y, w, h, color)
+        return
+    } else {
+        thickness
+    }
+    // Top, bottom, left, right strips without double-blending corners.
+    r.fill_rect(x, y, w, t, color)
+    r.fill_rect(x, y + h - t, w, t, color)
+    r.fill_rect(x, y + t, t, h - t * 2, color)
+    r.fill_rect(x + w - t, y + t, t, h - t * 2, color)
+}
+
+/// Draws a 1px line from `(x0, y0)` to `(x1, y1)` using Bresenham's algorithm.
+pub fn FrameRenderer.draw_line(
+    mut r: FrameRenderer,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color: vogelleiche_color.Color,
+) {
+    let rw = r.width.to_i32()
+    let rh = r.height.to_i32()
+    let stride = r.width.to_u64()
+    let rgba = color.to_srgba().to_u8_array()
+    let .Some(buf) = std.mem.replace(mut r.image.data, .None) else {
+        return
+    }
+
+    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+    let dy = if y1 >= y0 { -(y1 - y0) } else { -(y0 - y1) }
+    let sx: i32 = if x0 < x1 { 1 } else { -1 }
+    let sy: i32 = if y0 < y1 { 1 } else { -1 }
+    let err = dx + dy
+    let cx = x0
+    let cy = y0
+
+    while true {
+        if cx >= 0 && cy >= 0 && cx < rw && cy < rh {
+            let off = (cy.to_u64() * stride + cx.to_u64()) * 4
+            blend_rgba8_at(mut buf, off, rgba[0], rgba[1], rgba[2], rgba[3])
+        }
+        if cx == x1 && cy == y1 {
+            break
+        }
+        let e2 = err * 2
+        if e2 >= dy {
+            if cx == x1 {
+                break
+            }
+            err += dy
+            cx += sx
+        }
+        if e2 <= dx {
+            if cy == y1 {
+                break
+            }
+            err += dx
+            cy += sy
+        }
+    }
+
+    r.image.data = .Some(move buf)
+    r.draw_calls += 1
+}
+
+/// Draws a filled circle centered at `(cx, cy)` with pixel `radius`.
+pub fn FrameRenderer.draw_circle(
+    mut r: FrameRenderer,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    color: vogelleiche_color.Color,
+) {
+    if radius <= 0 {
+        return
+    }
+    let rw = r.width.to_i32()
+    let rh = r.height.to_i32()
+    let x0 = if cx - radius < 0 { 0 } else { cx - radius }
+    let y0 = if cy - radius < 0 { 0 } else { cy - radius }
+    let x1 = if cx + radius >= rw { rw - 1 } else { cx + radius }
+    let y1 = if cy + radius >= rh { rh - 1 } else { cy + radius }
+    if x0 > x1 || y0 > y1 {
+        return
+    }
+    let r2 = radius.to_i64() * radius.to_i64()
+    let stride = r.width.to_u64()
+    let rgba = color.to_srgba().to_u8_array()
+    let .Some(buf) = std.mem.replace(mut r.image.data, .None) else {
+        return
+    }
+
+    let py = y0
+    while py <= y1 {
+        let dy = (py - cy).to_i64()
+        let dy2 = dy * dy
+        let row_base = py.to_u64() * stride
+        let px = x0
+        while px <= x1 {
+            let dx = (px - cx).to_i64()
+            if dx * dx + dy2 <= r2 {
+                let off = (row_base + px.to_u64()) * 4
+                blend_rgba8_at(mut buf, off, rgba[0], rgba[1], rgba[2], rgba[3])
+            }
+            px += 1
+        }
+        py += 1
+    }
+
+    r.image.data = .Some(move buf)
+    r.draw_calls += 1
+}
+
+/// Draws a 2D gizmo line segment between `a` and `b` in pixel coordinates.
+pub fn FrameRenderer.draw_gizmo_segment(
+    mut r: FrameRenderer,
+    a: vogelleiche_math.Vec2,
+    b: vogelleiche_math.Vec2,
+    color: vogelleiche_color.Color,
+) {
+    r.draw_line(
+        (a.x + 0.5).to_i32(),
+        (a.y + 0.5).to_i32(),
+        (b.x + 0.5).to_i32(),
+        (b.y + 0.5).to_i32(),
+        color,
+    )
+}
+
+/// Renders every laid-out node in `tree` into the framebuffer using `bg_colors`
+/// (falling back to a translucent slate fill when `bg_colors` has fewer entries).
+pub fn FrameRenderer.draw_ui_layout(
+    mut r: FrameRenderer,
+    tree: vogelleiche_ui.LayoutTree,
+    bg_colors: [vogelleiche_color.Color],
+) {
+    let fallback = vogelleiche_color.Color.srgba(0.18, 0.22, 0.28, 0.85)
+    let border_col = vogelleiche_color.Color.srgba(0.75, 0.82, 0.92, 0.9)
+    for i in 0..tree.computed.len() {
+        let node = tree.computed[i]
+        if node.is_empty() {
+            continue
+        }
+        let col = if i < bg_colors.len() { bg_colors[i] } else { fallback }
+        let x = node.position.x.to_i32()
+        let y = node.position.y.to_i32()
+        let w = (node.size.x + 0.5).to_i32()
+        let h = (node.size.y + 0.5).to_i32()
+        r.fill_rect(x, y, w, h, col)
+        let bw = node.border.left.to_i32()
+        if bw > 0 {
+            r.stroke_rect(x, y, w, h, bw, border_col)
+        }
+    }
+}
+
+priv fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+/// Projects and rasterizes a 3D `vogelleiche_mesh.Mesh` using `mvp_mat4`, backface culling,
+/// Lambertian diffuse lighting from `light_dir`, and depth-buffer testing.
+pub fn FrameRenderer.draw_mesh_3d(
+    mut r: FrameRenderer,
+    mesh: vogelleiche_mesh.Mesh,
+    mvp_mat4: vogelleiche_math.Mat4,
+    light_dir: vogelleiche_math.Vec3,
+    base_color: vogelleiche_color.Color,
+) {
+    let .Some(pos_attr) = mesh.attribute(vogelleiche_mesh.ATTRIBUTE_POSITION.id) else {
+        return
+    }
+    let positions: Vec<vogelleiche_math.Vec3> = match pos_attr {
+        .Float32x3(pts) => {
+            let out: Vec<vogelleiche_math.Vec3> = Vec.with_capacity(pts.len())
+            for p in pts {
+                out.push(p)
+            }
+            out
+        }
+        _ => return
+    }
+    if positions.len() < 3 {
+        return
+    }
+
+    let normals: Vec<vogelleiche_math.Vec3> = match mesh.attribute(vogelleiche_mesh.ATTRIBUTE_NORMAL.id) {
+        .Some(norm_attr) => match norm_attr {
+            .Float32x3(ns) => {
+                let out: Vec<vogelleiche_math.Vec3> = Vec.with_capacity(ns.len())
+                for n in ns {
+                    out.push(n)
+                }
+                out
+            }
+            _ => []
+        }
+        .None => []
+    }
+
+    let indices: Vec<u32> = match mesh.indices() {
+        .Some(idx) => idx.iter_u32()
+        .None => {
+            let seq: Vec<u32> = Vec.with_capacity(positions.len())
+            for i in 0..positions.len() {
+                seq.push(i.to_u32())
+            }
+            seq
+        }
+    }
+
+    let tri_count = indices.len() / 3
+    if tri_count == 0 {
+        return
+    }
+
+    let l_len = light_dir.length()
+    let l_dir = if l_len > 1.0e-6 {
+        light_dir.div_scalar(l_len)
+    } else {
+        vogelleiche_math.Vec3.new(0.4, 0.8, 0.5).normalize()
+    }
+    let base_srgb = base_color.to_srgba()
+    let wf = r.width.to_f32()
+    let hf = r.height.to_f32()
+    let rw = r.width.to_i32()
+    let rh = r.height.to_i32()
+    let stride = r.width.to_u64()
+
+    let .Some(buf) = std.mem.replace(mut r.image.data, .None) else {
+        return
+    }
+
+    let drawn: u64 = 0
+    for t in 0..tri_count {
+        let i0 = indices[t * 3].to_u64()
+        let i1 = indices[t * 3 + 1].to_u64()
+        let i2 = indices[t * 3 + 2].to_u64()
+        if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
+            continue
+        }
+        let p0 = positions[i0]
+        let p1 = positions[i1]
+        let p2 = positions[i2]
+
+        let c0 = mvp_mat4.mul_vec4(p0.extend(1.0))
+        let c1 = mvp_mat4.mul_vec4(p1.extend(1.0))
+        let c2 = mvp_mat4.mul_vec4(p2.extend(1.0))
+        if c0.w <= 0.0001 || c1.w <= 0.0001 || c2.w <= 0.0001 {
+            continue
+        }
+
+        let ndc0 = c0.truncate().div_scalar(c0.w)
+        let ndc1 = c1.truncate().div_scalar(c1.w)
+        let ndc2 = c2.truncate().div_scalar(c2.w)
+
+        // Backface cull in NDC space (CCW front-facing triangles have positive area).
+        let ndc_area = (ndc1.x - ndc0.x) * (ndc2.y - ndc0.y) - (ndc1.y - ndc0.y) * (ndc2.x - ndc0.x)
+        if ndc_area <= 0.0 {
+            continue
+        }
+
+        let sx0 = (ndc0.x * 0.5 + 0.5) * wf
+        let sy0 = (1.0 - (ndc0.y * 0.5 + 0.5)) * hf
+        let sx1 = (ndc1.x * 0.5 + 0.5) * wf
+        let sy1 = (1.0 - (ndc1.y * 0.5 + 0.5)) * hf
+        let sx2 = (ndc2.x * 0.5 + 0.5) * wf
+        let sy2 = (1.0 - (ndc2.y * 0.5 + 0.5)) * hf
+
+        let area = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2)
+        if area.abs() < 1.0e-5 {
+            continue
+        }
+
+        // Compute face normal and Lambertian shading intensity.
+        let face_n = if i0 < normals.len() && i1 < normals.len() && i2 < normals.len() {
+            let sum = normals[i0].add(normals[i1]).add(normals[i2])
+            if sum.length() > 1.0e-6 { sum.normalize() } else { vogelleiche_math.Vec3.y_axis() }
+        } else {
+            let cross = p1.sub(p0).cross(p2.sub(p0))
+            if cross.length() > 1.0e-6 { cross.normalize() } else { vogelleiche_math.Vec3.y_axis() }
+        }
+        let ndotl = vogelleiche_math.max_f32(0.0, face_n.dot(l_dir))
+        let shade = clamp_f32(0.22 + 0.78 * ndotl, 0.0, 1.0)
+        let cr = clamp_u8_f32(base_srgb.red * shade)
+        let cg = clamp_u8_f32(base_srgb.green * shade)
+        let cb = clamp_u8_f32(base_srgb.blue * shade)
+        let ca = clamp_u8_f32(base_srgb.alpha)
+
+        let min_xf = vogelleiche_math.min_f32(sx0, vogelleiche_math.min_f32(sx1, sx2))
+        let max_xf = vogelleiche_math.max_f32(sx0, vogelleiche_math.max_f32(sx1, sx2))
+        let min_yf = vogelleiche_math.min_f32(sy0, vogelleiche_math.min_f32(sy1, sy2))
+        let max_yf = vogelleiche_math.max_f32(sy0, vogelleiche_math.max_f32(sy1, sy2))
+
+        let min_x = if min_xf.to_i32() < 0 { 0 } else { min_xf.to_i32() }
+        let max_x = if max_xf.to_i32() >= rw { rw - 1 } else { max_xf.to_i32() }
+        let min_y = if min_yf.to_i32() < 0 { 0 } else { min_yf.to_i32() }
+        let max_y = if max_yf.to_i32() >= rh { rh - 1 } else { max_yf.to_i32() }
+        if min_x > max_x || min_y > max_y {
+            continue
+        }
+
+        let inv_area = 1.0 / area
+        let py = min_y
+        while py <= max_y {
+            let fy = py.to_f32() + 0.5
+            let row_base = py.to_u64() * stride
+            let px = min_x
+            while px <= max_x {
+                let fx = px.to_f32() + 0.5
+                let w0 = edge_fn(sx1, sy1, sx2, sy2, fx, fy) * inv_area
+                let w1 = edge_fn(sx2, sy2, sx0, sy0, fx, fy) * inv_area
+                let w2 = edge_fn(sx0, sy0, sx1, sy1, fx, fy) * inv_area
+                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                    let z = w0 * ndc0.z + w1 * ndc1.z + w2 * ndc2.z
+                    let pidx = row_base + px.to_u64()
+                    if z >= 0.0 && z <= 1.0 && z < r.depth[pidx] {
+                        r.depth[pidx] = z
+                        let off = pidx * 4
+                        blend_rgba8_at(mut buf, off, cr, cg, cb, ca)
+                    }
+                }
+                px += 1
+            }
+            py += 1
+        }
+        drawn += 1
+    }
+
+    r.image.data = .Some(move buf)
+    r.draw_calls += 1
+    r.triangles_drawn += drawn
+}
+
+/// Encodes the current framebuffer to uncompressed 32-bit BGRA BMP bytes via `vogelleiche_image`.
+pub fn FrameRenderer.to_bmp_bytes(r: FrameRenderer) -> Vec<u8> fails { vogelleiche_image.CodecError } {
+    vogelleiche_image.encode_bmp(r.image)?
+}
+
+/// Encodes the current framebuffer to binary PPM (`P6`) bytes via `vogelleiche_image`.
+pub fn FrameRenderer.to_ppm_bytes(r: FrameRenderer) -> Vec<u8> fails { vogelleiche_image.CodecError } {
+    vogelleiche_image.encode_ppm(r.image)?
+}
+
+/// Renders a compact luminance-mapped ASCII preview of the framebuffer at `cols x rows`.
+pub fn FrameRenderer.to_ascii_preview(r: FrameRenderer, cols: u64, rows: u64) -> str {
+    if cols == 0 || rows == 0 {
+        return ""
+    }
+    let .Some(buf) = r.image.data else {
+        return ""
+    }
+    let ramp = " .:-=+*#%@"
+    let ramp_len = ramp.len()
+    let w64 = r.width.to_u64()
+    let h64 = r.height.to_u64()
+    let out = ""
+    for row in 0..rows {
+        let y0 = (row * h64) / rows
+        let y1 = ((row + 1) * h64) / rows
+        let ye = if y1 > y0 { y1 } else { y0 + 1 }
+        for col in 0..cols {
+            let x0 = (col * w64) / cols
+            let x1 = ((col + 1) * w64) / cols
+            let xe = if x1 > x0 { x1 } else { x0 + 1 }
+            let sum_luma: f32 = 0.0
+            let samples: u64 = 0
+            let py = y0
+            while py < ye && py < h64 {
+                let px = x0
+                while px < xe && px < w64 {
+                    let off = (py * w64 + px) * 4
+                    let rf = buf[off].to_f32() / 255.0
+                    let gf = buf[off + 1].to_f32() / 255.0
+                    let bf = buf[off + 2].to_f32() / 255.0
+                    sum_luma += 0.2126 * rf + 0.7152 * gf + 0.0722 * bf
+                    samples += 1
+                    px += 1
+                }
+                py += 1
+            }
+            let avg = if samples > 0 { sum_luma / samples.to_f32() } else { 0.0 }
+            let idx = clamp_f32(avg * (ramp_len - 1).to_f32() + 0.5, 0.0, (ramp_len - 1).to_f32()).to_u64()
+            let ch = ramp[idx..(idx + 1)]
+            out.push(ch)
+        }
+        if row + 1 < rows {
+            out.push("\n")
+        }
+    }
+    out
+}

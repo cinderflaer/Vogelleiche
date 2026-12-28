@@ -1,0 +1,200 @@
+namespace pbr_3d_scene
+
+/// Summary of the Pure-Blood 3D PBR + Solari + glTF + software-rasterized scene run.
+pub struct PbrSceneReport {
+    pub mesh_count: u64
+    pub triangles_drawn: u64
+    pub cluster_count: u64
+    pub render_passes_executed: u64
+    pub bloom_mip_count: u32
+    pub fxaa_active: bool
+    pub tonemapped_luma: f32
+    pub fog_factor: f32
+    pub solari_reservoir_valid: bool
+    pub glb_roundtrip_bytes: u64
+    pub bmp_bytes: u64
+    pub ascii_frame: str
+}
+
+priv fn pass_noop(
+    mut _ctx: vogelleiche_render.RenderGraphContext,
+    mut _world: vogelleiche_ecs.world.World,
+) {}
+
+/// Builds and renders a full 3D PBR scene in Pure Blood using procedural meshes,
+/// `StandardMaterial`, `DistanceFog`, clustered lights, `PerspectiveProjection`,
+/// `RenderGraph`, `Bloom`, `Fxaa`, `Tonemapping`, Solari ReSTIR, GLB round-trip,
+/// and z-buffered Lambertian software rendering via `vogelleiche.FrameRenderer`.
+pub fn run_pbr_3d_scene() -> PbrSceneReport {
+    let game = vogelleiche.Game.new("PBR 3D Scene")
+        .with_resolution(128, 72)
+        .with_preset(.Default3d)
+        .with_clear_color(vogelleiche_color.Color.srgb(0.03, 0.04, 0.08))
+
+    let _ = game.transition_state("SceneReady")
+
+    // Procedural 3D meshes + PBR materials.
+    let cuboid_mesh = vogelleiche_mesh.mesh_cuboid(vogelleiche_shape.Cuboid.new(1.5, 1.5, 1.5))
+    let sphere_mesh = vogelleiche_mesh.mesh_sphere(
+        vogelleiche_shape.Sphere.new(0.85),
+        .Uv { sectors: 16, stacks: 12 },
+    )
+
+    let terracotta = vogelleiche_pbr.StandardMaterial.from_color(
+        vogelleiche_color.Color.srgb(0.90, 0.42, 0.22),
+    )
+    let cobalt = vogelleiche_pbr.StandardMaterial.from_color(
+        vogelleiche_color.Color.srgb(0.25, 0.62, 0.96),
+    )
+
+    let _cube_idx = game.spawn_mesh_actor(
+        "terracotta_cube",
+        move cuboid_mesh,
+        vogelleiche_transform.Transform.from_xyz(-1.1, 0.0, 0.0)
+            .with_rotation(vogelleiche_math.Quat.from_rotation_y(0.55)),
+        move terracotta,
+    )
+    let _sphere_idx = game.spawn_mesh_actor(
+        "cobalt_sphere",
+        move sphere_mesh,
+        vogelleiche_transform.Transform.from_xyz(1.25, 0.15, -0.4),
+        move cobalt,
+    )
+
+    // Lighting, distance fog, and clustered light assignment.
+    let sun = vogelleiche_light.DirectionalLight.default()
+    let _sun_illuminance = sun.illuminance
+    let lamp = vogelleiche_light.PointLight.default()
+    let lamp_entity = game.engine.app.main.world.spawn_empty()
+
+    let persp = vogelleiche_camera.PerspectiveProjection.default()
+    persp.aspect_ratio = 128.0 / 72.0
+    let cam_xform = vogelleiche_transform.GlobalTransform.from_translation(
+        vogelleiche_math.Vec3.new(0.0, 1.6, 5.2),
+    )
+    let clustered_lights: Vec<vogelleiche_light.ClusteredLight> = [
+        vogelleiche_light.ClusteredLight.point(
+            lamp_entity,
+            vogelleiche_math.Vec3.new(1.5, 2.0, 1.0),
+            lamp.range,
+        ),
+    ]
+    let grid = vogelleiche_light.ClusteredLightsGrid.assign_lights_to_clusters(
+        vogelleiche_light.ClusterConfig.default(),
+        vogelleiche_math.UVec2.new(128, 72),
+        cam_xform,
+        .Perspective(persp),
+        vogelleiche_camera.RenderLayers.layer(0),
+        clustered_lights.view_of(),
+        .None,
+    )
+
+    let fog = vogelleiche_pbr.DistanceFog.default()
+    let fog_factor = fog.compute_fog_factor(12.0)
+
+    // RenderGraph + post-process stack (Bloom, FXAA, Tonemapping).
+    let graph = vogelleiche_render.RenderGraph.new()
+    let passes_executed: u64 = match try {
+        graph.add_node(vogelleiche_render.RenderGraphNode.new("pbr_main", pass_noop))?
+        graph.add_node(vogelleiche_render.RenderGraphNode.new("bloom", pass_noop))?
+        graph.add_node(vogelleiche_render.RenderGraphNode.new("tonemap", pass_noop))?
+        graph.add_node(vogelleiche_render.RenderGraphNode.new("fxaa", pass_noop))?
+        graph.add_node_edge("pbr_main", "bloom")?
+        graph.add_node_edge("bloom", "tonemap")?
+        graph.add_node_edge("tonemap", "fxaa")?
+        let order = graph.run(mut game.engine.app.main.world)?
+        order.len()
+    } {
+        .Ok(n) => n
+        .Err(_) => 0
+    }
+
+    let bloom = vogelleiche_post_process.Bloom.natural()
+    let bloom_mips = bloom.mip_chain_count(128, 72)
+    let fxaa = vogelleiche_anti_alias.Fxaa.default()
+    let tm = vogelleiche_core_pipeline.Tonemapping.default()
+    let hdr_sample = vogelleiche_math.Vec3.new(2.2, 1.4, 0.8)
+    let ldr_sample = tm.apply_cpu(hdr_sample)
+    let luma = vogelleiche_core_pipeline.tonemapping_luminance(ldr_sample)
+
+    // Solari ReSTIR reservoir sample.
+    let rng = vogelleiche_solari.SolariRng.from_seed(2026)
+    let rb = vogelleiche_solari.ReservoirBuilder.new()
+    let _picked = rb.update(
+        vogelleiche_math.Vec3.new(1.5, 2.0, 1.0),
+        vogelleiche_math.Vec2.new(0.0, -1.0),
+        vogelleiche_math.Vec3.new(8.0, 7.5, 6.5),
+        1,
+        3,
+        3.2,
+        0.5,
+        rng.next_f32(),
+    )
+    let reservoir = rb.finalize()
+
+    // glTF/GLB binary container round-trip.
+    let gltf_json = r#"{"asset":{"version":"2.0","generator":"vogelleiche"},"scenes":[{"nodes":[0]}],"nodes":[{"name":"terracotta_cube"}]}"#
+    let bin_payload: Vec<u8> = [0, 0, 128, 63, 0, 0, 0, 0, 0, 0, 0, 0]
+    let glb_bytes = vogelleiche_gltf.encode_glb(gltf_json, bin_payload.view_of())
+    let glb_ok_len: u64 = match try vogelleiche_gltf.parse_glb(glb_bytes.view_of()) {
+        .Ok(parsed) => if parsed.json.contains("vogelleiche") { glb_bytes.len() } else { 0 }
+        .Err(_) => 0
+    }
+
+    // Real 3D z-buffered shaded software render via FrameRenderer.
+    let proj = vogelleiche_math.Mat4.perspective_rh(
+        persp.fov,
+        persp.aspect_ratio,
+        persp.near,
+        persp.far,
+    )
+    let view = vogelleiche_math.Mat4.look_at_rh(
+        vogelleiche_math.Vec3.new(0.0, 1.6, 5.2),
+        vogelleiche_math.Vec3.zero(),
+        vogelleiche_math.Vec3.y_axis(),
+    )
+    let view_proj = proj.mul_mat4(view)
+    let light_dir = vogelleiche_math.Vec3.new(0.55, 0.85, 0.60).normalize()
+    game.render_3d(view_proj, light_dir)
+
+    let bmp: Vec<u8> = match try game.renderer.to_bmp_bytes() {
+        .Ok(b) => b
+        .Err(_) => []
+    }
+    let ascii = game.renderer.to_ascii_preview(40, 14)
+
+    PbrSceneReport {
+        mesh_count: game.meshes.len()
+        triangles_drawn: game.renderer.triangles_drawn
+        cluster_count: grid.cluster_count()
+        render_passes_executed: passes_executed
+        bloom_mip_count: bloom_mips
+        fxaa_active: fxaa.is_active()
+        tonemapped_luma: luma
+        fog_factor
+        solari_reservoir_valid: reservoir.is_valid()
+        glb_roundtrip_bytes: glb_ok_len
+        bmp_bytes: bmp.len()
+        ascii_frame: move ascii
+    }
+}
+
+/// CLI entry point running `run_pbr_3d_scene()` and printing the scene report + ASCII render.
+pub fn main() -> u8 {
+    let r = run_pbr_3d_scene()
+    let out = "=== PBR 3D Scene (Pure Blood) ===\n"
+    out.push("meshes=${r.mesh_count} tris=${r.triangles_drawn} clusters=${r.cluster_count} passes=${r.render_passes_executed}\n")
+    out.push("bloom_mips=${r.bloom_mip_count} fxaa=${r.fxaa_active} solari_valid=${r.solari_reservoir_valid} glb_bytes=${r.glb_roundtrip_bytes} bmp_bytes=${r.bmp_bytes}\n")
+    out.push("${r.ascii_frame}\n")
+    let ok = provide { std.sys.Host } {
+        match try std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    }
+    if ok && r.triangles_drawn > 0 && r.glb_roundtrip_bytes > 0 && r.bmp_bytes == 54 + 128 * 72 * 4 {
+        0
+    } else {
+        1
+    }
+}

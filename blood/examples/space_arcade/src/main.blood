@@ -1,0 +1,262 @@
+namespace space_arcade
+
+/// Summary of a deterministic 2D Space Arcade simulation run.
+pub struct ArcadeRunReport {
+    pub frames_simulated: u32
+    pub score: u64
+    pub lives: u32
+    pub aliens_remaining: u64
+    pub shots_fired: u64
+    pub hits_scored: u64
+    pub laser_wav_bytes: u64
+    pub bmp_bytes: u64
+    pub hud_nodes: u64
+    pub pause_button_ready: bool
+    pub ascii_frame: str
+}
+
+priv fn synthesize_laser_beep_wav() -> Vec<u8> {
+    let sample_rate: u32 = 8000
+    let count: u64 = 400
+    let samples: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let t = i.to_f32() / sample_rate.to_f32()
+        let freq = 920.0 - 520.0 * (i.to_f32() / count.to_f32())
+        let env = 1.0 - (i.to_f32() / count.to_f32())
+        let (s, _c) = vogelleiche_math.sin_cos(vogelleiche_math.TAU * freq * t)
+        samples.push(s * env * 0.45)
+    }
+    match try vogelleiche_audio.encode_wav(samples.view_of(), sample_rate, 1) {
+        .Ok(b) => b
+        .Err(_) => []
+    }
+}
+
+/// Runs a full 40-frame 2D Space Arcade simulation with scripted input, lasers,
+/// alien formation, `vogelleiche_shape.Aabb2d` hit detection, `vogelleiche_ui` HUD,
+/// `vogelleiche_audio` WAV synthesis, and a `128x72` Pure-Blood framebuffer render.
+pub fn run_space_arcade() -> ArcadeRunReport {
+    let game = vogelleiche.Game.new("Space Arcade")
+        .with_resolution(128, 72)
+        .with_clear_color(vogelleiche_color.Color.srgb(0.02, 0.03, 0.08))
+
+    let _ = game.transition_state("InGame")
+
+    // Build top HUD bar with Flexbox layout (score + lives panels + pause widget).
+    let hud_root_style = vogelleiche_ui.Node.default()
+    hud_root_style.display = .Flex
+    hud_root_style.width = .Px(128.0)
+    hud_root_style.height = .Px(9.0)
+    let hud_root = game.add_ui_panel(
+        .None,
+        move hud_root_style,
+        vogelleiche_color.Color.srgba(0.08, 0.14, 0.26, 0.92),
+    )
+
+    let score_style = vogelleiche_ui.Node.default()
+    score_style.width = .Px(48.0)
+    score_style.height = .Px(7.0)
+    let _score_panel = game.add_ui_panel(
+        .Some(hud_root),
+        move score_style,
+        vogelleiche_color.Color.srgba(0.18, 0.80, 0.55, 0.95),
+    )
+
+    let lives_style = vogelleiche_ui.Node.default()
+    lives_style.width = .Px(36.0)
+    lives_style.height = .Px(7.0)
+    let lives_panel = game.add_ui_panel(
+        .Some(hud_root),
+        move lives_style,
+        vogelleiche_color.Color.srgba(0.92, 0.32, 0.25, 0.95),
+    )
+    let pause_btn = vogelleiche_ui_widgets.Button.new()
+    let pause_ready = pause_btn
+        .activate_on_click(game.engine.layout_tree.nodes[lives_panel].entity, false)
+        .is_some()
+
+    // Spawn player ship at bottom center.
+    let ship_idx = game.spawn_sprite(
+        "player_ship",
+        40.0,
+        62.0,
+        12.0,
+        6.0,
+        vogelleiche_color.Color.srgb(0.20, 0.92, 1.0),
+    )
+
+    // Spawn 2x4 alien formation.
+    let alien_indices: Vec<u64> = []
+    for row in 0..2 {
+        for col in 0..4 {
+            let ax = 26.0 + col.to_f32() * 24.0
+            let ay = 18.0 + row.to_f32() * 12.0
+            let color = if row == 0 {
+                vogelleiche_color.Color.srgb(0.95, 0.30, 0.50)
+            } else {
+                vogelleiche_color.Color.srgb(0.98, 0.72, 0.18)
+            }
+            let idx = game.spawn_sprite("alien", ax, ay, 10.0, 6.0, color)
+            game.sprites[idx].velocity = vogelleiche_math.Vec2.new(8.0, 0.0)
+            alien_indices.push(idx)
+        }
+    }
+
+    let laser_indices: Vec<u64> = []
+    let score: u64 = 0
+    let lives: u32 = 3
+    let shots_fired: u64 = 0
+    let hits_scored: u64 = 0
+    let dt: f32 = 0.05
+
+    for frame in 0..40 {
+        // Scripted player steering and firing cadence.
+        let move_x: f32 = if frame < 14 {
+            34.0
+        } else if frame < 28 {
+            -26.0
+        } else {
+            28.0
+        }
+        let fire = frame == 2 || frame == 10 || frame == 18 || frame == 26 || frame == 34
+        game.set_input(vogelleiche.GameInput {
+            move_x
+            move_y: 0.0
+            fire
+            pause: false
+            custom_action: ""
+        })
+        game.sprites[ship_idx].velocity = vogelleiche_math.Vec2.new(game.input.move_x, 0.0)
+
+        if game.input.fire {
+            let sx = game.sprites[ship_idx].position.x
+            let sy = game.sprites[ship_idx].position.y - 5.0
+            let l_idx = game.spawn_sprite(
+                "laser",
+                sx,
+                sy,
+                3.0,
+                7.0,
+                vogelleiche_color.Color.srgb(1.0, 0.98, 0.40),
+            )
+            game.sprites[l_idx].velocity = vogelleiche_math.Vec2.new(0.0, -95.0)
+            laser_indices.push(l_idx)
+            shots_fired += 1
+        }
+
+        // Bounce alien formation horizontally inside screen bounds.
+        let hit_edge = false
+        for i in 0..alien_indices.len() {
+            let a_idx = alien_indices[i]
+            if game.sprites[a_idx].alive {
+                let x = game.sprites[a_idx].position.x
+                if x < 12.0 || x > 116.0 {
+                    hit_edge = true
+                }
+            }
+        }
+        if hit_edge {
+            for i in 0..alien_indices.len() {
+                let a_idx = alien_indices[i]
+                game.sprites[a_idx].velocity = vogelleiche_math.Vec2.new(
+                    -game.sprites[a_idx].velocity.x,
+                    0.0,
+                )
+            }
+        }
+
+        let _step = game.step(dt)
+
+        // Clamp player ship inside horizontal playfield.
+        let px = game.sprites[ship_idx].position.x
+        if px < 10.0 {
+            game.sprites[ship_idx].position = vogelleiche_math.Vec2.new(10.0, 62.0)
+        } else if px > 118.0 {
+            game.sprites[ship_idx].position = vogelleiche_math.Vec2.new(118.0, 62.0)
+        }
+
+        // AABB hit detection via vogelleiche_shape.Aabb2d.
+        for li in 0..laser_indices.len() {
+            let l_idx = laser_indices[li]
+            if !game.sprites[l_idx].alive {
+                continue
+            }
+            if game.sprites[l_idx].position.y < 10.0 {
+                game.sprites[l_idx].alive = false
+                continue
+            }
+            let laser_box = game.sprites[l_idx].aabb()
+            for ai in 0..alien_indices.len() {
+                let a_idx = alien_indices[ai]
+                if !game.sprites[a_idx].alive {
+                    continue
+                }
+                let alien_box = game.sprites[a_idx].aabb()
+                if laser_box.intersects(alien_box) {
+                    game.sprites[l_idx].alive = false
+                    game.sprites[a_idx].alive = false
+                    score += 100
+                    hits_scored += 1
+                    break
+                }
+            }
+        }
+    }
+
+    // Draw starfield & aiming gizmo overlay on the final rendered frame.
+    game.renderer.draw_circle(16, 48, 1, vogelleiche_color.Color.srgb(0.75, 0.85, 1.0))
+    game.renderer.draw_circle(108, 42, 1, vogelleiche_color.Color.srgb(0.85, 0.90, 1.0))
+    game.renderer.draw_gizmo_segment(
+        game.sprites[ship_idx].position,
+        vogelleiche_math.Vec2.new(game.sprites[ship_idx].position.x, 12.0),
+        vogelleiche_color.Color.srgba(0.25, 0.95, 0.60, 0.45),
+    )
+
+    let remaining: u64 = 0
+    for i in 0..alien_indices.len() {
+        if game.sprites[alien_indices[i]].alive {
+            remaining += 1
+        }
+    }
+
+    let wav_bytes = synthesize_laser_beep_wav()
+    let bmp_bytes: Vec<u8> = match try game.renderer.to_bmp_bytes() {
+        .Ok(b) => b
+        .Err(_) => []
+    }
+    let ascii = game.renderer.to_ascii_preview(40, 14)
+
+    ArcadeRunReport {
+        frames_simulated: game.engine.frame_count.value
+        score
+        lives
+        aliens_remaining: remaining
+        shots_fired
+        hits_scored
+        laser_wav_bytes: wav_bytes.len()
+        bmp_bytes: bmp_bytes.len()
+        hud_nodes: game.engine.layout_tree.computed.len()
+        pause_button_ready: pause_ready
+        ascii_frame: move ascii
+    }
+}
+
+/// CLI entry point running `run_space_arcade()` and printing the summary + ASCII framebuffer.
+pub fn main() -> u8 {
+    let r = run_space_arcade()
+    let out = "=== Space Arcade (Pure Blood) ===\n"
+    out.push("frames=${r.frames_simulated} score=${r.score} lives=${r.lives} shots=${r.shots_fired} hits=${r.hits_scored} aliens_left=${r.aliens_remaining}\n")
+    out.push("hud_nodes=${r.hud_nodes} laser_wav_bytes=${r.laser_wav_bytes} bmp_bytes=${r.bmp_bytes}\n")
+    out.push("${r.ascii_frame}\n")
+    let ok = provide { std.sys.Host } {
+        match try std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    }
+    if ok && r.frames_simulated == 40 && r.hits_scored > 0 && r.bmp_bytes == 54 + 128 * 72 * 4 {
+        0
+    } else {
+        1
+    }
+}
