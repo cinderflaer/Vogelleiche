@@ -1,0 +1,237 @@
+namespace vogelleiche_camera_controller
+
+test "free_camera_yaw_and_pitch_clamping" {
+    let transform = vogelleiche_transform.Transform.identity()
+    let state = FreeCameraState.default()
+    let config = FreeCamera.default()
+    let keys = vogelleiche_input.ButtonInput.new<vogelleiche_input.KeyCode>()
+    let mouse_buttons = vogelleiche_input.ButtonInput.new<vogelleiche_input.MouseButton>()
+
+    // Without cursor grab, mouse delta does not rotate the camera.
+    let grabbed = update_free_camera(
+        mut transform,
+        mut state,
+        config,
+        0.016,
+        keys,
+        vogelleiche_math.Vec2.new(90.0, 90.0),
+        0.0,
+        mouse_buttons,
+    )
+    assert(!grabbed)
+    assert(state.initialized)
+    assert(state.yaw == 0.0)
+    assert(state.pitch == 0.0)
+
+    // Hold right mouse button to grab cursor and apply huge pitch delta -> clamped to pitch_limit.
+    mouse_buttons.press(.Right)
+    let grabbed2 = update_free_camera(
+        mut transform,
+        mut state,
+        config,
+        0.016,
+        keys,
+        vogelleiche_math.Vec2.new(180.0, -5000.0),
+        0.0,
+        mouse_buttons,
+    )
+    assert(grabbed2)
+    assert(vogelleiche_math.approx_eq(state.pitch, config.pitch_limit, 0.0001))
+    assert(vogelleiche_math.approx_eq(state.yaw, -0.2, 0.0001))
+
+    // Huge positive Y mouse delta clamps to -pitch_limit.
+    let _ = update_free_camera(
+        mut transform,
+        mut state,
+        config,
+        0.016,
+        keys,
+        vogelleiche_math.Vec2.new(0.0, 10000.0),
+        0.0,
+        mouse_buttons,
+    )
+    assert(vogelleiche_math.approx_eq(state.pitch, -config.pitch_limit, 0.0001))
+}
+
+test "free_camera_wasd_movement_run_and_friction_damping" {
+    let transform = vogelleiche_transform.Transform.identity()
+    let state = FreeCameraState.default()
+    let config = FreeCamera.default()
+    let keys = vogelleiche_input.ButtonInput.new<vogelleiche_input.KeyCode>()
+    let mouse_buttons = vogelleiche_input.ButtonInput.new<vogelleiche_input.MouseButton>()
+
+    // Move forward (-Z) at walk_speed = 5.0 for 0.5s -> z = -2.5.
+    keys.press(.KeyW)
+    let _ = update_free_camera(
+        mut transform,
+        mut state,
+        config,
+        0.5,
+        keys,
+        vogelleiche_math.Vec2.zero(),
+        0.0,
+        mouse_buttons,
+    )
+    assert(vogelleiche_math.approx_eq(transform.translation.z, -2.5, 0.001))
+    assert(vogelleiche_math.approx_eq(state.velocity.z, 5.0, 0.001))
+
+    // Hold Shift (run_speed = 15.0) + E (up) for diagonal normalized movement.
+    keys.press(.ShiftLeft)
+    keys.press(.KeyE)
+    let _ = update_free_camera(
+        mut transform,
+        mut state,
+        config,
+        0.1,
+        keys,
+        vogelleiche_math.Vec2.zero(),
+        0.0,
+        mouse_buttons,
+    )
+    let speed = state.velocity.length()
+    assert(vogelleiche_math.approx_eq(speed, 15.0, 0.01))
+    assert(transform.translation.y > 1.0)
+
+    // Release all keys -> exponential friction decays velocity toward zero.
+    keys.release_all()
+    let prev_speed = state.velocity.length()
+    let _ = update_free_camera(
+        mut transform,
+        mut state,
+        config,
+        0.05,
+        keys,
+        vogelleiche_math.Vec2.zero(),
+        0.0,
+        mouse_buttons,
+    )
+    assert(state.velocity.length() < prev_speed)
+
+    // After enough time, velocity snaps to exact zero.
+    for _ in 0..20 {
+        let _ = update_free_camera(
+            mut transform,
+            mut state,
+            config,
+            0.1,
+            keys,
+            vogelleiche_math.Vec2.zero(),
+            0.0,
+            mouse_buttons,
+        )
+    }
+    assert(state.velocity == vogelleiche_math.Vec3.zero())
+}
+
+test "free_camera_scroll_speed_scaling_and_toggle" {
+    let transform = vogelleiche_transform.Transform.identity()
+    let state = FreeCameraState.default()
+    let config = FreeCamera.default()
+    let keys = vogelleiche_input.ButtonInput.new<vogelleiche_input.KeyCode>()
+    let mouse_buttons = vogelleiche_input.ButtonInput.new<vogelleiche_input.MouseButton>()
+
+    // Positive scroll scales velocity_factor up exponentially (~1.05x per line).
+    let _ = update_free_camera(
+        mut transform,
+        mut state,
+        config,
+        0.016,
+        keys,
+        vogelleiche_math.Vec2.zero(),
+        2.0,
+        mouse_buttons,
+    )
+    let expected = vogelleiche_math.exp(config.scroll_factor * 2.0)
+    assert(vogelleiche_math.approx_eq(state.velocity_factor, expected, 0.0001))
+
+    // Equal negative scroll returns velocity_factor to 1.0.
+    let _ = update_free_camera(
+        mut transform,
+        mut state,
+        config,
+        0.016,
+        keys,
+        vogelleiche_math.Vec2.zero(),
+        -2.0,
+        mouse_buttons,
+    )
+    assert(vogelleiche_math.approx_eq(state.velocity_factor, 1.0, 0.0001))
+
+    // Toggle cursor grab via keyboard key.
+    keys.press(.KeyM)
+    let grabbed = update_free_camera(
+        mut transform,
+        mut state,
+        config,
+        0.016,
+        keys,
+        vogelleiche_math.Vec2.zero(),
+        0.0,
+        mouse_buttons,
+    )
+    assert(grabbed)
+    assert(state.cursor_grab_toggled)
+
+    // Disabling controller clears toggle and returns false.
+    state.enabled = false
+    keys.clear()
+    let grabbed_disabled = update_free_camera(
+        mut transform,
+        mut state,
+        config,
+        0.016,
+        keys,
+        vogelleiche_math.Vec2.zero(),
+        0.0,
+        mouse_buttons,
+    )
+    assert(!grabbed_disabled)
+    assert(!state.cursor_grab_toggled)
+}
+
+test "pan_camera_2d_pan_rotate_and_clamped_zoom" {
+    let transform = vogelleiche_transform.Transform.identity()
+    let config = PanCamera.default()
+    let ortho_scale: f32 = 1.0
+    let keys = vogelleiche_input.ButtonInput.new<vogelleiche_input.KeyCode>()
+
+    // Pan right (+X) and up (+Y) diagonally -> normalized speed = 500.0 * 0.1 = 50.0.
+    keys.press(.KeyD)
+    keys.press(.KeyW)
+    update_pan_camera(mut transform, mut ortho_scale, config, 0.1, keys, 0.0)
+    let expected_axis = 50.0 * vogelleiche_math.FRAC_1_SQRT_2
+    assert(vogelleiche_math.approx_eq(transform.translation.x, expected_axis, 0.01))
+    assert(vogelleiche_math.approx_eq(transform.translation.y, expected_axis, 0.01))
+    assert(transform.translation.z == 0.0)
+
+    // Rotate CCW by PI * 0.5 = PI/2 radians.
+    keys.release_all()
+    keys.press(.KeyQ)
+    update_pan_camera(mut transform, mut ortho_scale, config, 0.5, keys, 0.0)
+    let rotated_right = transform.right().as_vec3()
+    assert(vogelleiche_math.approx_eq(rotated_right.x, 0.0, 0.01))
+    assert(vogelleiche_math.approx_eq(rotated_right.y, 1.0, 0.01))
+
+    // Zoom in with mouse wheel (positive wheel decreases ortho_scale) and clamp at min_zoom.
+    keys.release_all()
+    update_pan_camera(mut transform, mut ortho_scale, config, 0.016, keys, 3.0)
+    assert(vogelleiche_math.approx_eq(ortho_scale, 0.7, 0.001))
+    assert(vogelleiche_math.approx_eq(transform.scale.x, 0.7, 0.001))
+
+    update_pan_camera(mut transform, mut ortho_scale, config, 0.016, keys, 100.0)
+    assert(vogelleiche_math.approx_eq(ortho_scale, config.min_zoom, 0.0001))
+
+    // Zoom out via key + negative wheel and clamp at max_zoom.
+    keys.press(.Minus)
+    update_pan_camera(mut transform, mut ortho_scale, config, 0.016, keys, -100.0)
+    assert(vogelleiche_math.approx_eq(ortho_scale, config.max_zoom, 0.0001))
+    assert(vogelleiche_math.approx_eq(transform.scale.y, config.max_zoom, 0.0001))
+}
+
+test "camera_controller_plugins_register_on_app" {
+    let app = vogelleiche_app.App.new()
+    let _ = app.add_plugin(FreeCameraPlugin.plugin_entry()) catch { _ => assert(false) }
+    let _ = app.add_plugin(PanCameraPlugin.plugin_entry()) catch { _ => assert(false) }
+    assert(app.is_plugin_added("vogelleiche_camera_controller::FreeCameraPlugin"))
+    assert(app.is_plugin_added("vogelleiche_camera_controller::PanCameraPlugin"))
+}

@@ -1,0 +1,252 @@
+namespace vogelleiche_winit
+
+test "winit_settings_modes_and_focus_selection" {
+    let game = WinitSettings.game()
+    assert(game.update_mode(true).is_continuous())
+    assert(!game.update_mode(false).is_continuous())
+    match game.update_mode(false) {
+        .Reactive { wait, react_to_device_events, react_to_user_events, react_to_window_events } => {
+            assert(!react_to_device_events)
+            assert(react_to_user_events)
+            assert(react_to_window_events)
+            assert(wait.as_millis() >= 16 && wait.as_millis() <= 17)
+        }
+        .Continuous => assert(false)
+    }
+
+    let desktop = WinitSettings.desktop_app()
+    match desktop.update_mode(true) {
+        .Reactive { wait, react_to_device_events, .. } => {
+            assert(wait == vogelleiche_platform.time.Duration.from_secs(5))
+            assert(react_to_device_events)
+        }
+        .Continuous => assert(false)
+    }
+    match desktop.update_mode(false) {
+        .Reactive { wait, react_to_device_events, .. } => {
+            assert(wait == vogelleiche_platform.time.Duration.from_secs(60))
+            assert(!react_to_device_events)
+        }
+        .Continuous => assert(false)
+    }
+
+    let cont = WinitSettings.continuous()
+    assert(cont.update_mode(true).is_continuous())
+    assert(cont.update_mode(false).is_continuous())
+}
+
+test "winit_window_mapping_bidirectional_and_sync" {
+    let mapping = WinitWindowMapping.new()
+    let e1 = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let e2 = vogelleiche_ecs.entity.Entity.from_raw(2)
+
+    let w1 = vogelleiche_window.Window.default()
+    let w2 = vogelleiche_window.Window.default()
+    w2.focused = false
+
+    mapping.register(101, e1, move w1, true)
+    mapping.register(202, e2, move w2, false)
+
+    assert(mapping.window_count() == 2)
+    assert(mapping.get_entity(101) == .Some(e1))
+    assert(mapping.get_winit_id(e1) == .Some(101))
+    assert(mapping.get_entity(202) == .Some(e2))
+    assert(mapping.get_winit_id(e2) == .Some(202))
+    assert(mapping.is_primary_open())
+    assert(mapping.primary_entity() == .Some(e1))
+    assert(mapping.any_focused())
+
+    let scale_res = mapping.sync_scale_factor(101, 2.0)
+    assert(scale_res.is_some())
+    let resized = mapping.sync_resize(101, 1600, 1200)
+    match resized {
+        .Some(ev) => {
+            assert(ev.window == e1)
+            assert(ev.width == 800.0)
+            assert(ev.height == 600.0)
+        }
+        .None => assert(false)
+    }
+
+    let moved = mapping.sync_move(101, vogelleiche_math.IVec2.new(40, 80))
+    assert(moved == .Some(vogelleiche_window.WindowMoved {
+        window: e1
+        position: vogelleiche_math.IVec2.new(40, 80)
+    }))
+
+    let theme = mapping.sync_theme(101, .Dark)
+    assert(theme == .Some(vogelleiche_window.WindowThemeChanged {
+        window: e1
+        theme: .Dark
+    }))
+
+    let cursor1 = mapping.sync_cursor_moved(101, vogelleiche_math.Vec2.new(200.0, 100.0))
+    match cursor1 {
+        .Some(cm) => {
+            assert(cm.position == vogelleiche_math.Vec2.new(100.0, 50.0))
+            assert(cm.delta.is_none())
+        }
+        .None => assert(false)
+    }
+    let cursor2 = mapping.sync_cursor_moved(101, vogelleiche_math.Vec2.new(240.0, 120.0))
+    match cursor2 {
+        .Some(cm) => {
+            assert(cm.position == vogelleiche_math.Vec2.new(120.0, 60.0))
+            assert(cm.delta == .Some(vogelleiche_math.Vec2.new(20.0, 10.0)))
+        }
+        .None => assert(false)
+    }
+    let _ = mapping.sync_cursor_left(101)
+    let win1 = mapping.get_window(e1)
+    match win1 {
+        .Some(w) => assert(w.physical_cursor_position().is_none())
+        .None => assert(false)
+    }
+
+    assert(mapping.unregister_by_winit_id(101) == .Some(e1))
+    assert(mapping.window_count() == 1)
+    assert(!mapping.is_primary_open())
+    assert(!mapping.any_focused())
+}
+
+test "winit_event_loop_translates_input_and_window_events" {
+    let t0 = vogelleiche_platform.time.Instant.from_nanos(1_000_000_000)
+    let state = WinitEventLoopState.new(WinitSettings.desktop_app(), .OnAllClosed, true, t0)
+    let e1 = vogelleiche_ecs.entity.Entity.from_raw(7)
+    state.windows.register(10, e1, vogelleiche_window.Window.default(), true)
+
+    let batch: Vec<RawPlatformEvent> = [
+        .KeyboardInput {
+            window_id: 10
+            key_code: .KeyW
+            logical_key: .Character("w")
+            state: .Pressed
+            text: .Some("w")
+            repeat: false
+        },
+        .MouseInput {
+            window_id: 10
+            button: .Right
+            state: .Pressed
+        },
+        .MouseWheel {
+            window_id: 10
+            unit: .Line
+            x: 0.0
+            y: 2.5
+        },
+        .MouseMotion {
+            delta: vogelleiche_math.Vec2.new(12.0, -4.0)
+        },
+        .Touch {
+            window_id: 10
+            id: 42
+            phase: .Started
+            position: vogelleiche_math.Vec2.new(50.0, 60.0)
+            force: .None
+            timestamp: vogelleiche_platform.time.Duration.from_millis(10)
+        },
+        .FileHovered { window_id: 10, path: "/tmp/scene.ron" },
+        .FileDropped { window_id: 10, path: "/tmp/scene.ron" },
+    ]
+    state.dispatch_batch(batch)
+
+    assert(state.key_input.pressed(.KeyW))
+    assert(state.key_input.just_pressed(.KeyW))
+    assert(state.mouse_button_input.pressed(.Right))
+    assert(state.accumulated_mouse_scroll == vogelleiche_math.Vec2.new(0.0, 2.5))
+    assert(state.accumulated_mouse_motion == vogelleiche_math.Vec2.new(12.0, -4.0))
+    assert(state.touches.just_pressed(42))
+    assert(state.touches.pressed_len() == 1)
+    assert(state.redraw_requested)
+
+    let drained = state.drain_events()
+    assert(drained.len() == 7)
+
+    // Focus loss releases held keys and emits KeyboardFocusLost.
+    state.begin_frame()
+    state.dispatch_event(.WindowFocused { window_id: 10, focused: false })
+    assert(!state.key_input.pressed(.KeyW))
+    assert(state.key_input.just_released(.KeyW))
+    assert(!state.mouse_button_input.pressed(.Right))
+    assert(state.drain_events().len() == 2)
+}
+
+test "winit_event_loop_exit_conditions" {
+    let t0 = vogelleiche_platform.time.Instant.from_nanos(0)
+    let e_primary = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let e_secondary = vogelleiche_ecs.entity.Entity.from_raw(2)
+
+    // OnPrimaryClosed exits immediately when primary closes even if secondary remains open.
+    let s1 = WinitEventLoopState.new(WinitSettings.game(), .OnPrimaryClosed, true, t0)
+    s1.windows.register(1, e_primary, vogelleiche_window.Window.default(), true)
+    s1.windows.register(2, e_secondary, vogelleiche_window.Window.default(), false)
+    s1.dispatch_event(.WindowCloseRequested { window_id: 1 })
+    assert(s1.app_exit == .Some(.Success))
+    assert(s1.next_control_flow(t0) == .Exit(.Success))
+
+    // OnAllClosed waits until the last window closes.
+    let s2 = WinitEventLoopState.new(WinitSettings.game(), .OnAllClosed, true, t0)
+    s2.windows.register(1, e_primary, vogelleiche_window.Window.default(), true)
+    s2.windows.register(2, e_secondary, vogelleiche_window.Window.default(), false)
+    s2.dispatch_event(.WindowCloseRequested { window_id: 1 })
+    assert(s2.app_exit.is_none())
+    s2.dispatch_event(.WindowCloseRequested { window_id: 2 })
+    assert(s2.app_exit == .Some(.Success))
+
+    // DontExit stays alive even after all windows close.
+    let s3 = WinitEventLoopState.new(WinitSettings.game(), .DontExit, true, t0)
+    s3.windows.register(1, e_primary, vogelleiche_window.Window.default(), true)
+    s3.dispatch_event(.WindowCloseRequested { window_id: 1 })
+    assert(s3.app_exit.is_none())
+}
+
+test "winit_reactive_wait_deadlines_and_low_power_filtering" {
+    let sec = vogelleiche_platform.time.NANOS_PER_SEC
+    let t0 = vogelleiche_platform.time.Instant.from_nanos(10 * sec)
+    let state = WinitEventLoopState.new(WinitSettings.desktop_app(), .OnAllClosed, true, t0)
+    let e1 = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let win = vogelleiche_window.Window.default()
+    win.focused = false
+    state.windows.register(1, e1, move win, true)
+
+    // Unfocused desktop_app uses reactive_low_power(60s): raw MouseMotion should NOT wake it.
+    state.dispatch_event(.MouseMotion { delta: vogelleiche_math.Vec2.new(3.0, 2.0) })
+    assert(!state.redraw_requested)
+
+    let t_before = vogelleiche_platform.time.Instant.from_nanos(40 * sec)
+    assert(!state.should_update(t_before))
+    assert(state.next_control_flow(t_before) == .WaitUntil(
+        vogelleiche_platform.time.Instant.from_nanos(70 * sec),
+    ))
+
+    // Once the 60s wait deadline elapses, should_update becomes true and control flow polls.
+    let t_deadline = vogelleiche_platform.time.Instant.from_nanos(70 * sec)
+    assert(state.should_update(t_deadline))
+    assert(state.next_control_flow(t_deadline) == .Poll)
+
+    // Suspended lifecycle halts updates until Resumed.
+    state.dispatch_event(.Suspended)
+    assert(!state.should_update(t_deadline))
+    assert(state.next_control_flow(t_deadline) == .Wait)
+    state.dispatch_event(.Resumed)
+    assert(state.should_update(t_deadline))
+    assert(state.next_control_flow(t_deadline) == .Poll)
+}
+
+test "winit_plugin_runner_and_app_step" {
+    let plugin = WinitPlugin.default()
+        .with_return_from_run(true)
+        .with_run_on_any_thread(true)
+    assert(plugin.return_from_run)
+    assert(plugin.run_on_any_thread)
+
+    let app = vogelleiche_app.App.new()
+    let entry = plugin.plugin_entry()
+    let added = app.add_plugin(move entry) catch { _ => assert(false) }
+    let _ = added
+    assert(app.is_plugin_added("vogelleiche_winit::WinitPlugin"))
+
+    let exit = app.run()
+    assert(exit == .Success)
+}

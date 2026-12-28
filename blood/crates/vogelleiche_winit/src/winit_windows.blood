@@ -1,0 +1,294 @@
+namespace vogelleiche_winit
+
+/// Bidirectional mapping between backend window IDs (`u64`) and ECS window `Entity` handles,
+/// together with synchronized `vogelleiche_window.Window` state.
+pub struct WinitWindowMapping {
+    priv entity_to_winit: Map<vogelleiche_ecs.entity.Entity, u64>
+    priv winit_to_entity: Map<u64, vogelleiche_ecs.entity.Entity>
+    priv windows: Map<vogelleiche_ecs.entity.Entity, vogelleiche_window.Window>
+    priv primary_entity: Option<vogelleiche_ecs.entity.Entity>
+}
+
+/// Creates an empty `WinitWindowMapping`.
+pub fn WinitWindowMapping.new() -> WinitWindowMapping {
+    WinitWindowMapping {
+        entity_to_winit: Map.new()
+        winit_to_entity: Map.new()
+        windows: Map.new()
+        primary_entity: .None
+    }
+}
+
+/// Registers a bidirectional `winit_id <-> entity` entry and stores its `Window` state.
+pub fn WinitWindowMapping.register(
+    mut m: WinitWindowMapping,
+    winit_id: u64,
+    entity: vogelleiche_ecs.entity.Entity,
+    move window: vogelleiche_window.Window,
+    is_primary: bool,
+) {
+    if m.entity_to_winit.lookup(entity) is .Some(old_id) {
+        let _ = m.winit_to_entity.remove(old_id)
+    }
+    if m.winit_to_entity.lookup(winit_id) is .Some(old_entity) {
+        let _ = m.entity_to_winit.remove(old_entity)
+        let _ = m.windows.remove(old_entity)
+    }
+    m.entity_to_winit.insert(entity, winit_id)
+    m.winit_to_entity.insert(winit_id, entity)
+    m.windows.insert(entity, move window)
+    if is_primary {
+        m.primary_entity = .Some(entity)
+    }
+}
+
+/// Removes a window by backend `winit_id`, returning its former `Entity` if present.
+pub fn WinitWindowMapping.unregister_by_winit_id(
+    mut m: WinitWindowMapping,
+    winit_id: u64,
+) -> Option<vogelleiche_ecs.entity.Entity> {
+    let .Some(entity) = m.winit_to_entity.remove(winit_id) else {
+        return .None
+    }
+    let _ = m.entity_to_winit.remove(entity)
+    let _ = m.windows.remove(entity)
+    if m.primary_entity is .Some(primary) && primary == entity {
+        m.primary_entity = .None
+    }
+    .Some(entity)
+}
+
+/// Removes a window by ECS `entity`, returning its former backend `winit_id` if present.
+pub fn WinitWindowMapping.unregister_by_entity(
+    mut m: WinitWindowMapping,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Option<u64> {
+    let .Some(winit_id) = m.entity_to_winit.remove(entity) else {
+        return .None
+    }
+    let _ = m.winit_to_entity.remove(winit_id)
+    let _ = m.windows.remove(entity)
+    if m.primary_entity is .Some(primary) && primary == entity {
+        m.primary_entity = .None
+    }
+    .Some(winit_id)
+}
+
+/// Looks up the ECS `Entity` associated with `winit_id`.
+pub fn WinitWindowMapping.get_entity(
+    m: WinitWindowMapping,
+    winit_id: u64,
+) -> Option<vogelleiche_ecs.entity.Entity> {
+    m.winit_to_entity.lookup(winit_id)
+}
+
+/// Looks up the backend `winit_id` associated with `entity`.
+pub fn WinitWindowMapping.get_winit_id(
+    m: WinitWindowMapping,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Option<u64> {
+    m.entity_to_winit.lookup(entity)
+}
+
+/// Returns a cloned copy of the `Window` state for `entity`.
+pub fn WinitWindowMapping.get_window(
+    m: WinitWindowMapping,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Option<vogelleiche_window.Window> {
+    m.windows.lookup(entity)
+}
+
+/// Returns a cloned copy of the `Window` state for backend `winit_id`.
+pub fn WinitWindowMapping.get_window_by_winit_id(
+    m: WinitWindowMapping,
+    winit_id: u64,
+) -> Option<vogelleiche_window.Window> {
+    let .Some(entity) = m.winit_to_entity.lookup(winit_id) else {
+        return .None
+    }
+    m.windows.lookup(entity)
+}
+
+/// Replaces the stored `Window` state for an already-registered `entity`.
+pub fn WinitWindowMapping.set_window(
+    mut m: WinitWindowMapping,
+    entity: vogelleiche_ecs.entity.Entity,
+    move window: vogelleiche_window.Window,
+) -> bool {
+    if !m.entity_to_winit.contains(entity) {
+        return false
+    }
+    m.windows.insert(entity, move window)
+    true
+}
+
+/// Number of currently tracked open windows.
+pub fn WinitWindowMapping.window_count(m: WinitWindowMapping) -> u64 {
+    m.entity_to_winit.len()
+}
+
+/// Returns the primary window `Entity` if one is currently open.
+pub fn WinitWindowMapping.primary_entity(
+    m: WinitWindowMapping,
+) -> Option<vogelleiche_ecs.entity.Entity> {
+    m.primary_entity
+}
+
+/// Returns `true` if a primary window is currently open.
+pub fn WinitWindowMapping.is_primary_open(m: WinitWindowMapping) -> bool {
+    m.primary_entity.is_some()
+}
+
+/// Returns `true` if any tracked window currently has input focus.
+pub fn WinitWindowMapping.any_focused(m: WinitWindowMapping) -> bool {
+    for entity in m.windows.keys_view() {
+        if m.windows.lookup(entity) is .Some(win) && win.focused {
+            return true
+        }
+    }
+    false
+}
+
+/// Synchronizes a physical resize onto the tracked `Window` and returns the logical `WindowResized`.
+pub fn WinitWindowMapping.sync_resize(
+    mut m: WinitWindowMapping,
+    winit_id: u64,
+    physical_width: u32,
+    physical_height: u32,
+) -> Option<vogelleiche_window.WindowResized> {
+    let .Some(entity) = m.winit_to_entity.lookup(winit_id) else {
+        return .None
+    }
+    let .Some(win) = m.windows.lookup(entity) else {
+        return .None
+    }
+    win.resolution.set_physical_resolution(physical_width, physical_height)
+    let width = win.width()
+    let height = win.height()
+    m.windows.insert(entity, move win)
+    .Some(vogelleiche_window.WindowResized { window: entity, width, height })
+}
+
+/// Synchronizes a window position change and returns `WindowMoved`.
+pub fn WinitWindowMapping.sync_move(
+    mut m: WinitWindowMapping,
+    winit_id: u64,
+    position: vogelleiche_math.IVec2,
+) -> Option<vogelleiche_window.WindowMoved> {
+    let .Some(entity) = m.winit_to_entity.lookup(winit_id) else {
+        return .None
+    }
+    let .Some(win) = m.windows.lookup(entity) else {
+        return .None
+    }
+    win.position = .At(position)
+    m.windows.insert(entity, move win)
+    .Some(vogelleiche_window.WindowMoved { window: entity, position })
+}
+
+/// Synchronizes a focus change and returns `WindowFocused`.
+pub fn WinitWindowMapping.sync_focus(
+    mut m: WinitWindowMapping,
+    winit_id: u64,
+    focused: bool,
+) -> Option<vogelleiche_window.WindowFocused> {
+    let .Some(entity) = m.winit_to_entity.lookup(winit_id) else {
+        return .None
+    }
+    let .Some(win) = m.windows.lookup(entity) else {
+        return .None
+    }
+    win.focused = focused
+    m.windows.insert(entity, move win)
+    .Some(vogelleiche_window.WindowFocused { window: entity, focused })
+}
+
+/// Synchronizes a backend scale factor change.
+/// Always emits `WindowBackendScaleFactorChanged`, and emits `WindowScaleFactorChanged`
+/// when no explicit `scale_factor_override` masks the effective scale factor.
+pub fn WinitWindowMapping.sync_scale_factor(
+    mut m: WinitWindowMapping,
+    winit_id: u64,
+    scale_factor: f64,
+) -> Option<(
+    vogelleiche_window.WindowBackendScaleFactorChanged,
+    Option<vogelleiche_window.WindowScaleFactorChanged>,
+)> {
+    let .Some(entity) = m.winit_to_entity.lookup(winit_id) else {
+        return .None
+    }
+    let .Some(win) = m.windows.lookup(entity) else {
+        return .None
+    }
+    let prior_effective = win.scale_factor()
+    win.resolution.set_scale_factor(scale_factor.to_f32())
+    let new_effective = win.scale_factor()
+    m.windows.insert(entity, move win)
+    let backend_ev = vogelleiche_window.WindowBackendScaleFactorChanged {
+        window: entity
+        scale_factor
+    }
+    let effective_ev: Option<vogelleiche_window.WindowScaleFactorChanged> = if new_effective != prior_effective {
+        .Some(vogelleiche_window.WindowScaleFactorChanged {
+            window: entity
+            scale_factor: new_effective.to_f64()
+        })
+    } else {
+        .None
+    }
+    .Some((backend_ev, effective_ev))
+}
+
+/// Synchronizes an OS theme change and returns `WindowThemeChanged`.
+pub fn WinitWindowMapping.sync_theme(
+    mut m: WinitWindowMapping,
+    winit_id: u64,
+    theme: vogelleiche_window.WindowTheme,
+) -> Option<vogelleiche_window.WindowThemeChanged> {
+    let .Some(entity) = m.winit_to_entity.lookup(winit_id) else {
+        return .None
+    }
+    let .Some(win) = m.windows.lookup(entity) else {
+        return .None
+    }
+    win.window_theme = .Some(theme)
+    m.windows.insert(entity, move win)
+    .Some(vogelleiche_window.WindowThemeChanged { window: entity, theme })
+}
+
+/// Synchronizes a physical cursor move onto the tracked `Window` and returns a logical `CursorMoved`.
+pub fn WinitWindowMapping.sync_cursor_moved(
+    mut m: WinitWindowMapping,
+    winit_id: u64,
+    physical_position: vogelleiche_math.Vec2,
+) -> Option<vogelleiche_window.CursorMoved> {
+    let .Some(entity) = m.winit_to_entity.lookup(winit_id) else {
+        return .None
+    }
+    let .Some(win) = m.windows.lookup(entity) else {
+        return .None
+    }
+    let raw = vogelleiche_window.RawCursorMoved {
+        window: entity
+        physical_position
+    }
+    let moved = vogelleiche_window.translate_raw_cursor_moved(mut win, raw)
+    m.windows.insert(entity, move win)
+    .Some(moved)
+}
+
+/// Clears the tracked cursor position on `CursorLeft` and returns `CursorLeft`.
+pub fn WinitWindowMapping.sync_cursor_left(
+    mut m: WinitWindowMapping,
+    winit_id: u64,
+) -> Option<vogelleiche_window.CursorLeft> {
+    let .Some(entity) = m.winit_to_entity.lookup(winit_id) else {
+        return .None
+    }
+    let .Some(win) = m.windows.lookup(entity) else {
+        return .None
+    }
+    win.internal.physical_cursor_position = .None
+    m.windows.insert(entity, move win)
+    .Some(vogelleiche_window.CursorLeft { window: entity })
+}
