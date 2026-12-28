@@ -5,9 +5,9 @@
 <p align="center">
   <a href="/blood/workspace.blood"><img src="https://img.shields.io/badge/Pure%20Blood-v0.0.25-e51e3b?style=flat-square" alt="Pure Blood v0.0.25"></a>
   <!-- BLOOD-STATS:START -->
-  <a href="/blood/README.md"><img src="https://img.shields.io/badge/Blood%20Packages-24-e51e3b?style=flat-square" alt="24 Pure Blood Packages"></a>
-  <a href="/blood/workspace.blood"><img src="https://img.shields.io/badge/Blood%20LOC-40,320-b8142c?style=flat-square" alt="40,320 lines of Pure Blood"></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-202%2F202%20Passing-2f855a?style=flat-square" alt="202/202 Tests Passing"></a>
+  <a href="/blood/README.md"><img src="https://img.shields.io/badge/Blood%20Packages-35-e51e3b?style=flat-square" alt="35 Pure Blood Packages"></a>
+  <a href="/blood/workspace.blood"><img src="https://img.shields.io/badge/Blood%20LOC-61,233-b8142c?style=flat-square" alt="61,233 lines of Pure Blood"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-274%2F274%20Passing-2f855a?style=flat-square" alt="274/274 Tests Passing"></a>
   <!-- BLOOD-STATS:END -->
   <a href="/blood/workspace.blood"><img src="https://img.shields.io/badge/Safety-0%20Unsafe%20%C2%B7%20caps%3A%20%5B%5D-2f855a?style=flat-square" alt="Zero Unsafe caps empty"></a>
   <a href="https://github.com/cinderflaer/rust2blood"><img src="https://img.shields.io/badge/Transpiler-rust2blood%200.1.0-4a5568?style=flat-square" alt="rust2blood 0.1.0"></a>
@@ -27,7 +27,7 @@
 
 **Vogelleiche** is a data-driven game engine and ECS framework rewritten piece by piece in **Pure Blood `v0.0.25`** under [`/blood`](/blood) — starting from a clean single-commit Rust snapshot under [`/crates`](/crates) that remains in-tree as a runnable reference oracle for behavior and differential verification. Every ported package under `blood/crates/vogelleiche_*` compiles with zero `std.Unsafe`, zero `TODO` stubs, and `caps: []`.
 
-> **Status:** `24` Blood packages (`189` `.blood` files, `40,320` lines) compile cleanly on Blood `v0.0.25` with `202/202` passing workspace tests, `ok: check`, `0` `blood lint` findings, and `0` stray upstream references inside `blood/crates/`. Waves 0, 1, 2, 5, plus Reflection Core and the ECS Kernel are complete; Waves 6–10 (Assets, Media, Render, PBR, UI, Inspector) are queued next.
+> **Status:** `35` Blood packages (`280` `.blood` files, `61,233` lines) compile cleanly on Blood `v0.0.25` with `274/274` passing workspace tests, `ok: check`, `0` `blood lint` findings, and `0` stray upstream references inside `blood/crates/`. Waves 0, 1, 2, 5, and 6 — plus Reflection Core and the ECS Kernel — are complete; Waves 7–10 (Camera, Render, PBR, glTF, UI, Inspector) are queued next.
 
 <table width="100%">
   <tr>
@@ -36,12 +36,12 @@
       <code>vogelleiche_ecs</code> implements generational entities, change ticks, <code>BlobVec</code> on linear <code>OwningPtr</code>, archetypes, queries, events, and Kahn schedules with <code>0</code> unsafe blocks.
     </td>
     <td width="25%" valign="top">
-      <strong>40,320 LOC Pure Blood</strong><br>
-      <code>24</code> workspace packages across <code>189</code> <code>.blood</code> files — covering math, curves, 2D/3D shapes, 13 color spaces, reflection, app lifecycle, state machines, time, transforms, and input.
+      <strong>61,233 LOC Pure Blood</strong><br>
+      <code>35</code> workspace packages across <code>280</code> <code>.blood</code> files — covering math, curves, 2D/3D shapes, 13 color spaces, reflection, ECS, app, state, time, transforms, input, assets, scenes, meshes, shaders, materials, animation, image, audio, text, and windowing.
     </td>
     <td width="25%" valign="top">
       <strong>Strict Compiler Gates</strong><br>
-      Every merge into <code>main</code> passes <code>blood test</code> (<code>202/202</code>), <code>blood check</code>, and <code>blood lint</code> (<code>0</code> findings) inside isolated git worktrees with zero <code>TODO</code> stubs.
+      Every merge into <code>main</code> passes <code>blood test</code> (<code>274/274</code>), <code>blood check</code>, and <code>blood lint</code> (<code>0</code> findings) inside isolated git worktrees with zero <code>TODO</code> stubs.
     </td>
     <td width="25%" valign="top">
       <strong>Transpiler + Oracle Tree</strong><br>
@@ -60,7 +60,7 @@ Requires **Blood `v0.0.25`** and **Clang 16+**.
 git clone https://github.com/cinderflaer/Vogelleiche.git
 cd Vogelleiche/blood
 
-# Run all 202 workspace unit tests across all 24 packages
+# Run all 274 workspace unit tests across all 35 packages
 blood test
 
 # Type-check, ownership-check, and lint the entire Blood workspace
@@ -103,7 +103,7 @@ All ported engine packages live under [`/blood/crates/`](/blood/crates) and shar
 
 ## Workspace Packages
 
-All **24** ported packages currently live on `main` (see [`/blood/README.md`](/blood/README.md) for the full dependency graph):
+All **35** ported packages currently live on `main` (see [`/blood/README.md`](/blood/README.md) for the full dependency graph):
 
 | Layer | Package | Files | LOC | Tests | Responsibilities |
 | :--- | :--- | ---: | ---: | ---: | :--- |
@@ -131,7 +131,18 @@ All **24** ported packages currently live on `main` (see [`/blood/README.md`](/b
 | **4–6 · Runtime** | [`vogelleiche_settings`](/blood/crates/vogelleiche_settings/README.md) | 3 | 620 | 4 | `SettingValue`, `SettingsStore` (TOML + `VOGELLEICHE_SETTINGS_DIR` + `std.sys.Fs` persistence) |
 | **4–6 · Runtime** | [`vogelleiche_diagnostic`](/blood/crates/vogelleiche_diagnostic/README.md) | 5 | 555 | 4 | `DiagnosticPath`, bounded-history `Diagnostic` (EMA/average), `DiagnosticsStore`, wrapping `FrameCount` |
 | **4–6 · Runtime** | [`vogelleiche_clipboard`](/blood/crates/vogelleiche_clipboard/README.md) | 3 | 221 | 3 | `Clipboard`, `ClipboardContent`, pluggable `ClipboardBackend` |
-| **Total** | **24 Pure Blood Packages** | **189** | **40,320** | **202** | `blood test` (`202/202`) · `blood check` OK · `blood lint` (`0` findings) |
+| **7–9 · Media & Assets** | [`vogelleiche_asset`](/blood/crates/vogelleiche_asset/README.md) | 15 | 2,971 | 15 | `AssetId`/`AssetPath`, generational `Handle`/`Assets<A>`, `MemoryAssetReader`/`FsAssetReader`, `AssetServer`, dependency tracking & hot-reload |
+| **7–9 · Media & Assets** | [`vogelleiche_gilrs`](/blood/crates/vogelleiche_gilrs/README.md) | 6 | 796 | 3 | `GamepadMapping`, `RumbleQueue`, `GilrsBackend` & `GilrsPlugin` syncing directly into `vogelleiche_input.Gamepad` |
+| **7–9 · Media & Assets** | [`vogelleiche_audio`](/blood/crates/vogelleiche_audio/README.md) | 7 | 1,088 | 6 | `Volume` (linear/dB), `PlaybackSettings`, `SpatialListener`/panning, RIFF WAV PCM codec, `AudioSink`, stereo software `AudioMixer` |
+| **7–9 · Media & Assets** | [`vogelleiche_image`](/blood/crates/vogelleiche_image/README.md) | 7 | 1,966 | 6 | `Image` (10 formats, color conversion, blit, linear mipmaps), PPM/BMP/TGA codecs, `TextureAtlasLayout`, guillotine `DynamicTextureAtlasBuilder` |
+| **7–9 · Media & Assets** | [`vogelleiche_mesh`](/blood/crates/vogelleiche_mesh/README.md) | 7 | 2,330 | 7 | `Mesh`, `VertexAttributeValues`, `Indices`, 11 procedural 2D/3D builders, flat/smooth normals, tangents, packed vertex buffers, skinning & morphs |
+| **7–9 · Media & Assets** | [`vogelleiche_scene`](/blood/crates/vogelleiche_scene/README.md) | 9 | 2,547 | 5 | `DynamicScene` (JSON via `vogelleiche_reflect`), `Scene` world snapshots, `EntityMap`, `SceneSpawner` + hot-reload, composable `ScenePatch`/`SceneList` |
+| **7–9 · Media & Assets** | [`vogelleiche_shader`](/blood/crates/vogelleiche_shader/README.md) | 5 | 1,044 | 4 | `Shader` (WGSL/WESL/GLSL/SPIR-V), `ShaderPreprocessor` (`#ifdef`/`#if`/`#import` + cycle detection), `ShaderCache` with transitive invalidation |
+| **7–9 · Media & Assets** | [`vogelleiche_animation`](/blood/crates/vogelleiche_animation/README.md) | 9 | 2,655 | 9 | `AnimationTargetId`, `KeyframeTrack` (linear/step/slerp/cubic Hermite), `AnimationClip`, `AnimationGraph` DAG + masks, `AnimationPlayer`, `AnimationTransitions`, `AnimationEvaluator` |
+| **7–9 · Media & Assets** | [`vogelleiche_material`](/blood/crates/vogelleiche_material/README.md) | 8 | 1,391 | 5 | `AlphaMode`, `RenderPhaseType`, `MaterialBindGroupLayout`, `MaterialPipelineKey`, `MaterialDescriptor`, `MaterialRegistry` |
+| **7–9 · Media & Assets** | [`vogelleiche_text`](/blood/crates/vogelleiche_text/README.md) | 10 | 2,580 | 6 | `Font`/`TextFont`, `TextPipeline` multi-line word-wrap & alignment, `FontAtlas`/`FontAtlasSet`, `TextMasking`, UTF-8-safe `TextEditBuffer` |
+| **7–9 · Media & Assets** | [`vogelleiche_window`](/blood/crates/vogelleiche_window/README.md) | 8 | 1,545 | 6 | `Window`, `WindowResolution` DPI scaling, `CursorOptions`/35 cursor icons, `Monitor`/`VideoMode`, safe `RawHandleWrapper`, all window events & `WindowPlugin` |
+| **Total** | **35 Pure Blood Packages** | **280** | **61,233** | **274** | `blood test` (`274/274`) · `blood check` OK · `blood lint` (`0` findings) |
 
 ---
 
@@ -149,8 +160,8 @@ All **24** ported packages currently live on `main` (see [`/blood/README.md`](/b
 | **Wave 3** | Reflection Core (`reflect`) + Blood `@deriver` replacements for Rust proc-macros | **Core done** (`reflect2` & `@deriver` queued) |
 | **Wave 4** | ECS Kernel (`ecs`: entities, ticks, storage, archetypes, world, queries, events, schedules, hierarchy) | **Core done** (observers/hooks/parallel executor queued) |
 | **Wave 5** | App, Runtime & Input (`app`, `state`, `time`, `transform`, `input`, `log`, `a11y`, `settings`, `diagnostic`, `clipboard`) | **Done (`10/10`)** |
-| **Wave 6** | Assets, Scene, Media, Text & Window (`asset`, `gilrs`, `audio`, `image`, `mesh`, `scene`, `shader`, `animation`, `material`, `text`, `window`) | **Next** |
-| **Wave 7–8** | Camera, Picking, Gizmos, Render Core, PBR, glTF, Solari & Windowing (+ 28.5k LOC `.wesl` shaders) | Queued |
+| **Wave 6** | Assets, Scene, Media, Text & Window (`asset`, `gilrs`, `audio`, `image`, `mesh`, `scene`, `shader`, `animation`, `material`, `text`, `window`) | **Done (`11/11`)** |
+| **Wave 7–8** | Camera, Picking, Gizmos, Render Core, PBR, glTF, Solari & Windowing (+ 28.5k LOC `.wesl` shaders) | **Next** |
 | **Wave 9–10** | UI Stack (`ui`, `ui_widgets`, `ui_render`, `feathers`), DevTools, Remote, Inspector & Umbrella | Queued |
 
 </details>
@@ -173,7 +184,7 @@ Vogelleiche/
 │   ├── workspace.blood          # Pinned toolchain: "0.0.25", members: ["crates/*"]
 │   ├── README.md                # Blood workspace index & dependency overview
 │   └── crates/
-│       └── vogelleiche_*/       # 24 ported Pure-Blood packages (+ per-package README.md)
+│       └── vogelleiche_*/       # 35 ported Pure-Blood packages (+ per-package README.md)
 ├── docs/
 │   ├── README.md                # Documentation index
 │   └── assets/                  # Header & architecture SVGs
