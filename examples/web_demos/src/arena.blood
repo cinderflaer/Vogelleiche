@@ -105,11 +105,15 @@ priv fn arena_init(mut s: DemoEngine) {
     s.max_hp = 100.0
     s.grounded = 1
     s.fire_cd = 0.0
+    s.dash_cd = 0.0
+    s.dash_timer = 0.0
     s.recoil = 0.0
     s.muzzle_flash = 0.0
     s.hurt_flash = 0.0
     s.bob_phase = 0.0
     s.strafe_roll = 0.0
+    s.land_dip = 0.0
+    s.jump_flash = 0.0
     s.ups = 0.0
     s.bhop_chain = 0
     s.bhop_window = 0.0
@@ -329,6 +333,8 @@ priv fn arena_step(
     if s.fire_cd > 0.0 { s.fire_cd -= dt }
     if s.dash_cd > 0.0 { s.dash_cd -= dt }
     if s.dash_timer > 0.0 { s.dash_timer -= dt }
+    if s.land_dip > 0.0 { s.land_dip = vogelleiche_web.max_f32(0.0, s.land_dip - dt * 5.8) }
+    if s.jump_flash > 0.0 { s.jump_flash = vogelleiche_web.max_f32(0.0, s.jump_flash - dt * 5.0) }
     if s.recoil > 0.0 { s.recoil = vogelleiche_web.max_f32(0.0, s.recoil - dt * 5.0) }
     if s.muzzle_flash > 0.0 { s.muzzle_flash -= dt }
     if s.hurt_flash > 0.0 { s.hurt_flash -= dt }
@@ -449,22 +455,24 @@ priv fn arena_step(
     // 1. Bunny-Hop & 2. Slam-Storage Super-Jump & 4. Wall-Kick
     if jump_down && (s.grounded != 0 || s.slam_window > 0.0) {
         if s.slam_window > 0.0 {
-            // Slam-Storage Super-Jump: clean, controlled ~1.6m vault
-            s.vy = 9.4
+            // Slam-Storage Super-Jump: clean, clearly visible ~1.7m vault
+            s.vy = 9.8
             s.vx += wish_x * 1.8
             s.vz += wish_z * 1.8
             arena_clamp_horiz(mut s, max_bhop_speed)
             s.slam_window = 0.0
             s.slam_charge = 0.0
             s.grounded = 0
+            s.jump_flash = 1.0
             s.bhop_chain += 1
             arena_set_tech(mut s, TECH_SLAM_STORAGE)
             s.sfx.push(vogelleiche_web.SFX_SLAM_LAUNCH)
             arena_burst(mut s, s.px, 0.1, s.pz, vogelleiche_web.pack_rgba(255, 224, 92), 8)
         } else {
-            // Normal crisp jump: vy=6.4 (~0.73m peak, ~0.46s airtime)
-            s.vy = 6.4
+            // Normal crisp jump: vy=7.2 (~0.92m peak, ~0.51s airtime — unmistakably visible!)
+            s.vy = 7.2
             s.grounded = 0
+            s.jump_flash = 0.75
             if s.bhop_window > 0.0 {
                 s.bhop_chain += 1
                 let boost: f32 = 1.07
@@ -522,10 +530,12 @@ priv fn arena_step(
         if s.vy > 0.0 { s.vy = 0.0 }
     }
 
-    // Landing check + Slam impact
+    // Landing check + Slam impact + tactile springy landing dip
     if s.py <= 0.0 {
         s.py = 0.0
         if s.grounded == 0 {
+            let impact = vogelleiche_web.abs_f32(s.vy)
+            s.land_dip = vogelleiche_web.clamp_f32(impact / 11.0, 0.30, 1.0)
             if s.slamming != 0 {
                 s.slamming = 0
                 s.slam_window = 0.28
@@ -1095,7 +1105,17 @@ priv fn arena_render_orb_sprite(
 /// High-detail multi-part First-Person Rocket/Rail Launcher viewmodel at 640x360.
 priv fn arena_render_viewmodel(s: DemoEngine, mut fb: [u32], w: i32, h: i32) {
     let bob_x = (vogelleiche_web.sin_f32(s.bob_phase) * 9.0 + s.strafe_roll * 14.0).to_i32()
-    let bob_y = (vogelleiche_web.abs_f32(vogelleiche_web.cos_f32(s.bob_phase)) * 7.0).to_i32() + (s.recoil * 26.0).to_i32()
+    // Tactile jump/fall inertia + springy landing dip on weapon viewmodel
+    let air_inertia = if s.grounded == 0 {
+        vogelleiche_web.clamp_f32(s.vy * 2.4, -14.0, 22.0).to_i32()
+    } else {
+        0
+    }
+    let dip_y = (s.land_dip * 20.0).to_i32()
+    let bob_y = (vogelleiche_web.abs_f32(vogelleiche_web.cos_f32(s.bob_phase)) * 7.0).to_i32()
+        + (s.recoil * 26.0).to_i32()
+        + air_inertia
+        + dip_y
     let gx = w - 216 + bob_x
     let gy = h - 134 + bob_y
 
@@ -1163,14 +1183,16 @@ priv fn arena_render_viewmodel(s: DemoEngine, mut fb: [u32], w: i32, h: i32) {
 }
 
 priv fn arena_render(mut s: DemoEngine, mut fb: [u32], w: i32, h: i32) {
-    let horizon = (h / 2) + (s.pitch * 220.0).to_i32()
+    let horizon = (h / 2) + (s.pitch * 220.0).to_i32() - (s.land_dip * 10.0).to_i32()
     let grav_active = s.grav_flip_timer > 0.0
     let dir_x = vogelleiche_web.cos_f32(s.yaw)
     let dir_z = vogelleiche_web.sin_f32(s.yaw)
-    let plane_x = -dir_z * 0.68
-    let plane_z = dir_x * 0.68
-    // Grounded eye height: steady 0.78 on ground, smooth elevation while jumping
-    let eye_h = 0.78 + s.py * 0.28
+    // Dynamic speed FOV widening (0.68 base -> up to 0.78 during high-speed bhop/dash)
+    let fov_w = 0.68 + vogelleiche_web.clamp_f32((s.ups - 350.0) / 2200.0, 0.0, 0.10)
+    let plane_x = -dir_z * fov_w
+    let plane_z = dir_x * fov_w
+    // Clearly visible vertical jump elevation (0.78 on ground -> ~1.30 on normal jump -> ~1.75 on slam-storage) + landing dip
+    let eye_h = vogelleiche_web.max_f32(0.45, 0.78 + s.py * 0.56 - s.land_dip * 0.22)
     let y_scale = h.to_f32() * 1.35 / 1.56
     let pulse_i = (vogelleiche_web.sin_f32(s.time * 4.5) * 24.0).to_i32()
 
@@ -1381,10 +1403,40 @@ priv fn arena_render(mut s: DemoEngine, mut fb: [u32], w: i32, h: i32) {
     // 8. High-Detail First-Person Rocket/Rail Launcher Viewmodel
     arena_render_viewmodel(s, mut fb, w, h)
 
-    // 9. Hurt vignette tint
+    // 9. Hurt vignette tint & takeoff edge flash
     if s.hurt_flash > 0.0 {
         vogelleiche_web.fill_rect_alpha(mut fb, w, h, 0, 0, w, h, vogelleiche_web.pack_rgba(229, 20, 42), 70)
     }
+    if s.jump_flash > 0.0 {
+        let ja = (s.jump_flash * 52.0).to_u32()
+        vogelleiche_web.fill_rect_alpha(mut fb, w, h, 0, h - 18, w, 18, vogelleiche_web.pack_rgba(56, 224, 245), ja)
+    }
+
+    // 9b. Vertical Altitude / Airborne Gauge (left margin — makes jump height unmistakably visible!)
+    let gx0 = 12
+    let gy0 = 124
+    let gh = 92
+    vogelleiche_web.fill_rect_alpha(mut fb, w, h, gx0, gy0, 12, gh, vogelleiche_web.pack_rgba(8, 8, 12), 205)
+    vogelleiche_web.stroke_rect(mut fb, w, h, gx0, gy0, 12, gh, vogelleiche_web.pack_rgba(56, 58, 70))
+    let alt_norm = vogelleiche_web.clamp_f32(s.py / 2.2, 0.0, 1.0)
+    let fill_h = (alt_norm * (gh - 4).to_f32()).to_i32()
+    if fill_h > 0 {
+        let alt_col = if s.py > 1.15 {
+            vogelleiche_web.pack_rgba(255, 196, 56)
+        } else if grav_active {
+            vogelleiche_web.pack_rgba(32, 232, 148)
+        } else {
+            vogelleiche_web.pack_rgba(56, 224, 245)
+        }
+        vogelleiche_web.fill_rect(mut fb, w, h, gx0 + 2, gy0 + gh - 2 - fill_h, 8, fill_h, alt_col)
+    }
+    let state_lbl = if s.grounded == 0 { "AIR" } else { "GND" }
+    let state_col = if s.grounded == 0 {
+        vogelleiche_web.pack_rgba(56, 224, 245)
+    } else {
+        vogelleiche_web.pack_rgba(128, 130, 144)
+    }
+    vogelleiche_web.draw_text_5x7(mut fb, w, h, gx0 - 2, gy0 + gh + 5, state_lbl, state_col, 1)
 
     // 10. Crisp 640x360 cyan crosshair
     let cx = w / 2
