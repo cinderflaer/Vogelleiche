@@ -1,0 +1,222 @@
+namespace vogelleiche_ecs.hooks
+
+priv const HOOK_LOG_CAP: u64 = 128
+
+priv fn init_hook_log(mut w: vogelleiche_ecs.world.World) {
+    let cid = w.register_resource(
+        vogelleiche_ecs.component.ComponentDescriptor.new_resource("HookLog", HOOK_LOG_CAP, 1),
+    )
+    let init: Vec<u8> = Vec.filled(HOOK_LOG_CAP, 0)
+    let res = try w.insert_resource(cid, init.view_of())
+    assert(res.is_ok())
+}
+
+priv fn push_hook_log(mut w: vogelleiche_ecs.world.World, entry: u8) {
+    let tid = vogelleiche_platform.collections.TypeId.of_name("HookLog")
+    let cid = match w.components.resource_id(tid) {
+        .Some(id) => id
+        .None => return
+    }
+    let bytes = match w.get_resource(cid) {
+        .Some(b) => b
+        .None => return
+    }
+    let count = bytes[0].to_u64()
+    if count + 1 < HOOK_LOG_CAP {
+        bytes[count + 1] = entry
+        bytes[0] = (count + 1).to_u8()
+    }
+    let res = try w.insert_resource(cid, bytes.view_of())
+    assert(res.is_ok())
+}
+
+priv fn read_hook_log(w: vogelleiche_ecs.world.World) -> Vec<u8> {
+    let tid = vogelleiche_platform.collections.TypeId.of_name("HookLog")
+    let cid = match w.components.resource_id(tid) {
+        .Some(id) => id
+        .None => return []
+    }
+    let bytes = match w.get_resource(cid) {
+        .Some(b) => b
+        .None => return []
+    }
+    let count = bytes[0].to_u64()
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(bytes[i + 1])
+    }
+    out
+}
+
+priv fn phase_code(p: LifecyclePhase) -> u8 {
+    match p {
+        .OnAdd => 1
+        .OnInsert => 2
+        .OnReplace => 3
+        .OnRemove => 4
+        .OnDespawn => 5
+    }
+}
+
+/// Encodes `(component_id.raw() * 10 + phase_code)` and also records the first byte of the
+/// component value if readable on `world`.
+priv fn hook_record_with_value(ctx: HookContext, mut w: vogelleiche_ecs.world.World) {
+    let tag = (ctx.component_id.raw().to_u8() * 10) + phase_code(ctx.phase)
+    push_hook_log(mut w, tag)
+    let val: u8 = match w.get_component(ctx.entity, ctx.component_id) {
+        .Some(b) => if b.len() > 0 { b[0] } else { 255 }
+        .None => 255
+    }
+    push_hook_log(mut w, val)
+}
+
+/// Records only `(component_id.raw() * 10 + phase_code)`.
+priv fn hook_record_tag(ctx: HookContext, mut w: vogelleiche_ecs.world.World) {
+    let tag = (ctx.component_id.raw().to_u8() * 10) + phase_code(ctx.phase)
+    push_hook_log(mut w, tag)
+}
+
+test "hooks insert overwrite and remove fire exact lifecycle sequence" {
+    let w = vogelleiche_ecs.world.World.new()
+    init_hook_log(mut w)
+    // HookLog is resource id 0, so Health gets ComponentId(1).
+    let health_id = w.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("Health", .Table, 1, 1),
+    )
+    assert(health_id.raw() == 1)
+
+    let reg = ComponentHookRegistry.new()
+    let hooks = ComponentHooks.new()
+        .with_on_add(hook_record_with_value)
+        .with_on_insert(hook_record_with_value)
+        .with_on_replace(hook_record_with_value)
+        .with_on_remove(hook_record_with_value)
+    assert(hooks.has_any())
+    reg.register(health_id, move hooks)
+    assert(reg.len() == 1)
+    assert(reg.contains(health_id))
+
+    let e = w.spawn_empty()
+
+    // 1. First insert: OnAdd (11) -> OnInsert (12), both seeing new value 50.
+    let v50: Vec<u8> = [50]
+    try {
+        insert_with_hooks(mut w, reg, e, health_id, v50.view_of())?
+    } catch { _ => return assert(false) }
+
+    // 2. Overwrite: OnReplace (13) sees OLD value 50 -> OnInsert (12) sees NEW value 90.
+    let v90: Vec<u8> = [90]
+    try {
+        insert_with_hooks(mut w, reg, e, health_id, v90.view_of())?
+    } catch { _ => return assert(false) }
+
+    // 3. Remove: OnRemove (14) sees value 90 before removal, and returns [90].
+    let removed = try {
+        remove_with_hooks(mut w, reg, e, health_id)?
+    } catch { _ => return assert(false) }
+    assert(removed is .Some(_))
+    if removed is .Some(rb) {
+        assert(rb.len() == 1 && rb[0] == 90)
+    }
+
+    // 4. Removing again when absent returns .None and fires no hooks.
+    let removed2 = try {
+        remove_with_hooks(mut w, reg, e, health_id)?
+    } catch { _ => return assert(false) }
+    assert(removed2.is_none())
+
+    let log = read_hook_log(w)
+    // Expected pairs: (11,50), (12,50), (13,50), (12,90), (14,90) => 10 bytes.
+    assert(log.len() == 10)
+    assert(log[0] == 11 && log[1] == 50)
+    assert(log[2] == 12 && log[3] == 50)
+    assert(log[4] == 13 && log[5] == 50)
+    assert(log[6] == 12 && log[7] == 90)
+    assert(log[8] == 14 && log[9] == 90)
+}
+
+test "hooks despawn fires OnReplace OnRemove OnDespawn in reverse component order" {
+    let w = vogelleiche_ecs.world.World.new()
+    init_hook_log(mut w)
+    let c1 = w.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("CompA", .Table, 1, 1),
+    )
+    let c2 = w.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("CompB", .SparseSet, 1, 1),
+    )
+    let c3 = w.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("CompC", .Table, 1, 1),
+    )
+    assert(c1.raw() == 1 && c2.raw() == 2 && c3.raw() == 3)
+
+    let reg = ComponentHookRegistry.new()
+    reg.set_on_replace(c1, hook_record_tag)
+    reg.set_on_remove(c1, hook_record_tag)
+    reg.set_on_despawn(c1, hook_record_tag)
+
+    reg.set_on_replace(c2, hook_record_tag)
+    reg.set_on_remove(c2, hook_record_tag)
+    reg.set_on_despawn(c2, hook_record_tag)
+
+    reg.set_on_replace(c3, hook_record_tag)
+    reg.set_on_remove(c3, hook_record_tag)
+    reg.set_on_despawn(c3, hook_record_tag)
+
+    let e = w.spawn_empty()
+    let b1: Vec<u8> = [1]
+    let b2: Vec<u8> = [2]
+    let b3: Vec<u8> = [3]
+    try {
+        w.insert_component(e, c1, b1.view_of())?
+        w.insert_component(e, c2, b2.view_of())?
+        w.insert_component(e, c3, b3.view_of())?
+    } catch { _ => return assert(false) }
+
+    assert(despawn_with_hooks(mut w, reg, e))
+    assert(!w.contains_entity(e))
+    // Despawning again returns false and fires no hooks.
+    assert(!despawn_with_hooks(mut w, reg, e))
+
+    let log = read_hook_log(w)
+    // Reverse order: c3 (33,34,35), c2 (23,24,25), c1 (13,14,15).
+    assert(log.len() == 9)
+    assert(log[0] == 33 && log[1] == 34 && log[2] == 35)
+    assert(log[3] == 23 && log[4] == 24 && log[5] == 25)
+    assert(log[6] == 13 && log[7] == 14 && log[8] == 15)
+}
+
+test "hooks required components fire OnAdd and OnInsert and unregister stops hooks" {
+    let w = vogelleiche_ecs.world.World.new()
+    init_hook_log(mut w)
+    let transform_id = w.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("Transform", .Table, 1, 1),
+    )
+    let sprite_id = w.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("Sprite", .Table, 1, 1),
+    )
+    let default_t: Vec<u8> = [7]
+    try {
+        w.register_required_component(sprite_id, transform_id, move default_t)?
+    } catch { _ => return assert(false) }
+
+    let reg = ComponentHookRegistry.new()
+    reg.set_on_add(transform_id, hook_record_tag)
+    reg.set_on_insert(transform_id, hook_record_tag)
+    reg.set_on_add(sprite_id, hook_record_tag)
+    reg.set_on_insert(sprite_id, hook_record_tag)
+
+    let e = w.spawn_empty()
+    let s_val: Vec<u8> = [42]
+    try {
+        insert_with_hooks(mut w, reg, e, sprite_id, s_val.view_of())?
+    } catch { _ => return assert(false) }
+
+    // Sprite (id 2): 21, 22; required Transform (id 1): 11, 12.
+    let log = read_hook_log(w)
+    assert(log.len() == 4)
+    assert(log[0] == 21 && log[1] == 22)
+    assert(log[2] == 11 && log[3] == 12)
+
+    assert(reg.unregister(sprite_id))
+    assert(!reg.contains(sprite_id))
+}

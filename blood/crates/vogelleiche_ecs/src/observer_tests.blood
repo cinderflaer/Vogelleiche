@@ -1,0 +1,244 @@
+namespace vogelleiche_ecs.observer
+
+priv const LOG_CAPACITY: u64 = 64
+
+priv fn register_log_resource(mut w: vogelleiche_ecs.world.World) -> vogelleiche_ecs.component.ComponentId {
+    let cid = w.register_resource(
+        vogelleiche_ecs.component.ComponentDescriptor.new_resource("ObserverLog", LOG_CAPACITY, 1),
+    )
+    let init: Vec<u8> = Vec.filled(LOG_CAPACITY, 0)
+    let res = try w.insert_resource(cid, init.view_of())
+    assert(res.is_ok())
+    cid
+}
+
+priv fn push_log(mut w: vogelleiche_ecs.world.World, code: u8) {
+    let tid = vogelleiche_platform.collections.TypeId.of_name("ObserverLog")
+    let cid = match w.components.resource_id(tid) {
+        .Some(id) => id
+        .None => return
+    }
+    let bytes = match w.get_resource(cid) {
+        .Some(b) => b
+        .None => return
+    }
+    let count = bytes[0].to_u64()
+    if count + 1 < LOG_CAPACITY {
+        bytes[count + 1] = code
+        bytes[0] = (count + 1).to_u8()
+    }
+    let res = try w.insert_resource(cid, bytes.view_of())
+    assert(res.is_ok())
+}
+
+priv fn read_log(w: vogelleiche_ecs.world.World) -> Vec<u8> {
+    let tid = vogelleiche_platform.collections.TypeId.of_name("ObserverLog")
+    let cid = match w.components.resource_id(tid) {
+        .Some(id) => id
+        .None => return []
+    }
+    let bytes = match w.get_resource(cid) {
+        .Some(b) => b
+        .None => return []
+    }
+    let count = bytes[0].to_u64()
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(bytes[i + 1])
+    }
+    out
+}
+
+priv fn obs_global_1(mut ctx: TriggerContext, mut w: vogelleiche_ecs.world.World) {
+    let _ = ctx
+    push_log(mut w, 1)
+}
+
+priv fn obs_entity_2(mut ctx: TriggerContext, mut w: vogelleiche_ecs.world.World) {
+    let _ = ctx
+    push_log(mut w, 2)
+}
+
+priv fn obs_comp_3(mut ctx: TriggerContext, mut w: vogelleiche_ecs.world.World) {
+    let _ = ctx
+    push_log(mut w, 3)
+}
+
+priv fn obs_ent_comp_4(mut ctx: TriggerContext, mut w: vogelleiche_ecs.world.World) {
+    let _ = ctx
+    push_log(mut w, 4)
+}
+
+priv fn obs_child_record(mut ctx: TriggerContext, mut w: vogelleiche_ecs.world.World) {
+    assert(ctx.depth == 0)
+    push_log(mut w, 10)
+}
+
+priv fn obs_parent_record(mut ctx: TriggerContext, mut w: vogelleiche_ecs.world.World) {
+    assert(ctx.depth == 1)
+    assert(ctx.target_entity() != ctx.original_entity())
+    push_log(mut w, 20)
+}
+
+priv fn obs_parent_stop(mut ctx: TriggerContext, mut w: vogelleiche_ecs.world.World) {
+    assert(ctx.depth == 1)
+    push_log(mut w, 21)
+    ctx.stop_propagation()
+}
+
+priv fn obs_grandparent_record(mut ctx: TriggerContext, mut w: vogelleiche_ecs.world.World) {
+    assert(ctx.depth == 2)
+    push_log(mut w, 30)
+}
+
+priv fn obs_payload_check(mut ctx: TriggerContext, mut w: vogelleiche_ecs.world.World) {
+    if ctx.event.payload_str == "ping" && ctx.event.payload_bytes.len() == 2 {
+        push_log(mut w, ctx.event.payload_bytes[0])
+        push_log(mut w, ctx.event.payload_bytes[1])
+    }
+}
+
+test "observer global entity component targets and deterministic order" {
+    let w = vogelleiche_ecs.world.World.new()
+    let _ = register_log_resource(mut w)
+    let pos_id = w.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("Pos", .Table, 4, 4),
+    )
+    let vel_id = w.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("Vel", .Table, 4, 4),
+    )
+    let e1 = w.spawn_empty()
+    let e2 = w.spawn_empty()
+
+    let reg = ObserverRegistry.new()
+    let id1 = reg.observe_global("g1", .OnInsert, obs_global_1)
+    let id2 = reg.observe_entity("e1", .OnInsert, e1, obs_entity_2)
+    let id3 = reg.observe_component("pos", .OnInsert, pos_id, obs_comp_3)
+    let id4 = reg.observe_entity_component("e1_pos", .OnInsert, e1, pos_id, obs_ent_comp_4)
+    let _ = reg.observe_entity("e2", .OnInsert, e2, obs_entity_2)
+    let _ = reg.observe_component("vel", .OnInsert, vel_id, obs_comp_3)
+    assert(reg.len() == 6)
+
+    let ev = TriggerEvent.new(.OnInsert).with_entity(e1).with_component(pos_id)
+    let fired = reg.trigger(mut w, move ev)
+    assert(fired == 4)
+
+    let log = read_log(w)
+    assert(log.len() == 4)
+    assert(log[0] == 1)
+    assert(log[1] == 2)
+    assert(log[2] == 3)
+    assert(log[3] == 4)
+
+    // Disable id2 and unregister id3; remaining matching observers stay in registration order.
+    assert(reg.set_enabled(id2, false))
+    assert(reg.unregister(id3))
+    assert(!reg.contains(id3))
+    assert(reg.contains(id1))
+    assert(reg.contains(id4))
+
+    let ev2 = TriggerEvent.new(.OnInsert).with_entity(e1).with_component(pos_id)
+    let fired2 = reg.trigger(mut w, move ev2)
+    assert(fired2 == 2)
+
+    let log2 = read_log(w)
+    assert(log2.len() == 6)
+    assert(log2[4] == 1)
+    assert(log2[5] == 4)
+}
+
+test "observer hierarchy bubbling and stop_propagation" {
+    let w = vogelleiche_ecs.world.World.new()
+    let _ = register_log_resource(mut w)
+    let h = vogelleiche_ecs.hierarchy.register_hierarchy(mut w)
+
+    let grandparent = w.spawn_empty()
+    let parent = w.spawn_empty()
+    let child = w.spawn_empty()
+    try {
+        vogelleiche_ecs.hierarchy.set_parent(mut w, h, parent, grandparent)?
+        vogelleiche_ecs.hierarchy.set_parent(mut w, h, child, parent)?
+    } catch { _ => return assert(false) }
+
+    let reg = ObserverRegistry.new()
+    let _ = reg.observe_global("global_click", .Custom("click"), obs_global_1)
+    let _ = reg.observe_entity("child_click", .Custom("click"), child, obs_child_record)
+    let _ = reg.observe_entity("parent_click", .Custom("click"), parent, obs_parent_record)
+    let _ = reg.observe_entity("gp_click", .Custom("click"), grandparent, obs_grandparent_record)
+
+    // 1. Non-propagating event only hits depth 0 (global + child).
+    let ev_local = TriggerEvent.new(.Custom("click")).with_entity(child).with_propagate(false)
+    let fired_local = trigger_with_hierarchy(mut reg, mut w, move ev_local)
+    assert(fired_local == 2)
+    let log1 = read_log(w)
+    assert(log1.len() == 2)
+    assert(log1[0] == 1)
+    assert(log1[1] == 10)
+
+    // 2. Propagating event bubbles child -> parent -> grandparent (global fires once at depth 0).
+    let ev_bubble = TriggerEvent.new(.Custom("click")).with_entity(child).with_propagate(true)
+    let fired_bubble = trigger_with_hierarchy(mut reg, mut w, move ev_bubble)
+    assert(fired_bubble == 4)
+    let log2 = read_log(w)
+    assert(log2.len() == 6)
+    assert(log2[2] == 1)
+    assert(log2[3] == 10)
+    assert(log2[4] == 20)
+    assert(log2[5] == 30)
+
+    // 3. Adding a stop_propagation observer on parent blocks grandparent.
+    let _ = reg.observe_entity("parent_stop", .Custom("click"), parent, obs_parent_stop)
+    let ev_stop = TriggerEvent.new(.Custom("click")).with_entity(child).with_propagate(true)
+    let fired_stop = trigger_with_hierarchy(mut reg, mut w, move ev_stop)
+    assert(fired_stop == 4)
+    let log3 = read_log(w)
+    assert(log3.len() == 10)
+    assert(log3[6] == 1)
+    assert(log3[7] == 10)
+    assert(log3[8] == 20)
+    assert(log3[9] == 21)
+}
+
+test "observer deferred trigger queue FIFO flush and payloads" {
+    let w = vogelleiche_ecs.world.World.new()
+    let _ = register_log_resource(mut w)
+    let h = vogelleiche_ecs.hierarchy.register_hierarchy(mut w)
+
+    let parent = w.spawn_empty()
+    let child = w.spawn_empty()
+    try {
+        vogelleiche_ecs.hierarchy.set_parent(mut w, h, child, parent)?
+    } catch { _ => return assert(false) }
+
+    let reg = ObserverRegistry.new()
+    let _ = reg.observe_global("payload", .Custom("net"), obs_payload_check)
+    let _ = reg.observe_entity("child_ev", .Custom("bubble"), child, obs_child_record)
+    let _ = reg.observe_entity("parent_ev", .Custom("bubble"), parent, obs_parent_record)
+
+    let queue = TriggerQueue.new()
+    assert(queue.is_empty())
+
+    let p1: Vec<u8> = [77, 88]
+    queue.push(
+        TriggerEvent.new(.Custom("net"))
+            .with_payload_str("ping")
+            .with_payload_bytes(move p1),
+    )
+    queue.push(
+        TriggerEvent.new(.Custom("bubble"))
+            .with_entity(child)
+            .with_propagate(true),
+    )
+    assert(queue.len() == 2)
+
+    let total_fired = queue.flush(mut reg, mut w)
+    assert(total_fired == 3)
+    assert(queue.is_empty())
+
+    let log = read_log(w)
+    assert(log.len() == 4)
+    assert(log[0] == 77)
+    assert(log[1] == 88)
+    assert(log[2] == 10)
+    assert(log[3] == 20)
+}

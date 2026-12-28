@@ -1,0 +1,481 @@
+namespace vogelleiche_ecs.observer
+
+/// Unique identifier for a registered observer in an `ObserverRegistry`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct ObserverId {
+    pub id: u64
+}
+
+/// Creates an `ObserverId` from a raw `u64`.
+pub fn ObserverId.new(id: u64) -> ObserverId {
+    ObserverId { id }
+}
+
+/// Event kind that activates an observer.
+@derive(Eq, Hash)
+pub enum ObserverTriggerKind {
+    /// Fired when a component is newly added to an entity.
+    OnAdd
+    /// Fired whenever a component is inserted (new or overwrite).
+    OnInsert
+    /// Fired before an existing component is overwritten or despawned.
+    OnReplace
+    /// Fired when a component is removed from an entity.
+    OnRemove
+    /// Fired when an entity is despawned.
+    OnDespawn
+    /// User-defined named trigger event.
+    Custom(str)
+}
+
+/// Scope that determines which trigger events an observer listens to.
+@derive(Copy, Eq, Hash)
+pub enum ObserverTarget {
+    /// Listens to all matching events regardless of entity or component.
+    Global
+    /// Listens to matching events targeting a specific entity (including bubbled events).
+    Entity(vogelleiche_ecs.entity.Entity)
+    /// Listens to matching events carrying a specific `ComponentId`.
+    Component(vogelleiche_ecs.component.ComponentId)
+    /// Listens to matching events targeting both a specific entity and `ComponentId`.
+    EntityComponent(vogelleiche_ecs.entity.Entity, vogelleiche_ecs.component.ComponentId)
+}
+
+/// Event payload dispatched through an `ObserverRegistry`.
+pub struct TriggerEvent {
+    pub kind: ObserverTriggerKind
+    pub entity: Option<vogelleiche_ecs.entity.Entity>
+    pub component: Option<vogelleiche_ecs.component.ComponentId>
+    pub payload_str: str
+    pub payload_bytes: Vec<u8>
+    pub propagate: bool
+}
+
+/// Creates a new `TriggerEvent` with no target entity/component, empty payload, and `propagate: false`.
+pub fn TriggerEvent.new(move kind: ObserverTriggerKind) -> TriggerEvent {
+    TriggerEvent {
+        kind: move kind
+        entity: .None
+        component: .None
+        payload_str: ""
+        payload_bytes: []
+        propagate: false
+    }
+}
+
+/// Sets the target `Entity` for this `TriggerEvent`.
+pub fn TriggerEvent.with_entity(
+    move ev: TriggerEvent,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> TriggerEvent {
+    TriggerEvent {
+        kind: move ev.kind
+        entity: .Some(entity)
+        component: ev.component
+        payload_str: move ev.payload_str
+        payload_bytes: move ev.payload_bytes
+        propagate: ev.propagate
+    }
+}
+
+/// Sets the target `ComponentId` for this `TriggerEvent`.
+pub fn TriggerEvent.with_component(
+    move ev: TriggerEvent,
+    component: vogelleiche_ecs.component.ComponentId,
+) -> TriggerEvent {
+    TriggerEvent {
+        kind: move ev.kind
+        entity: ev.entity
+        component: .Some(component)
+        payload_str: move ev.payload_str
+        payload_bytes: move ev.payload_bytes
+        propagate: ev.propagate
+    }
+}
+
+/// Sets the string payload for this `TriggerEvent`.
+pub fn TriggerEvent.with_payload_str(move ev: TriggerEvent, payload: str) -> TriggerEvent {
+    TriggerEvent {
+        kind: move ev.kind
+        entity: ev.entity
+        component: ev.component
+        payload_str: payload.clone()
+        payload_bytes: move ev.payload_bytes
+        propagate: ev.propagate
+    }
+}
+
+/// Sets the binary payload for this `TriggerEvent`.
+pub fn TriggerEvent.with_payload_bytes(move ev: TriggerEvent, move payload: Vec<u8>) -> TriggerEvent {
+    TriggerEvent {
+        kind: move ev.kind
+        entity: ev.entity
+        component: ev.component
+        payload_str: move ev.payload_str
+        payload_bytes: move payload
+        propagate: ev.propagate
+    }
+}
+
+/// Enables or disables upward hierarchy bubbling along `ChildOf` parents.
+pub fn TriggerEvent.with_propagate(move ev: TriggerEvent, propagate: bool) -> TriggerEvent {
+    TriggerEvent {
+        kind: move ev.kind
+        entity: ev.entity
+        component: ev.component
+        payload_str: move ev.payload_str
+        payload_bytes: move ev.payload_bytes
+        propagate
+    }
+}
+
+/// Runtime context passed to an observer callback during dispatch.
+pub struct TriggerContext {
+    pub event: TriggerEvent
+    pub current_entity: Option<vogelleiche_ecs.entity.Entity>
+    pub depth: u64
+    priv stopped: bool
+}
+
+/// Creates a `TriggerContext` for an event at `current_entity` and bubble `depth`.
+pub fn TriggerContext.new(
+    move event: TriggerEvent,
+    current_entity: Option<vogelleiche_ecs.entity.Entity>,
+    depth: u64,
+) -> TriggerContext {
+    TriggerContext {
+        event: move event
+        current_entity
+        depth
+        stopped: false
+    }
+}
+
+/// Stops upward hierarchy propagation after the current entity's observers complete.
+pub fn TriggerContext.stop_propagation(mut ctx: TriggerContext) {
+    ctx.stopped = true
+}
+
+/// Returns `true` if `stop_propagation()` has been called on this context.
+pub fn TriggerContext.is_stopped(ctx: TriggerContext) -> bool {
+    ctx.stopped
+}
+
+/// Returns the entity currently being visited (the original target at depth 0, or an ancestor).
+pub fn TriggerContext.target_entity(ctx: TriggerContext) -> Option<vogelleiche_ecs.entity.Entity> {
+    ctx.current_entity
+}
+
+/// Returns the original entity on which the event was triggered.
+pub fn TriggerContext.original_entity(ctx: TriggerContext) -> Option<vogelleiche_ecs.entity.Entity> {
+    ctx.event.entity
+}
+
+/// Function pointer wrapper invoked when an observer matches a `TriggerEvent`.
+@derive(Copy)
+pub struct ObserverCallback {
+    pub func: fn(mut TriggerContext, mut vogelleiche_ecs.world.World) -> ()
+}
+
+/// Wraps a pure function pointer in an `ObserverCallback`.
+pub fn ObserverCallback.new(
+    func: fn(mut TriggerContext, mut vogelleiche_ecs.world.World) -> (),
+) -> ObserverCallback {
+    ObserverCallback { func }
+}
+
+/// Metadata and callback describing a registered observer.
+pub struct ObserverDescriptor {
+    pub id: ObserverId
+    pub name: str
+    pub kind: ObserverTriggerKind
+    pub target: ObserverTarget
+    pub callback: ObserverCallback
+    pub enabled: bool
+}
+
+/// Registry storing observers in deterministic registration order and dispatching triggers.
+pub struct ObserverRegistry {
+    priv observers: Vec<ObserverDescriptor>
+    priv next_id: u64
+}
+
+/// Creates an empty `ObserverRegistry`.
+pub fn ObserverRegistry.new() -> ObserverRegistry {
+    ObserverRegistry {
+        observers: []
+        next_id: 0
+    }
+}
+
+/// Returns the number of registered observers.
+pub fn ObserverRegistry.len(reg: ObserverRegistry) -> u64 {
+    reg.observers.len()
+}
+
+/// Returns `true` if no observers are registered.
+pub fn ObserverRegistry.is_empty(reg: ObserverRegistry) -> bool {
+    reg.observers.is_empty()
+}
+
+/// Registers an observer and returns its unique `ObserverId`.
+pub fn ObserverRegistry.register(
+    mut reg: ObserverRegistry,
+    name: str,
+    move kind: ObserverTriggerKind,
+    target: ObserverTarget,
+    callback: ObserverCallback,
+) -> ObserverId {
+    let id = ObserverId.new(reg.next_id)
+    reg.next_id += 1
+    reg.observers.push(ObserverDescriptor {
+        id
+        name: name.clone()
+        kind: move kind
+        target
+        callback
+        enabled: true
+    })
+    id
+}
+
+/// Registers a global observer for `kind`.
+pub fn ObserverRegistry.observe_global(
+    mut reg: ObserverRegistry,
+    name: str,
+    move kind: ObserverTriggerKind,
+    func: fn(mut TriggerContext, mut vogelleiche_ecs.world.World) -> (),
+) -> ObserverId {
+    reg.register(name, move kind, .Global, ObserverCallback.new(func))
+}
+
+/// Registers an entity-targeted observer for `kind` on `entity`.
+pub fn ObserverRegistry.observe_entity(
+    mut reg: ObserverRegistry,
+    name: str,
+    move kind: ObserverTriggerKind,
+    entity: vogelleiche_ecs.entity.Entity,
+    func: fn(mut TriggerContext, mut vogelleiche_ecs.world.World) -> (),
+) -> ObserverId {
+    reg.register(name, move kind, .Entity(entity), ObserverCallback.new(func))
+}
+
+/// Registers a component-targeted observer for `kind` on `component`.
+pub fn ObserverRegistry.observe_component(
+    mut reg: ObserverRegistry,
+    name: str,
+    move kind: ObserverTriggerKind,
+    component: vogelleiche_ecs.component.ComponentId,
+    func: fn(mut TriggerContext, mut vogelleiche_ecs.world.World) -> (),
+) -> ObserverId {
+    reg.register(name, move kind, .Component(component), ObserverCallback.new(func))
+}
+
+/// Registers an observer matching both `entity` and `component` for `kind`.
+pub fn ObserverRegistry.observe_entity_component(
+    mut reg: ObserverRegistry,
+    name: str,
+    move kind: ObserverTriggerKind,
+    entity: vogelleiche_ecs.entity.Entity,
+    component: vogelleiche_ecs.component.ComponentId,
+    func: fn(mut TriggerContext, mut vogelleiche_ecs.world.World) -> (),
+) -> ObserverId {
+    reg.register(name, move kind, .EntityComponent(entity, component), ObserverCallback.new(func))
+}
+
+/// Returns `true` if an observer with `id` is currently registered.
+pub fn ObserverRegistry.contains(reg: ObserverRegistry, id: ObserverId) -> bool {
+    for i in 0..reg.observers.len() {
+        if reg.observers[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Enables or disables an existing observer by `id`, returning `true` if found.
+pub fn ObserverRegistry.set_enabled(mut reg: ObserverRegistry, id: ObserverId, enabled: bool) -> bool {
+    for i in 0..reg.observers.len() {
+        if reg.observers[i].id == id {
+            reg.observers[i].enabled = enabled
+            return true
+        }
+    }
+    false
+}
+
+/// Removes an observer by `id` while preserving deterministic registration order.
+pub fn ObserverRegistry.unregister(mut reg: ObserverRegistry, id: ObserverId) -> bool {
+    let kept: Vec<ObserverDescriptor> = []
+    let found = false
+    for i in 0..reg.observers.len() {
+        if reg.observers[i].id == id {
+            found = true
+        } else {
+            let obs = reg.observers[i].clone()
+            kept.push(move obs)
+        }
+    }
+    reg.observers = move kept
+    found
+}
+
+priv fn observer_matches_step(
+    obs: ObserverDescriptor,
+    event: TriggerEvent,
+    current_entity: Option<vogelleiche_ecs.entity.Entity>,
+    include_global_and_component: bool,
+) -> bool {
+    if !obs.enabled || obs.kind != event.kind {
+        return false
+    }
+    match obs.target {
+        .Global => include_global_and_component
+        .Entity(target_e) => current_entity == .Some(target_e)
+        .Component(target_c) => include_global_and_component && event.component == .Some(target_c)
+        .EntityComponent(target_e, target_c) => {
+            current_entity == .Some(target_e) && event.component == .Some(target_c)
+        }
+    }
+}
+
+priv fn dispatch_step(
+    reg: ObserverRegistry,
+    mut world: vogelleiche_ecs.world.World,
+    mut ctx: TriggerContext,
+    include_global_and_component: bool,
+) -> u64 {
+    let callbacks: Vec<ObserverCallback> = []
+    for i in 0..reg.observers.len() {
+        if observer_matches_step(
+            reg.observers[i],
+            ctx.event,
+            ctx.current_entity,
+            include_global_and_component,
+        ) {
+            callbacks.push(reg.observers[i].callback)
+        }
+    }
+    let fired: u64 = 0
+    for i in 0..callbacks.len() {
+        let f = callbacks[i].func
+        f(mut ctx, mut world)
+        fired += 1
+    }
+    fired
+}
+
+/// Dispatches `event` directly to all matching observers in deterministic registration order
+/// (without hierarchy bubbling), returning the number of observer invocations fired.
+pub fn ObserverRegistry.trigger(
+    mut reg: ObserverRegistry,
+    mut world: vogelleiche_ecs.world.World,
+    move event: TriggerEvent,
+) -> u64 {
+    let target = event.entity
+    let ctx = TriggerContext.new(move event, target, 0)
+    dispatch_step(reg, mut world, mut ctx, true)
+}
+
+/// Resolves `ChildOf` hierarchy components registered in `world`, if present.
+priv fn find_hierarchy_components(
+    world: vogelleiche_ecs.world.World,
+) -> Option<vogelleiche_ecs.hierarchy.HierarchyComponents> {
+    let tid = vogelleiche_platform.collections.TypeId.of_name("vogelleiche_ecs.hierarchy.ChildOf")
+    match world.components.component_id(tid) {
+        .Some(child_of_id) => .Some(vogelleiche_ecs.hierarchy.HierarchyComponents { child_of_id })
+        .None => .None
+    }
+}
+
+/// Dispatches `event` on its target entity and, if `event.propagate` is `true`, bubbles upward
+/// along `ChildOf` parent links until reaching the root or until an observer calls
+/// `ctx.stop_propagation()`.
+pub fn trigger_with_hierarchy(
+    mut reg: ObserverRegistry,
+    mut world: vogelleiche_ecs.world.World,
+    move event: TriggerEvent,
+) -> u64 {
+    let should_propagate = event.propagate
+    let start_entity = event.entity
+    let ctx = TriggerContext.new(move event, start_entity, 0)
+    let total_fired = dispatch_step(reg, mut world, mut ctx, true)
+
+    if !should_propagate || ctx.is_stopped() {
+        return total_fired
+    }
+
+    let origin = match start_entity {
+        .Some(e) => e
+        .None => return total_fired
+    }
+    let h = match find_hierarchy_components(world) {
+        .Some(hc) => hc
+        .None => return total_fired
+    }
+
+    let chain = vogelleiche_ecs.hierarchy.ancestors(world, h, origin)
+    for i in 0..chain.len() {
+        if ctx.is_stopped() {
+            break
+        }
+        ctx.current_entity = .Some(chain[i])
+        ctx.depth = i + 1
+        total_fired += dispatch_step(reg, mut world, mut ctx, false)
+    }
+
+    total_fired
+}
+
+/// Deferred queue of `TriggerEvent`s flushed in FIFO order against an `ObserverRegistry` and `World`.
+pub struct TriggerQueue {
+    priv pending: Vec<TriggerEvent>
+}
+
+/// Creates an empty `TriggerQueue`.
+pub fn TriggerQueue.new() -> TriggerQueue {
+    TriggerQueue { pending: [] }
+}
+
+/// Enqueues a `TriggerEvent` for deferred dispatch.
+pub fn TriggerQueue.push(mut q: TriggerQueue, move event: TriggerEvent) {
+    q.pending.push(move event)
+}
+
+/// Returns the number of queued trigger events waiting to be flushed.
+pub fn TriggerQueue.len(q: TriggerQueue) -> u64 {
+    q.pending.len()
+}
+
+/// Returns `true` if the queue contains no pending events.
+pub fn TriggerQueue.is_empty(q: TriggerQueue) -> bool {
+    q.pending.is_empty()
+}
+
+/// Discards all pending events without dispatching them.
+pub fn TriggerQueue.clear(mut q: TriggerQueue) {
+    q.pending.clear()
+}
+
+/// Flushes all queued events in FIFO order via `trigger_with_hierarchy`, returning the total
+/// number of observer invocations fired.
+pub fn TriggerQueue.flush(
+    mut q: TriggerQueue,
+    mut reg: ObserverRegistry,
+    mut world: vogelleiche_ecs.world.World,
+) -> u64 {
+    let drained = std.mem.replace(mut q.pending, [])
+    let total: u64 = 0
+    let rev: Vec<TriggerEvent> = Vec.with_capacity(drained.len())
+    while !drained.is_empty() {
+        if (try drained.pop()) is .Ok(ev) {
+            rev.push(move ev)
+        }
+    }
+    while !rev.is_empty() {
+        if (try rev.pop()) is .Ok(ev) {
+            total += trigger_with_hierarchy(mut reg, mut world, move ev)
+        }
+    }
+    total
+}
