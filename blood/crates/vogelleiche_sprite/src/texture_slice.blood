@@ -1,0 +1,462 @@
+namespace vogelleiche_sprite
+
+/// Border insets that shrink a rectangle inwards from its minimum and maximum corners.
+///
+/// In texture pixel space, `min_inset` is `(left, top)` and `max_inset` is `(right, bottom)`.
+@derive(Copy, Eq)
+pub struct BorderRect {
+    pub min_inset: vogelleiche_math.Vec2
+    pub max_inset: vogelleiche_math.Vec2
+}
+
+/// Empty border with zero thickness on all four edges.
+pub const BORDER_RECT_ZERO: BorderRect = BorderRect {
+    min_inset: vogelleiche_math.Vec2 { x: 0.0, y: 0.0 }
+    max_inset: vogelleiche_math.Vec2 { x: 0.0, y: 0.0 }
+}
+
+/// Returns a zero-thickness `BorderRect`.
+pub fn BorderRect.default() -> BorderRect {
+    BORDER_RECT_ZERO
+}
+
+/// Creates a border with the same `inset` along every edge.
+pub fn BorderRect.all(inset: f32) -> BorderRect {
+    let v = vogelleiche_math.Vec2.splat(inset)
+    BorderRect { min_inset: v, max_inset: v }
+}
+
+/// Alias for `BorderRect.all(inset)`.
+pub fn BorderRect.square(inset: f32) -> BorderRect {
+    BorderRect.all(inset)
+}
+
+/// Creates a border with `horizontal` insets on left/right and `vertical` insets on top/bottom.
+pub fn BorderRect.axes(horizontal: f32, vertical: f32) -> BorderRect {
+    let v = vogelleiche_math.Vec2.new(horizontal, vertical)
+    BorderRect { min_inset: v, max_inset: v }
+}
+
+/// Creates a border with explicit `(left, right, top, bottom)` insets.
+pub fn BorderRect.new(left: f32, right: f32, top: f32, bottom: f32) -> BorderRect {
+    BorderRect {
+        min_inset: vogelleiche_math.Vec2.new(left, top)
+        max_inset: vogelleiche_math.Vec2.new(right, bottom)
+    }
+}
+
+/// Returns the minimum-corner `(left, top)` inset vector.
+pub fn BorderRect.min_inset(border: BorderRect) -> vogelleiche_math.Vec2 {
+    border.min_inset
+}
+
+/// Returns the maximum-corner `(right, bottom)` inset vector.
+pub fn BorderRect.max_inset(border: BorderRect) -> vogelleiche_math.Vec2 {
+    border.max_inset
+}
+
+/// Adds two `BorderRect` values component-wise.
+pub fn BorderRect.add(a: BorderRect, b: BorderRect) -> BorderRect {
+    BorderRect {
+        min_inset: a.min_inset.add(b.min_inset)
+        max_inset: a.max_inset.add(b.max_inset)
+    }
+}
+
+/// Subtracts `b` from `a` component-wise.
+pub fn BorderRect.sub(a: BorderRect, b: BorderRect) -> BorderRect {
+    BorderRect {
+        min_inset: a.min_inset.sub(b.min_inset)
+        max_inset: a.max_inset.sub(b.max_inset)
+    }
+}
+
+/// Scales all border insets by `scalar`.
+pub fn BorderRect.mul_scalar(border: BorderRect, scalar: f32) -> BorderRect {
+    BorderRect {
+        min_inset: border.min_inset.mul_scalar(scalar)
+        max_inset: border.max_inset.mul_scalar(scalar)
+    }
+}
+
+/// Divides all border insets by `scalar`.
+pub fn BorderRect.div_scalar(border: BorderRect, scalar: f32) -> BorderRect {
+    BorderRect {
+        min_inset: border.min_inset.div_scalar(scalar)
+        max_inset: border.max_inset.div_scalar(scalar)
+    }
+}
+
+/// Defines how a texture slice scales when resized.
+@derive(Copy, Eq)
+pub enum SliceScaleMode {
+    /// Stretch the slice to fill its target region.
+    Stretch
+    /// Repeat the slice when the ratio between drawing size and texture size exceeds `stretch_value`.
+    Tile { stretch_value: f32 }
+}
+
+/// Returns the default `SliceScaleMode` (`Stretch`).
+pub fn SliceScaleMode.default() -> SliceScaleMode {
+    .Stretch
+}
+
+/// Configuration for 9-slice texture scaling.
+///
+/// Divides a texture into 4 corners, 4 sides, and 1 center region according to `border`
+/// so corners preserve proportion while sides and center stretch or tile.
+@derive(Copy, Eq)
+pub struct TextureSlicer {
+    pub border: BorderRect
+    pub center_scale_mode: SliceScaleMode
+    pub sides_scale_mode: SliceScaleMode
+    pub max_corner_scale: f32
+}
+
+/// Returns the default `TextureSlicer` (zero border, stretch modes, `max_corner_scale: 1.0`).
+pub fn TextureSlicer.default() -> TextureSlicer {
+    TextureSlicer {
+        border: BORDER_RECT_ZERO
+        center_scale_mode: .Stretch
+        sides_scale_mode: .Stretch
+        max_corner_scale: 1.0
+    }
+}
+
+/// Creates a `TextureSlicer` with the given `border` and default scaling modes.
+pub fn TextureSlicer.new(border: BorderRect) -> TextureSlicer {
+    TextureSlicer {
+        border
+        center_scale_mode: .Stretch
+        sides_scale_mode: .Stretch
+        max_corner_scale: 1.0
+    }
+}
+
+/// A single rendered sub-quad produced by slicing, tiling, or scaling a sprite texture.
+///
+/// - `texture_rect` is in texture pixel space (`+X` right, `+Y` down).
+/// - `draw_size` is the rendered quad dimensions in sprite local space.
+/// - `offset` is the quad center offset in sprite local space (`+X` right, `+Y` up) relative to sprite center.
+@derive(Copy, Eq)
+pub struct TextureSlice {
+    pub texture_rect: vogelleiche_math.Rect
+    pub draw_size: vogelleiche_math.Vec2
+    pub offset: vogelleiche_math.Vec2
+}
+
+/// Subdivides a single `TextureSlice` along X and/or Y whenever its draw size exceeds
+/// `texture_size * max(stretch_value, 0.001)`.
+priv fn subdivide_tiled_slice(
+    slice: TextureSlice,
+    stretch_value: f32,
+    tile_x: bool,
+    tile_y: bool,
+    mut out: Vec<TextureSlice>,
+) {
+    let tex_w = slice.texture_rect.width()
+    let tex_h = slice.texture_rect.height()
+    if tex_w <= 0.0 || tex_h <= 0.0 || slice.draw_size.x <= 0.0 || slice.draw_size.y <= 0.0 {
+        return
+    }
+
+    let sv = std.f32.max(stretch_value, 0.001)
+    let base_tile_w = tex_w * sv
+    let base_tile_h = tex_h * sv
+
+    let col_draw_w: Vec<f32> = []
+    let col_tex_max_x: Vec<f32> = []
+    if !tile_x || slice.draw_size.x <= base_tile_w {
+        col_draw_w.push(slice.draw_size.x)
+        col_tex_max_x.push(slice.texture_rect.max.x)
+    } else {
+        let full_cols = std.f32.floor(slice.draw_size.x / base_tile_w).to_u64()
+        let c: u64 = 0
+        while c < full_cols {
+            col_draw_w.push(base_tile_w)
+            col_tex_max_x.push(slice.texture_rect.max.x)
+            c += 1
+        }
+        let rem_w = slice.draw_size.x - full_cols.to_f32() * base_tile_w
+        if rem_w > 0.0001 {
+            col_draw_w.push(rem_w)
+            col_tex_max_x.push(slice.texture_rect.min.x + tex_w * (rem_w / base_tile_w))
+        }
+    }
+
+    let row_draw_h: Vec<f32> = []
+    let row_tex_max_y: Vec<f32> = []
+    if !tile_y || slice.draw_size.y <= base_tile_h {
+        row_draw_h.push(slice.draw_size.y)
+        row_tex_max_y.push(slice.texture_rect.max.y)
+    } else {
+        let full_rows = std.f32.floor(slice.draw_size.y / base_tile_h).to_u64()
+        let r: u64 = 0
+        while r < full_rows {
+            row_draw_h.push(base_tile_h)
+            row_tex_max_y.push(slice.texture_rect.max.y)
+            r += 1
+        }
+        let rem_h = slice.draw_size.y - full_rows.to_f32() * base_tile_h
+        if rem_h > 0.0001 {
+            row_draw_h.push(rem_h)
+            row_tex_max_y.push(slice.texture_rect.min.y + tex_h * (rem_h / base_tile_h))
+        }
+    }
+
+    let left_edge = slice.offset.x - slice.draw_size.x * 0.5
+    let top_edge = slice.offset.y + slice.draw_size.y * 0.5
+
+    let cur_y = top_edge
+    let r_idx: u64 = 0
+    while r_idx < row_draw_h.len() {
+        let dh = row_draw_h[r_idx]
+        let ty_max = row_tex_max_y[r_idx]
+        let cy = cur_y - dh * 0.5
+
+        let cur_x = left_edge
+        let c_idx: u64 = 0
+        while c_idx < col_draw_w.len() {
+            let dw = col_draw_w[c_idx]
+            let tx_max = col_tex_max_x[c_idx]
+            let cx = cur_x + dw * 0.5
+
+            out.push(TextureSlice {
+                texture_rect: vogelleiche_math.Rect.new(
+                    slice.texture_rect.min.x,
+                    slice.texture_rect.min.y,
+                    tx_max,
+                    ty_max,
+                )
+                draw_size: vogelleiche_math.Vec2.new(dw, dh)
+                offset: vogelleiche_math.Vec2.new(cx, cy)
+            })
+
+            cur_x += dw
+            c_idx += 1
+        }
+
+        cur_y -= dh
+        r_idx += 1
+    }
+}
+
+/// Configuration for tiling a texture slice along X and/or Y.
+@derive(Copy, Eq)
+pub struct TileOptions {
+    pub tile_x: bool
+    pub tile_y: bool
+    pub stretch_value: f32
+}
+
+/// Returns the default `TileOptions` (tile both axes with `stretch_value: 1.0`).
+pub fn TileOptions.default() -> TileOptions {
+    TileOptions { tile_x: true, tile_y: true, stretch_value: 1.0 }
+}
+
+/// Computes tiled `TextureSlice` quads for a texture region drawn at `draw_size`.
+pub fn compute_tiled_slices(
+    texture_rect: vogelleiche_math.Rect,
+    draw_size: vogelleiche_math.Vec2,
+    options: TileOptions,
+) -> Vec<TextureSlice> {
+    let out: Vec<TextureSlice> = []
+    let base = TextureSlice {
+        texture_rect
+        draw_size
+        offset: vogelleiche_math.Vec2.zero()
+    }
+    subdivide_tiled_slice(base, options.stretch_value, options.tile_x, options.tile_y, mut out)
+    out
+}
+
+/// Emits a single region slice, optionally tiling along X and/or Y according to `mode`.
+priv fn emit_region(
+    tex_rect: vogelleiche_math.Rect,
+    draw_size: vogelleiche_math.Vec2,
+    offset: vogelleiche_math.Vec2,
+    mode: SliceScaleMode,
+    tile_x: bool,
+    tile_y: bool,
+    mut out: Vec<TextureSlice>,
+) {
+    if draw_size.x <= 0.0 || draw_size.y <= 0.0 || tex_rect.width() <= 0.0 || tex_rect.height() <= 0.0 {
+        return
+    }
+    let slice = TextureSlice {
+        texture_rect: tex_rect
+        draw_size
+        offset
+    }
+    match mode {
+        .Stretch => out.push(slice)
+        .Tile { stretch_value } => subdivide_tiled_slice(slice, stretch_value, tile_x, tile_y, mut out)
+    }
+}
+
+/// Computes the 9-slice decomposition (up to 4 corners, 4 sides, and center, subdivided when
+/// tiled) for `texture_rect` drawn at `draw_size`.
+///
+/// Corners are uniformly clamped so they never exceed `slicer.max_corner_scale` and never
+/// overlap when `draw_size` is smaller than the combined border insets.
+/// If the border insets are negative or exceed `texture_rect.size()`, falls back to a single
+/// un-sliced quad covering `draw_size`.
+pub fn compute_slices(
+    slicer: TextureSlicer,
+    texture_rect: vogelleiche_math.Rect,
+    draw_size: vogelleiche_math.Vec2,
+) -> Vec<TextureSlice> {
+    let tex_size = texture_rect.size()
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 || draw_size.x <= 0.0 || draw_size.y <= 0.0 {
+        return []
+    }
+
+    let left = slicer.border.min_inset.x
+    let top = slicer.border.min_inset.y
+    let right = slicer.border.max_inset.x
+    let bottom = slicer.border.max_inset.y
+
+    if left < 0.0
+        || top < 0.0
+        || right < 0.0
+        || bottom < 0.0
+        || (left + right) >= tex_size.x
+        || (top + bottom) >= tex_size.y
+    {
+        return [
+            TextureSlice {
+                texture_rect
+                draw_size
+                offset: vogelleiche_math.Vec2.zero()
+            },
+        ]
+    }
+
+    let max_cs = std.f32.max(slicer.max_corner_scale, 0.0)
+    let corner_scale = max_cs
+    if left + right > 0.0 {
+        corner_scale = std.f32.min(corner_scale, draw_size.x / (left + right))
+    }
+    if top + bottom > 0.0 {
+        corner_scale = std.f32.min(corner_scale, draw_size.y / (top + bottom))
+    }
+
+    let draw_left = left * corner_scale
+    let draw_right = right * corner_scale
+    let draw_top = top * corner_scale
+    let draw_bottom = bottom * corner_scale
+    let draw_center_w = std.f32.max(0.0, draw_size.x - draw_left - draw_right)
+    let draw_center_h = std.f32.max(0.0, draw_size.y - draw_top - draw_bottom)
+
+    let tx0 = texture_rect.min.x
+    let tx1 = texture_rect.min.x + left
+    let tx2 = texture_rect.max.x - right
+    let tx3 = texture_rect.max.x
+
+    let ty0 = texture_rect.min.y
+    let ty1 = texture_rect.min.y + top
+    let ty2 = texture_rect.max.y - bottom
+    let ty3 = texture_rect.max.y
+
+    let half_w = draw_size.x * 0.5
+    let half_h = draw_size.y * 0.5
+
+    let cx_left = -half_w + draw_left * 0.5
+    let cx_mid = -half_w + draw_left + draw_center_w * 0.5
+    let cx_right = half_w - draw_right * 0.5
+
+    let cy_top = half_h - draw_top * 0.5
+    let cy_mid = half_h - draw_top - draw_center_h * 0.5
+    let cy_bottom = -half_h + draw_bottom * 0.5
+
+    let out: Vec<TextureSlice> = []
+
+    // Top row: top-left corner, top edge, top-right corner
+    emit_region(
+        vogelleiche_math.Rect.new(tx0, ty0, tx1, ty1),
+        vogelleiche_math.Vec2.new(draw_left, draw_top),
+        vogelleiche_math.Vec2.new(cx_left, cy_top),
+        .Stretch,
+        false,
+        false,
+        mut out,
+    )
+    emit_region(
+        vogelleiche_math.Rect.new(tx1, ty0, tx2, ty1),
+        vogelleiche_math.Vec2.new(draw_center_w, draw_top),
+        vogelleiche_math.Vec2.new(cx_mid, cy_top),
+        slicer.sides_scale_mode,
+        true,
+        false,
+        mut out,
+    )
+    emit_region(
+        vogelleiche_math.Rect.new(tx2, ty0, tx3, ty1),
+        vogelleiche_math.Vec2.new(draw_right, draw_top),
+        vogelleiche_math.Vec2.new(cx_right, cy_top),
+        .Stretch,
+        false,
+        false,
+        mut out,
+    )
+
+    // Middle row: left edge, center, right edge
+    emit_region(
+        vogelleiche_math.Rect.new(tx0, ty1, tx1, ty2),
+        vogelleiche_math.Vec2.new(draw_left, draw_center_h),
+        vogelleiche_math.Vec2.new(cx_left, cy_mid),
+        slicer.sides_scale_mode,
+        false,
+        true,
+        mut out,
+    )
+    emit_region(
+        vogelleiche_math.Rect.new(tx1, ty1, tx2, ty2),
+        vogelleiche_math.Vec2.new(draw_center_w, draw_center_h),
+        vogelleiche_math.Vec2.new(cx_mid, cy_mid),
+        slicer.center_scale_mode,
+        true,
+        true,
+        mut out,
+    )
+    emit_region(
+        vogelleiche_math.Rect.new(tx2, ty1, tx3, ty2),
+        vogelleiche_math.Vec2.new(draw_right, draw_center_h),
+        vogelleiche_math.Vec2.new(cx_right, cy_mid),
+        slicer.sides_scale_mode,
+        false,
+        true,
+        mut out,
+    )
+
+    // Bottom row: bottom-left corner, bottom edge, bottom-right corner
+    emit_region(
+        vogelleiche_math.Rect.new(tx0, ty2, tx1, ty3),
+        vogelleiche_math.Vec2.new(draw_left, draw_bottom),
+        vogelleiche_math.Vec2.new(cx_left, cy_bottom),
+        .Stretch,
+        false,
+        false,
+        mut out,
+    )
+    emit_region(
+        vogelleiche_math.Rect.new(tx1, ty2, tx2, ty3),
+        vogelleiche_math.Vec2.new(draw_center_w, draw_bottom),
+        vogelleiche_math.Vec2.new(cx_mid, cy_bottom),
+        slicer.sides_scale_mode,
+        true,
+        false,
+        mut out,
+    )
+    emit_region(
+        vogelleiche_math.Rect.new(tx2, ty2, tx3, ty3),
+        vogelleiche_math.Vec2.new(draw_right, draw_bottom),
+        vogelleiche_math.Vec2.new(cx_right, cy_bottom),
+        .Stretch,
+        false,
+        false,
+        mut out,
+    )
+
+    out
+}

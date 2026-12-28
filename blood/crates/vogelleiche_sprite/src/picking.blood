@@ -1,0 +1,125 @@
+namespace vogelleiche_sprite
+
+/// Controls how sprite picking tests pointer hits against a sprite.
+@derive(Copy, Eq)
+pub enum SpritePickingMode {
+    /// Hit anywhere inside the sprite's oriented bounding box regardless of pixel alpha.
+    BoundingBox
+    /// Hit only when the sampled pixel's alpha is strictly greater than the given threshold.
+    AlphaThreshold(f32)
+}
+
+/// Returns the default `SpritePickingMode` (`AlphaThreshold(0.1)`).
+pub fn SpritePickingMode.default() -> SpritePickingMode {
+    .AlphaThreshold(0.1)
+}
+
+/// Marker component indicating a 2D camera participates in sprite picking.
+@derive(Copy, Eq)
+pub struct SpritePickingCamera {
+    pub enabled: bool
+}
+
+/// Returns the default `SpritePickingCamera` (`enabled: true`).
+pub fn SpritePickingCamera.default() -> SpritePickingCamera {
+    SpritePickingCamera { enabled: true }
+}
+
+/// Global runtime configuration for sprite picking.
+@derive(Copy, Eq)
+pub struct SpritePickingSettings {
+    pub require_markers: bool
+    pub picking_mode: SpritePickingMode
+}
+
+/// Returns the default `SpritePickingSettings` (`require_markers: false`, `AlphaThreshold(0.1)`).
+pub fn SpritePickingSettings.default() -> SpritePickingSettings {
+    SpritePickingSettings {
+        require_markers: false
+        picking_mode: SpritePickingMode.default()
+    }
+}
+
+/// Successful hit result returned by `pick_sprite`.
+@derive(Copy, Eq)
+pub struct SpritePickHit {
+    pub world_position: vogelleiche_math.Vec3
+    pub local_position: vogelleiche_math.Vec2
+    pub pixel_position: vogelleiche_math.Vec2
+    pub normal: vogelleiche_math.Vec3
+}
+
+/// Performs a 2D world-space hit test against a sprite with an arbitrary `GlobalTransform`
+/// (translation, rotation, scale), `Anchor`, `flip_x`/`flip_y`, and `SpritePickingMode`.
+///
+/// For `SpritePickingMode.AlphaThreshold(cutoff)`, samples the underlying `Image` pixel via
+/// `vogelleiche_image.Image.get_color_at` and requires `color.alpha() > cutoff`. Color-only
+/// sprites (with no backing `Image` asset) are treated as opaque.
+pub fn pick_sprite(
+    sprite: Sprite,
+    transform: vogelleiche_transform.GlobalTransform,
+    anchor: Anchor,
+    world_point: vogelleiche_math.Vec2,
+    mode: SpritePickingMode,
+    images: vogelleiche_asset.assets.Assets<vogelleiche_image.Image>,
+    atlas_layouts: vogelleiche_asset.assets.Assets<vogelleiche_image.TextureAtlasLayout>,
+) -> Option<SpritePickHit> {
+    let affine = transform.affine()
+    let inv = affine.inverse()
+    let world_3d = world_point.extend(transform.translation().z)
+    let local_3d = inv.transform_point3(world_3d)
+    if !std.f32.is_finite(local_3d.x) || !std.f32.is_finite(local_3d.y) {
+        return .None
+    }
+
+    let local_2d = vogelleiche_math.Vec2.new(local_3d.x, local_3d.y)
+    let .Ok(pixel_pos) = sprite.compute_pixel_space_point(
+        local_2d,
+        anchor,
+        images,
+        atlas_layouts,
+    ) else {
+        return .None
+    }
+
+    let is_hit = match mode {
+        .BoundingBox => true
+        .AlphaThreshold(cutoff) => {
+            match images.get(sprite.image.id()) {
+                .None => true
+                .Some(img) => {
+                    if pixel_pos.x < 0.0 || pixel_pos.y < 0.0 {
+                        false
+                    } else {
+                        let px = std.f32.floor(pixel_pos.x).to_u32()
+                        let py = std.f32.floor(pixel_pos.y).to_u32()
+                        let color_opt: Option<vogelleiche_color.Color> = try {
+                            .Some(img.get_color_at(px, py)?)
+                        } catch {
+                            vogelleiche_image.TextureAccessError.OutOfBounds { .. } => .None
+                            vogelleiche_image.TextureAccessError.UnsupportedTextureFormat(_) => .None
+                            vogelleiche_image.TextureAccessError.Uninitialized => .None
+                        }
+                        match color_opt {
+                            .Some(c) => vogelleiche_color.Alpha.alpha(c) > cutoff
+                            .None => false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !is_hit {
+        return .None
+    }
+
+    let hit_world = transform.transform_point(local_2d.extend(0.0))
+    let back_dir = transform.back()
+    .Some(SpritePickHit {
+        world_position: hit_world
+        local_position: local_2d
+        pixel_position: pixel_pos
+        normal: back_dir.as_vec3()
+    })
+}
