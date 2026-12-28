@@ -7,7 +7,7 @@
   <a href="/workspace.blood"><img src="https://img.shields.io/badge/100%25%20Pure%20Blood-v0.0.25-e51e3b?style=flat-square" alt="100% Pure Blood v0.0.25"></a>
   <!-- BLOOD-STATS:START -->
   <a href="#engine-packages"><img src="https://img.shields.io/badge/Engine%20Packages-64%20%2B%206%20Ex-e51e3b?style=flat-square" alt="64 Engine Packages + 6 Examples"></a>
-  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood%20LOC-133,378-b8142c?style=flat-square" alt="133,378 lines of Pure Blood"></a>
+  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood%20LOC-133,284-b8142c?style=flat-square" alt="133,284 lines of Pure Blood"></a>
   <a href="#engine-packages"><img src="https://img.shields.io/badge/WESL%20Shaders-168-7c0719?style=flat-square" alt="168 WESL Shaders"></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-513%2F513%20Passing-2f855a?style=flat-square" alt="513/513 Tests Passing"></a>
   <!-- BLOOD-STATS:END -->
@@ -34,13 +34,13 @@
 
 > **Live Browser Demos:** Play all 3 Pure-Blood WebAssembly (`wasm32`, 640×360 HD) demos directly in your browser at **[cinderflaer.github.io/Vogelleiche](https://cinderflaer.github.io/Vogelleiche/)** — **Blood Arena** (Retro FPS Boomer-Shooter with Bunny-Hop, Slam-Storage, Rocket-Jump, Wall-Kick, Ground-Dash & Fullscreen Pointer Lock), **Space Arcade**, and **PBR 3D Orbit**.
 
-> **Verified Workspace:** `64` engine library packages + `6` standalone runnable Blood examples (`533` `.blood` files · `133,378` lines of Pure Blood · `168` bundled `.wesl` shaders totaling `28,346` lines · `0` `.rs` files). Passes `blood test --all-reaching` (`513/513`), `blood check` (`ok`), `blood lint` (`0` findings), and compiles native `--release` ELF binaries plus the `92.6 KB` `wasm32` browser bundle cleanly.
+> **Verified Workspace:** `64` engine library packages + `6` standalone runnable Blood examples (`533` `.blood` files · `133,284` lines of Pure Blood · `168` bundled `.wesl` shaders totaling `28,346` lines · `0` `.rs` files). Passes `blood test --all-reaching` (`513/513`), `blood check` (`ok`), `blood lint` (`0` findings), and compiles native `--release` ELF binaries plus the `89.8 KB` `wasm32` browser bundle cleanly.
 
 <table width="100%">
   <tr>
     <td width="25%" valign="top">
       <strong>Write Games in Pure Blood</strong><br>
-      Top-level <code>vogelleiche</code> SDK with <code>Game</code>, <code>FrameRenderer</code> (2D/3D/UI z-buffer, 5×7 pixel font, 24-bit TrueColor <code>▀</code>, PNG/BMP/PPM export), and 6 runnable Blood examples — including a **92.6 KB Pure-Blood WebAssembly (`wasm32`, 640×360 HD) browser bundle** with 3 playable games live on GitHub Pages.
+      Top-level <code>vogelleiche</code> SDK with <code>Game</code>, <code>FrameRenderer</code> (2D/3D/UI z-buffer, 5×7 pixel font, 24-bit TrueColor <code>▀</code>, PNG/BMP/PPM export), and 6 runnable Blood examples — including a **89.8 KB Pure-Blood WebAssembly (`wasm32`, 640×360 HD) browser bundle** with 3 playable games live on GitHub Pages.
     </td>
     <td width="25%" valign="top">
       <strong>Zero-Unsafe Typed ECS</strong><br>
@@ -109,7 +109,7 @@ blood test --all-reaching
 blood check && blood lint
 
 # Build and run Pure-Blood game examples natively (with 24-bit TrueColor & PNG export)
-# Compile Pure-Blood demos to WebAssembly (92.6 KB, 640x360 HD) and play in your browser
+# Compile Pure-Blood demos to WebAssembly (89.8 KB, 640x360 HD) and play in your browser
 ./scripts/build-web.sh && python3 -m http.server 8080 --directory web
 
 # Or run native release binaries
@@ -130,7 +130,7 @@ All **6** standalone Pure-Blood examples live under [`/examples`](/examples) and
 | [`hello_game`](/examples/hello_game/README.md) | `hello_game.main` | 3 | 170 | 1 | Minimal Pure-Blood game: `Game.new`, state transition, 2D sprite motion, pixel-font HUD, `--ansi` TrueColor & `--save` PNG/BMP/PPM |
 | [`space_arcade`](/examples/space_arcade/README.md) | `space_arcade.main` | 3 | 347 | 1 | 40-frame 2D arcade simulation: ship controls, lasers, alien wave, `Aabb2d` collisions, pixel-font HUD, WAV synth SFX, `--ansi` & `--save` PNG/BMP/PPM |
 | [`pbr_3d_scene`](/examples/pbr_3d_scene/README.md) | `pbr_3d_scene.main` | 3 | 306 | 1 | 3D PBR scene: procedural cuboid/sphere, `StandardMaterial`, clustered lighting, `RenderGraph` + Bloom/FXAA, Solari ReSTIR, GLB round-trip, `--ansi` & `--save` PNG/BMP/PPM |
-| [`web_demos`](/examples/web_demos/README.md) | `wasm32 cdylib` (`92.6 KB`) | 7 | 2,939 | 3 | **Playable Browser Bundle (`web/`, [Play Live](https://cinderflaer.github.io/Vogelleiche/))**: 3 Pure-Blood 640×360 HD games compiled to WebAssembly (`BLOOD ARENA` Retro FPS + `SPACE ARCADE` 2D + `PBR 3D ORBIT`) with Fullscreen, Pointer Lock & Web Audio |
+| [`web_demos`](/examples/web_demos/README.md) | `wasm32 cdylib` (`89.8 KB`) | 7 | 2,848 | 3 | **Playable Browser Bundle (`web/`, [Play Live](https://cinderflaer.github.io/Vogelleiche/))**: 3 Pure-Blood 640×360 HD games compiled to WebAssembly (`BLOOD ARENA` Retro FPS + `SPACE ARCADE` 2D + `PBR 3D ORBIT`) with Fullscreen, Pointer Lock & Web Audio |
 | [`blood_arena`](/examples/blood_arena/README.md) | `blood_arena.main` | 4 | 2,770 | 2 | **Retro First-Person Boomer-Shooter** (256×144 DDA raycaster, Bhop, Slam-Storage, Rocket-Jump, Wall-Kick, Grav-Flip, stereo WAV, RON save, live TCP VRP, 5,000+ FPS) |
 | [`ecs_remote_ron`](/examples/ecs_remote_ron/README.md) | `ecs_remote_ron.main` | 3 | 213 | 1 | Headless engine tooling: ECS `World`, `Reflect`/`Reflect2`, VRP JSON-RPC 2.0 mutations, pretty RON round-trip & deterministic `CiTestingRunner` |
 
@@ -216,8 +216,8 @@ All **64** Pure-Blood engine library packages on `main`:
 | **10 · Engine SDK & Tooling** | [`vogelleiche_dylib`](/crates/vogelleiche_dylib/README.md) | 3 | 323 | 2 | — | Dynamic-linking facade, `DylibAbiVersion`, compatibility verification & 40-subsystem export manifest |
 | **10 · Engine SDK & Tooling** | [`vogelleiche_web`](/crates/vogelleiche_web/README.md) | 6 | 679 | 4 | — | Freestanding Pure-Blood WebAssembly (`wasm32-unknown-unknown`) runtime: zero-`libm` trig, zero-alloc RGBA `u32` canvas + 5×7 font, `@repr(C)` input & SFX ring buffer |
 | **10 · Engine SDK & Tooling** | [`vogelleiche`](/crates/vogelleiche/README.md) | 8 | 1,986 | 9 | — | Top-level Blood Game Engine SDK: ergonomic `Game` facade, `FrameRenderer` (2D/3D/UI z-buffer, 5×7 pixel font, 24-bit ANSI TrueColor `▀`, PNG/BMP/PPM export) & E2E smoke |
-| **Examples** | **6 Standalone Blood Examples** | **23** | **6,743** | **9** | `web_demos` (WASM32), `blood_arena`, `hello_game`, `space_arcade`, `pbr_3d_scene`, `ecs_remote_ron` |
-| **Total** | **64 Library Packages + 6 Examples** | **533** | **133,378** | **513** | **168** | `blood test --all-reaching` (`513/513`) · `blood check` OK · `blood lint` (`0` findings) · `wasm32` (`92.6 KB`) |
+| **Examples** | **6 Standalone Blood Examples** | **26** | **6,654** | **9** | `web_demos` (WASM32), `blood_arena`, `hello_game`, `space_arcade`, `pbr_3d_scene`, `ecs_remote_ron` |
+| **Total** | **64 Library Packages + 6 Examples** | **533** | **133,284** | **513** | **168** | `blood test --all-reaching` (`513/513`) · `blood check` OK · `blood lint` (`0` findings) · `wasm32` (`89.8 KB`) |
 
 ---
 

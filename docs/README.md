@@ -6,7 +6,7 @@ Technical documentation for **Vogelleiche**: a code-first, data-driven game engi
 
 | Document | Contents |
 | :--- | :--- |
-| [Root README](/README.md) | Engine overview, Blood quick-start code, verified stats (`63` library packages + `4` runnable examples, `133,378` LOC, `168` `.wesl` shaders, `513/513` tests), and full package index. |
+| [Root README](/README.md) | Engine overview, Blood quick-start code, verified stats (`63` library packages + `4` runnable examples, `133,284` LOC, `168` `.wesl` shaders, `513/513` tests), and full package index. |
 | [Workspace Manifest](/workspace.blood) | Root Blood `0.0.25` workspace configuration (`crates/*`, `examples/*`). |
 | [Game SDK (`vogelleiche`)](/crates/vogelleiche/README.md) | Top-level Blood game authoring API (`Game`, `FrameRenderer` with pixel font, TrueColor `▀` & PNG/BMP/PPM export). |
 | [Examples](/examples/hello_game/README.md) | 5 runnable Pure-Blood game examples (`blood_arena`, (`hello_game`, `space_arcade`, `pbr_3d_scene`, `ecs_remote_ron`). |
