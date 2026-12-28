@@ -204,26 +204,31 @@ priv fn arena_clamp_horiz(mut s: DemoEngine, max_spd: f32) {
     }
 }
 
-priv fn arena_fire_rocket(mut s: DemoEngine) {
-    s.fire_cd = 0.34
-    s.recoil = 1.0
-    s.muzzle_flash = 0.11
+priv fn arena_fire_rocket(mut s: DemoEngine, wish_x: f32, wish_z: f32, wish_len: f32) {
+    s.fire_cd = 0.30
+    s.recoil = 0.85
+    s.muzzle_flash = 0.10
     s.sfx.push(vogelleiche_web.SFX_ROCKET)
 
     let fx = vogelleiche_web.cos_f32(s.yaw)
     let fz = vogelleiche_web.sin_f32(s.yaw)
     let fy = vogelleiche_web.sin_f32(s.pitch)
 
-    // Controlled Rocket / Recoil Jump when aiming downward or close to a wall
-    let near_wall = arena_solid(s.px + fx * 1.1, s.pz + fz * 1.1)
-    if s.pitch < -0.18 || near_wall {
-        s.vy = vogelleiche_web.clamp_f32(vogelleiche_web.max_f32(s.vy + 6.5, 8.2), 0.0, 9.2)
-        s.vx -= fx * 5.5
-        s.vz -= fz * 5.5
-        arena_clamp_horiz(mut s, 10.5)
+    // Deliberate Rocket-Jump ONLY when aiming sharply down at feet (pitch < -0.34).
+    // Normal shooting near enemies or walls NEVER throws the player backwards.
+    if s.pitch < -0.34 && s.py < 0.85 {
+        s.vy = vogelleiche_web.clamp_f32(vogelleiche_web.max_f32(s.vy + 4.8, 7.6), 0.0, 8.6)
+        if wish_len > 0.1 {
+            s.vx += wish_x * 2.6
+            s.vz += wish_z * 2.6
+        } else {
+            s.vx -= fx * 2.0
+            s.vz -= fz * 2.0
+        }
+        arena_clamp_horiz(mut s, 9.8)
         s.grounded = 0
         arena_set_tech(mut s, TECH_ROCKET_JUMP)
-        arena_burst(mut s, s.px + fx * 0.5, s.py + 0.25, s.pz + fz * 0.5, vogelleiche_web.pack_rgba(255, 165, 48), 7)
+        arena_burst(mut s, s.px + fx * 0.45, s.py + 0.2, s.pz + fz * 0.45, vogelleiche_web.pack_rgba(255, 165, 48), 7)
     }
 
     for i in 0..MAX_PROJS {
@@ -234,7 +239,7 @@ priv fn arena_fire_rocket(mut s: DemoEngine) {
             s.projs[i].x = s.px + fx * 0.45
             s.projs[i].y = s.py + 0.52
             s.projs[i].z = s.pz + fz * 0.45
-            let spd: f32 = 18.0
+            let spd: f32 = 20.0
             s.projs[i].vx = fx * spd
             s.projs[i].vy = fy * spd * 0.75
             s.projs[i].vz = fz * spd
@@ -322,6 +327,8 @@ priv fn arena_step(
 
     // Timers
     if s.fire_cd > 0.0 { s.fire_cd -= dt }
+    if s.dash_cd > 0.0 { s.dash_cd -= dt }
+    if s.dash_timer > 0.0 { s.dash_timer -= dt }
     if s.recoil > 0.0 { s.recoil = vogelleiche_web.max_f32(0.0, s.recoil - dt * 5.0) }
     if s.muzzle_flash > 0.0 { s.muzzle_flash -= dt }
     if s.hurt_flash > 0.0 { s.hurt_flash -= dt }
@@ -356,37 +363,52 @@ priv fn arena_step(
         wish_z = wish_z / wish_len
     }
 
-    // Crisp ground acceleration + immediate stop (zero icy sliding) vs smooth Quake air-strafe
-    let base_speed: f32 = 5.8
-    let max_bhop_speed: f32 = 10.5
+    // Crisp, responsive Ultrakill/Quake hybrid ground & air movement
+    let base_speed: f32 = 6.4
+    let max_bhop_speed: f32 = 9.8
     if s.grounded != 0 {
-        if wish_len < 0.05 && s.bhop_window <= 0.0 {
-            // Immediate crisp ground braking when keys are released
-            let stop_drop = vogelleiche_web.max_f32(0.0, 1.0 - 15.0 * dt)
+        if wish_len < 0.05 && s.bhop_window <= 0.0 && s.dash_timer <= 0.0 {
+            // Immediate clean stop when keys released
+            let stop_drop = vogelleiche_web.max_f32(0.0, 1.0 - 16.0 * dt)
             s.vx *= stop_drop
             s.vz *= stop_drop
-            if s.vx * s.vx + s.vz * s.vz < 0.04 {
+            if s.vx * s.vx + s.vz * s.vz < 0.05 {
                 s.vx = 0.0
                 s.vz = 0.0
             }
-        } else {
-            let friction = if s.bhop_window > 0.0 { 1.1 } else { 9.5 }
+        } else if s.dash_timer <= 0.0 {
+            let friction = if s.bhop_window > 0.0 { 1.4 } else { 11.0 }
             let drop = vogelleiche_web.max_f32(0.0, 1.0 - friction * dt)
             s.vx *= drop
             s.vz *= drop
-            let accel = 54.0 * dt
+            let accel = 68.0 * dt
             s.vx += wish_x * accel
             s.vz += wish_z * accel
             let cap = if s.bhop_window > 0.0 { max_bhop_speed } else { base_speed }
             arena_clamp_horiz(mut s, cap)
         }
+    } else if wish_len > 0.05 {
+        // Full responsive midair directional steering (never locked on rails!)
+        let cur_spd = vogelleiche_web.sqrt_f32(s.vx * s.vx + s.vz * s.vz)
+        let target_spd = vogelleiche_web.clamp_f32(vogelleiche_web.max_f32(cur_spd, base_speed), base_speed, max_bhop_speed)
+        let steer = vogelleiche_web.clamp_f32(6.5 * dt, 0.0, 1.0)
+        s.vx = vogelleiche_web.lerp_f32(s.vx, wish_x * target_spd, steer)
+        s.vz = vogelleiche_web.lerp_f32(s.vz, wish_z * target_spd, steer)
+        // Subtle air-strafe speed reward when strafing while moving
+        if vogelleiche_web.abs_f32(right) > 0.25 && cur_spd > 4.0 {
+            let bonus = 1.6 * dt
+            let ns = vogelleiche_web.sqrt_f32(s.vx * s.vx + s.vz * s.vz)
+            if ns > 0.1 && ns < max_bhop_speed {
+                let sc = vogelleiche_web.min_f32(max_bhop_speed, ns + bonus) / ns
+                s.vx *= sc
+                s.vz *= sc
+            }
+        }
     } else {
-        // Smooth Source/Quake-style midair steering & gradual speed ramp
-        let cur_dot = s.vx * wish_x + s.vz * wish_z
-        let add_spd = vogelleiche_web.clamp_f32(3.8 - cur_dot, 0.0, 15.5 * dt)
-        s.vx += wish_x * add_spd
-        s.vz += wish_z * add_spd
-        arena_clamp_horiz(mut s, max_bhop_speed)
+        // Gentle air drag when no movement keys are held
+        let air_drag = vogelleiche_web.max_f32(0.0, 1.0 - 1.2 * dt)
+        s.vx *= air_drag
+        s.vz *= air_drag
     }
 
     let jump_down = vogelleiche_web.btn_down(btn, vogelleiche_web.BTN_JUMP)
@@ -394,38 +416,43 @@ priv fn arena_step(
     let slam_edge = vogelleiche_web.btn_just_pressed(btn, prev, vogelleiche_web.BTN_SLAM)
     let grav_edge = vogelleiche_web.btn_just_pressed(btn, prev, vogelleiche_web.BTN_GRAV_FLIP)
 
-    // 5. Gravity-Flip Pulse (RMB / G): crisp 0.45s low-G air-glide + forward air-dash (+3.5), NO upward launch
+    // 5. Gravity-Flip Hover (RMB / G): smooth 0.50s low-G air-glide (zero violent lunge)
     if (grav_edge || (s.autopilot != 0 && vogelleiche_web.btn_down(btn, vogelleiche_web.BTN_GRAV_FLIP))) && s.grav_flip_cd <= 0.0 {
-        s.grav_flip_timer = 0.45
-        s.grav_flip_cd = 2.1
+        s.grav_flip_timer = 0.50
+        s.grav_flip_cd = 1.8
         if s.vy < 0.0 {
-            s.vy *= 0.25
+            s.vy *= 0.2
         }
-        let dash_x = if wish_len > 0.1 { wish_x } else { fx }
-        let dash_z = if wish_len > 0.1 { wish_z } else { fz }
-        s.vx += dash_x * 3.5
-        s.vz += dash_z * 3.5
-        arena_clamp_horiz(mut s, max_bhop_speed)
         arena_set_tech(mut s, TECH_GRAV_FLIP)
         s.sfx.push(vogelleiche_web.SFX_GRAV_FLIP)
         arena_burst(mut s, s.px, s.py + 0.3, s.pz, vogelleiche_web.pack_rgba(56, 214, 245), 6)
     }
 
-    // 2. Slam-Storage dive initiation (Shift / C while airborne)
-    if (slam_edge || (s.autopilot != 0 && vogelleiche_web.btn_down(btn, vogelleiche_web.BTN_SLAM))) && s.grounded == 0 && s.py > 0.25 && s.slamming == 0 {
-        s.slamming = 1
-        s.vy = -20.0
-        s.slam_charge = vogelleiche_web.clamp_f32(s.py * 0.65, 0.4, 1.0)
-        s.grav_flip_timer = 0.0
+    // 2. Shift/C: Quick Ground Dash when grounded, Ground Slam dive when airborne
+    if (slam_edge || (s.autopilot != 0 && vogelleiche_web.btn_down(btn, vogelleiche_web.BTN_SLAM))) {
+        if s.grounded != 0 && s.dash_cd <= 0.0 {
+            let dx = if wish_len > 0.1 { wish_x } else { fx }
+            let dz = if wish_len > 0.1 { wish_z } else { fz }
+            s.vx = dx * 9.2
+            s.vz = dz * 9.2
+            s.dash_timer = 0.14
+            s.dash_cd = 0.65
+            s.sfx.push(vogelleiche_web.SFX_BHOP)
+        } else if s.grounded == 0 && s.py > 0.35 && s.slamming == 0 {
+            s.slamming = 1
+            s.vy = -18.0
+            s.slam_charge = vogelleiche_web.clamp_f32(s.py * 0.65, 0.4, 1.0)
+            s.grav_flip_timer = 0.0
+        }
     }
 
     // 1. Bunny-Hop & 2. Slam-Storage Super-Jump & 4. Wall-Kick
     if jump_down && (s.grounded != 0 || s.slam_window > 0.0) {
         if s.slam_window > 0.0 {
-            // Slam-Storage Super-Jump: vz=10.2 (peaks ~1.85m — noticeably higher, stays grounded)
-            s.vy = 10.2
-            s.vx += wish_x * 2.6
-            s.vz += wish_z * 2.6
+            // Slam-Storage Super-Jump: clean, controlled ~1.6m vault
+            s.vy = 9.4
+            s.vx += wish_x * 1.8
+            s.vz += wish_z * 1.8
             arena_clamp_horiz(mut s, max_bhop_speed)
             s.slam_window = 0.0
             s.slam_charge = 0.0
@@ -435,18 +462,18 @@ priv fn arena_step(
             s.sfx.push(vogelleiche_web.SFX_SLAM_LAUNCH)
             arena_burst(mut s, s.px, 0.1, s.pz, vogelleiche_web.pack_rgba(255, 224, 92), 8)
         } else {
-            // Normal crisp jump: vz=6.6 (peaks ~0.78m, ~0.47s airtime)
-            s.vy = 6.6
+            // Normal crisp jump: vy=6.4 (~0.73m peak, ~0.46s airtime)
+            s.vy = 6.4
             s.grounded = 0
             if s.bhop_window > 0.0 {
                 s.bhop_chain += 1
-                let boost: f32 = 1.08
+                let boost: f32 = 1.07
                 s.vx *= boost
                 s.vz *= boost
                 let spd = vogelleiche_web.sqrt_f32(s.vx * s.vx + s.vz * s.vz)
-                if spd < 6.4 && wish_len > 0.1 {
-                    s.vx = wish_x * 6.4
-                    s.vz = wish_z * 6.4
+                if spd < 6.8 && wish_len > 0.1 {
+                    s.vx = wish_x * 6.8
+                    s.vz = wish_z * 6.8
                 } else {
                     arena_clamp_horiz(mut s, max_bhop_speed)
                 }
@@ -459,21 +486,21 @@ priv fn arena_step(
                 s.bhop_chain = 1
             }
         }
-    } else if jump_edge && s.grounded == 0 && s.wall_kick_cd <= 0.0 {
-        // 4. Wall-Kick: vz=6.4 + clean lateral impulse along wall normal (~6.0)
+    } else if jump_edge && s.grounded == 0 && s.py > 0.25 && s.wall_kick_cd <= 0.0 {
+        // 4. Wall-Kick: only while clearly airborne and next to a wall (0.50 radius), gentle push
         let nx: f32 = 0.0
         let nz: f32 = 0.0
-        if arena_solid(s.px + 0.65, s.pz) { nx -= 1.0 }
-        if arena_solid(s.px - 0.65, s.pz) { nx += 1.0 }
-        if arena_solid(s.px, s.pz + 0.65) { nz -= 1.0 }
-        if arena_solid(s.px, s.pz - 0.65) { nz += 1.0 }
+        if arena_solid(s.px + 0.50, s.pz) { nx -= 1.0 }
+        if arena_solid(s.px - 0.50, s.pz) { nx += 1.0 }
+        if arena_solid(s.px, s.pz + 0.50) { nz -= 1.0 }
+        if arena_solid(s.px, s.pz - 0.50) { nz += 1.0 }
         let nlen = vogelleiche_web.sqrt_f32(nx * nx + nz * nz)
         if nlen > 0.1 {
-            s.vx += (nx / nlen) * 6.0
-            s.vz += (nz / nlen) * 6.0
+            s.vx += (nx / nlen) * 4.0
+            s.vz += (nz / nlen) * 4.0
             arena_clamp_horiz(mut s, max_bhop_speed)
-            s.vy = 6.4
-            s.wall_kick_cd = 0.24
+            s.vy = 6.2
+            s.wall_kick_cd = 0.28
             s.bhop_chain += 1
             arena_set_tech(mut s, TECH_WALL_KICK)
             s.sfx.push(vogelleiche_web.SFX_WALL_KICK)
@@ -481,17 +508,17 @@ priv fn arena_step(
         }
     }
 
-    // 3. Rocket / Recoil Fire
+    // 3. Rocket Fire (no accidental throwback)
     if vogelleiche_web.btn_down(btn, vogelleiche_web.BTN_FIRE) && s.fire_cd <= 0.0 {
-        arena_fire_rocket(mut s)
+        arena_fire_rocket(mut s, wish_x, wish_z, wish_len)
     }
 
-    // Snappy gravity (-28.0 normal, 0.25x during low-G air-glide) + hard vertical ceiling clamp (<= 2.35)
-    let grav: f32 = if s.grav_flip_timer > 0.0 { -28.0 * 0.25 } else { -28.0 }
+    // Snappy gravity (-28.0 normal, 0.22x during low-G air-glide) + vertical clamp (<= 2.2)
+    let grav: f32 = if s.grav_flip_timer > 0.0 { -28.0 * 0.22 } else { -28.0 }
     s.vy += grav * dt
     s.py += s.vy * dt
-    if s.py > 2.35 {
-        s.py = 2.35
+    if s.py > 2.2 {
+        s.py = 2.2
         if s.vy > 0.0 { s.vy = 0.0 }
     }
 
@@ -501,11 +528,11 @@ priv fn arena_step(
         if s.grounded == 0 {
             if s.slamming != 0 {
                 s.slamming = 0
-                s.slam_window = 0.30
+                s.slam_window = 0.28
                 s.sfx.push(vogelleiche_web.SFX_SLAM)
                 arena_splash(mut s, s.px, 0.2, s.pz, 3.2, 48.0)
             } else {
-                s.bhop_window = 0.20
+                s.bhop_window = 0.18
             }
         } else if s.bhop_window <= 0.0 {
             s.bhop_chain = 0
@@ -514,28 +541,36 @@ priv fn arena_step(
         s.grounded = 1
     }
 
-    // Horizontal collision slide
-    let r: f32 = 0.32
+    // Smooth 4-corner AABB horizontal wall slide (zero corner snagging)
+    let r: f32 = 0.28
     let nx_pos = s.px + s.vx * dt
-    if !arena_solid(nx_pos + r, s.pz) && !arena_solid(nx_pos - r, s.pz) && !arena_solid(nx_pos, s.pz + r) && !arena_solid(nx_pos, s.pz - r) {
+    if !arena_solid(nx_pos + r, s.pz + r)
+        && !arena_solid(nx_pos + r, s.pz - r)
+        && !arena_solid(nx_pos - r, s.pz + r)
+        && !arena_solid(nx_pos - r, s.pz - r)
+    {
         s.px = nx_pos
     } else {
         s.vx = 0.0
     }
     let nz_pos = s.pz + s.vz * dt
-    if !arena_solid(s.px + r, nz_pos) && !arena_solid(s.px - r, nz_pos) && !arena_solid(s.px, nz_pos + r) && !arena_solid(s.px, nz_pos - r) {
+    if !arena_solid(s.px + r, nz_pos + r)
+        && !arena_solid(s.px - r, nz_pos + r)
+        && !arena_solid(s.px + r, nz_pos - r)
+        && !arena_solid(s.px - r, nz_pos - r)
+    {
         s.pz = nz_pos
     } else {
         s.vz = 0.0
     }
 
-    // Emerald Jump-Pad: clean controlled vault (vz=9.2)
+    // Emerald Jump-Pad: clean controlled vault (vy=8.8)
     let pgx = vogelleiche_web.floor_f32(s.px).to_i32()
     let pgy = vogelleiche_web.floor_f32(s.pz).to_i32()
-    if arena_cell(pgx, pgy) == 4 && s.py < 0.35 && s.vy <= 1.5 {
-        s.vy = 9.2
-        s.vx += vogelleiche_web.clamp_f32((7.5 - s.px) * 0.55, -3.4, 3.4)
-        s.vz += vogelleiche_web.clamp_f32((7.5 - s.pz) * 0.55, -3.4, 3.4)
+    if arena_cell(pgx, pgy) == 4 && s.py < 0.30 && s.vy <= 1.2 {
+        s.vy = 8.8
+        s.vx += vogelleiche_web.clamp_f32((7.5 - s.px) * 0.35, -2.2, 2.2)
+        s.vz += vogelleiche_web.clamp_f32((7.5 - s.pz) * 0.35, -2.2, 2.2)
         arena_clamp_horiz(mut s, max_bhop_speed)
         s.grounded = 0
         arena_set_tech(mut s, TECH_JUMP_PAD)
@@ -1134,8 +1169,8 @@ priv fn arena_render(mut s: DemoEngine, mut fb: [u32], w: i32, h: i32) {
     let dir_z = vogelleiche_web.sin_f32(s.yaw)
     let plane_x = -dir_z * 0.68
     let plane_z = dir_x * 0.68
-    // Grounded eye height: 0.78 at py=0 (walls centered), 1.50 at py=2.0 (peering cleanly over cover)
-    let eye_h = 0.78 + s.py * 0.36
+    // Grounded eye height: steady 0.78 on ground, smooth elevation while jumping
+    let eye_h = 0.78 + s.py * 0.28
     let y_scale = h.to_f32() * 1.35 / 1.56
     let pulse_i = (vogelleiche_web.sin_f32(s.time * 4.5) * 24.0).to_i32()
 
