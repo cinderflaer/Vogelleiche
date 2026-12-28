@@ -1,0 +1,145 @@
+namespace vogelleiche_scene
+
+/// A self-contained ECS `World` snapshot that can be instantiated into another `World`
+/// with automatic entity ID remapping and hierarchy (`ChildOf`) preservation.
+pub struct Scene {
+    pub world: vogelleiche_ecs.world.World
+}
+
+/// Wraps an existing `World` as a `Scene` asset.
+pub fn Scene.new(move world: vogelleiche_ecs.world.World) -> Scene {
+    Scene { world: move world }
+}
+
+/// Creates a `Scene` containing an empty `World`.
+pub fn Scene.empty() -> Scene {
+    Scene { world: vogelleiche_ecs.world.World.new() }
+}
+
+/// Builds a `Scene` snapshot from a `DynamicScene` using default codecs.
+pub fn Scene.from_dynamic_scene(dynamic: DynamicScene) -> Scene fails { SceneSpawnError } {
+    let world = vogelleiche_ecs.world.World.new()
+    let map = EntityMap.new()
+    dynamic.write_to_world(mut world, mut map)?
+    Scene { world: move world }
+}
+
+/// Builds a `Scene` snapshot from a `DynamicScene` using custom `codecs`.
+pub fn Scene.from_dynamic_scene_with_codecs(
+    dynamic: DynamicScene,
+    codecs: SceneCodecRegistry,
+) -> Scene fails { SceneSpawnError } {
+    let world = vogelleiche_ecs.world.World.new()
+    let map = EntityMap.new()
+    dynamic.write_to_world_with_codecs(mut world, mut map, codecs)?
+    Scene { world: move world }
+}
+
+/// Returns the number of live entities stored inside this `Scene`.
+pub fn Scene.entity_count(scene: Scene) -> u64 {
+    scene.world.entity_count()
+}
+
+/// Clones all entities, components, and stored resources from `src_world` into `dst_world`,
+/// populating `entity_map` with source-to-destination entity mappings and remapping `ChildOf` handles.
+pub fn clone_world_into(
+    src_world: vogelleiche_ecs.world.World,
+    mut dst_world: vogelleiche_ecs.world.World,
+    mut entity_map: EntityMap,
+) fails { SceneSpawnError } {
+    let live_entities = src_world.query_entities(vogelleiche_ecs.world.QueryFilter.all())
+
+    // Pass 1: Spawn or reuse destination entities for every live source entity.
+    for i in 0..live_entities.len() {
+        let _ = entity_map.get_or_spawn(mut dst_world, live_entities[i])
+    }
+
+    // Pass 2: Copy stored resources from `src_world` into `dst_world`.
+    let comp_count = src_world.components.len()
+    for i in 0..comp_count {
+        let src_cid = vogelleiche_ecs.component.ComponentId.new(i.to_u32())
+        if src_world.contains_resource(src_cid) {
+            if src_world.components.get_info(src_cid) is .Some(info) {
+                if src_world.get_resource(src_cid) is .Some(bytes) {
+                    let tid = info.descriptor.type_id
+                    let dst_rid = match dst_world.components.resource_id(tid) {
+                        .Some(existing) => existing
+                        .None => {
+                            let desc = vogelleiche_ecs.component.ComponentDescriptor.new_with_type_id(
+                                info.name(),
+                                tid,
+                                info.storage_type(),
+                                info.item_size(),
+                                info.item_align(),
+                            ).with_mutable(info.is_mutable())
+                            dst_world.register_resource(move desc)
+                        }
+                    }
+                    dst_world.insert_resource(dst_rid, bytes.view_of()) catch {
+                        e => fail .WorldError(e)
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3: Copy components for every live entity, remapping `ChildOf` parent handles.
+    for i in 0..live_entities.len() {
+        let src_ent = live_entities[i]
+        let dst_ent = entity_map.get_or_spawn(mut dst_world, src_ent)
+        if src_world.entities.get(src_ent) is .Some(loc) {
+            let arch_id = vogelleiche_ecs.archetype.ArchetypeId.new(loc.archetype_id)
+            if src_world.archetypes.get(arch_id) is .Some(arch) {
+                for j in 0..arch.components.all_components.len() {
+                    let src_cid = arch.components.all_components[j]
+                    if src_world.components.get_info(src_cid) is .Some(info) {
+                        if src_world.get_component(src_ent, src_cid) is .Some(raw_bytes) {
+                            let name = info.name()
+                            let tid = info.descriptor.type_id
+                            let dst_cid = match dst_world.components.component_id(tid) {
+                                .Some(existing) => existing
+                                .None => {
+                                    let desc = vogelleiche_ecs.component.ComponentDescriptor.new_with_type_id(
+                                        name,
+                                        tid,
+                                        info.storage_type(),
+                                        info.item_size(),
+                                        info.item_align(),
+                                    ).with_mutable(info.is_mutable())
+                                    dst_world.register_component(move desc)
+                                }
+                            }
+                            let final_bytes = if name == CHILD_OF_TYPE_PATH {
+                                remap_child_of_bytes(raw_bytes.view_of(), entity_map)
+                            } else {
+                                move raw_bytes
+                            }
+                            dst_world.insert_component(dst_ent, dst_cid, final_bytes.view_of()) catch {
+                                e => fail .WorldError(e)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Instantiates `scene` into `world` using `entity_map` to record and reuse entity mappings.
+pub fn Scene.write_to_world_with(
+    scene: Scene,
+    mut world: vogelleiche_ecs.world.World,
+    mut entity_map: EntityMap,
+) fails { SceneSpawnError } {
+    clone_world_into(scene.world, mut world, mut entity_map)?
+}
+
+/// Instantiates `scene` into `world`, returning the populated `EntityMap`.
+pub fn Scene.write_to_world(
+    scene: Scene,
+    mut world: vogelleiche_ecs.world.World,
+) -> EntityMap fails { SceneSpawnError } {
+    let entity_map = EntityMap.new()
+    clone_world_into(scene.world, mut world, mut entity_map)?
+    entity_map
+}

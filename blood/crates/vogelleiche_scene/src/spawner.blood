@@ -1,0 +1,585 @@
+namespace vogelleiche_scene
+
+/// Unique identifier for a spawned (or queued) scene instance managed by `SceneSpawner`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct InstanceId {
+    pub id: u64
+}
+
+/// Constructs an `InstanceId` from a raw `u64`.
+pub fn InstanceId.new(id: u64) -> InstanceId {
+    InstanceId { id }
+}
+
+/// Returns the underlying `u64` value of `inst`.
+pub fn InstanceId.raw(inst: InstanceId) -> u64 {
+    inst.id
+}
+
+impl std.Show for InstanceId {
+    fn show(inst: InstanceId, mut s: str) {
+        s.push("InstanceId(${inst.id})")
+    }
+}
+
+/// Component referencing a `Scene` asset handle to spawn beneath an entity.
+@derive(Copy, Eq, Hash)
+pub struct SceneRoot {
+    pub handle: vogelleiche_asset.handle.Handle
+}
+
+/// Creates a `SceneRoot` wrapping `handle`.
+pub fn SceneRoot.new(handle: vogelleiche_asset.handle.Handle) -> SceneRoot {
+    SceneRoot { handle }
+}
+
+/// Returns the `AssetId` referenced by this `SceneRoot`.
+pub fn SceneRoot.id(r: SceneRoot) -> vogelleiche_asset.id.AssetId {
+    r.handle.id()
+}
+
+/// Component referencing a `DynamicScene` asset handle to spawn beneath an entity.
+@derive(Copy, Eq, Hash)
+pub struct DynamicSceneRoot {
+    pub handle: vogelleiche_asset.handle.Handle
+}
+
+/// Creates a `DynamicSceneRoot` wrapping `handle`.
+pub fn DynamicSceneRoot.new(handle: vogelleiche_asset.handle.Handle) -> DynamicSceneRoot {
+    DynamicSceneRoot { handle }
+}
+
+/// Returns the `AssetId` referenced by this `DynamicSceneRoot`.
+pub fn DynamicSceneRoot.id(r: DynamicSceneRoot) -> vogelleiche_asset.id.AssetId {
+    r.handle.id()
+}
+
+/// Snapshot of a spawned scene instance, tracking its `InstanceId` and spawned entities.
+pub struct SceneInstance {
+    pub instance_id: InstanceId
+    pub entities: Vec<vogelleiche_ecs.entity.Entity>
+}
+
+/// Creates a `SceneInstance`.
+pub fn SceneInstance.new(
+    instance_id: InstanceId,
+    move entities: Vec<vogelleiche_ecs.entity.Entity>,
+) -> SceneInstance {
+    SceneInstance {
+        instance_id
+        entities: move entities
+    }
+}
+
+/// Returns the number of entities belonging to this instance.
+pub fn SceneInstance.entity_count(inst: SceneInstance) -> u64 {
+    inst.entities.len()
+}
+
+/// Returns `true` if this instance has no spawned entities.
+pub fn SceneInstance.is_empty(inst: SceneInstance) -> bool {
+    inst.entities.is_empty()
+}
+
+/// Returns `true` if `entity` belongs to this scene instance.
+pub fn SceneInstance.contains(inst: SceneInstance, entity: vogelleiche_ecs.entity.Entity) -> bool {
+    inst.entities.contains(entity)
+}
+
+/// Event emitted when a scene instance has finished spawning (or hot-reloading) into a `World`.
+@derive(Copy, Eq)
+pub struct SceneInstanceReady {
+    pub instance_id: InstanceId
+    pub parent: Option<vogelleiche_ecs.entity.Entity>
+}
+
+/// Internal tracking record for an active spawned instance.
+priv struct InstanceInfo {
+    pub entities: Vec<vogelleiche_ecs.entity.Entity>
+    pub entity_map: EntityMap
+    pub parent: Option<vogelleiche_ecs.entity.Entity>
+    pub asset_id: vogelleiche_asset.id.AssetId
+    pub is_dynamic: bool
+}
+
+/// Pending spawn request queued inside `SceneSpawner`.
+@derive(Copy, Eq)
+priv struct PendingSpawn {
+    pub handle: vogelleiche_asset.handle.Handle
+    pub instance_id: InstanceId
+    pub parent: Option<vogelleiche_ecs.entity.Entity>
+}
+
+/// Manages deferred spawning, child parenting, despawning, instance tracking,
+/// and hot-reload re-spawning of `Scene` and `DynamicScene` assets.
+pub struct SceneSpawner {
+    priv next_instance_id: u64
+    priv spawned_scenes: Map<vogelleiche_asset.id.AssetId, Vec<InstanceId>>
+    priv spawned_dynamic_scenes: Map<vogelleiche_asset.id.AssetId, Vec<InstanceId>>
+    priv spawned_instances: Map<InstanceId, InstanceInfo>
+    priv scenes_to_spawn: Vec<PendingSpawn>
+    priv dynamic_scenes_to_spawn: Vec<PendingSpawn>
+    priv scenes_to_despawn: Vec<vogelleiche_asset.id.AssetId>
+    priv instances_to_despawn: Vec<InstanceId>
+    priv ready_events: Vec<SceneInstanceReady>
+}
+
+/// Creates a new empty `SceneSpawner`.
+pub fn SceneSpawner.new() -> SceneSpawner {
+    SceneSpawner {
+        next_instance_id: 1
+        spawned_scenes: Map.new()
+        spawned_dynamic_scenes: Map.new()
+        spawned_instances: Map.new()
+        scenes_to_spawn: []
+        dynamic_scenes_to_spawn: []
+        scenes_to_despawn: []
+        instances_to_despawn: []
+        ready_events: []
+    }
+}
+
+priv fn SceneSpawner.allocate_instance_id(mut spawner: SceneSpawner) -> InstanceId {
+    let id = InstanceId.new(spawner.next_instance_id)
+    spawner.next_instance_id += 1
+    id
+}
+
+/// Queues spawning a `Scene` asset, returning its assigned `InstanceId`.
+pub fn SceneSpawner.spawn(
+    mut spawner: SceneSpawner,
+    handle: vogelleiche_asset.handle.Handle,
+) -> InstanceId {
+    let instance_id = spawner.allocate_instance_id()
+    spawner.scenes_to_spawn.push(PendingSpawn { handle, instance_id, parent: .None })
+    instance_id
+}
+
+/// Queues spawning a `DynamicScene` asset, returning its assigned `InstanceId`.
+pub fn SceneSpawner.spawn_dynamic(
+    mut spawner: SceneSpawner,
+    handle: vogelleiche_asset.handle.Handle,
+) -> InstanceId {
+    let instance_id = spawner.allocate_instance_id()
+    spawner.dynamic_scenes_to_spawn.push(PendingSpawn { handle, instance_id, parent: .None })
+    instance_id
+}
+
+/// Queues spawning a `Scene` asset with its root entities parented to `parent` via `ChildOf`.
+pub fn SceneSpawner.spawn_as_child(
+    mut spawner: SceneSpawner,
+    handle: vogelleiche_asset.handle.Handle,
+    parent: vogelleiche_ecs.entity.Entity,
+) -> InstanceId {
+    let instance_id = spawner.allocate_instance_id()
+    spawner.scenes_to_spawn.push(PendingSpawn { handle, instance_id, parent: .Some(parent) })
+    instance_id
+}
+
+/// Queues spawning a `DynamicScene` asset with its root entities parented to `parent` via `ChildOf`.
+pub fn SceneSpawner.spawn_dynamic_as_child(
+    mut spawner: SceneSpawner,
+    handle: vogelleiche_asset.handle.Handle,
+    parent: vogelleiche_ecs.entity.Entity,
+) -> InstanceId {
+    let instance_id = spawner.allocate_instance_id()
+    spawner.dynamic_scenes_to_spawn.push(PendingSpawn { handle, instance_id, parent: .Some(parent) })
+    instance_id
+}
+
+/// Queues despawning all instances of the scene asset `id` on the next `update_spawned_scenes`.
+pub fn SceneSpawner.despawn(mut spawner: SceneSpawner, id: vogelleiche_asset.id.AssetId) {
+    spawner.scenes_to_despawn.push(id)
+}
+
+/// Queues despawning a single scene instance `instance_id` on the next `update_spawned_scenes`.
+pub fn SceneSpawner.despawn_instance(mut spawner: SceneSpawner, instance_id: InstanceId) {
+    spawner.instances_to_despawn.push(instance_id)
+}
+
+/// Immediately despawns all instances associated with asset `id` in `world`.
+pub fn SceneSpawner.despawn_sync(
+    mut spawner: SceneSpawner,
+    mut world: vogelleiche_ecs.world.World,
+    id: vogelleiche_asset.id.AssetId,
+) {
+    if spawner.spawned_scenes.remove(id) is .Some(ids) {
+        for i in 0..ids.len() {
+            spawner.despawn_instance_sync(mut world, ids[i])
+        }
+    }
+    if spawner.spawned_dynamic_scenes.remove(id) is .Some(ids) {
+        for i in 0..ids.len() {
+            spawner.despawn_instance_sync(mut world, ids[i])
+        }
+    }
+    // Also cancel any pending spawns for `id`.
+    spawner.scenes_to_spawn = filter_pending_by_asset(spawner.scenes_to_spawn, id)
+    spawner.dynamic_scenes_to_spawn = filter_pending_by_asset(spawner.dynamic_scenes_to_spawn, id)
+}
+
+/// Immediately despawns a single scene instance `instance_id` in `world`.
+pub fn SceneSpawner.despawn_instance_sync(
+    mut spawner: SceneSpawner,
+    mut world: vogelleiche_ecs.world.World,
+    instance_id: InstanceId,
+) {
+    if spawner.spawned_instances.remove(instance_id) is .Some(info) {
+        for i in 0..info.entities.len() {
+            let _ = world.despawn(info.entities[i])
+        }
+        if info.is_dynamic {
+            remove_instance_from_asset_map(mut spawner.spawned_dynamic_scenes, info.asset_id, instance_id)
+        } else {
+            remove_instance_from_asset_map(mut spawner.spawned_scenes, info.asset_id, instance_id)
+        }
+    }
+    spawner.scenes_to_spawn = filter_pending_by_instance(spawner.scenes_to_spawn, instance_id)
+    spawner.dynamic_scenes_to_spawn = filter_pending_by_instance(spawner.dynamic_scenes_to_spawn, instance_id)
+}
+
+/// Returns `true` if `instance_id` has been spawned and is currently active.
+pub fn SceneSpawner.instance_is_ready(spawner: SceneSpawner, instance_id: InstanceId) -> bool {
+    spawner.spawned_instances.contains(instance_id)
+}
+
+/// Returns the list of entities spawned for `instance_id` (empty if not ready or despawned).
+pub fn SceneSpawner.iter_instance_entities(
+    spawner: SceneSpawner,
+    instance_id: InstanceId,
+) -> Vec<vogelleiche_ecs.entity.Entity> {
+    match spawner.spawned_instances.get_view(instance_id) {
+        .Some(info) => info.entities.clone()
+        .None => []
+    }
+}
+
+/// Returns a `SceneInstance` snapshot for `instance_id`, if currently active.
+pub fn SceneSpawner.get_instance(
+    spawner: SceneSpawner,
+    instance_id: InstanceId,
+) -> Option<SceneInstance> {
+    match spawner.spawned_instances.get_view(instance_id) {
+        .Some(info) => .Some(SceneInstance.new(instance_id, info.entities.clone()))
+        .None => .None
+    }
+}
+
+/// Drains and returns all `SceneInstanceReady` events emitted since the last drain.
+pub fn SceneSpawner.drain_ready_events(mut spawner: SceneSpawner) -> Vec<SceneInstanceReady> {
+    std.mem.replace(mut spawner.ready_events, [])
+}
+
+/// Returns the number of currently active (ready) scene instances.
+pub fn SceneSpawner.active_instance_count(spawner: SceneSpawner) -> u64 {
+    spawner.spawned_instances.len()
+}
+
+/// Returns the total number of queued spawns waiting for assets to load.
+pub fn SceneSpawner.pending_spawn_count(spawner: SceneSpawner) -> u64 {
+    spawner.scenes_to_spawn.len() + spawner.dynamic_scenes_to_spawn.len()
+}
+
+/// Processes queued despawns, hot-reload `AssetEvent.Modified` / `AssetEvent.Removed` updates,
+/// and pending `Scene` / `DynamicScene` spawns using default codecs.
+pub fn SceneSpawner.update_spawned_scenes(
+    mut spawner: SceneSpawner,
+    mut world: vogelleiche_ecs.world.World,
+    scenes: vogelleiche_asset.assets.Assets<Scene>,
+    dynamic_scenes: vogelleiche_asset.assets.Assets<DynamicScene>,
+    scene_events: [vogelleiche_asset.assets.AssetEvent<Scene>],
+    dynamic_events: [vogelleiche_asset.assets.AssetEvent<DynamicScene>],
+) fails { SceneSpawnError } {
+    let empty_codecs = SceneCodecRegistry.new()
+    spawner.update_spawned_scenes_with_codecs(
+        mut world,
+        scenes,
+        dynamic_scenes,
+        scene_events,
+        dynamic_events,
+        empty_codecs,
+    )?
+}
+
+/// Processes queued despawns, hot-reload `AssetEvent.Modified` / `AssetEvent.Removed` updates,
+/// and pending `Scene` / `DynamicScene` spawns using custom `codecs`.
+pub fn SceneSpawner.update_spawned_scenes_with_codecs(
+    mut spawner: SceneSpawner,
+    mut world: vogelleiche_ecs.world.World,
+    scenes: vogelleiche_asset.assets.Assets<Scene>,
+    dynamic_scenes: vogelleiche_asset.assets.Assets<DynamicScene>,
+    scene_events: [vogelleiche_asset.assets.AssetEvent<Scene>],
+    dynamic_events: [vogelleiche_asset.assets.AssetEvent<DynamicScene>],
+    codecs: SceneCodecRegistry,
+) fails { SceneSpawnError } {
+    // 1. Process explicit despawns.
+    let to_despawn_assets = std.mem.replace(mut spawner.scenes_to_despawn, [])
+    for i in 0..to_despawn_assets.len() {
+        spawner.despawn_sync(mut world, to_despawn_assets[i])
+    }
+    let to_despawn_instances = std.mem.replace(mut spawner.instances_to_despawn, [])
+    for i in 0..to_despawn_instances.len() {
+        spawner.despawn_instance_sync(mut world, to_despawn_instances[i])
+    }
+
+    // 2. Process hot-reload & removal events for static `Scene` assets.
+    for i in 0..scene_events.len() {
+        match scene_events[i] {
+            .Modified { id } => {
+                spawner.reload_scene_asset(mut world, id, scenes)?
+            }
+            .Removed { id } => {
+                spawner.despawn_sync(mut world, id)
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Process hot-reload & removal events for `DynamicScene` assets.
+    for i in 0..dynamic_events.len() {
+        match dynamic_events[i] {
+            .Modified { id } => {
+                spawner.reload_dynamic_scene_asset(mut world, id, dynamic_scenes, codecs)?
+            }
+            .Removed { id } => {
+                spawner.despawn_sync(mut world, id)
+            }
+            _ => {}
+        }
+    }
+
+    // 4. Process pending static `Scene` spawns.
+    let pending_scenes = std.mem.replace(mut spawner.scenes_to_spawn, [])
+    let still_pending_scenes: Vec<PendingSpawn> = []
+    for i in 0..pending_scenes.len() {
+        let req = pending_scenes[i]
+        let asset_id = req.handle.id()
+        match scenes.get(asset_id) {
+            .Some(scene_view) => {
+                let entity_map = EntityMap.new()
+                scene_view.write_to_world_with(mut world, mut entity_map)?
+                let spawned_entities = entity_map.values()
+                attach_parent_to_roots(mut world, spawned_entities.view_of(), req.parent)?
+                spawner.record_spawned_instance(
+                    req.instance_id,
+                    asset_id,
+                    false,
+                    req.parent,
+                    move spawned_entities,
+                    move entity_map,
+                )
+            }
+            .None => still_pending_scenes.push(req)
+        }
+    }
+    spawner.scenes_to_spawn = move still_pending_scenes
+
+    // 5. Process pending `DynamicScene` spawns.
+    let pending_dynamic = std.mem.replace(mut spawner.dynamic_scenes_to_spawn, [])
+    let still_pending_dynamic: Vec<PendingSpawn> = []
+    for i in 0..pending_dynamic.len() {
+        let req = pending_dynamic[i]
+        let asset_id = req.handle.id()
+        match dynamic_scenes.get(asset_id) {
+            .Some(dyn_view) => {
+                let entity_map = EntityMap.new()
+                dyn_view.write_to_world_with_codecs(mut world, mut entity_map, codecs)?
+                let spawned_entities = entity_map.values()
+                attach_parent_to_roots(mut world, spawned_entities.view_of(), req.parent)?
+                spawner.record_spawned_instance(
+                    req.instance_id,
+                    asset_id,
+                    true,
+                    req.parent,
+                    move spawned_entities,
+                    move entity_map,
+                )
+            }
+            .None => still_pending_dynamic.push(req)
+        }
+    }
+    spawner.dynamic_scenes_to_spawn = move still_pending_dynamic
+}
+
+priv fn SceneSpawner.reload_scene_asset(
+    mut spawner: SceneSpawner,
+    mut world: vogelleiche_ecs.world.World,
+    asset_id: vogelleiche_asset.id.AssetId,
+    scenes: vogelleiche_asset.assets.Assets<Scene>,
+) fails { SceneSpawnError } {
+    let .Some(inst_ids) = spawner.spawned_scenes.lookup(asset_id) else {
+        return
+    }
+    let .Some(scene_view) = scenes.get(asset_id) else {
+        return
+    }
+    for i in 0..inst_ids.len() {
+        let inst_id = inst_ids[i]
+        if spawner.spawned_instances.remove(inst_id) is .Some(old_info) {
+            for j in 0..old_info.entities.len() {
+                let _ = world.despawn(old_info.entities[j])
+            }
+            let entity_map = EntityMap.new()
+            scene_view.write_to_world_with(mut world, mut entity_map)?
+            let spawned_entities = entity_map.values()
+            attach_parent_to_roots(mut world, spawned_entities.view_of(), old_info.parent)?
+            spawner.spawned_instances.insert(inst_id, InstanceInfo {
+                entities: move spawned_entities
+                entity_map: move entity_map
+                parent: old_info.parent
+                asset_id
+                is_dynamic: false
+            })
+            spawner.ready_events.push(SceneInstanceReady {
+                instance_id: inst_id
+                parent: old_info.parent
+            })
+        }
+    }
+}
+
+priv fn SceneSpawner.reload_dynamic_scene_asset(
+    mut spawner: SceneSpawner,
+    mut world: vogelleiche_ecs.world.World,
+    asset_id: vogelleiche_asset.id.AssetId,
+    dynamic_scenes: vogelleiche_asset.assets.Assets<DynamicScene>,
+    codecs: SceneCodecRegistry,
+) fails { SceneSpawnError } {
+    let .Some(inst_ids) = spawner.spawned_dynamic_scenes.lookup(asset_id) else {
+        return
+    }
+    let .Some(dyn_view) = dynamic_scenes.get(asset_id) else {
+        return
+    }
+    for i in 0..inst_ids.len() {
+        let inst_id = inst_ids[i]
+        if spawner.spawned_instances.remove(inst_id) is .Some(old_info) {
+            for j in 0..old_info.entities.len() {
+                let _ = world.despawn(old_info.entities[j])
+            }
+            let entity_map = EntityMap.new()
+            dyn_view.write_to_world_with_codecs(mut world, mut entity_map, codecs)?
+            let spawned_entities = entity_map.values()
+            attach_parent_to_roots(mut world, spawned_entities.view_of(), old_info.parent)?
+            spawner.spawned_instances.insert(inst_id, InstanceInfo {
+                entities: move spawned_entities
+                entity_map: move entity_map
+                parent: old_info.parent
+                asset_id
+                is_dynamic: true
+            })
+            spawner.ready_events.push(SceneInstanceReady {
+                instance_id: inst_id
+                parent: old_info.parent
+            })
+        }
+    }
+}
+
+priv fn SceneSpawner.record_spawned_instance(
+    mut spawner: SceneSpawner,
+    instance_id: InstanceId,
+    asset_id: vogelleiche_asset.id.AssetId,
+    is_dynamic: bool,
+    parent: Option<vogelleiche_ecs.entity.Entity>,
+    move entities: Vec<vogelleiche_ecs.entity.Entity>,
+    move entity_map: EntityMap,
+) {
+    spawner.spawned_instances.insert(instance_id, InstanceInfo {
+        entities: move entities
+        entity_map: move entity_map
+        parent
+        asset_id
+        is_dynamic
+    })
+    if is_dynamic {
+        push_instance_to_asset_map(mut spawner.spawned_dynamic_scenes, asset_id, instance_id)
+    } else {
+        push_instance_to_asset_map(mut spawner.spawned_scenes, asset_id, instance_id)
+    }
+    spawner.ready_events.push(SceneInstanceReady { instance_id, parent })
+}
+
+/// Attaches `ChildOf(parent)` to every root entity in `entities` (entities that do not
+/// already have a `ChildOf` component pointing to another entity in `world`).
+priv fn attach_parent_to_roots(
+    mut world: vogelleiche_ecs.world.World,
+    entities: [vogelleiche_ecs.entity.Entity],
+    parent_opt: Option<vogelleiche_ecs.entity.Entity>,
+) fails { SceneSpawnError } {
+    let .Some(parent) = parent_opt else {
+        return
+    }
+    if !world.contains_entity(parent) {
+        return
+    }
+    let h = vogelleiche_ecs.hierarchy.register_hierarchy(mut world)
+    for i in 0..entities.len() {
+        let ent = entities[i]
+        if !world.has_component(ent, h.child_of_id) {
+            vogelleiche_ecs.hierarchy.set_parent(mut world, h, ent, parent) catch {
+                e => fail .WorldError(e)
+            }
+        }
+    }
+}
+
+priv fn push_instance_to_asset_map(
+    mut map: Map<vogelleiche_asset.id.AssetId, Vec<InstanceId>>,
+    asset_id: vogelleiche_asset.id.AssetId,
+    instance_id: InstanceId,
+) {
+    let list = match map.remove(asset_id) {
+        .Some(existing) => existing
+        .None => []
+    }
+    if !list.contains(instance_id) {
+        list.push(instance_id)
+    }
+    map.insert(asset_id, move list)
+}
+
+priv fn remove_instance_from_asset_map(
+    mut map: Map<vogelleiche_asset.id.AssetId, Vec<InstanceId>>,
+    asset_id: vogelleiche_asset.id.AssetId,
+    instance_id: InstanceId,
+) {
+    let .Some(existing) = map.remove(asset_id) else {
+        return
+    }
+    let kept: Vec<InstanceId> = []
+    for i in 0..existing.len() {
+        if existing[i] != instance_id {
+            kept.push(existing[i])
+        }
+    }
+    if !kept.is_empty() {
+        map.insert(asset_id, move kept)
+    }
+}
+
+priv fn filter_pending_by_asset(
+    pending: Vec<PendingSpawn>,
+    asset_id: vogelleiche_asset.id.AssetId,
+) -> Vec<PendingSpawn> {
+    let kept: Vec<PendingSpawn> = []
+    for i in 0..pending.len() {
+        if pending[i].handle.id() != asset_id {
+            kept.push(pending[i])
+        }
+    }
+    kept
+}
+
+priv fn filter_pending_by_instance(
+    pending: Vec<PendingSpawn>,
+    instance_id: InstanceId,
+) -> Vec<PendingSpawn> {
+    let kept: Vec<PendingSpawn> = []
+    for i in 0..pending.len() {
+        if pending[i].instance_id != instance_id {
+            kept.push(pending[i])
+        }
+    }
+    kept
+}

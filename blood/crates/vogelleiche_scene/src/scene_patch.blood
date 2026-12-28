@@ -1,0 +1,387 @@
+namespace vogelleiche_scene
+
+/// A composable set of component updates and removals targeting a single entity in a `DynamicScene`.
+pub struct EntityPatch {
+    pub target: vogelleiche_ecs.entity.Entity
+    pub set_components: Vec<DynamicComponent>
+    pub remove_components: Vec<str>
+}
+
+/// Creates an empty `EntityPatch` targeting `target`.
+pub fn EntityPatch.new(target: vogelleiche_ecs.entity.Entity) -> EntityPatch {
+    EntityPatch {
+        target
+        set_components: []
+        remove_components: []
+    }
+}
+
+/// Builder helper: sets/patches a component on `p` and returns the updated `EntityPatch`.
+pub fn EntityPatch.with_component(
+    move p: EntityPatch,
+    type_path: str,
+    move value: vogelleiche_reflect.ReflectValue,
+) -> EntityPatch {
+    p.insert_component(type_path, move value)
+    p
+}
+
+/// Builder helper: marks a component `type_path` for removal on `p`.
+pub fn EntityPatch.without_component(move p: EntityPatch, type_path: str) -> EntityPatch {
+    p.remove_component(type_path)
+    p
+}
+
+/// Adds or replaces a component patch entry in `p` (clearing any pending removal for `type_path`).
+pub fn EntityPatch.insert_component(
+    mut p: EntityPatch,
+    type_path: str,
+    move value: vogelleiche_reflect.ReflectValue,
+) {
+    remove_str_from_vec(mut p.remove_components, type_path)
+    for i in 0..p.set_components.len() {
+        if p.set_components[i].type_path == type_path {
+            p.set_components[i] = DynamicComponent.new(type_path, move value)
+            return
+        }
+    }
+    p.set_components.push(DynamicComponent.new(type_path, move value))
+}
+
+/// Marks `type_path` for removal (and cancels any pending set for `type_path`).
+pub fn EntityPatch.remove_component(mut p: EntityPatch, type_path: str) {
+    let kept: Vec<DynamicComponent> = []
+    for i in 0..p.set_components.len() {
+        if p.set_components[i].type_path != type_path {
+            kept.push(p.set_components[i].clone())
+        }
+    }
+    p.set_components = move kept
+    if !p.remove_components.contains(type_path) {
+        p.remove_components.push(type_path.clone())
+    }
+}
+
+priv fn remove_str_from_vec(mut xs: Vec<str>, target: str) {
+    let kept: Vec<str> = []
+    for i in 0..xs.len() {
+        if xs[i] != target {
+            kept.push(xs[i].clone())
+        }
+    }
+    xs = move kept
+}
+
+/// Merges a patch `ReflectValue` onto an existing `ReflectValue`:
+/// if both values share the same composite kind (e.g. `Struct` onto `Struct`),
+/// recursively merges fields via `ReflectValue.patch`; otherwise replaces with `patch_val`.
+priv fn merge_reflect_value(
+    type_path: str,
+    existing: vogelleiche_reflect.ReflectValue,
+    patch_val: vogelleiche_reflect.ReflectValue,
+) -> vogelleiche_reflect.ReflectValue fails { SceneSpawnError } {
+    if existing.kind() == patch_val.kind() {
+        return vogelleiche_reflect.ReflectValue.patch(existing, patch_val) catch {
+            e => fail .ApplyPatchError { type_path: type_path.clone(), reason: std.text.show(e) }
+        }
+    }
+    patch_val.clone()
+}
+
+/// Composable diff/overlay over a `DynamicScene`, supporting resource patches,
+/// recursive component merging, component removal, entity spawning, and entity despawning.
+pub struct ScenePatch {
+    pub name: Option<str>
+    pub resource_patches: Vec<DynamicComponent>
+    pub remove_resources: Vec<str>
+    pub entity_patches: Vec<EntityPatch>
+    pub spawn_entities: Vec<DynamicEntity>
+    pub despawn_entities: Vec<vogelleiche_ecs.entity.Entity>
+}
+
+/// Creates an empty `ScenePatch`.
+pub fn ScenePatch.new() -> ScenePatch {
+    ScenePatch {
+        name: .None
+        resource_patches: []
+        remove_resources: []
+        entity_patches: []
+        spawn_entities: []
+        despawn_entities: []
+    }
+}
+
+/// Attaches a human-readable label to `p`.
+pub fn ScenePatch.with_name(move p: ScenePatch, name: str) -> ScenePatch {
+    p.name = .Some(name.clone())
+    p
+}
+
+/// Adds or updates a resource patch on `p`.
+pub fn ScenePatch.set_resource(
+    mut p: ScenePatch,
+    type_path: str,
+    move value: vogelleiche_reflect.ReflectValue,
+) {
+    remove_str_from_vec(mut p.remove_resources, type_path)
+    for i in 0..p.resource_patches.len() {
+        if p.resource_patches[i].type_path == type_path {
+            p.resource_patches[i] = DynamicComponent.new(type_path, move value)
+            return
+        }
+    }
+    p.resource_patches.push(DynamicComponent.new(type_path, move value))
+}
+
+/// Marks a resource `type_path` for removal.
+pub fn ScenePatch.remove_resource(mut p: ScenePatch, type_path: str) {
+    let kept: Vec<DynamicComponent> = []
+    for i in 0..p.resource_patches.len() {
+        if p.resource_patches[i].type_path != type_path {
+            kept.push(p.resource_patches[i].clone())
+        }
+    }
+    p.resource_patches = move kept
+    if !p.remove_resources.contains(type_path) {
+        p.remove_resources.push(type_path.clone())
+    }
+}
+
+/// Appends or merges an `EntityPatch` onto `p`.
+pub fn ScenePatch.patch_entity(mut p: ScenePatch, move patch: EntityPatch) {
+    for i in 0..p.entity_patches.len() {
+        if p.entity_patches[i].target == patch.target {
+            for j in 0..patch.remove_components.len() {
+                p.entity_patches[i].remove_component(patch.remove_components[j])
+            }
+            for j in 0..patch.set_components.len() {
+                let comp = patch.set_components[j].clone()
+                p.entity_patches[i].insert_component(comp.type_path, move comp.value)
+            }
+            return
+        }
+    }
+    p.entity_patches.push(move patch)
+}
+
+/// Schedules a new `DynamicEntity` to be added when this patch is applied.
+pub fn ScenePatch.spawn_entity(mut p: ScenePatch, move entity: DynamicEntity) {
+    for i in 0..p.spawn_entities.len() {
+        if p.spawn_entities[i].entity == entity.entity {
+            p.spawn_entities[i] = move entity
+            return
+        }
+    }
+    p.spawn_entities.push(move entity)
+}
+
+/// Schedules `entity` to be removed from the target scene when this patch is applied.
+pub fn ScenePatch.despawn_entity(mut p: ScenePatch, entity: vogelleiche_ecs.entity.Entity) {
+    if !p.despawn_entities.contains(entity) {
+        p.despawn_entities.push(entity)
+    }
+}
+
+/// Applies `patch` in-place onto `scene`:
+/// 1. Removes resources in `remove_resources`, then merges/inserts `resource_patches`.
+/// 2. Removes entities in `despawn_entities`.
+/// 3. Adds entities in `spawn_entities`.
+/// 4. Applies each `EntityPatch` (creating the entity if absent, removing listed components,
+///    and recursively merging or inserting `set_components`).
+pub fn ScenePatch.apply_to_scene(
+    patch: ScenePatch,
+    mut scene: DynamicScene,
+) fails { SceneSpawnError } {
+    // 1. Resource removals and patches.
+    for i in 0..patch.remove_resources.len() {
+        let _ = scene.remove_resource(patch.remove_resources[i])
+    }
+    for i in 0..patch.resource_patches.len() {
+        let rp = patch.resource_patches[i]
+        let merged = match scene.get_resource(rp.type_path) {
+            .Some(existing) => merge_reflect_value(rp.type_path, existing, rp.value)?
+            .None => rp.value.clone()
+        }
+        scene.add_resource(rp.type_path, move merged)
+    }
+
+    // 2. Despawn entities.
+    if !patch.despawn_entities.is_empty() {
+        let kept: Vec<DynamicEntity> = []
+        for i in 0..scene.entities.len() {
+            if !patch.despawn_entities.contains(scene.entities[i].entity) {
+                kept.push(scene.entities[i].clone())
+            }
+        }
+        scene.entities = move kept
+    }
+
+    // 3. Spawn new entities.
+    for i in 0..patch.spawn_entities.len() {
+        scene.add_entity(patch.spawn_entities[i].clone())
+    }
+
+    // 4. Patch existing (or newly created) entities.
+    for i in 0..patch.entity_patches.len() {
+        let ep = patch.entity_patches[i]
+        let dyn_ent = match scene.get_entity(ep.target) {
+            .Some(existing) => existing
+            .None => DynamicEntity.new(ep.target)
+        }
+        for j in 0..ep.remove_components.len() {
+            let _ = dyn_ent.remove_component(ep.remove_components[j])
+        }
+        for j in 0..ep.set_components.len() {
+            let cp = ep.set_components[j]
+            let merged = match dyn_ent.get_component(cp.type_path) {
+                .Some(existing) => merge_reflect_value(cp.type_path, existing, cp.value)?
+                .None => cp.value.clone()
+            }
+            dyn_ent.insert_component(cp.type_path, move merged)
+        }
+        scene.add_entity(move dyn_ent)
+    }
+}
+
+/// Composes `overlay` on top of `base`, producing a single combined `ScenePatch`.
+pub fn ScenePatch.compose(base: ScenePatch, overlay: ScenePatch) -> ScenePatch fails { SceneSpawnError } {
+    let out = base.clone()
+    if overlay.name is .Some(n) {
+        out.name = .Some(n.clone())
+    }
+
+    // Compose resources.
+    for i in 0..overlay.remove_resources.len() {
+        out.remove_resource(overlay.remove_resources[i])
+    }
+    for i in 0..overlay.resource_patches.len() {
+        let rp = overlay.resource_patches[i]
+        let existing_idx: Option<u64> = .None
+        for j in 0..out.resource_patches.len() {
+            if out.resource_patches[j].type_path == rp.type_path {
+                existing_idx = .Some(j)
+                break
+            }
+        }
+        match existing_idx {
+            .Some(idx) => {
+                let merged = merge_reflect_value(
+                    rp.type_path,
+                    out.resource_patches[idx].value,
+                    rp.value,
+                )?
+                out.resource_patches[idx] = DynamicComponent.new(rp.type_path, move merged)
+            }
+            .None => out.set_resource(rp.type_path, rp.value.clone())
+        }
+    }
+
+    // Compose entity despawns & spawns.
+    for i in 0..overlay.despawn_entities.len() {
+        out.despawn_entity(overlay.despawn_entities[i])
+    }
+    for i in 0..overlay.spawn_entities.len() {
+        out.spawn_entity(overlay.spawn_entities[i].clone())
+    }
+
+    // Compose entity patches with recursive component merging.
+    for i in 0..overlay.entity_patches.len() {
+        let ov_ep = overlay.entity_patches[i]
+        let found_idx: Option<u64> = .None
+        for j in 0..out.entity_patches.len() {
+            if out.entity_patches[j].target == ov_ep.target {
+                found_idx = .Some(j)
+                break
+            }
+        }
+        match found_idx {
+            .Some(idx) => {
+                for k in 0..ov_ep.remove_components.len() {
+                    out.entity_patches[idx].remove_component(ov_ep.remove_components[k])
+                }
+                for k in 0..ov_ep.set_components.len() {
+                    let cp = ov_ep.set_components[k]
+                    let comp_idx: Option<u64> = .None
+                    for m in 0..out.entity_patches[idx].set_components.len() {
+                        if out.entity_patches[idx].set_components[m].type_path == cp.type_path {
+                            comp_idx = .Some(m)
+                            break
+                        }
+                    }
+                    match comp_idx {
+                        .Some(m) => {
+                            let merged = merge_reflect_value(
+                                cp.type_path,
+                                out.entity_patches[idx].set_components[m].value,
+                                cp.value,
+                            )?
+                            out.entity_patches[idx].set_components[m] =
+                                DynamicComponent.new(cp.type_path, move merged)
+                        }
+                        .None => out.entity_patches[idx].insert_component(cp.type_path, cp.value.clone())
+                    }
+                }
+            }
+            .None => out.entity_patches.push(ov_ep.clone())
+        }
+    }
+
+    out
+}
+
+/// An ordered list of composable `ScenePatch` layers that resolve sequentially into a `DynamicScene`.
+pub struct SceneList {
+    pub patches: Vec<ScenePatch>
+}
+
+/// Creates an empty `SceneList`.
+pub fn SceneList.new() -> SceneList {
+    SceneList { patches: [] }
+}
+
+/// Appends a `ScenePatch` to the end of `list`.
+pub fn SceneList.push(mut list: SceneList, move patch: ScenePatch) {
+    list.patches.push(move patch)
+}
+
+/// Returns the number of patches in `list`.
+pub fn SceneList.len(list: SceneList) -> u64 {
+    list.patches.len()
+}
+
+/// Returns `true` if `list` contains no patches.
+pub fn SceneList.is_empty(list: SceneList) -> bool {
+    list.patches.is_empty()
+}
+
+/// Clears all patches from `list`.
+pub fn SceneList.clear(mut list: SceneList) {
+    list.patches.clear()
+}
+
+/// Applies all patches in `list` in order onto `scene`.
+pub fn SceneList.apply_to_scene(
+    list: SceneList,
+    mut scene: DynamicScene,
+) fails { SceneSpawnError } {
+    for i in 0..list.patches.len() {
+        list.patches[i].apply_to_scene(mut scene)?
+    }
+}
+
+/// Resolves all patches in `list` starting from an empty `DynamicScene`.
+pub fn SceneList.resolve(list: SceneList) -> DynamicScene fails { SceneSpawnError } {
+    let scene = DynamicScene.new()
+    list.apply_to_scene(mut scene)?
+    scene
+}
+
+/// Resolves `list` and writes the resulting `DynamicScene` into `world`.
+pub fn SceneList.write_to_world(
+    list: SceneList,
+    mut world: vogelleiche_ecs.world.World,
+    mut entity_map: EntityMap,
+) fails { SceneSpawnError } {
+    let scene = list.resolve()?
+    scene.write_to_world(mut world, mut entity_map)?
+}
