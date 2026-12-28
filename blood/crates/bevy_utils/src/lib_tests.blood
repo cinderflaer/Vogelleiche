@@ -1,0 +1,254 @@
+namespace bevy_utils
+
+test "memory_size_units_and_formatting" {
+    let b = MemorySize.new(512)
+    assert(b.as_bytes() == 512)
+    assert(b.appropriate_unit() == .Bytes)
+    assert(b.format() == "512 B")
+    assert("$b" == "512 B")
+
+    let kib = MemorySize.from_kilobytes(1)
+    assert(kib.as_bytes() == 1024)
+    assert(kib.appropriate_unit() == .Kilobytes)
+    assert(kib.format() == "1.00 KiB")
+
+    let half_kib = MemorySize.new(1536)
+    assert(half_kib.appropriate_unit() == .Kilobytes)
+    assert(half_kib.format() == "1.50 KiB")
+
+    let mib = MemorySize.from_megabytes(2)
+    assert(mib.appropriate_unit() == .Megabytes)
+    assert(mib.as_megabytes() == 2.0)
+    assert(mib.format() == "2.00 MiB")
+
+    let gib = MemorySize.from_gigabytes(3)
+    assert(gib.appropriate_unit() == .Gigabytes)
+    assert(gib.as_gigabytes() == 3.0)
+    assert(gib.format() == "3.00 GiB")
+
+    let tib = MemorySize.from_terabytes(4)
+    assert(tib.appropriate_unit() == .Terabytes)
+    assert(tib.as_terabytes() == 4.0)
+    assert(tib.format() == "4.00 TiB")
+}
+
+test "memory_size_arithmetic_and_ordering" {
+    let a = MemorySize.new(1000)
+    let b = MemorySize.new(250)
+
+    assert(a.add(b) == MemorySize.new(1250))
+    assert(a.saturating_sub(b) == MemorySize.new(750))
+    assert(b.saturating_sub(a) == MemorySize.zero())
+    assert(a.checked_sub(b) == .Some(MemorySize.new(750)))
+    assert(b.checked_sub(a) == .None)
+    assert(b.mul(4) == MemorySize.new(1000))
+    assert(a.checked_div(4) == .Some(MemorySize.new(250)))
+    assert(a.checked_div(0) == .None)
+
+    assert(std.Ord.cmp(b, a) == .Less)
+    assert(std.Ord.cmp(a, a) == .Equal)
+    let def: MemorySize = default()
+    assert(def == MemorySize.zero())
+}
+
+test "bloom_filter_insert_contains_and_clear" {
+    let bf = BloomFilter.with_segments(2)
+    assert(bf.is_empty())
+    assert(bf.segment_count() == 2)
+    assert(bf.bit_count() == 128)
+    assert(bf.hash_count() == 2)
+
+    assert(!bf.contains("hello"))
+    assert(!bf.check_insert("hello"))
+    assert(bf.contains("hello"))
+    assert(bf.check_insert("hello"))
+    assert(!bf.is_empty())
+
+    bf.insert("world")
+    assert(bf.contains("world"))
+    assert(!bf.contains("uninserted_key_12345"))
+
+    bf.clear()
+    assert(bf.is_empty())
+    assert(!bf.contains("hello"))
+    assert(!bf.contains("world"))
+}
+
+test "bloom_filter_clamps_zero_params" {
+    let bf = BloomFilter.new(0, 0)
+    assert(bf.segment_count() == 1)
+    assert(bf.hash_count() == 1)
+    bf.insert(42u64)
+    assert(bf.contains(42u64))
+}
+
+test "parallel_queue_slots_scope_and_drain" {
+    let p: Parallel<Vec<i32>> = Parallel.with_slots(3)
+    assert(p.slot_count() == 3)
+    assert(p.occupied_slots() == 0)
+
+    p.scope { mut q =>
+        q.push(1)
+        q.push(2)
+    }
+    p.scope_at(1) { mut q =>
+        q.push(10)
+    }
+    p.scope_at_or(2, { => Vec.filled<i32>(1, 100) }) { mut q =>
+        q.push(101)
+    }
+
+    assert(p.occupied_slots() == 3)
+    let local_view = p.borrow_local()
+    assert(local_view.is_some())
+
+    let out: Vec<i32> = []
+    drain_into(mut p, mut out)
+    assert(out.len() == 5)
+    assert(out[0] == 1)
+    assert(out[1] == 2)
+    assert(out[2] == 10)
+    assert(out[3] == 100)
+    assert(out[4] == 101)
+    assert(p.occupied_slots() == 0)
+}
+
+test "parallel_queue_for_each_and_clear" {
+    let p: Parallel<i32> = Parallel.with_slots(2)
+    p.scope_at_or(0, { => 5 }) { mut v => v += 1 }
+    p.scope_at_or(1, { => 10 }) { mut v => v += 2 }
+    p.for_each_mut { mut v => v *= 2 }
+
+    let drained = p.drain_slots()
+    assert(drained.len() == 2)
+    assert(drained[0] == 12)
+    assert(drained[1] == 24)
+    assert(p.occupied_slots() == 0)
+}
+
+test "buffered_channel_batching_flush_and_recycle" {
+    let ch: BufferedChannel<i32> = BufferedChannel.unbounded_with_chunk_size(3)
+    let tx = ch.sender()
+
+    assert(tx.send(1))
+    assert(tx.send(2))
+    assert(tx.buffered_len() == 2)
+    // Not yet flushed because chunk_size is 3
+    assert(ch.try_recv().is_none())
+
+    // 3rd item triggers automatic flush
+    assert(tx.send(3))
+    assert(tx.buffered_len() == 0)
+
+    let first = ch.try_recv()
+    assert(first.is_some())
+    if first is .Some(chunk) {
+        assert(chunk.len() == 3)
+        assert(chunk[0] == 1)
+        assert(chunk[1] == 2)
+        assert(chunk[2] == 3)
+        ch.recycle(move chunk)
+    }
+    assert(ch.pooled_buffers() == 1)
+
+    // Partial chunk flushed on close_and_release
+    assert(tx.send(4))
+    assert(tx.send(5))
+    tx.close_and_release()
+
+    let remaining = ch.into_flat_vec()
+    assert(remaining.len() == 2)
+    assert(remaining[0] == 4)
+    assert(remaining[1] == 5)
+}
+
+test "debug_name_and_short_name" {
+    assert(DEBUG_NAME_ENABLED)
+    let dn = DebugName.borrowed("alloc::vec::Vec<bevy_ecs::entity::Entity>")
+    assert(dn.as_string() == "alloc::vec::Vec<bevy_ecs::entity::Entity>")
+    assert(dn.short_str() == "Vec<Entity>")
+    assert("${dn.shortname()}" == "Vec<Entity>")
+    assert("$dn" == "alloc::vec::Vec<bevy_ecs::entity::Entity>")
+
+    let blood_dn = DebugName.owned("std.collections.Map<bevy_utils.TypeId, bevy_utils.MemorySize>")
+    assert(blood_dn.short_str() == "Map<TypeId, MemorySize>")
+
+    let tuple_short = short_type_name("(a::b::Foo, c::d::Bar<e::Baz>)")
+    assert(tuple_short == "(Foo, Bar<Baz>)")
+}
+
+test "once_flag_fires_exactly_once" {
+    let flag = OnceFlag.new()
+    assert(!flag.is_set())
+    assert(flag.set())
+    assert(flag.is_set())
+    assert(!flag.set())
+    assert(!flag.set())
+
+    let flag2 = OnceFlag.new()
+    let calls: i32 = 0
+    assert(run_once(flag2) { calls += 1 })
+    assert(!run_once(flag2) { calls += 1 })
+    assert(calls == 1)
+}
+
+test "atomic_id_generator_monotonic" {
+    let gen = AtomicIdGenerator.new()
+    assert(gen.peek() == 1)
+    let id1 = gen.next()
+    let id2 = gen.next()
+    let id3 = gen.next()
+    assert(id1.get() == 1)
+    assert(id2.get() == 2)
+    assert(id3.get() == 3)
+    assert(id1 != id2)
+    assert(std.Ord.cmp(id1, id2) == .Less)
+    assert(AtomicId.from_u32(0) == .None)
+    assert(AtomicId.from_u32(7) == .Some(AtomicId { raw: 7 }))
+}
+
+test "pre_hash_map_and_type_id_maps" {
+    let m: PreHashMap<str, i32> = PreHashMap.new()
+    assert(m.is_empty())
+    let k1 = Hashed.new("alpha")
+    let k2 = Hashed.new("beta")
+    m.insert(k1.clone(), 10)
+    assert(m.len() == 1)
+    assert(m.contains(k1))
+    assert(m.lookup(k1) == .Some(10))
+
+    let v2 = m.get_or_insert_with(k2, { => 20 })
+    assert(v2 == 20)
+    assert(m.lookup(k2) == .Some(20))
+    let v2_again = m.get_or_insert_with(k2, { => 999 })
+    assert(v2_again == 20)
+    assert(m.remove(k1) == .Some(10))
+    assert(m.len() == 1)
+
+    let tid_a = TypeId.from_name("MyComponentA")
+    let tid_b = TypeId.from_name("MyComponentB")
+    assert(tid_a != tid_b)
+    assert(tid_a == TypeId.from_name("MyComponentA"))
+
+    let hm: TypeIdHashMap<i32> = TypeIdHashMap.new()
+    assert(hm.insert_type(tid_a, 7) == .None)
+    assert(hm.get_type(tid_a) == .Some(7))
+    assert(hm.insert_type(tid_a, 9) == .Some(7))
+    assert(hm.get_type(tid_a) == .Some(9))
+    assert(hm.remove_type(tid_a) == .Some(9))
+    assert(hm.is_empty())
+
+    let im: TypeIdIndexMap<i32> = TypeIdIndexMap.new()
+    im.insert_type(tid_a, 1)
+    im.insert_type(tid_b, 2)
+    assert(im.len() == 2)
+    assert(im.get_type(tid_a) == .Some(1))
+    assert(im.get_type(tid_b) == .Some(2))
+    let order: Vec<i32> = []
+    im.for_each { _k, v => order.push(v) }
+    assert(order.len() == 2)
+    assert(order[0] == 1)
+    assert(order[1] == 2)
+    assert(im.remove_type(tid_a) == .Some(1))
+    assert(im.len() == 1)
+}
