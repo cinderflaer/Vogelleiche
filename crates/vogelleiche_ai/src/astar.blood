@@ -1,0 +1,474 @@
+namespace vogelleiche_ai
+
+/// Identifier of a vertex inside an `AStarGraph`.
+@derive(Copy, Eq, Hash)
+pub struct VertexId {
+    pub index: u64
+}
+
+/// Directed weighted edge leaving a vertex in an `AStarGraph`.
+@derive(Copy, Eq)
+pub struct GraphEdge {
+    pub target: VertexId
+    pub cost: f32
+}
+
+/// Vertex node in an `AStarGraph`.
+pub struct GraphVertex {
+    pub position: vogelleiche_math.Vec3
+    pub neighbors: Vec<GraphEdge>
+    pub blocked: bool
+}
+
+/// Result of an `AStarGraph.find_path` query.
+pub struct AStarPath {
+    pub vertices: Vec<VertexId>
+    pub cost: f32
+}
+
+/// Generic weighted 3D graph supporting exact A* shortest-path queries.
+pub struct AStarGraph {
+    priv vertices: Vec<GraphVertex>
+}
+
+@derive(Copy, Eq)
+priv struct OpenNode {
+    pub id: u64
+    pub f_score: f32
+    pub g_score: f32
+}
+
+priv fn heap_less(a: OpenNode, b: OpenNode) -> bool {
+    if a.f_score < b.f_score {
+        true
+    } else if a.f_score > b.f_score {
+        false
+    } else if a.g_score < b.g_score {
+        true
+    } else if a.g_score > b.g_score {
+        false
+    } else {
+        a.id < b.id
+    }
+}
+
+priv fn heap_push(mut heap: Vec<OpenNode>, node: OpenNode) {
+    heap.push(node)
+    let idx = heap.len() - 1
+    while idx > 0 {
+        let parent = (idx - 1) / 2
+        if heap_less(heap[idx], heap[parent]) {
+            let tmp = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<OpenNode>) -> Option<OpenNode> {
+    if heap.is_empty() {
+        return .None
+    }
+    let top = heap[0]
+    let last_opt = (try heap.pop()).ok()
+    let .Some(last) = last_opt else {
+        return .None
+    }
+    if !heap.is_empty() {
+        heap[0] = last
+        let idx: u64 = 0
+        let n = heap.len()
+        while true {
+            let left = idx * 2 + 1
+            let right = left + 1
+            let smallest = idx
+            if left < n && heap_less(heap[left], heap[smallest]) {
+                smallest = left
+            }
+            if right < n && heap_less(heap[right], heap[smallest]) {
+                smallest = right
+            }
+            if smallest == idx {
+                break
+            }
+            let tmp = heap[idx]
+            heap[idx] = heap[smallest]
+            heap[smallest] = tmp
+            idx = smallest
+        }
+    }
+    .Some(top)
+}
+
+/// Creates an empty `AStarGraph`.
+pub fn AStarGraph.new() -> AStarGraph {
+    AStarGraph { vertices: [] }
+}
+
+/// Returns the number of vertices in `graph`.
+pub fn AStarGraph.vertex_count(graph: AStarGraph) -> u64 {
+    graph.vertices.len()
+}
+
+/// Adds a vertex at `position` and returns its `VertexId`.
+pub fn AStarGraph.add_vertex(mut graph: AStarGraph, position: vogelleiche_math.Vec3) -> VertexId {
+    let idx = graph.vertices.len()
+    graph.vertices.push(GraphVertex {
+        position
+        neighbors: []
+        blocked: false
+    })
+    VertexId { index: idx }
+}
+
+/// Adds a directed edge from `from` to `to` with non-negative `cost`.
+/// Returns `false` if either vertex is invalid or `cost` is negative/non-finite.
+pub fn AStarGraph.add_edge(mut graph: AStarGraph, from: VertexId, to: VertexId, cost: f32) -> bool {
+    let n = graph.vertices.len()
+    if from.index >= n || to.index >= n || cost < 0.0 || !std.f32.is_finite(cost) {
+        return false
+    }
+    graph.vertices[from.index].neighbors.push(GraphEdge { target: to, cost })
+    true
+}
+
+/// Adds bidirectional edges between `a` and `b` with non-negative `cost`.
+pub fn AStarGraph.add_bidirectional_edge(mut graph: AStarGraph, a: VertexId, b: VertexId, cost: f32) -> bool {
+    let ok1 = graph.add_edge(a, b, cost)
+    let ok2 = graph.add_edge(b, a, cost)
+    ok1 && ok2
+}
+
+/// Adds a bidirectional edge between `a` and `b` weighted by their Euclidean distance.
+pub fn AStarGraph.add_euclidean_edge(mut graph: AStarGraph, a: VertexId, b: VertexId) -> bool {
+    let n = graph.vertices.len()
+    if a.index >= n || b.index >= n {
+        return false
+    }
+    let dist = graph.vertices[a.index].position.distance(graph.vertices[b.index].position)
+    graph.add_bidirectional_edge(a, b, dist)
+}
+
+/// Sets whether vertex `id` is blocked from traversal.
+pub fn AStarGraph.set_blocked(mut graph: AStarGraph, id: VertexId, blocked: bool) -> bool {
+    if id.index >= graph.vertices.len() {
+        return false
+    }
+    graph.vertices[id.index].blocked = blocked
+    true
+}
+
+/// Returns `true` if `id` is blocked or out of range.
+pub fn AStarGraph.is_blocked(graph: AStarGraph, id: VertexId) -> bool {
+    if id.index >= graph.vertices.len() {
+        return true
+    }
+    graph.vertices[id.index].blocked
+}
+
+/// Returns the position of vertex `id`, if valid.
+pub fn AStarGraph.position_of(graph: AStarGraph, id: VertexId) -> Option<vogelleiche_math.Vec3> {
+    if id.index >= graph.vertices.len() {
+        return .None
+    }
+    .Some(graph.vertices[id.index].position)
+}
+
+/// Finds an exact shortest path from `start` to `goal` using A* with an admissible Euclidean heuristic.
+/// Pass `use_heuristic = false` for pure Dijkstra when edge weights can be smaller than Euclidean distance.
+pub fn AStarGraph.find_path_with_mode(
+    graph: AStarGraph,
+    start: VertexId,
+    goal: VertexId,
+    use_heuristic: bool,
+) -> Option<AStarPath> {
+    let n = graph.vertices.len()
+    if start.index >= n || goal.index >= n {
+        return .None
+    }
+    if graph.vertices[start.index].blocked || graph.vertices[goal.index].blocked {
+        return .None
+    }
+    if start.index == goal.index {
+        let single: Vec<VertexId> = [start]
+        return .Some(AStarPath { vertices: move single, cost: 0.0 })
+    }
+
+    let g_scores: Vec<f32> = []
+    let came_from: Vec<u64> = []
+    let closed: Vec<bool> = []
+    g_scores.reserve(n)
+    came_from.reserve(n)
+    closed.reserve(n)
+    let none_idx: u64 = std.u64.MAX
+    for i in 0..n {
+        let _ = i
+        g_scores.push(std.f32.INFINITY)
+        came_from.push(none_idx)
+        closed.push(false)
+    }
+
+    let goal_pos = graph.vertices[goal.index].position
+    g_scores[start.index] = 0.0
+    let h0 = if use_heuristic { graph.vertices[start.index].position.distance(goal_pos) } else { 0.0 }
+    let open: Vec<OpenNode> = []
+    heap_push(mut open, OpenNode { id: start.index, f_score: h0, g_score: 0.0 })
+
+    while heap_pop(mut open) is .Some(curr) {
+        if closed[curr.id] {
+            continue
+        }
+        closed[curr.id] = true
+
+        if curr.id == goal.index {
+            let rev: Vec<VertexId> = []
+            let trace = goal.index
+            while trace != none_idx {
+                rev.push(VertexId { index: trace })
+                if trace == start.index {
+                    break
+                }
+                trace = came_from[trace]
+            }
+            let path: Vec<VertexId> = []
+            path.reserve(rev.len())
+            let k = rev.len()
+            while k > 0 {
+                k = k - 1
+                path.push(rev[k])
+            }
+            return .Some(AStarPath { vertices: move path, cost: g_scores[goal.index] })
+        }
+
+        let neighbors_len = graph.vertices[curr.id].neighbors.len()
+        for i in 0..neighbors_len {
+            let edge = graph.vertices[curr.id].neighbors[i]
+            let next_id = edge.target.index
+            if closed[next_id] || graph.vertices[next_id].blocked {
+                continue
+            }
+            let tentative_g = g_scores[curr.id] + edge.cost
+            if tentative_g < g_scores[next_id] {
+                came_from[next_id] = curr.id
+                g_scores[next_id] = tentative_g
+                let h = if use_heuristic { graph.vertices[next_id].position.distance(goal_pos) } else { 0.0 }
+                heap_push(mut open, OpenNode { id: next_id, f_score: tentative_g + h, g_score: tentative_g })
+            }
+        }
+    }
+
+    .None
+}
+
+/// Finds an exact shortest path from `start` to `goal` using Euclidean A*.
+pub fn AStarGraph.find_path(graph: AStarGraph, start: VertexId, goal: VertexId) -> Option<AStarPath> {
+    graph.find_path_with_mode(start, goal, true)
+}
+
+/// 2D integer grid coordinate.
+@derive(Copy, Eq, Hash)
+pub struct GridCoord {
+    pub x: i32
+    pub y: i32
+}
+
+/// Constructs a `GridCoord`.
+pub fn GridCoord.new(x: i32, y: i32) -> GridCoord {
+    GridCoord { x, y }
+}
+
+/// Connectivity mode for `GridAStar`.
+@derive(Copy, Eq, Hash)
+pub enum GridConnectivity {
+    /// Cardinal moves only (N, S, E, W) at cost `1.0`.
+    FourWay
+    /// Cardinal (`1.0`) + diagonal (`sqrt(2)`) moves with corner-cut prevention.
+    EightWay
+}
+
+/// Result of a `GridAStar.find_path` query.
+pub struct GridPath {
+    pub cells: Vec<GridCoord>
+    pub cost: f32
+}
+
+/// 2D occupancy grid supporting 4-way and 8-way A* pathfinding with diagonal corner-cut prevention.
+pub struct GridAStar {
+    pub width: u64
+    pub height: u64
+    priv blocked: Vec<bool>
+}
+
+/// Constructs an unblocked `width x height` grid.
+pub fn GridAStar.new(width: u64, height: u64) -> GridAStar {
+    let total = width * height
+    let blocked: Vec<bool> = []
+    blocked.reserve(total)
+    for i in 0..total {
+        let _ = i
+        blocked.push(false)
+    }
+    GridAStar { width, height, blocked: move blocked }
+}
+
+/// Returns `true` if `coord` lies within `[0, width) x [0, height)`.
+pub fn GridAStar.in_bounds(grid: GridAStar, coord: GridCoord) -> bool {
+    coord.x >= 0
+        && coord.y >= 0
+        && coord.x.to_u64() < grid.width
+        && coord.y.to_u64() < grid.height
+}
+
+priv fn grid_idx(grid: GridAStar, coord: GridCoord) -> u64 {
+    coord.y.to_u64() * grid.width + coord.x.to_u64()
+}
+
+/// Marks `coord` as blocked or passable. Returns `false` if out of bounds.
+pub fn GridAStar.set_blocked(mut grid: GridAStar, coord: GridCoord, blocked: bool) -> bool {
+    if !grid.in_bounds(coord) {
+        return false
+    }
+    grid.blocked[grid_idx(grid, coord)] = blocked
+    true
+}
+
+/// Returns `true` if `coord` is blocked or out of bounds.
+pub fn GridAStar.is_blocked(grid: GridAStar, coord: GridCoord) -> bool {
+    if !grid.in_bounds(coord) {
+        return true
+    }
+    grid.blocked[grid_idx(grid, coord)]
+}
+
+priv fn grid_heuristic(a: GridCoord, b: GridCoord, connectivity: GridConnectivity) -> f32 {
+    let dx = vogelleiche_math.abs((a.x - b.x).to_f32())
+    let dy = vogelleiche_math.abs((a.y - b.y).to_f32())
+    match connectivity {
+        .FourWay => dx + dy
+        .EightWay => {
+            let lo = if dx < dy { dx } else { dy }
+            let hi = if dx > dy { dx } else { dy }
+            hi + (vogelleiche_math.SQRT_2 - 1.0) * lo
+        }
+    }
+}
+
+/// Finds a shortest path on `grid` from `start` to `goal` using `connectivity`.
+/// In `EightWay` mode, diagonal moves are disallowed if either adjacent cardinal cell is blocked.
+pub fn GridAStar.find_path(
+    grid: GridAStar,
+    start: GridCoord,
+    goal: GridCoord,
+    connectivity: GridConnectivity,
+) -> Option<GridPath> {
+    if !grid.in_bounds(start) || !grid.in_bounds(goal) {
+        return .None
+    }
+    if grid.is_blocked(start) || grid.is_blocked(goal) {
+        return .None
+    }
+    if start == goal {
+        let single: Vec<GridCoord> = [start]
+        return .Some(GridPath { cells: move single, cost: 0.0 })
+    }
+
+    let total = grid.width * grid.height
+    let g_scores: Vec<f32> = []
+    let came_from: Vec<u64> = []
+    let closed: Vec<bool> = []
+    g_scores.reserve(total)
+    came_from.reserve(total)
+    closed.reserve(total)
+    let none_idx: u64 = std.u64.MAX
+    for i in 0..total {
+        let _ = i
+        g_scores.push(std.f32.INFINITY)
+        came_from.push(none_idx)
+        closed.push(false)
+    }
+
+    let start_idx = grid_idx(grid, start)
+    let goal_idx = grid_idx(grid, goal)
+    g_scores[start_idx] = 0.0
+    let open: Vec<OpenNode> = []
+    heap_push(
+        mut open,
+        OpenNode { id: start_idx, f_score: grid_heuristic(start, goal, connectivity), g_score: 0.0 },
+    )
+
+    let dirs_x: Vec<i32> = [1, -1, 0, 0, 1, 1, -1, -1]
+    let dirs_y: Vec<i32> = [0, 0, 1, -1, 1, -1, 1, -1]
+    let dir_count: u64 = match connectivity {
+        .FourWay => 4
+        .EightWay => 8
+    }
+
+    while heap_pop(mut open) is .Some(curr) {
+        if closed[curr.id] {
+            continue
+        }
+        closed[curr.id] = true
+
+        if curr.id == goal_idx {
+            let rev: Vec<GridCoord> = []
+            let trace = goal_idx
+            while trace != none_idx {
+                let cx = (trace % grid.width).to_i32()
+                let cy = (trace / grid.width).to_i32()
+                rev.push(GridCoord { x: cx, y: cy })
+                if trace == start_idx {
+                    break
+                }
+                trace = came_from[trace]
+            }
+            let cells: Vec<GridCoord> = []
+            cells.reserve(rev.len())
+            let k = rev.len()
+            while k > 0 {
+                k = k - 1
+                cells.push(rev[k])
+            }
+            return .Some(GridPath { cells: move cells, cost: g_scores[goal_idx] })
+        }
+
+        let cx = (curr.id % grid.width).to_i32()
+        let cy = (curr.id / grid.width).to_i32()
+
+        for d in 0..dir_count {
+            let dx = dirs_x[d]
+            let dy = dirs_y[d]
+            let nx = cx + dx
+            let ny = cy + dy
+            let next_coord = GridCoord { x: nx, y: ny }
+            if !grid.in_bounds(next_coord) || grid.is_blocked(next_coord) {
+                continue
+            }
+            let is_diag = dx != 0 && dy != 0
+            if is_diag {
+                // Prevent cutting corners through diagonally adjacent blocked cells.
+                if grid.is_blocked(GridCoord { x: cx + dx, y: cy })
+                    || grid.is_blocked(GridCoord { x: cx, y: cy + dy })
+                {
+                    continue
+                }
+            }
+            let next_idx = grid_idx(grid, next_coord)
+            if closed[next_idx] {
+                continue
+            }
+            let step_cost = if is_diag { vogelleiche_math.SQRT_2 } else { 1.0 }
+            let tentative_g = g_scores[curr.id] + step_cost
+            if tentative_g < g_scores[next_idx] {
+                came_from[next_idx] = curr.id
+                g_scores[next_idx] = tentative_g
+                let h = grid_heuristic(next_coord, goal, connectivity)
+                heap_push(mut open, OpenNode { id: next_idx, f_score: tentative_g + h, g_score: tentative_g })
+            }
+        }
+    }
+
+    .None
+}

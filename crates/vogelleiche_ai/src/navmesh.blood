@@ -1,0 +1,698 @@
+namespace vogelleiche_ai
+
+/// Triangle indices referencing `NavMesh.vertices`.
+@derive(Copy, Eq, Hash)
+pub struct NavTriangle {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+}
+
+/// Closest-point query result on a `NavMesh`.
+@derive(Copy, Eq)
+pub struct NavPoint {
+    pub position: vogelleiche_math.Vec3
+    pub triangle: u64
+    pub distance: f32
+}
+
+/// Off-mesh traversal link connecting two points/triangles (e.g. jump pad, ladder, teleporter).
+@derive(Copy, Eq)
+pub struct OffMeshLink {
+    pub start: vogelleiche_math.Vec3
+    pub end: vogelleiche_math.Vec3
+    pub start_tri: u64
+    pub end_tri: u64
+    pub cost: f32
+    pub bidirectional: bool
+}
+
+@derive(Copy, Eq)
+priv struct NavEdgeNeighbor {
+    pub neighbor_tri: u64
+    pub portal_left: u64
+    pub portal_right: u64
+    pub cost: f32
+    pub is_off_mesh: bool
+    pub off_mesh_start: vogelleiche_math.Vec3
+    pub off_mesh_end: vogelleiche_math.Vec3
+}
+
+priv struct NavTriRecord {
+    pub tri: NavTriangle
+    pub centroid: vogelleiche_math.Vec3
+    pub neighbors: Vec<NavEdgeNeighbor>
+}
+
+/// Navigation mesh supporting spatial closest-point projection, A* triangle corridor search,
+/// Simple Stupid Funnel Algorithm (string-pulling) smoothing, and off-mesh links.
+pub struct NavMesh {
+    priv vertices: Vec<vogelleiche_math.Vec3>
+    priv triangles: Vec<NavTriRecord>
+    priv off_mesh_links: Vec<OffMeshLink>
+    priv bvh: vogelleiche_spatial.Bvh3d
+}
+
+/// Closest point on 3D triangle `(a, b, c)` to `p` (Ericson Voronoi regions).
+pub fn closest_point_on_triangle_3d(
+    p: vogelleiche_math.Vec3,
+    a: vogelleiche_math.Vec3,
+    b: vogelleiche_math.Vec3,
+    c: vogelleiche_math.Vec3,
+) -> vogelleiche_math.Vec3 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a
+    }
+
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 {
+        return b
+    }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return a.add(ab.mul_scalar(v))
+    }
+
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 {
+        return c
+    }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return a.add(ac.mul_scalar(w))
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return b.add(c.sub(b).mul_scalar(w))
+    }
+
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    a.add(ab.mul_scalar(v)).add(ac.mul_scalar(w))
+}
+
+priv fn pack_edge_key(u: u64, v: u64) -> u64 {
+    let lo = if u < v { u } else { v }
+    let hi = if u < v { v } else { u }
+    (lo << 32) | (hi & 0xFFFFFFFF)
+}
+
+priv fn triangle_aabb(
+    a: vogelleiche_math.Vec3,
+    b: vogelleiche_math.Vec3,
+    c: vogelleiche_math.Vec3,
+) -> vogelleiche_shape.Aabb3d {
+    let lo = a.min(b).min(c)
+    let hi = a.max(b).max(c)
+    vogelleiche_shape.Aabb3d.from_min_max(lo, hi)
+}
+
+priv fn tri_area_2d_xz(a: vogelleiche_math.Vec3, b: vogelleiche_math.Vec3, c: vogelleiche_math.Vec3) -> f32 {
+    let ax = b.x - a.x
+    let az = b.z - a.z
+    let bx = c.x - a.x
+    let bz = c.z - a.z
+    bx * az - ax * bz
+}
+
+/// Builds a `NavMesh` from `vertices` and `triangles`, computing shared-edge adjacency and a `Bvh3d`.
+pub fn NavMesh.new(vertices: [vogelleiche_math.Vec3], triangles: [NavTriangle]) -> NavMesh {
+    let verts: Vec<vogelleiche_math.Vec3> = []
+    verts.reserve(vertices.len())
+    for i in 0..vertices.len() {
+        verts.push(vertices[i])
+    }
+
+    let records: Vec<NavTriRecord> = []
+    let bvh_items: Vec<vogelleiche_spatial.BvhItem3d> = []
+    let vlen = verts.len()
+    for i in 0..triangles.len() {
+        let t = triangles[i]
+        if t.a >= vlen || t.b >= vlen || t.c >= vlen {
+            continue
+        }
+        let va = verts[t.a]
+        let vb = verts[t.b]
+        let vc = verts[t.c]
+        let centroid = va.add(vb).add(vc).div_scalar(3.0)
+        let tri_idx = records.len()
+        records.push(NavTriRecord {
+            tri: t
+            centroid
+            neighbors: []
+        })
+        bvh_items.push(vogelleiche_spatial.BvhItem3d {
+            id: tri_idx
+            bounds: triangle_aabb(va, vb, vc)
+        })
+    }
+
+    // Build shared-edge adjacency.
+    let edge_map: Map<u64, Vec<u64>> = Map.new()
+    for ti in 0..records.len() {
+        let t = records[ti].tri
+        let e0 = pack_edge_key(t.a, t.b)
+        let e1 = pack_edge_key(t.b, t.c)
+        let e2 = pack_edge_key(t.c, t.a)
+        let keys: Vec<u64> = [e0, e1, e2]
+        for k in 0..3 {
+            let key = keys[k]
+            if edge_map.contains(key) {
+                let existing = edge_map.remove(key)
+                match existing {
+                    .Some(list) => {
+                        list.push(ti)
+                        edge_map.insert(key, move list)
+                    }
+                    .None => {}
+                }
+            } else {
+                let list: Vec<u64> = [ti]
+                edge_map.insert(key, move list)
+            }
+        }
+    }
+
+    let zero3 = vogelleiche_math.Vec3.zero()
+    for ti in 0..records.len() {
+        let t = records[ti].tri
+        let edges_u: Vec<u64> = [t.a, t.b, t.c]
+        let edges_v: Vec<u64> = [t.b, t.c, t.a]
+        for e in 0..3 {
+            let u = edges_u[e]
+            let v = edges_v[e]
+            let key = pack_edge_key(u, v)
+            if edge_map.get_view(key) is .Some(tris_view) {
+                for j in 0..tris_view.len() {
+                    let other = tris_view[j]
+                    if other == ti {
+                        continue
+                    }
+                    let dist = records[ti].centroid.distance(records[other].centroid)
+                    records[ti].neighbors.push(NavEdgeNeighbor {
+                        neighbor_tri: other
+                        portal_left: u
+                        portal_right: v
+                        cost: dist
+                        is_off_mesh: false
+                        off_mesh_start: zero3
+                        off_mesh_end: zero3
+                    })
+                }
+            }
+        }
+    }
+
+    let bvh = vogelleiche_spatial.Bvh3d.build(bvh_items.view_of())
+    NavMesh {
+        vertices: move verts
+        triangles: move records
+        off_mesh_links: []
+        bvh: move bvh
+    }
+}
+
+/// Builds a `NavMesh` by triangulating a single 3D polygon with `vogelleiche_spatial.Triangulator`.
+pub fn NavMesh.from_polygon(polygon: [vogelleiche_math.Vec3]) -> NavMesh {
+    let tris = vogelleiche_spatial.Triangulator.triangulate_3d(polygon)
+    let nav_tris: Vec<NavTriangle> = []
+    nav_tris.reserve(tris.len())
+    for i in 0..tris.len() {
+        nav_tris.push(NavTriangle { a: tris[i].a, b: tris[i].b, c: tris[i].c })
+    }
+    NavMesh.new(polygon, nav_tris.view_of())
+}
+
+/// Returns the number of triangles in `nav`.
+pub fn NavMesh.triangle_count(nav: NavMesh) -> u64 {
+    nav.triangles.len()
+}
+
+/// Returns the number of vertices in `nav`.
+pub fn NavMesh.vertex_count(nav: NavMesh) -> u64 {
+    nav.vertices.len()
+}
+
+/// Projects `point` onto the closest point on the `NavMesh` (clamping out-of-bounds queries).
+pub fn NavMesh.query_closest_point(nav: NavMesh, point: vogelleiche_math.Vec3) -> Option<NavPoint> {
+    if nav.triangles.is_empty() {
+        return .None
+    }
+
+    // Fast path: check triangles whose AABBs overlap a small box around `point`.
+    let probe = vogelleiche_shape.Aabb3d.new(point, vogelleiche_math.Vec3.splat(2.0))
+    let candidates = nav.bvh.query_aabb(probe)
+
+    let best_pos = vogelleiche_math.Vec3.zero()
+    let best_tri: u64 = 0
+    let best_dist_sq: f32 = std.f32.INFINITY
+
+    if !candidates.is_empty() {
+        for i in 0..candidates.len() {
+            let ti = candidates[i]
+            let t = nav.triangles[ti].tri
+            let cp = closest_point_on_triangle_3d(point, nav.vertices[t.a], nav.vertices[t.b], nav.vertices[t.c])
+            let d2 = point.distance_squared(cp)
+            if d2 < best_dist_sq {
+                best_dist_sq = d2
+                best_pos = cp
+                best_tri = ti
+            }
+        }
+        // If closest point is within probe radius, no triangle outside probe can be closer.
+        if best_dist_sq <= 4.0 {
+            return .Some(NavPoint {
+                position: best_pos
+                triangle: best_tri
+                distance: vogelleiche_math.sqrt(best_dist_sq)
+            })
+        }
+    }
+
+    // Fallback scan for out-of-bounds clamping.
+    for ti in 0..nav.triangles.len() {
+        let t = nav.triangles[ti].tri
+        let cp = closest_point_on_triangle_3d(point, nav.vertices[t.a], nav.vertices[t.b], nav.vertices[t.c])
+        let d2 = point.distance_squared(cp)
+        if d2 < best_dist_sq {
+            best_dist_sq = d2
+            best_pos = cp
+            best_tri = ti
+        }
+    }
+
+    .Some(NavPoint {
+        position: best_pos
+        triangle: best_tri
+        distance: vogelleiche_math.sqrt(best_dist_sq)
+    })
+}
+
+/// Adds an off-mesh link between `start` and `end`, snapping both endpoints to the nearest triangles.
+/// Returns `false` if the navmesh is empty or `cost` is negative/non-finite.
+pub fn NavMesh.add_off_mesh_link(
+    mut nav: NavMesh,
+    start: vogelleiche_math.Vec3,
+    end: vogelleiche_math.Vec3,
+    cost: f32,
+    bidirectional: bool,
+) -> bool {
+    if cost < 0.0 || !std.f32.is_finite(cost) {
+        return false
+    }
+    let .Some(s_pt) = nav.query_closest_point(start) else { return false }
+    let .Some(e_pt) = nav.query_closest_point(end) else { return false }
+
+    nav.off_mesh_links.push(OffMeshLink {
+        start: s_pt.position
+        end: e_pt.position
+        start_tri: s_pt.triangle
+        end_tri: e_pt.triangle
+        cost
+        bidirectional
+    })
+
+    nav.triangles[s_pt.triangle].neighbors.push(NavEdgeNeighbor {
+        neighbor_tri: e_pt.triangle
+        portal_left: 0
+        portal_right: 0
+        cost
+        is_off_mesh: true
+        off_mesh_start: s_pt.position
+        off_mesh_end: e_pt.position
+    })
+
+    if bidirectional {
+        nav.triangles[e_pt.triangle].neighbors.push(NavEdgeNeighbor {
+            neighbor_tri: s_pt.triangle
+            portal_left: 0
+            portal_right: 0
+            cost
+            is_off_mesh: true
+            off_mesh_start: e_pt.position
+            off_mesh_end: s_pt.position
+        })
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv struct Portal {
+    pub left: vogelleiche_math.Vec3
+    pub right: vogelleiche_math.Vec3
+}
+
+priv fn orient_portal(
+    from_center: vogelleiche_math.Vec3,
+    to_center: vogelleiche_math.Vec3,
+    p0: vogelleiche_math.Vec3,
+    p1: vogelleiche_math.Vec3,
+) -> Portal {
+    // Orient portal so `left` is to the left of the forward corridor direction (in XZ).
+    if tri_area_2d_xz(from_center, p0, to_center) >= 0.0 {
+        Portal { left: p0, right: p1 }
+    } else {
+        Portal { left: p1, right: p0 }
+    }
+}
+
+/// Runs the Simple Stupid Funnel Algorithm over an ordered list of portals to pull
+/// a smooth corner-hugging 3D path from `start` to `goal`.
+priv fn string_pull_funnel(
+    start: vogelleiche_math.Vec3,
+    goal: vogelleiche_math.Vec3,
+    portals: Vec<Portal>,
+) -> Vec<vogelleiche_math.Vec3> {
+    let all_portals: Vec<Portal> = []
+    all_portals.push(Portal { left: start, right: start })
+    for i in 0..portals.len() {
+        all_portals.push(portals[i])
+    }
+    all_portals.push(Portal { left: goal, right: goal })
+
+    let path: Vec<vogelleiche_math.Vec3> = [start]
+    let portal_apex = start
+    let portal_left = start
+    let portal_right = start
+    let apex_idx: u64 = 0
+    let left_idx: u64 = 0
+    let right_idx: u64 = 0
+
+    let i: u64 = 1
+    while i < all_portals.len() {
+        let left = all_portals[i].left
+        let right = all_portals[i].right
+
+        // Update right vertex.
+        if tri_area_2d_xz(portal_apex, portal_right, right) <= 0.0 {
+            if portal_apex.distance_squared(portal_right) <= 1e-8
+                || tri_area_2d_xz(portal_apex, portal_left, right) > 0.0
+            {
+                portal_right = right
+                right_idx = i
+            } else {
+                // Right crossed over left: emit left as new apex.
+                if path[path.len() - 1].distance_squared(portal_left) > 1e-8 {
+                    path.push(portal_left)
+                }
+                portal_apex = portal_left
+                apex_idx = left_idx
+                portal_left = portal_apex
+                portal_right = portal_apex
+                left_idx = apex_idx
+                right_idx = apex_idx
+                i = apex_idx + 1
+                continue
+            }
+        }
+
+        // Update left vertex.
+        if tri_area_2d_xz(portal_apex, portal_left, left) >= 0.0 {
+            if portal_apex.distance_squared(portal_left) <= 1e-8
+                || tri_area_2d_xz(portal_apex, portal_right, left) < 0.0
+            {
+                portal_left = left
+                left_idx = i
+            } else {
+                // Left crossed over right: emit right as new apex.
+                if path[path.len() - 1].distance_squared(portal_right) > 1e-8 {
+                    path.push(portal_right)
+                }
+                portal_apex = portal_right
+                apex_idx = right_idx
+                portal_left = portal_apex
+                portal_right = portal_apex
+                left_idx = apex_idx
+                right_idx = apex_idx
+                i = apex_idx + 1
+                continue
+            }
+        }
+
+        i = i + 1
+    }
+
+    if path[path.len() - 1].distance_squared(goal) > 1e-8 {
+        path.push(goal)
+    }
+    move path
+}
+
+@derive(Copy, Eq)
+priv struct CorridorStep {
+    pub tri: u64
+    pub via_edge: u64
+}
+
+/// Computes a smooth 3D path across `nav` from `start` to `goal`.
+/// Out-of-bounds endpoints are clamped to the nearest triangles on the navmesh.
+pub fn NavMesh.find_path(
+    nav: NavMesh,
+    start: vogelleiche_math.Vec3,
+    goal: vogelleiche_math.Vec3,
+) -> Option<Vec<vogelleiche_math.Vec3>> {
+    let .Some(s_pt) = nav.query_closest_point(start) else { return .None }
+    let .Some(e_pt) = nav.query_closest_point(goal) else { return .None }
+
+    if s_pt.triangle == e_pt.triangle {
+        let out: Vec<vogelleiche_math.Vec3> = [s_pt.position]
+        if s_pt.position.distance_squared(e_pt.position) > 1e-8 {
+            out.push(e_pt.position)
+        }
+        return .Some(move out)
+    }
+
+    // A* over nav triangles.
+    let n = nav.triangles.len()
+    let g_scores: Vec<f32> = []
+    let came_from_tri: Vec<u64> = []
+    let came_from_edge: Vec<u64> = []
+    let closed: Vec<bool> = []
+    g_scores.reserve(n)
+    came_from_tri.reserve(n)
+    came_from_edge.reserve(n)
+    closed.reserve(n)
+    let none_idx: u64 = std.u64.MAX
+    for i in 0..n {
+        let _ = i
+        g_scores.push(std.f32.INFINITY)
+        came_from_tri.push(none_idx)
+        came_from_edge.push(none_idx)
+        closed.push(false)
+    }
+
+    g_scores[s_pt.triangle] = 0.0
+    let goal_center = nav.triangles[e_pt.triangle].centroid
+    let open: Vec<OpenNode> = []
+    heap_push(
+        mut open,
+        OpenNode {
+            id: s_pt.triangle
+            f_score: nav.triangles[s_pt.triangle].centroid.distance(goal_center)
+            g_score: 0.0
+        },
+    )
+
+    let found = false
+    while heap_pop(mut open) is .Some(curr) {
+        if closed[curr.id] {
+            continue
+        }
+        closed[curr.id] = true
+        if curr.id == e_pt.triangle {
+            found = true
+            break
+        }
+        let nb_len = nav.triangles[curr.id].neighbors.len()
+        for ei in 0..nb_len {
+            let nb = nav.triangles[curr.id].neighbors[ei]
+            if closed[nb.neighbor_tri] {
+                continue
+            }
+            let tentative_g = g_scores[curr.id] + nb.cost
+            if tentative_g < g_scores[nb.neighbor_tri] {
+                came_from_tri[nb.neighbor_tri] = curr.id
+                came_from_edge[nb.neighbor_tri] = ei
+                g_scores[nb.neighbor_tri] = tentative_g
+                let h = nav.triangles[nb.neighbor_tri].centroid.distance(goal_center)
+                heap_push(mut open, OpenNode { id: nb.neighbor_tri, f_score: tentative_g + h, g_score: tentative_g })
+            }
+        }
+    }
+
+    if !found {
+        return .None
+    }
+
+    // Reconstruct corridor steps from start_tri -> end_tri.
+    let rev_steps: Vec<CorridorStep> = []
+    let trace = e_pt.triangle
+    while trace != none_idx {
+        rev_steps.push(CorridorStep { tri: trace, via_edge: came_from_edge[trace] })
+        if trace == s_pt.triangle {
+            break
+        }
+        trace = came_from_tri[trace]
+    }
+    let steps: Vec<CorridorStep> = []
+    let k = rev_steps.len()
+    while k > 0 {
+        k = k - 1
+        steps.push(rev_steps[k])
+    }
+
+    // Segment corridor by off-mesh links and apply funnel smoothing to each contiguous segment.
+    let final_path: Vec<vogelleiche_math.Vec3> = []
+    let seg_start = s_pt.position
+    let seg_portals: Vec<Portal> = []
+
+    for i in 1..steps.len() {
+        let prev_tri = steps[i - 1].tri
+        let edge_idx = steps[i].via_edge
+        let edge = nav.triangles[prev_tri].neighbors[edge_idx]
+        if edge.is_off_mesh {
+            let pulled = string_pull_funnel(seg_start, edge.off_mesh_start, seg_portals)
+            for p_i in 0..pulled.len() {
+                if final_path.is_empty()
+                    || final_path[final_path.len() - 1].distance_squared(pulled[p_i]) > 1e-8
+                {
+                    final_path.push(pulled[p_i])
+                }
+            }
+            if final_path.is_empty()
+                || final_path[final_path.len() - 1].distance_squared(edge.off_mesh_end) > 1e-8
+            {
+                final_path.push(edge.off_mesh_end)
+            }
+            seg_start = edge.off_mesh_end
+            seg_portals = []
+        } else {
+            let p0 = nav.vertices[edge.portal_left]
+            let p1 = nav.vertices[edge.portal_right]
+            let portal = orient_portal(
+                nav.triangles[prev_tri].centroid,
+                nav.triangles[edge.neighbor_tri].centroid,
+                p0,
+                p1,
+            )
+            seg_portals.push(portal)
+        }
+    }
+
+    let tail = string_pull_funnel(seg_start, e_pt.position, seg_portals)
+    for p_i in 0..tail.len() {
+        if final_path.is_empty()
+            || final_path[final_path.len() - 1].distance_squared(tail[p_i]) > 1e-8
+        {
+            final_path.push(tail[p_i])
+        }
+    }
+
+    .Some(move final_path)
+}
+
+/// Steering agent component following smoothed waypoints on a `NavMesh`.
+pub struct NavMeshAgent {
+    pub position: vogelleiche_math.Vec3
+    pub target: Option<vogelleiche_math.Vec3>
+    pub speed: f32
+    pub stopping_distance: f32
+    pub path: Vec<vogelleiche_math.Vec3>
+    pub waypoint_index: u64
+}
+
+/// Creates a `NavMeshAgent` at `position` with movement `speed` (units/sec).
+pub fn NavMeshAgent.new(position: vogelleiche_math.Vec3, speed: f32) -> NavMeshAgent {
+    NavMeshAgent {
+        position
+        target: .None
+        speed
+        stopping_distance: 0.05
+        path: []
+        waypoint_index: 0
+    }
+}
+
+/// Computes and assigns a path from the agent's current position to `target` on `nav`.
+pub fn NavMeshAgent.set_target(
+    mut agent: NavMeshAgent,
+    nav: NavMesh,
+    target: vogelleiche_math.Vec3,
+) -> bool {
+    let .Some(path) = nav.find_path(agent.position, target) else {
+        agent.target = .None
+        agent.path = []
+        agent.waypoint_index = 0
+        return false
+    }
+    agent.target = .Some(target)
+    agent.path = move path
+    agent.waypoint_index = if agent.path.len() > 1 { 1 } else { 0 }
+    true
+}
+
+/// Clears the agent's active target and path.
+pub fn NavMeshAgent.clear_target(mut agent: NavMeshAgent) {
+    agent.target = .None
+    agent.path = []
+    agent.waypoint_index = 0
+}
+
+/// Returns `true` if the agent has no active path or has reached its final waypoint.
+pub fn NavMeshAgent.has_arrived(agent: NavMeshAgent) -> bool {
+    if agent.path.is_empty() || agent.waypoint_index >= agent.path.len() {
+        return true
+    }
+    let last = agent.path[agent.path.len() - 1]
+    agent.position.distance(last) <= agent.stopping_distance
+}
+
+/// Advances the agent along its path by `speed * dt` and returns the displacement vector.
+pub fn NavMeshAgent.update(mut agent: NavMeshAgent, dt: f32) -> vogelleiche_math.Vec3 {
+    if dt <= 0.0 || agent.speed <= 0.0 || agent.has_arrived() {
+        return vogelleiche_math.Vec3.zero()
+    }
+    let start_pos = agent.position
+    let remaining = agent.speed * dt
+
+    while remaining > 0.0 && agent.waypoint_index < agent.path.len() {
+        let wp = agent.path[agent.waypoint_index]
+        let to_wp = wp.sub(agent.position)
+        let dist = to_wp.length()
+        if dist <= 1e-6 {
+            agent.waypoint_index = agent.waypoint_index + 1
+            continue
+        }
+        if dist <= remaining {
+            agent.position = wp
+            remaining = remaining - dist
+            agent.waypoint_index = agent.waypoint_index + 1
+        } else {
+            agent.position = agent.position.add(to_wp.div_scalar(dist).mul_scalar(remaining))
+            remaining = 0.0
+        }
+    }
+
+    agent.position.sub(start_pos)
+}
+
+/// Copies the agent's current position into `transform.translation`.
+pub fn NavMeshAgent.apply_to_transform(agent: NavMeshAgent, mut transform: vogelleiche_transform.Transform) {
+    transform.translation = agent.position
+}

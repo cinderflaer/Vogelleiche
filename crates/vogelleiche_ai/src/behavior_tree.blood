@@ -1,0 +1,426 @@
+namespace vogelleiche_ai
+
+/// Execution status returned by behavior tree nodes.
+@derive(Copy, Eq, Hash)
+pub enum BtStatus {
+    Success
+    Failure
+    Running
+}
+
+/// Completion policy for `Parallel` composite nodes.
+@derive(Copy, Eq, Hash)
+pub enum ParallelPolicy {
+    /// Succeeds when all children succeed; fails if any child fails.
+    RequireAll
+    /// Succeeds as soon as any child succeeds; fails if all children fail.
+    RequireOne
+}
+
+/// Arena index of a node inside a `BehaviorTree`.
+@derive(Copy, Eq, Hash)
+pub struct BtNodeId {
+    pub index: u64
+}
+
+/// Typed value stored in a `Blackboard`.
+@derive(Eq)
+pub enum BlackboardValue {
+    Float(f32)
+    Int(i64)
+    Bool(bool)
+    Str(str)
+    Vec3(vogelleiche_math.Vec3)
+    EntityId(u64)
+}
+
+/// Typed key-value memory shared across `BehaviorTree` condition and action nodes.
+pub struct Blackboard {
+    priv values: Map<str, BlackboardValue>
+}
+
+/// Creates an empty `Blackboard`.
+pub fn Blackboard.new() -> Blackboard {
+    Blackboard { values: Map.new() }
+}
+
+/// Returns the number of entries in `bb`.
+pub fn Blackboard.len(bb: Blackboard) -> u64 {
+    bb.values.len()
+}
+
+/// Returns `true` if `bb` has no entries.
+pub fn Blackboard.is_empty(bb: Blackboard) -> bool {
+    bb.values.is_empty()
+}
+
+/// Returns `true` if `key` exists in `bb`.
+pub fn Blackboard.contains(bb: Blackboard, key: str) -> bool {
+    bb.values.contains(key)
+}
+
+/// Removes `key` from `bb`. Returns `true` if an entry was removed.
+pub fn Blackboard.remove(mut bb: Blackboard, key: str) -> bool {
+    bb.values.remove(key).is_some()
+}
+
+/// Clears all entries from `bb`.
+pub fn Blackboard.clear(mut bb: Blackboard) {
+    bb.values.clear()
+}
+
+/// Stores an `f32` value under `key`.
+pub fn Blackboard.set_f32(mut bb: Blackboard, key: str, value: f32) {
+    bb.values.insert(key.clone(), BlackboardValue.Float(value))
+}
+
+/// Reads an `f32` value under `key`, if present and of type `Float`.
+pub fn Blackboard.get_f32(bb: Blackboard, key: str) -> Option<f32> {
+    let .Some(v) = bb.values.get_view(key) else { return .None }
+    match v {
+        .Float(x) => .Some(x)
+        _ => .None
+    }
+}
+
+/// Stores an `i64` value under `key`.
+pub fn Blackboard.set_i64(mut bb: Blackboard, key: str, value: i64) {
+    bb.values.insert(key.clone(), BlackboardValue.Int(value))
+}
+
+/// Reads an `i64` value under `key`, if present and of type `Int`.
+pub fn Blackboard.get_i64(bb: Blackboard, key: str) -> Option<i64> {
+    let .Some(v) = bb.values.get_view(key) else { return .None }
+    match v {
+        .Int(x) => .Some(x)
+        _ => .None
+    }
+}
+
+/// Stores a `bool` value under `key`.
+pub fn Blackboard.set_bool(mut bb: Blackboard, key: str, value: bool) {
+    bb.values.insert(key.clone(), BlackboardValue.Bool(value))
+}
+
+/// Reads a `bool` value under `key`, if present and of type `Bool`.
+pub fn Blackboard.get_bool(bb: Blackboard, key: str) -> Option<bool> {
+    let .Some(v) = bb.values.get_view(key) else { return .None }
+    match v {
+        .Bool(x) => .Some(x)
+        _ => .None
+    }
+}
+
+/// Stores a `str` value under `key`.
+pub fn Blackboard.set_str(mut bb: Blackboard, key: str, value: str) {
+    bb.values.insert(key.clone(), BlackboardValue.Str(value.clone()))
+}
+
+/// Reads a `str` value under `key`, if present and of type `Str`.
+pub fn Blackboard.get_str(bb: Blackboard, key: str) -> Option<str> {
+    let .Some(v) = bb.values.get_view(key) else { return .None }
+    match v {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// Stores a `Vec3` value under `key`.
+pub fn Blackboard.set_vec3(mut bb: Blackboard, key: str, value: vogelleiche_math.Vec3) {
+    bb.values.insert(key.clone(), BlackboardValue.Vec3(value))
+}
+
+/// Reads a `Vec3` value under `key`, if present and of type `Vec3`.
+pub fn Blackboard.get_vec3(bb: Blackboard, key: str) -> Option<vogelleiche_math.Vec3> {
+    let .Some(v) = bb.values.get_view(key) else { return .None }
+    match v {
+        .Vec3(vec) => .Some(vec)
+        _ => .None
+    }
+}
+
+/// Stores an entity ID (`u64`) under `key`.
+pub fn Blackboard.set_entity(mut bb: Blackboard, key: str, entity_id: u64) {
+    bb.values.insert(key.clone(), BlackboardValue.EntityId(entity_id))
+}
+
+/// Reads an entity ID (`u64`) under `key`, if present and of type `EntityId`.
+pub fn Blackboard.get_entity(bb: Blackboard, key: str) -> Option<u64> {
+    let .Some(v) = bb.values.get_view(key) else { return .None }
+    match v {
+        .EntityId(id) => .Some(id)
+        _ => .None
+    }
+}
+
+priv enum BtNodeKind {
+    Sequence(Vec<BtNodeId>)
+    Selector(Vec<BtNodeId>)
+    Parallel { children: Vec<BtNodeId>, policy: ParallelPolicy }
+    Inverter(BtNodeId)
+    Repeat { child: BtNodeId, max_count: u64 }
+    Cooldown { child: BtNodeId, duration: f32 }
+    Condition(fn(Blackboard) -> bool)
+    Action(fn(mut Blackboard, f32) -> BtStatus)
+}
+
+@derive(Copy, Eq)
+priv struct BtNodeState {
+    pub cursor: u64
+    pub repeat_done: u64
+    pub cooldown_remaining: f32
+}
+
+priv struct BtNode {
+    pub kind: BtNodeKind
+    pub state: BtNodeState
+}
+
+/// Arena-indexed stateful behavior tree with `Sequence`, `Selector`, `Parallel`,
+/// `Inverter`, `Repeat`, `Cooldown`, `Condition`, and `Action` nodes.
+pub struct BehaviorTree {
+    priv nodes: Vec<BtNode>
+    priv root: Option<BtNodeId>
+}
+
+priv fn default_node_state() -> BtNodeState {
+    BtNodeState { cursor: 0, repeat_done: 0, cooldown_remaining: 0.0 }
+}
+
+/// Creates an empty `BehaviorTree`.
+pub fn BehaviorTree.new() -> BehaviorTree {
+    BehaviorTree { nodes: [], root: .None }
+}
+
+/// Returns the number of nodes in `tree`.
+pub fn BehaviorTree.node_count(tree: BehaviorTree) -> u64 {
+    tree.nodes.len()
+}
+
+/// Sets the root node of `tree`. Returns `false` if `id` is out of range.
+pub fn BehaviorTree.set_root(mut tree: BehaviorTree, id: BtNodeId) -> bool {
+    if id.index >= tree.nodes.len() {
+        return false
+    }
+    tree.root = .Some(id)
+    true
+}
+
+priv fn push_node(mut tree: BehaviorTree, move kind: BtNodeKind) -> BtNodeId {
+    let idx = tree.nodes.len()
+    tree.nodes.push(BtNode { kind: move kind, state: default_node_state() })
+    BtNodeId { index: idx }
+}
+
+/// Adds a `Sequence` composite node that ticks children in order, resuming from any `Running` child.
+pub fn BehaviorTree.add_sequence(mut tree: BehaviorTree, move children: Vec<BtNodeId>) -> BtNodeId {
+    push_node(mut tree, BtNodeKind.Sequence(move children))
+}
+
+/// Adds a `Selector` composite node that tries children until one succeeds or runs.
+pub fn BehaviorTree.add_selector(mut tree: BehaviorTree, move children: Vec<BtNodeId>) -> BtNodeId {
+    push_node(mut tree, BtNodeKind.Selector(move children))
+}
+
+/// Adds a `Parallel` composite node evaluated with `policy`.
+pub fn BehaviorTree.add_parallel(
+    mut tree: BehaviorTree,
+    move children: Vec<BtNodeId>,
+    policy: ParallelPolicy,
+) -> BtNodeId {
+    push_node(mut tree, BtNodeKind.Parallel { children: move children, policy })
+}
+
+/// Adds an `Inverter` decorator that flips `Success <-> Failure` and preserves `Running`.
+pub fn BehaviorTree.add_inverter(mut tree: BehaviorTree, child: BtNodeId) -> BtNodeId {
+    push_node(mut tree, BtNodeKind.Inverter(child))
+}
+
+/// Adds a `Repeat` decorator that runs `child` up to `max_count` times (`0` = repeat indefinitely).
+pub fn BehaviorTree.add_repeat(mut tree: BehaviorTree, child: BtNodeId, max_count: u64) -> BtNodeId {
+    push_node(mut tree, BtNodeKind.Repeat { child, max_count })
+}
+
+/// Adds a `Cooldown` decorator that blocks re-entry for `duration` seconds after `child` succeeds.
+pub fn BehaviorTree.add_cooldown(mut tree: BehaviorTree, child: BtNodeId, duration: f32) -> BtNodeId {
+    let clamped = if duration < 0.0 { 0.0 } else { duration }
+    push_node(mut tree, BtNodeKind.Cooldown { child, duration: clamped })
+}
+
+/// Adds a `Condition` leaf node.
+pub fn BehaviorTree.add_condition(mut tree: BehaviorTree, check: fn(Blackboard) -> bool) -> BtNodeId {
+    push_node(mut tree, BtNodeKind.Condition(check))
+}
+
+/// Adds an `Action` leaf node.
+pub fn BehaviorTree.add_action(mut tree: BehaviorTree, action: fn(mut Blackboard, f32) -> BtStatus) -> BtNodeId {
+    push_node(mut tree, BtNodeKind.Action(action))
+}
+
+/// Resets runtime cursors, repeat counters, and cooldown timers across all nodes.
+pub fn BehaviorTree.reset(mut tree: BehaviorTree) {
+    for i in 0..tree.nodes.len() {
+        tree.nodes[i].state = default_node_state()
+    }
+}
+
+priv fn tick_node(
+    mut tree: BehaviorTree,
+    node_id: BtNodeId,
+    mut bb: Blackboard,
+    dt: f32,
+) -> BtStatus {
+    if node_id.index >= tree.nodes.len() {
+        return BtStatus.Failure
+    }
+
+    // Advance cooldown timers unconditionally when dt > 0 before checking node kind.
+    if dt > 0.0 && tree.nodes[node_id.index].state.cooldown_remaining > 0.0 {
+        let next_cd = tree.nodes[node_id.index].state.cooldown_remaining - dt
+        tree.nodes[node_id.index].state.cooldown_remaining = if next_cd > 0.0 { next_cd } else { 0.0 }
+    }
+
+    match tree.nodes[node_id.index].kind {
+        .Condition(check) => {
+            if check(bb) { BtStatus.Success } else { BtStatus.Failure }
+        }
+        .Action(act) => act(mut bb, dt)
+        .Inverter(child) => {
+            match tick_node(mut tree, child, mut bb, dt) {
+                .Success => BtStatus.Failure
+                .Failure => BtStatus.Success
+                .Running => BtStatus.Running
+            }
+        }
+        .Sequence(children_view) => {
+            let count = children_view.len()
+            let child_ids: Vec<BtNodeId> = []
+            for i in 0..count {
+                child_ids.push(children_view[i])
+            }
+            let idx = tree.nodes[node_id.index].state.cursor
+            while idx < count {
+                let status = tick_node(mut tree, child_ids[idx], mut bb, dt)
+                match status {
+                    .Running => {
+                        tree.nodes[node_id.index].state.cursor = idx
+                        return BtStatus.Running
+                    }
+                    .Failure => {
+                        tree.nodes[node_id.index].state.cursor = 0
+                        return BtStatus.Failure
+                    }
+                    .Success => {
+                        idx = idx + 1
+                    }
+                }
+            }
+            tree.nodes[node_id.index].state.cursor = 0
+            BtStatus.Success
+        }
+        .Selector(children_view) => {
+            let count = children_view.len()
+            let child_ids: Vec<BtNodeId> = []
+            for i in 0..count {
+                child_ids.push(children_view[i])
+            }
+            let idx = tree.nodes[node_id.index].state.cursor
+            while idx < count {
+                let status = tick_node(mut tree, child_ids[idx], mut bb, dt)
+                match status {
+                    .Running => {
+                        tree.nodes[node_id.index].state.cursor = idx
+                        return BtStatus.Running
+                    }
+                    .Success => {
+                        tree.nodes[node_id.index].state.cursor = 0
+                        return BtStatus.Success
+                    }
+                    .Failure => {
+                        idx = idx + 1
+                    }
+                }
+            }
+            tree.nodes[node_id.index].state.cursor = 0
+            BtStatus.Failure
+        }
+        .Parallel { children, policy } => {
+            let count = children.len()
+            let child_ids: Vec<BtNodeId> = []
+            for i in 0..count {
+                child_ids.push(children[i])
+            }
+            let succ_count: u64 = 0
+            let fail_count: u64 = 0
+            for i in 0..count {
+                match tick_node(mut tree, child_ids[i], mut bb, dt) {
+                    .Success => succ_count = succ_count + 1
+                    .Failure => fail_count = fail_count + 1
+                    .Running => {}
+                }
+            }
+            match policy {
+                .RequireAll => {
+                    if fail_count > 0 {
+                        BtStatus.Failure
+                    } else if succ_count == count {
+                        BtStatus.Success
+                    } else {
+                        BtStatus.Running
+                    }
+                }
+                .RequireOne => {
+                    if succ_count > 0 {
+                        BtStatus.Success
+                    } else if fail_count == count {
+                        BtStatus.Failure
+                    } else {
+                        BtStatus.Running
+                    }
+                }
+            }
+        }
+        .Repeat { child, max_count } => {
+            let status = tick_node(mut tree, child, mut bb, dt)
+            match status {
+                .Running => BtStatus.Running
+                .Failure => {
+                    tree.nodes[node_id.index].state.repeat_done = 0
+                    BtStatus.Failure
+                }
+                .Success => {
+                    if max_count == 0 {
+                        BtStatus.Running
+                    } else {
+                        let done = tree.nodes[node_id.index].state.repeat_done + 1
+                        if done >= max_count {
+                            tree.nodes[node_id.index].state.repeat_done = 0
+                            BtStatus.Success
+                        } else {
+                            tree.nodes[node_id.index].state.repeat_done = done
+                            BtStatus.Running
+                        }
+                    }
+                }
+            }
+        }
+        .Cooldown { child, duration } => {
+            if tree.nodes[node_id.index].state.cooldown_remaining > 0.0 {
+                return BtStatus.Failure
+            }
+            let status = tick_node(mut tree, child, mut bb, dt)
+            if status == BtStatus.Success {
+                tree.nodes[node_id.index].state.cooldown_remaining = duration
+            }
+            status
+        }
+    }
+}
+
+/// Ticks the root of `tree` with shared `bb` and delta time `dt` (seconds).
+pub fn BehaviorTree.tick(mut tree: BehaviorTree, mut bb: Blackboard, dt: f32) -> BtStatus {
+    let .Some(root_id) = tree.root else {
+        return BtStatus.Failure
+    }
+    tick_node(mut tree, root_id, mut bb, dt)
+}
