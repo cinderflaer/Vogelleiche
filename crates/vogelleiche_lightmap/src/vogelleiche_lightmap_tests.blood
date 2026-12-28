@@ -1,0 +1,179 @@
+namespace vogelleiche_lightmap
+
+priv fn rects_strictly_overlap(a: LightmapUvRect, b: LightmapUvRect) -> bool {
+    let eps: f32 = 1e-5
+    a.min.x + eps < b.max.x
+        && a.max.x - eps > b.min.x
+        && a.min.y + eps < b.max.y
+        && a.max.y - eps > b.min.y
+}
+
+test "uv2 unwrapper cube 6-chart non-overlap and [0, 1] bounds" {
+    // Unit cube [-1, 1]^3 with 12 outward-facing triangles across all 6 faces.
+    let verts: Vec<vogelleiche_math.Vec3> = [
+        vogelleiche_math.Vec3.new(-1.0, -1.0, -1.0), // 0
+        vogelleiche_math.Vec3.new(1.0, -1.0, -1.0),  // 1
+        vogelleiche_math.Vec3.new(1.0, 1.0, -1.0),   // 2
+        vogelleiche_math.Vec3.new(-1.0, 1.0, -1.0),  // 3
+        vogelleiche_math.Vec3.new(-1.0, -1.0, 1.0),  // 4
+        vogelleiche_math.Vec3.new(1.0, -1.0, 1.0),   // 5
+        vogelleiche_math.Vec3.new(1.0, 1.0, 1.0),    // 6
+        vogelleiche_math.Vec3.new(-1.0, 1.0, 1.0),   // 7
+    ]
+    let tris: Vec<vogelleiche_spatial.TriIndex> = [
+        // +Z
+        vogelleiche_spatial.TriIndex { a: 4, b: 5, c: 6 },
+        vogelleiche_spatial.TriIndex { a: 4, b: 6, c: 7 },
+        // -Z
+        vogelleiche_spatial.TriIndex { a: 1, b: 0, c: 3 },
+        vogelleiche_spatial.TriIndex { a: 1, b: 3, c: 2 },
+        // +X
+        vogelleiche_spatial.TriIndex { a: 5, b: 1, c: 2 },
+        vogelleiche_spatial.TriIndex { a: 5, b: 2, c: 6 },
+        // -X
+        vogelleiche_spatial.TriIndex { a: 0, b: 4, c: 7 },
+        vogelleiche_spatial.TriIndex { a: 0, b: 7, c: 3 },
+        // +Y
+        vogelleiche_spatial.TriIndex { a: 7, b: 6, c: 2 },
+        vogelleiche_spatial.TriIndex { a: 7, b: 2, c: 3 },
+        // -Y
+        vogelleiche_spatial.TriIndex { a: 0, b: 1, c: 5 },
+        vogelleiche_spatial.TriIndex { a: 0, b: 5, c: 4 },
+    ]
+
+    let res = Uv2Unwrapper.unwrap(verts.view_of(), tris.view_of(), UvGenConfig.default())
+    assert(res.charts.len() == 6)
+    assert(res.uvs.len() == 36)
+
+    // Every UV2 coordinate must lie inside [0, 1]^2.
+    for i in 0..res.uvs.len() {
+        let uv = res.uvs[i]
+        assert(uv.x >= 0.0 && uv.x <= 1.0)
+        assert(uv.y >= 0.0 && uv.y <= 1.0)
+    }
+
+    // No two packed charts may overlap.
+    for i in 0..res.charts.len() {
+        for j in (i + 1)..res.charts.len() {
+            assert(!rects_strictly_overlap(res.charts[i].atlas_rect, res.charts[j].atlas_rect))
+        }
+    }
+
+    // Verify 2x16unorm packing matches unit rect.
+    let (w0, w1) = LightmapUvRect.unit().pack_2x16_unorm()
+    assert(w0 == 0 && w1 == 0xFFFFFFFF)
+}
+
+priv fn make_test_scene() -> BakeScene {
+    let scene = BakeScene.new()
+    let up = vogelleiche_math.Vec3.y_axis()
+    let white = vogelleiche_color.LinearRgba.rgb(1.0, 1.0, 1.0)
+
+    // Floor quad at y = 0, x in [-2, 2], z in [-2, 2], mapped to UV2 [0.1, 0.9]^2
+    // so there is an uncovered border around the UV island to test seam dilation.
+    let f0 = vogelleiche_math.Vec3.new(-2.0, 0.0, -2.0)
+    let f1 = vogelleiche_math.Vec3.new(2.0, 0.0, -2.0)
+    let f2 = vogelleiche_math.Vec3.new(2.0, 0.0, 2.0)
+    let f3 = vogelleiche_math.Vec3.new(-2.0, 0.0, 2.0)
+    let uv0 = vogelleiche_math.Vec2.new(0.1, 0.1)
+    let uv1 = vogelleiche_math.Vec2.new(0.9, 0.1)
+    let uv2 = vogelleiche_math.Vec2.new(0.9, 0.9)
+    let uv3 = vogelleiche_math.Vec2.new(0.1, 0.9)
+
+    scene.triangles.push(BakeTriangle {
+        a: f0, b: f1, c: f2
+        na: up, nb: up, nc: up
+        uva: uv0, uvb: uv1, uvc: uv2
+        albedo: white
+    })
+    scene.triangles.push(BakeTriangle {
+        a: f0, b: f2, c: f3
+        na: up, nb: up, nc: up
+        uva: uv0, uvb: uv2, uvc: uv3
+        albedo: white
+    })
+
+    // Overhead blocker quad at y = 2 covering ONLY the left half x in [-2, 0], z in [-2, 2],
+    // with downward-facing normal (ceiling underside facing the floor).
+    let down = vogelleiche_math.Vec3.neg_y()
+    let b0 = vogelleiche_math.Vec3.new(-2.0, 2.0, -2.0)
+    let b1 = vogelleiche_math.Vec3.new(0.0, 2.0, -2.0)
+    let b2 = vogelleiche_math.Vec3.new(0.0, 2.0, 2.0)
+    let b3 = vogelleiche_math.Vec3.new(-2.0, 2.0, 2.0)
+    let tiny = vogelleiche_math.Vec2.zero()
+    scene.triangles.push(BakeTriangle {
+        a: b0, b: b1, c: b2
+        na: down, nb: down, nc: down
+        uva: tiny, uvb: tiny, uvc: tiny
+        albedo: white
+    })
+    scene.triangles.push(BakeTriangle {
+        a: b0, b: b2, c: b3
+        na: down, nb: down, nc: down
+        uva: tiny, uvb: tiny, uvc: tiny
+        albedo: white
+    })
+
+    // Overhead directional light shining straight down (-Y) with shadows enabled.
+    let dl = vogelleiche_light.DirectionalLight.default()
+    dl.illuminance = 30000.0
+    dl.shadows_enabled = true
+    scene.directional_lights.push(BakeDirectionalLight {
+        light: dl
+        direction: vogelleiche_math.Dir3.neg_y()
+    })
+
+    move scene
+}
+
+test "cpu lightmap baker shadow occlusion, seam dilation, determinism, and plugin" {
+    let scene = make_test_scene()
+    let cfg = BakeConfig {
+        width: 32
+        height: 32
+        dilation_passes: 2
+        ao_samples: 4
+        gi_bounces: 1
+        seed: 0x123456789ABCDEF0
+        shadow_bias: 1e-3
+        hdr: false
+    }
+
+    let atlas1 = LightmapBaker.bake(scene, cfg)
+    let atlas2 = LightmapBaker.bake(scene, cfg)
+
+    assert(atlas1.width == 32 && atlas1.height == 32)
+    assert(atlas1.image.width() == 32 && atlas1.image.height() == 32)
+
+    // Shadow occlusion check: left half (tx=8, ty=16) is under the blocker; right half (tx=24, ty=16) is sunlit.
+    let shadowed = atlas1.hdr_at(8, 16)
+    let lit = atlas1.hdr_at(24, 16)
+    assert(lit.x > shadowed.x + 0.3)
+
+    // Seam dilation check: border texel (tx=2, ty=16) is outside UV [0.1, 0.9] (~[3.2, 28.8])
+    // and within 2 dilation passes of valid texels, so it MUST be filled (non-zero)!
+    let dilated = atlas1.hdr_at(2, 16)
+    assert(dilated.x > 0.0)
+
+    // Determinism check: identical seeds produce bit-identical HDR texels and encoded RGBA8 bytes.
+    assert(atlas1.hdr_texels.len() == atlas2.hdr_texels.len())
+    for i in 0..atlas1.hdr_texels.len() {
+        assert(atlas1.hdr_texels[i] == atlas2.hdr_texels[i])
+    }
+    assert(atlas1.image == atlas2.image)
+
+    // HDR mode check.
+    let hdr_cfg = cfg
+    hdr_cfg.hdr = true
+    let hdr_atlas = LightmapBaker.bake(scene, hdr_cfg)
+    assert(hdr_atlas.image.format() == vogelleiche_image.TextureFormat.Rgba32Float)
+
+    // LightmapPlugin registration check.
+    let app = vogelleiche_app.App.new()
+    let plugin = LightmapPlugin.default()
+    let reg_ok = match (try plugin.register(mut app)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    assert(reg_ok)
+}

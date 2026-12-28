@@ -549,3 +549,71 @@ test "check_visibility_frustum_layers_range_and_opt_outs" {
     assert(!get_view_visibility(world, vc, e_wrong_layer).unwrap_or(VIEW_VISIBILITY_VISIBLE).get())
     assert(!get_view_visibility(world, vc, e_out_of_range).unwrap_or(VIEW_VISIBILITY_VISIBLE).get())
 }
+
+test "occlusion grid caching, invalidation, and conservative software Hi-Z culling" {
+    let proj = PerspectiveProjection.default()
+    let view_proj = proj.get_clip_from_view()
+    let observer = vogelleiche_math.Vec3.zero()
+
+    let raster = SoftwareOccluderRasterizer.default()
+    let grid = OcclusionGrid.new(4.0)
+
+    // Large wall occluder at z in [-5.5, -5.0], spanning x in [-4, 4], y in [-4, 4].
+    let wall = vogelleiche_shape.Aabb3d.from_min_max(
+        vogelleiche_math.Vec3.new(-4.0, -4.0, -5.5),
+        vogelleiche_math.Vec3.new(4.0, 4.0, -5.0),
+    )
+    raster.rasterize_aabb(view_proj, true, wall)
+    raster.build_hiz()
+    assert(raster.mip_count() >= 5)
+
+    // Box completely behind the wall at z in [-12, -10], x in [-1, 1], y in [-1, 1] -> MUST be occluded.
+    let hidden_box = vogelleiche_shape.Aabb3d.from_min_max(
+        vogelleiche_math.Vec3.new(-1.0, -1.0, -12.0),
+        vogelleiche_math.Vec3.new(1.0, 1.0, -10.0),
+    )
+    let hidden_vis = raster.test_and_cache_aabb(mut grid, observer, view_proj, true, 100, hidden_box)
+    assert(hidden_vis == ObjectVisibility.Invisible)
+    assert(grid.query_visibility(observer, 100) == ObjectVisibility.Invisible)
+
+    // Conservative zero-false-negative checks:
+    // 1. Box in front of wall -> Visible.
+    let front_box = vogelleiche_shape.Aabb3d.from_min_max(
+        vogelleiche_math.Vec3.new(-0.5, -0.5, -3.5),
+        vogelleiche_math.Vec3.new(0.5, 0.5, -2.5),
+    )
+    assert(!raster.is_aabb_occluded(view_proj, true, front_box))
+
+    // 2. Box peeking past the wall edge -> Visible.
+    let peeking_box = vogelleiche_shape.Aabb3d.from_min_max(
+        vogelleiche_math.Vec3.new(3.0, -1.0, -10.0),
+        vogelleiche_math.Vec3.new(6.0, 1.0, -8.0),
+    )
+    assert(!raster.is_aabb_occluded(view_proj, true, peeking_box))
+
+    // 3. Box straddling the near plane -> NEVER falsely culled.
+    let straddling_box = vogelleiche_shape.Aabb3d.from_min_max(
+        vogelleiche_math.Vec3.new(-0.5, -0.5, -1.0),
+        vogelleiche_math.Vec3.new(0.5, 0.5, 1.0),
+    )
+    assert(!raster.is_aabb_occluded(view_proj, true, straddling_box))
+
+    // 4. Box behind the camera -> NEVER falsely culled by occlusion rasterizer.
+    let behind_cam = vogelleiche_shape.Aabb3d.from_min_max(
+        vogelleiche_math.Vec3.new(-1.0, -1.0, 5.0),
+        vogelleiche_math.Vec3.new(1.0, 1.0, 7.0),
+    )
+    assert(!raster.is_aabb_occluded(view_proj, true, behind_cam))
+
+    // Cell invalidation when occluder moves.
+    let vis_front = raster.test_and_cache_aabb(mut grid, observer, view_proj, true, 101, front_box)
+    assert(vis_front == ObjectVisibility.Visible)
+    assert(!grid.is_cell_dirty(observer))
+    grid.invalidate_region(vogelleiche_shape.Aabb3d.from_min_max(
+        vogelleiche_math.Vec3.new(-1.0, -1.0, -1.0),
+        vogelleiche_math.Vec3.new(1.0, 1.0, 1.0),
+    ))
+    assert(grid.is_cell_dirty(observer))
+    assert(grid.query_visibility(observer, 100) == ObjectVisibility.Unknown)
+    assert(grid.query_visibility(observer, 101) == ObjectVisibility.Unknown)
+}

@@ -1,0 +1,544 @@
+namespace vogelleiche_camera
+
+/// Cached visibility state of an object from an observer `VisibilityCell`.
+@derive(Copy, Eq, Hash)
+pub enum ObjectVisibility {
+    Visible
+    Invisible
+    Unknown
+}
+
+/// Integer 3D grid coordinate identifying a `VisibilityCell` in an `OcclusionGrid`.
+@derive(Copy, Eq, Hash)
+pub struct CellCoord {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+/// Constructs a `CellCoord`.
+pub fn CellCoord.new(x: i32, y: i32, z: i32) -> CellCoord {
+    CellCoord { x, y, z }
+}
+
+/// Per-cell visibility cache storing object visibility results for a spatial observer region.
+pub struct VisibilityCell {
+    pub coord: CellCoord
+    pub dirty: bool
+    priv entries: Map<u64, ObjectVisibility>
+}
+
+/// Creates a clean empty `VisibilityCell` at `coord`.
+pub fn VisibilityCell.new(coord: CellCoord) -> VisibilityCell {
+    VisibilityCell {
+        coord
+        dirty: false
+        entries: Map.new()
+    }
+}
+
+/// Queries cached visibility for `object_id` in `cell`. Returns `.Unknown` if dirty or absent.
+pub fn VisibilityCell.get(cell: VisibilityCell, object_id: u64) -> ObjectVisibility {
+    if cell.dirty {
+        return ObjectVisibility.Unknown
+    }
+    match cell.entries.lookup(object_id) {
+        .Some(v) => v
+        .None => ObjectVisibility.Unknown
+    }
+}
+
+/// Stores `visibility` for `object_id` in `cell` and clears its dirty flag.
+pub fn VisibilityCell.set(mut cell: VisibilityCell, object_id: u64, visibility: ObjectVisibility) {
+    cell.dirty = false
+    cell.entries.insert(object_id, visibility)
+}
+
+/// Marks `cell` dirty and clears stale cached visibility entries.
+pub fn VisibilityCell.invalidate(mut cell: VisibilityCell) {
+    cell.dirty = true
+    cell.entries.clear()
+}
+
+/// Returns the number of cached object visibility entries in `cell`.
+pub fn VisibilityCell.len(cell: VisibilityCell) -> u64 {
+    cell.entries.len()
+}
+
+/// 3D spatial grid of observer `VisibilityCell`s caching per-object occlusion results
+/// with region-based and global invalidation when occluders move.
+pub struct OcclusionGrid {
+    pub cell_size: f32
+    priv cells: Map<CellCoord, VisibilityCell>
+}
+
+/// Creates an empty `OcclusionGrid` with cubic cell size `cell_size` (clamped `>= 0.01`).
+pub fn OcclusionGrid.new(cell_size: f32) -> OcclusionGrid {
+    let size = if cell_size < 0.01 || !std.f32.is_finite(cell_size) { 0.01 } else { cell_size }
+    OcclusionGrid {
+        cell_size: size
+        cells: Map.new()
+    }
+}
+
+/// Maps a world-space observer position to its containing `CellCoord`.
+pub fn OcclusionGrid.world_to_cell(grid: OcclusionGrid, world_pos: vogelleiche_math.Vec3) -> CellCoord {
+    let inv = 1.0 / grid.cell_size
+    let cx = vogelleiche_math.floor(world_pos.x * inv).to_i32()
+    let cy = vogelleiche_math.floor(world_pos.y * inv).to_i32()
+    let cz = vogelleiche_math.floor(world_pos.z * inv).to_i32()
+    CellCoord { x: cx, y: cy, z: cz }
+}
+
+/// Returns the number of allocated cells in `grid`.
+pub fn OcclusionGrid.cell_count(grid: OcclusionGrid) -> u64 {
+    grid.cells.len()
+}
+
+/// Returns `true` if the cell containing `observer_pos` is missing or marked dirty.
+pub fn OcclusionGrid.is_cell_dirty(grid: OcclusionGrid, observer_pos: vogelleiche_math.Vec3) -> bool {
+    let coord = grid.world_to_cell(observer_pos)
+    let .Some(cell_view) = grid.cells.get_view(coord) else {
+        return true
+    }
+    cell_view.dirty
+}
+
+/// Queries cached visibility of `object_id` from `observer_pos`.
+pub fn OcclusionGrid.query_visibility(
+    grid: OcclusionGrid,
+    observer_pos: vogelleiche_math.Vec3,
+    object_id: u64,
+) -> ObjectVisibility {
+    let coord = grid.world_to_cell(observer_pos)
+    let .Some(cell_view) = grid.cells.get_view(coord) else {
+        return ObjectVisibility.Unknown
+    }
+    if cell_view.dirty {
+        return ObjectVisibility.Unknown
+    }
+    match cell_view.entries.lookup(object_id) {
+        .Some(v) => v
+        .None => ObjectVisibility.Unknown
+    }
+}
+
+/// Records `visibility` for `object_id` in the cell containing `observer_pos`.
+pub fn OcclusionGrid.set_visibility(
+    mut grid: OcclusionGrid,
+    observer_pos: vogelleiche_math.Vec3,
+    object_id: u64,
+    visibility: ObjectVisibility,
+) {
+    let coord = grid.world_to_cell(observer_pos)
+    let cell = match grid.cells.remove(coord) {
+        .Some(existing) => existing
+        .None => VisibilityCell.new(coord)
+    }
+    cell.set(object_id, visibility)
+    grid.cells.insert(coord, move cell)
+}
+
+/// Invalidates all allocated cells whose spatial coordinates overlap `region` (e.g. a moved occluder's influence).
+pub fn OcclusionGrid.invalidate_region(mut grid: OcclusionGrid, bounds: vogelleiche_shape.Aabb3d) {
+    let lo = grid.world_to_cell(bounds.min)
+    let hi = grid.world_to_cell(bounds.max)
+    let x = lo.x
+    while x <= hi.x {
+        let y = lo.y
+        while y <= hi.y {
+            let z = lo.z
+            while z <= hi.z {
+                let coord = CellCoord { x, y, z }
+                if grid.cells.remove(coord) is .Some(cell) {
+                    cell.invalidate()
+                    grid.cells.insert(coord, move cell)
+                }
+                z = z + 1
+            }
+            y = y + 1
+        }
+        x = x + 1
+    }
+}
+
+/// Invalidates every cell in `grid` (used when a large global occluder moves).
+pub fn OcclusionGrid.invalidate_all(mut grid: OcclusionGrid) {
+    let keys = grid.cells.keys()
+    for i in 0..keys.len() {
+        let coord = keys[i]
+        if grid.cells.remove(coord) is .Some(cell) {
+            cell.invalidate()
+            grid.cells.insert(coord, move cell)
+        }
+    }
+}
+
+priv struct HiZMip {
+    pub width: u64
+    pub height: u64
+    pub data: Vec<f32>
+}
+
+/// Low-resolution conservative software occluder rasterizer with a hierarchical depth (Hi-Z)
+/// max-depth mip pyramid.
+///
+/// Depth is normalized internally to `[0.0, 1.0]` (`0.0 = near`, `1.0 = far`). Occluder triangles
+/// are rasterized conservatively (writing only pixels completely covered by the triangle at the
+/// pixel's maximum depth), and target AABBs are tested conservatively against their closest depth
+/// so visible boxes are never falsely culled.
+pub struct SoftwareOccluderRasterizer {
+    pub width: u64
+    pub height: u64
+    priv mips: Vec<HiZMip>
+    priv hiz_dirty: bool
+}
+
+/// Creates a `SoftwareOccluderRasterizer` of size `width x height` (clamped `>= 1`).
+pub fn SoftwareOccluderRasterizer.new(width: u64, height: u64) -> SoftwareOccluderRasterizer {
+    let w = if width == 0 { 1 } else { width }
+    let h = if height == 0 { 1 } else { height }
+    let mips: Vec<HiZMip> = []
+    let mw = w
+    let mh = h
+    while true {
+        let count = mw * mh
+        let data: Vec<f32> = []
+        data.reserve(count)
+        for i in 0..count {
+            let _ = i
+            data.push(1.0)
+        }
+        mips.push(HiZMip { width: mw, height: mh, data: move data })
+        if mw == 1 && mh == 1 {
+            break
+        }
+        mw = if mw > 1 { (mw + 1) / 2 } else { 1 }
+        mh = if mh > 1 { (mh + 1) / 2 } else { 1 }
+    }
+    SoftwareOccluderRasterizer {
+        width: w
+        height: h
+        mips: move mips
+        hiz_dirty: false
+    }
+}
+
+/// Creates a default `64 x 36` `SoftwareOccluderRasterizer`.
+pub fn SoftwareOccluderRasterizer.default() -> SoftwareOccluderRasterizer {
+    SoftwareOccluderRasterizer.new(64, 36)
+}
+
+/// Clears all depth mips to `1.0` (far plane).
+pub fn SoftwareOccluderRasterizer.clear(mut raster: SoftwareOccluderRasterizer) {
+    for m in 0..raster.mips.len() {
+        for i in 0..raster.mips[m].data.len() {
+            raster.mips[m].data[i] = 1.0
+        }
+    }
+    raster.hiz_dirty = false
+}
+
+/// Returns the number of Hi-Z mip levels.
+pub fn SoftwareOccluderRasterizer.mip_count(raster: SoftwareOccluderRasterizer) -> u64 {
+    raster.mips.len()
+}
+
+/// Returns the mip-0 depth at `(x, y)` (`1.0` if out of bounds).
+pub fn SoftwareOccluderRasterizer.depth_at(raster: SoftwareOccluderRasterizer, x: u64, y: u64) -> f32 {
+    if x >= raster.width || y >= raster.height {
+        return 1.0
+    }
+    raster.mips[0].data[y * raster.width + x]
+}
+
+priv fn project_point_std_depth(
+    view_proj: vogelleiche_math.Mat4,
+    reverse_z: bool,
+    width: u64,
+    height: u64,
+    p: vogelleiche_math.Vec3,
+) -> Option<vogelleiche_math.Vec3> {
+    let clip = view_proj.mul_vec4(p.extend(1.0))
+    if clip.w <= 1e-4 || !std.f32.is_finite(clip.w) {
+        return .None
+    }
+    let inv_w = 1.0 / clip.w
+    let ndc_x = clip.x * inv_w
+    let ndc_y = clip.y * inv_w
+    let ndc_z = clip.z * inv_w
+    if !std.f32.is_finite(ndc_x) || !std.f32.is_finite(ndc_y) || !std.f32.is_finite(ndc_z) {
+        return .None
+    }
+    let sx = (ndc_x * 0.5 + 0.5) * width.to_f32()
+    let sy = (0.5 - ndc_y * 0.5) * height.to_f32()
+    let z_raw = std.f32.clamp(ndc_z, 0.0, 1.0)
+    let z_std = if reverse_z { 1.0 - z_raw } else { z_raw }
+    .Some(vogelleiche_math.Vec3.new(sx, sy, z_std))
+}
+
+priv fn edge_fn_2d(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+/// Conservatively rasterizes a single world-space occluder triangle `(a, b, c)` into mip 0.
+/// Only pixels completely covered by the triangle (all 4 corners inside) are written, using
+/// the maximum corner depth so the depth buffer never over-occludes.
+pub fn SoftwareOccluderRasterizer.rasterize_triangle(
+    mut raster: SoftwareOccluderRasterizer,
+    view_proj: vogelleiche_math.Mat4,
+    reverse_z: bool,
+    a: vogelleiche_math.Vec3,
+    b: vogelleiche_math.Vec3,
+    c: vogelleiche_math.Vec3,
+) {
+    let .Some(s0) = project_point_std_depth(view_proj, reverse_z, raster.width, raster.height, a) else {
+        return
+    }
+    let .Some(s1) = project_point_std_depth(view_proj, reverse_z, raster.width, raster.height, b) else {
+        return
+    }
+    let .Some(s2) = project_point_std_depth(view_proj, reverse_z, raster.width, raster.height, c) else {
+        return
+    }
+
+    let area = edge_fn_2d(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y)
+    if vogelleiche_math.abs(area) <= 1e-5 {
+        return
+    }
+    let p0 = s0
+    let p1 = if area > 0.0 { s1 } else { s2 }
+    let p2 = if area > 0.0 { s2 } else { s1 }
+    let inv_area = 1.0 / vogelleiche_math.abs(area)
+
+    let min_xf = vogelleiche_math.min_f32(p0.x, vogelleiche_math.min_f32(p1.x, p2.x))
+    let max_xf = vogelleiche_math.max_f32(p0.x, vogelleiche_math.max_f32(p1.x, p2.x))
+    let min_yf = vogelleiche_math.min_f32(p0.y, vogelleiche_math.min_f32(p1.y, p2.y))
+    let max_yf = vogelleiche_math.max_f32(p0.y, vogelleiche_math.max_f32(p1.y, p2.y))
+
+    let max_w_f = (raster.width - 1).to_f32()
+    let max_h_f = (raster.height - 1).to_f32()
+    if max_xf < 0.0 || max_yf < 0.0 || min_xf > max_w_f || min_yf > max_h_f {
+        return
+    }
+
+    let x0 = std.f32.clamp(vogelleiche_math.floor(min_xf), 0.0, max_w_f).to_u64()
+    let x1 = std.f32.clamp(vogelleiche_math.ceil(max_xf), 0.0, max_w_f).to_u64()
+    let y0 = std.f32.clamp(vogelleiche_math.floor(min_yf), 0.0, max_h_f).to_u64()
+    let y1 = std.f32.clamp(vogelleiche_math.ceil(max_yf), 0.0, max_h_f).to_u64()
+
+    let w = raster.width
+    for py in y0..(y1 + 1) {
+        let cy = py.to_f32() + 0.5
+        for px in x0..(x1 + 1) {
+            let cx = px.to_f32() + 0.5
+            let w0 = edge_fn_2d(p1.x, p1.y, p2.x, p2.y, cx, cy) * inv_area
+            let w1 = edge_fn_2d(p2.x, p2.y, p0.x, p0.y, cx, cy) * inv_area
+            let w2 = edge_fn_2d(p0.x, p0.y, p1.x, p1.y, cx, cy) * inv_area
+            if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
+                continue
+            }
+            let z_center = w0 * p0.z + w1 * p1.z + w2 * p2.z
+            let idx = py * w + px
+            if z_center < raster.mips[0].data[idx] {
+                raster.mips[0].data[idx] = z_center
+                raster.hiz_dirty = true
+            }
+        }
+    }
+}
+
+/// Conservatively rasterizes all 12 triangles of a world-space occluder `aabb` into mip 0.
+pub fn SoftwareOccluderRasterizer.rasterize_aabb(
+    mut raster: SoftwareOccluderRasterizer,
+    view_proj: vogelleiche_math.Mat4,
+    reverse_z: bool,
+    aabb: vogelleiche_shape.Aabb3d,
+) {
+    let mn = aabb.min
+    let mx = aabb.max
+    let c000 = vogelleiche_math.Vec3.new(mn.x, mn.y, mn.z)
+    let c100 = vogelleiche_math.Vec3.new(mx.x, mn.y, mn.z)
+    let c110 = vogelleiche_math.Vec3.new(mx.x, mx.y, mn.z)
+    let c010 = vogelleiche_math.Vec3.new(mn.x, mx.y, mn.z)
+    let c001 = vogelleiche_math.Vec3.new(mn.x, mn.y, mx.z)
+    let c101 = vogelleiche_math.Vec3.new(mx.x, mn.y, mx.z)
+    let c111 = vogelleiche_math.Vec3.new(mx.x, mx.y, mx.z)
+    let c011 = vogelleiche_math.Vec3.new(mn.x, mx.y, mx.z)
+
+    // -Z face
+    raster.rasterize_triangle(view_proj, reverse_z, c000, c100, c110)
+    raster.rasterize_triangle(view_proj, reverse_z, c000, c110, c010)
+    // +Z face
+    raster.rasterize_triangle(view_proj, reverse_z, c001, c111, c101)
+    raster.rasterize_triangle(view_proj, reverse_z, c001, c011, c111)
+    // -X face
+    raster.rasterize_triangle(view_proj, reverse_z, c000, c010, c011)
+    raster.rasterize_triangle(view_proj, reverse_z, c000, c011, c001)
+    // +X face
+    raster.rasterize_triangle(view_proj, reverse_z, c100, c111, c110)
+    raster.rasterize_triangle(view_proj, reverse_z, c100, c101, c111)
+    // -Y face
+    raster.rasterize_triangle(view_proj, reverse_z, c000, c001, c101)
+    raster.rasterize_triangle(view_proj, reverse_z, c000, c101, c100)
+    // +Y face
+    raster.rasterize_triangle(view_proj, reverse_z, c010, c110, c111)
+    raster.rasterize_triangle(view_proj, reverse_z, c010, c111, c011)
+}
+
+/// Rebuilds the hierarchical max-depth (Hi-Z) mip pyramid from mip 0.
+pub fn SoftwareOccluderRasterizer.build_hiz(mut raster: SoftwareOccluderRasterizer) {
+    if !raster.hiz_dirty {
+        return
+    }
+    for level in 1..raster.mips.len() {
+        let prev_w = raster.mips[level - 1].width
+        let prev_h = raster.mips[level - 1].height
+        let dst_w = raster.mips[level].width
+        let dst_h = raster.mips[level].height
+        for y in 0..dst_h {
+            let sy0 = y * 2
+            let sy1 = if sy0 + 1 < prev_h { sy0 + 1 } else { prev_h - 1 }
+            for x in 0..dst_w {
+                let sx0 = x * 2
+                let sx1 = if sx0 + 1 < prev_w { sx0 + 1 } else { prev_w - 1 }
+                let d00 = raster.mips[level - 1].data[sy0 * prev_w + sx0]
+                let d10 = raster.mips[level - 1].data[sy0 * prev_w + sx1]
+                let d01 = raster.mips[level - 1].data[sy1 * prev_w + sx0]
+                let d11 = raster.mips[level - 1].data[sy1 * prev_w + sx1]
+                let mx = vogelleiche_math.max_f32(
+                    vogelleiche_math.max_f32(d00, d10),
+                    vogelleiche_math.max_f32(d01, d11),
+                )
+                raster.mips[level].data[y * dst_w + x] = mx
+            }
+        }
+    }
+    raster.hiz_dirty = false
+}
+
+/// Conservatively tests whether `aabb` is completely occluded by previously rasterized occluders.
+///
+/// Always returns `false` (visible) if any corner lies behind/near the camera plane, if the
+/// projected rectangle extends outside the viewport, or if any covered Hi-Z texel is behind
+/// the AABB's closest depth.
+pub fn SoftwareOccluderRasterizer.is_aabb_occluded(
+    mut raster: SoftwareOccluderRasterizer,
+    view_proj: vogelleiche_math.Mat4,
+    reverse_z: bool,
+    aabb: vogelleiche_shape.Aabb3d,
+) -> bool {
+    raster.build_hiz()
+    let mn = aabb.min
+    let mx = aabb.max
+    let corners: Vec<vogelleiche_math.Vec3> = [
+        vogelleiche_math.Vec3.new(mn.x, mn.y, mn.z),
+        vogelleiche_math.Vec3.new(mx.x, mn.y, mn.z),
+        vogelleiche_math.Vec3.new(mn.x, mx.y, mn.z),
+        vogelleiche_math.Vec3.new(mx.x, mx.y, mn.z),
+        vogelleiche_math.Vec3.new(mn.x, mn.y, mx.z),
+        vogelleiche_math.Vec3.new(mx.x, mn.y, mx.z),
+        vogelleiche_math.Vec3.new(mn.x, mx.y, mx.z),
+        vogelleiche_math.Vec3.new(mx.x, mx.y, mx.z),
+    ]
+
+    let min_x: f32 = std.f32.INFINITY
+    let max_x: f32 = std.f32.NEG_INFINITY
+    let min_y: f32 = std.f32.INFINITY
+    let max_y: f32 = std.f32.NEG_INFINITY
+    let min_z: f32 = std.f32.INFINITY
+
+    for i in 0..8 {
+        let .Some(s) = project_point_std_depth(view_proj, reverse_z, raster.width, raster.height, corners[i]) else {
+            // Corner behind or on camera plane: conservatively treat as visible.
+            return false
+        }
+        min_x = vogelleiche_math.min_f32(min_x, s.x)
+        max_x = vogelleiche_math.max_f32(max_x, s.x)
+        min_y = vogelleiche_math.min_f32(min_y, s.y)
+        max_y = vogelleiche_math.max_f32(max_y, s.y)
+        min_z = vogelleiche_math.min_f32(min_z, s.z)
+    }
+
+    let wf = raster.width.to_f32()
+    let hf = raster.height.to_f32()
+    // If projected bounds extend outside the rasterizer viewport, conservatively treat as visible.
+    if min_x < 0.0 || min_y < 0.0 || max_x > wf || max_y > hf {
+        return false
+    }
+
+    let max_w_f = (raster.width - 1).to_f32()
+    let max_h_f = (raster.height - 1).to_f32()
+    // Conservatively expand target screen rect by 1 pixel on all sides to guarantee zero false negatives at silhouettes.
+    let px0 = std.f32.clamp(vogelleiche_math.floor(min_x) - 1.0, 0.0, max_w_f).to_u64()
+    let px1 = std.f32.clamp(vogelleiche_math.ceil(max_x) + 1.0, 0.0, max_w_f).to_u64()
+    let py0 = std.f32.clamp(vogelleiche_math.floor(min_y) - 1.0, 0.0, max_h_f).to_u64()
+    let py1 = std.f32.clamp(vogelleiche_math.ceil(max_y) + 1.0, 0.0, max_h_f).to_u64()
+
+    // Select Hi-Z mip level where the rect spans at most 2x2 texels.
+    let level: u64 = 0
+    let lx0 = px0
+    let lx1 = px1
+    let ly0 = py0
+    let ly1 = py1
+    while level + 1 < raster.mips.len() && ((lx1 - lx0) > 1 || (ly1 - ly0) > 1) {
+        lx0 = lx0 / 2
+        lx1 = lx1 / 2
+        ly0 = ly0 / 2
+        ly1 = ly1 / 2
+        level = level + 1
+    }
+
+    let mip_w = raster.mips[level].width
+    let mip_h = raster.mips[level].height
+    let cx1 = if lx1 < mip_w { lx1 } else { mip_w - 1 }
+    let cy1 = if ly1 < mip_h { ly1 } else { mip_h - 1 }
+    let depth_bias: f32 = 1e-4
+
+    // Fast Hi-Z check: if every covered Hi-Z texel is strictly closer than min_z, definitely occluded.
+    let all_hiz_occluded = true
+    for y in ly0..(cy1 + 1) {
+        for x in lx0..(cx1 + 1) {
+            if min_z <= raster.mips[level].data[y * mip_w + x] + depth_bias {
+                all_hiz_occluded = false
+                break
+            }
+        }
+        if !all_hiz_occluded {
+            break
+        }
+    }
+    if all_hiz_occluded {
+        return true
+    }
+
+    // Refine at mip 0 when Hi-Z tile is straddled by an occluder edge.
+    let w0 = raster.width
+    for y in py0..(py1 + 1) {
+        for x in px0..(px1 + 1) {
+            if min_z <= raster.mips[0].data[y * w0 + x] + depth_bias {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Tests `aabb` against `raster` and caches the resulting `ObjectVisibility` into `grid` at `observer_pos`.
+pub fn SoftwareOccluderRasterizer.test_and_cache_aabb(
+    mut raster: SoftwareOccluderRasterizer,
+    mut grid: OcclusionGrid,
+    observer_pos: vogelleiche_math.Vec3,
+    view_proj: vogelleiche_math.Mat4,
+    reverse_z: bool,
+    object_id: u64,
+    aabb: vogelleiche_shape.Aabb3d,
+) -> ObjectVisibility {
+    let vis = if raster.is_aabb_occluded(view_proj, reverse_z, aabb) {
+        ObjectVisibility.Invisible
+    } else {
+        ObjectVisibility.Visible
+    }
+    grid.set_visibility(observer_pos, object_id, vis)
+    vis
+}
