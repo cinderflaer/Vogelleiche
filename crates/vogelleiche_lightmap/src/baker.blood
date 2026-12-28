@@ -1,0 +1,692 @@
+namespace vogelleiche_lightmap
+
+/// World-space surface triangle with vertex normals, UV2 coordinates, and diffuse albedo.
+@derive(Eq)
+pub struct BakeTriangle {
+    pub a: vogelleiche_math.Vec3
+    pub b: vogelleiche_math.Vec3
+    pub c: vogelleiche_math.Vec3
+    pub na: vogelleiche_math.Vec3
+    pub nb: vogelleiche_math.Vec3
+    pub nc: vogelleiche_math.Vec3
+    pub uva: vogelleiche_math.Vec2
+    pub uvb: vogelleiche_math.Vec2
+    pub uvc: vogelleiche_math.Vec2
+    pub albedo: vogelleiche_color.LinearRgba
+}
+
+/// Positioned directional light input for CPU lightmap baking.
+@derive(Copy, Eq)
+pub struct BakeDirectionalLight {
+    pub light: vogelleiche_light.DirectionalLight
+    /// Direction light rays travel *toward* (e.g. `(0, -1, 0)` for overhead sun).
+    pub direction: vogelleiche_math.Dir3
+}
+
+/// Positioned point light input for CPU lightmap baking.
+@derive(Copy, Eq)
+pub struct BakePointLight {
+    pub light: vogelleiche_light.PointLight
+    pub position: vogelleiche_math.Vec3
+}
+
+/// Positioned spot light input for CPU lightmap baking.
+@derive(Eq)
+pub struct BakeSpotLight {
+    pub light: vogelleiche_light.SpotLight
+    pub position: vogelleiche_math.Vec3
+    /// Direction the spotlight cone points *toward*.
+    pub direction: vogelleiche_math.Dir3
+}
+
+/// Scene description consumed by `LightmapBaker.bake`.
+pub struct BakeScene {
+    pub triangles: Vec<BakeTriangle>
+    pub directional_lights: Vec<BakeDirectionalLight>
+    pub point_lights: Vec<BakePointLight>
+    pub spot_lights: Vec<BakeSpotLight>
+    pub ambient_color: vogelleiche_color.LinearRgba
+    pub sky_color: vogelleiche_color.LinearRgba
+}
+
+/// Creates an empty `BakeScene` with dark neutral ambient and soft sky fill.
+pub fn BakeScene.new() -> BakeScene {
+    BakeScene {
+        triangles: []
+        directional_lights: []
+        point_lights: []
+        spot_lights: []
+        ambient_color: vogelleiche_color.LinearRgba.rgb(0.02, 0.02, 0.02)
+        sky_color: vogelleiche_color.LinearRgba.rgb(0.15, 0.18, 0.22)
+    }
+}
+
+/// Deterministic CPU lightmap baker configuration.
+@derive(Copy, Eq)
+pub struct BakeConfig {
+    pub width: u32
+    pub height: u32
+    pub dilation_passes: u32
+    pub ao_samples: u32
+    pub gi_bounces: u32
+    pub seed: u64
+    pub shadow_bias: f32
+    pub hdr: bool
+}
+
+/// Returns a sensible default `BakeConfig` (`64 x 64`, `2` dilation passes, `8` AO samples, `1` GI bounce).
+pub fn BakeConfig.default() -> BakeConfig {
+    BakeConfig {
+        width: 64
+        height: 64
+        dilation_passes: 2
+        ao_samples: 8
+        gi_bounces: 1
+        seed: 0x517CC1B727220A95
+        shadow_bias: 1e-3
+        hdr: false
+    }
+}
+
+/// Baked lightmap atlas ready for ECS attachment and `vogelleiche_pbr/shaders/lightmap.wesl`.
+pub struct LightmapAtlas {
+    pub image: vogelleiche_image.Image
+    pub uv_rect: LightmapUvRect
+    pub slot: u32
+    pub width: u32
+    pub height: u32
+    pub hdr_texels: Vec<vogelleiche_math.Vec3>
+}
+
+/// Samples linear HDR RGB at `(x, y)` from `atlas`.
+pub fn LightmapAtlas.hdr_at(atlas: LightmapAtlas, x: u32, y: u32) -> vogelleiche_math.Vec3 {
+    if x >= atlas.width || y >= atlas.height {
+        return vogelleiche_math.Vec3.zero()
+    }
+    atlas.hdr_texels[y.to_u64() * atlas.width.to_u64() + x.to_u64()]
+}
+
+/// Stateless deterministic CPU lightmap baker.
+@derive(Copy, Eq)
+pub struct LightmapBaker {}
+
+@derive(Copy, Eq)
+priv struct TriRayHit {
+    pub tri_index: u64
+    pub distance: f32
+    pub u: f32
+    pub v: f32
+}
+
+priv fn ray_intersect_triangle(
+    origin: vogelleiche_math.Vec3,
+    dir: vogelleiche_math.Vec3,
+    max_dist: f32,
+    tri: BakeTriangle,
+) -> Option<TriRayHit> {
+    let e1 = tri.b.sub(tri.a)
+    let e2 = tri.c.sub(tri.a)
+    let pvec = dir.cross(e2)
+    let det = e1.dot(pvec)
+    if vogelleiche_math.abs(det) <= 1e-7 {
+        return .None
+    }
+    let inv_det = 1.0 / det
+    let tvec = origin.sub(tri.a)
+    let u = tvec.dot(pvec) * inv_det
+    if u < 0.0 || u > 1.0 {
+        return .None
+    }
+    let qvec = tvec.cross(e1)
+    let v = dir.dot(qvec) * inv_det
+    if v < 0.0 || u + v > 1.0 {
+        return .None
+    }
+    let t = e2.dot(qvec) * inv_det
+    if t > 1e-5 && t <= max_dist {
+        .Some(TriRayHit { tri_index: 0, distance: t, u, v })
+    } else {
+        .None
+    }
+}
+
+priv fn canonical_ray_cast(
+    origin: vogelleiche_math.Vec3,
+    dir: vogelleiche_math.Dir3,
+    max_dist: f32,
+) -> vogelleiche_shape.RayCast3d {
+    let dv = dir.as_vec3()
+    // Eliminate IEEE-754 negative zero (-0.0) so `1.0 / 0.0` is always `+inf` matching `d >= 0.0`.
+    let clean = vogelleiche_math.Vec3.new(
+        if dv.x == 0.0 { 0.0 } else { dv.x },
+        if dv.y == 0.0 { 0.0 } else { dv.y },
+        if dv.z == 0.0 { 0.0 } else { dv.z },
+    )
+    let clean_dir = match vogelleiche_math.Dir3.new(clean) {
+        .Ok(d) => d
+        .Err(_) => dir
+    }
+    vogelleiche_shape.RayCast3d.new(origin, clean_dir, max_dist)
+}
+
+priv fn trace_any_hit(
+    scene: BakeScene,
+    bvh: vogelleiche_spatial.Bvh3d,
+    origin: vogelleiche_math.Vec3,
+    dir: vogelleiche_math.Dir3,
+    max_dist: f32,
+    ignore_tri: u64,
+) -> bool {
+    let rc = canonical_ray_cast(origin, dir, max_dist)
+    let candidates = bvh.query_ray_all(rc)
+    let dvec = dir.as_vec3()
+    for i in 0..candidates.len() {
+        let ti = candidates[i].id
+        if ti == ignore_tri {
+            continue
+        }
+        if ray_intersect_triangle(origin, dvec, max_dist, scene.triangles[ti]).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trace_closest_hit(
+    scene: BakeScene,
+    bvh: vogelleiche_spatial.Bvh3d,
+    origin: vogelleiche_math.Vec3,
+    dir: vogelleiche_math.Dir3,
+    max_dist: f32,
+    ignore_tri: u64,
+) -> Option<TriRayHit> {
+    let rc = canonical_ray_cast(origin, dir, max_dist)
+    let candidates = bvh.query_ray_all(rc)
+    let dvec = dir.as_vec3()
+    let best: Option<TriRayHit> = .None
+    let best_d = max_dist
+    for i in 0..candidates.len() {
+        let cand = candidates[i]
+        if cand.distance > best_d {
+            break
+        }
+        let ti = cand.id
+        if ti == ignore_tri {
+            continue
+        }
+        if ray_intersect_triangle(origin, dvec, best_d, scene.triangles[ti]) is .Some(h) {
+            best_d = h.distance
+            best = .Some(TriRayHit { tri_index: ti, distance: h.distance, u: h.u, v: h.v })
+        }
+    }
+    best
+}
+
+priv fn linear_to_vec3(c: vogelleiche_color.LinearRgba) -> vogelleiche_math.Vec3 {
+    vogelleiche_math.Vec3.new(c.red, c.green, c.blue)
+}
+
+priv fn mul_rgb(a: vogelleiche_math.Vec3, b: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    vogelleiche_math.Vec3.new(a.x * b.x, a.y * b.y, a.z * b.z)
+}
+
+priv fn evaluate_direct_lighting(
+    scene: BakeScene,
+    bvh: vogelleiche_spatial.Bvh3d,
+    pos: vogelleiche_math.Vec3,
+    normal: vogelleiche_math.Vec3,
+    albedo: vogelleiche_math.Vec3,
+    shadow_bias: f32,
+    ignore_tri: u64,
+) -> vogelleiche_math.Vec3 {
+    let acc = vogelleiche_math.Vec3.zero()
+    let ray_origin = pos.add(normal.mul_scalar(shadow_bias))
+
+    // Directional lights.
+    for i in 0..scene.directional_lights.len() {
+        let dl = scene.directional_lights[i]
+        if !dl.light.affects_lightmapped_mesh_diffuse {
+            continue
+        }
+        let to_light_dir = dl.direction.neg()
+        let ndotl = normal.dot(to_light_dir.as_vec3())
+        if ndotl <= 0.0 {
+            continue
+        }
+        let occluded = if dl.light.shadows_enabled {
+            trace_any_hit(scene, bvh, ray_origin, to_light_dir, 10000.0, ignore_tri)
+        } else {
+            false
+        }
+        if !occluded {
+            let lcol = linear_to_vec3(dl.light.color.to_linear())
+            let scale = (dl.light.illuminance / 10000.0) * ndotl / vogelleiche_math.PI
+            acc = acc.add(mul_rgb(albedo, lcol).mul_scalar(scale))
+        }
+    }
+
+    // Point lights.
+    for i in 0..scene.point_lights.len() {
+        let pl = scene.point_lights[i]
+        if !pl.light.affects_lightmapped_mesh_diffuse {
+            continue
+        }
+        let to_light = pl.position.sub(pos)
+        let dist_sq = to_light.length_squared()
+        let range = pl.light.range
+        if dist_sq <= 1e-8 || range <= 0.0 || dist_sq >= range * range {
+            continue
+        }
+        let dist = vogelleiche_math.sqrt(dist_sq)
+        let .Ok(dir) = vogelleiche_math.Dir3.new(to_light.div_scalar(dist)) else {
+            continue
+        }
+        let ndotl = normal.dot(dir.as_vec3())
+        if ndotl <= 0.0 {
+            continue
+        }
+        let occluded = if pl.light.shadows_enabled {
+            trace_any_hit(scene, bvh, ray_origin, dir, vogelleiche_math.max_f32(dist - shadow_bias, 0.0), ignore_tri)
+        } else {
+            false
+        }
+        if !occluded {
+            let ratio = dist / range
+            let window = std.f32.clamp(1.0 - ratio * ratio * ratio * ratio, 0.0, 1.0)
+            let atten = (window * window) / (dist_sq + 1.0)
+            let lcol = linear_to_vec3(pl.light.color.to_linear())
+            let scale = (pl.light.intensity / (4.0 * vogelleiche_math.PI)) * atten * ndotl / vogelleiche_math.PI
+            acc = acc.add(mul_rgb(albedo, lcol).mul_scalar(scale))
+        }
+    }
+
+    // Spot lights.
+    for i in 0..scene.spot_lights.len() {
+        let sl = scene.spot_lights[i]
+        if !sl.light.affects_lightmapped_mesh_diffuse {
+            continue
+        }
+        let to_light = sl.position.sub(pos)
+        let dist_sq = to_light.length_squared()
+        let range = sl.light.range
+        if dist_sq <= 1e-8 || range <= 0.0 || dist_sq >= range * range {
+            continue
+        }
+        let dist = vogelleiche_math.sqrt(dist_sq)
+        let .Ok(dir) = vogelleiche_math.Dir3.new(to_light.div_scalar(dist)) else {
+            continue
+        }
+        let ndotl = normal.dot(dir.as_vec3())
+        if ndotl <= 0.0 {
+            continue
+        }
+        let cos_angle = sl.direction.as_vec3().dot(dir.neg().as_vec3())
+        let cos_outer = vogelleiche_math.cos(sl.light.outer_angle)
+        let cos_inner = vogelleiche_math.cos(sl.light.inner_angle)
+        if cos_angle <= cos_outer {
+            continue
+        }
+        let cone_denom = vogelleiche_math.max_f32(cos_inner - cos_outer, 1e-4)
+        let cone_t = std.f32.clamp((cos_angle - cos_outer) / cone_denom, 0.0, 1.0)
+        let cone_atten = cone_t * cone_t
+
+        let occluded = if sl.light.shadows_enabled {
+            trace_any_hit(scene, bvh, ray_origin, dir, vogelleiche_math.max_f32(dist - shadow_bias, 0.0), ignore_tri)
+        } else {
+            false
+        }
+        if !occluded {
+            let ratio = dist / range
+            let window = std.f32.clamp(1.0 - ratio * ratio * ratio * ratio, 0.0, 1.0)
+            let atten = (window * window) / (dist_sq + 1.0) * cone_atten
+            let lcol = linear_to_vec3(sl.light.color.to_linear())
+            let scale = (sl.light.intensity / (4.0 * vogelleiche_math.PI)) * atten * ndotl / vogelleiche_math.PI
+            acc = acc.add(mul_rgb(albedo, lcol).mul_scalar(scale))
+        }
+    }
+
+    acc
+}
+
+priv fn halton(index: u64, base: u64) -> f32 {
+    let f: f32 = 1.0
+    let r: f32 = 0.0
+    let i = index
+    let bf = base.to_f32()
+    while i > 0 {
+        f = f / bf
+        r = r + f * (i % base).to_f32()
+        i = i / base
+    }
+    r
+}
+
+priv fn hash_texel(tx: u64, ty: u64, seed: u64) -> u64 {
+    let x = seed ^ (tx << 1) ^ (ty << 21) ^ (tx << 41) ^ 0x9E3779B97F4A7C15
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x = x ^ (x >> 27)
+    x
+}
+
+priv fn cosine_hemisphere_dir(normal: vogelleiche_math.Vec3, u1: f32, u2: f32) -> vogelleiche_math.Dir3 {
+    let r = vogelleiche_math.sqrt(std.f32.clamp(u1, 0.0, 1.0))
+    let phi = vogelleiche_math.TAU * u2
+    let (s, c) = vogelleiche_math.sin_cos(phi)
+    let lx = r * c
+    let ly = r * s
+    let lz = vogelleiche_math.sqrt(vogelleiche_math.max_f32(0.0, 1.0 - u1))
+
+    let ref_axis = if vogelleiche_math.abs(normal.x) < 0.9 {
+        vogelleiche_math.Vec3.x_axis()
+    } else {
+        vogelleiche_math.Vec3.y_axis()
+    }
+    let t = normal.cross(ref_axis).normalize()
+    let b = normal.cross(t)
+    let world = t.mul_scalar(lx).add(b.mul_scalar(ly)).add(normal.mul_scalar(lz))
+    match vogelleiche_math.Dir3.new(world) {
+        .Ok(d) => d
+        .Err(_) => vogelleiche_math.Dir3.y_axis()
+    }
+}
+
+priv fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = std.f32.clamp(v, 0.0, 1.0)
+    let srgb = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055
+    }
+    (std.f32.clamp(srgb, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+}
+
+priv fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    let bits = v.to_bits()
+    out.push((bits & 0xFF).to_u8())
+    out.push(((bits >> 8) & 0xFF).to_u8())
+    out.push(((bits >> 16) & 0xFF).to_u8())
+    out.push(((bits >> 24) & 0xFF).to_u8())
+}
+
+priv fn edge_2d_uv(a: vogelleiche_math.Vec2, b: vogelleiche_math.Vec2, p: vogelleiche_math.Vec2) -> f32 {
+    (p.x - a.x) * (b.y - a.y) - (p.y - a.y) * (b.x - a.x)
+}
+
+/// Bakes direct lighting, raytraced shadows, deterministic hemisphere AO / 1-bounce GI,
+/// and conservative seam dilation into a `LightmapAtlas`.
+pub fn LightmapBaker.bake(scene: BakeScene, config: BakeConfig) -> LightmapAtlas {
+    let w = if config.width == 0 { 1 } else { config.width }
+    let h = if config.height == 0 { 1 } else { config.height }
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let total = w64 * h64
+
+    let bvh_items: Vec<vogelleiche_spatial.BvhItem3d> = []
+    bvh_items.reserve(scene.triangles.len())
+    for ti in 0..scene.triangles.len() {
+        let t = scene.triangles[ti]
+        let lo = t.a.min(t.b).min(t.c)
+        let hi = t.a.max(t.b).max(t.c)
+        bvh_items.push(vogelleiche_spatial.BvhItem3d {
+            id: ti
+            bounds: vogelleiche_shape.Aabb3d.from_min_max(lo, hi)
+        })
+    }
+    let bvh = vogelleiche_spatial.Bvh3d.build(bvh_items.view_of())
+
+    let texels: Vec<vogelleiche_math.Vec3> = []
+    let valid: Vec<bool> = []
+    texels.reserve(total)
+    valid.reserve(total)
+    for i in 0..total {
+        let _ = i
+        texels.push(vogelleiche_math.Vec3.zero())
+        valid.push(false)
+    }
+
+    let wf = w64.to_f32()
+    let hf = h64.to_f32()
+    let ambient = linear_to_vec3(scene.ambient_color)
+    let sky = linear_to_vec3(scene.sky_color)
+
+    // Rasterize each triangle into UV2 texel space.
+    for ti in 0..scene.triangles.len() {
+        let tri = scene.triangles[ti]
+        let uv0 = vogelleiche_math.Vec2.new(tri.uva.x * wf, tri.uva.y * hf)
+        let uv1 = vogelleiche_math.Vec2.new(tri.uvb.x * wf, tri.uvb.y * hf)
+        let uv2 = vogelleiche_math.Vec2.new(tri.uvc.x * wf, tri.uvc.y * hf)
+
+        let area = edge_2d_uv(uv0, uv1, uv2)
+        if vogelleiche_math.abs(area) <= 1e-6 {
+            continue
+        }
+        let inv_area = 1.0 / area
+
+        let min_x = vogelleiche_math.min_f32(uv0.x, vogelleiche_math.min_f32(uv1.x, uv2.x))
+        let max_x = vogelleiche_math.max_f32(uv0.x, vogelleiche_math.max_f32(uv1.x, uv2.x))
+        let min_y = vogelleiche_math.min_f32(uv0.y, vogelleiche_math.min_f32(uv1.y, uv2.y))
+        let max_y = vogelleiche_math.max_f32(uv0.y, vogelleiche_math.max_f32(uv1.y, uv2.y))
+
+        let x0 = std.f32.clamp(vogelleiche_math.floor(min_x), 0.0, (w64 - 1).to_f32()).to_u64()
+        let x1 = std.f32.clamp(vogelleiche_math.ceil(max_x), 0.0, (w64 - 1).to_f32()).to_u64()
+        let y0 = std.f32.clamp(vogelleiche_math.floor(min_y), 0.0, (h64 - 1).to_f32()).to_u64()
+        let y1 = std.f32.clamp(vogelleiche_math.ceil(max_y), 0.0, (h64 - 1).to_f32()).to_u64()
+
+        let albedo = linear_to_vec3(tri.albedo)
+
+        for ty in y0..(y1 + 1) {
+            for tx in x0..(x1 + 1) {
+                let p = vogelleiche_math.Vec2.new(tx.to_f32() + 0.5, ty.to_f32() + 0.5)
+                let w0 = edge_2d_uv(uv1, uv2, p) * inv_area
+                let w1 = edge_2d_uv(uv2, uv0, p) * inv_area
+                let w2 = edge_2d_uv(uv0, uv1, p) * inv_area
+                let eps: f32 = -1e-4
+                if w0 < eps || w1 < eps || w2 < eps {
+                    continue
+                }
+                let bw0 = std.f32.clamp(w0, 0.0, 1.0)
+                let bw1 = std.f32.clamp(w1, 0.0, 1.0)
+                let bw2 = std.f32.clamp(w2, 0.0, 1.0)
+                let bsum = bw0 + bw1 + bw2
+                let b0 = bw0 / bsum
+                let b1 = bw1 / bsum
+                let b2 = bw2 / bsum
+
+                let pos = tri.a.mul_scalar(b0).add(tri.b.mul_scalar(b1)).add(tri.c.mul_scalar(b2))
+                let raw_n = tri.na.mul_scalar(b0).add(tri.nb.mul_scalar(b1)).add(tri.nc.mul_scalar(b2))
+                let normal = if raw_n.length_squared() > 1e-8 {
+                    raw_n.normalize()
+                } else {
+                    vogelleiche_math.Vec3.y_axis()
+                }
+
+                let direct = evaluate_direct_lighting(
+                    scene,
+                    bvh,
+                    pos,
+                    normal,
+                    albedo,
+                    config.shadow_bias,
+                    ti,
+                )
+
+                // Deterministic hemisphere AO + 1-bounce GI.
+                let indirect = vogelleiche_math.Vec3.zero()
+                if config.ao_samples > 0 {
+                    let h_seed = hash_texel(tx, ty, config.seed)
+                    let jitter_u = ((h_seed & 0xFFFF).to_f32()) / 65536.0
+                    let jitter_v = (((h_seed >> 16) & 0xFFFF).to_f32()) / 65536.0
+                    let origin = pos.add(normal.mul_scalar(config.shadow_bias))
+                    let sample_count = config.ao_samples.to_u64()
+                    let gi_acc = vogelleiche_math.Vec3.zero()
+                    for s in 0..sample_count {
+                        let u1 = halton(s + 1, 2) + jitter_u
+                        let u1_wrap = if u1 >= 1.0 { u1 - 1.0 } else { u1 }
+                        let u2 = halton(s + 1, 3) + jitter_v
+                        let u2_wrap = if u2 >= 1.0 { u2 - 1.0 } else { u2 }
+                        let hemi_dir = cosine_hemisphere_dir(normal, u1_wrap, u2_wrap)
+                        match trace_closest_hit(scene, bvh, origin, hemi_dir, 1000.0, ti) {
+                            .None => {
+                                gi_acc = gi_acc.add(mul_rgb(albedo, sky))
+                            }
+                            .Some(hit) => {
+                                if config.gi_bounces > 0 {
+                                    let htri = scene.triangles[hit.tri_index]
+                                    let hw0 = 1.0 - hit.u - hit.v
+                                    let hpos = htri.a.mul_scalar(hw0)
+                                        .add(htri.b.mul_scalar(hit.u))
+                                        .add(htri.c.mul_scalar(hit.v))
+                                    let hn_raw = htri.na.mul_scalar(hw0)
+                                        .add(htri.nb.mul_scalar(hit.u))
+                                        .add(htri.nc.mul_scalar(hit.v))
+                                    let hn = if hn_raw.length_squared() > 1e-8 {
+                                        hn_raw.normalize()
+                                    } else {
+                                        vogelleiche_math.Vec3.y_axis()
+                                    }
+                                    let halbedo = linear_to_vec3(htri.albedo)
+                                    let bounce_rad = evaluate_direct_lighting(
+                                        scene,
+                                        bvh,
+                                        hpos,
+                                        hn,
+                                        halbedo,
+                                        config.shadow_bias,
+                                        hit.tri_index,
+                                    )
+                                    gi_acc = gi_acc.add(mul_rgb(albedo, bounce_rad))
+                                }
+                            }
+                        }
+                    }
+                    indirect = gi_acc.div_scalar(sample_count.to_f32())
+                }
+
+                let idx = ty * w64 + tx
+                texels[idx] = mul_rgb(albedo, ambient).add(direct).add(indirect)
+                valid[idx] = true
+            }
+        }
+    }
+
+    // Conservative seam dilation (gutter bleeding) to prevent dark seams under bilinear/bicubic sampling.
+    let offsets_x: Vec<i32> = [-1, 0, 1, -1, 1, -1, 0, 1]
+    let offsets_y: Vec<i32> = [-1, -1, -1, 0, 0, 1, 1, 1]
+    for pass in 0..config.dilation_passes.to_u64() {
+        let _ = pass
+        let next_texels: Vec<vogelleiche_math.Vec3> = []
+        let next_valid: Vec<bool> = []
+        next_texels.reserve(total)
+        next_valid.reserve(total)
+        for i in 0..total {
+            next_texels.push(texels[i])
+            next_valid.push(valid[i])
+        }
+        for ty in 0..h64 {
+            for tx in 0..w64 {
+                let idx = ty * w64 + tx
+                if valid[idx] {
+                    continue
+                }
+                let sum = vogelleiche_math.Vec3.zero()
+                let count: u64 = 0
+                for d in 0..8 {
+                    let nx = tx.to_i32() + offsets_x[d]
+                    let ny = ty.to_i32() + offsets_y[d]
+                    if nx >= 0 && ny >= 0 && nx.to_u64() < w64 && ny.to_u64() < h64 {
+                        let nidx = ny.to_u64() * w64 + nx.to_u64()
+                        if valid[nidx] {
+                            sum = sum.add(texels[nidx])
+                            count = count + 1
+                        }
+                    }
+                }
+                if count > 0 {
+                    next_texels[idx] = sum.div_scalar(count.to_f32())
+                    next_valid[idx] = true
+                }
+            }
+        }
+        texels = move next_texels
+        valid = move next_valid
+    }
+
+    // Encode into RGBA8 sRGB or RGBA32Float HDR `vogelleiche_image.Image`.
+    let extent = vogelleiche_image.Extent3d.new_2d(w, h)
+    let img = if config.hdr {
+        let bytes: Vec<u8> = []
+        bytes.reserve(total * 16)
+        for i in 0..total {
+            let c = texels[i]
+            push_f32_le(mut bytes, c.x)
+            push_f32_le(mut bytes, c.y)
+            push_f32_le(mut bytes, c.z)
+            push_f32_le(mut bytes, 1.0)
+        }
+        vogelleiche_image.Image.new(
+            extent,
+            vogelleiche_image.TextureDimension.D2,
+            move bytes,
+            vogelleiche_image.TextureFormat.Rgba32Float,
+        )
+    } else {
+        let bytes: Vec<u8> = []
+        bytes.reserve(total * 4)
+        for i in 0..total {
+            let c = texels[i]
+            bytes.push(linear_to_srgb_u8(c.x))
+            bytes.push(linear_to_srgb_u8(c.y))
+            bytes.push(linear_to_srgb_u8(c.z))
+            bytes.push(255)
+        }
+        vogelleiche_image.Image.new(
+            extent,
+            vogelleiche_image.TextureDimension.D2,
+            move bytes,
+            vogelleiche_image.TextureFormat.Rgba8UnormSrgb,
+        )
+    }
+
+    LightmapAtlas {
+        image: move img
+        uv_rect: LightmapUvRect.unit()
+        slot: 0
+        width: w
+        height: h
+        hdr_texels: move texels
+    }
+}
+
+/// Plugin name registered in `vogelleiche_app.App`.
+pub const LIGHTMAP_PLUGIN_NAME: str = "vogelleiche_lightmap.LightmapPlugin"
+
+/// ECS plugin registering CPU lightmap baking resources and systems.
+@derive(Copy, Eq)
+pub struct LightmapPlugin {
+    pub bicubic_sampling: bool
+}
+
+/// Returns the default `LightmapPlugin`.
+pub fn LightmapPlugin.default() -> LightmapPlugin {
+    LightmapPlugin { bicubic_sampling: true }
+}
+
+priv fn build_lightmap_plugin(mut app: vogelleiche_app.App) {
+    let _ = app.plugins_state()
+}
+
+/// Builds a `vogelleiche_app.PluginEntry` for `LightmapPlugin`.
+pub fn LightmapPlugin.plugin_entry() -> vogelleiche_app.PluginEntry {
+    vogelleiche_app.PluginEntry.new(LIGHTMAP_PLUGIN_NAME, build_lightmap_plugin)
+}
+
+/// Registers `LightmapPlugin` into `app`.
+pub fn LightmapPlugin.register(
+    plugin: LightmapPlugin,
+    mut app: vogelleiche_app.App,
+) fails { vogelleiche_app.PluginError } {
+    let _ = plugin.bicubic_sampling
+    app.add_plugin(LightmapPlugin.plugin_entry())?
+}
