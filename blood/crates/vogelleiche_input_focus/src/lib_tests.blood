@@ -1,0 +1,238 @@
+namespace vogelleiche_input_focus
+
+test "input focus state transitions visible flag and bubbling stop propagation" {
+    let world = vogelleiche_ecs.world.World.new()
+    let h = vogelleiche_ecs.hierarchy.register_hierarchy(mut world)
+
+    let root = world.spawn_empty()
+    let panel = world.spawn_empty()
+    let button = world.spawn_empty()
+    vogelleiche_ecs.hierarchy.set_parent(mut world, h, panel, root) catch { _ => assert(false) }
+    vogelleiche_ecs.hierarchy.set_parent(mut world, h, button, panel) catch { _ => assert(false) }
+
+    let focus = InputFocus.new()
+    assert(!focus.has_focus())
+    assert(focus.get() == .None)
+    assert(!focus.is_focused(button))
+
+    focus.set(button)
+    assert(focus.has_focus())
+    assert(focus.get() == .Some(button))
+    assert(focus.is_focused(button))
+
+    let changes1 = focus.drain_changes()
+    assert(changes1.len() == 1)
+    assert(changes1[0] == .Gained(button, .Programmatic))
+
+    focus.set_with_cause(panel, .Pointer)
+    let changes2 = focus.drain_changes()
+    assert(changes2.len() == 2)
+    assert(changes2[0] == .Lost(button))
+    assert(changes2[1] == .Gained(panel, .Pointer))
+
+    focus.clear()
+    assert(!focus.has_focus())
+    let changes3 = focus.drain_changes()
+    assert(changes3.len() == 1)
+    assert(changes3[0] == .Lost(panel))
+
+    let vis = InputFocusVisible.default()
+    assert(!vis.is_visible())
+    vis.show()
+    assert(vis.is_visible())
+    vis.hide()
+    assert(!vis.is_visible())
+
+    // FocusedInput bubbling path and stop_propagation
+    let ev: FocusedInput<u32> = FocusedInput.with_window(42, button, root)
+    let path = ev.bubble_path(world, h)
+    assert(path.len() == 3)
+    assert(path[0] == button)
+    assert(path[1] == panel)
+    assert(path[2] == root)
+
+    let visited_ents: Vec<vogelleiche_ecs.entity.Entity> = []
+    let count = ev.dispatch_bubble(path.view_of()) { ent, mut cur_ev =>
+        visited_ents.push(ent)
+        if ent == panel {
+            cur_ev.stop_propagation()
+        }
+    }
+    assert(count == 2)
+    assert(ev.is_propagation_stopped())
+    assert(visited_ents.len() == 2)
+    assert(visited_ents[0] == button)
+    assert(visited_ents[1] == panel)
+}
+
+test "tab navigation ordering wrapping and modal group isolation" {
+    let nav = TabNavigation.new()
+    let g_late = vogelleiche_ecs.entity.Entity.from_raw(100)
+    let g_early = vogelleiche_ecs.entity.Entity.from_raw(101)
+    let g_modal = vogelleiche_ecs.entity.Entity.from_raw(102)
+
+    nav.add_group(g_late, TabGroup.new(10))
+    nav.add_group(g_early, TabGroup.new(1))
+    nav.add_group(g_modal, TabGroup.modal())
+
+    let e_a = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let e_b = vogelleiche_ecs.entity.Entity.from_raw(2)
+    let e_c = vogelleiche_ecs.entity.Entity.from_raw(3)
+    let e_skip_neg = vogelleiche_ecs.entity.Entity.from_raw(4)
+    let e_skip_hidden = vogelleiche_ecs.entity.Entity.from_raw(5)
+    let e_late = vogelleiche_ecs.entity.Entity.from_raw(6)
+    let m_1 = vogelleiche_ecs.entity.Entity.from_raw(20)
+    let m_2 = vogelleiche_ecs.entity.Entity.from_raw(21)
+
+    // In g_early: e_c has TabIndex(0), e_b and e_a both have TabIndex(1) -> sorted by (tab_index, entity) => e_c, e_a, e_b
+    nav.add_entity(e_b, g_early, TabIndex.new(1))
+    nav.add_entity(e_a, g_early, TabIndex.new(1))
+    nav.add_entity(e_c, g_early, TabIndex.new(0))
+    nav.add_entity(e_skip_neg, g_early, TabIndex.new(-1))
+    nav.add_entity_with_visibility(e_skip_hidden, g_early, TabIndex.new(0), false)
+
+    // In g_late (order 10 > 1): comes after g_early
+    nav.add_entity(e_late, g_late, TabIndex.new(0))
+
+    // In g_modal: excluded from non-modal cycle, isolated when focused inside
+    nav.add_entity(m_2, g_modal, TabIndex.new(2))
+    nav.add_entity(m_1, g_modal, TabIndex.new(1))
+
+    let focus = InputFocus.new()
+    // Non-modal order must be: [e_c, e_a, e_b, e_late]
+    let f0 = nav.navigate_and_focus(mut focus, .Next) catch { _ => { assert(false); e_a } }
+    assert(f0 == e_c)
+    let f1 = nav.navigate_and_focus(mut focus, .Next) catch { _ => { assert(false); e_a } }
+    assert(f1 == e_a)
+    let f2 = nav.navigate_and_focus(mut focus, .Next) catch { _ => { assert(false); e_a } }
+    assert(f2 == e_b)
+    let f3 = nav.navigate_and_focus(mut focus, .Next) catch { _ => { assert(false); e_a } }
+    assert(f3 == e_late)
+    // Wrap around from last -> first
+    let f4 = nav.navigate_and_focus(mut focus, .Next) catch { _ => { assert(false); e_a } }
+    assert(f4 == e_c)
+    // Wrap backwards from first -> last
+    let f5 = nav.navigate_and_focus(mut focus, .Previous) catch { _ => { assert(false); e_a } }
+    assert(f5 == e_late)
+    // First / Last direct jumps
+    let f_first = nav.navigate_and_focus(mut focus, .First) catch { _ => { assert(false); e_a } }
+    assert(f_first == e_c)
+    let f_last = nav.navigate_and_focus(mut focus, .Last) catch { _ => { assert(false); e_a } }
+    assert(f_last == e_late)
+
+    // Initialize into modal group: must stay strictly inside [m_1, m_2]
+    let m_init = nav.initialize(g_modal, .First) catch { _ => { assert(false); e_a } }
+    assert(m_init == m_1)
+    focus.set(m_init)
+    let m_next = nav.navigate_and_focus(mut focus, .Next) catch { _ => { assert(false); e_a } }
+    assert(m_next == m_2)
+    let m_wrap = nav.navigate_and_focus(mut focus, .Next) catch { _ => { assert(false); e_a } }
+    assert(m_wrap == m_1)
+    let m_prev = nav.navigate_and_focus(mut focus, .Previous) catch { _ => { assert(false); e_a } }
+    assert(m_prev == m_2)
+
+    // Keyboard helper check
+    assert(NavAction.from_key(.Tab, false) == .Some(.Next))
+    assert(NavAction.from_key(.Tab, true) == .Some(.Previous))
+    assert(NavAction.from_key(.Home, false) == .Some(.First))
+    assert(NavAction.from_key(.End, false) == .Some(.Last))
+}
+
+test "directional navigation map explicit edges loops and removal" {
+    let map = DirectionalNavigationMap.new()
+    let a = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let b = vogelleiche_ecs.entity.Entity.from_raw(2)
+    let c = vogelleiche_ecs.entity.Entity.from_raw(3)
+
+    map.add_looping_edges([a, b, c], .East)
+    assert(map.get_neighbor(a, .East) == .Some(b))
+    assert(map.get_neighbor(b, .East) == .Some(c))
+    assert(map.get_neighbor(c, .East) == .Some(a))
+    assert(map.get_neighbor(a, .West) == .Some(c))
+    assert(map.get_neighbor(b, .West) == .Some(a))
+    assert(map.get_neighbor(c, .West) == .Some(b))
+
+    // Removing b must remove b's entry AND clear incoming references from a and c.
+    map.remove(b)
+    assert(map.get_neighbor(b, .East) == .None)
+    assert(map.get_neighbor(a, .East) == .None)
+    assert(map.get_neighbor(c, .West) == .None)
+    assert(map.get_neighbor(c, .East) == .Some(a))
+}
+
+test "geometric auto navigation across all 8 octants alignment filter and manual fallback" {
+    let center = vogelleiche_ecs.entity.Entity.from_raw(10)
+    let n = vogelleiche_ecs.entity.Entity.from_raw(11)
+    let ne = vogelleiche_ecs.entity.Entity.from_raw(12)
+    let e = vogelleiche_ecs.entity.Entity.from_raw(13)
+    let se = vogelleiche_ecs.entity.Entity.from_raw(14)
+    let s = vogelleiche_ecs.entity.Entity.from_raw(15)
+    let sw = vogelleiche_ecs.entity.Entity.from_raw(16)
+    let w = vogelleiche_ecs.entity.Entity.from_raw(17)
+    let nw = vogelleiche_ecs.entity.Entity.from_raw(18)
+
+    let sz = vogelleiche_math.Vec2.new(40.0, 40.0)
+    // UI coordinates: +X is East, +Y is South, -Y is North
+    let origin_area = FocusableArea.new(center, vogelleiche_math.Vec2.new(200.0, 200.0), sz)
+    let areas: Vec<FocusableArea> = [
+        origin_area,
+        FocusableArea.new(n, vogelleiche_math.Vec2.new(200.0, 100.0), sz),
+        FocusableArea.new(ne, vogelleiche_math.Vec2.new(300.0, 100.0), sz),
+        FocusableArea.new(e, vogelleiche_math.Vec2.new(300.0, 200.0), sz),
+        FocusableArea.new(se, vogelleiche_math.Vec2.new(300.0, 300.0), sz),
+        FocusableArea.new(s, vogelleiche_math.Vec2.new(200.0, 300.0), sz),
+        FocusableArea.new(sw, vogelleiche_math.Vec2.new(100.0, 300.0), sz),
+        FocusableArea.new(w, vogelleiche_math.Vec2.new(100.0, 200.0), sz),
+        FocusableArea.new(nw, vogelleiche_math.Vec2.new(100.0, 100.0), sz),
+    ]
+
+    let cfg = AutoNavigationConfig.default()
+    assert(find_best_candidate(origin_area, .North, areas.view_of(), cfg) == .Some(n))
+    assert(find_best_candidate(origin_area, .NorthEast, areas.view_of(), cfg) == .Some(ne))
+    assert(find_best_candidate(origin_area, .East, areas.view_of(), cfg) == .Some(e))
+    assert(find_best_candidate(origin_area, .SouthEast, areas.view_of(), cfg) == .Some(se))
+    assert(find_best_candidate(origin_area, .South, areas.view_of(), cfg) == .Some(s))
+    assert(find_best_candidate(origin_area, .SouthWest, areas.view_of(), cfg) == .Some(sw))
+    assert(find_best_candidate(origin_area, .West, areas.view_of(), cfg) == .Some(w))
+    assert(find_best_candidate(origin_area, .NorthWest, areas.view_of(), cfg) == .Some(nw))
+
+    // Alignment cosine filter rejects off-axis candidates when only a diagonal candidate exists.
+    let off_axis = vogelleiche_ecs.entity.Entity.from_raw(50)
+    let sparse: Vec<FocusableArea> = [
+        origin_area,
+        // 45 degrees North-East (cos = 0.7071 wrt East)
+        FocusableArea.new(off_axis, vogelleiche_math.Vec2.new(300.0, 100.0), sz),
+    ]
+    let loose_cfg = AutoNavigationConfig.new(0.5, .None, true)
+    let strict_cfg = AutoNavigationConfig.new(0.9, .None, true)
+    assert(find_best_candidate(origin_area, .East, sparse.view_of(), loose_cfg) == .Some(off_axis))
+    assert(find_best_candidate(origin_area, .East, sparse.view_of(), strict_cfg) == .None)
+
+    // Max search distance filter rejects candidates beyond edge-to-edge distance (60px here).
+    let near_cfg = AutoNavigationConfig.new(0.0, .Some(50.0), true)
+    assert(find_best_candidate(origin_area, .East, areas.view_of(), near_cfg) == .None)
+    let ok_cfg = AutoNavigationConfig.new(0.0, .Some(65.0), true)
+    assert(find_best_candidate(origin_area, .East, areas.view_of(), ok_cfg) == .Some(e))
+
+    // DirectionalNavigation: explicit override wins over geometric, Blocked prevents fallback, Auto uses geometric.
+    let nav = DirectionalNavigation.new()
+    nav.map.add_edge(center, sw, .East)
+    nav.map.block_edge(center, .West)
+
+    let focus = InputFocus.from_entity(center)
+    let hit_override = nav.navigate_with_areas(mut focus, .East, areas.view_of()) catch {
+        _ => { assert(false); center }
+    }
+    assert(hit_override == sw)
+
+    // Reset to center: West is blocked -> error
+    focus.set(center)
+    let west_res = try nav.navigate_with_areas(mut focus, .West, areas.view_of())
+    assert(west_res.is_err())
+
+    // North is .Auto -> falls back to geometric search -> hits `n`
+    let hit_auto = nav.navigate_with_areas(mut focus, .North, areas.view_of()) catch {
+        _ => { assert(false); center }
+    }
+    assert(hit_auto == n)
+}

@@ -1,0 +1,411 @@
+namespace vogelleiche_extract
+
+/// Errors returned during extraction execution.
+@derive(Copy, Eq)
+pub enum ExtractError {
+    /// Underlying ECS `WorldError` encountered while copying components or resources.
+    World(vogelleiche_ecs.world.WorldError)
+}
+
+/// Rule for copying a component's serialized bytes from synced main-world entities
+/// to their mirrored render-world entities.
+pub struct ComponentExtractRule {
+    pub name: str
+    pub main_component_id: vogelleiche_ecs.component.ComponentId
+    pub render_component_id: vogelleiche_ecs.component.ComponentId
+    pub only_changed: bool
+    pub remove_if_missing: bool
+}
+
+/// Rule for copying a resource's serialized bytes from the main world to the render world.
+pub struct ResourceExtractRule {
+    pub name: str
+    pub main_resource_id: vogelleiche_ecs.component.ComponentId
+    pub render_resource_id: vogelleiche_ecs.component.ComponentId
+    pub only_changed: bool
+    pub remove_if_missing: bool
+}
+
+/// Extraction rule executed during `ExtractSchedule`.
+pub enum ExtractRule {
+    /// Copies component bytes for each synced entity.
+    Component(ComponentExtractRule)
+    /// Copies resource bytes from main world to render world.
+    Resource(ResourceExtractRule)
+    /// Runs a custom extraction callback with read access to main world, mutable render world, and sync state.
+    Custom(str, fn(vogelleiche_ecs.world.World, mut vogelleiche_ecs.world.World, WorldSyncState) -> ())
+}
+
+/// Creates a component-bytes extraction rule.
+pub fn ExtractRule.extract_component_bytes(
+    name: str,
+    main_component_id: vogelleiche_ecs.component.ComponentId,
+    render_component_id: vogelleiche_ecs.component.ComponentId,
+    only_changed: bool,
+) -> ExtractRule {
+    .Component(ComponentExtractRule {
+        name: name.clone()
+        main_component_id
+        render_component_id
+        only_changed
+        remove_if_missing: true
+    })
+}
+
+/// Options controlling component byte extraction behavior.
+@derive(Copy, Eq)
+pub struct ComponentExtractOptions {
+    pub only_changed: bool
+    pub remove_if_missing: bool
+}
+
+/// Creates a component-bytes extraction rule with explicit `ComponentExtractOptions`.
+pub fn ExtractRule.extract_component_bytes_with_options(
+    name: str,
+    main_component_id: vogelleiche_ecs.component.ComponentId,
+    render_component_id: vogelleiche_ecs.component.ComponentId,
+    options: ComponentExtractOptions,
+) -> ExtractRule {
+    .Component(ComponentExtractRule {
+        name: name.clone()
+        main_component_id
+        render_component_id
+        only_changed: options.only_changed
+        remove_if_missing: options.remove_if_missing
+    })
+}
+
+/// Creates a resource-bytes extraction rule.
+pub fn ExtractRule.extract_resource_bytes(
+    name: str,
+    main_resource_id: vogelleiche_ecs.component.ComponentId,
+    render_resource_id: vogelleiche_ecs.component.ComponentId,
+    only_changed: bool,
+) -> ExtractRule {
+    .Resource(ResourceExtractRule {
+        name: name.clone()
+        main_resource_id
+        render_resource_id
+        only_changed
+        remove_if_missing: true
+    })
+}
+
+/// Creates a custom extractor callback rule.
+pub fn ExtractRule.custom(
+    name: str,
+    callback: fn(vogelleiche_ecs.world.World, mut vogelleiche_ecs.world.World, WorldSyncState) -> (),
+) -> ExtractRule {
+    .Custom(name.clone(), callback)
+}
+
+/// Ordered collection of extraction rules executed at the frame boundary.
+pub struct ExtractSchedule {
+    pub label: vogelleiche_ecs.schedule.ScheduleLabel
+    priv rules: Vec<ExtractRule>
+}
+
+pub fn ExtractSchedule.new() -> ExtractSchedule {
+    ExtractSchedule {
+        label: vogelleiche_ecs.schedule.ScheduleLabel.new("ExtractSchedule")
+        rules: []
+    }
+}
+
+pub fn ExtractSchedule.with_label(name: str) -> ExtractSchedule {
+    ExtractSchedule {
+        label: vogelleiche_ecs.schedule.ScheduleLabel.new(name)
+        rules: []
+    }
+}
+
+pub fn ExtractSchedule.len(s: ExtractSchedule) -> u64 {
+    s.rules.len()
+}
+
+pub fn ExtractSchedule.is_empty(s: ExtractSchedule) -> bool {
+    s.rules.is_empty()
+}
+
+pub fn ExtractSchedule.clear(mut s: ExtractSchedule) {
+    s.rules.clear()
+}
+
+pub fn ExtractSchedule.add_rule(mut s: ExtractSchedule, move rule: ExtractRule) {
+    s.rules.push(move rule)
+}
+
+pub fn ExtractSchedule.extract_component_bytes(
+    mut s: ExtractSchedule,
+    name: str,
+    main_component_id: vogelleiche_ecs.component.ComponentId,
+    render_component_id: vogelleiche_ecs.component.ComponentId,
+    only_changed: bool,
+) {
+    s.rules.push(ExtractRule.extract_component_bytes(
+        name,
+        main_component_id,
+        render_component_id,
+        only_changed,
+    ))
+}
+
+pub fn ExtractSchedule.extract_resource_bytes(
+    mut s: ExtractSchedule,
+    name: str,
+    main_resource_id: vogelleiche_ecs.component.ComponentId,
+    render_resource_id: vogelleiche_ecs.component.ComponentId,
+    only_changed: bool,
+) {
+    s.rules.push(ExtractRule.extract_resource_bytes(
+        name,
+        main_resource_id,
+        render_resource_id,
+        only_changed,
+    ))
+}
+
+pub fn ExtractSchedule.add_custom(
+    mut s: ExtractSchedule,
+    name: str,
+    callback: fn(vogelleiche_ecs.world.World, mut vogelleiche_ecs.world.World, WorldSyncState) -> (),
+) {
+    s.rules.push(ExtractRule.custom(name, callback))
+}
+
+/// Counters reported by a single `ExtractPipeline.run_extract` frame boundary pass.
+@derive(Copy, Eq)
+pub struct ExtractStats {
+    pub entities_spawned: u64
+    pub entities_despawned: u64
+    pub components_extracted: u64
+    pub components_removed: u64
+    pub resources_extracted: u64
+    pub resources_removed: u64
+    pub custom_extractors_run: u64
+}
+
+/// End-to-end Main World -> Render World synchronization and extraction pipeline.
+pub struct ExtractPipeline {
+    pub sync_state: WorldSyncState
+    pub pending: PendingSyncEntity
+    pub schedule: ExtractSchedule
+    pub sync_marker_id: Option<vogelleiche_ecs.component.ComponentId>
+    pub temporary_marker_id: Option<vogelleiche_ecs.component.ComponentId>
+    pub last_extract_tick: vogelleiche_ecs.change_detection.Tick
+}
+
+pub fn ExtractPipeline.new() -> ExtractPipeline {
+    ExtractPipeline {
+        sync_state: WorldSyncState.new()
+        pending: PendingSyncEntity.new()
+        schedule: ExtractSchedule.new()
+        sync_marker_id: .None
+        temporary_marker_id: .None
+        last_extract_tick: vogelleiche_ecs.change_detection.Tick.new(0)
+    }
+}
+
+/// Registers `SyncToRenderWorld` in `main_world` and configures it as the pipeline's sync marker.
+pub fn ExtractPipeline.register_sync_marker(
+    mut p: ExtractPipeline,
+    mut main_world: vogelleiche_ecs.world.World,
+) -> vogelleiche_ecs.component.ComponentId {
+    let cid = main_world.register_component(SyncToRenderWorld.descriptor())
+    p.sync_marker_id = .Some(cid)
+    cid
+}
+
+/// Registers `TemporaryRenderEntity` in `render_world` and configures it for end-of-frame cleanup.
+pub fn ExtractPipeline.register_temporary_marker(
+    mut p: ExtractPipeline,
+    mut render_world: vogelleiche_ecs.world.World,
+) -> vogelleiche_ecs.component.ComponentId {
+    let cid = render_world.register_component(TemporaryRenderEntity.descriptor())
+    p.temporary_marker_id = .Some(cid)
+    cid
+}
+
+/// Sets an existing `ComponentId` as the main-world sync marker.
+pub fn ExtractPipeline.set_sync_marker(
+    mut p: ExtractPipeline,
+    cid: vogelleiche_ecs.component.ComponentId,
+) {
+    p.sync_marker_id = .Some(cid)
+}
+
+/// Sets an existing `ComponentId` as the render-world temporary entity marker.
+pub fn ExtractPipeline.set_temporary_marker(
+    mut p: ExtractPipeline,
+    cid: vogelleiche_ecs.component.ComponentId,
+) {
+    p.temporary_marker_id = .Some(cid)
+}
+
+/// Enqueues an `EntityRecord` for the next `sync_world_entities` pass.
+pub fn ExtractPipeline.enqueue(mut p: ExtractPipeline, record: EntityRecord) {
+    p.pending.push(record)
+}
+
+/// Adds an `ExtractRule` to the pipeline's `ExtractSchedule`.
+pub fn ExtractPipeline.add_rule(mut p: ExtractPipeline, move rule: ExtractRule) {
+    p.schedule.add_rule(move rule)
+}
+
+/// Registers a component-bytes extraction rule on this pipeline.
+pub fn ExtractPipeline.extract_component_bytes(
+    mut p: ExtractPipeline,
+    name: str,
+    main_component_id: vogelleiche_ecs.component.ComponentId,
+    render_component_id: vogelleiche_ecs.component.ComponentId,
+    only_changed: bool,
+) {
+    p.schedule.extract_component_bytes(name, main_component_id, render_component_id, only_changed)
+}
+
+/// Registers a resource-bytes extraction rule on this pipeline.
+pub fn ExtractPipeline.extract_resource_bytes(
+    mut p: ExtractPipeline,
+    name: str,
+    main_resource_id: vogelleiche_ecs.component.ComponentId,
+    render_resource_id: vogelleiche_ecs.component.ComponentId,
+    only_changed: bool,
+) {
+    p.schedule.extract_resource_bytes(name, main_resource_id, render_resource_id, only_changed)
+}
+
+/// Registers a custom extractor callback on this pipeline.
+pub fn ExtractPipeline.add_custom_extractor(
+    mut p: ExtractPipeline,
+    name: str,
+    callback: fn(vogelleiche_ecs.world.World, mut vogelleiche_ecs.world.World, WorldSyncState) -> (),
+) {
+    p.schedule.add_custom(name, callback)
+}
+
+/// Synchronizes main-world and render-world entities by applying pending lifecycle records
+/// and reconciling all live synced entities (including generation reuse and despawns).
+pub fn ExtractPipeline.sync_world_entities(
+    mut p: ExtractPipeline,
+    main_world: vogelleiche_ecs.world.World,
+    mut render_world: vogelleiche_ecs.world.World,
+) -> SyncCounts {
+    let pending_counts = p.sync_state.apply_pending(main_world, mut render_world, mut p.pending)
+    let reconcile_counts = p.sync_state.reconcile_world(main_world, mut render_world, p.sync_marker_id)
+    SyncCounts {
+        spawned: pending_counts.spawned + reconcile_counts.spawned
+        despawned: pending_counts.despawned + reconcile_counts.despawned
+    }
+}
+
+/// Runs one complete frame-boundary extraction pass:
+/// 1. Synchronizes main-world entities into `render_world`.
+/// 2. Executes all component, resource, and custom extraction rules in schedule order.
+/// 3. Advances `last_extract_tick` to `main_world.change_tick()`.
+pub fn ExtractPipeline.run_extract(
+    mut p: ExtractPipeline,
+    main_world: vogelleiche_ecs.world.World,
+    mut render_world: vogelleiche_ecs.world.World,
+) -> ExtractStats fails { ExtractError } {
+    let sync_counts = p.sync_world_entities(main_world, mut render_world)
+    let this_tick = main_world.change_tick()
+    let last_tick = p.last_extract_tick
+
+    let components_extracted: u64 = 0
+    let components_removed: u64 = 0
+    let resources_extracted: u64 = 0
+    let resources_removed: u64 = 0
+    let custom_extractors_run: u64 = 0
+
+    let synced_mains = p.sync_state.synced_main_entities()
+
+    for r_idx in 0..p.schedule.rules.len() {
+        match p.schedule.rules[r_idx] {
+            .Component(rule) => {
+                for e_idx in 0..synced_mains.len() {
+                    let main_ent = synced_mains[e_idx].id()
+                    let render_ent = match p.sync_state.get_render_entity(main_ent) {
+                        .Some(rk) => rk.id()
+                        .None => continue
+                    }
+                    if !main_world.has_component(main_ent, rule.main_component_id) {
+                        if rule.remove_if_missing && render_world.has_component(render_ent, rule.render_component_id) {
+                            let _ = render_world.remove_component(render_ent, rule.render_component_id) catch { e => fail .World(e) }
+                            components_removed += 1
+                        }
+                        continue
+                    }
+
+                    let should_copy = if !rule.only_changed {
+                        true
+                    } else if !render_world.has_component(render_ent, rule.render_component_id) {
+                        true
+                    } else {
+                        match main_world.get_component_ticks(main_ent, rule.main_component_id) {
+                            .Some(ticks) => ticks.is_changed(last_tick, this_tick)
+                            .None => true
+                        }
+                    }
+
+                    if should_copy {
+                        if main_world.get_component(main_ent, rule.main_component_id) is .Some(bytes) {
+                            render_world.insert_component(render_ent, rule.render_component_id, bytes.view_of()) catch { e => fail .World(e) }
+                            components_extracted += 1
+                        }
+                    }
+                }
+            }
+            .Resource(rule) => {
+                if !main_world.contains_resource(rule.main_resource_id) {
+                    if rule.remove_if_missing && render_world.contains_resource(rule.render_resource_id) {
+                        let _ = render_world.remove_resource(rule.render_resource_id)
+                        resources_removed += 1
+                    }
+                    continue
+                }
+
+                let should_copy = if !rule.only_changed {
+                    true
+                } else if !render_world.contains_resource(rule.render_resource_id) {
+                    true
+                } else {
+                    match main_world.get_resource_ticks(rule.main_resource_id) {
+                        .Some(ticks) => ticks.is_changed(last_tick, this_tick)
+                        .None => true
+                    }
+                }
+
+                if should_copy {
+                    if main_world.get_resource(rule.main_resource_id) is .Some(bytes) {
+                        render_world.insert_resource(rule.render_resource_id, bytes.view_of()) catch { e => fail .World(e) }
+                        resources_extracted += 1
+                    }
+                }
+            }
+            .Custom(_, callback) => {
+                callback(main_world, mut render_world, p.sync_state)
+                custom_extractors_run += 1
+            }
+        }
+    }
+
+    p.last_extract_tick = this_tick
+
+    ExtractStats {
+        entities_spawned: sync_counts.spawned
+        entities_despawned: sync_counts.despawned
+        components_extracted
+        components_removed
+        resources_extracted
+        resources_removed
+        custom_extractors_run
+    }
+}
+
+/// Despawns all temporary render entities at the end of a render frame.
+pub fn ExtractPipeline.despawn_temporary_entities(
+    mut p: ExtractPipeline,
+    mut render_world: vogelleiche_ecs.world.World,
+) -> u64 {
+    p.sync_state.despawn_temporary_entities(mut render_world, p.temporary_marker_id)
+}
