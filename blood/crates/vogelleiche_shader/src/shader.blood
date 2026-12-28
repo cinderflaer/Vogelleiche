@@ -1,0 +1,298 @@
+namespace vogelleiche_shader
+
+/// Programmable pipeline stage for GLSL shaders.
+@derive(Copy, Eq, Hash)
+pub enum ShaderStage {
+    Vertex
+    Fragment
+    Compute
+}
+
+/// Raw shader source code representation.
+@derive(Eq)
+pub enum ShaderSource {
+    Wgsl(str)
+    Wesl(str)
+    Glsl { code: str, stage: ShaderStage }
+    SpirV(Vec<u8>)
+}
+
+/// Returns the text source code if `s` is WGSL, WESL, or GLSL, or `.None` for SPIR-V.
+pub fn ShaderSource.as_str(s: ShaderSource) -> Option<str> {
+    match s {
+        .Wgsl(code) => .Some(code.clone())
+        .Wesl(code) => .Some(code.clone())
+        .Glsl { code, stage: _ } => .Some(code.clone())
+        .SpirV(_) => .None
+    }
+}
+
+/// Returns `true` if `s` is a binary SPIR-V shader.
+pub fn ShaderSource.is_spirv(s: ShaderSource) -> bool {
+    s is .SpirV(_)
+}
+
+/// Compile-time shader definition passed to the preprocessor.
+@derive(Eq, Hash)
+pub enum ShaderDefVal {
+    Bool(str, bool)
+    Int(str, i32)
+    UInt(str, u32)
+}
+
+/// Returns the identifier name of `def`.
+pub fn ShaderDefVal.name(def: ShaderDefVal) -> str {
+    match def {
+        .Bool(k, _) => k.clone()
+        .Int(k, _) => k.clone()
+        .UInt(k, _) => k.clone()
+    }
+}
+
+/// Returns the string representation of `def`'s value.
+pub fn ShaderDefVal.value_as_string(def: ShaderDefVal) -> str {
+    match def {
+        .Bool(_, v) => if v { "true" } else { "false" }
+        .Int(_, v) => "$v"
+        .UInt(_, v) => "$v"
+    }
+}
+
+/// Returns `true` if `def` evaluates to truthy in `#if` / `#ifdef` expressions.
+pub fn ShaderDefVal.is_truthy(def: ShaderDefVal) -> bool {
+    match def {
+        .Bool(_, v) => v
+        .Int(_, v) => v != 0
+        .UInt(_, v) => v != 0
+    }
+}
+
+/// Returns the integer value of `def` for numeric `#if` comparisons.
+pub fn ShaderDefVal.as_i64(def: ShaderDefVal) -> i64 {
+    match def {
+        .Bool(_, v) => if v { 1 } else { 0 }
+        .Int(_, v) => v.to_i64()
+        .UInt(_, v) => v.to_i64()
+    }
+}
+
+/// Returns a deep copy of `def`.
+pub fn ShaderDefVal.clone_def(def: ShaderDefVal) -> ShaderDefVal {
+    match def {
+        .Bool(k, v) => .Bool(k.clone(), v)
+        .Int(k, v) => .Int(k.clone(), v)
+        .UInt(k, v) => .UInt(k.clone(), v)
+    }
+}
+
+/// Identifies a shader module either by asset path or by custom `#define_import_path` name.
+@derive(Eq, Hash)
+pub enum ShaderImport {
+    AssetPath(str)
+    Custom(str)
+}
+
+/// Returns the canonical lookup string for `imp`.
+pub fn ShaderImport.module_name(imp: ShaderImport) -> str {
+    match imp {
+        .AssetPath(p) => p.clone()
+        .Custom(c) => c.clone()
+    }
+}
+
+/// Returns a deep copy of `imp`.
+pub fn ShaderImport.clone_import(imp: ShaderImport) -> ShaderImport {
+    match imp {
+        .AssetPath(p) => .AssetPath(p.clone())
+        .Custom(c) => .Custom(c.clone())
+    }
+}
+
+/// Controls whether runtime bounds/soundness validation is enabled for a shader.
+@derive(Copy, Eq, Hash)
+pub enum ValidateShader {
+    Disabled
+    Enabled
+}
+
+/// An unprocessed shader asset with its import path, declared imports, and default shader defs.
+pub struct Shader {
+    pub path: str
+    pub source: ShaderSource
+    pub import_path: ShaderImport
+    pub imports: Vec<ShaderImport>
+    pub shader_defs: Vec<ShaderDefVal>
+    pub validate_shader: ValidateShader
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        t[1..(t.len() - 1)].clone()
+    } else {
+        t
+    }
+}
+
+priv fn extract_module_target(raw: str) -> str {
+    let t = raw.trim()
+    // Strip trailing semicolon (WESL) or inline comment.
+    let no_comment = if (try t.find("//")) is .Ok(pos) {
+        t[0..pos].trim()
+    } else {
+        t
+    }
+    let clean = if no_comment.ends_with(";") {
+        no_comment[0..(no_comment.len() - 1)].trim()
+    } else {
+        no_comment
+    }
+    // Strip " as <alias>" suffix.
+    let without_alias = if (try clean.find(" as ")) is .Ok(pos) {
+        clean[0..pos].trim()
+    } else {
+        clean
+    }
+    // Strip "::{...}" brace group suffix to get the module path.
+    let without_braces = if (try without_alias.find("::{")) is .Ok(pos) {
+        without_alias[0..pos].trim()
+    } else {
+        without_alias
+    }
+    // Strip trailing comma or whitespace.
+    without_braces.trim()
+}
+
+priv fn classify_import(raw_target: str) -> ShaderImport {
+    let t = raw_target.trim()
+    if t.starts_with("\"") && t.ends_with("\"") {
+        .AssetPath(strip_quotes(t))
+    } else if t.starts_with("/") || t.ends_with(".wgsl") || t.ends_with(".wesl") {
+        .AssetPath(t)
+    } else {
+        .Custom(t)
+    }
+}
+
+priv fn push_unique_import(mut list: Vec<ShaderImport>, move imp: ShaderImport) {
+    for existing in list {
+        if existing == imp {
+            return
+        }
+    }
+    list.push(move imp)
+}
+
+/// Parses `#define_import_path` and `#import` (plus WESL `import ...;`) directives from `source`.
+///
+/// Returns `(defined_import_path, imports)`.
+pub fn parse_imports(source: str) -> (Option<ShaderImport>, Vec<ShaderImport>) {
+    let defined: Option<ShaderImport> = .None
+    let imports: Vec<ShaderImport> = []
+
+    for line in source.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("#define_import_path ") {
+            let rest = trimmed[20..trimmed.len()].trim()
+            let target = extract_module_target(rest)
+            if !target.is_empty() {
+                defined = .Some(classify_import(target))
+            }
+        } else if trimmed.starts_with("#import ") {
+            let rest = trimmed[8..trimmed.len()].trim()
+            let target = extract_module_target(rest)
+            if !target.is_empty() {
+                push_unique_import(mut imports, classify_import(target))
+            }
+        } else if trimmed.starts_with("import ") && trimmed.ends_with(";") {
+            let rest = trimmed[7..trimmed.len()].trim()
+            let target = extract_module_target(rest)
+            if !target.is_empty() {
+                push_unique_import(mut imports, classify_import(target))
+            }
+        }
+    }
+
+    (defined, imports)
+}
+
+/// Creates a WGSL `Shader`, automatically extracting `#define_import_path` and `#import` directives.
+pub fn Shader.from_wgsl(source: str, path: str) -> Shader {
+    let (defined, imports) = parse_imports(source)
+    let import_path: ShaderImport = match defined {
+        .Some(imp) => imp
+        .None => ShaderImport.AssetPath(path.clone())
+    }
+    Shader {
+        path: path.clone()
+        source: .Wgsl(source.clone())
+        import_path
+        imports
+        shader_defs: []
+        validate_shader: .Disabled
+    }
+}
+
+/// Creates a WESL `Shader`, automatically extracting `#define_import_path`, `#import`, and `import` directives.
+pub fn Shader.from_wesl(source: str, path: str) -> Shader {
+    let (defined, imports) = parse_imports(source)
+    let import_path: ShaderImport = match defined {
+        .Some(imp) => imp
+        .None => ShaderImport.AssetPath(path.clone())
+    }
+    Shader {
+        path: path.clone()
+        source: .Wesl(source.clone())
+        import_path
+        imports
+        shader_defs: []
+        validate_shader: .Disabled
+    }
+}
+
+/// Creates a GLSL `Shader` for the given pipeline `stage`.
+pub fn Shader.from_glsl(code: str, stage: ShaderStage, path: str) -> Shader {
+    let (defined, imports) = parse_imports(code)
+    let import_path: ShaderImport = match defined {
+        .Some(imp) => imp
+        .None => ShaderImport.AssetPath(path.clone())
+    }
+    Shader {
+        path: path.clone()
+        source: .Glsl { code: code.clone(), stage }
+        import_path
+        imports
+        shader_defs: []
+        validate_shader: .Disabled
+    }
+}
+
+/// Creates a binary SPIR-V `Shader`.
+pub fn Shader.from_spirv(move bytes: Vec<u8>, path: str) -> Shader {
+    Shader {
+        path: path.clone()
+        source: .SpirV(move bytes)
+        import_path: .AssetPath(path.clone())
+        imports: []
+        shader_defs: []
+        validate_shader: .Disabled
+    }
+}
+
+/// Returns `s` with its `import_path` replaced.
+pub fn Shader.with_import_path(move s: Shader, move import_path: ShaderImport) -> Shader {
+    s.import_path = move import_path
+    s
+}
+
+/// Returns `s` with its default `shader_defs` replaced.
+pub fn Shader.with_shader_defs(move s: Shader, move defs: Vec<ShaderDefVal>) -> Shader {
+    s.shader_defs = move defs
+    s
+}
+
+/// Returns `s` with its `validate_shader` setting replaced.
+pub fn Shader.with_validate(move s: Shader, validate: ValidateShader) -> Shader {
+    s.validate_shader = validate
+    s
+}

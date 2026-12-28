@@ -1,0 +1,263 @@
+namespace vogelleiche_shader
+
+/// Unique identifier for a shader stored in a `ShaderCache`.
+@derive(Copy, Eq, Hash)
+pub struct ShaderId {
+    pub id: u64
+}
+
+/// Unique identifier for a render/compute pipeline tracked by a `ShaderCache`.
+@derive(Copy, Eq, Hash)
+pub struct CachedPipelineId {
+    pub id: u64
+}
+
+/// Error returned when retrieving or preprocessing a shader from `ShaderCache`.
+@derive(Eq)
+pub enum ShaderCacheError {
+    ShaderNotLoaded(u64)
+    ShaderImportNotYetAvailable(str)
+    Preprocess(PreprocessError)
+    SpirVNotText
+}
+
+/// Caches loaded shaders, preprocessed shader sources, import dependency graphs,
+/// and dirty pipeline invalidation lists.
+pub struct ShaderCache {
+    priv shaders: Map<u64, Shader>
+    priv import_path_to_id: Map<str, u64>
+    priv dependents: Map<u64, Vec<u64>>
+    priv pipelines: Map<u64, Vec<u64>>
+    priv processed_sources: Map<str, str>
+    priv dirty_pipelines: Vec<u64>
+}
+
+/// Creates an empty `ShaderCache`.
+pub fn ShaderCache.new() -> ShaderCache {
+    ShaderCache {
+        shaders: Map.new()
+        import_path_to_id: Map.new()
+        dependents: Map.new()
+        pipelines: Map.new()
+        processed_sources: Map.new()
+        dirty_pipelines: []
+    }
+}
+
+/// Returns `true` if a shader with `id` is currently loaded in `cache`.
+pub fn ShaderCache.contains_shader(cache: ShaderCache, id: u64) -> bool {
+    cache.shaders.contains(id)
+}
+
+/// Returns the number of shaders currently loaded in `cache`.
+pub fn ShaderCache.shader_count(cache: ShaderCache) -> u64 {
+    cache.shaders.len()
+}
+
+priv fn push_unique_u64(mut list: Vec<u64>, val: u64) {
+    for x in list {
+        if x == val {
+            return
+        }
+    }
+    list.push(val)
+}
+
+priv fn make_cache_key(id: u64, defs: [ShaderDefVal]) -> str {
+    let key = "$id|"
+    for d in defs {
+        key.push(d.name())
+        key.push("=")
+        key.push(d.value_as_string())
+        key.push(";")
+    }
+    key
+}
+
+priv fn rebuild_dependents(mut cache: ShaderCache) {
+    cache.dependents = Map.new()
+    let ids = cache.shaders.keys_view()
+    let id_list: Vec<u64> = []
+    for id in ids {
+        id_list.push(id)
+    }
+    for shader_id in id_list {
+        let imp_names: Vec<str> = []
+        if cache.shaders.get_view(shader_id) is .Some(sh) {
+            for imp in sh.imports {
+                imp_names.push(imp.module_name())
+            }
+        }
+        for name in imp_names {
+            if cache.import_path_to_id.lookup(name) is .Some(dep_id) {
+                let deps = cache.dependents.lookup(dep_id) ?? []
+                push_unique_u64(mut deps, shader_id)
+                cache.dependents.insert(dep_id, move deps)
+            }
+        }
+    }
+}
+
+priv fn clear_processed_for_shader(mut cache: ShaderCache, id: u64) {
+    let prefix = "$id|"
+    let to_remove: Vec<str> = []
+    for k in cache.processed_sources.keys_view() {
+        if k.starts_with(prefix) {
+            to_remove.push(k.clone())
+        }
+    }
+    for k in to_remove {
+        let _ = cache.processed_sources.remove(k)
+    }
+}
+
+priv fn invalidate_transitive(mut cache: ShaderCache, root_id: u64) -> Vec<u64> {
+    let visited: Set<u64> = Set.new()
+    let queue: Vec<u64> = [root_id]
+    let affected_pipelines: Vec<u64> = []
+    let qi: u64 = 0
+
+    while qi < queue.len() {
+        let current = queue[qi]
+        qi += 1
+        if !visited.insert(current) {
+            continue
+        }
+        clear_processed_for_shader(mut cache, current)
+        if cache.pipelines.lookup(current) is .Some(pips) {
+            for p in pips {
+                push_unique_u64(mut affected_pipelines, p)
+                push_unique_u64(mut cache.dirty_pipelines, p)
+            }
+        }
+        if cache.dependents.lookup(current) is .Some(deps) {
+            for d in deps {
+                if !visited.contains(d) {
+                    queue.push(d)
+                }
+            }
+        }
+    }
+    affected_pipelines
+}
+
+/// Inserts or updates shader `id`, updates the import dependency graph,
+/// transitively invalidates dependent shaders, and returns newly dirtied pipeline IDs.
+pub fn ShaderCache.set_shader(
+    mut cache: ShaderCache,
+    id: u64,
+    move shader: Shader,
+) -> Vec<u64> {
+    // Capture existing dependents before replacing so we invalidate any previously linked consumers.
+    let dirty = invalidate_transitive(mut cache, id)
+
+    // Remove old import path mapping if this shader id previously existed.
+    if cache.shaders.get_view(id) is .Some(old) {
+        let old_name = old.import_path.module_name()
+        let _ = cache.import_path_to_id.remove(old_name)
+    }
+
+    let new_import_name = shader.import_path.module_name()
+    cache.import_path_to_id.insert(new_import_name, id)
+    cache.shaders.insert(id, move shader)
+
+    rebuild_dependents(mut cache)
+
+    // Also invalidate any newly linked dependents (e.g. a shader that was waiting on this import).
+    let post_dirty = invalidate_transitive(mut cache, id)
+    for p in post_dirty {
+        push_unique_u64(mut dirty, p)
+    }
+    dirty
+}
+
+/// Removes shader `id`, transitively invalidates all dependent shaders,
+/// and returns newly dirtied pipeline IDs.
+pub fn ShaderCache.remove_shader(mut cache: ShaderCache, id: u64) -> Vec<u64> {
+    let dirty = invalidate_transitive(mut cache, id)
+    if cache.shaders.get_view(id) is .Some(old) {
+        let old_name = old.import_path.module_name()
+        let _ = cache.import_path_to_id.remove(old_name)
+    }
+    let _ = cache.shaders.remove(id)
+    let _ = cache.pipelines.remove(id)
+    rebuild_dependents(mut cache)
+    dirty
+}
+
+/// Drains and returns all pipeline IDs marked dirty since the last call.
+pub fn ShaderCache.take_dirty_pipelines(mut cache: ShaderCache) -> Vec<u64> {
+    std.mem.take(mut cache.dirty_pipelines)
+}
+
+/// Returns the preprocessed source code for shader `id` with `shader_defs`,
+/// caching the result and registering `pipeline` for dependency invalidation.
+pub fn ShaderCache.get_processed_source(
+    mut cache: ShaderCache,
+    pipeline: u64,
+    id: u64,
+    shader_defs: [ShaderDefVal],
+) -> str fails { ShaderCacheError } {
+    if !cache.shaders.contains(id) {
+        fail .ShaderNotLoaded(id)
+    }
+
+    // Track pipeline usage for future invalidation.
+    let pips = cache.pipelines.lookup(id) ?? []
+    push_unique_u64(mut pips, pipeline)
+    cache.pipelines.insert(id, move pips)
+
+    // Combine shader's own default defs with caller's defs.
+    let combined_defs: Vec<ShaderDefVal> = []
+    let raw_source: Option<str> = .None
+    let required_imports: Vec<str> = []
+
+    if cache.shaders.get_view(id) is .Some(sh) {
+        raw_source = sh.source.as_str()
+        for d in sh.shader_defs {
+            combined_defs.push(d.clone_def())
+        }
+        for imp in sh.imports {
+            required_imports.push(imp.module_name())
+        }
+    }
+    for d in shader_defs {
+        combined_defs.push(d.clone_def())
+    }
+
+    let .Some(src) = raw_source else {
+        fail .SpirVNotText
+    }
+
+    // Check that all declared imports are currently loaded.
+    for imp_name in required_imports {
+        if !cache.import_path_to_id.contains(imp_name) {
+            fail .ShaderImportNotYetAvailable(imp_name.clone())
+        }
+    }
+
+    let key = make_cache_key(id, combined_defs.view_of())
+    if cache.processed_sources.lookup(key) is .Some(cached) {
+        return cached
+    }
+
+    // Build preprocessor with all loaded text modules.
+    let preproc = ShaderPreprocessor.new()
+    let id_list: Vec<u64> = []
+    for sid in cache.shaders.keys_view() {
+        id_list.push(sid)
+    }
+    for sid in id_list {
+        if cache.shaders.get_view(sid) is .Some(mod_sh) {
+            if mod_sh.source.as_str() is .Some(mod_text) {
+                preproc.add_module(mod_sh.import_path.module_name(), mod_text)
+            }
+        }
+    }
+
+    let processed = preproc.process(src, combined_defs.view_of()) catch {
+        e => fail .Preprocess(e)
+    }
+    cache.processed_sources.insert(key, processed.clone())
+    processed
+}

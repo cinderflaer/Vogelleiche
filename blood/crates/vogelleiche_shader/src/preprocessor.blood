@@ -1,0 +1,316 @@
+namespace vogelleiche_shader
+
+/// Error returned by `ShaderPreprocessor.process`.
+@derive(Eq)
+pub enum PreprocessError {
+    UnclosedConditional
+    UnexpectedElse
+    UnexpectedEndif
+    CyclicImport(str)
+    MissingImport(str)
+    InvalidExpression(str)
+}
+
+@derive(Copy)
+priv struct CondFrame {
+    parent_active: bool
+    branch_taken: bool
+    current_active: bool
+    seen_else: bool
+}
+
+/// WGSL/WESL directive preprocessor supporting `#ifdef`, `#ifndef`, `#if`, `#elif`, `#else`,
+/// `#endif`, `#define_import_path`, `#{DEF}` substitution, and recursive `#import` with cycle detection.
+pub struct ShaderPreprocessor {
+    priv modules: Map<str, str>
+}
+
+/// Creates an empty `ShaderPreprocessor`.
+pub fn ShaderPreprocessor.new() -> ShaderPreprocessor {
+    ShaderPreprocessor { modules: Map.new() }
+}
+
+/// Registers or replaces an importable shader module under `import_path`.
+pub fn ShaderPreprocessor.add_module(
+    mut p: ShaderPreprocessor,
+    import_path: str,
+    source: str,
+) {
+    p.modules.insert(import_path.clone(), source.clone())
+}
+
+/// Removes the module registered at `import_path`.
+pub fn ShaderPreprocessor.remove_module(mut p: ShaderPreprocessor, import_path: str) {
+    let _ = p.modules.remove(import_path)
+}
+
+/// Returns `true` if `import_path` is registered in `p`.
+pub fn ShaderPreprocessor.contains_module(p: ShaderPreprocessor, import_path: str) -> bool {
+    p.modules.contains(import_path)
+}
+
+priv fn find_def(defs: [ShaderDefVal], name: str) -> Option<ShaderDefVal> {
+    for d in defs {
+        if d.name() == name {
+            return .Some(d.clone_def())
+        }
+    }
+    .None
+}
+
+priv fn is_defined(defs: [ShaderDefVal], name: str) -> bool {
+    find_def(defs, name).is_some()
+}
+
+priv fn eval_atom(expr: str, defs: [ShaderDefVal]) -> i64 fails { PreprocessError } {
+    let t = expr.trim()
+    if t.is_empty() {
+        fail .InvalidExpression(expr.clone())
+    }
+    if t == "true" {
+        return 1
+    }
+    if t == "false" {
+        return 0
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(t)
+    if parsed is .Some(num) {
+        return num
+    }
+    match find_def(defs, t) {
+        .Some(d) => d.as_i64()
+        .None => 0
+    }
+}
+
+priv fn eval_comparison(expr: str, defs: [ShaderDefVal]) -> bool fails { PreprocessError } {
+    let t = expr.trim()
+    if t.is_empty() {
+        fail .InvalidExpression(expr.clone())
+    }
+    if t.starts_with("(") && t.ends_with(")") {
+        return eval_condition(t[1..(t.len() - 1)].clone(), defs)?
+    }
+    if t.starts_with("!") {
+        return !eval_comparison(t[1..t.len()].clone(), defs)?
+    }
+    if (try t.find("==")) is .Ok(pos) {
+        let lhs = eval_atom(t[0..pos].clone(), defs)?
+        let rhs = eval_atom(t[(pos + 2)..t.len()].clone(), defs)?
+        return lhs == rhs
+    }
+    if (try t.find("!=")) is .Ok(pos) {
+        let lhs = eval_atom(t[0..pos].clone(), defs)?
+        let rhs = eval_atom(t[(pos + 2)..t.len()].clone(), defs)?
+        return lhs != rhs
+    }
+    if (try t.find(">=")) is .Ok(pos) {
+        let lhs = eval_atom(t[0..pos].clone(), defs)?
+        let rhs = eval_atom(t[(pos + 2)..t.len()].clone(), defs)?
+        return lhs >= rhs
+    }
+    if (try t.find("<=")) is .Ok(pos) {
+        let lhs = eval_atom(t[0..pos].clone(), defs)?
+        let rhs = eval_atom(t[(pos + 2)..t.len()].clone(), defs)?
+        return lhs <= rhs
+    }
+    if (try t.find(">")) is .Ok(pos) {
+        let lhs = eval_atom(t[0..pos].clone(), defs)?
+        let rhs = eval_atom(t[(pos + 1)..t.len()].clone(), defs)?
+        return lhs > rhs
+    }
+    if (try t.find("<")) is .Ok(pos) {
+        let lhs = eval_atom(t[0..pos].clone(), defs)?
+        let rhs = eval_atom(t[(pos + 1)..t.len()].clone(), defs)?
+        return lhs < rhs
+    }
+    eval_atom(t, defs)? != 0
+}
+
+priv fn eval_condition(expr: str, defs: [ShaderDefVal]) -> bool fails { PreprocessError } {
+    let t = expr.trim()
+    if t.is_empty() {
+        fail .InvalidExpression(expr.clone())
+    }
+    // Lowest precedence: ||
+    let or_parts = t.split("||")
+    if or_parts.len() > 1 {
+        for part in or_parts {
+            if eval_condition(part, defs)? {
+                return true
+            }
+        }
+        return false
+    }
+    // Next precedence: &&
+    let and_parts = t.split("&&")
+    if and_parts.len() > 1 {
+        for part in and_parts {
+            if !eval_comparison(part, defs)? {
+                return false
+            }
+        }
+        return true
+    }
+    eval_comparison(t, defs)?
+}
+
+priv fn substitute_defs(line: str, defs: [ShaderDefVal]) -> str {
+    let out = line.clone()
+    for d in defs {
+        let placeholder = "#{${d.name()}}"
+        if out.contains(placeholder) {
+            out = out.replace(placeholder, d.value_as_string())
+        }
+    }
+    out
+}
+
+priv fn is_active(stack: [CondFrame]) -> bool {
+    if stack.is_empty() {
+        true
+    } else {
+        stack[stack.len() - 1].current_active
+    }
+}
+
+priv fn stack_contains(stack: [str], target: str) -> bool {
+    for s in stack {
+        if s == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn process_recursive(
+    p: ShaderPreprocessor,
+    source: str,
+    defs: [ShaderDefVal],
+    mut import_stack: Vec<str>,
+    mut included: Set<str>,
+) -> str fails { PreprocessError } {
+    let cond_stack: Vec<CondFrame> = []
+    let out_lines: Vec<str> = []
+
+    for raw_line in source.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed.starts_with("#ifdef ") {
+            let name = trimmed[7..trimmed.len()].trim()
+            let parent = is_active(cond_stack.view_of())
+            let cond = parent && is_defined(defs, name)
+            cond_stack.push(CondFrame {
+                parent_active: parent
+                branch_taken: cond
+                current_active: cond
+                seen_else: false
+            })
+        } else if trimmed.starts_with("#ifndef ") {
+            let name = trimmed[8..trimmed.len()].trim()
+            let parent = is_active(cond_stack.view_of())
+            let cond = parent && !is_defined(defs, name)
+            cond_stack.push(CondFrame {
+                parent_active: parent
+                branch_taken: cond
+                current_active: cond
+                seen_else: false
+            })
+        } else if trimmed.starts_with("#if ") {
+            let expr = trimmed[4..trimmed.len()].trim()
+            let parent = is_active(cond_stack.view_of())
+            let cond = if parent { eval_condition(expr, defs)? } else { false }
+            cond_stack.push(CondFrame {
+                parent_active: parent
+                branch_taken: cond
+                current_active: cond
+                seen_else: false
+            })
+        } else if trimmed.starts_with("#elif ") {
+            if cond_stack.is_empty() {
+                fail .UnexpectedElse
+            }
+            let top_idx = cond_stack.len() - 1
+            let top = cond_stack[top_idx]
+            if top.seen_else {
+                fail .UnexpectedElse
+            }
+            let expr = trimmed[6..trimmed.len()].trim()
+            let cond = if top.parent_active && !top.branch_taken {
+                eval_condition(expr, defs)?
+            } else {
+                false
+            }
+            cond_stack[top_idx] = CondFrame {
+                parent_active: top.parent_active
+                branch_taken: top.branch_taken || cond
+                current_active: cond
+                seen_else: false
+            }
+        } else if trimmed == "#else" {
+            if cond_stack.is_empty() {
+                fail .UnexpectedElse
+            }
+            let top_idx = cond_stack.len() - 1
+            let top = cond_stack[top_idx]
+            if top.seen_else {
+                fail .UnexpectedElse
+            }
+            let active = top.parent_active && !top.branch_taken
+            cond_stack[top_idx] = CondFrame {
+                parent_active: top.parent_active
+                branch_taken: true
+                current_active: active
+                seen_else: true
+            }
+        } else if trimmed == "#endif" {
+            if cond_stack.is_empty() {
+                fail .UnexpectedEndif
+            }
+            let _ = cond_stack.pop() catch { NotFound { .. } => fail .UnexpectedEndif }
+        } else if !is_active(cond_stack.view_of()) {
+            // Skip inactive branch lines.
+        } else if trimmed.starts_with("#define_import_path ") {
+            // Strip module declaration directive from final shader output.
+        } else if trimmed.starts_with("#import ") {
+            let rest = trimmed[8..trimmed.len()].trim()
+            let target_raw = extract_module_target(rest)
+            let target = strip_quotes(target_raw)
+            if stack_contains(import_stack.view_of(), target) {
+                fail .CyclicImport(target)
+            }
+            if !included.contains(target) {
+                let .Some(mod_src) = p.modules.lookup(target) else {
+                    fail .MissingImport(target)
+                }
+                import_stack.push(target.clone())
+                let expanded = process_recursive(p, mod_src, defs, mut import_stack, mut included)?
+                let _ = import_stack.pop() catch {
+                    NotFound { .. } => fail .InvalidExpression("import stack underflow")
+                }
+                let _ = included.insert(target)
+                if !expanded.is_empty() {
+                    out_lines.push(expanded)
+                }
+            }
+        } else {
+            out_lines.push(substitute_defs(raw_line, defs))
+        }
+    }
+
+    if !cond_stack.is_empty() {
+        fail .UnclosedConditional
+    }
+
+    std.text.join(out_lines, "\n")
+}
+
+/// Preprocesses `source` with `shader_defs` and resolves all `#import` directives recursively.
+pub fn ShaderPreprocessor.process(
+    p: ShaderPreprocessor,
+    source: str,
+    shader_defs: [ShaderDefVal],
+) -> str fails { PreprocessError } {
+    let import_stack: Vec<str> = []
+    let included: Set<str> = Set.new()
+    process_recursive(p, source, shader_defs, mut import_stack, mut included)?
+}

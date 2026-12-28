@@ -1,0 +1,161 @@
+namespace vogelleiche_shader
+
+test "shader constructors and parse_imports" {
+    let wgsl = """
+#define_import_path vogelleiche_pbr::lighting
+#import vogelleiche_pbr::types
+#import "shaders/common.wgsl"
+fn shade() -> f32 { return 1.0; }
+"""
+    let sh = Shader.from_wgsl(wgsl, "pbr/lighting.wgsl")
+    assert(sh.import_path == .Custom("vogelleiche_pbr::lighting"))
+    assert(sh.imports.len() == 2)
+    assert(sh.imports[0] == .Custom("vogelleiche_pbr::types"))
+    assert(sh.imports[1] == .AssetPath("shaders/common.wgsl"))
+    assert(!sh.source.is_spirv())
+
+    let wesl = """
+import vogelleiche_core::math::{PI, TAU};
+fn foo() -> f32 { return PI; }
+"""
+    let wsh = Shader.from_wesl(wesl, "core/foo.wesl")
+    assert(wsh.imports.len() == 1)
+    assert(wsh.imports[0] == .Custom("vogelleiche_core::math"))
+
+    let glsl = Shader.from_glsl("void main() {}", .Fragment, "test.frag")
+    assert(glsl.source.as_str().is_some())
+
+    let spv = Shader.from_spirv([0x03, 0x02, 0x23, 0x07], "test.spv")
+    assert(spv.source.is_spirv())
+    assert(spv.source.as_str().is_none())
+}
+
+test "preprocessor ifdef, ifndef, if, elif, else, endif and def substitution" {
+    let p = ShaderPreprocessor.new()
+    let src = """
+#ifdef USE_LIGHTING
+const LIT: bool = true;
+#if MAX_LIGHTS >= 4 && !LOW_SPEC
+const LIGHT_COUNT: u32 = #{MAX_LIGHTS}u;
+#elif MAX_LIGHTS > 0
+const LIGHT_COUNT: u32 = 1u;
+#else
+const LIGHT_COUNT: u32 = 0u;
+#endif
+#else
+const LIT: bool = false;
+#endif
+#ifndef SKIP_ALPHA
+const ALPHA: f32 = 1.0;
+#endif
+"""
+    let defs: Vec<ShaderDefVal> = [
+        .Bool("USE_LIGHTING", true),
+        .UInt("MAX_LIGHTS", 8),
+        .Bool("LOW_SPEC", false),
+    ]
+    let res = try p.process(src, defs.view_of())
+    let .Ok(out) = res else { assert(false); return }
+    assert(out.contains("const LIT: bool = true;"))
+    assert(out.contains("const LIGHT_COUNT: u32 = 8u;"))
+    assert(out.contains("const ALPHA: f32 = 1.0;"))
+    assert(!out.contains("const LIT: bool = false;"))
+
+    // Test else branch when USE_LIGHTING is not defined
+    let defs2: Vec<ShaderDefVal> = [.Bool("SKIP_ALPHA", true)]
+    let res2 = try p.process(src, defs2.view_of())
+    let .Ok(out2) = res2 else { assert(false); return }
+    assert(out2.contains("const LIT: bool = false;"))
+    assert(!out2.contains("const LIGHT_COUNT"))
+    assert(!out2.contains("const ALPHA"))
+}
+
+test "preprocessor recursive imports and cycle detection" {
+    let p = ShaderPreprocessor.new()
+    p.add_module("math::base", """
+#define_import_path math::base
+const PI: f32 = 3.14159;
+""")
+    p.add_module("math::trig", """
+#define_import_path math::trig
+#import math::base
+fn two_pi() -> f32 { return PI * 2.0; }
+""")
+    let main_src = """
+#import math::trig
+#import math::base
+fn main() -> f32 { return two_pi(); }
+"""
+    let res = try p.process(main_src, [])
+    let .Ok(out) = res else { assert(false); return }
+    assert(out.contains("const PI: f32 = 3.14159;"))
+    assert(out.contains("fn two_pi()"))
+    assert(out.contains("fn main()"))
+    assert(!out.contains("#define_import_path"))
+    assert(!out.contains("#import"))
+
+    // Cycle detection: a -> b -> a
+    let cyclic = ShaderPreprocessor.new()
+    cyclic.add_module("mod::a", "#import mod::b\nfn a() {}")
+    cyclic.add_module("mod::b", "#import mod::a\nfn b() {}")
+    let cyc_res = try cyclic.process("#import mod::a\n", [])
+    assert(cyc_res == .Err(.CyclicImport("mod::a")))
+}
+
+test "shader cache transitive invalidation and dirty pipelines" {
+    let cache = ShaderCache.new()
+    let id_c: u64 = 1
+    let id_b: u64 = 2
+    let id_a: u64 = 3
+
+    let _ = cache.set_shader(id_c, Shader.from_wgsl("""
+#define_import_path lib::c
+const C_VAL: f32 = 1.0;
+""", "c.wgsl"))
+    let _ = cache.set_shader(id_b, Shader.from_wgsl("""
+#define_import_path lib::b
+#import lib::c
+const B_VAL: f32 = C_VAL + 1.0;
+""", "b.wgsl"))
+    let _ = cache.set_shader(id_a, Shader.from_wgsl("""
+#import lib::b
+fn entry() -> f32 { return B_VAL; }
+""", "a.wgsl"))
+
+    assert(cache.shader_count() == 3)
+    assert(cache.contains_shader(id_a))
+
+    // Pipeline 100 uses shader A (which transitively depends on B and C).
+    // Pipeline 200 uses shader B directly.
+    let res_a = try cache.get_processed_source(100, id_a, [])
+    let .Ok(src_a1) = res_a else { assert(false); return }
+    assert(src_a1.contains("const C_VAL: f32 = 1.0;"))
+    assert(src_a1.contains("const B_VAL: f32 = C_VAL + 1.0;"))
+
+    let res_b = try cache.get_processed_source(200, id_b, [])
+    assert(res_b.is_ok())
+    assert(cache.take_dirty_pipelines().is_empty())
+
+    // Updating leaf module C must transitively invalidate both B (pipeline 200) and A (pipeline 100).
+    let dirty = cache.set_shader(id_c, Shader.from_wgsl("""
+#define_import_path lib::c
+const C_VAL: f32 = 42.0;
+""", "c.wgsl"))
+    assert(dirty.len() == 2)
+    assert(dirty.contains(100))
+    assert(dirty.contains(200))
+
+    let drained = cache.take_dirty_pipelines()
+    assert(drained.len() == 2)
+    assert(cache.take_dirty_pipelines().is_empty())
+
+    // Re-fetching shader A produces updated C_VAL = 42.0.
+    let res_a2 = try cache.get_processed_source(100, id_a, [])
+    let .Ok(src_a2) = res_a2 else { assert(false); return }
+    assert(src_a2.contains("const C_VAL: f32 = 42.0;"))
+
+    // Removing C dirties pipelines again and causes A to report ShaderImportNotYetAvailable.
+    let rem_dirty = cache.remove_shader(id_c)
+    assert(rem_dirty.contains(100))
+    assert(!cache.contains_shader(id_c))
+}
