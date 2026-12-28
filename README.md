@@ -3,6 +3,7 @@
 </p>
 
 <p align="center">
+  <a href="https://cinderflaer.github.io/Vogelleiche/"><img src="https://img.shields.io/badge/Live%20WASM32%20Demos-Play%20in%20Browser-e51e3b?style=flat-square" alt="Play Live WASM32 Demos in Browser"></a>
   <a href="/workspace.blood"><img src="https://img.shields.io/badge/100%25%20Pure%20Blood-v0.0.25-e51e3b?style=flat-square" alt="100% Pure Blood v0.0.25"></a>
   <!-- BLOOD-STATS:START -->
   <a href="#engine-packages"><img src="https://img.shields.io/badge/Engine%20Packages-64%20%2B%206%20Ex-e51e3b?style=flat-square" alt="64 Engine Packages + 6 Examples"></a>
@@ -16,6 +17,7 @@
 </p>
 
 <p align="center">
+  <a href="https://cinderflaer.github.io/Vogelleiche/"><strong>Live Browser Demos</strong></a> ·
   <a href="#write-a-game-in-blood">Write a Game in Blood</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#examples">Examples</a> ·
