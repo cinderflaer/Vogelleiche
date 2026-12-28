@@ -1,0 +1,1077 @@
+namespace web_demos
+
+/// 16x16 retro arena layout:
+/// 0 = open floor, 1 = obsidian wall, 2 = rust-brick pillar, 3 = crimson bloodstone, 4 = emerald jump-pad
+priv fn arena_cell(gx: i32, gy: i32) -> u32 {
+    if gx <= 0 || gy <= 0 || gx >= 15 || gy >= 15 {
+        return 1
+    }
+    // Four symmetrical rust-brick cover pillars
+    if (gx == 4 || gx == 11) && (gy == 4 || gy == 11) {
+        return 2
+    }
+    if (gx == 4 || gx == 11) && (gy == 5 || gy == 10) {
+        return 2
+    }
+    // Central bloodstone altar columns with sightlines
+    if (gx == 7 || gx == 8) && (gy == 3 || gy == 12) {
+        return 3
+    }
+    if (gx == 3 || gx == 12) && (gy == 7 || gy == 8) {
+        return 3
+    }
+    // Four corner emerald jump-pads
+    if (gx == 2 || gx == 13) && (gy == 2 || gy == 13) {
+        return 4
+    }
+    0
+}
+
+priv fn arena_solid(x: f32, z: f32) -> bool {
+    let gx = vogelleiche_web.floor_f32(x).to_i32()
+    let gy = vogelleiche_web.floor_f32(z).to_i32()
+    let c = arena_cell(gx, gy)
+    c == 1 || c == 2 || c == 3
+}
+
+priv fn arena_spawn_wave(mut s: DemoEngine) {
+    let count = 4 + s.wave * 2
+    let capped = if count > 14 { 14 } else { count }
+    let spawned: i32 = 0
+    for i in 0..MAX_ENEMIES {
+        if spawned >= capped {
+            break
+        }
+        if s.enemies[i].active == 0 {
+            let ex: f32 = 8.0
+            let ez: f32 = 8.0
+            let attempts: i32 = 0
+            while attempts < 24 {
+                let cx = s.rng.range_f32(1.8, 14.2)
+                let cz = s.rng.range_f32(1.8, 14.2)
+                let dx = cx - s.px
+                let dz = cz - s.pz
+                if !arena_solid(cx, cz) && (dx * dx + dz * dz) > 12.0 {
+                    ex = cx
+                    ez = cz
+                    break
+                }
+                attempts += 1
+            }
+            let kind = (spawned % 3).to_u32()
+            let max_hp = if kind == 0 {
+                45.0 + s.wave.to_f32() * 6.0
+            } else if kind == 1 {
+                35.0 + s.wave.to_f32() * 5.0
+            } else {
+                70.0 + s.wave.to_f32() * 10.0
+            }
+            s.enemies[i].active = 1
+            s.enemies[i].kind = kind
+            s.enemies[i].x = ex
+            s.enemies[i].y = if kind == 1 { 0.85 } else { 0.0 }
+            s.enemies[i].z = ez
+            s.enemies[i].vx = 0.0
+            s.enemies[i].vy = 0.0
+            s.enemies[i].hp = max_hp
+            s.enemies[i].max_hp = max_hp
+            s.enemies[i].cooldown = s.rng.range_f32(0.5, 1.8)
+            s.enemies[i].hit_flash = 0.0
+            s.enemies[i].phase = s.rng.range_f32(0.0, vogelleiche_web.TAU)
+            spawned += 1
+        }
+    }
+    // Spawn 2 medkit pickups in open side lanes
+    for p in 0..2 {
+        s.pickups[p].active = 1
+        s.pickups[p].kind = 0
+        s.pickups[p].x = if p == 0 { 5.5 } else { 10.5 }
+        s.pickups[p].y = if p == 0 { 7.5 } else { 7.5 }
+        s.pickups[p].phase = p.to_f32() * 2.1
+    }
+}
+
+priv fn arena_init(mut s: DemoEngine) {
+    clear_pools(mut s)
+    s.px = 7.5
+    s.py = 0.0
+    s.pz = 7.5
+    s.vx = 0.0
+    s.vy = 0.0
+    s.vz = 0.0
+    s.yaw = -vogelleiche_web.HALF_PI
+    s.pitch = 0.0
+    s.hp = 100.0
+    s.max_hp = 100.0
+    s.grounded = 1
+    s.fire_cd = 0.0
+    s.recoil = 0.0
+    s.muzzle_flash = 0.0
+    s.hurt_flash = 0.0
+    s.bob_phase = 0.0
+    s.ups = 0.0
+    s.bhop_chain = 0
+    s.bhop_window = 0.0
+    s.slamming = 0
+    s.slam_charge = 0.0
+    s.slam_window = 0.0
+    s.grav_flip_timer = 0.0
+    s.grav_flip_cd = 0.0
+    s.wall_kick_cd = 0.0
+    s.tech_code = TECH_NONE
+    s.tech_timer = 0.0
+    s.score = 0
+    s.wave = 1
+    s.kills = 0
+    s.combo = 0
+    s.combo_timer = 0.0
+    s.autopilot = 1
+    arena_spawn_wave(mut s)
+}
+
+priv fn arena_set_tech(mut s: DemoEngine, code: i32) {
+    s.tech_code = code
+    s.tech_timer = 1.65
+}
+
+priv fn arena_burst(mut s: DemoEngine, x: f32, y: f32, z: f32, color: u32, count: i32) {
+    let n: i32 = 0
+    while n < count {
+        let ang = s.rng.range_f32(0.0, vogelleiche_web.TAU)
+        let spd = s.rng.range_f32(1.5, 6.5)
+        let vy = s.rng.range_f32(1.2, 5.5)
+        spawn_particle(
+            mut s,
+            x,
+            y,
+            z,
+            vogelleiche_web.cos_f32(ang) * spd,
+            vy,
+            vogelleiche_web.sin_f32(ang) * spd,
+            color,
+            s.rng.range_f32(0.22, 0.52),
+        )
+        n += 1
+    }
+}
+
+priv fn arena_damage_enemy(mut s: DemoEngine, idx: u64, dmg: f32) {
+    if s.enemies[idx].active == 0 {
+        return
+    }
+    s.enemies[idx].hp -= dmg
+    s.enemies[idx].hit_flash = 0.14
+    if s.enemies[idx].hp <= 0.0 {
+        let ex = s.enemies[idx].x
+        let ey = s.enemies[idx].y + 0.5
+        let ez = s.enemies[idx].z
+        s.enemies[idx].active = 0
+        s.kills += 1
+        s.combo += 1
+        s.combo_timer = 3.5
+        s.score += 100 + s.combo * 25 + (s.ups * 0.15).to_i32()
+        s.sfx.push(vogelleiche_web.SFX_KILL)
+        arena_burst(mut s, ex, ey, ez, vogelleiche_web.pack_rgba(235, 38, 66), 8)
+    } else {
+        s.sfx.push(vogelleiche_web.SFX_HIT)
+    }
+}
+
+priv fn arena_splash(mut s: DemoEngine, cx: f32, cy: f32, cz: f32, radius: f32, max_dmg: f32) {
+    let r2 = radius * radius
+    for i in 0..MAX_ENEMIES {
+        if s.enemies[i].active != 0 {
+            let dx = s.enemies[i].x - cx
+            let dz = s.enemies[i].z - cz
+            let d2 = dx * dx + dz * dz
+            if d2 < r2 {
+                let dist = vogelleiche_web.sqrt_f32(d2)
+                let falloff = 1.0 - dist / radius
+                arena_damage_enemy(mut s, i, max_dmg * (0.35 + 0.65 * falloff))
+            }
+        }
+    }
+    arena_burst(mut s, cx, cy, cz, vogelleiche_web.pack_rgba(255, 132, 36), 10)
+}
+
+priv fn arena_fire_rocket(mut s: DemoEngine) {
+    s.fire_cd = 0.34
+    s.recoil = 1.0
+    s.muzzle_flash = 0.11
+    s.sfx.push(vogelleiche_web.SFX_ROCKET)
+
+    let fx = vogelleiche_web.cos_f32(s.yaw)
+    let fz = vogelleiche_web.sin_f32(s.yaw)
+    let fy = vogelleiche_web.sin_f32(s.pitch)
+
+    // Rocket / recoil jump when aiming downward or close to a wall
+    let near_wall = arena_solid(s.px + fx * 1.15, s.pz + fz * 1.15)
+    if s.pitch < -0.18 || near_wall {
+        s.vy = vogelleiche_web.max_f32(s.vy + 11.5, 12.2)
+        s.vx -= fx * 6.8
+        s.vz -= fz * 6.8
+        s.grounded = 0
+        arena_set_tech(mut s, TECH_ROCKET_JUMP)
+        arena_burst(mut s, s.px + fx * 0.5, s.py + 0.25, s.pz + fz * 0.5, vogelleiche_web.pack_rgba(255, 165, 48), 7)
+    }
+
+    for i in 0..MAX_PROJS {
+        if s.projs[i].active == 0 {
+            s.projs[i].active = 1
+            s.projs[i].owner = 0
+            s.projs[i].kind = 0
+            s.projs[i].x = s.px + fx * 0.45
+            s.projs[i].y = s.py + 0.52
+            s.projs[i].z = s.pz + fz * 0.45
+            let spd: f32 = 17.5
+            s.projs[i].vx = fx * spd
+            s.projs[i].vy = fy * spd * 0.75
+            s.projs[i].vz = fz * spd
+            s.projs[i].ttl = 2.4
+            return
+        }
+    }
+}
+
+priv fn arena_step(
+    mut s: DemoEngine,
+    dt: f32,
+    in_forward: f32,
+    in_right: f32,
+    mouse_dx: f32,
+    mouse_dy: f32,
+    buttons: u32,
+) {
+    let fwd = in_forward
+    let right = in_right
+    let btn = buttons
+    let prev = s.prev_buttons
+
+    // Auto-pilot AI showcases all 5 fast-movement mechanics smoothly
+    if s.autopilot != 0 {
+        let best_idx: i32 = -1
+        let best_d2: f32 = 9999.0
+        for i in 0..MAX_ENEMIES {
+            if s.enemies[i].active != 0 {
+                let dx = s.enemies[i].x - s.px
+                let dz = s.enemies[i].z - s.pz
+                let d2 = dx * dx + dz * dz
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_idx = i.to_i32()
+                }
+            }
+        }
+        fwd = 1.0
+        right = vogelleiche_web.sin_f32(s.time * 1.5)
+        if best_idx >= 0 {
+            let e = s.enemies[best_idx.to_u64()]
+            let desired = vogelleiche_web.atan2_f32(e.z - s.pz, e.x - s.px)
+            let diff = vogelleiche_web.wrap_angle_f32(desired - s.yaw)
+            s.yaw += vogelleiche_web.clamp_f32(diff, -3.4 * dt, 3.4 * dt)
+            let target_pitch = vogelleiche_web.clamp_f32((e.y - s.py) * 0.12, -0.35, 0.35)
+            s.pitch = vogelleiche_web.lerp_f32(s.pitch, target_pitch, vogelleiche_web.clamp_f32(dt * 5.0, 0.0, 1.0))
+            if vogelleiche_web.abs_f32(diff) < 0.24 && s.fire_cd <= 0.0 {
+                btn = btn | vogelleiche_web.BTN_FIRE
+            }
+        } else {
+            s.yaw += 1.2 * dt
+        }
+        // Continuous bhop + periodic slam-storage & grav-flip showcase
+        if s.grounded != 0 || s.bhop_window > 0.0 || s.slam_window > 0.0 {
+            btn = btn | vogelleiche_web.BTN_JUMP
+        }
+        let cycle = s.time - vogelleiche_web.floor_f32(s.time / 5.5) * 5.5
+        if cycle > 2.2 && cycle < 2.35 && s.py > 0.85 && s.slamming == 0 {
+            btn = btn | vogelleiche_web.BTN_SLAM
+        }
+        if cycle > 4.6 && cycle < 4.72 && s.grav_flip_cd <= 0.0 {
+            btn = btn | vogelleiche_web.BTN_GRAV_FLIP
+        }
+        // Avoid walking straight into walls in auto-pilot
+        let look_x = s.px + vogelleiche_web.cos_f32(s.yaw) * 1.35
+        let look_z = s.pz + vogelleiche_web.sin_f32(s.yaw) * 1.35
+        if arena_solid(look_x, look_z) {
+            s.yaw += 2.6 * dt
+            right = 1.0
+        }
+    } else {
+        // Manual look (mouse + keyboard turn fallback)
+        s.yaw += mouse_dx * 0.0028
+        s.pitch = vogelleiche_web.clamp_f32(s.pitch - mouse_dy * 0.0024, -0.78, 0.78)
+        if vogelleiche_web.btn_down(btn, vogelleiche_web.BTN_TURN_L) {
+            s.yaw -= 2.4 * dt
+        }
+        if vogelleiche_web.btn_down(btn, vogelleiche_web.BTN_TURN_R) {
+            s.yaw += 2.4 * dt
+        }
+    }
+    s.yaw = vogelleiche_web.wrap_angle_f32(s.yaw)
+
+    // Timers
+    if s.fire_cd > 0.0 { s.fire_cd -= dt }
+    if s.recoil > 0.0 { s.recoil = vogelleiche_web.max_f32(0.0, s.recoil - dt * 4.5) }
+    if s.muzzle_flash > 0.0 { s.muzzle_flash -= dt }
+    if s.hurt_flash > 0.0 { s.hurt_flash -= dt }
+    if s.bhop_window > 0.0 { s.bhop_window -= dt }
+    if s.slam_window > 0.0 { s.slam_window -= dt }
+    if s.grav_flip_timer > 0.0 { s.grav_flip_timer -= dt }
+    if s.grav_flip_cd > 0.0 { s.grav_flip_cd -= dt }
+    if s.wall_kick_cd > 0.0 { s.wall_kick_cd -= dt }
+    if s.tech_timer > 0.0 {
+        s.tech_timer -= dt
+        if s.tech_timer <= 0.0 {
+            s.tech_code = TECH_NONE
+        }
+    }
+    if s.combo_timer > 0.0 {
+        s.combo_timer -= dt
+        if s.combo_timer <= 0.0 {
+            s.combo = 0
+        }
+    }
+
+    let fx = vogelleiche_web.cos_f32(s.yaw)
+    let fz = vogelleiche_web.sin_f32(s.yaw)
+    let rx = -fz
+    let rz = fx
+
+    let wish_x = fx * fwd + rx * right
+    let wish_z = fz * fwd + rz * right
+    let wish_len = vogelleiche_web.sqrt_f32(wish_x * wish_x + wish_z * wish_z)
+    if wish_len > 1.0 {
+        wish_x = wish_x / wish_len
+        wish_z = wish_z / wish_len
+    }
+
+    // Horizontal acceleration: ground friction vs Quake air-strafe
+    let base_speed: f32 = 6.2
+    if s.grounded != 0 {
+        let friction = if s.bhop_window > 0.0 { 1.4 } else { 7.5 }
+        let drop = vogelleiche_web.max_f32(0.0, 1.0 - friction * dt)
+        s.vx *= drop
+        s.vz *= drop
+        let accel = 44.0 * dt
+        s.vx += wish_x * accel
+        s.vz += wish_z * accel
+        let spd = vogelleiche_web.sqrt_f32(s.vx * s.vx + s.vz * s.vz)
+        let cap = if s.bhop_window > 0.0 { 18.5 } else { base_speed }
+        if spd > cap {
+            let scale = cap / spd
+            s.vx *= scale
+            s.vz *= scale
+        }
+    } else {
+        // Air-strafe momentum gain
+        let cur_dot = s.vx * wish_x + s.vz * wish_z
+        let add_spd = vogelleiche_web.clamp_f32(5.4 - cur_dot, 0.0, 16.0 * dt)
+        s.vx += wish_x * add_spd
+        s.vz += wish_z * add_spd
+    }
+
+    let jump_down = vogelleiche_web.btn_down(btn, vogelleiche_web.BTN_JUMP)
+    let jump_edge = vogelleiche_web.btn_just_pressed(btn, prev, vogelleiche_web.BTN_JUMP)
+    let slam_edge = vogelleiche_web.btn_just_pressed(btn, prev, vogelleiche_web.BTN_SLAM)
+    let grav_edge = vogelleiche_web.btn_just_pressed(btn, prev, vogelleiche_web.BTN_GRAV_FLIP)
+
+    // 5. Gravity-Flip Pulse (RMB / G)
+    if (grav_edge || (s.autopilot != 0 && vogelleiche_web.btn_down(btn, vogelleiche_web.BTN_GRAV_FLIP))) && s.grav_flip_cd <= 0.0 {
+        s.grav_flip_timer = 1.15
+        s.grav_flip_cd = 2.6
+        s.vy = vogelleiche_web.max_f32(s.vy + 6.5, 8.2)
+        s.grounded = 0
+        arena_set_tech(mut s, TECH_GRAV_FLIP)
+        s.sfx.push(vogelleiche_web.SFX_GRAV_FLIP)
+        arena_burst(mut s, s.px, s.py + 0.3, s.pz, vogelleiche_web.pack_rgba(56, 214, 245), 6)
+    }
+
+    // 2. Slam-Storage dive initiation (Shift / C while airborne)
+    if (slam_edge || (s.autopilot != 0 && vogelleiche_web.btn_down(btn, vogelleiche_web.BTN_SLAM))) && s.grounded == 0 && s.py > 0.35 && s.slamming == 0 {
+        s.slamming = 1
+        s.vy = -26.0
+        s.slam_charge = vogelleiche_web.clamp_f32(s.py * 0.45, 0.35, 1.0)
+        s.grav_flip_timer = 0.0
+    }
+
+    // 1. Bunny-Hop & 2. Slam-Storage Launch & 4. Wall-Kick
+    if jump_down && (s.grounded != 0 || s.slam_window > 0.0) {
+        if s.slam_window > 0.0 {
+            // Slam-storage super-jump!
+            s.vy = 20.0 + 6.0 * s.slam_charge
+            s.vx += wish_x * 4.5
+            s.vz += wish_z * 4.5
+            s.slam_window = 0.0
+            s.slam_charge = 0.0
+            s.grounded = 0
+            s.bhop_chain += 1
+            arena_set_tech(mut s, TECH_SLAM_STORAGE)
+            s.sfx.push(vogelleiche_web.SFX_SLAM_LAUNCH)
+            arena_burst(mut s, s.px, 0.1, s.pz, vogelleiche_web.pack_rgba(255, 224, 92), 8)
+        } else {
+            // Standard jump or Bunny-Hop chain
+            s.vy = 9.4
+            s.grounded = 0
+            if s.bhop_window > 0.0 {
+                s.bhop_chain += 1
+                let boost = 1.15
+                s.vx *= boost
+                s.vz *= boost
+                let spd = vogelleiche_web.sqrt_f32(s.vx * s.vx + s.vz * s.vz)
+                if spd < 7.8 && wish_len > 0.1 {
+                    s.vx = wish_x * 7.8
+                    s.vz = wish_z * 7.8
+                } else if spd > 18.0 {
+                    let cap_s = 18.0 / spd
+                    s.vx *= cap_s
+                    s.vz *= cap_s
+                }
+                s.bhop_window = 0.0
+                s.sfx.push(vogelleiche_web.SFX_BHOP)
+                if s.bhop_chain >= 2 {
+                    arena_set_tech(mut s, TECH_BHOP)
+                }
+            } else {
+                s.bhop_chain = 1
+            }
+        }
+    } else if jump_edge && s.grounded == 0 && s.wall_kick_cd <= 0.0 {
+        // 4. Wall-Kick / Wall-Vault when airborne next to a wall
+        let nx: f32 = 0.0
+        let nz: f32 = 0.0
+        if arena_solid(s.px + 0.65, s.pz) { nx -= 1.0 }
+        if arena_solid(s.px - 0.65, s.pz) { nx += 1.0 }
+        if arena_solid(s.px, s.pz + 0.65) { nz -= 1.0 }
+        if arena_solid(s.px, s.pz - 0.65) { nz += 1.0 }
+        let nlen = vogelleiche_web.sqrt_f32(nx * nx + nz * nz)
+        if nlen > 0.1 {
+            s.vx += (nx / nlen) * 8.8
+            s.vz += (nz / nlen) * 8.8
+            s.vy = 10.6
+            s.wall_kick_cd = 0.25
+            s.bhop_chain += 1
+            arena_set_tech(mut s, TECH_WALL_KICK)
+            s.sfx.push(vogelleiche_web.SFX_WALL_KICK)
+            arena_burst(mut s, s.px, s.py + 0.4, s.pz, vogelleiche_web.pack_rgba(240, 240, 240), 5)
+        }
+    }
+
+    // 3. Rocket / Recoil Fire
+    if vogelleiche_web.btn_down(btn, vogelleiche_web.BTN_FIRE) && s.fire_cd <= 0.0 {
+        arena_fire_rocket(mut s)
+    }
+
+    // Gravity & vertical integration
+    let grav: f32 = if s.grav_flip_timer > 0.0 { 4.2 } else { -26.0 }
+    s.vy += grav * dt
+    if s.py > 4.2 && s.vy > 0.0 {
+        s.vy *= 0.6
+    }
+    s.py += s.vy * dt
+    if s.py > 4.6 {
+        s.py = 4.6
+        if s.vy > 0.0 { s.vy = 0.0 }
+    }
+
+    // Landing check + Slam impact
+    if s.py <= 0.0 {
+        s.py = 0.0
+        if s.grounded == 0 {
+            if s.slamming != 0 {
+                s.slamming = 0
+                s.slam_window = 0.34
+                s.sfx.push(vogelleiche_web.SFX_SLAM)
+                arena_splash(mut s, s.px, 0.2, s.pz, 3.2, 48.0)
+            } else {
+                s.bhop_window = 0.22
+            }
+        } else if s.bhop_window <= 0.0 {
+            s.bhop_chain = 0
+        }
+        s.vy = 0.0
+        s.grounded = 1
+    }
+
+    // Horizontal collision slide
+    let r: f32 = 0.32
+    let nx_pos = s.px + s.vx * dt
+    if !arena_solid(nx_pos + r, s.pz) && !arena_solid(nx_pos - r, s.pz) && !arena_solid(nx_pos, s.pz + r) && !arena_solid(nx_pos, s.pz - r) {
+        s.px = nx_pos
+    } else {
+        s.vx = 0.0
+    }
+    let nz_pos = s.pz + s.vz * dt
+    if !arena_solid(s.px + r, nz_pos) && !arena_solid(s.px - r, nz_pos) && !arena_solid(s.px, nz_pos + r) && !arena_solid(s.px, nz_pos - r) {
+        s.pz = nz_pos
+    } else {
+        s.vz = 0.0
+    }
+
+    // Emerald Jump-Pad check
+    let pgx = vogelleiche_web.floor_f32(s.px).to_i32()
+    let pgy = vogelleiche_web.floor_f32(s.pz).to_i32()
+    if arena_cell(pgx, pgy) == 4 && s.py < 0.45 && s.vy <= 2.0 {
+        s.vy = 18.5
+        s.vx += (7.5 - s.px) * 0.85
+        s.vz += (7.5 - s.pz) * 0.85
+        s.grounded = 0
+        arena_set_tech(mut s, TECH_JUMP_PAD)
+        s.sfx.push(vogelleiche_web.SFX_SLAM_LAUNCH)
+        arena_burst(mut s, s.px, 0.15, s.pz, vogelleiche_web.pack_rgba(32, 232, 148), 7)
+    }
+
+    // Speedometer (Quake UPS scale: base 6.2 m/s ~= 320 UPS)
+    let horiz = vogelleiche_web.sqrt_f32(s.vx * s.vx + s.vz * s.vz)
+    s.ups = horiz * 52.0
+    if s.grounded != 0 {
+        s.bob_phase += horiz * dt * 1.9
+    }
+
+    // Update projectiles
+    for i in 0..MAX_PROJS {
+        if s.projs[i].active == 0 {
+            continue
+        }
+        s.projs[i].ttl -= dt
+        if s.projs[i].ttl <= 0.0 {
+            s.projs[i].active = 0
+            continue
+        }
+        s.projs[i].x += s.projs[i].vx * dt
+        s.projs[i].y += s.projs[i].vy * dt
+        s.projs[i].z += s.projs[i].vz * dt
+
+        if arena_solid(s.projs[i].x, s.projs[i].z) || s.projs[i].y <= 0.02 {
+            let hx = s.projs[i].x
+            let hy = vogelleiche_web.max_f32(0.15, s.projs[i].y)
+            let hz = s.projs[i].z
+            let owner = s.projs[i].owner
+            s.projs[i].active = 0
+            if owner == 0 {
+                arena_splash(mut s, hx, hy, hz, 2.5, 62.0)
+            }
+            continue
+        }
+
+        if s.projs[i].owner == 0 {
+            for e in 0..MAX_ENEMIES {
+                if s.enemies[e].active != 0 {
+                    let dx = s.enemies[e].x - s.projs[i].x
+                    let dz = s.enemies[e].z - s.projs[i].z
+                    if dx * dx + dz * dz < 0.58 {
+                        let hx = s.projs[i].x
+                        let hy = s.projs[i].y
+                        let hz = s.projs[i].z
+                        s.projs[i].active = 0
+                        arena_damage_enemy(mut s, e, 48.0)
+                        arena_splash(mut s, hx, hy, hz, 2.2, 34.0)
+                        break
+                    }
+                }
+            }
+        } else {
+            let dx = s.px - s.projs[i].x
+            let dz = s.pz - s.projs[i].z
+            if dx * dx + dz * dz < 0.42 && vogelleiche_web.abs_f32(s.py + 0.5 - s.projs[i].y) < 0.85 {
+                s.projs[i].active = 0
+                s.hp -= 10.0
+                s.hurt_flash = 0.25
+                s.sfx.push(vogelleiche_web.SFX_PLAYER_HIT)
+            }
+        }
+    }
+
+    // Update enemies
+    let alive: i32 = 0
+    for i in 0..MAX_ENEMIES {
+        if s.enemies[i].active == 0 {
+            continue
+        }
+        alive += 1
+        if s.enemies[i].hit_flash > 0.0 {
+            s.enemies[i].hit_flash -= dt
+        }
+        s.enemies[i].phase += dt * 3.2
+        let dx = s.px - s.enemies[i].x
+        let dz = s.pz - s.enemies[i].z
+        let dist = vogelleiche_web.sqrt_f32(dx * dx + dz * dz)
+        if dist > 0.05 {
+            let dir_x = dx / dist
+            let dir_z = dz / dist
+            let spd: f32 = if s.enemies[i].kind == 0 {
+                2.5
+            } else if s.enemies[i].kind == 1 {
+                3.1
+            } else {
+                0.9
+            }
+            if dist > 2.2 {
+                let nx = s.enemies[i].x + (dir_x + vogelleiche_web.sin_f32(s.enemies[i].phase) * 0.3) * spd * dt
+                let nz = s.enemies[i].z + (dir_z + vogelleiche_web.cos_f32(s.enemies[i].phase) * 0.3) * spd * dt
+                if !arena_solid(nx, s.enemies[i].z) { s.enemies[i].x = nx }
+                if !arena_solid(s.enemies[i].x, nz) { s.enemies[i].z = nz }
+            }
+            if s.enemies[i].kind == 1 {
+                s.enemies[i].y = 0.85 + vogelleiche_web.sin_f32(s.enemies[i].phase) * 0.25
+            }
+            s.enemies[i].cooldown -= dt
+            if s.enemies[i].cooldown <= 0.0 && dist < 11.5 {
+                s.enemies[i].cooldown = if s.enemies[i].kind == 2 { 1.35 } else { 2.0 }
+                for p in 0..MAX_PROJS {
+                    if s.projs[p].active == 0 {
+                        s.projs[p].active = 1
+                        s.projs[p].owner = 1
+                        s.projs[p].kind = 1
+                        s.projs[p].x = s.enemies[i].x
+                        s.projs[p].y = s.enemies[i].y + 0.5
+                        s.projs[p].z = s.enemies[i].z
+                        s.projs[p].vx = dir_x * 6.8
+                        s.projs[p].vy = ((s.py + 0.45) - (s.enemies[i].y + 0.5)) / vogelleiche_web.max_f32(0.5, dist) * 6.8
+                        s.projs[p].vz = dir_z * 6.8
+                        s.projs[p].ttl = 2.6
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // Pickups
+    for i in 0..MAX_PICKUPS {
+        if s.pickups[i].active == 0 {
+            continue
+        }
+        s.pickups[i].phase += dt * 3.0
+        let dx = s.px - s.pickups[i].x
+        let dz = s.pz - s.pickups[i].y
+        if dx * dx + dz * dz < 0.85 {
+            s.pickups[i].active = 0
+            s.hp = vogelleiche_web.min_f32(s.max_hp, s.hp + 30.0)
+            s.score += 150
+            s.sfx.push(vogelleiche_web.SFX_PICKUP)
+        }
+    }
+
+    // Update particles
+    for i in 0..MAX_PARTS {
+        if s.parts[i].active == 0 {
+            continue
+        }
+        s.parts[i].ttl -= dt
+        if s.parts[i].ttl <= 0.0 {
+            s.parts[i].active = 0
+            continue
+        }
+        s.parts[i].vy -= 12.0 * dt
+        s.parts[i].x += s.parts[i].vx * dt
+        s.parts[i].y = vogelleiche_web.max_f32(0.05, s.parts[i].y + s.parts[i].vy * dt)
+        s.parts[i].z += s.parts[i].vz * dt
+    }
+
+    // Wave clear / respawn
+    if alive == 0 {
+        s.wave += 1
+        s.hp = vogelleiche_web.min_f32(s.max_hp, s.hp + 25.0)
+        s.score += 500
+        s.sfx.push(vogelleiche_web.SFX_WAVE_CLEAR)
+        arena_spawn_wave(mut s)
+    }
+
+    // Auto-revive on death so demo stays playable
+    if s.hp <= 0.0 {
+        s.hp = 100.0
+        s.px = 7.5
+        s.pz = 7.5
+        s.py = 0.0
+        s.vx = 0.0
+        s.vz = 0.0
+        s.hurt_flash = 0.45
+    }
+}
+
+priv fn arena_render_sprite(
+    s: DemoEngine,
+    mut fb: [u32],
+    w: i32,
+    h: i32,
+    horizon: i32,
+    wx: f32,
+    wy: f32,
+    wz: f32,
+    size: f32,
+    body_col: u32,
+    trim_col: u32,
+    hp_ratio: f32,
+) {
+    let dx = wx - s.px
+    let dz = wz - s.pz
+    let cy = vogelleiche_web.cos_f32(s.yaw)
+    let sy = vogelleiche_web.sin_f32(s.yaw)
+    let depth = dx * cy + dz * sy
+    if depth <= 0.25 {
+        return
+    }
+    let side = -dx * sy + dz * cy
+    let fov_scale = w.to_f32() * 0.72
+    let screen_x = (w.to_f32() * 0.5 + (side / depth) * fov_scale).to_i32()
+    let spr_h = ((size / depth) * fov_scale).to_i32()
+    if spr_h <= 1 || spr_h > 260 {
+        return
+    }
+    let spr_w = (spr_h * 3) / 4
+    let eye_h = 0.55 + s.py
+    let y_off = (((eye_h - wy) / depth) * fov_scale).to_i32()
+    let bottom = horizon + y_off
+    let top = bottom - spr_h
+    let left = screen_x - spr_w / 2
+    let right = left + spr_w
+
+    let fog = vogelleiche_web.clamp_f32(1.0 - depth / 18.0, 0.22, 1.0)
+    let br = ((body_col & 255).to_f32() * fog).to_u32()
+    let bg = (((body_col >> 8) & 255).to_f32() * fog).to_u32()
+    let bb = (((body_col >> 16) & 255).to_f32() * fog).to_u32()
+    let shaded_body = vogelleiche_web.pack_rgba(br, bg, bb)
+
+    let x = left
+    while x < right {
+        if x >= 0 && x < w && depth < s.zbuf[x.to_u64()] {
+            let u = ((x - left) * 8) / vogelleiche_web.max_f32(1.0, spr_w.to_f32()).to_i32()
+            let y = if top < 0 { 0 } else { top }
+            let y_end = if bottom > h { h } else { bottom }
+            while y < y_end {
+                let v = ((y - top) * 8) / vogelleiche_web.max_f32(1.0, spr_h.to_f32()).to_i32()
+                let is_core = (u >= 1 && u <= 6) && (v >= 1 && v <= 7)
+                let is_eye = v == 2 && (u == 2 || u == 5)
+                if is_eye {
+                    vogelleiche_web.put_pixel(mut fb, w, h, x, y, trim_col)
+                } else if is_core {
+                    let col = if u == 1 || u == 6 || v == 1 { trim_col } else { shaded_body }
+                    vogelleiche_web.put_pixel(mut fb, w, h, x, y, col)
+                }
+                y += 1
+            }
+        }
+        x += 1
+    }
+
+    // HP bar above damaged enemy
+    if hp_ratio > 0.0 && hp_ratio < 0.99 && screen_x >= 0 && screen_x < w && depth < s.zbuf[screen_x.to_u64()] {
+        let bw = if spr_w < 10 { 10 } else if spr_w > 26 { 26 } else { spr_w }
+        let bx = screen_x - bw / 2
+        let by = top - 5
+        let fill_w = (bw.to_f32() * vogelleiche_web.clamp_f32(hp_ratio, 0.0, 1.0)).to_i32()
+        vogelleiche_web.fill_rect(mut fb, w, h, bx, by, bw, 3, vogelleiche_web.pack_rgba(24, 16, 18))
+        vogelleiche_web.fill_rect(mut fb, w, h, bx, by, fill_w, 3, vogelleiche_web.pack_rgba(229, 30, 59))
+    }
+}
+
+priv fn arena_render(mut s: DemoEngine, mut fb: [u32], w: i32, h: i32) {
+    let horizon = (h / 2) + (s.pitch * 68.0).to_i32() + (s.py * 9.0).to_i32()
+    let grav_active = s.grav_flip_timer > 0.0
+
+    // Ceiling & floor gradient
+    let y: i32 = 0
+    while y < h {
+        let row_col = if y < horizon {
+            let t = vogelleiche_web.clamp_f32((horizon - y).to_f32() / 110.0, 0.0, 1.0)
+            if grav_active {
+                vogelleiche_web.pack_rgba(12 + (t * 14.0).to_u32(), 24 + (t * 42.0).to_u32(), 36 + (t * 58.0).to_u32())
+            } else {
+                vogelleiche_web.pack_rgba(14 + (t * 22.0).to_u32(), 9 + (t * 8.0).to_u32(), 12 + (t * 12.0).to_u32())
+            }
+        } else {
+            let t = vogelleiche_web.clamp_f32((y - horizon).to_f32() / 110.0, 0.0, 1.0)
+            let band = if (((y - horizon) / 6) & 1) == 0 { 4 } else { 0 }
+            vogelleiche_web.pack_rgba(22 + (t * 34.0).to_u32() + band, 19 + (t * 26.0).to_u32() + band, 21 + (t * 28.0).to_u32() + band)
+        }
+        let row = y * w
+        let x: i32 = 0
+        while x < w {
+            fb[(row + x).to_u64()] = row_col
+            x += 1
+        }
+        y += 1
+    }
+
+    // 320-column DDA raycaster with procedural stone/brick/crimson wall textures
+    let dir_x = vogelleiche_web.cos_f32(s.yaw)
+    let dir_z = vogelleiche_web.sin_f32(s.yaw)
+    let plane_x = -dir_z * 0.68
+    let plane_z = dir_x * 0.68
+    let eye_h = 0.55 + s.py
+
+    let col: i32 = 0
+    while col < w {
+        let cam_x = (2.0 * col.to_f32() / w.to_f32()) - 1.0
+        let rdx = dir_x + plane_x * cam_x
+        let rdz = dir_z + plane_z * cam_x
+
+        let map_x = vogelleiche_web.floor_f32(s.px).to_i32()
+        let map_z = vogelleiche_web.floor_f32(s.pz).to_i32()
+
+        let delta_x = if vogelleiche_web.abs_f32(rdx) < 0.00001 { 1e6 } else { vogelleiche_web.abs_f32(1.0 / rdx) }
+        let delta_z = if vogelleiche_web.abs_f32(rdz) < 0.00001 { 1e6 } else { vogelleiche_web.abs_f32(1.0 / rdz) }
+
+        let step_x: i32 = if rdx < 0.0 { -1 } else { 1 }
+        let side_x: f32 = if rdx < 0.0 { (s.px - map_x.to_f32()) * delta_x } else { (map_x.to_f32() + 1.0 - s.px) * delta_x }
+        let step_z: i32 = if rdz < 0.0 { -1 } else { 1 }
+        let side_z: f32 = if rdz < 0.0 { (s.pz - map_z.to_f32()) * delta_z } else { (map_z.to_f32() + 1.0 - s.pz) * delta_z }
+
+        let hit_cell: u32 = 0
+        let side: i32 = 0
+        let steps: i32 = 0
+        while steps < 36 {
+            if side_x < side_z {
+                side_x += delta_x
+                map_x += step_x
+                side = 0
+            } else {
+                side_z += delta_z
+                map_z += step_z
+                side = 1
+            }
+            let c = arena_cell(map_x, map_z)
+            if c == 1 || c == 2 || c == 3 {
+                hit_cell = c
+                break
+            }
+            steps += 1
+        }
+
+        let perp = if side == 0 { side_x - delta_x } else { side_z - delta_z }
+        let dist = vogelleiche_web.max_f32(0.18, perp)
+        s.zbuf[col.to_u64()] = dist
+
+        let wall_h = (h.to_f32() * 1.15 / dist).to_i32()
+        let wall_bottom = horizon + ((eye_h / dist) * h.to_f32() * 1.15).to_i32()
+        let wall_top = wall_bottom - wall_h
+
+        let wall_x = if side == 0 { s.pz + dist * rdz } else { s.px + dist * rdx }
+        let frac_x = wall_x - vogelleiche_web.floor_f32(wall_x)
+        let tex_u = (frac_x * 16.0).to_i32() & 15
+
+        let shade = vogelleiche_web.clamp_f32(1.0 - dist / 18.0, 0.16, 1.0) * (if side == 1 { 0.78 } else { 1.0 })
+        let y0 = if wall_top < 0 { 0 } else { wall_top }
+        let y1 = if wall_bottom > h { h } else { wall_bottom }
+        let span = if wall_h > 0 { wall_h } else { 1 }
+
+        let py = y0
+        while py < y1 {
+            let tex_v = (((py - wall_top) * 16) / span) & 15
+            let mortar = tex_v == 0 || tex_v == 8 || ((tex_v < 8 && tex_u == 0) || (tex_v >= 8 && tex_u == 8))
+            let r_base: f32 = if hit_cell == 1 {
+                if mortar { 26.0 } else { 62.0 }
+            } else if hit_cell == 2 {
+                if mortar { 34.0 } else { 142.0 }
+            } else {
+                if tex_v == 7 || tex_v == 8 { 235.0 } else if mortar { 42.0 } else { 128.0 }
+            }
+            let g_base: f32 = if hit_cell == 1 {
+                if mortar { 24.0 } else { 58.0 }
+            } else if hit_cell == 2 {
+                if mortar { 22.0 } else { 68.0 }
+            } else {
+                if tex_v == 7 || tex_v == 8 { 38.0 } else { 24.0 }
+            }
+            let b_base: f32 = if hit_cell == 1 {
+                if mortar { 30.0 } else { 70.0 }
+            } else if hit_cell == 2 {
+                if mortar { 20.0 } else { 48.0 }
+            } else {
+                if tex_v == 7 || tex_v == 8 { 68.0 } else { 36.0 }
+            }
+            fb[(py * w + col).to_u64()] = vogelleiche_web.pack_rgba(
+                (r_base * shade).to_u32(),
+                (g_base * shade).to_u32(),
+                (b_base * shade).to_u32(),
+            )
+            py += 1
+        }
+        col += 1
+    }
+
+    // Render pickups
+    for i in 0..MAX_PICKUPS {
+        if s.pickups[i].active != 0 {
+            let bob = 0.25 + vogelleiche_web.sin_f32(s.pickups[i].phase) * 0.1
+            arena_render_sprite(
+                s, mut fb, w, h, horizon,
+                s.pickups[i].x, bob, s.pickups[i].y, 0.42,
+                vogelleiche_web.pack_rgba(34, 224, 146),
+                vogelleiche_web.pack_rgba(240, 255, 245),
+                1.0,
+            )
+        }
+    }
+
+    // Render enemies
+    for i in 0..MAX_ENEMIES {
+        if s.enemies[i].active != 0 {
+            let e = s.enemies[i]
+            let body = if e.hit_flash > 0.0 {
+                vogelleiche_web.pack_rgba(255, 250, 245)
+            } else if e.kind == 0 {
+                vogelleiche_web.pack_rgba(218, 34, 62)
+            } else if e.kind == 1 {
+                vogelleiche_web.pack_rgba(236, 152, 34)
+            } else {
+                vogelleiche_web.pack_rgba(148, 42, 74)
+            }
+            let trim = if e.kind == 1 {
+                vogelleiche_web.pack_rgba(56, 224, 245)
+            } else {
+                vogelleiche_web.pack_rgba(255, 212, 96)
+            }
+            arena_render_sprite(
+                s, mut fb, w, h, horizon,
+                e.x, e.y, e.z, if e.kind == 2 { 1.15 } else { 0.92 },
+                body, trim, e.hp / vogelleiche_web.max_f32(1.0, e.max_hp),
+            )
+        }
+    }
+
+    // Render projectiles
+    for i in 0..MAX_PROJS {
+        if s.projs[i].active != 0 {
+            let p = s.projs[i]
+            let col_p = if p.owner == 0 {
+                vogelleiche_web.pack_rgba(255, 168, 48)
+            } else {
+                vogelleiche_web.pack_rgba(56, 224, 255)
+            }
+            arena_render_sprite(s, mut fb, w, h, horizon, p.x, p.y, p.z, 0.28, col_p, vogelleiche_web.pack_rgba(255, 255, 255), 1.0)
+        }
+    }
+
+    // Render 3D spark particles
+    let fov_s = w.to_f32() * 0.72
+    for i in 0..MAX_PARTS {
+        if s.parts[i].active != 0 {
+            let pt = s.parts[i]
+            let dx = pt.x - s.px
+            let dz = pt.z - s.pz
+            let depth = dx * dir_x + dz * dir_z
+            if depth > 0.25 {
+                let side = -dx * dir_z + dz * dir_x
+                let sx = (w.to_f32() * 0.5 + (side / depth) * fov_s).to_i32()
+                let sy = horizon + (((eye_h - pt.y) / depth) * fov_s).to_i32()
+                if sx >= 0 && sx < w && depth < s.zbuf[sx.to_u64()] {
+                    vogelleiche_web.fill_rect(mut fb, w, h, sx - 1, sy - 1, 2, 2, pt.color)
+                }
+            }
+        }
+    }
+
+    // High-speed radial speed lines (> 460 UPS)
+    if s.ups > 460.0 {
+        let speed_col = if grav_active {
+            vogelleiche_web.pack_rgba(56, 224, 245)
+        } else {
+            vogelleiche_web.pack_rgba(229, 30, 59)
+        }
+        let streak_len = vogelleiche_web.clamp_f32((s.ups - 460.0) * 0.08, 6.0, 26.0).to_i32()
+        vogelleiche_web.draw_line(mut fb, w, h, 0, 22, streak_len, 30, speed_col)
+        vogelleiche_web.draw_line(mut fb, w, h, 0, h - 22, streak_len, h - 30, speed_col)
+        vogelleiche_web.draw_line(mut fb, w, h, w - 1, 22, w - 1 - streak_len, 30, speed_col)
+        vogelleiche_web.draw_line(mut fb, w, h, w - 1, h - 22, w - 1 - streak_len, h - 30, speed_col)
+    }
+
+    // Chunky retro rocket-launcher viewmodel
+    let bob_x = (vogelleiche_web.sin_f32(s.bob_phase) * 5.0).to_i32()
+    let bob_y = (vogelleiche_web.abs_f32(vogelleiche_web.cos_f32(s.bob_phase)) * 4.0).to_i32() + (s.recoil * 12.0).to_i32()
+    let gx = w / 2 - 14 + bob_x
+    let gy = h - 36 + bob_y
+    if s.muzzle_flash > 0.0 {
+        vogelleiche_web.draw_circle(mut fb, w, h, gx + 14, gy - 4, 11, vogelleiche_web.pack_rgba(255, 198, 64))
+        vogelleiche_web.draw_circle(mut fb, w, h, gx + 14, gy - 4, 6, vogelleiche_web.pack_rgba(255, 250, 220))
+    }
+    vogelleiche_web.fill_rect(mut fb, w, h, gx + 4, gy, 20, 38, vogelleiche_web.pack_rgba(38, 38, 44))
+    vogelleiche_web.fill_rect(mut fb, w, h, gx + 7, gy + 2, 14, 34, vogelleiche_web.pack_rgba(62, 62, 70))
+    vogelleiche_web.fill_rect(mut fb, w, h, gx + 10, gy + 6, 8, 5, vogelleiche_web.pack_rgba(229, 30, 59))
+    vogelleiche_web.fill_rect(mut fb, w, h, gx + 9, gy - 3, 10, 5, vogelleiche_web.pack_rgba(20, 20, 24))
+
+    // Hurt vignette tint
+    if s.hurt_flash > 0.0 {
+        vogelleiche_web.fill_rect_alpha(mut fb, w, h, 0, 0, w, h, vogelleiche_web.pack_rgba(229, 20, 42), 75)
+    }
+
+    // Crisp cyan crosshair
+    let cx = w / 2
+    let cy = h / 2
+    let xhair = vogelleiche_web.pack_rgba(56, 228, 248)
+    vogelleiche_web.fill_rect(mut fb, w, h, cx - 5, cy, 4, 1, xhair)
+    vogelleiche_web.fill_rect(mut fb, w, h, cx + 2, cy, 4, 1, xhair)
+    vogelleiche_web.fill_rect(mut fb, w, h, cx, cy - 5, 1, 4, xhair)
+    vogelleiche_web.fill_rect(mut fb, w, h, cx, cy + 2, 1, 4, xhair)
+
+    // Top HUD bar
+    vogelleiche_web.fill_rect_alpha(mut fb, w, h, 0, 0, w, 14, vogelleiche_web.pack_rgba(10, 10, 12), 195)
+    let white = vogelleiche_web.pack_rgba(240, 240, 242)
+    let crimson = vogelleiche_web.pack_rgba(229, 30, 59)
+    let cyan = vogelleiche_web.pack_rgba(56, 224, 245)
+    let amber = vogelleiche_web.pack_rgba(255, 196, 56)
+
+    vogelleiche_web.draw_text_5x7(mut fb, w, h, 4, 4, "W", crimson, 1)
+    let cur = vogelleiche_web.draw_int_5x7(mut fb, w, h, 10, 4, s.wave, white, 1)
+    vogelleiche_web.draw_text_5x7(mut fb, w, h, cur + 6, 4, "HP", crimson, 1)
+    cur = vogelleiche_web.draw_int_5x7(mut fb, w, h, cur + 20, 4, s.hp.to_i32(), white, 1)
+    vogelleiche_web.draw_text_5x7(mut fb, w, h, cur + 6, 4, "UPS", cyan, 1)
+    cur = vogelleiche_web.draw_int_5x7(mut fb, w, h, cur + 26, 4, s.ups.to_i32(), if s.ups > 460.0 { amber } else { white }, 1)
+    vogelleiche_web.draw_text_5x7(mut fb, w, h, cur + 6, 4, "K", crimson, 1)
+    let _ = vogelleiche_web.draw_int_5x7(mut fb, w, h, cur + 14, 4, s.kills, white, 1)
+
+    if s.autopilot != 0 {
+        vogelleiche_web.draw_text_5x7(mut fb, w, h, w - 92, 4, "AI", cyan, 1)
+    }
+
+    // Bottom-left tech banner
+    if s.tech_code != TECH_NONE {
+        let label = match s.tech_code {
+            1 => "TECH: BHOP CHAIN!",
+            2 => "TECH: SLAM STORAGE!",
+            3 => "TECH: ROCKET JUMP!",
+            4 => "TECH: WALL KICK!",
+            5 => "TECH: GRAV FLIP!",
+            6 => "TECH: JUMP PAD!",
+            _ => "",
+        }
+        let bw = vogelleiche_web.measure_text_5x7(label, 1) + 8
+        vogelleiche_web.fill_rect_alpha(mut fb, w, h, 4, h - 16, bw, 12, vogelleiche_web.pack_rgba(14, 14, 18), 210)
+        vogelleiche_web.stroke_rect(mut fb, w, h, 4, h - 16, bw, 12, crimson)
+        vogelleiche_web.draw_text_5x7(mut fb, w, h, 8, h - 13, label, amber, 1)
+    }
+
+    // Top-right 16x16 live mini-radar (2px per tile = 32x32)
+    let rx0 = w - 36
+    let ry0 = 18
+    vogelleiche_web.fill_rect_alpha(mut fb, w, h, rx0 - 1, ry0 - 1, 34, 34, vogelleiche_web.pack_rgba(8, 8, 10), 200)
+    vogelleiche_web.stroke_rect(mut fb, w, h, rx0 - 1, ry0 - 1, 34, 34, vogelleiche_web.pack_rgba(52, 52, 58))
+    let my: i32 = 0
+    while my < 16 {
+        let mx: i32 = 0
+        while mx < 16 {
+            let cell = arena_cell(mx, my)
+            if cell != 0 {
+                let mc = if cell == 4 {
+                    vogelleiche_web.pack_rgba(32, 224, 140)
+                } else if cell == 3 {
+                    vogelleiche_web.pack_rgba(180, 32, 52)
+                } else {
+                    vogelleiche_web.pack_rgba(72, 72, 80)
+                }
+                vogelleiche_web.fill_rect(mut fb, w, h, rx0 + mx * 2, ry0 + my * 2, 2, 2, mc)
+            }
+            mx += 1
+        }
+        my += 1
+    }
+    for i in 0..MAX_ENEMIES {
+        if s.enemies[i].active != 0 {
+            let ex = rx0 + (s.enemies[i].x * 2.0).to_i32()
+            let ey = ry0 + (s.enemies[i].z * 2.0).to_i32()
+            vogelleiche_web.fill_rect(mut fb, w, h, ex, ey, 2, 2, vogelleiche_web.pack_rgba(255, 64, 72))
+        }
+    }
+    let plx = rx0 + (s.px * 2.0).to_i32()
+    let ply = ry0 + (s.pz * 2.0).to_i32()
+    vogelleiche_web.fill_rect(mut fb, w, h, plx, ply, 2, 2, cyan)
+}
