@@ -1,0 +1,459 @@
+namespace vogelleiche_picking
+
+/// Controls whether back-facing triangles are culled during ray-mesh intersection.
+@derive(Copy, Eq, Hash)
+pub enum Backfaces {
+    /// Cull triangles whose winding faces away from the ray (`det < EPSILON`).
+    Cull
+    /// Intersect both front-facing and back-facing triangles.
+    Include
+}
+
+/// Returns the default `Backfaces` mode (`Backfaces.Cull`).
+pub fn Backfaces.default() -> Backfaces {
+    .Cull
+}
+
+impl Default for Backfaces {
+    fn default() -> Backfaces {
+        Backfaces.default()
+    }
+}
+
+/// Hit data for an intersection between a ray and a single triangle.
+@derive(Copy, Eq)
+pub struct RayTriangleHit {
+    /// Distance along the ray from `ray.origin` to the intersection point.
+    pub distance: f32
+    /// Möller–Trumbore barycentric coordinates `(u, v)` where `P = (1 - u - v) * v0 + u * v1 + v * v2`.
+    pub barycentric_coords: (f32, f32)
+}
+
+/// Hit data for an intersection between a ray and a 3D mesh.
+@derive(Eq)
+pub struct RayMeshHit {
+    /// Intersection point in world space.
+    pub point: vogelleiche_math.Vec3
+    /// Surface normal at the intersection in world space.
+    pub normal: vogelleiche_math.Vec3
+    /// Barycentric coordinates `(w, u, v)` where `w = 1 - u - v` and `P = w * v0 + u * v1 + v * v2`.
+    pub barycentric_coords: vogelleiche_math.Vec3
+    /// Distance from the world-space ray origin to `point`.
+    pub distance: f32
+    /// World-space vertices `(v0, v1, v2)` of the hit triangle.
+    pub triangle: Option<(vogelleiche_math.Vec3, vogelleiche_math.Vec3, vogelleiche_math.Vec3)>
+    /// Interpolated UV coordinate at the hit point, if the mesh has `ATTRIBUTE_UV_0`.
+    pub uv: Option<vogelleiche_math.Vec2>
+    /// Zero-based index of the hit triangle in the mesh.
+    pub triangle_index: Option<u64>
+}
+
+/// Computes the Möller–Trumbore ray-triangle intersection for `ray` against `(v0, v1, v2)`.
+///
+/// Respects `backfaces` culling (`Backfaces.Cull` rejects `det < EPSILON`; `Backfaces.Include`
+/// rejects `|det| < EPSILON`).
+pub fn ray_triangle_intersection(
+    ray: vogelleiche_shape.Ray3d,
+    v0: vogelleiche_math.Vec3,
+    v1: vogelleiche_math.Vec3,
+    v2: vogelleiche_math.Vec3,
+    backfaces: Backfaces,
+) -> Option<RayTriangleHit> {
+    let e1 = v1.sub(v0)
+    let e2 = v2.sub(v0)
+    let dir = ray.direction.as_vec3()
+    let p_vec = dir.cross(e2)
+    let det = e1.dot(p_vec)
+
+    match backfaces {
+        .Cull => {
+            if det < std.f32.EPSILON {
+                return .None
+            }
+        }
+        .Include => {
+            if vogelleiche_math.abs(det) < std.f32.EPSILON {
+                return .None
+            }
+        }
+    }
+
+    let inv_det = 1.0 / det
+    let t_vec = ray.origin.sub(v0)
+    let u = t_vec.dot(p_vec) * inv_det
+    if u < 0.0 || u > 1.0 {
+        return .None
+    }
+
+    let q_vec = t_vec.cross(e1)
+    let v = dir.dot(q_vec) * inv_det
+    if v < 0.0 || u + v > 1.0 {
+        return .None
+    }
+
+    let t = e2.dot(q_vec) * inv_det
+    .Some(RayTriangleHit {
+        distance: t
+        barycentric_coords: (u, v)
+    })
+}
+
+/// NaN-safe max returning the non-NaN argument when one side is NaN.
+priv fn nan_safe_max_f32(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) {
+        b
+    } else if std.f32.is_nan(b) {
+        a
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+/// NaN-safe min returning the non-NaN argument when one side is NaN.
+priv fn nan_safe_min_f32(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) {
+        b
+    } else if std.f32.is_nan(b) {
+        a
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Tests `ray` against a model-space `aabb` transformed by `model_to_world`.
+///
+/// Returns the model-space entry distance (`>= 0.0`) if intersected, or `.None` on miss.
+pub fn ray_aabb_intersection_3d(
+    ray: vogelleiche_shape.Ray3d,
+    aabb: vogelleiche_shape.Aabb3d,
+    model_to_world: vogelleiche_math.Affine3A,
+) -> Option<f32> {
+    let world_to_model = model_to_world.inverse()
+    let ray_dir = world_to_model.transform_vector3(ray.direction.as_vec3())
+    let ray_origin = world_to_model.transform_point3(ray.origin)
+
+    let inv_x = 1.0 / ray_dir.x
+    let inv_y = 1.0 / ray_dir.y
+    let inv_z = 1.0 / ray_dir.z
+
+    let (min_x, max_x) = if ray_dir.x >= 0.0 { (aabb.min.x, aabb.max.x) } else { (aabb.max.x, aabb.min.x) }
+    let (min_y, max_y) = if ray_dir.y >= 0.0 { (aabb.min.y, aabb.max.y) } else { (aabb.max.y, aabb.min.y) }
+    let (min_z, max_z) = if ray_dir.z >= 0.0 { (aabb.min.z, aabb.max.z) } else { (aabb.max.z, aabb.min.z) }
+
+    let tmin_x = (min_x - ray_origin.x) * inv_x
+    let tmin_y = (min_y - ray_origin.y) * inv_y
+    let tmin_z = (min_z - ray_origin.z) * inv_z
+    let tmax_x = (max_x - ray_origin.x) * inv_x
+    let tmax_y = (max_y - ray_origin.y) * inv_y
+    let tmax_z = (max_z - ray_origin.z) * inv_z
+
+    let tmin = nan_safe_max_f32(nan_safe_max_f32(nan_safe_max_f32(tmin_x, tmin_y), tmin_z), 0.0)
+    let tmax = nan_safe_min_f32(nan_safe_min_f32(tmax_x, tmax_y), tmax_z)
+
+    if tmin <= tmax {
+        .Some(tmin)
+    } else {
+        .None
+    }
+}
+
+/// Casts `ray` against a `vogelleiche_mesh.Mesh` positioned by `transform`, with fast `Aabb3d`
+/// early-out and Möller–Trumbore triangle intersection.
+///
+/// Supports both indexed (`Indices.U16`, `Indices.U32`) and unindexed `TriangleList` meshes.
+pub fn ray_mesh_intersection(
+    ray: vogelleiche_shape.Ray3d,
+    mesh: vogelleiche_mesh.Mesh,
+    transform: vogelleiche_math.Affine3A,
+    backfaces: Backfaces,
+) -> Option<RayMeshHit> {
+    if mesh.primitive_topology != .TriangleList {
+        return .None
+    }
+
+    // Fast AABB early-out in model space.
+    let .Some(aabb) = mesh.compute_aabb() else {
+        return .None
+    }
+    if ray_aabb_intersection_3d(ray, aabb, transform).is_none() {
+        return .None
+    }
+
+    // Extract vertex positions (required).
+    let .Some(pos_attr) = mesh.attribute(vogelleiche_mesh.ATTRIBUTE_POSITION.id) else {
+        return .None
+    }
+    let positions: Vec<vogelleiche_math.Vec3> = []
+    if pos_attr is .Float32x3(ps) {
+        for i in 0..ps.len() {
+            positions.push(ps[i])
+        }
+    } else {
+        return .None
+    }
+    if positions.is_empty() {
+        return .None
+    }
+
+    // Extract optional vertex normals.
+    let normals: Vec<vogelleiche_math.Vec3> = []
+    let has_normals = false
+    if mesh.attribute(vogelleiche_mesh.ATTRIBUTE_NORMAL.id) is .Some(norm_attr) {
+        if norm_attr is .Float32x3(ns) {
+            if ns.len() == positions.len() {
+                has_normals = true
+                for i in 0..ns.len() {
+                    normals.push(ns[i])
+                }
+            }
+        }
+    }
+
+    // Extract optional UVs.
+    let uvs: Vec<vogelleiche_math.Vec2> = []
+    let has_uvs = false
+    if mesh.attribute(vogelleiche_mesh.ATTRIBUTE_UV_0.id) is .Some(uv_attr) {
+        if uv_attr is .Float32x2(us) {
+            if us.len() == positions.len() {
+                has_uvs = true
+                for i in 0..us.len() {
+                    uvs.push(us[i])
+                }
+            }
+        }
+    }
+
+    // Transform ray into mesh local space.
+    let world_to_mesh = transform.inverse()
+    let local_origin = world_to_mesh.transform_point3(ray.origin)
+    let local_dir_vec = world_to_mesh.transform_vector3(ray.direction.as_vec3())
+    let .Ok(local_dir) = vogelleiche_math.Dir3.new(local_dir_vec) else {
+        return .None
+    }
+    let local_ray = vogelleiche_shape.Ray3d.new(local_origin, local_dir)
+
+    // Test all triangles and track the closest hit with distance >= 0.0.
+    let best_dist = std.f32.MAX
+    let best_hit: Option<RayTriangleHit> = .None
+    let best_tri_idx: u64 = 0
+    let best_a: u64 = 0
+    let best_b: u64 = 0
+    let best_c: u64 = 0
+
+    let pos_len = positions.len()
+    match mesh.indices() {
+        .Some(idx_buf) => {
+            let flat = idx_buf.iter_u32()
+            if flat.len() % 3 != 0 {
+                return .None
+            }
+            let tri_count = flat.len() / 3
+            for t in 0..tri_count {
+                let ia = flat[t * 3].to_u64()
+                let ib = flat[t * 3 + 1].to_u64()
+                let ic = flat[t * 3 + 2].to_u64()
+                if ia >= pos_len || ib >= pos_len || ic >= pos_len {
+                    continue
+                }
+                if ray_triangle_intersection(
+                    local_ray, positions[ia], positions[ib], positions[ic], backfaces
+                ) is .Some(hit) {
+                    if hit.distance >= 0.0 && hit.distance < best_dist {
+                        best_dist = hit.distance
+                        best_hit = .Some(hit)
+                        best_tri_idx = t
+                        best_a = ia
+                        best_b = ib
+                        best_c = ic
+                    }
+                }
+            }
+        }
+        .None => {
+            let tri_count = pos_len / 3
+            for t in 0..tri_count {
+                let ia = t * 3
+                let ib = ia + 1
+                let ic = ia + 2
+                if ray_triangle_intersection(
+                    local_ray, positions[ia], positions[ib], positions[ic], backfaces
+                ) is .Some(hit) {
+                    if hit.distance >= 0.0 && hit.distance < best_dist {
+                        best_dist = hit.distance
+                        best_hit = .Some(hit)
+                        best_tri_idx = t
+                        best_a = ia
+                        best_b = ib
+                        best_c = ic
+                    }
+                }
+            }
+        }
+    }
+
+    let .Some(hit) = best_hit else {
+        return .None
+    }
+
+    let va = positions[best_a]
+    let vb = positions[best_b]
+    let vc = positions[best_c]
+
+    let local_point = local_ray.get_point(hit.distance)
+    let (u, v) = hit.barycentric_coords
+    let w = 1.0 - u - v
+    let barycentric = vogelleiche_math.Vec3.new(w, u, v)
+
+    let local_normal = if has_normals {
+        normals[best_a].mul_scalar(w)
+            .add(normals[best_b].mul_scalar(u))
+            .add(normals[best_c].mul_scalar(v))
+    } else {
+        vb.sub(va).cross(vc.sub(va)).normalize_or_zero()
+    }
+
+    let uv: Option<vogelleiche_math.Vec2> = if has_uvs {
+        .Some(
+            uvs[best_a].mul_scalar(w)
+                .add(uvs[best_b].mul_scalar(u))
+                .add(uvs[best_c].mul_scalar(v))
+        )
+    } else {
+        .None
+    }
+
+    let world_point = transform.transform_point3(local_point)
+    let world_normal = transform.transform_vector3(local_normal)
+    let world_distance = transform
+        .transform_vector3(local_ray.direction.mul_scalar(hit.distance))
+        .length()
+    let world_tri = (
+        transform.transform_point3(va),
+        transform.transform_point3(vb),
+        transform.transform_point3(vc),
+    )
+
+    .Some(RayMeshHit {
+        point: world_point
+        normal: world_normal
+        barycentric_coords: barycentric
+        distance: world_distance
+        triangle: .Some(world_tri)
+        uv
+        triangle_index: .Some(best_tri_idx)
+    })
+}
+
+/// Configuration for `MeshRayCast.cast_ray`.
+@derive(Copy, Eq)
+pub struct MeshRayCastSettings {
+    /// Whether to cull back-facing triangles.
+    pub backfaces: Backfaces
+    /// Stop after finding the first hit (after AABB sorting) if `true`.
+    pub early_exit: bool
+}
+
+/// Returns default `MeshRayCastSettings` (`Backfaces.Cull`, `early_exit: false`).
+pub fn MeshRayCastSettings.default() -> MeshRayCastSettings {
+    MeshRayCastSettings {
+        backfaces: .Cull
+        early_exit: false
+    }
+}
+
+impl Default for MeshRayCastSettings {
+    fn default() -> MeshRayCastSettings {
+        MeshRayCastSettings.default()
+    }
+}
+
+/// A scene mesh entry registered in `MeshRayCast`.
+pub struct MeshRayCastEntry {
+    pub entity: vogelleiche_ecs.entity.Entity
+    pub mesh: vogelleiche_mesh.Mesh
+    pub transform: vogelleiche_math.Affine3A
+    pub aabb: Option<vogelleiche_shape.Aabb3d>
+}
+
+/// Creates a `MeshRayCastEntry`, precomputing the mesh's local `Aabb3d`.
+pub fn MeshRayCastEntry.new(
+    entity: vogelleiche_ecs.entity.Entity,
+    move mesh: vogelleiche_mesh.Mesh,
+    transform: vogelleiche_math.Affine3A,
+) -> MeshRayCastEntry {
+    let aabb = mesh.compute_aabb()
+    MeshRayCastEntry { entity, mesh, transform, aabb }
+}
+
+/// Scene-wide mesh raycaster that tests rays against registered meshes and sorts hits by distance.
+pub struct MeshRayCast {
+    pub entries: Vec<MeshRayCastEntry>
+}
+
+/// Creates an empty `MeshRayCast`.
+pub fn MeshRayCast.new() -> MeshRayCast {
+    MeshRayCast { entries: [] }
+}
+
+/// Registers a mesh entity with its world `Affine3A` transform.
+pub fn MeshRayCast.add_mesh(
+    mut rc: MeshRayCast,
+    entity: vogelleiche_ecs.entity.Entity,
+    move mesh: vogelleiche_mesh.Mesh,
+    transform: vogelleiche_math.Affine3A,
+) {
+    rc.entries.push(MeshRayCastEntry.new(entity, move mesh, transform))
+}
+
+/// Registers a mesh entity with its `GlobalTransform`.
+pub fn MeshRayCast.add_mesh_with_global_transform(
+    mut rc: MeshRayCast,
+    entity: vogelleiche_ecs.entity.Entity,
+    move mesh: vogelleiche_mesh.Mesh,
+    transform: vogelleiche_transform.GlobalTransform,
+) {
+    rc.add_mesh(entity, move mesh, transform.affine())
+}
+
+/// Casts `ray` against all registered meshes, returning `(Entity, RayMeshHit)` sorted by
+/// ascending world-space distance.
+pub fn MeshRayCast.cast_ray(
+    rc: MeshRayCast,
+    ray: vogelleiche_shape.Ray3d,
+    settings: MeshRayCastSettings,
+) -> Vec<(vogelleiche_ecs.entity.Entity, RayMeshHit)> {
+    // Broad phase: AABB intersection test.
+    let candidates: Vec<(u64, f32)> = []
+    for i in 0..rc.entries.len() {
+        if rc.entries[i].aabb is .Some(aabb) {
+            if ray_aabb_intersection_3d(ray, aabb, rc.entries[i].transform) is .Some(aabb_dist) {
+                candidates.push((i, aabb_dist))
+            }
+        }
+    }
+    candidates.sort_by { a, b => cmp_f32_asc(a.1, b.1) }
+
+    // Narrow phase: exact triangle intersection.
+    let hits: Vec<(vogelleiche_ecs.entity.Entity, RayMeshHit)> = []
+    for ci in 0..candidates.len() {
+        let (idx, _) = candidates[ci]
+        if ray_mesh_intersection(
+            ray,
+            rc.entries[idx].mesh,
+            rc.entries[idx].transform,
+            settings.backfaces,
+        ) is .Some(hit) {
+            hits.push((rc.entries[idx].entity, move hit))
+            if settings.early_exit {
+                break
+            }
+        }
+    }
+
+    hits.sort_by { a, b => cmp_f32_asc(a.1.distance, b.1.distance) }
+    hits
+}

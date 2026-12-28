@@ -1,0 +1,500 @@
+namespace vogelleiche_picking
+
+/// Discriminant for all pointer interaction events emitted by `PointerEventState`.
+@derive(Copy, Eq, Hash)
+pub enum PointerEventKind {
+    /// Pointer entered the entity's hover set.
+    Over
+    /// Pointer left the entity's hover set.
+    Out
+    /// Pointer button was pressed while hovering the entity.
+    Press
+    /// Pointer button was released while hovering the entity.
+    Release
+    /// Pointer button was pressed and released on the same entity.
+    Click
+    /// Pointer moved while hovering the entity.
+    Move
+    /// Pointer started dragging an entity after pressing it and moving.
+    DragStart
+    /// Pointer continued dragging an entity.
+    Drag
+    /// Pointer finished dragging an entity on button release.
+    DragEnd
+    /// A dragged entity entered the hover bounds of `target`.
+    DragEnter
+    /// A dragged entity moved while hovering `target`.
+    DragOver
+    /// A dragged entity left the hover bounds of `target`.
+    DragLeave
+    /// A dragged entity was released while hovering `target`.
+    DragDrop
+    /// Pointer interaction was canceled.
+    Cancel
+    /// Pointer scrolled while hovering the entity.
+    Scroll
+}
+
+/// A unified pointer interaction event emitted by `PointerEventState.update_events`.
+@derive(Eq)
+pub struct PointerEvent {
+    /// Event kind.
+    pub kind: PointerEventKind
+    /// Pointer that triggered the event.
+    pub pointer_id: PointerId
+    /// Pointer location at the time of the event.
+    pub location: Location
+    /// Entity receiving the event.
+    pub target: vogelleiche_ecs.entity.Entity
+    /// Hit data associated with `target`.
+    pub hit: HitData
+    /// Relevant pointer button for press, release, click, and drag events.
+    pub button: Option<PointerButton>
+    /// Frame delta for `Move` and `Drag`, or scroll `(x, y)` for `Scroll`.
+    pub delta: vogelleiche_math.Vec2
+    /// Cumulative drag vector (`current_pos - start_pos`) for `Drag` and `DragEnd`.
+    pub distance: vogelleiche_math.Vec2
+    /// Dragged entity payload for `DragEnter`, `DragOver`, `DragLeave`, and `DragDrop`.
+    pub dropped: Option<vogelleiche_ecs.entity.Entity>
+    /// Scroll measurement unit for `Scroll` events.
+    pub scroll_unit: Option<vogelleiche_input.MouseScrollUnit>
+}
+
+/// Active drag tracking state for a single `(pointer, button, dragged_entity)`.
+@derive(Eq)
+pub struct DragState {
+    pub button: PointerButton
+    pub dragged: vogelleiche_ecs.entity.Entity
+    pub start_pos: vogelleiche_math.Vec2
+    pub latest_pos: vogelleiche_math.Vec2
+    pub hit: HitData
+}
+
+/// Internal composite key for per-pointer, per-button state maps.
+@derive(Copy, Eq, Hash)
+priv struct PointerButtonKey {
+    pub pointer: PointerId
+    pub button: PointerButton
+}
+
+/// Internal composite key for tracking drag-over targets per `(pointer, button, dragged)`.
+@derive(Copy, Eq, Hash)
+priv struct DragOverKey {
+    pub pointer: PointerId
+    pub button: PointerButton
+    pub dragged: vogelleiche_ecs.entity.Entity
+}
+
+/// Internal press record storing the location and hit at press time.
+@derive(Eq)
+priv struct PressRecord {
+    pub location: Location
+    pub hit: HitData
+}
+
+/// Stateful pointer interaction event generator.
+///
+/// Tracks pressed entities, active drags, drag-over targets, latest pointer locations, and
+/// button press states across frames to emit the full `Over`/`Out`/`Press`/`Release`/`Click`/
+/// `Move`/`DragStart`/`Drag`/`DragEnd`/`DragEnter`/`DragOver`/`DragLeave`/`DragDrop`/`Cancel`/
+/// `Scroll` event sequence.
+pub struct PointerEventState {
+    priv pressed: Map<PointerButtonKey, Map<vogelleiche_ecs.entity.Entity, PressRecord>>
+    priv dragging: Map<PointerButtonKey, Map<vogelleiche_ecs.entity.Entity, DragState>>
+    priv drag_over: Map<DragOverKey, Map<vogelleiche_ecs.entity.Entity, HitData>>
+    pub pointer_locations: Map<PointerId, Location>
+    pub pointer_presses: Map<PointerId, PointerPress>
+}
+
+/// Creates a fresh `PointerEventState`.
+pub fn PointerEventState.new() -> PointerEventState {
+    PointerEventState {
+        pressed: Map.new()
+        dragging: Map.new()
+        drag_over: Map.new()
+        pointer_locations: Map.new()
+        pointer_presses: Map.new()
+    }
+}
+
+/// Returns a fresh `PointerEventState`.
+pub fn PointerEventState.default() -> PointerEventState {
+    PointerEventState.new()
+}
+
+impl Default for PointerEventState {
+    fn default() -> PointerEventState {
+        PointerEventState.new()
+    }
+}
+
+/// Returns the current `PointerPress` state for `pointer`.
+pub fn PointerEventState.press_state(
+    state: PointerEventState,
+    pointer: PointerId,
+) -> PointerPress {
+    state.pointer_presses.lookup(pointer) ?? PointerPress.default()
+}
+
+/// Returns all active `DragState`s for `(pointer, button)`.
+pub fn PointerEventState.active_drags(
+    state: PointerEventState,
+    pointer: PointerId,
+    button: PointerButton,
+) -> Vec<DragState> {
+    let out: Vec<DragState> = []
+    let key = PointerButtonKey { pointer, button }
+    if state.dragging.get_view(key) is .Some(m) {
+        for entity in m.keys_view() {
+            if m.get_view(entity) is .Some(ds) {
+                out.push(DragState {
+                    button: ds.button
+                    dragged: ds.dragged
+                    start_pos: ds.start_pos
+                    latest_pos: ds.latest_pos
+                    hit: ds.hit
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Helper to construct a `PointerEvent` with common defaults.
+priv fn make_pointer_event(
+    kind: PointerEventKind,
+    pointer_id: PointerId,
+    location: Location,
+    target: vogelleiche_ecs.entity.Entity,
+    hit: HitData,
+    button: Option<PointerButton>,
+    delta: vogelleiche_math.Vec2,
+    distance: vogelleiche_math.Vec2,
+    dropped: Option<vogelleiche_ecs.entity.Entity>,
+    scroll_unit: Option<vogelleiche_input.MouseScrollUnit>,
+) -> PointerEvent {
+    PointerEvent {
+        kind
+        pointer_id
+        location
+        target
+        hit
+        button
+        delta
+        distance
+        dropped
+        scroll_unit
+    }
+}
+
+/// Returns the best available `Location` for `pointer` from `state` or `pointer_inputs`.
+priv fn resolve_pointer_location(
+    state: PointerEventState,
+    pointer: PointerId,
+    pointer_inputs: [PointerInput],
+) -> Location {
+    for i in 0..pointer_inputs.len() {
+        if pointer_inputs[i].pointer_id == pointer {
+            return pointer_inputs[i].location
+        }
+    }
+    if state.pointer_locations.lookup(pointer) is .Some(loc) {
+        return loc
+    }
+    Location.new(
+        .None { width: 0, height: 0 },
+        vogelleiche_math.Vec2.zero(),
+    )
+}
+
+/// Updates `state` from the current frame's `hover_map`, `previous_hover_map`, and
+/// `pointer_inputs`, returning all `PointerEvent`s emitted this frame in canonical order.
+pub fn PointerEventState.update_events(
+    mut state: PointerEventState,
+    pointers: [PointerId],
+    hover_map: HoverMap,
+    previous_hover_map: PreviousHoverMap,
+    pointer_inputs: [PointerInput],
+) -> Vec<PointerEvent> {
+    let events: Vec<PointerEvent> = []
+    let zero2 = vogelleiche_math.Vec2.zero()
+
+    // 1. Emit Out and Over events based on hover map transitions.
+    for pi in 0..pointers.len() {
+        let ptr = pointers[pi]
+        let loc = resolve_pointer_location(state, ptr, pointer_inputs)
+
+        // Out: entities in previous_hover_map that are no longer in hover_map.
+        if previous_hover_map.get(ptr) is .Some(prev_map) {
+            for entity in prev_map.keys_view() {
+                if !hover_map.is_hovered(ptr, entity) {
+                    if prev_map.lookup(entity) is .Some(hit) {
+                        events.push(make_pointer_event(
+                            .Out, ptr, loc, entity, hit, .None, zero2, zero2, .None, .None
+                        ))
+                    }
+                }
+            }
+        }
+
+        // Over: entities in hover_map that were not in previous_hover_map.
+        if hover_map.get(ptr) is .Some(curr_map) {
+            for entity in curr_map.keys_view() {
+                if !previous_hover_map.is_hovered(ptr, entity) {
+                    if curr_map.lookup(entity) is .Some(hit) {
+                        events.push(make_pointer_event(
+                            .Over, ptr, loc, entity, hit, .None, zero2, zero2, .None, .None
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Process PointerInput stream in order.
+    let buttons = PointerButton.all()
+    for ii in 0..pointer_inputs.len() {
+        let ptr = pointer_inputs[ii].pointer_id
+        let loc = pointer_inputs[ii].location
+        let action = pointer_inputs[ii].action
+        state.pointer_locations.insert(ptr, loc)
+
+        match action {
+            .Press(button) => {
+                let press = state.pointer_presses.lookup(ptr) ?? PointerPress.default()
+                press.set(button, true)
+                state.pointer_presses.insert(ptr, press)
+
+                let key = PointerButtonKey { pointer: ptr, button }
+                let pressed_entities = state.pressed.remove(key) ?? Map.new()
+                if hover_map.get(ptr) is .Some(curr_map) {
+                    for entity in curr_map.keys_view() {
+                        if curr_map.lookup(entity) is .Some(hit) {
+                            events.push(make_pointer_event(
+                                .Press, ptr, loc, entity, hit, .Some(button), zero2, zero2, .None, .None
+                            ))
+                            pressed_entities.insert(entity, PressRecord { location: loc, hit })
+                        }
+                    }
+                }
+                state.pressed.insert(key, move pressed_entities)
+            }
+
+            .Move { delta } => {
+                // Emit Move on all currently hovered entities.
+                if hover_map.get(ptr) is .Some(curr_map) {
+                    for entity in curr_map.keys_view() {
+                        if curr_map.lookup(entity) is .Some(hit) {
+                            events.push(make_pointer_event(
+                                .Move, ptr, loc, entity, hit, .None, delta, zero2, .None, .None
+                            ))
+                        }
+                    }
+                }
+
+                // Drive DragStart, Drag, DragLeave, DragEnter, DragOver for every button.
+                for bi in 0..buttons.len() {
+                    let button = buttons[bi]
+                    let key = PointerButtonKey { pointer: ptr, button }
+                    let drag_map = state.dragging.remove(key) ?? Map.new()
+
+                    // Promote any pressed entity not yet dragging to DragStart.
+                    if state.pressed.get_view(key) is .Some(pressed_map) {
+                        for entity in pressed_map.keys_view() {
+                            if !drag_map.contains(entity) {
+                                if pressed_map.get_view(entity) is .Some(rec) {
+                                    let rec_loc = rec.location
+                                    let rec_hit = rec.hit
+                                    let ds = DragState {
+                                        button
+                                        dragged: entity
+                                        start_pos: rec_loc.position
+                                        latest_pos: rec_loc.position
+                                        hit: rec_hit
+                                    }
+                                    events.push(make_pointer_event(
+                                        .DragStart, ptr, rec_loc, entity, rec_hit,
+                                        .Some(button), zero2, zero2, .None, .None
+                                    ))
+                                    drag_map.insert(entity, move ds)
+                                }
+                            }
+                        }
+                    }
+
+                    // Update active drags and emit Drag + DragLeave/DragEnter/DragOver.
+                    let dragged_entities: Vec<vogelleiche_ecs.entity.Entity> = []
+                    for entity in drag_map.keys_view() {
+                        dragged_entities.push(entity)
+                    }
+                    for di in 0..dragged_entities.len() {
+                        let dragged = dragged_entities[di]
+                        if drag_map.remove(dragged) is .Some(ds) {
+                            let step_delta = loc.position.sub(ds.latest_pos)
+                            let dist = loc.position.sub(ds.start_pos)
+                            let ds_hit = ds.hit
+                            let updated = DragState {
+                                button: ds.button
+                                dragged: ds.dragged
+                                start_pos: ds.start_pos
+                                latest_pos: loc.position
+                                hit: ds_hit
+                            }
+                            drag_map.insert(dragged, move updated)
+                            events.push(make_pointer_event(
+                                .Drag, ptr, loc, dragged, ds_hit,
+                                .Some(button), step_delta, dist, .None, .None
+                            ))
+
+                            // Track DragLeave / DragEnter / DragOver on hovered targets != dragged.
+                            let over_key = DragOverKey { pointer: ptr, button, dragged }
+                            let prev_over = state.drag_over.remove(over_key) ?? Map.new()
+                            let next_over: Map<vogelleiche_ecs.entity.Entity, HitData> = Map.new()
+
+                            // DragLeave for targets no longer hovered.
+                            for target in prev_over.keys_view() {
+                                if target != dragged && !hover_map.is_hovered(ptr, target) {
+                                    if prev_over.lookup(target) is .Some(thit) {
+                                        events.push(make_pointer_event(
+                                            .DragLeave, ptr, loc, target, thit,
+                                            .Some(button), zero2, zero2, .Some(dragged), .None
+                                        ))
+                                    }
+                                }
+                            }
+
+                            // DragEnter (new) and DragOver (all currently hovered != dragged).
+                            if hover_map.get(ptr) is .Some(curr_map) {
+                                for target in curr_map.keys_view() {
+                                    if target != dragged {
+                                        if curr_map.lookup(target) is .Some(thit) {
+                                            if !prev_over.contains(target) {
+                                                events.push(make_pointer_event(
+                                                    .DragEnter, ptr, loc, target, thit,
+                                                    .Some(button), zero2, zero2, .Some(dragged), .None
+                                                ))
+                                            }
+                                            events.push(make_pointer_event(
+                                                .DragOver, ptr, loc, target, thit,
+                                                .Some(button), zero2, zero2, .Some(dragged), .None
+                                            ))
+                                            next_over.insert(target, thit)
+                                        }
+                                    }
+                                }
+                            }
+
+                            state.drag_over.insert(over_key, move next_over)
+                        }
+                    }
+
+                    state.dragging.insert(key, move drag_map)
+                }
+            }
+
+            .Release(button) => {
+                let press = state.pointer_presses.lookup(ptr) ?? PointerPress.default()
+                press.set(button, false)
+                state.pointer_presses.insert(ptr, press)
+
+                let key = PointerButtonKey { pointer: ptr, button }
+
+                // Complete any active drags on this (ptr, button): DragDrop + DragLeave + DragEnd.
+                if state.dragging.remove(key) is .Some(drag_map) {
+                    for dragged in drag_map.keys_view() {
+                        if drag_map.get_view(dragged) is .Some(ds) {
+                            let dist = loc.position.sub(ds.start_pos)
+                            let ds_hit = ds.hit
+                            if hover_map.get(ptr) is .Some(curr_map) {
+                                for target in curr_map.keys_view() {
+                                    if target != dragged {
+                                        if curr_map.lookup(target) is .Some(thit) {
+                                            events.push(make_pointer_event(
+                                                .DragDrop, ptr, loc, target, thit,
+                                                .Some(button), zero2, zero2, .Some(dragged), .None
+                                            ))
+                                            events.push(make_pointer_event(
+                                                .DragLeave, ptr, loc, target, thit,
+                                                .Some(button), zero2, zero2, .Some(dragged), .None
+                                            ))
+                                        }
+                                    }
+                                }
+                            }
+                            let over_key = DragOverKey { pointer: ptr, button, dragged }
+                            let _ = state.drag_over.remove(over_key)
+                            events.push(make_pointer_event(
+                                .DragEnd, ptr, loc, dragged, ds_hit,
+                                .Some(button), zero2, dist, .None, .None
+                            ))
+                        }
+                    }
+                }
+
+                // Emit Release and Click for currently hovered entities.
+                let pressed_map = state.pressed.remove(key) ?? Map.new()
+                if hover_map.get(ptr) is .Some(curr_map) {
+                    for entity in curr_map.keys_view() {
+                        if curr_map.lookup(entity) is .Some(hit) {
+                            events.push(make_pointer_event(
+                                .Release, ptr, loc, entity, hit,
+                                .Some(button), zero2, zero2, .None, .None
+                            ))
+                            if pressed_map.contains(entity) {
+                                events.push(make_pointer_event(
+                                    .Click, ptr, loc, entity, hit,
+                                    .Some(button), zero2, zero2, .None, .None
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+
+            .Scroll { x, y, unit } => {
+                let scroll_delta = vogelleiche_math.Vec2.new(x, y)
+                if hover_map.get(ptr) is .Some(curr_map) {
+                    for entity in curr_map.keys_view() {
+                        if curr_map.lookup(entity) is .Some(hit) {
+                            events.push(make_pointer_event(
+                                .Scroll, ptr, loc, entity, hit,
+                                .None, scroll_delta, zero2, .None, .Some(unit)
+                            ))
+                        }
+                    }
+                }
+            }
+
+            .Cancel => {
+                let press = state.pointer_presses.lookup(ptr) ?? PointerPress.default()
+                press.clear()
+                state.pointer_presses.insert(ptr, press)
+
+                if previous_hover_map.get(ptr) is .Some(prev_map) {
+                    for entity in prev_map.keys_view() {
+                        if prev_map.lookup(entity) is .Some(hit) {
+                            events.push(make_pointer_event(
+                                .Cancel, ptr, loc, entity, hit,
+                                .None, zero2, zero2, .None, .None
+                            ))
+                        }
+                    }
+                }
+
+                for bi in 0..buttons.len() {
+                    let button = buttons[bi]
+                    let key = PointerButtonKey { pointer: ptr, button }
+                    let _ = state.pressed.remove(key)
+                    if state.dragging.remove(key) is .Some(drag_map) {
+                        for dragged in drag_map.keys_view() {
+                            let over_key = DragOverKey { pointer: ptr, button, dragged }
+                            let _ = state.drag_over.remove(over_key)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    events
+}

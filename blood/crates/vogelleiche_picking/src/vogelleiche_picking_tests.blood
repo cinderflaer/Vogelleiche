@@ -1,0 +1,550 @@
+namespace vogelleiche_picking
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    vogelleiche_math.abs(a - b) <= eps
+}
+
+priv fn make_test_location(x: f32, y: f32) -> Location {
+    let win = vogelleiche_ecs.entity.Entity.from_raw(100)
+    let target: vogelleiche_camera.NormalizedRenderTarget =
+        .Window(vogelleiche_window.NormalizedWindowRef.new(win))
+    Location.new(target, vogelleiche_math.Vec2.new(x, y))
+}
+
+priv fn make_hit(camera: vogelleiche_ecs.entity.Entity, depth: f32) -> HitData {
+    HitData.new(camera, depth, .None, .None)
+}
+
+test "pointer types press state and pointer map" {
+    let mouse = PointerId.default()
+    assert(mouse.is_mouse())
+    assert(!mouse.is_touch())
+    assert(!mouse.is_custom())
+    assert(mouse.get_touch_id().is_none())
+
+    let touch: PointerId = .Touch(42)
+    assert(touch.is_touch())
+    assert(touch.get_touch_id() == .Some(42))
+
+    let custom: PointerId = .Custom(99)
+    assert(custom.is_custom())
+    assert(custom.get_custom_id() == .Some(99))
+
+    let press = PointerPress.default()
+    assert(!press.is_any_pressed())
+    assert(!press.is_primary_pressed())
+    press.set(.Primary, true)
+    assert(press.is_primary_pressed())
+    assert(press.is_any_pressed())
+    assert(!press.is_secondary_pressed())
+    press.set(.Middle, true)
+    assert(press.is_middle_pressed())
+    press.clear()
+    assert(!press.is_any_pressed())
+
+    let pmap = PointerMap.new()
+    let e_mouse = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let e_touch = vogelleiche_ecs.entity.Entity.from_raw(2)
+    pmap.insert(mouse, e_mouse)
+    pmap.insert(touch, e_touch)
+    assert(pmap.len() == 2)
+    assert(pmap.get_entity(mouse) == .Some(e_mouse))
+    assert(pmap.get_entity(touch) == .Some(e_touch))
+    let removed = pmap.remove(touch)
+    assert(removed == .Some(e_touch))
+    assert(pmap.len() == 1)
+}
+
+test "hovermap sorts by order desc and depth asc and respects Pickable blocking" {
+    let cam_3d = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let cam_ui = vogelleiche_ecs.entity.Entity.from_raw(2)
+
+    let e_ui_pass = vogelleiche_ecs.entity.Entity.from_raw(10)
+    let e_ui_ignore = vogelleiche_ecs.entity.Entity.from_raw(11)
+    let e_mesh_near = vogelleiche_ecs.entity.Entity.from_raw(20)
+    let e_mesh_far = vogelleiche_ecs.entity.Entity.from_raw(21)
+
+    let pickables: Map<vogelleiche_ecs.entity.Entity, Pickable> = Map.new()
+    // UI overlay passes through to lower entities
+    pickables.insert(e_ui_pass, Pickable.non_blocking())
+    // Ignored entity neither hovers nor blocks
+    pickables.insert(e_ui_ignore, PICKABLE_IGNORE)
+    // Near mesh blocks lower by default (explicitly or via default)
+    let beh = PickingBehavior.default()
+    pickables.insert(e_mesh_near, beh.to_pickable())
+
+    let hits_3d = PointerHits.new(
+        .Mouse,
+        [
+            (e_mesh_far, make_hit(cam_3d, 10.0)),
+            (e_mesh_near, make_hit(cam_3d, 2.5)),
+        ],
+        0.0,
+    )
+    let hits_ui = PointerHits.new(
+        .Mouse,
+        [
+            (e_ui_ignore, make_hit(cam_ui, 0.1)),
+            (e_ui_pass, make_hit(cam_ui, 0.5)),
+        ],
+        1.5,
+    )
+
+    let pointers: Vec<PointerId> = [.Mouse]
+    let all_hits: Vec<PointerHits> = [move hits_3d, move hits_ui]
+    let inputs: Vec<PointerInput> = []
+    let capture_map = PointerCaptureMap.new()
+    let hover_map = HoverMap.new()
+    let prev_hover_map = PreviousHoverMap.new()
+
+    generate_hovermap(
+        pointers.view_of(),
+        pickables,
+        all_hits.view_of(),
+        inputs.view_of(),
+        mut capture_map,
+        mut hover_map,
+        mut prev_hover_map,
+    )
+
+    // Higher order UI pass-through is hovered, ignored entity is skipped,
+    // nearer 3D mesh is hovered and blocks the farther 3D mesh.
+    assert(hover_map.is_hovered(.Mouse, e_ui_pass))
+    assert(!hover_map.is_hovered(.Mouse, e_ui_ignore))
+    assert(hover_map.is_hovered(.Mouse, e_mesh_near))
+    assert(!hover_map.is_hovered(.Mouse, e_mesh_far))
+
+    // Verify aggregated PickingInteraction precedence (Pressed > Hovered > None).
+    let presses: Map<PointerId, PointerPress> = Map.new()
+    let p_state = PointerPress.default()
+    p_state.set(.Primary, true)
+    presses.insert(.Mouse, p_state)
+    let interactions = compute_interactions(hover_map, presses)
+    assert(interactions.lookup(e_mesh_near) == .Some(.Pressed))
+    assert(interactions.lookup(e_mesh_far).is_none())
+}
+
+test "hovermap pointer capture overrides hover and releases on Release" {
+    let cam = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let e_captured = vogelleiche_ecs.entity.Entity.from_raw(10)
+    let e_other = vogelleiche_ecs.entity.Entity.from_raw(11)
+
+    let pointers: Vec<PointerId> = [.Mouse]
+    let pickables: Map<vogelleiche_ecs.entity.Entity, Pickable> = Map.new()
+    let capture_map = PointerCaptureMap.new()
+    let hover_map = HoverMap.new()
+    let prev_hover_map = PreviousHoverMap.new()
+
+    capture_map.capture(.Mouse, e_captured, make_hit(cam, 1.0))
+
+    let hits1: Vec<PointerHits> = [
+        PointerHits.new(.Mouse, [(e_other, make_hit(cam, 0.5))], 0.0),
+    ]
+    let inputs1: Vec<PointerInput> = []
+    generate_hovermap(
+        pointers.view_of(),
+        pickables,
+        hits1.view_of(),
+        inputs1.view_of(),
+        mut capture_map,
+        mut hover_map,
+        mut prev_hover_map,
+    )
+    assert(hover_map.is_hovered(.Mouse, e_captured))
+    assert(!hover_map.is_hovered(.Mouse, e_other))
+
+    // Releasing releases capture so e_other is hovered next.
+    let hits2: Vec<PointerHits> = [
+        PointerHits.new(.Mouse, [(e_other, make_hit(cam, 0.5))], 0.0),
+    ]
+    let inputs2: Vec<PointerInput> = [
+        PointerInput.new(.Mouse, make_test_location(10.0, 20.0), .Release(.Primary)),
+    ]
+    generate_hovermap(
+        pointers.view_of(),
+        pickables,
+        hits2.view_of(),
+        inputs2.view_of(),
+        mut capture_map,
+        mut hover_map,
+        mut prev_hover_map,
+    )
+    assert(!capture_map.is_captured(.Mouse))
+    assert(!hover_map.is_hovered(.Mouse, e_captured))
+    assert(hover_map.is_hovered(.Mouse, e_other))
+}
+
+test "pointer event state emits Over Press Release Click Out sequence" {
+    let cam = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let btn = vogelleiche_ecs.entity.Entity.from_raw(50)
+    let pointers: Vec<PointerId> = [.Mouse]
+    let pickables: Map<vogelleiche_ecs.entity.Entity, Pickable> = Map.new()
+    let capture_map = PointerCaptureMap.new()
+    let hover_map = HoverMap.new()
+    let prev_hover_map = PreviousHoverMap.new()
+    let ev_state = PointerEventState.new()
+
+    let loc = make_test_location(100.0, 50.0)
+
+    // Frame 1: Pointer moves over btn and presses Primary.
+    let hits1: Vec<PointerHits> = [
+        PointerHits.new(.Mouse, [(btn, make_hit(cam, 1.0))], 0.0),
+    ]
+    let inputs1: Vec<PointerInput> = [
+        PointerInput.new(.Mouse, loc, .Press(.Primary)),
+    ]
+    generate_hovermap(
+        pointers.view_of(), pickables, hits1.view_of(), inputs1.view_of(),
+        mut capture_map, mut hover_map, mut prev_hover_map,
+    )
+    let evs1 = ev_state.update_events(
+        pointers.view_of(), hover_map, prev_hover_map, inputs1.view_of()
+    )
+    assert(evs1.len() == 2)
+    assert(evs1[0].kind == .Over && evs1[0].target == btn)
+    assert(evs1[1].kind == .Press && evs1[1].target == btn && evs1[1].button == .Some(.Primary))
+    assert(ev_state.press_state(.Mouse).is_primary_pressed())
+
+    // Frame 2: Pointer releases Primary while still over btn -> Release + Click.
+    let hits2: Vec<PointerHits> = [
+        PointerHits.new(.Mouse, [(btn, make_hit(cam, 1.0))], 0.0),
+    ]
+    let inputs2: Vec<PointerInput> = [
+        PointerInput.new(.Mouse, loc, .Release(.Primary)),
+    ]
+    generate_hovermap(
+        pointers.view_of(), pickables, hits2.view_of(), inputs2.view_of(),
+        mut capture_map, mut hover_map, mut prev_hover_map,
+    )
+    let evs2 = ev_state.update_events(
+        pointers.view_of(), hover_map, prev_hover_map, inputs2.view_of()
+    )
+    assert(evs2.len() == 2)
+    assert(evs2[0].kind == .Release && evs2[0].target == btn)
+    assert(evs2[1].kind == .Click && evs2[1].target == btn && evs2[1].button == .Some(.Primary))
+    assert(!ev_state.press_state(.Mouse).is_primary_pressed())
+
+    // Frame 3: Pointer leaves btn -> Out.
+    let hits3: Vec<PointerHits> = []
+    let inputs3: Vec<PointerInput> = []
+    generate_hovermap(
+        pointers.view_of(), pickables, hits3.view_of(), inputs3.view_of(),
+        mut capture_map, mut hover_map, mut prev_hover_map,
+    )
+    let evs3 = ev_state.update_events(
+        pointers.view_of(), hover_map, prev_hover_map, inputs3.view_of()
+    )
+    assert(evs3.len() == 1)
+    assert(evs3[0].kind == .Out && evs3[0].target == btn)
+}
+
+test "pointer event state emits full drag and drop sequence" {
+    let cam = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let draggable = vogelleiche_ecs.entity.Entity.from_raw(60)
+    let drop_zone = vogelleiche_ecs.entity.Entity.from_raw(61)
+    let pointers: Vec<PointerId> = [.Mouse]
+    let pickables: Map<vogelleiche_ecs.entity.Entity, Pickable> = Map.new()
+    let capture_map = PointerCaptureMap.new()
+    let hover_map = HoverMap.new()
+    let prev_hover_map = PreviousHoverMap.new()
+    let ev_state = PointerEventState.new()
+
+    // Frame 1: Press on draggable at (10, 10).
+    let loc1 = make_test_location(10.0, 10.0)
+    let hits1: Vec<PointerHits> = [
+        PointerHits.new(.Mouse, [(draggable, make_hit(cam, 1.0))], 0.0),
+    ]
+    let inputs1: Vec<PointerInput> = [
+        PointerInput.new(.Mouse, loc1, .Press(.Primary)),
+    ]
+    generate_hovermap(
+        pointers.view_of(), pickables, hits1.view_of(), inputs1.view_of(),
+        mut capture_map, mut hover_map, mut prev_hover_map,
+    )
+    let _ = ev_state.update_events(
+        pointers.view_of(), hover_map, prev_hover_map, inputs1.view_of()
+    )
+
+    // Frame 2: Move to (40, 25) hovering drop_zone -> DragStart, Drag, DragEnter, DragOver.
+    let loc2 = make_test_location(40.0, 25.0)
+    let hits2: Vec<PointerHits> = [
+        PointerHits.new(.Mouse, [(drop_zone, make_hit(cam, 2.0))], 0.0),
+    ]
+    let inputs2: Vec<PointerInput> = [
+        PointerInput.new(.Mouse, loc2, .Move { delta: vogelleiche_math.Vec2.new(30.0, 15.0) }),
+    ]
+    generate_hovermap(
+        pointers.view_of(), pickables, hits2.view_of(), inputs2.view_of(),
+        mut capture_map, mut hover_map, mut prev_hover_map,
+    )
+    let evs2 = ev_state.update_events(
+        pointers.view_of(), hover_map, prev_hover_map, inputs2.view_of()
+    )
+
+    let saw_drag_start = false
+    let saw_drag = false
+    let saw_drag_enter = false
+    let saw_drag_over = false
+    for i in 0..evs2.len() {
+        let kind = evs2[i].kind
+        let target = evs2[i].target
+        let dist = evs2[i].distance
+        let dropped = evs2[i].dropped
+        if kind == .DragStart && target == draggable {
+            saw_drag_start = true
+        }
+        if kind == .Drag && target == draggable {
+            assert(approx_eq(dist.x, 30.0, 1e-4))
+            assert(approx_eq(dist.y, 15.0, 1e-4))
+            saw_drag = true
+        }
+        if kind == .DragEnter && target == drop_zone && dropped == .Some(draggable) {
+            saw_drag_enter = true
+        }
+        if kind == .DragOver && target == drop_zone && dropped == .Some(draggable) {
+            saw_drag_over = true
+        }
+    }
+    assert(saw_drag_start)
+    assert(saw_drag)
+    assert(saw_drag_enter)
+    assert(saw_drag_over)
+    assert(ev_state.active_drags(.Mouse, .Primary).len() == 1)
+
+    // Frame 3: Release on drop_zone -> DragDrop, DragLeave, DragEnd, Release (no Click on drop_zone).
+    let hits3: Vec<PointerHits> = [
+        PointerHits.new(.Mouse, [(drop_zone, make_hit(cam, 2.0))], 0.0),
+    ]
+    let inputs3: Vec<PointerInput> = [
+        PointerInput.new(.Mouse, loc2, .Release(.Primary)),
+    ]
+    generate_hovermap(
+        pointers.view_of(), pickables, hits3.view_of(), inputs3.view_of(),
+        mut capture_map, mut hover_map, mut prev_hover_map,
+    )
+    let evs3 = ev_state.update_events(
+        pointers.view_of(), hover_map, prev_hover_map, inputs3.view_of()
+    )
+
+    let saw_drop = false
+    let saw_drag_leave = false
+    let saw_drag_end = false
+    let saw_click = false
+    for i in 0..evs3.len() {
+        let kind = evs3[i].kind
+        let target = evs3[i].target
+        let dist = evs3[i].distance
+        let dropped = evs3[i].dropped
+        if kind == .DragDrop && target == drop_zone && dropped == .Some(draggable) {
+            saw_drop = true
+        }
+        if kind == .DragLeave && target == drop_zone && dropped == .Some(draggable) {
+            saw_drag_leave = true
+        }
+        if kind == .DragEnd && target == draggable {
+            assert(approx_eq(dist.x, 30.0, 1e-4))
+            assert(approx_eq(dist.y, 15.0, 1e-4))
+            saw_drag_end = true
+        }
+        if kind == .Click {
+            saw_click = true
+        }
+    }
+    assert(saw_drop)
+    assert(saw_drag_leave)
+    assert(saw_drag_end)
+    assert(!saw_click)
+    assert(ev_state.active_drags(.Mouse, .Primary).is_empty())
+}
+
+test "moller trumbore ray triangle intersection hit miss and backface culling" {
+    let v0 = vogelleiche_math.Vec3.new(1.0, -1.0, 2.0)
+    let v1 = vogelleiche_math.Vec3.new(1.0, 2.0, -1.0)
+    let v2 = vogelleiche_math.Vec3.new(1.0, -1.0, -1.0)
+
+    let ray = vogelleiche_shape.Ray3d.new(
+        vogelleiche_math.Vec3.zero(),
+        vogelleiche_math.Dir3.x_axis(),
+    )
+
+    // With Backfaces.Include, hits at distance 1.0.
+    let .Some(hit) = ray_triangle_intersection(ray, v0, v1, v2, .Include) else {
+        assert(false)
+        return
+    }
+    assert(approx_eq(hit.distance, 1.0, 1e-5))
+    let (u, v) = hit.barycentric_coords
+    let w = 1.0 - u - v
+    let recon = v0.mul_scalar(w).add(v1.mul_scalar(u)).add(v2.mul_scalar(v))
+    assert(recon.abs_diff_eq(vogelleiche_math.Vec3.new(1.0, 0.0, 0.0), 1e-5))
+
+    // Winding (v0, v1, v2) has normal (-9, 0, 0) facing -X (toward ray origin), so Cull accepts it.
+    let .Some(front_hit) = ray_triangle_intersection(ray, v0, v1, v2, .Cull) else {
+        assert(false)
+        return
+    }
+    assert(approx_eq(front_hit.distance, 1.0, 1e-5))
+
+    // Reversed winding (v2, v1, v0) faces +X (away from ray origin), so Cull rejects it.
+    let culled = ray_triangle_intersection(ray, v2, v1, v0, .Cull)
+    assert(culled.is_none())
+    assert(ray_triangle_intersection(ray, v2, v1, v0, .Include).is_some())
+
+    // Ray pointing away/sideways misses.
+    let miss_ray = vogelleiche_shape.Ray3d.new(
+        vogelleiche_math.Vec3.new(0.0, 5.0, 0.0),
+        vogelleiche_math.Dir3.x_axis(),
+    )
+    assert(ray_triangle_intersection(miss_ray, v2, v1, v0, .Include).is_none())
+}
+
+test "ray_mesh_intersection hits mesh_cuboid and mesh_sphere accurately" {
+    let cuboid = vogelleiche_mesh.mesh_cuboid(vogelleiche_shape.Cuboid.new(2.0, 2.0, 2.0))
+    let ray_z = vogelleiche_shape.Ray3d.new(
+        vogelleiche_math.Vec3.new(0.0, 0.0, 5.0),
+        vogelleiche_math.Dir3.neg_z(),
+    )
+
+    let .Some(cube_hit) = ray_mesh_intersection(
+        ray_z, cuboid, vogelleiche_math.Affine3A.identity(), .Cull
+    ) else {
+        assert(false)
+        return
+    }
+    // Front face of 2x2x2 cuboid centered at origin is at z = +1.0, so distance from z = 5.0 is 4.0.
+    assert(approx_eq(cube_hit.distance, 4.0, 1e-4))
+    assert(cube_hit.point.abs_diff_eq(vogelleiche_math.Vec3.new(0.0, 0.0, 1.0), 1e-4))
+    assert(cube_hit.normal.normalize_or_zero().abs_diff_eq(vogelleiche_math.Vec3.z_axis(), 1e-4))
+    assert(cube_hit.triangle_index.is_some())
+    assert(cube_hit.uv.is_some())
+
+    // Miss ray outside cuboid AABB.
+    let miss_ray = vogelleiche_shape.Ray3d.new(
+        vogelleiche_math.Vec3.new(10.0, 0.0, 5.0),
+        vogelleiche_math.Dir3.neg_z(),
+    )
+    assert(ray_mesh_intersection(
+        miss_ray, cuboid, vogelleiche_math.Affine3A.identity(), .Cull
+    ).is_none())
+
+    // Translated UV sphere of radius 1.0 centered at (0, 0, -5).
+    let sphere = vogelleiche_mesh.mesh_sphere(
+        vogelleiche_shape.Sphere.new(1.0),
+        .Uv { sectors: 32, stacks: 18 },
+    )
+    let sphere_xf = vogelleiche_math.Affine3A.from_translation(
+        vogelleiche_math.Vec3.new(0.0, 0.0, -5.0)
+    )
+    let .Some(sphere_hit) = ray_mesh_intersection(ray_z, sphere, sphere_xf, .Cull) else {
+        assert(false)
+        return
+    }
+    // Ray from z = +5 to front of unit sphere at z = -4 -> distance ~ 9.0.
+    assert(approx_eq(sphere_hit.distance, 9.0, 0.05))
+    assert(approx_eq(sphere_hit.point.z, -4.0, 0.05))
+}
+
+test "MeshRayCast sorts scene mesh hits by ascending distance" {
+    let e_far = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let e_near = vogelleiche_ecs.entity.Entity.from_raw(2)
+    let e_miss = vogelleiche_ecs.entity.Entity.from_raw(3)
+
+    let rc = MeshRayCast.new()
+    rc.add_mesh(
+        e_far,
+        vogelleiche_mesh.mesh_cuboid(vogelleiche_shape.Cuboid.new(2.0, 2.0, 2.0)),
+        vogelleiche_math.Affine3A.from_translation(vogelleiche_math.Vec3.new(0.0, 0.0, -10.0)),
+    )
+    rc.add_mesh(
+        e_near,
+        vogelleiche_mesh.mesh_sphere(
+            vogelleiche_shape.Sphere.new(1.0),
+            .Ico { subdivisions: 2 },
+        ),
+        vogelleiche_math.Affine3A.from_translation(vogelleiche_math.Vec3.new(0.0, 0.0, -2.0)),
+    )
+    rc.add_mesh(
+        e_miss,
+        vogelleiche_mesh.mesh_cuboid(vogelleiche_shape.Cuboid.new(1.0, 1.0, 1.0)),
+        vogelleiche_math.Affine3A.from_translation(vogelleiche_math.Vec3.new(20.0, 0.0, -5.0)),
+    )
+
+    let ray = vogelleiche_shape.Ray3d.new(
+        vogelleiche_math.Vec3.new(0.0, 0.0, 5.0),
+        vogelleiche_math.Dir3.neg_z(),
+    )
+    let hits = rc.cast_ray(ray, MeshRayCastSettings.default())
+    assert(hits.len() == 2)
+    assert(hits[0].0 == e_near)
+    assert(hits[1].0 == e_far)
+    assert(hits[0].1.distance < hits[1].1.distance)
+    assert(approx_eq(hits[0].1.distance, 6.0, 0.1))
+    assert(approx_eq(hits[1].1.distance, 14.0, 1e-4))
+
+    // early_exit stops after the nearest hit.
+    let early_hits = rc.cast_ray(ray, MeshRayCastSettings { backfaces: .Cull, early_exit: true })
+    assert(early_hits.len() == 1)
+    assert(early_hits[0].0 == e_near)
+}
+
+test "pointer event state handles Scroll and Cancel cleanly" {
+    let cam = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let panel = vogelleiche_ecs.entity.Entity.from_raw(70)
+    let pointers: Vec<PointerId> = [.Mouse]
+    let pickables: Map<vogelleiche_ecs.entity.Entity, Pickable> = Map.new()
+    let capture_map = PointerCaptureMap.new()
+    let hover_map = HoverMap.new()
+    let prev_hover_map = PreviousHoverMap.new()
+    let ev_state = PointerEventState.new()
+    let loc = make_test_location(20.0, 30.0)
+
+    // Frame 1: Hover + Press + Scroll.
+    let hits1: Vec<PointerHits> = [
+        PointerHits.new(.Mouse, [(panel, make_hit(cam, 1.0))], 0.0),
+    ]
+    let inputs1: Vec<PointerInput> = [
+        PointerInput.new(.Mouse, loc, .Press(.Primary)),
+        PointerInput.new(.Mouse, loc, .Scroll { x: 0.0, y: -3.0, unit: .Line }),
+    ]
+    generate_hovermap(
+        pointers.view_of(), pickables, hits1.view_of(), inputs1.view_of(),
+        mut capture_map, mut hover_map, mut prev_hover_map,
+    )
+    let evs1 = ev_state.update_events(
+        pointers.view_of(), hover_map, prev_hover_map, inputs1.view_of()
+    )
+    let saw_scroll = false
+    for i in 0..evs1.len() {
+        if evs1[i].kind == .Scroll && evs1[i].target == panel {
+            assert(approx_eq(evs1[i].delta.y, -3.0, 1e-5))
+            assert(evs1[i].scroll_unit == .Some(.Line))
+            saw_scroll = true
+        }
+    }
+    assert(saw_scroll)
+    assert(ev_state.press_state(.Mouse).is_primary_pressed())
+
+    // Frame 2: Cancel clears hover, clears press state, and emits Out + Cancel.
+    let hits2: Vec<PointerHits> = [
+        PointerHits.new(.Mouse, [(panel, make_hit(cam, 1.0))], 0.0),
+    ]
+    let inputs2: Vec<PointerInput> = [
+        PointerInput.new(.Mouse, loc, .Cancel),
+    ]
+    generate_hovermap(
+        pointers.view_of(), pickables, hits2.view_of(), inputs2.view_of(),
+        mut capture_map, mut hover_map, mut prev_hover_map,
+    )
+    assert(!hover_map.is_hovered(.Mouse, panel))
+    let evs2 = ev_state.update_events(
+        pointers.view_of(), hover_map, prev_hover_map, inputs2.view_of()
+    )
+    let saw_cancel = false
+    for i in 0..evs2.len() {
+        if evs2[i].kind == .Cancel && evs2[i].target == panel {
+            saw_cancel = true
+        }
+    }
+    assert(saw_cancel)
+    assert(!ev_state.press_state(.Mouse).is_any_pressed())
+}
