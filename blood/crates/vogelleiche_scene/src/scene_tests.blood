@@ -1,0 +1,470 @@
+namespace vogelleiche_scene
+
+priv fn encode_u64_le(v: u64) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(8)
+    buf.push_u64_le(v)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn decode_u64_le(bytes: [u8]) -> u64 {
+    std.bytes.load_u64_le(bytes, 0)
+}
+
+priv fn encode_pos_codec(
+    val: vogelleiche_reflect.ReflectValue,
+) -> Result<Vec<u8>, SceneSpawnError> {
+    let s = match val {
+        .Struct { value } => value
+        _ => return .Err(.ComponentEncodeError { type_path: "test.Pos", reason: "expected struct" })
+    }
+    let x = match s.field("x") {
+        .Some(.I64 { value }) => value.to_u64()
+        .Some(.U64 { value }) => value
+        _ => return .Err(.ComponentEncodeError { type_path: "test.Pos", reason: "missing x" })
+    }
+    let y = match s.field("y") {
+        .Some(.I64 { value }) => value.to_u64()
+        .Some(.U64 { value }) => value
+        _ => return .Err(.ComponentEncodeError { type_path: "test.Pos", reason: "missing y" })
+    }
+    let buf = std.bytes.Bytes.with_capacity(16)
+    buf.push_u64_le(x)
+    buf.push_u64_le(y)
+    .Ok(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn decode_pos_codec(bytes: [u8]) -> Result<vogelleiche_reflect.ReflectValue, SceneSpawnError> {
+    if bytes.len() != 16 {
+        return .Err(.ComponentDecodeError { type_path: "test.Pos", reason: "expected 16 bytes" })
+    }
+    let x = std.bytes.load_u64_le(bytes, 0)
+    let y = std.bytes.load_u64_le(bytes, 8)
+    let s = vogelleiche_reflect.DynamicStruct.new().with_type_name("test.Pos")
+    s.insert("x", .U64 { value: x })
+    s.insert("y", .U64 { value: y })
+    .Ok(.Struct { value: move s })
+}
+
+test "dynamic scene creation and json round-trip" {
+    let scene = DynamicScene.new()
+    assert scene.is_empty()
+
+    let gravity = vogelleiche_reflect.DynamicStruct.new().with_type_name("game.Gravity")
+    gravity.insert("x", .I64 { value: 0 })
+    gravity.insert("y", .I64 { value: -10 })
+    scene.add_resource("game.Gravity", .Struct { value: move gravity })
+
+    let pos = vogelleiche_reflect.DynamicStruct.new().with_type_name("game.Position")
+    pos.insert("x", .I64 { value: 42 })
+    pos.insert("y", .I64 { value: 99 })
+
+    let e0 = DynamicEntity.new(vogelleiche_ecs.entity.Entity.from_raw(7))
+        .with_component("game.Position", .Struct { value: move pos })
+        .with_component("game.Name", .Str { value: "Hero" })
+
+    scene.add_entity(move e0)
+    assert !scene.is_empty()
+    assert scene.resource_len() == 1
+    assert scene.entity_len() == 1
+
+    let json = scene.to_json()
+    let .Ok(pretty) = (try scene.to_json_pretty()) else {
+        assert false
+        return
+    }
+    assert pretty.contains("game.Gravity")
+    assert pretty.contains("Hero")
+
+    let .Ok(parsed) = (try DynamicScene.from_json(json)) else {
+        assert false
+        return
+    }
+    assert parsed.resource_len() == 1
+    assert parsed.entity_len() == 1
+
+    let parsed_grav = parsed.get_resource("game.Gravity")
+    assert parsed_grav is .Some(.Struct { value: gs }) && gs.field("y") == .Some(.I64 { value: -10 })
+
+    let parsed_ent = parsed.get_entity(vogelleiche_ecs.entity.Entity.from_raw(7))
+    assert parsed_ent is .Some(pe) && pe.has_component("game.Name") && pe.component_len() == 2
+
+    // Registry-guided JSON decoding restores TupleStruct via TypeRegistry.
+    let reg = vogelleiche_reflect.TypeRegistry.new()
+    let ts_path = vogelleiche_reflect.TypePathTable.new("game.Score", "Score", .Some("Score"), .Some("game"), .Some("game"))
+    let ts_info = vogelleiche_reflect.TypeInfo.TupleStruct {
+        info: vogelleiche_reflect.TupleStructInfo.new(
+            move ts_path,
+            [vogelleiche_reflect.UnnamedField.new(0, vogelleiche_reflect.TypeRef.of("i64"))],
+        )
+    }
+    reg.register(move ts_info)
+
+    let ts = vogelleiche_reflect.DynamicTupleStruct.new().with_type_name("game.Score")
+    ts.insert(.I64 { value: 500 })
+    let s2 = DynamicScene.new()
+    s2.add_entity(
+        DynamicEntity.new(vogelleiche_ecs.entity.Entity.from_raw(1))
+            .with_component("game.Score", .TupleStruct { value: move ts }),
+    )
+    let s2_json = s2.to_json()
+    let .Ok(decoded) = (try DynamicScene.from_json_with_registry(s2_json, reg)) else {
+        assert false
+        return
+    }
+    let .Some(de) = decoded.get_entity(vogelleiche_ecs.entity.Entity.from_raw(1)) else {
+        assert false
+        return
+    }
+    let score_val = de.get_component("game.Score")
+    assert score_val is .Some(.TupleStruct { value: dts }) && dts.field_at(0) == .Some(.I64 { value: 500 })
+}
+
+test "dynamic scene from_world and write_to_world with entity remapping and codecs" {
+    let src_world = vogelleiche_ecs.world.World.new()
+    let h_src = vogelleiche_ecs.hierarchy.register_hierarchy(mut src_world)
+    let pos_cid = src_world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("test.Pos", .Table, 16, 8),
+    )
+    let tick_rid = src_world.register_resource(
+        vogelleiche_ecs.component.ComponentDescriptor.new_resource("test.TickCount", 8, 8),
+    )
+    let res_bytes = encode_u64_le(1234)
+    let _ = try src_world.insert_resource(tick_rid, res_bytes.view_of())
+
+    let parent_src = src_world.spawn_empty()
+    let child_src = src_world.spawn_empty()
+
+    let p_bytes = std.bytes.Bytes.with_capacity(16)
+    p_bytes.push_u64_le(10)
+    p_bytes.push_u64_le(20)
+    let p_vec = std.bytes.Bytes.into_vec(move p_bytes)
+    let _ = try src_world.insert_component(parent_src, pos_cid, p_vec.view_of())
+
+    let c_bytes = std.bytes.Bytes.with_capacity(16)
+    c_bytes.push_u64_le(30)
+    c_bytes.push_u64_le(40)
+    let c_vec = std.bytes.Bytes.into_vec(move c_bytes)
+    let _ = try src_world.insert_component(child_src, pos_cid, c_vec.view_of())
+    let _ = try vogelleiche_ecs.hierarchy.set_parent(mut src_world, h_src, child_src, parent_src)
+
+    let codecs = SceneCodecRegistry.new()
+    codecs.register(ComponentCodec.new("test.Pos", .Table, 16, 8, encode_pos_codec, decode_pos_codec))
+
+    let .Ok(dyn_scene) = (try DynamicScene.from_world_with_codecs(src_world, codecs)) else {
+        assert false
+        return
+    }
+    assert dyn_scene.entity_len() == 2
+    assert dyn_scene.resource_len() == 1
+
+    // Also verify default (codec-less) `DynamicScene.from_world` extracts all entities & resources.
+    let raw_scene = DynamicScene.from_world(src_world)
+    assert raw_scene.entity_len() == 2
+    assert raw_scene.resource_len() == 1
+
+    // Write into a target world that already has an existing entity so entity IDs must remap.
+    let dst_world = vogelleiche_ecs.world.World.new()
+    let h_dst = vogelleiche_ecs.hierarchy.register_hierarchy(mut dst_world)
+    let pre_existing = dst_world.spawn_empty()
+    let _ = dst_world.spawn_empty()
+
+    let entity_map = EntityMap.new()
+    // Pre-map `parent_src` onto `pre_existing` to verify reuse of pre-mapped entities.
+    let _ = entity_map.insert(parent_src, pre_existing)
+
+    let write_res = try dyn_scene.write_to_world_with_codecs(mut dst_world, mut entity_map, codecs)
+    assert write_res.is_ok()
+
+    let mapped_parent = entity_map.get(parent_src)
+    let mapped_child = entity_map.get(child_src)
+    assert mapped_parent == .Some(pre_existing)
+    assert mapped_child is .Some(mc) && mc != child_src && dst_world.contains_entity(mc)
+
+    // Verify `ChildOf` on mapped child points to `pre_existing`, NOT `parent_src`!
+    let mc_ent = mapped_child ?? vogelleiche_ecs.entity.PLACEHOLDER
+    let actual_parent = vogelleiche_ecs.hierarchy.parent_of(dst_world, h_dst, mc_ent)
+    assert actual_parent == .Some(pre_existing)
+
+    // Verify component bytes on mapped child.
+    let .Some(pcid) = dst_world.components.component_id(
+        vogelleiche_platform.collections.TypeId.of_name("test.Pos"),
+    ) else {
+        assert false
+        return
+    }
+    let got_pos = dst_world.get_component(mc_ent, pcid)
+    assert got_pos is .Some(bytes) && decode_u64_le(bytes.view_of()[0..8]) == 30 && decode_u64_le(bytes.view_of()[8..16]) == 40
+
+    // Verify resource was copied.
+    let .Some(rid) = dst_world.components.resource_id(
+        vogelleiche_platform.collections.TypeId.of_name("test.TickCount"),
+    ) else {
+        assert false
+        return
+    }
+    let got_res = dst_world.get_resource(rid)
+    assert got_res is .Some(rbytes) && decode_u64_le(rbytes.view_of()) == 1234
+}
+
+test "scene world snapshot clone_world_into and write_to_world_with" {
+    let template_world = vogelleiche_ecs.world.World.new()
+    let h_tpl = vogelleiche_ecs.hierarchy.register_hierarchy(mut template_world)
+    let hp_cid = template_world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("game.Health", .Table, 8, 8),
+    )
+
+    let root = template_world.spawn_empty()
+    let weapon = template_world.spawn_empty()
+    let hp_bytes = encode_u64_le(100)
+    let _ = try template_world.insert_component(root, hp_cid, hp_bytes.view_of())
+    let _ = try vogelleiche_ecs.hierarchy.set_parent(mut template_world, h_tpl, weapon, root)
+
+    let scene = Scene.new(move template_world)
+    assert scene.entity_count() == 2
+
+    let live_world = vogelleiche_ecs.world.World.new()
+    let h_live = vogelleiche_ecs.hierarchy.register_hierarchy(mut live_world)
+    let _ = live_world.spawn_empty()
+
+    let map = EntityMap.new()
+    let write_res = try scene.write_to_world_with(mut live_world, mut map)
+    assert write_res.is_ok()
+    assert map.len() == 2
+    assert live_world.entity_count() == 3
+
+    let live_root = map.get(root) ?? vogelleiche_ecs.entity.PLACEHOLDER
+    let live_weapon = map.get(weapon) ?? vogelleiche_ecs.entity.PLACEHOLDER
+    assert vogelleiche_ecs.hierarchy.parent_of(live_world, h_live, live_weapon) == .Some(live_root)
+
+    let .Some(cid) = live_world.components.component_id(
+        vogelleiche_platform.collections.TypeId.of_name("game.Health"),
+    ) else {
+        assert false
+        return
+    }
+    let got_hp = live_world.get_component(live_root, cid)
+    assert got_hp is .Some(b) && decode_u64_le(b.view_of()) == 100
+}
+
+test "scene spawner spawn, child-spawn, readiness, despawn, and hot-reload" {
+    let world = vogelleiche_ecs.world.World.new()
+    let h = vogelleiche_ecs.hierarchy.register_hierarchy(mut world)
+    let parent_entity = world.spawn_empty()
+
+    let scenes: vogelleiche_asset.assets.Assets<Scene> = vogelleiche_asset.assets.Assets.new()
+    let dyn_scenes: vogelleiche_asset.assets.Assets<DynamicScene> = vogelleiche_asset.assets.Assets.new()
+    let spawner = SceneSpawner.new()
+
+    // Reserve a handle before inserting the DynamicScene asset to test deferred loading.
+    let dyn_handle = dyn_scenes.reserve_handle()
+    let dyn_root = DynamicSceneRoot.new(dyn_handle)
+    assert dyn_root.id() == dyn_handle.id()
+
+    let dyn_inst = spawner.spawn_dynamic_as_child(dyn_handle, parent_entity)
+    assert !spawner.instance_is_ready(dyn_inst)
+    assert spawner.pending_spawn_count() == 1
+
+    // First update: asset not loaded yet -> remains pending.
+    let empty_se: Vec<vogelleiche_asset.assets.AssetEvent<Scene>> = []
+    let empty_de: Vec<vogelleiche_asset.assets.AssetEvent<DynamicScene>> = []
+    let _ = try spawner.update_spawned_scenes(
+        mut world,
+        scenes,
+        dyn_scenes,
+        empty_se.view_of(),
+        empty_de.view_of(),
+    )
+    assert !spawner.instance_is_ready(dyn_inst)
+    assert spawner.pending_spawn_count() == 1
+
+    // Now insert the DynamicScene asset with 1 entity having a u64 component.
+    let ds = DynamicScene.new()
+    ds.add_entity(
+        DynamicEntity.new(vogelleiche_ecs.entity.Entity.from_raw(0))
+            .with_component("game.Tag", .U64 { value: 77 }),
+    )
+    let _ = dyn_scenes.insert(dyn_handle.id(), move ds)
+    let de1 = dyn_scenes.flush_events()
+    let se1 = scenes.flush_events()
+
+    let _ = try spawner.update_spawned_scenes(
+        mut world,
+        scenes,
+        dyn_scenes,
+        se1.view_of(),
+        de1.view_of(),
+    )
+    assert spawner.instance_is_ready(dyn_inst)
+    assert spawner.pending_spawn_count() == 0
+
+    let ready1 = spawner.drain_ready_events()
+    assert ready1.len() == 1
+    assert ready1[0].instance_id == dyn_inst
+    assert ready1[0].parent == .Some(parent_entity)
+
+    let ents1 = spawner.iter_instance_entities(dyn_inst)
+    assert ents1.len() == 1
+    let first_spawned = ents1[0]
+    assert world.contains_entity(first_spawned)
+    assert vogelleiche_ecs.hierarchy.parent_of(world, h, first_spawned) == .Some(parent_entity)
+
+    // Hot-reload: modify the DynamicScene asset to have 2 entities and trigger AssetEvent.Modified.
+    let ds_v2 = DynamicScene.new()
+    ds_v2.add_entity(
+        DynamicEntity.new(vogelleiche_ecs.entity.Entity.from_raw(0))
+            .with_component("game.Tag", .U64 { value: 88 }),
+    )
+    ds_v2.add_entity(
+        DynamicEntity.new(vogelleiche_ecs.entity.Entity.from_raw(1))
+            .with_component("game.Tag", .U64 { value: 99 }),
+    )
+    let _ = dyn_scenes.insert(dyn_handle.id(), move ds_v2)
+    let de2 = dyn_scenes.flush_events()
+    let se2 = scenes.flush_events()
+
+    let _ = try spawner.update_spawned_scenes(
+        mut world,
+        scenes,
+        dyn_scenes,
+        se2.view_of(),
+        de2.view_of(),
+    )
+    assert !world.contains_entity(first_spawned)
+    let ents2 = spawner.iter_instance_entities(dyn_inst)
+    assert ents2.len() == 2
+    assert vogelleiche_ecs.hierarchy.parent_of(world, h, ents2[0]) == .Some(parent_entity)
+    assert vogelleiche_ecs.hierarchy.parent_of(world, h, ents2[1]) == .Some(parent_entity)
+    let ready2 = spawner.drain_ready_events()
+    assert ready2.len() == 1
+    assert ready2[0].instance_id == dyn_inst
+
+    // Spawn a static Scene as well and test `despawn_instance` + `despawn_sync`.
+    let static_world = vogelleiche_ecs.world.World.new()
+    let _ = static_world.spawn_empty()
+    let static_handle = scenes.add(Scene.new(move static_world))
+    let static_root = SceneRoot.new(static_handle)
+    assert static_root.id() == static_handle.id()
+
+    let static_inst = spawner.spawn(static_handle)
+    let se3 = scenes.flush_events()
+    let de3 = dyn_scenes.flush_events()
+    let _ = try spawner.update_spawned_scenes(
+        mut world,
+        scenes,
+        dyn_scenes,
+        se3.view_of(),
+        de3.view_of(),
+    )
+    assert spawner.instance_is_ready(static_inst)
+    assert spawner.active_instance_count() == 2
+
+    // Deferred despawn of `static_inst`.
+    spawner.despawn_instance(static_inst)
+    let _ = try spawner.update_spawned_scenes(
+        mut world,
+        scenes,
+        dyn_scenes,
+        empty_se.view_of(),
+        empty_de.view_of(),
+    )
+    assert !spawner.instance_is_ready(static_inst)
+    assert spawner.active_instance_count() == 1
+
+    // Synchronous despawn of all instances for `dyn_handle`.
+    spawner.despawn_sync(mut world, dyn_handle.id())
+    assert !spawner.instance_is_ready(dyn_inst)
+    assert spawner.active_instance_count() == 0
+    assert !world.contains_entity(ents2[0])
+    assert !world.contains_entity(ents2[1])
+    assert world.contains_entity(parent_entity)
+}
+
+test "scene patch merging, composition, and scene list resolution" {
+    let e0 = vogelleiche_ecs.entity.Entity.from_raw(0)
+    let e1 = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let e2 = vogelleiche_ecs.entity.Entity.from_raw(2)
+
+    // Base patch spawns e0 (with Transform { x: 1, y: 2, z: 3 } and Tag) and e1.
+    let t0 = vogelleiche_reflect.DynamicStruct.new().with_type_name("game.Transform")
+    t0.insert("x", .I64 { value: 1 })
+    t0.insert("y", .I64 { value: 2 })
+    t0.insert("z", .I64 { value: 3 })
+
+    let base_patch = ScenePatch.new().with_name("base")
+    base_patch.set_resource("game.Difficulty", .I64 { value: 1 })
+    base_patch.spawn_entity(
+        DynamicEntity.new(e0)
+            .with_component("game.Transform", .Struct { value: move t0 })
+            .with_component("game.TempTag", .Bool { value: true }),
+    )
+    base_patch.spawn_entity(
+        DynamicEntity.new(e1).with_component("game.Name", .Str { value: "Obsolete" }),
+    )
+
+    // Overlay patch recursively updates Transform.y -> 20 (keeping x=1, z=3),
+    // removes TempTag from e0, despawns e1, spawns e2, and updates Difficulty -> 3.
+    let t_overlay = vogelleiche_reflect.DynamicStruct.new().with_type_name("game.Transform")
+    t_overlay.insert("y", .I64 { value: 20 })
+
+    let overlay_patch = ScenePatch.new().with_name("hard_mode")
+    overlay_patch.set_resource("game.Difficulty", .I64 { value: 3 })
+    overlay_patch.patch_entity(
+        EntityPatch.new(e0)
+            .with_component("game.Transform", .Struct { value: move t_overlay })
+            .without_component("game.TempTag"),
+    )
+    overlay_patch.despawn_entity(e1)
+    overlay_patch.spawn_entity(
+        DynamicEntity.new(e2).with_component("game.Name", .Str { value: "Boss" }),
+    )
+
+    // Test SceneList sequential resolution.
+    let list = SceneList.new()
+    list.push(base_patch.clone())
+    list.push(overlay_patch.clone())
+    assert list.len() == 2
+
+    let .Ok(resolved) = (try list.resolve()) else {
+        assert false
+        return
+    }
+    assert resolved.get_resource("game.Difficulty") == .Some(.I64 { value: 3 })
+    assert resolved.entity_len() == 2
+    assert resolved.get_entity(e1).is_none()
+    assert resolved.get_entity(e2) is .Some(ent2) && ent2.get_component("game.Name") == .Some(.Str { value: "Boss" })
+
+    let .Some(re0) = resolved.get_entity(e0) else {
+        assert false
+        return
+    }
+    assert !re0.has_component("game.TempTag")
+    let tr = re0.get_component("game.Transform")
+    assert tr is .Some(.Struct { value: ts })
+        && ts.field("x") == .Some(.I64 { value: 1 })
+        && ts.field("y") == .Some(.I64 { value: 20 })
+        && ts.field("z") == .Some(.I64 { value: 3 })
+
+    // Test ScenePatch.compose produces the same merged fields on a second overlay.
+    let t_extra = vogelleiche_reflect.DynamicStruct.new().with_type_name("game.Transform")
+    t_extra.insert("z", .I64 { value: 300 })
+    let third_patch = ScenePatch.new().with_name("extra")
+    third_patch.patch_entity(EntityPatch.new(e0).with_component("game.Transform", .Struct { value: move t_extra }))
+
+    let .Ok(composed) = (try ScenePatch.compose(overlay_patch, third_patch)) else {
+        assert false
+        return
+    }
+    let scene2 = DynamicScene.new()
+    let _ = try base_patch.apply_to_scene(mut scene2)
+    let _ = try composed.apply_to_scene(mut scene2)
+
+    let .Some(re0_v2) = scene2.get_entity(e0) else {
+        assert false
+        return
+    }
+    let tr_v2 = re0_v2.get_component("game.Transform")
+    assert tr_v2 is .Some(.Struct { value: ts2 })
+        && ts2.field("x") == .Some(.I64 { value: 1 })
+        && ts2.field("y") == .Some(.I64 { value: 20 })
+        && ts2.field("z") == .Some(.I64 { value: 300 })
+}

@@ -1,0 +1,197 @@
+namespace vogelleiche_scene
+
+/// Canonical type path for the built-in ECS `ChildOf` hierarchy component.
+pub const CHILD_OF_TYPE_PATH: str = "vogelleiche_ecs.hierarchy.ChildOf"
+
+/// Codec bridging a reflected `ReflectValue` component or resource with its ECS byte layout.
+pub struct ComponentCodec {
+    pub type_path: str
+    pub storage_type: vogelleiche_ecs.component.StorageType
+    pub item_size: u64
+    pub item_align: u64
+    pub encode: fn(vogelleiche_reflect.ReflectValue) -> Result<Vec<u8>, SceneSpawnError>
+    pub decode: fn([u8]) -> Result<vogelleiche_reflect.ReflectValue, SceneSpawnError>
+}
+
+/// Constructs a `ComponentCodec` for a table-stored component or resource.
+pub fn ComponentCodec.new(
+    type_path: str,
+    storage_type: vogelleiche_ecs.component.StorageType,
+    item_size: u64,
+    item_align: u64,
+    encode: fn(vogelleiche_reflect.ReflectValue) -> Result<Vec<u8>, SceneSpawnError>,
+    decode: fn([u8]) -> Result<vogelleiche_reflect.ReflectValue, SceneSpawnError>,
+) -> ComponentCodec {
+    ComponentCodec {
+        type_path: type_path.clone()
+        storage_type
+        item_size
+        item_align
+        encode
+        decode
+    }
+}
+
+/// Registry of `ComponentCodec`s keyed by full `type_path`.
+pub struct SceneCodecRegistry {
+    priv codecs: Map<str, ComponentCodec>
+}
+
+/// Creates an empty `SceneCodecRegistry`.
+pub fn SceneCodecRegistry.new() -> SceneCodecRegistry {
+    SceneCodecRegistry { codecs: Map.new() }
+}
+
+/// Registers a `ComponentCodec`, overwriting any previous codec for the same `type_path`.
+pub fn SceneCodecRegistry.register(mut reg: SceneCodecRegistry, move codec: ComponentCodec) {
+    let key = codec.type_path.clone()
+    reg.codecs.insert(move key, move codec)
+}
+
+/// Looks up a `ComponentCodec` by `type_path`.
+pub fn SceneCodecRegistry.get(reg: SceneCodecRegistry, type_path: str) -> Option<ComponentCodec> {
+    reg.codecs.lookup(type_path)
+}
+
+/// Returns `true` if a codec is registered for `type_path`.
+pub fn SceneCodecRegistry.contains(reg: SceneCodecRegistry, type_path: str) -> bool {
+    reg.codecs.contains(type_path)
+}
+
+/// Returns the number of registered codecs.
+pub fn SceneCodecRegistry.len(reg: SceneCodecRegistry) -> u64 {
+    reg.codecs.len()
+}
+
+/// Returns `true` if no codecs are registered.
+pub fn SceneCodecRegistry.is_empty(reg: SceneCodecRegistry) -> bool {
+    reg.codecs.is_empty()
+}
+
+/// Encodes raw ECS bytes into a default `ReflectValue`:
+/// - `ChildOf` is decoded as a struct `{ parent: <u64 bits> }`.
+/// - Other components are encoded as a `ReflectValue.List` of byte integers (`0..255`).
+pub fn default_bytes_to_reflect(type_path: str, bytes: [u8]) -> vogelleiche_reflect.ReflectValue {
+    if type_path == CHILD_OF_TYPE_PATH {
+        if vogelleiche_ecs.hierarchy.ChildOf.from_bytes(bytes) is .Some(child_of) {
+            let s = vogelleiche_reflect.DynamicStruct.new().with_type_name(CHILD_OF_TYPE_PATH)
+            s.insert("parent", .U64 { value: child_of.parent.to_bits() })
+            return .Struct { value: move s }
+        }
+    }
+    let list = vogelleiche_reflect.DynamicList.new()
+    for i in 0..bytes.len() {
+        list.push(.U64 { value: bytes[i].to_u64() })
+    }
+    .List { value: move list }
+}
+
+/// Encodes a `ReflectValue` into raw ECS bytes using built-in conventions:
+/// - `ChildOf` struct `{ parent: u64/i64 }` or bare `U64`/`I64` -> 8-byte LE `ChildOf` (remapped via `entity_map`).
+/// - `List` / `Array` of byte integers (`0..255`) -> raw `Vec<u8>`.
+/// - `Unit` -> empty `Vec<u8>`.
+/// - `Bool` -> 1-byte (`0` or `1`).
+/// - `U64` / `I64` -> 8-byte little-endian.
+pub fn default_reflect_to_bytes(
+    type_path: str,
+    value: vogelleiche_reflect.ReflectValue,
+    entity_map: EntityMap,
+) -> Vec<u8> fails { SceneSpawnError } {
+    if type_path == CHILD_OF_TYPE_PATH {
+        let bits = extract_entity_bits(type_path, value)?
+        let remapped = entity_map.remap_entity(vogelleiche_ecs.entity.Entity.from_bits(bits))
+        return vogelleiche_ecs.hierarchy.ChildOf.new(remapped).to_bytes()
+    }
+    match value {
+        .Unit => []
+        .Bool { value: b } => {
+            if b { [1] } else { [0] }
+        }
+        .U64 { value: n } => {
+            let buf = std.bytes.Bytes.with_capacity(8)
+            buf.push_u64_le(n)
+            std.bytes.Bytes.into_vec(move buf)
+        }
+        .I64 { value: n } => {
+            let buf = std.bytes.Bytes.with_capacity(8)
+            buf.push_u64_le(n.to_u64())
+            std.bytes.Bytes.into_vec(move buf)
+        }
+        .List { value: list } => encode_byte_list(type_path, list.items.view_of())?
+        .Array { value: arr } => encode_byte_list(type_path, arr.items.view_of())?
+        _ => {
+            // Fall back to UTF-8 JSON bytes when no explicit codec is registered for a complex value.
+            let json = vogelleiche_reflect.reflect_to_json(value)
+            std.bytes.of_str(json)
+        }
+    }
+}
+
+priv fn extract_entity_bits(
+    type_path: str,
+    value: vogelleiche_reflect.ReflectValue,
+) -> u64 fails { SceneSpawnError } {
+    match value {
+        .U64 { value: bits } => bits
+        .I64 { value: bits } => {
+            if bits < 0 {
+                fail .ComponentEncodeError { type_path: type_path.clone(), reason: "negative entity bits" }
+            }
+            bits.to_u64()
+        }
+        .Struct { value: s } => {
+            let .Some(parent_val) = s.field("parent") else {
+                fail .ComponentEncodeError { type_path: type_path.clone(), reason: "missing 'parent' field" }
+            }
+            match parent_val {
+                .U64 { value: bits } => bits
+                .I64 { value: bits } => {
+                    if bits < 0 {
+                        fail .ComponentEncodeError { type_path: type_path.clone(), reason: "negative parent bits" }
+                    }
+                    bits.to_u64()
+                }
+                _ => fail .ComponentEncodeError { type_path: type_path.clone(), reason: "'parent' field must be an integer" }
+            }
+        }
+        _ => fail .ComponentEncodeError { type_path: type_path.clone(), reason: "expected u64 or struct with 'parent' field" }
+    }
+}
+
+priv fn encode_byte_list(
+    type_path: str,
+    items: [vogelleiche_reflect.ReflectValue],
+) -> Vec<u8> fails { SceneSpawnError } {
+    let out: Vec<u8> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        match items[i] {
+            .U64 { value: n } => {
+                if n > 255 {
+                    fail .ComponentEncodeError { type_path: type_path.clone(), reason: "byte value out of range (0..=255)" }
+                }
+                out.push(n.to_u8())
+            }
+            .I64 { value: n } => {
+                if n < 0 || n > 255 {
+                    fail .ComponentEncodeError { type_path: type_path.clone(), reason: "byte value out of range (0..=255)" }
+                }
+                out.push(n.to_u8())
+            }
+            _ => fail .ComponentEncodeError { type_path: type_path.clone(), reason: "expected integer byte in raw byte list" }
+        }
+    }
+    out
+}
+
+/// Remaps any `ChildOf` bytes in-place using `entity_map`.
+pub fn remap_child_of_bytes(bytes: [u8], entity_map: EntityMap) -> Vec<u8> {
+    if vogelleiche_ecs.hierarchy.ChildOf.from_bytes(bytes) is .Some(child_of) {
+        let remapped = entity_map.remap_entity(child_of.parent)
+        return vogelleiche_ecs.hierarchy.ChildOf.new(remapped).to_bytes()
+    }
+    let copied: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        copied.push(bytes[i])
+    }
+    copied
+}
