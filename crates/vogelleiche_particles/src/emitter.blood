@@ -1,0 +1,212 @@
+namespace vogelleiche_particles
+
+/// Geometric volume from which particles are emitted.
+@derive(Copy, Eq)
+pub enum EmitterShape {
+    /// Emits from the local origin in random spherical directions.
+    Point
+    /// Emits from within a sphere of `radius` around the origin.
+    Sphere { radius: f32 }
+    /// Emits from within an axis-aligned box with half-extents `half_extents`.
+    Cuboid { half_extents: vogelleiche_math.Vec3 }
+    /// Emits from within a Y-aligned cylinder of `radius` and `height`.
+    Cylinder { radius: f32, height: f32 }
+    /// Emits from the base disk of a Y-aligned cone with base `radius` and half-apex `angle` (radians).
+    Cone { radius: f32, angle: f32 }
+}
+
+/// Result of sampling an emitter shape: local spawn position and unit emission direction.
+@derive(Copy, Eq)
+pub struct EmissionSample {
+    pub position: vogelleiche_math.Vec3
+    pub direction: vogelleiche_math.Vec3
+}
+
+/// Samples a local spawn position and initial unit direction from `shape`.
+pub fn EmitterShape.sample(shape: EmitterShape, mut rng: ParticleRng) -> EmissionSample {
+    match shape {
+        .Point => {
+            let dir = rng.unit_vec3()
+            EmissionSample {
+                position: vogelleiche_math.Vec3.zero()
+                direction: dir
+            }
+        }
+        .Sphere { radius } => {
+            let r = std.f32.max(0.0, radius)
+            let dir = rng.unit_vec3()
+            // Cube-root radial scaling gives uniform volume density.
+            let dist = r * std.f32.cbrt(rng.next_f32())
+            EmissionSample {
+                position: dir.mul_scalar(dist)
+                direction: dir
+            }
+        }
+        .Cuboid { half_extents } => {
+            let hx = std.f32.max(0.0, half_extents.x)
+            let hy = std.f32.max(0.0, half_extents.y)
+            let hz = std.f32.max(0.0, half_extents.z)
+            let pos = vogelleiche_math.Vec3.new(
+                rng.next_f32_signed() * hx
+                rng.next_f32_signed() * hy
+                rng.next_f32_signed() * hz
+            )
+            let dir = rng.unit_vec3()
+            EmissionSample { position: pos, direction: dir }
+        }
+        .Cylinder { radius, height } => {
+            let r = std.f32.max(0.0, radius)
+            let h = std.f32.max(0.0, height)
+            let theta = rng.next_f32() * vogelleiche_math.TAU
+            let radial = r * std.f32.sqrt(rng.next_f32())
+            let (s, c) = std.f32.sin_cos(theta)
+            let y = rng.next_f32_signed() * (h * 0.5)
+            let pos = vogelleiche_math.Vec3.new(radial * c, y, radial * s)
+            let dir = vogelleiche_math.Vec3.new(c, 0.0, s)
+            EmissionSample { position: pos, direction: dir }
+        }
+        .Cone { radius, angle } => {
+            let r = std.f32.max(0.0, radius)
+            let half_angle = std.f32.clamp(angle, 0.0, vogelleiche_math.FRAC_PI_2)
+            let theta = rng.next_f32() * vogelleiche_math.TAU
+            let radial = r * std.f32.sqrt(rng.next_f32())
+            let (s, c) = std.f32.sin_cos(theta)
+            let pos = vogelleiche_math.Vec3.new(radial * c, 0.0, radial * s)
+            let phi = rng.next_f32() * half_angle
+            let (sp, cp) = std.f32.sin_cos(phi)
+            let dir = vogelleiche_math.Vec3.new(sp * c, cp, sp * s).normalize_or_zero()
+            let final_dir = if dir.length_squared() > 0.0 {
+                dir
+            } else {
+                vogelleiche_math.Vec3.y_axis()
+            }
+            EmissionSample { position: pos, direction: final_dir }
+        }
+    }
+}
+
+/// Coordinate space in which emitted particles are simulated.
+@derive(Copy, Eq, Hash)
+pub enum SimulationSpace {
+    /// Particles move relative to the emitter's transform.
+    Local
+    /// Particles are spawned at the emitter's world transform and simulate in world space.
+    World
+}
+
+/// One-shot particle burst triggered at `time` seconds since emitter start.
+@derive(Copy, Eq)
+pub struct Burst {
+    pub time: f32
+    pub count: u32
+    pub fired: bool
+}
+
+/// Creates an unfired `Burst` of `count` particles at `time` seconds.
+pub fn Burst.new(time: f32, count: u32) -> Burst {
+    Burst {
+        time: std.f32.max(0.0, time)
+        count
+        fired: false
+    }
+}
+
+/// Configures particle spawn shape, rate, bursts, initial properties, and capacity.
+pub struct ParticleEmitter {
+    pub shape: EmitterShape
+    pub rate: f32
+    pub bursts: Vec<Burst>
+    pub lifetime: NumericRange
+    pub speed: NumericRange
+    pub size: NumericRange
+    pub rotation: NumericRange
+    pub rotation_speed: NumericRange
+    pub max_particles: u64
+    pub space: SimulationSpace
+    pub emit_accumulator: f32
+    pub elapsed: f32
+    pub active: bool
+}
+
+/// Creates a default `ParticleEmitter` emitting 10 particles/sec from a point.
+pub fn ParticleEmitter.default() -> ParticleEmitter {
+    ParticleEmitter {
+        shape: .Point
+        rate: 10.0
+        bursts: []
+        lifetime: NumericRange.new(1.0, 2.0)
+        speed: NumericRange.new(1.0, 2.0)
+        size: NumericRange.new(0.25, 0.5)
+        rotation: NumericRange.constant(0.0)
+        rotation_speed: NumericRange.constant(0.0)
+        max_particles: 1000
+        space: .World
+        emit_accumulator: 0.0
+        elapsed: 0.0
+        active: true
+    }
+}
+
+pub fn ParticleEmitter.with_shape(move emitter: ParticleEmitter, shape: EmitterShape) -> ParticleEmitter {
+    let e = emitter
+    e.shape = shape
+    e
+}
+
+pub fn ParticleEmitter.with_rate(move emitter: ParticleEmitter, rate: f32) -> ParticleEmitter {
+    let e = emitter
+    e.rate = std.f32.max(0.0, rate)
+    e
+}
+
+pub fn ParticleEmitter.with_burst(move emitter: ParticleEmitter, burst: Burst) -> ParticleEmitter {
+    let e = emitter
+    e.bursts.push(burst)
+    e
+}
+
+pub fn ParticleEmitter.with_lifetime(move emitter: ParticleEmitter, lifetime: NumericRange) -> ParticleEmitter {
+    let e = emitter
+    e.lifetime = lifetime
+    e
+}
+
+pub fn ParticleEmitter.with_speed(move emitter: ParticleEmitter, speed: NumericRange) -> ParticleEmitter {
+    let e = emitter
+    e.speed = speed
+    e
+}
+
+pub fn ParticleEmitter.with_size(move emitter: ParticleEmitter, size: NumericRange) -> ParticleEmitter {
+    let e = emitter
+    e.size = size
+    e
+}
+
+pub fn ParticleEmitter.with_rotation_speed(move emitter: ParticleEmitter, rotation_speed: NumericRange) -> ParticleEmitter {
+    let e = emitter
+    e.rotation_speed = rotation_speed
+    e
+}
+
+pub fn ParticleEmitter.with_max_particles(move emitter: ParticleEmitter, max_particles: u64) -> ParticleEmitter {
+    let e = emitter
+    e.max_particles = max_particles
+    e
+}
+
+pub fn ParticleEmitter.with_space(move emitter: ParticleEmitter, space: SimulationSpace) -> ParticleEmitter {
+    let e = emitter
+    e.space = space
+    e
+}
+
+/// Resets emitter timing and marks all bursts unfired.
+pub fn ParticleEmitter.reset(mut emitter: ParticleEmitter) {
+    emitter.emit_accumulator = 0.0
+    emitter.elapsed = 0.0
+    for i in 0..emitter.bursts.len() {
+        let b = emitter.bursts[i]
+        emitter.bursts[i] = Burst { time: b.time, count: b.count, fired: false }
+    }
+}

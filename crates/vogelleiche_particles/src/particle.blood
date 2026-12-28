@@ -1,0 +1,362 @@
+namespace vogelleiche_particles
+
+/// A single simulated particle.
+@derive(Copy, Eq)
+pub struct Particle {
+    pub position: vogelleiche_math.Vec3
+    pub velocity: vogelleiche_math.Vec3
+    pub initial_size: f32
+    pub size: f32
+    pub rotation: f32
+    pub rotation_speed: f32
+    pub age: f32
+    pub lifetime: f32
+    pub color: vogelleiche_color.LinearRgba
+}
+
+/// Returns normalized age in `[0.0, 1.0]`.
+pub fn Particle.normalized_age(p: Particle) -> f32 {
+    if p.lifetime <= 0.0 {
+        return 1.0
+    }
+    std.f32.clamp(p.age / p.lifetime, 0.0, 1.0)
+}
+
+/// A stop `(t, multiplier)` along a `SizeCurve`.
+@derive(Copy, Eq)
+pub struct SizeStop {
+    pub t: f32
+    pub multiplier: f32
+}
+
+/// Piecewise-linear size multiplier curve over normalized particle age `[0.0, 1.0]`.
+pub struct SizeCurve {
+    priv stops: Vec<SizeStop>
+}
+
+/// Creates a constant `SizeCurve` returning `multiplier` everywhere.
+pub fn SizeCurve.constant(multiplier: f32) -> SizeCurve {
+    SizeCurve {
+        stops: [SizeStop { t: 0.0, multiplier }]
+    }
+}
+
+/// Creates a linear `SizeCurve` from `start` at `t = 0.0` to `end` at `t = 1.0`.
+pub fn SizeCurve.linear(start: f32, end: f32) -> SizeCurve {
+    SizeCurve {
+        stops: [
+            SizeStop { t: 0.0, multiplier: start }
+            SizeStop { t: 1.0, multiplier: end }
+        ]
+    }
+}
+
+/// Adds a stop to `curve`, keeping stops sorted by `t`.
+pub fn SizeCurve.add_stop(mut curve: SizeCurve, t: f32, multiplier: f32) {
+    let clamped_t = if std.f32.is_nan(t) { 0.0 } else { std.f32.clamp(t, 0.0, 1.0) }
+    curve.stops.push(SizeStop { t: clamped_t, multiplier })
+    let idx = curve.stops.len() - 1
+    while idx > 0 {
+        let prev = curve.stops[idx - 1]
+        let curr = curve.stops[idx]
+        if prev.t > curr.t {
+            curve.stops[idx - 1] = curr
+            curve.stops[idx] = prev
+            idx = idx - 1
+        } else {
+            break
+        }
+    }
+}
+
+/// Samples the size multiplier at normalized age `t`.
+pub fn SizeCurve.sample(curve: SizeCurve, t: f32) -> f32 {
+    let n = curve.stops.len()
+    if n == 0 {
+        return 1.0
+    }
+    if n == 1 {
+        return curve.stops[0].multiplier
+    }
+    let loc = if std.f32.is_nan(t) { 0.0 } else { std.f32.clamp(t, 0.0, 1.0) }
+    if loc <= curve.stops[0].t {
+        return curve.stops[0].multiplier
+    }
+    if loc >= curve.stops[n - 1].t {
+        return curve.stops[n - 1].multiplier
+    }
+    for i in 0..(n - 1) {
+        let a = curve.stops[i]
+        let b = curve.stops[i + 1]
+        if loc >= a.t && loc <= b.t {
+            let span = b.t - a.t
+            if span <= 0.0 {
+                return a.multiplier
+            }
+            let frac = (loc - a.t) / span
+            return a.multiplier + (b.multiplier - a.multiplier) * frac
+        }
+    }
+    curve.stops[n - 1].multiplier
+}
+
+impl vogelleiche_curve.Curve<f32> for SizeCurve {
+    fn domain(c: SizeCurve) -> vogelleiche_curve.Interval {
+        let _ = c
+        vogelleiche_curve.Interval.unit()
+    }
+    fn sample_unchecked(c: SizeCurve, t: f32) -> f32 {
+        c.sample(t)
+    }
+}
+
+/// ECS particle system component managing emitters, physics integration, and compacted storage.
+pub struct ParticleSystem {
+    pub emitters: Vec<ParticleEmitter>
+    pub particles: Vec<Particle>
+    pub acceleration: vogelleiche_math.Vec3
+    pub linear_drag: f32
+    pub size_modifier: SizeCurve
+    pub color_gradient: ColorGradient
+    pub soft_particle_fade_distance: f32
+    pub max_particles: u64
+    pub rng: ParticleRng
+    pub playing: bool
+}
+
+/// Creates a new `ParticleSystem` with a deterministic PRNG `seed` and preallocated capacity.
+pub fn ParticleSystem.new(seed: u64) -> ParticleSystem {
+    let cap: u64 = 1024
+    ParticleSystem {
+        emitters: []
+        particles: Vec.with_capacity(cap)
+        acceleration: vogelleiche_math.Vec3.new(0.0, -9.81, 0.0)
+        linear_drag: 0.0
+        size_modifier: SizeCurve.constant(1.0)
+        color_gradient: ColorGradient.new()
+        soft_particle_fade_distance: 0.0
+        max_particles: cap
+        rng: ParticleRng.new(seed)
+        playing: true
+    }
+}
+
+pub fn ParticleSystem.with_acceleration(
+    move sys: ParticleSystem,
+    acceleration: vogelleiche_math.Vec3,
+) -> ParticleSystem {
+    let s = sys
+    s.acceleration = acceleration
+    s
+}
+
+pub fn ParticleSystem.with_drag(move sys: ParticleSystem, linear_drag: f32) -> ParticleSystem {
+    let s = sys
+    s.linear_drag = std.f32.max(0.0, linear_drag)
+    s
+}
+
+pub fn ParticleSystem.with_size_modifier(
+    move sys: ParticleSystem,
+    move size_modifier: SizeCurve,
+) -> ParticleSystem {
+    let s = sys
+    s.size_modifier = move size_modifier
+    s
+}
+
+pub fn ParticleSystem.with_color_gradient(
+    move sys: ParticleSystem,
+    move color_gradient: ColorGradient,
+) -> ParticleSystem {
+    let s = sys
+    s.color_gradient = move color_gradient
+    s
+}
+
+pub fn ParticleSystem.with_soft_particle_fade(
+    move sys: ParticleSystem,
+    distance: f32,
+) -> ParticleSystem {
+    let s = sys
+    s.soft_particle_fade_distance = std.f32.max(0.0, distance)
+    s
+}
+
+pub fn ParticleSystem.with_max_particles(
+    move sys: ParticleSystem,
+    max_particles: u64,
+) -> ParticleSystem {
+    let s = sys
+    s.max_particles = max_particles
+    if s.particles.len() > max_particles {
+        while s.particles.len() > max_particles {
+            match try s.particles.pop() {
+                .Ok(_) => {}
+                .Err(_) => break
+            }
+        }
+    }
+    s.particles.reserve(max_particles)
+    s
+}
+
+/// Appends an emitter to `sys`.
+pub fn ParticleSystem.add_emitter(mut sys: ParticleSystem, move emitter: ParticleEmitter) {
+    sys.emitters.push(move emitter)
+}
+
+/// Returns the number of currently alive particles.
+pub fn ParticleSystem.alive_count(sys: ParticleSystem) -> u64 {
+    sys.particles.len()
+}
+
+/// Removes all alive particles without deallocating backing capacity.
+pub fn ParticleSystem.clear(mut sys: ParticleSystem) {
+    sys.particles.clear()
+}
+
+/// Clears all particles, resets emitters, and reseeds the deterministic PRNG.
+pub fn ParticleSystem.reset(mut sys: ParticleSystem, seed: u64) {
+    sys.particles.clear()
+    sys.rng = ParticleRng.new(seed)
+    for i in 0..sys.emitters.len() {
+        sys.emitters[i].reset()
+    }
+}
+
+/// Runs `steps` warmup ticks of duration `dt` at `transform`.
+pub fn ParticleSystem.warmup(
+    mut sys: ParticleSystem,
+    steps: u64,
+    dt: f32,
+    transform: vogelleiche_transform.Transform,
+) {
+    for _ in 0..steps {
+        sys.step(dt, transform)
+    }
+}
+
+/// Advances the particle simulation by `dt` seconds.
+///
+/// Dead particles are removed via O(1) swap-remove compaction so steady-state stepping
+/// performs zero heap allocations once capacity is reserved.
+pub fn ParticleSystem.step(
+    mut sys: ParticleSystem,
+    dt: f32,
+    emitter_transform: vogelleiche_transform.Transform,
+) {
+    if !sys.playing || dt <= 0.0 || std.f32.is_nan(dt) {
+        return
+    }
+
+    // 1. Integrate existing particles and swap-remove expired ones.
+    let drag_factor = std.f32.max(0.0, 1.0 - sys.linear_drag * dt)
+    let i: u64 = 0
+    while i < sys.particles.len() {
+        let p = sys.particles[i]
+        let new_age = p.age + dt
+        if new_age >= p.lifetime {
+            let last_idx = sys.particles.len() - 1
+            if i != last_idx {
+                sys.particles[i] = sys.particles[last_idx]
+            }
+            match try sys.particles.pop() {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        } else {
+            let vel = p.velocity.add(sys.acceleration.mul_scalar(dt)).mul_scalar(drag_factor)
+            let pos = p.position.add(vel.mul_scalar(dt))
+            let rot = p.rotation + p.rotation_speed * dt
+            let t = if p.lifetime > 0.0 {
+                std.f32.clamp(new_age / p.lifetime, 0.0, 1.0)
+            } else {
+                1.0
+            }
+            let cur_size = p.initial_size * sys.size_modifier.sample(t)
+            let cur_color = sys.color_gradient.sample_linear(t)
+            sys.particles[i] = Particle {
+                position: pos
+                velocity: vel
+                initial_size: p.initial_size
+                size: cur_size
+                rotation: rot
+                rotation_speed: p.rotation_speed
+                age: new_age
+                lifetime: p.lifetime
+                color: cur_color
+            }
+            i = i + 1
+        }
+    }
+
+    // 2. Emit new particles from each active emitter up to capacity limits.
+    for e_idx in 0..sys.emitters.len() {
+        if !sys.emitters[e_idx].active {
+            continue
+        }
+        let prev_elapsed = sys.emitters[e_idx].elapsed
+        let next_elapsed = prev_elapsed + dt
+        sys.emitters[e_idx].elapsed = next_elapsed
+
+        let to_spawn: u64 = 0
+        if sys.emitters[e_idx].rate > 0.0 {
+            let acc = sys.emitters[e_idx].emit_accumulator + sys.emitters[e_idx].rate * dt
+            let whole = std.f32.floor(acc)
+            let count = if whole > 0.0 { whole.to_u64() } else { 0 }
+            sys.emitters[e_idx].emit_accumulator = acc - whole
+            to_spawn = to_spawn + count
+        }
+
+        // Check bursts scheduled at or before `next_elapsed`.
+        for b_idx in 0..sys.emitters[e_idx].bursts.len() {
+            let b = sys.emitters[e_idx].bursts[b_idx]
+            if !b.fired && b.time <= next_elapsed {
+                sys.emitters[e_idx].bursts[b_idx] = Burst {
+                    time: b.time
+                    count: b.count
+                    fired: true
+                }
+                to_spawn = to_spawn + b.count.to_u64()
+            }
+        }
+
+        let em_cap = sys.emitters[e_idx].max_particles
+        let effective_cap = if sys.max_particles < em_cap { sys.max_particles } else { em_cap }
+        let spawned: u64 = 0
+        while spawned < to_spawn && sys.particles.len() < effective_cap {
+            let sample = sys.emitters[e_idx].shape.sample(mut sys.rng)
+            let life = std.f32.max(0.0001, sys.emitters[e_idx].lifetime.sample(mut sys.rng))
+            let spd = sys.emitters[e_idx].speed.sample(mut sys.rng)
+            let init_size = std.f32.max(0.0, sys.emitters[e_idx].size.sample(mut sys.rng))
+            let rot = sys.emitters[e_idx].rotation.sample(mut sys.rng)
+            let rot_spd = sys.emitters[e_idx].rotation_speed.sample(mut sys.rng)
+            let local_vel = sample.direction.mul_scalar(spd)
+
+            let spawn_pos = match sys.emitters[e_idx].space {
+                .Local => sample.position
+                .World => emitter_transform.transform_point(sample.position)
+            }
+            let spawn_vel = match sys.emitters[e_idx].space {
+                .Local => local_vel
+                .World => emitter_transform.rotation.mul_vec3(local_vel)
+            }
+
+            let init_color = sys.color_gradient.sample_linear(0.0)
+            let scaled_size = init_size * sys.size_modifier.sample(0.0)
+            sys.particles.push(Particle {
+                position: spawn_pos
+                velocity: spawn_vel
+                initial_size: init_size
+                size: scaled_size
+                rotation: rot
+                rotation_speed: rot_spd
+                age: 0.0
+                lifetime: life
+                color: init_color
+            })
+            spawned = spawned + 1
+        }
+    }
+}

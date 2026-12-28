@@ -1,0 +1,260 @@
+namespace vogelleiche_particles
+
+test "color gradient endpoints, clamping, and interpolation" {
+    // Empty gradient returns white.
+    let empty = ColorGradient.new()
+    let w = empty.sample_linear(0.5)
+    assert(vogelleiche_math.approx_eq(w.red, 1.0, 1e-5))
+    assert(vogelleiche_math.approx_eq(w.alpha, 1.0, 1e-5))
+
+    // Single point returns that color everywhere.
+    let single = ColorGradient.new()
+    single.add_point(GradientPoint.new(0.5, vogelleiche_color.Color.linear_rgba(0.2, 0.4, 0.6, 0.8)))
+    let s0 = single.sample_linear(0.0)
+    let s1 = single.sample_linear(1.0)
+    assert(vogelleiche_math.approx_eq(s0.red, 0.2, 1e-5))
+    assert(vogelleiche_math.approx_eq(s1.blue, 0.6, 1e-5))
+
+    // Multi-stop unsorted insertion sorts automatically and interpolates smoothly.
+    let grad = ColorGradient.new()
+    grad.add_point(GradientPoint.new(1.0, vogelleiche_color.Color.linear_rgba(0.0, 0.0, 1.0, 0.0)))
+    grad.add_point(GradientPoint.new(0.0, vogelleiche_color.Color.linear_rgba(1.0, 0.0, 0.0, 1.0)))
+    grad.add_point(GradientPoint.new(0.5, vogelleiche_color.Color.linear_rgba(0.0, 1.0, 0.0, 0.5)))
+    assert(grad.len() == 3)
+
+    let c_neg = grad.sample_linear(-0.5)
+    assert(vogelleiche_math.approx_eq(c_neg.red, 1.0, 1e-5))
+    assert(vogelleiche_math.approx_eq(c_neg.alpha, 1.0, 1e-5))
+
+    let c_over = grad.sample_linear(2.0)
+    assert(vogelleiche_math.approx_eq(c_over.blue, 1.0, 1e-5))
+    assert(vogelleiche_math.approx_eq(c_over.alpha, 0.0, 1e-5))
+
+    let c_q1 = grad.sample_linear(0.25)
+    assert(vogelleiche_math.approx_eq(c_q1.red, 0.5, 1e-5))
+    assert(vogelleiche_math.approx_eq(c_q1.green, 0.5, 1e-5))
+    assert(vogelleiche_math.approx_eq(c_q1.alpha, 0.75, 1e-5))
+
+    // NaN input is guarded safely.
+    let c_nan = grad.sample_linear(std.f32.NAN)
+    assert(!c_nan.nan_check())
+
+    // Duplicate-location zero-width span does not divide by zero.
+    let dup = ColorGradient.new()
+    dup.add_point(GradientPoint.new(0.5, vogelleiche_color.Color.linear_rgba(1.0, 0.0, 0.0, 1.0)))
+    dup.add_point(GradientPoint.new(0.5, vogelleiche_color.Color.linear_rgba(0.0, 1.0, 0.0, 1.0)))
+    let c_dup = dup.sample_linear(0.5)
+    assert(!c_dup.nan_check())
+}
+
+test "deterministic PRNG replay and numeric range bounds" {
+    let r1 = ParticleRng.new(42)
+    let r2 = ParticleRng.new(42)
+    let r3 = ParticleRng.new(99)
+
+    let diff_count: u64 = 0
+    for _ in 0..32 {
+        let a = r1.next_u64()
+        let b = r2.next_u64()
+        let c = r3.next_u64()
+        assert(a == b)
+        if a != c {
+            diff_count = diff_count + 1
+        }
+    }
+    assert(diff_count > 24)
+
+    // Swapped bounds normalize properly.
+    let nr = NumericRange.new(5.0, 2.0)
+    assert(nr.min == 2.0 && nr.max == 5.0)
+    for _ in 0..64 {
+        let v = nr.sample(mut r1)
+        assert(v >= 2.0 && v <= 5.0)
+    }
+
+    // Emitter shapes respect geometric bounds.
+    let sphere = EmitterShape.Sphere { radius: 2.0 }
+    for _ in 0..32 {
+        let s = sphere.sample(mut r1)
+        assert(s.position.length() <= 2.0001)
+        assert(vogelleiche_math.approx_eq(s.direction.length(), 1.0, 1e-4))
+    }
+
+    let box_shape = EmitterShape.Cuboid { half_extents: vogelleiche_math.Vec3.new(1.0, 2.0, 3.0) }
+    for _ in 0..32 {
+        let s = box_shape.sample(mut r1)
+        assert(std.f32.abs(s.position.x) <= 1.0001)
+        assert(std.f32.abs(s.position.y) <= 2.0001)
+        assert(std.f32.abs(s.position.z) <= 3.0001)
+    }
+
+    let cyl = EmitterShape.Cylinder { radius: 1.5, height: 4.0 }
+    for _ in 0..32 {
+        let s = cyl.sample(mut r1)
+        let rad = std.f32.sqrt(s.position.x * s.position.x + s.position.z * s.position.z)
+        assert(rad <= 1.5001)
+        assert(std.f32.abs(s.position.y) <= 2.0001)
+    }
+
+    let cone = EmitterShape.Cone { radius: 1.0, angle: 0.5 }
+    for _ in 0..32 {
+        let s = cone.sample(mut r1)
+        assert(s.direction.y > 0.0)
+        assert(vogelleiche_math.approx_eq(s.direction.length(), 1.0, 1e-4))
+    }
+}
+
+test "burst and rate emission counts and max_particles cap" {
+    let sys = ParticleSystem.new(1234).with_max_particles(25)
+    let em = ParticleEmitter.default()
+        .with_rate(10.0)
+        .with_burst(Burst.new(0.0, 5))
+        .with_burst(Burst.new(0.5, 7))
+        .with_lifetime(NumericRange.constant(10.0))
+        .with_max_particles(100)
+    sys.add_emitter(move em)
+
+    let id = vogelleiche_transform.Transform.identity()
+    // At t=0.5s: 5 (from rate 10*0.5) + 5 (burst@0.0) + 7 (burst@0.5) = 17 particles.
+    sys.step(0.5, id)
+    assert(sys.alive_count() == 17)
+
+    // Another 2.0s would try to emit 20 more, capped at 25 total.
+    sys.step(2.0, id)
+    assert(sys.alive_count() == 25)
+}
+
+test "lifetime expiration and swap-remove compaction" {
+    let sys = ParticleSystem.new(77)
+    let em = ParticleEmitter.default()
+        .with_rate(0.0)
+        .with_burst(Burst.new(0.0, 10))
+        .with_lifetime(NumericRange.new(0.5, 1.0))
+    sys.add_emitter(move em)
+
+    let id = vogelleiche_transform.Transform.identity()
+    sys.step(0.1, id)
+    assert(sys.alive_count() == 10)
+
+    // After 1.1s total elapsed since birth, all particles must have expired and been compacted.
+    sys.step(1.1, id)
+    assert(sys.alive_count() == 0)
+}
+
+test "gravity, drag, size modifier, and color gradient integration" {
+    let grad = ColorGradient.two_stop(
+        vogelleiche_color.Color.linear_rgba(1.0, 0.0, 0.0, 1.0)
+        vogelleiche_color.Color.linear_rgba(0.0, 0.0, 1.0, 0.0)
+    )
+    let sys = ParticleSystem.new(7)
+        .with_acceleration(vogelleiche_math.Vec3.new(0.0, -10.0, 0.0))
+        .with_drag(0.5)
+        .with_size_modifier(SizeCurve.linear(1.0, 3.0))
+        .with_color_gradient(move grad)
+
+    let em = ParticleEmitter.default()
+        .with_shape(.Point)
+        .with_rate(0.0)
+        .with_burst(Burst.new(0.0, 1))
+        .with_lifetime(NumericRange.constant(2.0))
+        .with_speed(NumericRange.constant(0.0))
+        .with_size(NumericRange.constant(2.0))
+    sys.add_emitter(move em)
+
+    let id = vogelleiche_transform.Transform.identity()
+    // Tick 1: spawns 1 particle at age 0, pos (0,0,0), vel (0,0,0), size 2.0.
+    sys.step(0.01, id)
+    assert(sys.alive_count() == 1)
+    assert(vogelleiche_math.approx_eq(sys.particles[0].size, 2.0, 1e-4))
+
+    // Tick 2: dt = 1.0s -> age=1.0 (t=0.5), vel.y = (0 + -10*1)*(1 - 0.5*1) = -5.0, pos.y = -5.0.
+    // size_modifier(0.5) = 2.0 -> size = 2.0 * 2.0 = 4.0.
+    // color(0.5) = (0.5, 0.0, 0.5, 0.5).
+    sys.step(1.0, id)
+    assert(sys.alive_count() == 1)
+    let p = sys.particles[0]
+    assert(vogelleiche_math.approx_eq(p.velocity.y, -5.0, 1e-4))
+    assert(vogelleiche_math.approx_eq(p.position.y, -5.0, 1e-4))
+    assert(vogelleiche_math.approx_eq(p.size, 4.0, 1e-4))
+    assert(vogelleiche_math.approx_eq(p.color.red, 0.5, 1e-4))
+    assert(vogelleiche_math.approx_eq(p.color.blue, 0.5, 1e-4))
+    assert(vogelleiche_math.approx_eq(p.color.alpha, 0.5, 1e-4))
+}
+
+test "billboard vertex count and back-to-front depth sorting" {
+    let sys = ParticleSystem.new(5).with_soft_particle_fade(0.75)
+    // Manually place 3 particles at known distances from camera at (0, 0, 0).
+    sys.particles.push(Particle {
+        position: vogelleiche_math.Vec3.new(0.0, 0.0, 2.0)
+        velocity: vogelleiche_math.Vec3.zero()
+        initial_size: 1.0
+        size: 1.0
+        rotation: 0.0
+        rotation_speed: 0.0
+        age: 0.0
+        lifetime: 1.0
+        color: vogelleiche_color.LINEAR_RED
+    })
+    sys.particles.push(Particle {
+        position: vogelleiche_math.Vec3.new(0.0, 0.0, 10.0)
+        velocity: vogelleiche_math.Vec3.zero()
+        initial_size: 1.0
+        size: 1.0
+        rotation: 0.0
+        rotation_speed: 0.0
+        age: 0.0
+        lifetime: 1.0
+        color: vogelleiche_color.LINEAR_BLUE
+    })
+    sys.particles.push(Particle {
+        position: vogelleiche_math.Vec3.new(0.0, 0.0, 5.0)
+        velocity: vogelleiche_math.Vec3.zero()
+        initial_size: 1.0
+        size: 1.0
+        rotation: 0.0
+        rotation_speed: 0.0
+        age: 0.0
+        lifetime: 1.0
+        color: vogelleiche_color.LINEAR_GREEN
+    })
+
+    let batch = BillboardBatch.new()
+    batch.build(
+        sys,
+        vogelleiche_math.Vec3.zero(),
+        vogelleiche_math.Vec3.x_axis(),
+        vogelleiche_math.Vec3.y_axis(),
+        vogelleiche_math.Vec3.zero(),
+    )
+
+    assert(batch.quad_count() == 3)
+    assert(batch.vertex_count() == 12)
+    assert(batch.index_count() == 18)
+    assert(vogelleiche_math.approx_eq(batch.soft_particle_fade_distance, 0.75, 1e-5))
+
+    // Quad 0 must be farthest (z=10, blue), Quad 1 middle (z=5, green), Quad 2 nearest (z=2, red).
+    assert(vogelleiche_math.approx_eq(batch.vertices[0].position.z, 10.0, 1e-5))
+    assert(batch.vertices[0].color == vogelleiche_color.LINEAR_BLUE)
+    assert(vogelleiche_math.approx_eq(batch.vertices[4].position.z, 5.0, 1e-5))
+    assert(batch.vertices[4].color == vogelleiche_color.LINEAR_GREEN)
+    assert(vogelleiche_math.approx_eq(batch.vertices[8].position.z, 2.0, 1e-5))
+    assert(batch.vertices[8].color == vogelleiche_color.LINEAR_RED)
+}
+
+test "particles plugin registers on app" {
+    let app = vogelleiche_app.App.new()
+    let res = try app.add_plugin(ParticlesPlugin.entry())
+    assert(res.is_ok())
+
+    let store = ParticleSystems.new()
+    let sys = ParticleSystem.new(9)
+    let em = ParticleEmitter.default()
+        .with_rate(0.0)
+        .with_burst(Burst.new(0.0, 4))
+    sys.add_emitter(move em)
+    let e = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let _ = store.insert(e, move sys, vogelleiche_ecs.change_detection.Tick.new(1))
+    assert(store.len() == 1)
+    step_all_particle_systems(mut store, 0.1)
+    assert(store.len() == 1)
+}

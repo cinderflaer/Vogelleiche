@@ -1,0 +1,143 @@
+namespace vogelleiche_particles
+
+/// A single vertex of a camera-facing particle billboard quad.
+@derive(Copy, Eq)
+pub struct BillboardVertex {
+    pub position: vogelleiche_math.Vec3
+    pub uv: vogelleiche_math.Vec2
+    pub color: vogelleiche_color.LinearRgba
+}
+
+/// Camera-facing sorted quad mesh batch ready for `vogelleiche_pbr` / `FrameRenderer`.
+pub struct BillboardBatch {
+    pub vertices: Vec<BillboardVertex>
+    pub indices: Vec<u32>
+    pub soft_particle_fade_distance: f32
+}
+
+/// Creates an empty `BillboardBatch`.
+pub fn BillboardBatch.new() -> BillboardBatch {
+    BillboardBatch {
+        vertices: []
+        indices: []
+        soft_particle_fade_distance: 0.0
+    }
+}
+
+/// Clears vertices and indices while keeping backing storage allocated.
+pub fn BillboardBatch.clear(mut batch: BillboardBatch) {
+    batch.vertices.clear()
+    batch.indices.clear()
+}
+
+/// Returns the number of billboard quads currently in the batch.
+pub fn BillboardBatch.quad_count(batch: BillboardBatch) -> u64 {
+    batch.vertices.len() / 4
+}
+
+/// Returns the number of vertices in the batch.
+pub fn BillboardBatch.vertex_count(batch: BillboardBatch) -> u64 {
+    batch.vertices.len()
+}
+
+/// Returns the number of triangle indices in the batch.
+pub fn BillboardBatch.index_count(batch: BillboardBatch) -> u64 {
+    batch.indices.len()
+}
+
+@derive(Copy, Eq)
+priv struct DepthEntry {
+    pub index: u64
+    pub dist_sq: f32
+}
+
+priv fn sort_back_to_front(mut entries: Vec<DepthEntry>) {
+    // Insertion sort is deterministic, stable, in-place, and fast for typical particle counts.
+    let n = entries.len()
+    for i in 1..n {
+        let key = entries[i]
+        let j = i
+        while j > 0 && entries[j - 1].dist_sq < key.dist_sq {
+            entries[j] = entries[j - 1]
+            j = j - 1
+        }
+        entries[j] = key
+    }
+}
+
+/// Rebuilds `batch` with camera-facing quads sorted back-to-front relative to `camera_pos`.
+///
+/// `world_offset` is added to each particle position (use `Vec3.zero()` for world-space
+/// systems or the entity's world translation for local-space systems).
+pub fn BillboardBatch.build(
+    mut batch: BillboardBatch,
+    sys: ParticleSystem,
+    camera_pos: vogelleiche_math.Vec3,
+    camera_right: vogelleiche_math.Vec3,
+    camera_up: vogelleiche_math.Vec3,
+    world_offset: vogelleiche_math.Vec3,
+) {
+    batch.clear()
+    batch.soft_particle_fade_distance = sys.soft_particle_fade_distance
+
+    let n = sys.particles.len()
+    if n == 0 {
+        return
+    }
+
+    let order: Vec<DepthEntry> = Vec.with_capacity(n)
+    for i in 0..n {
+        let world_pos = sys.particles[i].position.add(world_offset)
+        let d2 = world_pos.distance_squared(camera_pos)
+        order.push(DepthEntry { index: i, dist_sq: d2 })
+    }
+    sort_back_to_front(mut order)
+
+    let right_n = camera_right.normalize_or_zero()
+    let up_n = camera_up.normalize_or_zero()
+
+    for i in 0..n {
+        let p = sys.particles[order[i].index]
+        let center = p.position.add(world_offset)
+        let half = p.size * 0.5
+        let (s, c) = std.f32.sin_cos(p.rotation)
+        let rx = right_n.mul_scalar(c).add(up_n.mul_scalar(s)).mul_scalar(half)
+        let ry = up_n.mul_scalar(c).sub(right_n.mul_scalar(s)).mul_scalar(half)
+
+        let base = batch.vertices.len().to_u32()
+
+        // Bottom-left, bottom-right, top-right, top-left (CCW winding).
+        let v0 = center.sub(rx).sub(ry)
+        let v1 = center.add(rx).sub(ry)
+        let v2 = center.add(rx).add(ry)
+        let v3 = center.sub(rx).add(ry)
+
+        batch.vertices.push(BillboardVertex {
+            position: v0
+            uv: vogelleiche_math.Vec2.new(0.0, 1.0)
+            color: p.color
+        })
+        batch.vertices.push(BillboardVertex {
+            position: v1
+            uv: vogelleiche_math.Vec2.new(1.0, 1.0)
+            color: p.color
+        })
+        batch.vertices.push(BillboardVertex {
+            position: v2
+            uv: vogelleiche_math.Vec2.new(1.0, 0.0)
+            color: p.color
+        })
+        batch.vertices.push(BillboardVertex {
+            position: v3
+            uv: vogelleiche_math.Vec2.new(0.0, 0.0)
+            color: p.color
+        })
+
+        batch.indices.push(base)
+        batch.indices.push(base + 1)
+        batch.indices.push(base + 2)
+        batch.indices.push(base)
+        batch.indices.push(base + 2)
+        batch.indices.push(base + 3)
+    }
+}
