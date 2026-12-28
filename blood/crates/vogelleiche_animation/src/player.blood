@@ -1,0 +1,408 @@
+namespace vogelleiche_animation
+
+/// Repetition policy for an `ActiveAnimation`.
+@derive(Copy, Eq)
+pub enum RepeatAnimation {
+    /// Play once and stop at the end (or start when playing in reverse).
+    Never
+    /// Play a fixed number of full cycles and then clamp.
+    Count(u32)
+    /// Loop indefinitely.
+    Forever
+}
+
+/// Runtime playback state of a single node inside an `AnimationPlayer`.
+@derive(Copy, Eq)
+pub struct ActiveAnimation {
+    pub seek_time: f32
+    pub speed: f32
+    pub weight: f32
+    pub completions: u32
+    pub paused: bool
+    pub repeat_mode: RepeatAnimation
+    pub elapsed: f32
+}
+
+/// Creates a new `ActiveAnimation` starting at `0.0`, speed `1.0`, weight `1.0`, `RepeatAnimation.Never`.
+pub fn ActiveAnimation.new() -> ActiveAnimation {
+    ActiveAnimation {
+        seek_time: 0.0
+        speed: 1.0
+        weight: 1.0
+        completions: 0
+        paused: false
+        repeat_mode: .Never
+        elapsed: 0.0
+    }
+}
+
+/// Sets the playback position in seconds.
+pub fn ActiveAnimation.seek_to(mut a: ActiveAnimation, time: f32) {
+    a.seek_time = time
+}
+
+/// Sets the playback speed multiplier (negative values play in reverse).
+pub fn ActiveAnimation.set_speed(mut a: ActiveAnimation, speed: f32) {
+    a.speed = speed
+}
+
+/// Sets the blend weight for this active animation.
+pub fn ActiveAnimation.set_weight(mut a: ActiveAnimation, weight: f32) {
+    a.weight = weight
+}
+
+/// Sets the repeat policy.
+pub fn ActiveAnimation.set_repeat(mut a: ActiveAnimation, mode: RepeatAnimation) {
+    a.repeat_mode = mode
+}
+
+/// Configures this animation to loop forever.
+pub fn ActiveAnimation.repeat(mut a: ActiveAnimation) {
+    a.repeat_mode = .Forever
+}
+
+/// Pauses playback.
+pub fn ActiveAnimation.pause(mut a: ActiveAnimation) {
+    a.paused = true
+}
+
+/// Resumes playback.
+pub fn ActiveAnimation.resume(mut a: ActiveAnimation) {
+    a.paused = false
+}
+
+/// Returns `true` if this animation is currently paused.
+pub fn ActiveAnimation.is_paused(a: ActiveAnimation) -> bool {
+    a.paused
+}
+
+/// Resets `seek_time`, `elapsed`, and `completions` to zero.
+pub fn ActiveAnimation.rewind(mut a: ActiveAnimation) {
+    a.seek_time = 0.0
+    a.elapsed = 0.0
+    a.completions = 0
+}
+
+/// Returns `true` if this animation has reached its configured completion limit.
+pub fn ActiveAnimation.is_finished(a: ActiveAnimation) -> bool {
+    match a.repeat_mode {
+        .Never => a.completions >= 1
+        .Count(limit) => a.completions >= limit
+        .Forever => false
+    }
+}
+
+/// Advances this animation by `delta` seconds against a clip of length `duration`.
+///
+/// Handles forward (`speed > 0.0`) and reverse (`speed < 0.0`) playback,
+/// pause state, completion counting, and `Never`/`Count`/`Forever` repetition.
+pub fn ActiveAnimation.update(mut a: ActiveAnimation, delta: f32, duration: f32) {
+    if a.paused || a.is_finished() || delta <= 0.0 {
+        return
+    }
+    a.elapsed = a.elapsed + delta
+    let step = delta * a.speed
+    if duration <= 0.0 {
+        if step != 0.0 {
+            a.completions = a.completions + 1
+        }
+        a.seek_time = 0.0
+        return
+    }
+
+    let next_time = a.seek_time + step
+
+    if step >= 0.0 {
+        if next_time < duration {
+            a.seek_time = next_time
+            return
+        }
+        // Crossed the end boundary one or more times.
+        let cycles = std.f32.floor(next_time / duration).to_u32()
+        let rem = next_time - cycles.to_f32() * duration
+        match a.repeat_mode {
+            .Never => {
+                a.completions = 1
+                a.seek_time = duration
+            }
+            .Count(limit) => {
+                let total = a.completions + cycles
+                if total >= limit {
+                    a.completions = limit
+                    a.seek_time = duration
+                } else {
+                    a.completions = total
+                    a.seek_time = rem
+                }
+            }
+            .Forever => {
+                a.completions = a.completions + cycles
+                a.seek_time = rem
+            }
+        }
+    } else {
+        // Reverse playback (`step < 0.0`).
+        if next_time >= 0.0 {
+            a.seek_time = next_time
+            return
+        }
+        // Crossed below 0.0 one or more times.
+        let overshoot = -next_time
+        let cycles = std.f32.floor(overshoot / duration).to_u32() + 1
+        let wrapped = duration - (overshoot - (cycles - 1).to_f32() * duration)
+        match a.repeat_mode {
+            .Never => {
+                a.completions = 1
+                a.seek_time = 0.0
+            }
+            .Count(limit) => {
+                let total = a.completions + cycles
+                if total >= limit {
+                    a.completions = limit
+                    a.seek_time = 0.0
+                } else {
+                    a.completions = total
+                    a.seek_time = wrapped
+                }
+            }
+            .Forever => {
+                a.completions = a.completions + cycles
+                a.seek_time = wrapped
+            }
+        }
+    }
+}
+
+/// Manages active animations playing on an entity's `AnimationGraph`.
+pub struct AnimationPlayer {
+    animations: Map<AnimationNodeIndex, ActiveAnimation>
+}
+
+/// Creates an empty `AnimationPlayer` with no active animations.
+pub fn AnimationPlayer.new() -> AnimationPlayer {
+    AnimationPlayer {
+        animations: Map.new()
+    }
+}
+
+/// Plays the animation at `index` if not already playing; preserves existing state if active.
+pub fn AnimationPlayer.play(mut p: AnimationPlayer, index: AnimationNodeIndex) -> ActiveAnimation {
+    match p.animations.lookup(index) {
+        .Some(existing) => existing
+        .None => {
+            let anim = ActiveAnimation.new()
+            p.animations.insert(index, anim)
+            anim
+        }
+    }
+}
+
+/// Starts (or restarts from `0.0`) the animation at `index`.
+pub fn AnimationPlayer.start(mut p: AnimationPlayer, index: AnimationNodeIndex) -> ActiveAnimation {
+    let anim = ActiveAnimation.new()
+    p.animations.insert(index, anim)
+    anim
+}
+
+/// Stops the animation at `index`. Returns `true` if it was playing.
+pub fn AnimationPlayer.stop(mut p: AnimationPlayer, index: AnimationNodeIndex) -> bool {
+    p.animations.remove(index).is_some()
+}
+
+/// Stops all currently playing animations.
+pub fn AnimationPlayer.stop_all(mut p: AnimationPlayer) {
+    p.animations = Map.new()
+}
+
+/// Returns `true` if `index` is currently active in `p`.
+pub fn AnimationPlayer.is_playing_animation(p: AnimationPlayer, index: AnimationNodeIndex) -> bool {
+    p.animations.contains(index)
+}
+
+/// Returns the `ActiveAnimation` state for `index`, if active.
+pub fn AnimationPlayer.animation(p: AnimationPlayer, index: AnimationNodeIndex) -> Option<ActiveAnimation> {
+    p.animations.lookup(index)
+}
+
+/// Inserts or replaces the `ActiveAnimation` state for `index`.
+pub fn AnimationPlayer.set_animation(
+    mut p: AnimationPlayer,
+    index: AnimationNodeIndex,
+    anim: ActiveAnimation,
+) {
+    p.animations.insert(index, anim)
+}
+
+/// Updates the blend weight of an active animation. Returns `false` if not playing.
+pub fn AnimationPlayer.set_weight(
+    mut p: AnimationPlayer,
+    index: AnimationNodeIndex,
+    weight: f32,
+) -> bool {
+    let .Some(anim) = p.animations.lookup(index) else {
+        return false
+    }
+    anim.set_weight(weight)
+    p.animations.insert(index, anim)
+    true
+}
+
+/// Updates the playback speed of an active animation. Returns `false` if not playing.
+pub fn AnimationPlayer.set_speed(
+    mut p: AnimationPlayer,
+    index: AnimationNodeIndex,
+    speed: f32,
+) -> bool {
+    let .Some(anim) = p.animations.lookup(index) else {
+        return false
+    }
+    anim.set_speed(speed)
+    p.animations.insert(index, anim)
+    true
+}
+
+/// Updates the repeat mode of an active animation. Returns `false` if not playing.
+pub fn AnimationPlayer.set_repeat(
+    mut p: AnimationPlayer,
+    index: AnimationNodeIndex,
+    mode: RepeatAnimation,
+) -> bool {
+    let .Some(anim) = p.animations.lookup(index) else {
+        return false
+    }
+    anim.set_repeat(mode)
+    p.animations.insert(index, anim)
+    true
+}
+
+/// Seeks an active animation to `time`. Returns `false` if not playing.
+pub fn AnimationPlayer.seek_to(
+    mut p: AnimationPlayer,
+    index: AnimationNodeIndex,
+    time: f32,
+) -> bool {
+    let .Some(anim) = p.animations.lookup(index) else {
+        return false
+    }
+    anim.seek_to(time)
+    p.animations.insert(index, anim)
+    true
+}
+
+/// Pauses an individual active animation. Returns `false` if not playing.
+pub fn AnimationPlayer.pause(mut p: AnimationPlayer, index: AnimationNodeIndex) -> bool {
+    let .Some(anim) = p.animations.lookup(index) else {
+        return false
+    }
+    anim.pause()
+    p.animations.insert(index, anim)
+    true
+}
+
+/// Resumes an individual active animation. Returns `false` if not playing.
+pub fn AnimationPlayer.resume(mut p: AnimationPlayer, index: AnimationNodeIndex) -> bool {
+    let .Some(anim) = p.animations.lookup(index) else {
+        return false
+    }
+    anim.resume()
+    p.animations.insert(index, anim)
+    true
+}
+
+/// Pauses all active animations.
+pub fn AnimationPlayer.pause_all(mut p: AnimationPlayer) {
+    let keys = p.playing_nodes()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if p.animations.lookup(k) is .Some(found) {
+            let anim = found
+            anim.pause()
+            p.animations.insert(k, anim)
+        }
+    }
+}
+
+/// Resumes all active animations.
+pub fn AnimationPlayer.resume_all(mut p: AnimationPlayer) {
+    let keys = p.playing_nodes()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if p.animations.lookup(k) is .Some(found) {
+            let anim = found
+            anim.resume()
+            p.animations.insert(k, anim)
+        }
+    }
+}
+
+/// Multiplies the playback speed of every active animation by `factor`.
+pub fn AnimationPlayer.adjust_speeds(mut p: AnimationPlayer, factor: f32) {
+    let keys = p.playing_nodes()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if p.animations.lookup(k) is .Some(found) {
+            let anim = found
+            anim.set_speed(anim.speed * factor)
+            p.animations.insert(k, anim)
+        }
+    }
+}
+
+/// Returns `true` if all active animations are paused.
+pub fn AnimationPlayer.all_paused(p: AnimationPlayer) -> bool {
+    let keys = p.animations.keys_view()
+    for i in 0..keys.len() {
+        if p.animations.lookup(keys[i]) is .Some(anim) {
+            if !anim.paused {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` if all active animations have finished.
+pub fn AnimationPlayer.all_finished(p: AnimationPlayer) -> bool {
+    let keys = p.animations.keys_view()
+    for i in 0..keys.len() {
+        if p.animations.lookup(keys[i]) is .Some(anim) {
+            if !anim.is_finished() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns the number of currently active animations.
+pub fn AnimationPlayer.playing_count(p: AnimationPlayer) -> u64 {
+    p.animations.len()
+}
+
+/// Returns a snapshot of all active `AnimationNodeIndex` keys.
+pub fn AnimationPlayer.playing_nodes(p: AnimationPlayer) -> Vec<AnimationNodeIndex> {
+    let ks = p.animations.keys_view()
+    let out: Vec<AnimationNodeIndex> = Vec.with_capacity(ks.len())
+    for i in 0..ks.len() {
+        out.push(ks[i])
+    }
+    out
+}
+
+/// Advances all active animations by `delta` seconds using clip lengths from `durations`.
+pub fn AnimationPlayer.advance(
+    mut p: AnimationPlayer,
+    delta: f32,
+    durations: Map<AnimationNodeIndex, f32>,
+) {
+    let keys = p.playing_nodes()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if p.animations.lookup(k) is .Some(found) {
+            let anim = found
+            let dur = durations.lookup(k) ?? 0.0
+            anim.update(delta, dur)
+            p.animations.insert(k, anim)
+        }
+    }
+}

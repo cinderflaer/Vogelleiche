@@ -1,0 +1,455 @@
+namespace vogelleiche_animation
+
+/// Bitmask of up to 64 mask groups. A `1` in bit `N` masks out (disables)
+/// animation targets belonging to mask group `N`.
+@derive(Copy, Eq, Hash, Ord)
+pub struct AnimationMask {
+    pub raw: u64
+}
+
+/// Returns an empty `AnimationMask` (`0`).
+pub fn AnimationMask.empty() -> AnimationMask {
+    AnimationMask { raw: 0 }
+}
+
+/// Wraps a raw 64-bit bitmask.
+pub fn AnimationMask.from_raw(raw: u64) -> AnimationMask {
+    AnimationMask { raw }
+}
+
+/// Returns the single-bit mask for mask group `group` (`0..64`), or empty if out of range.
+pub fn mask_bit(group: u32) -> AnimationMask {
+    if group >= 64 {
+        AnimationMask { raw: 0 }
+    } else {
+        AnimationMask { raw: 1 << group.to_u64() }
+    }
+}
+
+/// Returns `true` if `mask` has the bit for `group` set.
+pub fn mask_has_group(mask: AnimationMask, group: u32) -> bool {
+    (mask.raw & mask_bit(group).raw) != 0
+}
+
+/// Sets the bit for `group` in `mask`.
+pub fn mask_enable(mask: AnimationMask, group: u32) -> AnimationMask {
+    AnimationMask { raw: mask.raw | mask_bit(group).raw }
+}
+
+/// Clears the bit for `group` in `mask`.
+pub fn mask_disable(mask: AnimationMask, group: u32) -> AnimationMask {
+    AnimationMask { raw: mask.raw & (mask_bit(group).raw ^ std.u64.MAX) }
+}
+
+/// Returns the bitwise OR union of two masks.
+pub fn AnimationMask.union(a: AnimationMask, b: AnimationMask) -> AnimationMask {
+    AnimationMask { raw: a.raw | b.raw }
+}
+
+/// Returns `true` if `a` and `b` share any set bit.
+pub fn AnimationMask.intersects(a: AnimationMask, b: AnimationMask) -> bool {
+    (a.raw & b.raw) != 0
+}
+
+/// Index identifying a node in an `AnimationGraph`.
+@derive(Copy, Eq, Hash, Ord)
+pub struct AnimationNodeIndex {
+    pub index: u32
+}
+
+/// Creates an `AnimationNodeIndex` from a raw node index.
+pub fn AnimationNodeIndex.new(index: u32) -> AnimationNodeIndex {
+    AnimationNodeIndex { index }
+}
+
+/// Returns the canonical root node index (`0`).
+pub fn AnimationNodeIndex.root() -> AnimationNodeIndex {
+    AnimationNodeIndex { index: 0 }
+}
+
+/// The kind of operation performed by an `AnimationGraphNode`.
+@derive(Copy, Eq)
+pub enum AnimationNodeType {
+    /// Leaf node referencing an `AnimationClip` asset handle.
+    Clip(vogelleiche_asset.handle.Handle)
+    /// Interior node that blends its children's animations by weight.
+    Blend
+    /// Interior node that additively layers its children's animations.
+    Add
+}
+
+/// A single node inside an `AnimationGraph` DAG.
+pub struct AnimationGraphNode {
+    pub node_type: AnimationNodeType
+    pub weight: f32
+    pub mask: AnimationMask
+    pub children: Vec<AnimationNodeIndex>
+    pub parent: Option<AnimationNodeIndex>
+}
+
+/// Creates a new `AnimationGraphNode`.
+pub fn AnimationGraphNode.new(
+    node_type: AnimationNodeType,
+    weight: f32,
+    mask: AnimationMask,
+    parent: Option<AnimationNodeIndex>,
+) -> AnimationGraphNode {
+    AnimationGraphNode {
+        node_type
+        weight
+        mask
+        children: []
+        parent
+    }
+}
+
+/// Sets the blend weight of `node`.
+pub fn AnimationGraphNode.set_weight(mut node: AnimationGraphNode, weight: f32) {
+    node.weight = weight
+}
+
+/// Enables all mask bits in `mask` on `node`.
+pub fn AnimationGraphNode.add_mask(mut node: AnimationGraphNode, mask: AnimationMask) {
+    node.mask = node.mask.union(mask)
+}
+
+/// Clears all mask bits in `mask` on `node`.
+pub fn AnimationGraphNode.remove_mask(mut node: AnimationGraphNode, mask: AnimationMask) {
+    node.mask = AnimationMask { raw: node.mask.raw & (mask.raw ^ std.u64.MAX) }
+}
+
+/// Masks out `group` on `node` and its descendants.
+pub fn AnimationGraphNode.add_mask_group(mut node: AnimationGraphNode, group: u32) {
+    node.mask = mask_enable(node.mask, group)
+}
+
+/// Unmasks `group` on `node`.
+pub fn AnimationGraphNode.remove_mask_group(mut node: AnimationGraphNode, group: u32) {
+    node.mask = mask_disable(node.mask, group)
+}
+
+/// Resolved contribution of an active clip leaf produced by `AnimationGraph.effective_weights`.
+@derive(Copy, Eq)
+pub struct EffectiveClipWeight {
+    pub node: AnimationNodeIndex
+    pub clip: vogelleiche_asset.handle.Handle
+    pub weight: f32
+    pub additive: bool
+    pub mask: AnimationMask
+}
+
+/// Directed acyclic graph (DAG) describing how `AnimationClip`s are weighted,
+/// masked, and blended together from a root node down to clip leaves.
+pub struct AnimationGraph {
+    pub root: AnimationNodeIndex
+    nodes: Vec<AnimationGraphNode>
+    mask_groups: Map<AnimationTargetId, AnimationMask>
+}
+
+/// Creates a new `AnimationGraph` containing only a root `Blend` node with weight `1.0`.
+pub fn AnimationGraph.new() -> AnimationGraph {
+    let root = AnimationNodeIndex.root()
+    let nodes: Vec<AnimationGraphNode> = [
+        AnimationGraphNode.new(.Blend, 1.0, AnimationMask.empty(), .None),
+    ]
+    AnimationGraph {
+        root
+        nodes: move nodes
+        mask_groups: Map.new()
+    }
+}
+
+/// Creates a single-clip `AnimationGraph` and returns `(graph, clip_node_index)`.
+pub fn AnimationGraph.from_clip(
+    clip: vogelleiche_asset.handle.Handle,
+) -> (AnimationGraph, AnimationNodeIndex) {
+    let graph = AnimationGraph.new()
+    let idx = graph.add_clip(clip, 1.0, graph.root)
+    (move graph, idx)
+}
+
+/// Creates an `AnimationGraph` with all `clips` attached to `root` at weight `1.0`.
+pub fn AnimationGraph.from_clips(
+    clips: [vogelleiche_asset.handle.Handle],
+) -> (AnimationGraph, Vec<AnimationNodeIndex>) {
+    let graph = AnimationGraph.new()
+    let indices: Vec<AnimationNodeIndex> = Vec.with_capacity(clips.len())
+    for i in 0..clips.len() {
+        let idx = graph.add_clip(clips[i], 1.0, graph.root)
+        indices.push(idx)
+    }
+    (move graph, move indices)
+}
+
+/// Internal helper to append a node under `parent` and return its `AnimationNodeIndex`.
+priv fn AnimationGraph.add_node(
+    mut g: AnimationGraph,
+    node_type: AnimationNodeType,
+    weight: f32,
+    mask: AnimationMask,
+    parent: AnimationNodeIndex,
+) -> AnimationNodeIndex {
+    let idx = AnimationNodeIndex.new(g.nodes.len().to_u32())
+    g.nodes.push(AnimationGraphNode.new(node_type, weight, mask, .Some(parent)))
+    let p = parent.index.to_u64()
+    if p < g.nodes.len() {
+        g.nodes[p].children.push(idx)
+    }
+    idx
+}
+
+/// Adds a clip leaf node under `parent` with `weight` and no mask.
+pub fn AnimationGraph.add_clip(
+    mut g: AnimationGraph,
+    clip: vogelleiche_asset.handle.Handle,
+    weight: f32,
+    parent: AnimationNodeIndex,
+) -> AnimationNodeIndex {
+    g.add_node(.Clip(clip), weight, AnimationMask.empty(), parent)
+}
+
+/// Adds a clip leaf node under `parent` with `mask` and `weight`.
+pub fn AnimationGraph.add_clip_with_mask(
+    mut g: AnimationGraph,
+    clip: vogelleiche_asset.handle.Handle,
+    mask: AnimationMask,
+    weight: f32,
+    parent: AnimationNodeIndex,
+) -> AnimationNodeIndex {
+    g.add_node(.Clip(clip), weight, mask, parent)
+}
+
+/// Adds a `Blend` interior node under `parent` with `weight`.
+pub fn AnimationGraph.add_blend(
+    mut g: AnimationGraph,
+    weight: f32,
+    parent: AnimationNodeIndex,
+) -> AnimationNodeIndex {
+    g.add_node(.Blend, weight, AnimationMask.empty(), parent)
+}
+
+/// Adds a `Blend` interior node under `parent` with `mask` and `weight`.
+pub fn AnimationGraph.add_blend_with_mask(
+    mut g: AnimationGraph,
+    mask: AnimationMask,
+    weight: f32,
+    parent: AnimationNodeIndex,
+) -> AnimationNodeIndex {
+    g.add_node(.Blend, weight, mask, parent)
+}
+
+/// Adds an `Add` (additive blend) interior node under `parent` with `weight`.
+pub fn AnimationGraph.add_additive_blend(
+    mut g: AnimationGraph,
+    weight: f32,
+    parent: AnimationNodeIndex,
+) -> AnimationNodeIndex {
+    g.add_node(.Add, weight, AnimationMask.empty(), parent)
+}
+
+/// Adds an `Add` (additive blend) interior node under `parent` with `mask` and `weight`.
+pub fn AnimationGraph.add_additive_blend_with_mask(
+    mut g: AnimationGraph,
+    mask: AnimationMask,
+    weight: f32,
+    parent: AnimationNodeIndex,
+) -> AnimationNodeIndex {
+    g.add_node(.Add, weight, mask, parent)
+}
+
+/// Returns the total number of nodes in `g` (including `root`).
+pub fn AnimationGraph.node_count(g: AnimationGraph) -> u64 {
+    g.nodes.len()
+}
+
+/// Returns a read-only view of the node at `index`, or `.None` if out of bounds.
+pub fn AnimationGraph.get(g: AnimationGraph, index: AnimationNodeIndex) -> Option<view AnimationGraphNode> {
+    g.nodes.get_view(index.index.to_u64())
+}
+
+/// Sets the weight of the node at `index`. Returns `false` if `index` is out of bounds.
+pub fn AnimationGraph.set_node_weight(
+    mut g: AnimationGraph,
+    index: AnimationNodeIndex,
+    weight: f32,
+) -> bool {
+    let i = index.index.to_u64()
+    if i >= g.nodes.len() {
+        return false
+    }
+    g.nodes[i].weight = weight
+    true
+}
+
+/// Sets the raw `AnimationMask` of the node at `index`. Returns `false` if out of bounds.
+pub fn AnimationGraph.set_node_mask(
+    mut g: AnimationGraph,
+    index: AnimationNodeIndex,
+    mask: AnimationMask,
+) -> bool {
+    let i = index.index.to_u64()
+    if i >= g.nodes.len() {
+        return false
+    }
+    g.nodes[i].mask = mask
+    true
+}
+
+/// Masks out `group` on the node at `index` (and its descendants).
+pub fn AnimationGraph.add_node_mask_group(
+    mut g: AnimationGraph,
+    index: AnimationNodeIndex,
+    group: u32,
+) -> bool {
+    let i = index.index.to_u64()
+    if i >= g.nodes.len() {
+        return false
+    }
+    g.nodes[i].mask = mask_enable(g.nodes[i].mask, group)
+    true
+}
+
+/// Unmasks `group` on the node at `index`.
+pub fn AnimationGraph.remove_node_mask_group(
+    mut g: AnimationGraph,
+    index: AnimationNodeIndex,
+    group: u32,
+) -> bool {
+    let i = index.index.to_u64()
+    if i >= g.nodes.len() {
+        return false
+    }
+    g.nodes[i].mask = mask_disable(g.nodes[i].mask, group)
+    true
+}
+
+/// Assigns `target_id` to mask group `group` (`0..64`).
+pub fn AnimationGraph.add_mask_group(
+    mut g: AnimationGraph,
+    target_id: AnimationTargetId,
+    group: u32,
+) {
+    let existing = g.mask_groups.lookup(target_id) ?? AnimationMask.empty()
+    g.mask_groups.insert(target_id, mask_enable(existing, group))
+}
+
+/// Removes `target_id` from mask group `group`.
+pub fn AnimationGraph.remove_mask_group(
+    mut g: AnimationGraph,
+    target_id: AnimationTargetId,
+    group: u32,
+) {
+    let existing = g.mask_groups.lookup(target_id) ?? AnimationMask.empty()
+    let updated = mask_disable(existing, group)
+    if updated.raw == 0 {
+        let _ = g.mask_groups.remove(target_id)
+    } else {
+        g.mask_groups.insert(target_id, updated)
+    }
+}
+
+/// Returns the mask group membership bitfield for `target_id` (empty if in no groups).
+pub fn AnimationGraph.target_mask(g: AnimationGraph, target_id: AnimationTargetId) -> AnimationMask {
+    g.mask_groups.lookup(target_id) ?? AnimationMask.empty()
+}
+
+/// Returns `true` if `target_id` is disabled by `node_mask`.
+pub fn AnimationGraph.is_target_masked(
+    g: AnimationGraph,
+    target_id: AnimationTargetId,
+    node_mask: AnimationMask,
+) -> bool {
+    g.target_mask(target_id).intersects(node_mask)
+}
+
+/// Recursive DFS traversal computing effective weights, additive flags, and masks.
+priv fn collect_effective_weights(
+    g: AnimationGraph,
+    player: AnimationPlayer,
+    node_idx: AnimationNodeIndex,
+    parent_weight: f32,
+    parent_additive: bool,
+    parent_mask: AnimationMask,
+    mut out: Vec<EffectiveClipWeight>,
+) {
+    let i = node_idx.index.to_u64()
+    if i >= g.nodes.len() {
+        return
+    }
+    let node_type = g.nodes[i].node_type
+    let node_weight = g.nodes[i].weight
+    let combined_mask = parent_mask.union(g.nodes[i].mask)
+
+    match node_type {
+        .Clip(handle) => {
+            let .Some(active) = player.animation(node_idx) else {
+                return
+            }
+            let effective = parent_weight * node_weight * active.weight
+            if effective > 0.0 {
+                out.push(EffectiveClipWeight {
+                    node: node_idx
+                    clip: handle
+                    weight: effective
+                    additive: parent_additive
+                    mask: combined_mask
+                })
+            }
+        }
+        .Blend => {
+            let player_w = match player.animation(node_idx) {
+                .Some(active) => active.weight
+                .None => 1.0
+            }
+            let effective = parent_weight * node_weight * player_w
+            if effective <= 0.0 {
+                return
+            }
+            for c in 0..g.nodes[i].children.len() {
+                let child = g.nodes[i].children[c]
+                collect_effective_weights(
+                    g,
+                    player,
+                    child,
+                    effective,
+                    parent_additive,
+                    combined_mask,
+                    mut out,
+                )
+            }
+        }
+        .Add => {
+            let player_w = match player.animation(node_idx) {
+                .Some(active) => active.weight
+                .None => 1.0
+            }
+            let effective = parent_weight * node_weight * player_w
+            if effective <= 0.0 {
+                return
+            }
+            for c in 0..g.nodes[i].children.len() {
+                let child = g.nodes[i].children[c]
+                collect_effective_weights(
+                    g,
+                    player,
+                    child,
+                    effective,
+                    true,
+                    combined_mask,
+                    mut out,
+                )
+            }
+        }
+    }
+}
+
+/// Traverses `g` from `root` and returns the effective weight, additive mode, and
+/// accumulated mask of every active clip leaf in `player`.
+pub fn AnimationGraph.effective_weights(
+    g: AnimationGraph,
+    player: AnimationPlayer,
+) -> Vec<EffectiveClipWeight> {
+    let out: Vec<EffectiveClipWeight> = []
+    collect_effective_weights(g, player, g.root, 1.0, false, AnimationMask.empty(), mut out)
+    out
+}

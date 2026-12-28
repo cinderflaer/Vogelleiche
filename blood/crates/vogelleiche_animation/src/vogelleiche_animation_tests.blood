@@ -1,0 +1,506 @@
+namespace vogelleiche_animation
+
+test "target id deterministic path hashing and animation target" {
+    let a = AnimationTargetId.from_names(["Armature", "Hips", "Spine"])
+    let b = AnimationTargetId.from_names(["Armature", "Hips", "Spine"])
+    let c = AnimationTargetId.from_names(["Armature", "Hips", "Chest"])
+    assert(a == b)
+    assert(a != c)
+
+    // Path separator prevents boundary collisions.
+    let split1 = AnimationTargetId.from_names(["a", "bc"])
+    let split2 = AnimationTargetId.from_names(["ab", "c"])
+    assert(split1 != split2)
+
+    let single = AnimationTargetId.from_name("Root")
+    let (hi, lo) = single.as_u64_pair()
+    assert(AnimationTargetId.from_u64_pair(hi, lo) == single)
+
+    let player_entity = vogelleiche_ecs.entity.Entity.from_raw(42)
+    let target = AnimationTarget.new(a, player_entity)
+    assert(target.id == a)
+    assert(target.player == player_entity)
+}
+
+test "keyframe linear, step, and quat slerp interpolation" {
+    let tid = AnimationTargetId.from_name("Bone")
+
+    // Linear Vec3 translation (inserted out of order to verify sorting).
+    let trans_track = KeyframeTrack.new(tid, .Linear)
+    trans_track.add_keyframe(2.0, .Translation(vogelleiche_math.Vec3.new(10.0, 20.0, 30.0)))
+    trans_track.add_keyframe(0.0, .Translation(vogelleiche_math.Vec3.new(0.0, 0.0, 0.0)))
+    assert(trans_track.len() == 2)
+    assert(vogelleiche_math.approx_eq(trans_track.duration(), 2.0, 1e-6))
+
+    // Clamping before start and after end.
+    let .Some(.Translation(before)) = trans_track.evaluate(-1.0) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(before.x, 0.0, 1e-5))
+
+    let .Some(.Translation(mid)) = trans_track.evaluate(0.5) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(mid.x, 2.5, 1e-5))
+    assert(vogelleiche_math.approx_eq(mid.y, 5.0, 1e-5))
+    assert(vogelleiche_math.approx_eq(mid.z, 7.5, 1e-5))
+
+    let .Some(.Translation(after)) = trans_track.evaluate(5.0) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(after.x, 10.0, 1e-5))
+
+    // Step interpolation holds left keyframe until next keyframe timestamp.
+    let step_track = KeyframeTrack.new(tid, .Step)
+    step_track.add_keyframe(0.0, .Scalar(1.0))
+    step_track.add_keyframe(1.0, .Scalar(5.0))
+    let .Some(.Scalar(s_mid)) = step_track.evaluate(0.99) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(s_mid, 1.0, 1e-6))
+    let .Some(.Scalar(s_end)) = step_track.evaluate(1.0) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(s_end, 5.0, 1e-6))
+
+    // Quat slerp (90 deg around Y -> midpoint should be 45 deg, even with negated hemisphere).
+    let half_pi = std.f32.PI * 0.5
+    let q0 = vogelleiche_math.Quat.identity()
+    let q1_neg = vogelleiche_math.Quat.from_rotation_y(half_pi).neg()
+    let rot_track = KeyframeTrack.new(tid, .Linear)
+    rot_track.add_keyframe(0.0, .Rotation(q0))
+    rot_track.add_keyframe(1.0, .Rotation(q1_neg))
+    let .Some(.Rotation(q_mid)) = rot_track.evaluate(0.5) else {
+        assert(false)
+        return
+    }
+    let expected_q = vogelleiche_math.Quat.from_rotation_y(std.f32.PI * 0.25)
+    assert(q_mid.abs_diff_eq(expected_q, 1e-4))
+}
+
+test "keyframe cubic hermite spline interpolation" {
+    let tid = AnimationTargetId.from_name("SplineBone")
+    let track = KeyframeTrack.new(tid, .CubicSpline)
+    // p(0) = 0, p'(0) = 3, p(1) = 1, p'(1) = 3
+    // At s = 0.5, dt = 1.0: h00=0.5, h10=0.125, h01=0.5, h11=-0.125
+    // Value = 0.5*0 + 0.125*3 + 0.5*1 - 0.125*3 = 0.5
+    // Now test asymmetric tangents: p(0)=0, m0=4, p(1)=1, m1=0
+    // At s = 0.5: 0.5*0 + 0.125*4 + 0.5*1 + (-0.125)*0 = 1.0!
+    track.add_cubic_keyframe(0.0, .Scalar(0.0), .Scalar(0.0), .Scalar(4.0))
+    track.add_cubic_keyframe(1.0, .Scalar(0.0), .Scalar(1.0), .Scalar(0.0))
+
+    let .Some(.Scalar(v0)) = track.evaluate(0.0) else {
+        assert(false)
+        return
+    }
+    let .Some(.Scalar(vmid)) = track.evaluate(0.5) else {
+        assert(false)
+        return
+    }
+    let .Some(.Scalar(v1)) = track.evaluate(1.0) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(v0, 0.0, 1e-5))
+    assert(vogelleiche_math.approx_eq(vmid, 1.0, 1e-5))
+    assert(vogelleiche_math.approx_eq(v1, 1.0, 1e-5))
+
+    // Cubic spline on Color and MorphWeights.
+    let color_track = KeyframeTrack.new(tid, .CubicSpline)
+    let zero_c = vogelleiche_color.LinearRgba.new(0.0, 0.0, 0.0, 0.0)
+    color_track.add_cubic_keyframe(
+        0.0,
+        .Color(zero_c),
+        .Color(vogelleiche_color.LinearRgba.new(0.0, 0.0, 0.0, 1.0)),
+        .Color(zero_c),
+    )
+    color_track.add_cubic_keyframe(
+        2.0,
+        .Color(zero_c),
+        .Color(vogelleiche_color.LinearRgba.new(1.0, 0.5, 0.25, 1.0)),
+        .Color(zero_c),
+    )
+    let .Some(.Color(cmid)) = color_track.evaluate(1.0) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(cmid.red, 0.5, 1e-5))
+    assert(vogelleiche_math.approx_eq(cmid.green, 0.25, 1e-5))
+    assert(vogelleiche_math.approx_eq(cmid.blue, 0.125, 1e-5))
+    assert(vogelleiche_math.approx_eq(cmid.alpha, 1.0, 1e-5))
+}
+
+test "animation clip tracks and forward/reverse events" {
+    let hips = AnimationTargetId.from_name("Hips")
+    let arm = AnimationTargetId.from_name("Arm")
+
+    let clip = AnimationClip.new()
+    let t1 = KeyframeTrack.new(hips, .Linear)
+    t1.add_keyframe(0.0, .Translation(vogelleiche_math.Vec3.zero()))
+    t1.add_keyframe(1.5, .Translation(vogelleiche_math.Vec3.new(0.0, 2.0, 0.0)))
+    clip.add_track(move t1)
+
+    let t2 = KeyframeTrack.new(arm, .Linear)
+    t2.add_keyframe(0.0, .Scalar(0.0))
+    t2.add_keyframe(1.0, .Scalar(1.0))
+    clip.add_track(move t2)
+
+    assert(vogelleiche_math.approx_eq(clip.duration(), 1.5, 1e-6))
+    assert(clip.tracks_for_target(hips).len() == 1)
+    assert(clip.tracks_for_target(arm).len() == 1)
+    assert(clip.target_ids().len() == 2)
+
+    // Add events out of order and query forward & reverse ranges.
+    clip.add_event(AnimationEvent.new(1.2, "footstep_right").with_payload("gravel"))
+    clip.add_event_at(0.3, "footstep_left")
+    clip.add_event(AnimationEvent.for_target(0.8, "swing", arm))
+    assert(clip.event_count() == 3)
+
+    let fwd = clip.events_in_range(0.2, 1.0)
+    assert(fwd.len() == 2)
+    assert(fwd[0].name == "footstep_left")
+    assert(fwd[1].name == "swing")
+    assert(fwd[1].target_id == .Some(arm))
+
+    let rev = clip.events_in_range(1.5, 0.5)
+    assert(rev.len() == 2)
+    assert(rev[0].name == "footstep_right")
+    assert(rev[0].payload == "gravel")
+    assert(rev[1].name == "swing")
+
+    clip.set_duration(2.5)
+    assert(vogelleiche_math.approx_eq(clip.duration(), 2.5, 1e-6))
+}
+
+test "animation graph hierarchical weights, additive flag, and mask propagation" {
+    let clips = vogelleiche_asset.assets.Assets.new<AnimationClip>()
+    let h_idle = clips.add(AnimationClip.new())
+    let h_run = clips.add(AnimationClip.new())
+    let h_wave = clips.add(AnimationClip.new())
+
+    let graph = AnimationGraph.new()
+    let locomotion = graph.add_blend(0.5, graph.root)
+    let n_idle = graph.add_clip(h_idle, 1.0, graph.root)
+    let n_run = graph.add_clip(h_run, 0.8, locomotion)
+    let add_layer = graph.add_additive_blend_with_mask(mask_bit(2), 0.75, graph.root)
+    let n_wave = graph.add_clip(h_wave, 1.0, add_layer)
+
+    let lower_body = AnimationTargetId.from_name("Legs")
+    let upper_body = AnimationTargetId.from_name("RightArm")
+    graph.add_mask_group(lower_body, 2)
+    assert(graph.is_target_masked(lower_body, mask_bit(2)))
+    assert(!graph.is_target_masked(upper_body, mask_bit(2)))
+
+    let player = AnimationPlayer.new()
+    let _ = player.play(n_idle)
+    let _ = player.play(n_run)
+    let _ = player.set_weight(n_run, 0.5)
+    let _ = player.play(n_wave)
+
+    let weights = graph.effective_weights(player)
+    assert(weights.len() == 3)
+
+    // Verify each clip's resolved weight, additive flag, and accumulated mask.
+    let saw_idle = false
+    let saw_run = false
+    let saw_wave = false
+    for i in 0..weights.len() {
+        let w = weights[i]
+        if w.node == n_idle {
+            saw_idle = true
+            assert(vogelleiche_math.approx_eq(w.weight, 1.0, 1e-5))
+            assert(!w.additive)
+            assert(w.mask == AnimationMask.empty())
+        } else if w.node == n_run {
+            saw_run = true
+            // root(1.0) * locomotion(0.5) * n_run(0.8) * player(0.5) = 0.2
+            assert(vogelleiche_math.approx_eq(w.weight, 0.2, 1e-5))
+            assert(!w.additive)
+            assert(w.mask == AnimationMask.empty())
+        } else if w.node == n_wave {
+            saw_wave = true
+            assert(vogelleiche_math.approx_eq(w.weight, 0.75, 1e-5))
+            assert(w.additive)
+            assert(mask_has_group(w.mask, 2))
+        }
+    }
+    assert(saw_idle && saw_run && saw_wave)
+}
+
+test "active animation looping, reverse playback, pause, and player controls" {
+    // RepeatAnimation.Never clamps at duration and marks finished.
+    let once = ActiveAnimation.new()
+    once.update(0.6, 1.0)
+    assert(vogelleiche_math.approx_eq(once.seek_time, 0.6, 1e-5))
+    assert(!once.is_finished())
+    once.update(0.8, 1.0)
+    assert(vogelleiche_math.approx_eq(once.seek_time, 1.0, 1e-5))
+    assert(once.completions == 1)
+    assert(once.is_finished())
+
+    // RepeatAnimation.Count(2) wraps once and clamps on 2nd completion.
+    let counted = ActiveAnimation.new()
+    counted.set_repeat(.Count(2))
+    counted.update(1.25, 1.0)
+    assert(counted.completions == 1)
+    assert(vogelleiche_math.approx_eq(counted.seek_time, 0.25, 1e-5))
+    assert(!counted.is_finished())
+    counted.update(1.0, 1.0)
+    assert(counted.completions == 2)
+    assert(vogelleiche_math.approx_eq(counted.seek_time, 1.0, 1e-5))
+    assert(counted.is_finished())
+
+    // RepeatAnimation.Forever in reverse wraps from 0 back to duration.
+    let rev = ActiveAnimation.new()
+    rev.repeat()
+    rev.set_speed(-1.0)
+    rev.seek_to(0.2)
+    rev.update(0.5, 1.0)
+    assert(rev.completions == 1)
+    assert(vogelleiche_math.approx_eq(rev.seek_time, 0.7, 1e-5))
+
+    // Pause stops time progression.
+    rev.pause()
+    rev.update(0.5, 1.0)
+    assert(vogelleiche_math.approx_eq(rev.seek_time, 0.7, 1e-5))
+    rev.resume()
+    rev.update(0.2, 1.0)
+    assert(vogelleiche_math.approx_eq(rev.seek_time, 0.5, 1e-5))
+
+    // AnimationPlayer batch operations.
+    let player = AnimationPlayer.new()
+    let n1 = AnimationNodeIndex.new(1)
+    let n2 = AnimationNodeIndex.new(2)
+    let _ = player.play(n1)
+    let _ = player.play(n2)
+    assert(player.playing_count() == 2)
+    player.adjust_speeds(2.0)
+    let .Some(a1) = player.animation(n1) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(a1.speed, 2.0, 1e-6))
+    player.pause_all()
+    assert(player.all_paused())
+    player.resume_all()
+    assert(!player.all_paused())
+
+    let durations: Map<AnimationNodeIndex, f32> = Map.new()
+    durations.insert(n1, 2.0)
+    durations.insert(n2, 2.0)
+    player.advance(0.25, durations)
+    let .Some(a1_after) = player.animation(n1) else {
+        assert(false)
+        return
+    }
+    // speed 2.0 * delta 0.25 = 0.5
+    assert(vogelleiche_math.approx_eq(a1_after.seek_time, 0.5, 1e-5))
+
+    player.stop_all()
+    assert(player.playing_count() == 0)
+}
+
+test "animation transitions cross-fade and expiration" {
+    let clips = vogelleiche_asset.assets.Assets.new<AnimationClip>()
+    let h_a = clips.add(AnimationClip.new())
+    let h_b = clips.add(AnimationClip.new())
+
+    let graph = AnimationGraph.new()
+    let blend_node = graph.add_blend(1.0, graph.root)
+    let clip_a = graph.add_clip(h_a, 1.0, graph.root)
+    let clip_b = graph.add_clip(h_b, 1.0, graph.root)
+
+    let player = AnimationPlayer.new()
+    let transitions = AnimationTransitions.new()
+
+    let _ = transitions.play(mut player, clip_a, 0.0)
+    assert(transitions.get_main_animation() == .Some(clip_a))
+    assert(player.is_playing_animation(clip_a))
+
+    // Cross-fade from clip_a to clip_b over 1.0 second.
+    let _ = transitions.play(mut player, clip_b, 1.0)
+    assert(transitions.get_main_animation() == .Some(clip_b))
+    assert(transitions.active_transition_count() == 1)
+
+    // Halfway through transition: weights should be 0.5 / 0.5.
+    transitions.update(mut player, 0.5, .Some(graph))
+    let .Some(wa) = player.animation(clip_a) else {
+        assert(false)
+        return
+    }
+    let .Some(wb) = player.animation(clip_b) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(wa.weight, 0.5, 1e-5))
+    assert(vogelleiche_math.approx_eq(wb.weight, 0.5, 1e-5))
+
+    // Complete transition: clip_a should be stopped, clip_b at weight 1.0.
+    transitions.update(mut player, 0.6, .Some(graph))
+    assert(!player.is_playing_animation(clip_a))
+    assert(transitions.active_transition_count() == 0)
+    let .Some(wb_done) = player.animation(clip_b) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(wb_done.weight, 1.0, 1e-5))
+
+    // Transitioning away from an interior Blend node keeps it silent at weight 0.0.
+    let _ = transitions.play(mut player, blend_node, 0.0)
+    let _ = transitions.play(mut player, clip_a, 0.5)
+    transitions.update(mut player, 1.0, .Some(graph))
+    let .Some(blend_after) = player.animation(blend_node) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(blend_after.weight, 0.0, 1e-6))
+}
+
+test "animation evaluator blended transforms, morph weights, masks, and additive layers" {
+    let hips = AnimationTargetId.from_name("Hips")
+    let hand = AnimationTargetId.from_name("RightHand")
+
+    // Clip A: Hips at x=0, Morph=[0.0, 1.0], RightHand at y=2.0
+    let clip_a = AnimationClip.new()
+    let ta_hips = KeyframeTrack.new(hips, .Linear)
+    ta_hips.add_keyframe(0.0, .Translation(vogelleiche_math.Vec3.new(0.0, 0.0, 0.0)))
+    ta_hips.add_keyframe(1.0, .Translation(vogelleiche_math.Vec3.new(0.0, 0.0, 0.0)))
+    clip_a.add_track(move ta_hips)
+
+    let ta_rot = KeyframeTrack.new(hips, .Linear)
+    ta_rot.add_keyframe(0.0, .Rotation(vogelleiche_math.Quat.identity()))
+    clip_a.add_track(move ta_rot)
+
+    let ta_morph = KeyframeTrack.new(hips, .Linear)
+    ta_morph.add_keyframe(0.0, .MorphWeights([0.0, 1.0]))
+    clip_a.add_track(move ta_morph)
+
+    let ta_hand = KeyframeTrack.new(hand, .Linear)
+    ta_hand.add_keyframe(0.0, .Translation(vogelleiche_math.Vec3.new(0.0, 2.0, 0.0)))
+    clip_a.add_track(move ta_hand)
+
+    // Clip B: Hips at x=10, rotated 90 deg Y, Morph=[1.0, 0.0], RightHand at y=20.0 (masked!)
+    let clip_b = AnimationClip.new()
+    let tb_hips = KeyframeTrack.new(hips, .Linear)
+    tb_hips.add_keyframe(0.0, .Translation(vogelleiche_math.Vec3.new(10.0, 0.0, 0.0)))
+    clip_b.add_track(move tb_hips)
+
+    let tb_rot = KeyframeTrack.new(hips, .Linear)
+    tb_rot.add_keyframe(0.0, .Rotation(vogelleiche_math.Quat.from_rotation_y(std.f32.PI * 0.5)))
+    clip_b.add_track(move tb_rot)
+
+    let tb_morph = KeyframeTrack.new(hips, .Linear)
+    tb_morph.add_keyframe(0.0, .MorphWeights([1.0, 0.0]))
+    clip_b.add_track(move tb_morph)
+
+    let tb_hand = KeyframeTrack.new(hand, .Linear)
+    tb_hand.add_keyframe(0.0, .Translation(vogelleiche_math.Vec3.new(0.0, 20.0, 0.0)))
+    clip_b.add_track(move tb_hand)
+
+    // Clip C (additive): Hips translation offset +y=4.0 at weight 0.5 -> +2.0
+    let clip_c = AnimationClip.new()
+    let tc_hips = KeyframeTrack.new(hips, .Linear)
+    tc_hips.add_keyframe(0.0, .Translation(vogelleiche_math.Vec3.new(0.0, 4.0, 0.0)))
+    clip_c.add_track(move tc_hips)
+
+    let clips = vogelleiche_asset.assets.Assets.new<AnimationClip>()
+    let ha = clips.add(move clip_a)
+    let hb = clips.add(move clip_b)
+    let hc = clips.add(move clip_c)
+
+    let graph = AnimationGraph.new()
+    let na = graph.add_clip(ha, 1.0, graph.root)
+    // Mask group 0 disables RightHand on clip B.
+    let nb = graph.add_clip_with_mask(hb, mask_bit(0), 1.0, graph.root)
+    let add_node = graph.add_additive_blend(0.5, graph.root)
+    let nc = graph.add_clip(hc, 1.0, add_node)
+    graph.add_mask_group(hand, 0)
+
+    let player = AnimationPlayer.new()
+    let _ = player.play(na)
+    let _ = player.play(nb)
+    let _ = player.play(nc)
+
+    let eval = AnimationEvaluator.evaluate(graph, player, clips)
+    assert(eval.len() == 2)
+
+    // Hips: 50/50 blend of x=0 and x=10 -> x=5, plus additive 0.5*4 = y=2.
+    // Rotation: 50/50 slerp between 0 and 90 deg Y -> 45 deg Y.
+    // Morph weights: 50/50 blend -> [0.5, 0.5].
+    let .Some(hips_res) = eval.get(hips) else {
+        assert(false)
+        return
+    }
+    assert(hips_res.has_translation)
+    assert(hips_res.has_rotation)
+    assert(vogelleiche_math.approx_eq(hips_res.transform.translation.x, 5.0, 1e-4))
+    assert(vogelleiche_math.approx_eq(hips_res.transform.translation.y, 2.0, 1e-4))
+    let expected_rot = vogelleiche_math.Quat.from_rotation_y(std.f32.PI * 0.25)
+    assert(hips_res.transform.rotation.abs_diff_eq(expected_rot, 1e-4))
+    assert(hips_res.morph_weights.len() == 2)
+    assert(vogelleiche_math.approx_eq(hips_res.morph_weights[0], 0.5, 1e-5))
+    assert(vogelleiche_math.approx_eq(hips_res.morph_weights[1], 0.5, 1e-5))
+
+    // RightHand was masked out on clip B, so it receives 100% of clip A (y=2.0).
+    let .Some(hand_res) = eval.get(hand) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(hand_res.transform.translation.y, 2.0, 1e-4))
+}
+
+test "end-to-end transitions with evaluator and graph mask removal" {
+    let bone = AnimationTargetId.from_name("Spine")
+    let clip1 = AnimationClip.new()
+    let t1 = KeyframeTrack.new(bone, .Linear)
+    t1.add_keyframe(0.0, .Translation(vogelleiche_math.Vec3.new(0.0, 0.0, 0.0)))
+    clip1.add_track(move t1)
+
+    let clip2 = AnimationClip.new()
+    let t2 = KeyframeTrack.new(bone, .Linear)
+    t2.add_keyframe(0.0, .Translation(vogelleiche_math.Vec3.new(8.0, 0.0, 0.0)))
+    clip2.add_track(move t2)
+
+    let clips = vogelleiche_asset.assets.Assets.new<AnimationClip>()
+    let h1 = clips.add(move clip1)
+    let h2 = clips.add(move clip2)
+
+    let (graph, nodes) = AnimationGraph.from_clips([h1, h2])
+    assert(nodes.len() == 2)
+    let n1 = nodes[0]
+    let n2 = nodes[1]
+
+    // Verify mask enable/disable round-trip on graph target groups.
+    graph.add_mask_group(bone, 3)
+    assert(graph.is_target_masked(bone, mask_bit(3)))
+    graph.remove_mask_group(bone, 3)
+    assert(!graph.is_target_masked(bone, mask_bit(3)))
+
+    let player = AnimationPlayer.new()
+    let transitions = AnimationTransitions.new()
+    let _ = transitions.play(mut player, n1, 0.0)
+    let _ = transitions.play(mut player, n2, 1.0)
+
+    // Advance 0.25s -> n1 weight 0.75, n2 weight 0.25 -> x = 0.75*0 + 0.25*8 = 2.0.
+    transitions.update(mut player, 0.25, .Some(graph))
+    let eval_25 = AnimationEvaluator.evaluate(graph, player, clips)
+    let .Some(res_25) = eval_25.get(bone) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(res_25.transform.translation.x, 2.0, 1e-4))
+
+    // Advance 0.75s -> transition completes -> x = 8.0.
+    transitions.update(mut player, 0.75, .Some(graph))
+    let eval_100 = AnimationEvaluator.evaluate(graph, player, clips)
+    let .Some(res_100) = eval_100.get(bone) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(res_100.transform.translation.x, 8.0, 1e-4))
+}

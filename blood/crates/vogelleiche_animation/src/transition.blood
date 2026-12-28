@@ -1,0 +1,174 @@
+namespace vogelleiche_animation
+
+/// An outgoing animation that is currently fading out as part of a cross-fade transition.
+@derive(Copy, Eq)
+pub struct AnimationTransition {
+    /// Current normalized fade weight (`1.0` down to `0.0`).
+    pub current_weight: f32
+    /// Rate at which `current_weight` decreases per second.
+    pub weight_decline_per_sec: f32
+    /// The graph node being faded out.
+    pub animation: AnimationNodeIndex
+}
+
+/// Manages smooth cross-fade transitions between animations on an `AnimationPlayer`.
+///
+/// Uses a greedy-layer weighting scheme: the most recent outgoing transitions take
+/// priority over older ones, and the new `main_animation` receives the remaining weight
+/// (`1.0 - sum(outgoing)`), keeping total weight normalized across overlapping fades.
+pub struct AnimationTransitions {
+    main_animation: Option<AnimationNodeIndex>
+    transitions: Vec<AnimationTransition>
+}
+
+/// Creates a new `AnimationTransitions` controller with no active main animation.
+pub fn AnimationTransitions.new() -> AnimationTransitions {
+    AnimationTransitions {
+        main_animation: .None
+        transitions: []
+    }
+}
+
+/// Returns the currently playing main animation, if any.
+pub fn AnimationTransitions.get_main_animation(t: AnimationTransitions) -> Option<AnimationNodeIndex> {
+    t.main_animation
+}
+
+/// Returns the number of outgoing transitions currently fading out.
+pub fn AnimationTransitions.active_transition_count(t: AnimationTransitions) -> u64 {
+    t.transitions.len()
+}
+
+/// Starts `new_animation` on `player`, fading out the previous main animation over
+/// `transition_duration` seconds.
+///
+/// Passing `transition_duration <= 0.0` switches immediately without a fade.
+pub fn AnimationTransitions.play(
+    mut t: AnimationTransitions,
+    mut player: AnimationPlayer,
+    new_animation: AnimationNodeIndex,
+    transition_duration: f32,
+) -> ActiveAnimation {
+    let prev = t.main_animation
+    t.main_animation = .Some(new_animation)
+
+    if prev is .Some(old_index) {
+        if old_index != new_animation {
+            if player.animation(old_index) is .Some(old_anim) {
+                if !old_anim.is_paused() {
+                    if transition_duration <= 0.0 {
+                        let _ = player.stop(old_index)
+                    } else {
+                        t.transitions.push(AnimationTransition {
+                            current_weight: old_anim.weight
+                            weight_decline_per_sec: 1.0 / transition_duration
+                            animation: old_index
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Cancel any existing fade-out of `new_animation` so expiring it does not stop it.
+    let kept: Vec<AnimationTransition> = Vec.with_capacity(t.transitions.len())
+    for i in 0..t.transitions.len() {
+        if t.transitions[i].animation != new_animation {
+            kept.push(t.transitions[i])
+        }
+    }
+    t.transitions = move kept
+
+    let started = player.start(new_animation)
+    if t.transitions.len() > 0 {
+        // Initialize main animation weight to remaining weight so the first frame blends smoothly.
+        let remaining: f32 = 1.0
+        let idx = t.transitions.len()
+        while idx > 0 {
+            idx -= 1
+            let w = t.transitions[idx].current_weight * remaining
+            remaining = remaining - w
+        }
+        let clamped = if remaining < 0.0 { 0.0 } else { remaining }
+        let _ = player.set_weight(new_animation, clamped)
+        player.animation(new_animation) ?? started
+    } else {
+        started
+    }
+}
+
+/// Advances all active transition weights by `delta` seconds using greedy-layer normalization.
+pub fn AnimationTransitions.advance(
+    mut t: AnimationTransitions,
+    mut player: AnimationPlayer,
+    delta: f32,
+) {
+    let remaining_weight: f32 = 1.0
+    let idx = t.transitions.len()
+    while idx > 0 {
+        idx -= 1
+        let next_w = t.transitions[idx].current_weight - t.transitions[idx].weight_decline_per_sec * delta
+        let clamped_w = if next_w < 0.0 { 0.0 } else { next_w }
+        t.transitions[idx].current_weight = clamped_w
+
+        let anim_idx = t.transitions[idx].animation
+        if player.is_playing_animation(anim_idx) {
+            let applied = clamped_w * remaining_weight
+            let _ = player.set_weight(anim_idx, applied)
+            remaining_weight = remaining_weight - applied
+        }
+    }
+
+    if t.main_animation is .Some(main_idx) {
+        let clamped_main = if remaining_weight < 0.0 { 0.0 } else { remaining_weight }
+        let _ = player.set_weight(main_idx, clamped_main)
+    }
+}
+
+/// Removes completed transitions (`current_weight <= 0.0`).
+///
+/// Completed `Clip` nodes are stopped on `player`, while `Blend`/`Add` nodes are
+/// kept at weight `0.0` (because removing them from `player` would restore their
+/// full graph weight).
+pub fn AnimationTransitions.expire_completed(
+    mut t: AnimationTransitions,
+    mut player: AnimationPlayer,
+    graph: Option<view AnimationGraph>,
+) {
+    let kept: Vec<AnimationTransition> = Vec.with_capacity(t.transitions.len())
+    for i in 0..t.transitions.len() {
+        let tr = t.transitions[i]
+        if tr.current_weight > 0.0 {
+            kept.push(tr)
+        } else {
+            let is_interior = match graph {
+                .Some(g) => match g.get(tr.animation) {
+                    .Some(node) => match node.node_type {
+                        .Blend => true
+                        .Add => true
+                        .Clip(_) => false
+                    }
+                    .None => false
+                }
+                .None => false
+            }
+            if is_interior {
+                let _ = player.set_weight(tr.animation, 0.0)
+            } else {
+                let _ = player.stop(tr.animation)
+            }
+        }
+    }
+    t.transitions = move kept
+}
+
+/// Convenience method that runs `advance` followed by `expire_completed`.
+pub fn AnimationTransitions.update(
+    mut t: AnimationTransitions,
+    mut player: AnimationPlayer,
+    delta: f32,
+    graph: Option<view AnimationGraph>,
+) {
+    t.advance(mut player, delta)
+    t.expire_completed(mut player, graph)
+}

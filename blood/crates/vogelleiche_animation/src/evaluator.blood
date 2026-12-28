@@ -1,0 +1,401 @@
+namespace vogelleiche_animation
+
+/// The blended pose and animated properties evaluated for a single `AnimationTargetId`.
+pub struct EvaluatedTarget {
+    pub target_id: AnimationTargetId
+    pub transform: vogelleiche_transform.Transform
+    pub has_translation: bool
+    pub has_rotation: bool
+    pub has_scale: bool
+    pub morph_weights: Vec<f32>
+    pub color: Option<vogelleiche_color.LinearRgba>
+    pub scalar: Option<f32>
+}
+
+/// Output of `AnimationEvaluator.evaluate`, indexed by `AnimationTargetId`.
+pub struct AnimationEvaluation {
+    targets: Vec<EvaluatedTarget>
+    index_by_target: Map<AnimationTargetId, u64>
+}
+
+/// Returns a read-only view of the evaluated properties for `target_id`.
+pub fn AnimationEvaluation.get(
+    eval: AnimationEvaluation,
+    target_id: AnimationTargetId,
+) -> Option<view EvaluatedTarget> {
+    let .Some(slot) = eval.index_by_target.lookup(target_id) else {
+        return .None
+    }
+    eval.targets.get_view(slot)
+}
+
+/// Returns the number of evaluated targets.
+pub fn AnimationEvaluation.len(eval: AnimationEvaluation) -> u64 {
+    eval.targets.len()
+}
+
+/// Returns `true` if no targets were animated.
+pub fn AnimationEvaluation.is_empty(eval: AnimationEvaluation) -> bool {
+    eval.targets.is_empty()
+}
+
+/// Returns all `AnimationTargetId`s present in this evaluation.
+pub fn AnimationEvaluation.target_ids(eval: AnimationEvaluation) -> Vec<AnimationTargetId> {
+    let out: Vec<AnimationTargetId> = Vec.with_capacity(eval.targets.len())
+    for i in 0..eval.targets.len() {
+        out.push(eval.targets[i].target_id)
+    }
+    out
+}
+
+/// Internal per-target blend accumulator separating normalized base blends from additive layers.
+priv struct TargetAccumulator {
+    target_id: AnimationTargetId
+
+    // Base (non-additive) translation
+    trans_sum: vogelleiche_math.Vec3
+    trans_weight: f32
+    // Additive translation
+    trans_add: vogelleiche_math.Vec3
+    has_trans_add: bool
+
+    // Base (non-additive) rotation via progressive shortest-arc slerp
+    rot_acc: vogelleiche_math.Quat
+    rot_weight: f32
+    // Additive rotation
+    rot_add: vogelleiche_math.Quat
+    has_rot_add: bool
+
+    // Base (non-additive) scale
+    scale_sum: vogelleiche_math.Vec3
+    scale_weight: f32
+    // Additive scale
+    scale_add: vogelleiche_math.Vec3
+    has_scale_add: bool
+
+    // Morph weights
+    morph_sum: Vec<f32>
+    morph_weight: f32
+    morph_add: Vec<f32>
+    has_morph_add: bool
+
+    // LinearRgba color
+    color_r: f32
+    color_g: f32
+    color_b: f32
+    color_a: f32
+    color_weight: f32
+    color_add_r: f32
+    color_add_g: f32
+    color_add_b: f32
+    color_add_a: f32
+    has_color_add: bool
+
+    // Scalar channel
+    scalar_sum: f32
+    scalar_weight: f32
+    scalar_add: f32
+    has_scalar_add: bool
+}
+
+priv fn TargetAccumulator.new(target_id: AnimationTargetId) -> TargetAccumulator {
+    TargetAccumulator {
+        target_id
+        trans_sum: vogelleiche_math.Vec3.zero()
+        trans_weight: 0.0
+        trans_add: vogelleiche_math.Vec3.zero()
+        has_trans_add: false
+        rot_acc: vogelleiche_math.Quat.identity()
+        rot_weight: 0.0
+        rot_add: vogelleiche_math.Quat.identity()
+        has_rot_add: false
+        scale_sum: vogelleiche_math.Vec3.zero()
+        scale_weight: 0.0
+        scale_add: vogelleiche_math.Vec3.one()
+        has_scale_add: false
+        morph_sum: []
+        morph_weight: 0.0
+        morph_add: []
+        has_morph_add: false
+        color_r: 0.0
+        color_g: 0.0
+        color_b: 0.0
+        color_a: 0.0
+        color_weight: 0.0
+        color_add_r: 0.0
+        color_add_g: 0.0
+        color_add_b: 0.0
+        color_add_a: 0.0
+        has_color_add: false
+        scalar_sum: 0.0
+        scalar_weight: 0.0
+        scalar_add: 0.0
+        has_scalar_add: false
+    }
+}
+
+priv fn TargetAccumulator.apply_property(
+    mut acc: TargetAccumulator,
+    prop: AnimationProperty,
+    weight: f32,
+    additive: bool,
+) {
+    if weight <= 0.0 {
+        return
+    }
+    match prop {
+        .Translation(v) => {
+            if additive {
+                acc.trans_add = acc.trans_add.add(v.mul_scalar(weight))
+                acc.has_trans_add = true
+            } else {
+                acc.trans_sum = acc.trans_sum.add(v.mul_scalar(weight))
+                acc.trans_weight = acc.trans_weight + weight
+            }
+        }
+        .Rotation(q) => {
+            let unit_q = match q.try_normalize() {
+                .Some(u) => u
+                .None => vogelleiche_math.Quat.identity()
+            }
+            if additive {
+                let scaled = vogelleiche_math.Quat.identity().slerp(unit_q, weight)
+                acc.rot_add = acc.rot_add.mul_quat(scaled).normalize()
+                acc.has_rot_add = true
+            } else {
+                if acc.rot_weight <= 0.0 {
+                    acc.rot_acc = unit_q
+                    acc.rot_weight = weight
+                } else {
+                    let next_w = acc.rot_weight + weight
+                    let t = weight / next_w
+                    acc.rot_acc = acc.rot_acc.slerp(unit_q, t)
+                    acc.rot_weight = next_w
+                }
+            }
+        }
+        .Scale(v) => {
+            if additive {
+                let factor = vogelleiche_math.Vec3.one().lerp(v, weight)
+                acc.scale_add = acc.scale_add.mul(factor)
+                acc.has_scale_add = true
+            } else {
+                acc.scale_sum = acc.scale_sum.add(v.mul_scalar(weight))
+                acc.scale_weight = acc.scale_weight + weight
+            }
+        }
+        .MorphWeights(ws) => {
+            if additive {
+                while acc.morph_add.len() < ws.len() {
+                    acc.morph_add.push(0.0)
+                }
+                for i in 0..ws.len() {
+                    acc.morph_add[i] = acc.morph_add[i] + ws[i] * weight
+                }
+                acc.has_morph_add = true
+            } else {
+                while acc.morph_sum.len() < ws.len() {
+                    acc.morph_sum.push(0.0)
+                }
+                for i in 0..ws.len() {
+                    acc.morph_sum[i] = acc.morph_sum[i] + ws[i] * weight
+                }
+                acc.morph_weight = acc.morph_weight + weight
+            }
+        }
+        .Color(c) => {
+            if additive {
+                acc.color_add_r = acc.color_add_r + c.red * weight
+                acc.color_add_g = acc.color_add_g + c.green * weight
+                acc.color_add_b = acc.color_add_b + c.blue * weight
+                acc.color_add_a = acc.color_add_a + c.alpha * weight
+                acc.has_color_add = true
+            } else {
+                acc.color_r = acc.color_r + c.red * weight
+                acc.color_g = acc.color_g + c.green * weight
+                acc.color_b = acc.color_b + c.blue * weight
+                acc.color_a = acc.color_a + c.alpha * weight
+                acc.color_weight = acc.color_weight + weight
+            }
+        }
+        .Scalar(s) => {
+            if additive {
+                acc.scalar_add = acc.scalar_add + s * weight
+                acc.has_scalar_add = true
+            } else {
+                acc.scalar_sum = acc.scalar_sum + s * weight
+                acc.scalar_weight = acc.scalar_weight + weight
+            }
+        }
+    }
+}
+
+priv fn TargetAccumulator.finalize(
+    acc: TargetAccumulator,
+    base: vogelleiche_transform.Transform,
+) -> EvaluatedTarget {
+    let has_translation = acc.trans_weight > 0.0 || acc.has_trans_add
+    let trans_base = if acc.trans_weight > 0.0 {
+        acc.trans_sum.div_scalar(acc.trans_weight)
+    } else {
+        base.translation
+    }
+    let final_translation = if acc.has_trans_add {
+        trans_base.add(acc.trans_add)
+    } else {
+        trans_base
+    }
+
+    let has_rotation = acc.rot_weight > 0.0 || acc.has_rot_add
+    let rot_base = if acc.rot_weight > 0.0 {
+        acc.rot_acc
+    } else {
+        base.rotation
+    }
+    let final_rotation = if acc.has_rot_add {
+        rot_base.mul_quat(acc.rot_add).normalize()
+    } else {
+        rot_base
+    }
+
+    let has_scale = acc.scale_weight > 0.0 || acc.has_scale_add
+    let scale_base = if acc.scale_weight > 0.0 {
+        acc.scale_sum.div_scalar(acc.scale_weight)
+    } else {
+        base.scale
+    }
+    let final_scale = if acc.has_scale_add {
+        scale_base.mul(acc.scale_add)
+    } else {
+        scale_base
+    }
+
+    let morph_len = if acc.morph_sum.len() > acc.morph_add.len() {
+        acc.morph_sum.len()
+    } else {
+        acc.morph_add.len()
+    }
+    let final_morphs: Vec<f32> = Vec.with_capacity(morph_len)
+    for i in 0..morph_len {
+        let base_m = if acc.morph_weight > 0.0 && i < acc.morph_sum.len() {
+            acc.morph_sum[i] / acc.morph_weight
+        } else {
+            0.0
+        }
+        let add_m = if acc.has_morph_add && i < acc.morph_add.len() {
+            acc.morph_add[i]
+        } else {
+            0.0
+        }
+        final_morphs.push(base_m + add_m)
+    }
+
+    let final_color: Option<vogelleiche_color.LinearRgba> = if acc.color_weight > 0.0 || acc.has_color_add {
+        let cr = if acc.color_weight > 0.0 { acc.color_r / acc.color_weight } else { 0.0 }
+        let cg = if acc.color_weight > 0.0 { acc.color_g / acc.color_weight } else { 0.0 }
+        let cb = if acc.color_weight > 0.0 { acc.color_b / acc.color_weight } else { 0.0 }
+        let ca = if acc.color_weight > 0.0 { acc.color_a / acc.color_weight } else { 0.0 }
+        .Some(vogelleiche_color.LinearRgba.new(
+            cr + acc.color_add_r,
+            cg + acc.color_add_g,
+            cb + acc.color_add_b,
+            ca + acc.color_add_a,
+        ))
+    } else {
+        .None
+    }
+
+    let final_scalar: Option<f32> = if acc.scalar_weight > 0.0 || acc.has_scalar_add {
+        let sb = if acc.scalar_weight > 0.0 { acc.scalar_sum / acc.scalar_weight } else { 0.0 }
+        .Some(sb + acc.scalar_add)
+    } else {
+        .None
+    }
+
+    EvaluatedTarget {
+        target_id: acc.target_id
+        transform: vogelleiche_transform.Transform {
+            translation: final_translation
+            rotation: final_rotation
+            scale: final_scale
+        }
+        has_translation
+        has_rotation
+        has_scale
+        morph_weights: move final_morphs
+        color: final_color
+        scalar: final_scalar
+    }
+}
+
+/// Evaluates an `AnimationGraph`, `AnimationPlayer`, and `Assets<AnimationClip>`
+/// into blended per-target `Transform`s, `MorphWeights`, `Color`s, and `Scalar`s.
+@derive(Copy, Eq)
+pub struct AnimationEvaluator {}
+
+/// Evaluates all active clips in `graph` and `player` using identity base transforms.
+pub fn AnimationEvaluator.evaluate(
+    graph: AnimationGraph,
+    player: AnimationPlayer,
+    clips: vogelleiche_asset.assets.Assets<AnimationClip>,
+) -> AnimationEvaluation {
+    let empty_base: Map<AnimationTargetId, vogelleiche_transform.Transform> = Map.new()
+    AnimationEvaluator.evaluate_with_base(graph, player, clips, empty_base)
+}
+
+/// Evaluates all active clips in `graph` and `player`, falling back to `base_transforms`
+/// for transform channels not overridden by any unmasked clip.
+pub fn AnimationEvaluator.evaluate_with_base(
+    graph: AnimationGraph,
+    player: AnimationPlayer,
+    clips: vogelleiche_asset.assets.Assets<AnimationClip>,
+    base_transforms: Map<AnimationTargetId, vogelleiche_transform.Transform>,
+) -> AnimationEvaluation {
+    let effective = graph.effective_weights(player)
+    let accumulators: Vec<TargetAccumulator> = []
+    let slots: Map<AnimationTargetId, u64> = Map.new()
+
+    for i in 0..effective.len() {
+        let entry = effective[i]
+        let .Some(active) = player.animation(entry.node) else {
+            continue
+        }
+        let .Some(clip) = clips.get(entry.clip.id()) else {
+            continue
+        }
+        let tracks = clip.tracks()
+        for t in 0..tracks.len() {
+            let target_id = tracks[t].target_id
+            if graph.is_target_masked(target_id, entry.mask) {
+                continue
+            }
+            let .Some(value) = tracks[t].evaluate(active.seek_time) else {
+                continue
+            }
+            let slot = match slots.lookup(target_id) {
+                .Some(s) => s
+                .None => {
+                    let s = accumulators.len()
+                    accumulators.push(TargetAccumulator.new(target_id))
+                    slots.insert(target_id, s)
+                    s
+                }
+            }
+            accumulators[slot].apply_property(value, entry.weight, entry.additive)
+        }
+    }
+
+    let targets: Vec<EvaluatedTarget> = Vec.with_capacity(accumulators.len())
+    let index_by_target: Map<AnimationTargetId, u64> = Map.new()
+    for i in 0..accumulators.len() {
+        let tid = accumulators[i].target_id
+        let base = base_transforms.lookup(tid) ?? vogelleiche_transform.Transform.identity()
+        targets.push(accumulators[i].finalize(base))
+        index_by_target.insert(tid, i)
+    }
+
+    AnimationEvaluation {
+        targets: move targets
+        index_by_target: move index_by_target
+    }
+}
