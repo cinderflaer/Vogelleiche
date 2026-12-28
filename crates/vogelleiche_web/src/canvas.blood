@@ -1,0 +1,331 @@
+namespace vogelleiche_web
+
+/// Pack 8-bit RGB channels into a little-endian RGBA `u32` (alpha = 255).
+pub fn pack_rgba(r: u32, g: u32, b: u32) -> u32 {
+    (r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | 0xFF000000
+}
+
+/// Alpha-blend `src` over `dst` with `alpha` in `0..=255`.
+pub fn blend_pixel(dst: u32, src: u32, alpha: u32) -> u32 {
+    if alpha == 0 {
+        return dst
+    }
+    if alpha >= 255 {
+        return src | 0xFF000000
+    }
+    let inv = 255 - alpha
+    let dr = dst & 255
+    let dg = (dst >> 8) & 255
+    let db = (dst >> 16) & 255
+    let sr = src & 255
+    let sg = (src >> 8) & 255
+    let sb = (src >> 16) & 255
+    let r = (sr * alpha + dr * inv) >> 8
+    let g = (sg * alpha + dg * inv) >> 8
+    let b = (sb * alpha + db * inv) >> 8
+    pack_rgba(r, g, b)
+}
+
+/// Fill the entire framebuffer with `color`.
+pub fn clear(mut fb: [u32], color: u32) {
+    let n = fb.len()
+    for i in 0..n {
+        fb[i] = color
+    }
+}
+
+/// Write a single pixel with bounds checking.
+pub fn put_pixel(mut fb: [u32], w: i32, h: i32, x: i32, y: i32, color: u32) {
+    if x < 0 || y < 0 || x >= w || y >= h {
+        return
+    }
+    let idx = (y * w + x).to_u64()
+    if idx < fb.len() {
+        fb[idx] = color
+    }
+}
+
+/// Alpha-blend a single pixel with bounds checking.
+pub fn put_pixel_alpha(mut fb: [u32], w: i32, h: i32, x: i32, y: i32, color: u32, alpha: u32) {
+    if x < 0 || y < 0 || x >= w || y >= h {
+        return
+    }
+    let idx = (y * w + x).to_u64()
+    if idx < fb.len() {
+        fb[idx] = blend_pixel(fb[idx], color, alpha)
+    }
+}
+
+/// Fill an axis-aligned rectangle clipped to `[0, w) x [0, h)`.
+pub fn fill_rect(mut fb: [u32], w: i32, h: i32, x: i32, y: i32, rw: i32, rh: i32, color: u32) {
+    if rw <= 0 || rh <= 0 {
+        return
+    }
+    let x0 = if x < 0 { 0 } else { x }
+    let y0 = if y < 0 { 0 } else { y }
+    let x1 = if x + rw > w { w } else { x + rw }
+    let y1 = if y + rh > h { h } else { y + rh }
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let len = fb.len()
+    let py = y0
+    while py < y1 {
+        let row = py * w
+        let px = x0
+        while px < x1 {
+            let idx = (row + px).to_u64()
+            if idx < len {
+                fb[idx] = color
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+/// Alpha-blend a filled rectangle clipped to `[0, w) x [0, h)`.
+pub fn fill_rect_alpha(
+    mut fb: [u32],
+    w: i32,
+    h: i32,
+    x: i32,
+    y: i32,
+    rw: i32,
+    rh: i32,
+    color: u32,
+    alpha: u32,
+) {
+    if rw <= 0 || rh <= 0 || alpha == 0 {
+        return
+    }
+    if alpha >= 255 {
+        fill_rect(mut fb, w, h, x, y, rw, rh, color)
+        return
+    }
+    let x0 = if x < 0 { 0 } else { x }
+    let y0 = if y < 0 { 0 } else { y }
+    let x1 = if x + rw > w { w } else { x + rw }
+    let y1 = if y + rh > h { h } else { y + rh }
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let len = fb.len()
+    let py = y0
+    while py < y1 {
+        let row = py * w
+        let px = x0
+        while px < x1 {
+            let idx = (row + px).to_u64()
+            if idx < len {
+                fb[idx] = blend_pixel(fb[idx], color, alpha)
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+/// Draw a 1-pixel rectangle outline.
+pub fn stroke_rect(mut fb: [u32], w: i32, h: i32, x: i32, y: i32, rw: i32, rh: i32, color: u32) {
+    if rw <= 0 || rh <= 0 {
+        return
+    }
+    fill_rect(mut fb, w, h, x, y, rw, 1, color)
+    fill_rect(mut fb, w, h, x, y + rh - 1, rw, 1, color)
+    fill_rect(mut fb, w, h, x, y, 1, rh, color)
+    fill_rect(mut fb, w, h, x + rw - 1, y, 1, rh, color)
+}
+
+/// Draw a 1-pixel line segment using Bresenham's algorithm.
+pub fn draw_line(mut fb: [u32], w: i32, h: i32, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
+    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+    let dy = if y1 >= y0 { y0 - y1 } else { y1 - y0 }
+    let sx: i32 = if x0 < x1 { 1 } else { -1 }
+    let sy: i32 = if y0 < y1 { 1 } else { -1 }
+    let err = dx + dy
+    let cx = x0
+    let cy = y0
+    let steps: i32 = 0
+    while steps < 1024 {
+        put_pixel(mut fb, w, h, cx, cy, color)
+        if cx == x1 && cy == y1 {
+            break
+        }
+        let e2 = err * 2
+        if e2 >= dy {
+            err += dy
+            cx += sx
+        }
+        if e2 <= dx {
+            err += dx
+            cy += sy
+        }
+        steps += 1
+    }
+}
+
+/// Draw a filled circle centered at `(cx, cy)` with `radius`.
+pub fn draw_circle(mut fb: [u32], w: i32, h: i32, cx: i32, cy: i32, radius: i32, color: u32) {
+    if radius <= 0 {
+        put_pixel(mut fb, w, h, cx, cy, color)
+        return
+    }
+    let r2 = radius * radius
+    let dy = -radius
+    while dy <= radius {
+        let py = cy + dy
+        if py >= 0 && py < h {
+            let dx = -radius
+            while dx <= radius {
+                if dx * dx + dy * dy <= r2 {
+                    put_pixel(mut fb, w, h, cx + dx, py, color)
+                }
+                dx += 1
+            }
+        }
+        dy += 1
+    }
+}
+
+/// Pack 7 rows of 5-bit bitmap font data into a single `u64`.
+priv fn glyph_rows(r0: u64, r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64) -> u64 {
+    r0 | (r1 << 5) | (r2 << 10) | (r3 << 15) | (r4 << 20) | (r5 << 25) | (r6 << 30)
+}
+
+/// 5x7 crisp bitmap glyph lookup for uppercase ASCII, digits, and HUD symbols.
+priv fn glyph_5x7(ch: u8) -> u64 {
+    let c = if ch >= 97 && ch <= 122 { ch - 32 } else { ch }
+    match c {
+        48 => glyph_rows(14, 17, 19, 21, 25, 17, 14), // 0
+        49 => glyph_rows(4, 12, 4, 4, 4, 4, 14),      // 1
+        50 => glyph_rows(14, 17, 1, 2, 4, 8, 31),     // 2
+        51 => glyph_rows(30, 1, 1, 14, 1, 1, 30),     // 3
+        52 => glyph_rows(2, 6, 10, 18, 31, 2, 2),     // 4
+        53 => glyph_rows(31, 16, 30, 1, 1, 17, 14),   // 5
+        54 => glyph_rows(14, 16, 30, 17, 17, 17, 14), // 6
+        55 => glyph_rows(31, 1, 2, 4, 8, 8, 8),       // 7
+        56 => glyph_rows(14, 17, 17, 14, 17, 17, 14), // 8
+        57 => glyph_rows(14, 17, 17, 15, 1, 1, 14),   // 9
+        65 => glyph_rows(14, 17, 17, 31, 17, 17, 17), // A
+        66 => glyph_rows(30, 17, 17, 30, 17, 17, 30), // B
+        67 => glyph_rows(14, 17, 16, 16, 16, 17, 14), // C
+        68 => glyph_rows(28, 18, 17, 17, 17, 18, 28), // D
+        69 => glyph_rows(31, 16, 16, 30, 16, 16, 31), // E
+        70 => glyph_rows(31, 16, 16, 30, 16, 16, 16), // F
+        71 => glyph_rows(14, 17, 16, 23, 17, 17, 14), // G
+        72 => glyph_rows(17, 17, 17, 31, 17, 17, 17), // H
+        73 => glyph_rows(14, 4, 4, 4, 4, 4, 14),      // I
+        74 => glyph_rows(7, 2, 2, 2, 18, 18, 12),     // J
+        75 => glyph_rows(17, 18, 20, 24, 20, 18, 17), // K
+        76 => glyph_rows(16, 16, 16, 16, 16, 16, 31), // L
+        77 => glyph_rows(17, 27, 21, 21, 17, 17, 17), // M
+        78 => glyph_rows(17, 25, 21, 19, 17, 17, 17), // N
+        79 => glyph_rows(14, 17, 17, 17, 17, 17, 14), // O
+        80 => glyph_rows(30, 17, 17, 30, 16, 16, 16), // P
+        81 => glyph_rows(14, 17, 17, 17, 21, 18, 13), // Q
+        82 => glyph_rows(30, 17, 17, 30, 20, 18, 17), // R
+        83 => glyph_rows(15, 16, 16, 14, 1, 1, 30),   // S
+        84 => glyph_rows(31, 4, 4, 4, 4, 4, 4),       // T
+        85 => glyph_rows(17, 17, 17, 17, 17, 17, 14), // U
+        86 => glyph_rows(17, 17, 17, 17, 17, 10, 4),  // V
+        87 => glyph_rows(17, 17, 17, 21, 21, 27, 17), // W
+        88 => glyph_rows(17, 17, 10, 4, 10, 17, 17),  // X
+        89 => glyph_rows(17, 17, 10, 4, 4, 4, 4),     // Y
+        90 => glyph_rows(31, 1, 2, 4, 8, 16, 31),     // Z
+        33 => glyph_rows(4, 4, 4, 4, 4, 0, 4),        // !
+        37 => glyph_rows(25, 25, 2, 4, 8, 19, 19),    // %
+        40 => glyph_rows(2, 4, 8, 8, 8, 4, 2),        // (
+        41 => glyph_rows(8, 4, 2, 2, 2, 4, 8),        // )
+        43 => glyph_rows(0, 4, 4, 31, 4, 4, 0),       // +
+        45 => glyph_rows(0, 0, 0, 31, 0, 0, 0),       // -
+        46 => glyph_rows(0, 0, 0, 0, 0, 12, 12),      // .
+        47 => glyph_rows(1, 2, 2, 4, 8, 8, 16),       // /
+        58 => glyph_rows(0, 4, 4, 0, 4, 4, 0),        // :
+        60 => glyph_rows(2, 4, 8, 16, 8, 4, 2),       // <
+        61 => glyph_rows(0, 0, 31, 0, 31, 0, 0),      // =
+        62 => glyph_rows(8, 4, 2, 1, 2, 4, 8),        // >
+        91 => glyph_rows(14, 8, 8, 8, 8, 8, 14),      // [
+        93 => glyph_rows(14, 2, 2, 2, 2, 2, 14),      // ]
+        95 => glyph_rows(0, 0, 0, 0, 0, 0, 31),       // _
+        124 => glyph_rows(4, 4, 4, 4, 4, 4, 4),       // |
+        _ => 0,
+    }
+}
+
+priv fn draw_glyph_5x7(mut fb: [u32], w: i32, h: i32, x: i32, y: i32, ch: u8, color: u32, scale: i32) {
+    let sc = if scale < 1 { 1 } else { scale }
+    let bits = glyph_5x7(ch)
+    if bits == 0 {
+        return
+    }
+    let row: i32 = 0
+    while row < 7 {
+        let row_bits = (bits >> (row * 5).to_u64()) & 31
+        let col: i32 = 0
+        while col < 5 {
+            let mask: u64 = 1 << (4 - col).to_u64()
+            if (row_bits & mask) != 0 {
+                if sc == 1 {
+                    put_pixel(mut fb, w, h, x + col, y + row, color)
+                } else {
+                    fill_rect(mut fb, w, h, x + col * sc, y + row * sc, sc, sc, color)
+                }
+            }
+            col += 1
+        }
+        row += 1
+    }
+}
+
+/// Measure the pixel width of `text` rendered with `draw_text_5x7`.
+pub fn measure_text_5x7(text: str, scale: i32) -> i32 {
+    let sc = if scale < 1 { 1 } else { scale }
+    let n = text.len().to_i32()
+    if n <= 0 {
+        0
+    } else {
+        (n * 6 - 1) * sc
+    }
+}
+
+/// Draw crisp 5x7 monospace bitmap text.
+pub fn draw_text_5x7(mut fb: [u32], w: i32, h: i32, x: i32, y: i32, text: str, color: u32, scale: i32) {
+    let sc = if scale < 1 { 1 } else { scale }
+    let n = text.len()
+    let cx = x
+    for i in 0..n {
+        draw_glyph_5x7(mut fb, w, h, cx, y, text.byte(i), color, sc)
+        cx += 6 * sc
+    }
+}
+
+/// Zero-allocation signed integer rendering in 5x7 font. Returns the next X cursor.
+pub fn draw_int_5x7(mut fb: [u32], w: i32, h: i32, x: i32, y: i32, value: i32, color: u32, scale: i32) -> i32 {
+    let sc = if scale < 1 { 1 } else { scale }
+    let cx = x
+    let v = value
+    if v < 0 {
+        draw_glyph_5x7(mut fb, w, h, cx, y, 45, color, sc)
+        cx += 6 * sc
+        v = -v
+    }
+    if v == 0 {
+        draw_glyph_5x7(mut fb, w, h, cx, y, 48, color, sc)
+        return cx + 6 * sc
+    }
+    let digits: [u8; 12] = [0; 12]
+    let count: u64 = 0
+    while v > 0 && count < 12 {
+        digits[count] = (48 + (v % 10)).to_u8()
+        v = v / 10
+        count += 1
+    }
+    let idx = count
+    while idx > 0 {
+        idx -= 1
+        draw_glyph_5x7(mut fb, w, h, cx, y, digits[idx], color, sc)
+        cx += 6 * sc
+    }
+    cx
+}
