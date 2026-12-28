@@ -1,0 +1,588 @@
+namespace vogelleiche_curve
+
+/// Error returned when a cubic Bezier generator has no control point segments.
+@derive(Copy, Eq)
+pub struct CubicBezierError {}
+
+/// Error returned when a spline generator receives too few control points.
+@derive(Copy, Eq)
+pub struct InsufficientDataError {
+    pub expected: u64
+    pub given: u64
+}
+
+/// A cubic polynomial segment `c0 + c1*t + c2*t^2 + c3*t^3` over `[0.0, 1.0]`.
+@derive(Copy, Eq)
+pub struct CubicSegment<P> {
+    pub c0: P
+    pub c1: P
+    pub c2: P
+    pub c3: P
+}
+
+priv fn linear_comb4<P: vogelleiche_math.VectorSpace + Copy>(
+    p0: P, p1: P, p2: P, p3: P,
+    w0: f32, w1: f32, w2: f32, w3: f32
+) -> P {
+    let t0 = vogelleiche_math.VectorSpace.vs_scale(p0, w0)
+    let t1 = vogelleiche_math.VectorSpace.vs_scale(p1, w1)
+    let t2 = vogelleiche_math.VectorSpace.vs_scale(p2, w2)
+    let t3 = vogelleiche_math.VectorSpace.vs_scale(p3, w3)
+    vogelleiche_math.VectorSpace.vs_add(
+        vogelleiche_math.VectorSpace.vs_add(t0, t1)
+        vogelleiche_math.VectorSpace.vs_add(t2, t3)
+    )
+}
+
+/// Builds a `CubicSegment` from 4 control points and a 4x4 characteristic matrix (rows `r0..r3`).
+pub fn CubicSegment.from_char_matrix<P: vogelleiche_math.VectorSpace + Copy>(
+    p0: P, p1: P, p2: P, p3: P,
+    r0: (f32, f32, f32, f32),
+    r1: (f32, f32, f32, f32),
+    r2: (f32, f32, f32, f32),
+    r3: (f32, f32, f32, f32)
+) -> CubicSegment<P> {
+    CubicSegment {
+        c0: linear_comb4(p0, p1, p2, p3, r0.0, r0.1, r0.2, r0.3)
+        c1: linear_comb4(p0, p1, p2, p3, r1.0, r1.1, r1.2, r1.3)
+        c2: linear_comb4(p0, p1, p2, p3, r2.0, r2.1, r2.2, r2.3)
+        c3: linear_comb4(p0, p1, p2, p3, r3.0, r3.1, r3.2, r3.3)
+    }
+}
+
+/// Creates a cubic Bezier segment from four control points `(p0, p1, p2, p3)`.
+pub fn CubicSegment.new_bezier<P: vogelleiche_math.VectorSpace + Copy>(
+    p0: P, p1: P, p2: P, p3: P
+) -> CubicSegment<P> {
+    CubicSegment.from_char_matrix(
+        p0, p1, p2, p3,
+        (1.0, 0.0, 0.0, 0.0),
+        (-3.0, 3.0, 0.0, 0.0),
+        (3.0, -6.0, 3.0, 0.0),
+        (-1.0, 3.0, -3.0, 1.0)
+    )
+}
+
+/// Evaluates position `c0 + t*(c1 + t*(c2 + t*c3))` at `t`.
+pub fn CubicSegment.position<P: vogelleiche_math.VectorSpace + Copy>(seg: CubicSegment<P>, t: f32) -> P {
+    let inner = vogelleiche_math.VectorSpace.vs_add(seg.c2, vogelleiche_math.VectorSpace.vs_scale(seg.c3, t))
+    let mid = vogelleiche_math.VectorSpace.vs_add(seg.c1, vogelleiche_math.VectorSpace.vs_scale(inner, t))
+    vogelleiche_math.VectorSpace.vs_add(seg.c0, vogelleiche_math.VectorSpace.vs_scale(mid, t))
+}
+
+/// Evaluates velocity `c1 + t*(2*c2 + 3*t*c3)` at `t`.
+pub fn CubicSegment.velocity<P: vogelleiche_math.VectorSpace + Copy>(seg: CubicSegment<P>, t: f32) -> P {
+    let two_c2 = vogelleiche_math.VectorSpace.vs_scale(seg.c2, 2.0)
+    let three_c3_t = vogelleiche_math.VectorSpace.vs_scale(seg.c3, 3.0 * t)
+    let inner = vogelleiche_math.VectorSpace.vs_add(two_c2, three_c3_t)
+    vogelleiche_math.VectorSpace.vs_add(seg.c1, vogelleiche_math.VectorSpace.vs_scale(inner, t))
+}
+
+/// Evaluates acceleration `2*c2 + 6*t*c3` at `t`.
+pub fn CubicSegment.acceleration<P: vogelleiche_math.VectorSpace + Copy>(seg: CubicSegment<P>, t: f32) -> P {
+    let two_c2 = vogelleiche_math.VectorSpace.vs_scale(seg.c2, 2.0)
+    let six_c3_t = vogelleiche_math.VectorSpace.vs_scale(seg.c3, 6.0 * t)
+    vogelleiche_math.VectorSpace.vs_add(two_c2, six_c3_t)
+}
+
+/// Splits `seg` at parameter `t` in `[0.0, 1.0]` into `(left, right)` segments, each parametrized on `[0.0, 1.0]`.
+pub fn CubicSegment.subdivide<P: vogelleiche_math.VectorSpace + Copy>(seg: CubicSegment<P>, t: f32) -> (CubicSegment<P>, CubicSegment<P>) {
+    let t2 = t * t
+    let t3 = t2 * t
+    let u = 1.0 - t
+    let u2 = u * u
+    let u3 = u2 * u
+    // Left segment: P(t * s) for s in [0, 1]
+    let left = CubicSegment {
+        c0: seg.c0
+        c1: vogelleiche_math.VectorSpace.vs_scale(seg.c1, t)
+        c2: vogelleiche_math.VectorSpace.vs_scale(seg.c2, t2)
+        c3: vogelleiche_math.VectorSpace.vs_scale(seg.c3, t3)
+    }
+    // Right segment: P(t + u * s) for s in [0, 1]
+    let r_c0 = seg.position(t)
+    let r_c1 = vogelleiche_math.VectorSpace.vs_scale(seg.velocity(t), u)
+    let r_c2 = vogelleiche_math.VectorSpace.vs_scale(seg.acceleration(t), 0.5 * u2)
+    let r_c3 = vogelleiche_math.VectorSpace.vs_scale(seg.c3, u3)
+    let right = CubicSegment { c0: r_c0, c1: r_c1, c2: r_c2, c3: r_c3 }
+    (left, right)
+}
+
+/// Samples `subdivisions + 1` evenly spaced positions along `seg`.
+pub fn CubicSegment.positions<P: vogelleiche_math.VectorSpace + Copy>(seg: CubicSegment<P>, subdivisions: u64) -> Vec<P> {
+    let out: Vec<P> = []
+    if subdivisions == 0 {
+        out.push(seg.position(0.0))
+        return out
+    }
+    let step = 1.0 / subdivisions.to_f32()
+    for i in 0..=subdivisions {
+        out.push(seg.position(i.to_f32() * step))
+    }
+    out
+}
+
+/// Samples `subdivisions + 1` evenly spaced velocities along `seg`.
+pub fn CubicSegment.velocities<P: vogelleiche_math.VectorSpace + Copy>(seg: CubicSegment<P>, subdivisions: u64) -> Vec<P> {
+    let out: Vec<P> = []
+    if subdivisions == 0 {
+        out.push(seg.velocity(0.0))
+        return out
+    }
+    let step = 1.0 / subdivisions.to_f32()
+    for i in 0..=subdivisions {
+        out.push(seg.velocity(i.to_f32() * step))
+    }
+    out
+}
+
+/// Samples `subdivisions + 1` evenly spaced accelerations along `seg`.
+pub fn CubicSegment.accelerations<P: vogelleiche_math.VectorSpace + Copy>(seg: CubicSegment<P>, subdivisions: u64) -> Vec<P> {
+    let out: Vec<P> = []
+    if subdivisions == 0 {
+        out.push(seg.acceleration(0.0))
+        return out
+    }
+    let step = 1.0 / subdivisions.to_f32()
+    for i in 0..=subdivisions {
+        out.push(seg.acceleration(i.to_f32() * step))
+    }
+    out
+}
+
+impl<P: vogelleiche_math.VectorSpace + Copy> Curve<P> for CubicSegment<P> {
+    fn domain(seg: CubicSegment<P>) -> Interval {
+        UNIT_INTERVAL
+    }
+
+    fn sample_unchecked(seg: CubicSegment<P>, t: f32) -> P {
+        seg.position(t)
+    }
+}
+
+/// A piecewise cubic curve over `[0.0, N]` where `N` is the number of segments.
+pub struct CubicCurve<P> {
+    pub segments: Vec<CubicSegment<P>>
+}
+
+/// Creates a `CubicCurve` from a non-empty list of segments.
+pub fn CubicCurve.from_segments<P>(move segments: Vec<CubicSegment<P>>) -> Option<CubicCurve<P>> {
+    if segments.is_empty() {
+        .None
+    } else {
+        .Some(CubicCurve { segments: segments })
+    }
+}
+
+/// Returns the number of segments in this curve.
+pub fn CubicCurve.segment_count<P>(c: CubicCurve<P>) -> u64 {
+    c.segments.len()
+}
+
+/// Appends a segment to this curve.
+pub fn CubicCurve.push_segment<P>(mut c: CubicCurve<P>, move seg: CubicSegment<P>) {
+    c.segments.push(move seg)
+}
+
+priv fn cubic_curve_segment_index<P>(c: CubicCurve<P>, t: f32) -> (u64, f32) {
+    let n = c.segments.len()
+    if n == 1 {
+        return (0, t)
+    }
+    let f = vogelleiche_math.floor(t)
+    let idx: u64 = if f <= 0.0 {
+        0
+    } else {
+        let raw = f.to_u64()
+        if raw >= n { n - 1 } else { raw }
+    }
+    (idx, t - idx.to_f32())
+}
+
+/// Evaluates position on the cubic curve at global parameter `t`.
+pub fn CubicCurve.position<P: vogelleiche_math.VectorSpace + Copy>(c: CubicCurve<P>, t: f32) -> P {
+    let (idx, local_t) = cubic_curve_segment_index(c, t)
+    c.segments[idx].position(local_t)
+}
+
+/// Evaluates velocity on the cubic curve at global parameter `t`.
+pub fn CubicCurve.velocity<P: vogelleiche_math.VectorSpace + Copy>(c: CubicCurve<P>, t: f32) -> P {
+    let (idx, local_t) = cubic_curve_segment_index(c, t)
+    c.segments[idx].velocity(local_t)
+}
+
+/// Evaluates acceleration on the cubic curve at global parameter `t`.
+pub fn CubicCurve.acceleration<P: vogelleiche_math.VectorSpace + Copy>(c: CubicCurve<P>, t: f32) -> P {
+    let (idx, local_t) = cubic_curve_segment_index(c, t)
+    c.segments[idx].acceleration(local_t)
+}
+
+/// Samples `subdivisions + 1` evenly spaced positions across the entire curve.
+pub fn CubicCurve.positions<P: vogelleiche_math.VectorSpace + Copy>(c: CubicCurve<P>, subdivisions: u64) -> Vec<P> {
+    let out: Vec<P> = []
+    if subdivisions == 0 {
+        out.push(c.position(0.0))
+        return out
+    }
+    let step = c.segments.len().to_f32() / subdivisions.to_f32()
+    for i in 0..=subdivisions {
+        out.push(c.position(i.to_f32() * step))
+    }
+    out
+}
+
+/// Samples `subdivisions + 1` evenly spaced velocities across the entire curve.
+pub fn CubicCurve.velocities<P: vogelleiche_math.VectorSpace + Copy>(c: CubicCurve<P>, subdivisions: u64) -> Vec<P> {
+    let out: Vec<P> = []
+    if subdivisions == 0 {
+        out.push(c.velocity(0.0))
+        return out
+    }
+    let step = c.segments.len().to_f32() / subdivisions.to_f32()
+    for i in 0..=subdivisions {
+        out.push(c.velocity(i.to_f32() * step))
+    }
+    out
+}
+
+/// Samples `subdivisions + 1` evenly spaced accelerations across the entire curve.
+pub fn CubicCurve.accelerations<P: vogelleiche_math.VectorSpace + Copy>(c: CubicCurve<P>, subdivisions: u64) -> Vec<P> {
+    let out: Vec<P> = []
+    if subdivisions == 0 {
+        out.push(c.acceleration(0.0))
+        return out
+    }
+    let step = c.segments.len().to_f32() / subdivisions.to_f32()
+    for i in 0..=subdivisions {
+        out.push(c.acceleration(i.to_f32() * step))
+    }
+    out
+}
+
+impl<P: vogelleiche_math.VectorSpace + Copy> Curve<P> for CubicCurve<P> {
+    fn domain(c: CubicCurve<P>) -> Interval {
+        Interval { start: 0.0, end: c.segments.len().to_f32() }
+    }
+
+    fn sample_unchecked(c: CubicCurve<P>, t: f32) -> P {
+        c.position(t)
+    }
+}
+
+/// A set of 4 control points for a single cubic Bezier segment.
+@derive(Copy, Eq)
+pub struct BezierControlPoints<P> {
+    pub p0: P
+    pub p1: P
+    pub p2: P
+    pub p3: P
+}
+
+/// Cubic Bezier spline generator.
+pub struct CubicBezier<P> {
+    pub control_points: Vec<BezierControlPoints<P>>
+}
+
+/// Creates a `CubicBezier` generator from segment control-point quadruples.
+pub fn CubicBezier.new<P>(move control_points: Vec<BezierControlPoints<P>>) -> CubicBezier<P> {
+    CubicBezier { control_points: control_points }
+}
+
+/// Builds a `CubicCurve` from this `CubicBezier` generator.
+pub fn CubicBezier.to_curve<P: vogelleiche_math.VectorSpace + Copy>(b: CubicBezier<P>) -> Result<CubicCurve<P>, CubicBezierError> {
+    if b.control_points.is_empty() {
+        return .Err(CubicBezierError {})
+    }
+    let segs: Vec<CubicSegment<P>> = []
+    for i in 0..b.control_points.len() {
+        let cp = b.control_points[i]
+        segs.push(CubicSegment.new_bezier(cp.p0, cp.p1, cp.p2, cp.p3))
+    }
+    .Ok(CubicCurve { segments: segs })
+}
+
+/// A control point paired with its tangent vector for Hermite interpolation.
+@derive(Copy, Eq)
+pub struct HermitePoint<P> {
+    pub position: P
+    pub tangent: P
+}
+
+/// Cubic Hermite spline generator.
+pub struct CubicHermite<P> {
+    pub control_points: Vec<HermitePoint<P>>
+}
+
+/// Creates a `CubicHermite` spline generator from parallel position and tangent vectors.
+pub fn CubicHermite.new<P: Copy>(positions: [P], tangents: [P]) -> CubicHermite<P> {
+    let n = if positions.len() < tangents.len() { positions.len() } else { tangents.len() }
+    let pts: Vec<HermitePoint<P>> = []
+    for i in 0..n {
+        pts.push(HermitePoint { position: positions[i], tangent: tangents[i] })
+    }
+    CubicHermite { control_points: pts }
+}
+
+priv fn hermite_segment<P: vogelleiche_math.VectorSpace + Copy>(a: HermitePoint<P>, b: HermitePoint<P>) -> CubicSegment<P> {
+    CubicSegment.from_char_matrix(
+        a.position, a.tangent, b.position, b.tangent,
+        (1.0, 0.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0, 0.0),
+        (-3.0, -2.0, 3.0, -1.0),
+        (2.0, 1.0, -2.0, 1.0)
+    )
+}
+
+/// Builds an open `CubicCurve` from this `CubicHermite` generator.
+pub fn CubicHermite.to_curve<P: vogelleiche_math.VectorSpace + Copy>(h: CubicHermite<P>) -> Result<CubicCurve<P>, InsufficientDataError> {
+    let n = h.control_points.len()
+    if n < 2 {
+        return .Err(InsufficientDataError { expected: 2, given: n })
+    }
+    let segs: Vec<CubicSegment<P>> = []
+    for i in 0..(n - 1) {
+        segs.push(hermite_segment(h.control_points[i], h.control_points[i + 1]))
+    }
+    .Ok(CubicCurve { segments: segs })
+}
+
+/// Builds a closed (cyclic) `CubicCurve` from this `CubicHermite` generator.
+pub fn CubicHermite.to_curve_cyclic<P: vogelleiche_math.VectorSpace + Copy>(h: CubicHermite<P>) -> Result<CubicCurve<P>, InsufficientDataError> {
+    let n = h.control_points.len()
+    if n < 2 {
+        return .Err(InsufficientDataError { expected: 2, given: n })
+    }
+    let segs: Vec<CubicSegment<P>> = []
+    for i in 0..n {
+        let next = (i + 1) % n
+        segs.push(hermite_segment(h.control_points[i], h.control_points[next]))
+    }
+    .Ok(CubicCurve { segments: segs })
+}
+
+/// Cubic Cardinal spline generator (Catmull-Rom when `tension == 0.5`).
+pub struct CubicCardinalSpline<P> {
+    pub tension: f32
+    pub control_points: Vec<P>
+}
+
+/// Creates a `CubicCardinalSpline` with the specified `tension`.
+pub fn CubicCardinalSpline.new<P>(tension: f32, move control_points: Vec<P>) -> CubicCardinalSpline<P> {
+    CubicCardinalSpline { tension: tension, control_points: control_points }
+}
+
+/// Creates a Catmull-Rom spline (`tension = 0.5`).
+pub fn CubicCardinalSpline.new_catmull_rom<P>(move control_points: Vec<P>) -> CubicCardinalSpline<P> {
+    CubicCardinalSpline { tension: 0.5, control_points: control_points }
+}
+
+priv fn cardinal_segment<P: vogelleiche_math.VectorSpace + Copy>(
+    s: f32, p0: P, p1: P, p2: P, p3: P
+) -> CubicSegment<P> {
+    CubicSegment.from_char_matrix(
+        p0, p1, p2, p3,
+        (0.0, 1.0, 0.0, 0.0),
+        (-s, 0.0, s, 0.0),
+        (2.0 * s, s - 3.0, 3.0 - 2.0 * s, -s),
+        (-s, 2.0 - s, s - 2.0, s)
+    )
+}
+
+/// Builds an open `CubicCurve` from this `CubicCardinalSpline`.
+pub fn CubicCardinalSpline.to_curve<P: vogelleiche_math.VectorSpace + Copy>(c: CubicCardinalSpline<P>) -> Result<CubicCurve<P>, InsufficientDataError> {
+    let n = c.control_points.len()
+    if n < 2 {
+        return .Err(InsufficientDataError { expected: 2, given: n })
+    }
+    let mirrored_first = vogelleiche_math.VectorSpace.vs_sub(
+        vogelleiche_math.VectorSpace.vs_scale(c.control_points[0], 2.0)
+        c.control_points[1]
+    )
+    let mirrored_last = vogelleiche_math.VectorSpace.vs_sub(
+        vogelleiche_math.VectorSpace.vs_scale(c.control_points[n - 1], 2.0)
+        c.control_points[n - 2]
+    )
+    let ext: Vec<P> = []
+    ext.push(move mirrored_first)
+    for i in 0..n {
+        let pt = c.control_points[i]
+        ext.push(move pt)
+    }
+    ext.push(move mirrored_last)
+    let segs: Vec<CubicSegment<P>> = []
+    for i in 0..(n - 1) {
+        segs.push(cardinal_segment(c.tension, ext[i], ext[i + 1], ext[i + 2], ext[i + 3]))
+    }
+    .Ok(CubicCurve { segments: segs })
+}
+
+/// Builds a cyclic `CubicCurve` from this `CubicCardinalSpline`.
+pub fn CubicCardinalSpline.to_curve_cyclic<P: vogelleiche_math.VectorSpace + Copy>(c: CubicCardinalSpline<P>) -> Result<CubicCurve<P>, InsufficientDataError> {
+    let n = c.control_points.len()
+    if n < 2 {
+        return .Err(InsufficientDataError { expected: 2, given: n })
+    }
+    let segs: Vec<CubicSegment<P>> = []
+    for i in 0..n {
+        let p0 = c.control_points[(i + n - 1) % n]
+        let p1 = c.control_points[i]
+        let p2 = c.control_points[(i + 1) % n]
+        let p3 = c.control_points[(i + 2) % n]
+        segs.push(cardinal_segment(c.tension, p0, p1, p2, p3))
+    }
+    .Ok(CubicCurve { segments: segs })
+}
+
+/// Uniform cubic B-Spline generator (C2 continuous).
+pub struct CubicBSpline<P> {
+    pub control_points: Vec<P>
+}
+
+/// Creates a `CubicBSpline` generator from control points.
+pub fn CubicBSpline.new<P>(move control_points: Vec<P>) -> CubicBSpline<P> {
+    CubicBSpline { control_points: control_points }
+}
+
+priv fn bspline_segment<P: vogelleiche_math.VectorSpace + Copy>(p0: P, p1: P, p2: P, p3: P) -> CubicSegment<P> {
+    let k: f32 = 1.0 / 6.0
+    CubicSegment.from_char_matrix(
+        p0, p1, p2, p3,
+        (1.0 * k, 4.0 * k, 1.0 * k, 0.0),
+        (-3.0 * k, 0.0, 3.0 * k, 0.0),
+        (3.0 * k, -6.0 * k, 3.0 * k, 0.0),
+        (-1.0 * k, 3.0 * k, -3.0 * k, 1.0 * k)
+    )
+}
+
+/// Builds an open `CubicCurve` from this `CubicBSpline` (requires at least 4 control points).
+pub fn CubicBSpline.to_curve<P: vogelleiche_math.VectorSpace + Copy>(b: CubicBSpline<P>) -> Result<CubicCurve<P>, InsufficientDataError> {
+    let n = b.control_points.len()
+    if n < 4 {
+        return .Err(InsufficientDataError { expected: 4, given: n })
+    }
+    let segs: Vec<CubicSegment<P>> = []
+    for i in 0..(n - 3) {
+        segs.push(bspline_segment(
+            b.control_points[i]
+            b.control_points[i + 1]
+            b.control_points[i + 2]
+            b.control_points[i + 3]
+        ))
+    }
+    .Ok(CubicCurve { segments: segs })
+}
+
+/// Builds a cyclic `CubicCurve` from this `CubicBSpline` (requires at least 2 control points).
+pub fn CubicBSpline.to_curve_cyclic<P: vogelleiche_math.VectorSpace + Copy>(b: CubicBSpline<P>) -> Result<CubicCurve<P>, InsufficientDataError> {
+    let n = b.control_points.len()
+    if n < 2 {
+        return .Err(InsufficientDataError { expected: 2, given: n })
+    }
+    let segs: Vec<CubicSegment<P>> = []
+    for i in 0..n {
+        segs.push(bspline_segment(
+            b.control_points[i]
+            b.control_points[(i + 1) % n]
+            b.control_points[(i + 2) % n]
+            b.control_points[(i + 3) % n]
+        ))
+    }
+    .Ok(CubicCurve { segments: segs })
+}
+
+/// CSS-compatible 0..=1 cubic Bezier easing curve with fixed endpoints `(0, 0)` and `(1, 1)`.
+@derive(Copy, Eq)
+pub struct CubicBezierEasing {
+    pub p1: vogelleiche_math.Vec2
+    pub p2: vogelleiche_math.Vec2
+}
+
+priv fn clamp_unit_x(x: f32) -> f32 {
+    if std.f32.is_nan(x) {
+        0.0
+    } else {
+        vogelleiche_math.clamp_f32(x, 0.0, 1.0)
+    }
+}
+
+/// Creates a `CubicBezierEasing` clamping `p1.x` and `p2.x` to `[0.0, 1.0]`.
+pub fn CubicBezierEasing.new(p1: vogelleiche_math.Vec2, p2: vogelleiche_math.Vec2) -> CubicBezierEasing {
+    CubicBezierEasing {
+        p1: vogelleiche_math.Vec2.new(clamp_unit_x(p1.x), p1.y)
+        p2: vogelleiche_math.Vec2.new(clamp_unit_x(p2.x), p2.y)
+    }
+}
+
+/// Standard CSS `ease`: `cubic-bezier(0.25, 0.1, 0.25, 1.0)`.
+pub fn CubicBezierEasing.css_ease() -> CubicBezierEasing {
+    CubicBezierEasing.new(vogelleiche_math.Vec2.new(0.25, 0.1), vogelleiche_math.Vec2.new(0.25, 1.0))
+}
+
+/// Converts this easing curve into its underlying `CubicSegment<Vec2>`.
+pub fn CubicBezierEasing.to_cubic_segment(e: CubicBezierEasing) -> CubicSegment<vogelleiche_math.Vec2> {
+    CubicSegment.new_bezier(
+        vogelleiche_math.Vec2.zero()
+        e.p1
+        e.p2
+        vogelleiche_math.Vec2.one()
+    )
+}
+
+/// Evaluates the eased `y` value for `time` clamped to `[0.0, 1.0]`.
+pub fn CubicBezierEasing.ease(e: CubicBezierEasing, time: f32) -> f32 {
+    if time <= 0.0 {
+        return 0.0
+    }
+    if time >= 1.0 {
+        return 1.0
+    }
+    let seg = e.to_cubic_segment()
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    let t_guess = time
+    let pos_guess = vogelleiche_math.Vec2.zero()
+    let max_err: f32 = 1e-5
+    for _ in 0..8 {
+        pos_guess = seg.position(t_guess)
+        let err = pos_guess.x - time
+        if vogelleiche_math.abs(err) <= max_err {
+            return pos_guess.y
+        }
+        if err < 0.0 {
+            lo = t_guess
+        } else {
+            hi = t_guess
+        }
+        let slope = seg.velocity(t_guess).x
+        let next = if vogelleiche_math.abs(slope) > 1e-6 {
+            t_guess - err / slope
+        } else {
+            0.5 * (lo + hi)
+        }
+        t_guess = if next > lo && next < hi { next } else { 0.5 * (lo + hi) }
+    }
+    for _ in 0..20 {
+        pos_guess = seg.position(t_guess)
+        let err = pos_guess.x - time
+        if vogelleiche_math.abs(err) <= max_err || (hi - lo) <= max_err {
+            break
+        }
+        if err < 0.0 {
+            lo = t_guess
+        } else {
+            hi = t_guess
+        }
+        t_guess = 0.5 * (lo + hi)
+    }
+    pos_guess.y
+}
+
+impl Curve<f32> for CubicBezierEasing {
+    fn domain(e: CubicBezierEasing) -> Interval {
+        UNIT_INTERVAL
+    }
+
+    fn sample_unchecked(e: CubicBezierEasing, t: f32) -> f32 {
+        e.ease(t)
+    }
+}
