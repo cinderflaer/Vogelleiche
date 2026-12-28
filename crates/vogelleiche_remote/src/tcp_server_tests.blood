@@ -1,0 +1,70 @@
+namespace vogelleiche_remote
+
+test "vrp_tcp_http_post_builder_and_error_formatting" {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.discover\"}"
+    let wire = build_vrp_http_post("127.0.0.1", 15702, body)
+    let parsed = parse_http_request(wire)?
+    assert(parsed.method == "POST")
+    assert(parsed.path == "/")
+    assert(parsed.version == "HTTP/1.1")
+    assert(parsed.headers.get("Host") == .Some("127.0.0.1:15702"))
+    assert(parsed.headers.get("Content-Type") == .Some("application/json"))
+    assert(parsed.headers.get("Connection") == .Some("close"))
+    assert(parsed.body == body)
+
+    let bad_addr = std.text.show(VrpTcpError.InvalidAddress("not-an-ip:80"))
+    assert(bad_addr.contains("not-an-ip:80"))
+    assert(std.text.show(VrpTcpError.ConnectionClosed).contains("closed"))
+}
+
+test "vrp_tcp_loopback_live_rpc_discover_and_spawn_entity" {
+    provide { std.sys.Net.Live } {
+        let listener = VrpTcpListener.bind("127.0.0.1", 0)?
+        defer VrpTcpListener.close(move listener)
+        let port = listener.local_port()
+        assert(port > 0)
+        assert(listener.host() == "127.0.0.1")
+        assert(listener.url() == "http://127.0.0.1:$port/")
+
+        let methods = RemoteMethods.with_builtins()
+        let bridge = RemoteWorldBridge.new()
+        let addr = std.sys.SocketAddr.localhost(port)
+
+        // Round-trip 1: live TCP loopback `rpc.discover`
+        let discover_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.discover\"}"
+        let c1 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        let wire1 = build_vrp_http_post("127.0.0.1", port, discover_req)
+        let send1 = std.bytes.of_str(wire1)
+        std.sys.Net.send(c1, send1.view_of())?
+
+        let served1 = listener.serve_one(methods, mut bridge)?
+        assert(served1.response.status_code == 200)
+        assert(served1.bytes_received == send1.len())
+        assert(served1.bytes_sent > 0)
+
+        let raw_resp1 = read_http_frame_from_fd(c1)?
+        let resp1 = parse_http_response(raw_resp1)?
+        assert(resp1.status_code == 200)
+        assert(resp1.headers.get("Content-Type") == .Some("application/json"))
+        assert(resp1.body.contains("\"openrpc\":\"1.3.2\""))
+        assert(resp1.body.contains("world.spawn_entity"))
+
+        // Round-trip 2: live TCP loopback `world.spawn_entity` mutating live World
+        let spawn_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"world.spawn_entity\",\"params\":{\"components\":{}}}"
+        let c2 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        let wire2 = build_vrp_http_post("127.0.0.1", port, spawn_req)
+        let send2 = std.bytes.of_str(wire2)
+        std.sys.Net.send(c2, send2.view_of())?
+
+        let served2 = listener.serve_one(methods, mut bridge)?
+        assert(served2.response.status_code == 200)
+
+        let raw_resp2 = read_http_frame_from_fd(c2)?
+        let resp2 = parse_http_response(raw_resp2)?
+        assert(resp2.status_code == 200)
+        assert(resp2.body.contains("\"entity\""))
+        assert(bridge.world.entity_count() >= 1)
+    }
+}

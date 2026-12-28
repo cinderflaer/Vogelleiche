@@ -1,0 +1,100 @@
+namespace vogelleiche_gilrs
+
+test "evdev_binary_24byte_roundtrip_and_errors" {
+    let ev1 = EvdevEvent.new(1700000000, 123456, EV_KEY, BTN_SOUTH, 1)
+    let ev2 = EvdevEvent.new(1700000000, 234567, EV_ABS, ABS_X, -32768)
+    let ev3 = EvdevEvent.new(1700000000, 234568, EV_SYN, SYN_REPORT, 0)
+
+    let single_bytes = ev1.encode_24()
+    assert(single_bytes.len() == 24)
+    let decoded1 = EvdevEvent.decode_24(single_bytes.view_of(), 0)?
+    assert(decoded1 == ev1)
+
+    let stream = encode_evdev_stream([ev1, ev2, ev3])
+    assert(stream.len() == 72)
+    let decoded = decode_evdev_stream(stream.view_of())?
+    assert(decoded.len() == 3)
+    assert(decoded[0] == ev1)
+    assert(decoded[1] == ev2)
+    assert(decoded[2] == ev3)
+
+    // Truncated single event
+    let short_bytes: Vec<u8> = Vec.filled(10, 0)
+    let trunc_res = try EvdevEvent.decode_24(short_bytes.view_of(), 0)
+    assert(trunc_res == .Err(.TruncatedEvent { available: 10, required: 24 }))
+
+    // Unaligned stream
+    let bad_stream: Vec<u8> = Vec.filled(25, 0)
+    let align_res = try decode_evdev_stream(bad_stream.view_of())
+    assert(align_res == .Err(.UnalignedStream { len: 25 }))
+}
+
+test "evdev_axis_calibration_and_deadzone" {
+    let stick = EvdevAxisCalib.stick_i16(0.1)
+    assert(stick.normalize(0) == 0.0)
+    assert(stick.normalize(1000) == 0.0)
+    assert(stick.normalize(-1000) == 0.0)
+    assert(stick.normalize(32767) == 1.0)
+    assert(stick.normalize(-32768) == -1.0)
+    assert(stick.normalize(16384) > 0.4)
+    assert(stick.normalize(-16384) < -0.4)
+
+    let trig = EvdevAxisCalib.trigger_u8(0.05)
+    assert(trig.normalize(0) == 0.0)
+    assert(trig.normalize(5) == 0.0)
+    assert(trig.normalize(255) == 1.0)
+    let mid = trig.normalize(128)
+    assert(mid > 0.4 && mid < 0.6)
+}
+
+test "evdev_driver_buttons_axes_dpad_hat_and_memfs_device" {
+    let driver = EvdevGamepadDriver.new(42)
+    let pad = vogelleiche_input.Gamepad.new(42, "Linux Evdev Controller")
+
+    let frame1 = encode_evdev_stream([
+        EvdevEvent.new(1, 100, EV_KEY, BTN_SOUTH, 1),
+        EvdevEvent.new(1, 101, EV_KEY, BTN_START, 1),
+        EvdevEvent.new(1, 102, EV_ABS, ABS_X, 32767),
+        EvdevEvent.new(1, 103, EV_ABS, ABS_Y, 500),
+        EvdevEvent.new(1, 104, EV_ABS, ABS_RZ, 255),
+        EvdevEvent.new(1, 105, EV_ABS, ABS_HAT0X, -1),
+        EvdevEvent.new(1, 106, EV_ABS, ABS_HAT0Y, -1),
+        EvdevEvent.new(1, 107, EV_SYN, SYN_REPORT, 0),
+    ])
+
+    let applied1 = driver.feed_bytes(frame1.view_of(), mut pad)?
+    assert(applied1 == 7)
+    assert(driver.events_processed == 8)
+    assert(driver.sync_frames == 1)
+    assert(pad.pressed(.South))
+    assert(pad.pressed(.Start))
+    assert(pad.get_axis(.LeftStickX) > 0.99)
+    assert(pad.get_axis(.LeftStickY) == 0.0)
+    assert(pad.get_axis(.RightZ) > 0.99)
+    assert(pad.pressed(.DPadLeft))
+    assert(!pad.pressed(.DPadRight))
+    assert(pad.pressed(.DPadUp))
+    assert(!pad.pressed(.DPadDown))
+
+    // Release buttons and flip D-pad to Down + Right via MemFs virtual `/dev/input/event0`
+    let frame2 = encode_evdev_stream([
+        EvdevEvent.new(2, 100, EV_KEY, BTN_SOUTH, 0),
+        EvdevEvent.new(2, 101, EV_ABS, ABS_HAT0X, 1),
+        EvdevEvent.new(2, 102, EV_ABS, ABS_HAT0Y, 1),
+        EvdevEvent.new(2, 103, EV_SYN, SYN_REPORT, 0),
+    ])
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/dev/input")?
+        std.sys.Fs.write("/dev/input/event0", frame2)?
+        let applied2 = read_evdev_device("/dev/input/event0", mut driver, mut pad)?
+        assert(applied2 == 3)
+    }
+
+    assert(driver.sync_frames == 2)
+    assert(!pad.pressed(.South))
+    assert(pad.pressed(.DPadRight))
+    assert(!pad.pressed(.DPadLeft))
+    assert(pad.pressed(.DPadDown))
+    assert(!pad.pressed(.DPadUp))
+}

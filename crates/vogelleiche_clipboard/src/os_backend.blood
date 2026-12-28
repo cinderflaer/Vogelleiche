@@ -1,0 +1,211 @@
+namespace vogelleiche_clipboard
+
+/// Linux/platform clipboard transport driver selected for OS clipboard operations.
+@derive(Copy, Eq, Hash)
+pub enum ClipboardDriverKind {
+    WaylandWlClipboard
+    X11Xclip
+    X11Xsel
+    Memory
+}
+
+impl std.Show for ClipboardDriverKind {
+    fn show(kind: ClipboardDriverKind, mut s: str) {
+        let label = match kind {
+            .WaylandWlClipboard => "wayland:wl-clipboard"
+            .X11Xclip => "x11:xclip"
+            .X11Xsel => "x11:xsel"
+            .Memory => "memory"
+        }
+        s.push(label)
+    }
+}
+
+priv fn is_non_empty_env(val: Option<str>) -> bool {
+    match val {
+        .Some(s) => !s.trim().is_empty()
+        .None => false
+    }
+}
+
+/// Selects the appropriate Linux clipboard driver from `WAYLAND_DISPLAY` and `DISPLAY` values.
+///
+/// Prefers Wayland (`wl-clipboard`) when `WAYLAND_DISPLAY` is set and non-empty,
+/// falls back to X11 (`xclip`) when `DISPLAY` is set and non-empty, and otherwise
+/// uses the pure in-memory fallback (`Memory`).
+pub fn detect_linux_driver(
+    wayland_display: Option<str>,
+    x11_display: Option<str>,
+) -> ClipboardDriverKind {
+    if is_non_empty_env(wayland_display) {
+        return .WaylandWlClipboard
+    }
+    if is_non_empty_env(x11_display) {
+        return .X11Xclip
+    }
+    .Memory
+}
+
+/// Detects the active Linux clipboard driver from the current process environment (`std.sys.Env`).
+pub fn detect_linux_driver_from_env() -> ClipboardDriverKind needs { std.sys.Env } {
+    detect_linux_driver(
+        std.sys.Env.var("WAYLAND_DISPLAY"),
+        std.sys.Env.var("DISPLAY"),
+    )
+}
+
+/// Builds the OS command used to read text from the clipboard for `driver`, or `.None` for `.Memory`.
+pub fn clipboard_read_command(driver: ClipboardDriverKind) -> Option<std.sys.Command> {
+    match driver {
+        .WaylandWlClipboard => {
+            let cmd = std.sys.command("wl-paste")
+            std.sys.arg(mut cmd, "--no-newline")
+            .Some(move cmd)
+        }
+        .X11Xclip => {
+            let cmd = std.sys.command("xclip")
+            std.sys.arg(mut cmd, "-o")
+            std.sys.arg(mut cmd, "-selection")
+            std.sys.arg(mut cmd, "clipboard")
+            .Some(move cmd)
+        }
+        .X11Xsel => {
+            let cmd = std.sys.command("xsel")
+            std.sys.arg(mut cmd, "--clipboard")
+            std.sys.arg(mut cmd, "--output")
+            .Some(move cmd)
+        }
+        .Memory => .None
+    }
+}
+
+/// Builds the OS command used to write text to the clipboard via stdin for `driver`, or `.None` for `.Memory`.
+pub fn clipboard_write_command(driver: ClipboardDriverKind) -> Option<std.sys.Command> {
+    match driver {
+        .WaylandWlClipboard => {
+            let cmd = std.sys.command("wl-copy")
+            .Some(move cmd)
+        }
+        .X11Xclip => {
+            let cmd = std.sys.command("xclip")
+            std.sys.arg(mut cmd, "-i")
+            std.sys.arg(mut cmd, "-selection")
+            std.sys.arg(mut cmd, "clipboard")
+            .Some(move cmd)
+        }
+        .X11Xsel => {
+            let cmd = std.sys.command("xsel")
+            std.sys.arg(mut cmd, "--clipboard")
+            std.sys.arg(mut cmd, "--input")
+            .Some(move cmd)
+        }
+        .Memory => .None
+    }
+}
+
+priv fn map_io_error(err: std.sys.IoError) -> ClipboardError {
+    match err.kind {
+        .NotFound => .ClipboardNotSupported
+        .Denied => .ClipboardOccupied
+        _ => .Unknown { description: "clipboard I/O error on `${err.path}`" }
+    }
+}
+
+/// Pure-Blood Linux Wayland/X11 clipboard adapter using `std.sys.Process` and `std.sys.Env`,
+/// with an automatic in-memory fallback when no graphical display session is active.
+pub struct OsClipboardAdapter {
+    pub driver_override: Option<ClipboardDriverKind>
+    priv memory: Clipboard
+}
+
+/// Creates an `OsClipboardAdapter` that auto-detects Wayland/X11/Memory from `std.sys.Env`.
+pub fn OsClipboardAdapter.auto() -> OsClipboardAdapter {
+    OsClipboardAdapter {
+        driver_override: .None
+        memory: Clipboard.new()
+    }
+}
+
+/// Creates an `OsClipboardAdapter` pinned to a specific `ClipboardDriverKind`.
+pub fn OsClipboardAdapter.with_driver(driver: ClipboardDriverKind) -> OsClipboardAdapter {
+    OsClipboardAdapter {
+        driver_override: .Some(driver)
+        memory: Clipboard.new()
+    }
+}
+
+/// Returns the effective `ClipboardDriverKind` for this adapter.
+pub fn OsClipboardAdapter.active_driver(
+    adapter: OsClipboardAdapter,
+) -> ClipboardDriverKind needs { std.sys.Env } {
+    match adapter.driver_override {
+        .Some(d) => d
+        .None => detect_linux_driver_from_env()
+    }
+}
+
+/// Reads plain text from the OS clipboard (or in-memory fallback).
+pub fn OsClipboardAdapter.read_text(
+    adapter: OsClipboardAdapter,
+) -> Result<str, ClipboardError> needs { std.sys.Process, std.sys.Env } {
+    let driver = adapter.active_driver()
+    let .Some(cmd) = clipboard_read_command(driver) else {
+        return adapter.memory.get_text()
+    }
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err(map_io_error(std.sys.IoError { kind, path }))
+        std.sys.Nonzero { .. } => return .Err(.ContentNotAvailable)
+    }
+    if out.stdout.is_empty() {
+        return .Err(.ContentNotAvailable)
+    }
+    .Ok(out.stdout)
+}
+
+/// Writes plain text to the OS clipboard via child process stdin (or in-memory fallback).
+pub fn OsClipboardAdapter.write_text(
+    mut adapter: OsClipboardAdapter,
+    text: str,
+) -> Result<(), ClipboardError> needs { std.sys.Process, std.sys.Env } {
+    let driver = adapter.active_driver()
+    let .Some(cmd) = clipboard_write_command(driver) else {
+        return adapter.memory.set_text(text)
+    }
+    let child = match try std.sys.spawn_stdin(cmd) {
+        .Ok(c) => c
+        .Err(err) => return .Err(map_io_error(err))
+    }
+    let payload = std.bytes.of_str(text)
+    let write_res = try child.write_all(payload.view_of())
+    if write_res is .Err(err) {
+        std.sys.PipeChild.abort(move child)
+        return .Err(map_io_error(err))
+    }
+    let out = match try std.sys.PipeChild.close(move child) {
+        .Ok(o) => o
+        .Err(err) => return .Err(map_io_error(err))
+    }
+    match out.status {
+        .Code { code } => {
+            if code == 0 {
+                .Ok(())
+            } else {
+                .Err(.Unknown { description: "clipboard command exited with code $code" })
+            }
+        }
+        _ => .Err(.Unknown { description: "clipboard command terminated abnormally" })
+    }
+}
+
+/// Clears the clipboard (for `.Memory`, empties the buffer; for OS drivers, writes empty text).
+pub fn OsClipboardAdapter.clear(
+    mut adapter: OsClipboardAdapter,
+) -> Result<(), ClipboardError> needs { std.sys.Process, std.sys.Env } {
+    let driver = adapter.active_driver()
+    if driver is .Memory {
+        return adapter.memory.clear()
+    }
+    adapter.write_text("")
+}

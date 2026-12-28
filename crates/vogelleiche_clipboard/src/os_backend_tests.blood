@@ -1,0 +1,103 @@
+namespace vogelleiche_clipboard
+
+test "clipboard_detect_linux_driver_priority" {
+    assert(detect_linux_driver(.Some("wayland-0"), .Some(":0")) == .WaylandWlClipboard)
+    assert(detect_linux_driver(.Some("wayland-1"), .None) == .WaylandWlClipboard)
+    assert(detect_linux_driver(.None, .Some(":0")) == .X11Xclip)
+    assert(detect_linux_driver(.Some("   "), .Some(":1")) == .X11Xclip)
+    assert(detect_linux_driver(.None, .None) == .Memory)
+    assert(detect_linux_driver(.Some(""), .Some(" ")) == .Memory)
+}
+
+test "clipboard_detect_linux_driver_from_env" {
+    let wl_map = std.sys.EnvMap.from([("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")])?
+    provide { std.sys.Env.Fixed(move wl_map) } {
+        assert(detect_linux_driver_from_env() == .WaylandWlClipboard)
+    }
+
+    let x11_map = std.sys.EnvMap.from([("DISPLAY", ":0")])?
+    provide { std.sys.Env.Fixed(move x11_map) } {
+        assert(detect_linux_driver_from_env() == .X11Xclip)
+    }
+
+    provide { std.sys.Env.Empty } {
+        assert(detect_linux_driver_from_env() == .Memory)
+    }
+}
+
+test "clipboard_os_command_construction" {
+    let wl_r = clipboard_read_command(.WaylandWlClipboard)
+    assert(wl_r.is_some())
+    if wl_r is .Some(cmd) {
+        assert(cmd.program == "wl-paste")
+        assert(cmd.args.len() == 1)
+        assert(cmd.args[0] == "--no-newline")
+    }
+
+    let wl_w = clipboard_write_command(.WaylandWlClipboard)
+    assert(wl_w.is_some())
+    if wl_w is .Some(cmd) {
+        assert(cmd.program == "wl-copy")
+        assert(cmd.args.is_empty())
+    }
+
+    let xc_r = clipboard_read_command(.X11Xclip)
+    assert(xc_r.is_some())
+    if xc_r is .Some(cmd) {
+        assert(cmd.program == "xclip")
+        assert(cmd.args.len() == 3)
+        assert(cmd.args[0] == "-o")
+        assert(cmd.args[1] == "-selection")
+        assert(cmd.args[2] == "clipboard")
+    }
+
+    let xc_w = clipboard_write_command(.X11Xclip)
+    assert(xc_w.is_some())
+    if xc_w is .Some(cmd) {
+        assert(cmd.program == "xclip")
+        assert(cmd.args.len() == 3)
+        assert(cmd.args[0] == "-i")
+        assert(cmd.args[1] == "-selection")
+        assert(cmd.args[2] == "clipboard")
+    }
+
+    let xs_r = clipboard_read_command(.X11Xsel)
+    assert(xs_r.is_some())
+    if xs_r is .Some(cmd) {
+        assert(cmd.program == "xsel")
+        assert(cmd.args.len() == 2)
+        assert(cmd.args[0] == "--clipboard")
+        assert(cmd.args[1] == "--output")
+    }
+
+    let xs_w = clipboard_write_command(.X11Xsel)
+    assert(xs_w.is_some())
+    if xs_w is .Some(cmd) {
+        assert(cmd.program == "xsel")
+        assert(cmd.args.len() == 2)
+        assert(cmd.args[0] == "--clipboard")
+        assert(cmd.args[1] == "--input")
+    }
+
+    assert(clipboard_read_command(.Memory).is_none())
+    assert(clipboard_write_command(.Memory).is_none())
+}
+
+test "clipboard_os_adapter_memory_fallback" {
+    provide { std.sys.Env.Empty, std.sys.Process.Test } {
+        let adapter = OsClipboardAdapter.auto()
+        assert(adapter.active_driver() == .Memory)
+        assert(adapter.read_text() == .Err(.ContentNotAvailable))
+        assert(adapter.write_text("vogelleiche-clipboard") == .Ok(()))
+        assert(adapter.read_text() == .Ok("vogelleiche-clipboard"))
+        assert(adapter.clear() == .Ok(()))
+        assert(adapter.read_text() == .Err(.ContentNotAvailable))
+    }
+
+    let pinned = OsClipboardAdapter.with_driver(.Memory)
+    provide { std.sys.Env.Empty, std.sys.Process.Test } {
+        assert(pinned.active_driver() == .Memory)
+        assert(pinned.write_text("pinned") == .Ok(()))
+        assert(pinned.read_text() == .Ok("pinned"))
+    }
+}

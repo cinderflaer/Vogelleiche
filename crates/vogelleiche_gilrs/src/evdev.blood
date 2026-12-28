@@ -1,0 +1,382 @@
+namespace vogelleiche_gilrs
+
+/// Byte size of a Linux 64-bit kernel `struct input_event` (8 + 8 + 2 + 2 + 4 = 24 bytes).
+pub const EVDEV_EVENT_SIZE: u64 = 24
+
+// Standard Linux evdev event types (`linux/input-event-codes.h`).
+pub const EV_SYN: u16 = 0x00
+pub const EV_KEY: u16 = 0x01
+pub const EV_ABS: u16 = 0x03
+
+// Standard Linux evdev sync codes.
+pub const SYN_REPORT: u16 = 0x00
+
+// Standard Linux evdev gamepad button codes (`BTN_GAMEPAD` / `BTN_DPAD_*`).
+pub const BTN_SOUTH: u16 = 0x130
+pub const BTN_EAST: u16 = 0x131
+pub const BTN_C: u16 = 0x132
+pub const BTN_NORTH: u16 = 0x133
+pub const BTN_WEST: u16 = 0x134
+pub const BTN_Z: u16 = 0x135
+pub const BTN_TL: u16 = 0x136
+pub const BTN_TR: u16 = 0x137
+pub const BTN_TL2: u16 = 0x138
+pub const BTN_TR2: u16 = 0x139
+pub const BTN_SELECT: u16 = 0x13a
+pub const BTN_START: u16 = 0x13b
+pub const BTN_MODE: u16 = 0x13c
+pub const BTN_THUMBL: u16 = 0x13d
+pub const BTN_THUMBR: u16 = 0x13e
+pub const BTN_DPAD_UP: u16 = 0x220
+pub const BTN_DPAD_DOWN: u16 = 0x221
+pub const BTN_DPAD_LEFT: u16 = 0x222
+pub const BTN_DPAD_RIGHT: u16 = 0x223
+
+// Standard Linux evdev absolute axis codes (`ABS_*`).
+pub const ABS_X: u16 = 0x00
+pub const ABS_Y: u16 = 0x01
+pub const ABS_Z: u16 = 0x02
+pub const ABS_RX: u16 = 0x03
+pub const ABS_RY: u16 = 0x04
+pub const ABS_RZ: u16 = 0x05
+pub const ABS_HAT0X: u16 = 0x10
+pub const ABS_HAT0Y: u16 = 0x11
+
+/// Errors returned while decoding binary Linux `evdev` input event streams.
+@derive(Copy, Eq)
+pub enum EvdevError {
+    TruncatedEvent {
+        available: u64
+        required: u64
+    }
+    UnalignedStream {
+        len: u64
+    }
+}
+
+/// Decoded Linux 64-bit kernel `struct input_event` (24 bytes, little-endian).
+@derive(Copy, Eq)
+pub struct EvdevEvent {
+    pub tv_sec: i64
+    pub tv_usec: i64
+    pub ev_type: u16
+    pub code: u16
+    pub value: i32
+}
+
+/// Creates a new `EvdevEvent`.
+pub fn EvdevEvent.new(
+    tv_sec: i64,
+    tv_usec: i64,
+    ev_type: u16,
+    code: u16,
+    value: i32,
+) -> EvdevEvent {
+    EvdevEvent {
+        tv_sec
+        tv_usec
+        ev_type
+        code
+        value
+    }
+}
+
+/// Decodes a single 24-byte little-endian `struct input_event` from `bytes` starting at `offset`.
+pub fn EvdevEvent.decode_24(bytes: [u8], offset: u64) -> EvdevEvent fails { EvdevError } {
+    if offset > bytes.len() || bytes.len() - offset < EVDEV_EVENT_SIZE {
+        let avail = if offset <= bytes.len() { bytes.len() - offset } else { 0 }
+        fail .TruncatedEvent {
+            available: avail
+            required: EVDEV_EVENT_SIZE
+        }
+    }
+    EvdevEvent {
+        tv_sec: std.bytes.load_i64_le(bytes, offset)
+        tv_usec: std.bytes.load_i64_le(bytes, offset + 8)
+        ev_type: std.bytes.load_u16_le(bytes, offset + 16)
+        code: std.bytes.load_u16_le(bytes, offset + 18)
+        value: std.bytes.load_i32_le(bytes, offset + 20)
+    }
+}
+
+/// Encodes an `EvdevEvent` into a 24-byte little-endian Linux kernel `struct input_event`.
+pub fn EvdevEvent.encode_24(ev: EvdevEvent) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(EVDEV_EVENT_SIZE)
+    out.push_u64_le(ev.tv_sec.to_u64())
+    out.push_u64_le(ev.tv_usec.to_u64())
+    out.push_u16_le(ev.ev_type)
+    out.push_u16_le(ev.code)
+    out.push_u32_le(ev.value.to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a contiguous byte stream of 24-byte `EvdevEvent` records.
+pub fn decode_evdev_stream(bytes: [u8]) -> Vec<EvdevEvent> fails { EvdevError } {
+    if bytes.len() % EVDEV_EVENT_SIZE != 0 {
+        fail .UnalignedStream { len: bytes.len() }
+    }
+    let count = bytes.len() / EVDEV_EVENT_SIZE
+    let out = Vec.with_capacity<EvdevEvent>(count)
+    for i in 0..count {
+        out.push(EvdevEvent.decode_24(bytes, i * EVDEV_EVENT_SIZE)?)
+    }
+    out
+}
+
+/// Encodes a slice of `EvdevEvent` records into a contiguous 24-byte-aligned byte stream.
+pub fn encode_evdev_stream(events: [EvdevEvent]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(events.len() * EVDEV_EVENT_SIZE)
+    for i in 0..events.len() {
+        let ev = events[i]
+        out.push_u64_le(ev.tv_sec.to_u64())
+        out.push_u64_le(ev.tv_usec.to_u64())
+        out.push_u16_le(ev.ev_type)
+        out.push_u16_le(ev.code)
+        out.push_u32_le(ev.value.to_u32())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Calibration parameters for normalizing a raw kernel `EV_ABS` integer value.
+@derive(Copy, Eq)
+pub struct EvdevAxisCalib {
+    pub min: i32
+    pub max: i32
+    pub deadzone: f32
+    pub is_trigger: bool
+}
+
+/// Standard signed 16-bit analog stick calibration (`[-32768, 32767]` -> `[-1.0, 1.0]`).
+pub fn EvdevAxisCalib.stick_i16(deadzone: f32) -> EvdevAxisCalib {
+    EvdevAxisCalib {
+        min: -32768
+        max: 32767
+        deadzone
+        is_trigger: false
+    }
+}
+
+/// Standard 8-bit unsigned analog trigger calibration (`[0, 255]` -> `[0.0, 1.0]`).
+pub fn EvdevAxisCalib.trigger_u8(deadzone: f32) -> EvdevAxisCalib {
+    EvdevAxisCalib {
+        min: 0
+        max: 255
+        deadzone
+        is_trigger: true
+    }
+}
+
+/// Standard 10-bit unsigned analog trigger calibration (`[0, 1023]` -> `[0.0, 1.0]`).
+pub fn EvdevAxisCalib.trigger_u10(deadzone: f32) -> EvdevAxisCalib {
+    EvdevAxisCalib {
+        min: 0
+        max: 1023
+        deadzone
+        is_trigger: true
+    }
+}
+
+priv fn evdev_abs_f32(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+/// Normalizes a raw `EV_ABS` integer reading using `calib`'s range and deadzone.
+///
+/// Triggers normalize into `[0.0, 1.0]`; bidirectional sticks normalize into `[-1.0, 1.0]`.
+pub fn EvdevAxisCalib.normalize(calib: EvdevAxisCalib, raw: i32) -> f32 {
+    if calib.max <= calib.min {
+        return 0.0
+    }
+    let span = (calib.max.to_f64() - calib.min.to_f64())
+    let t = (raw.to_f64() - calib.min.to_f64()) / span
+    let dz = std.num.clamp(calib.deadzone, 0.0, 0.99)
+    if calib.is_trigger {
+        let clamped = std.num.clamp(t.to_f32(), 0.0, 1.0)
+        if clamped <= dz {
+            return 0.0
+        }
+        return (clamped - dz) / (1.0 - dz)
+    }
+    let signed = std.num.clamp((t * 2.0 - 1.0).to_f32(), -1.0, 1.0)
+    let mag = evdev_abs_f32(signed)
+    if mag <= dz {
+        return 0.0
+    }
+    let rescaled = (mag - dz) / (1.0 - dz)
+    if signed < 0.0 { -rescaled } else { rescaled }
+}
+
+/// Maps a Linux evdev `EV_KEY` button code to a `RawButtonCode`.
+pub fn evdev_key_to_raw_button(code: u16) -> Option<RawButtonCode> {
+    match code {
+        BTN_SOUTH => .Some(.South)
+        BTN_EAST => .Some(.East)
+        BTN_C => .Some(.C)
+        BTN_NORTH => .Some(.North)
+        BTN_WEST => .Some(.West)
+        BTN_Z => .Some(.Z)
+        BTN_TL => .Some(.LeftTrigger)
+        BTN_TR => .Some(.RightTrigger)
+        BTN_TL2 => .Some(.LeftTrigger2)
+        BTN_TR2 => .Some(.RightTrigger2)
+        BTN_SELECT => .Some(.Select)
+        BTN_START => .Some(.Start)
+        BTN_MODE => .Some(.Mode)
+        BTN_THUMBL => .Some(.LeftThumb)
+        BTN_THUMBR => .Some(.RightThumb)
+        BTN_DPAD_UP => .Some(.DPadUp)
+        BTN_DPAD_DOWN => .Some(.DPadDown)
+        BTN_DPAD_LEFT => .Some(.DPadLeft)
+        BTN_DPAD_RIGHT => .Some(.DPadRight)
+        _ => .None
+    }
+}
+
+/// Stateful Linux `evdev` binary driver translating raw kernel `input_event` streams directly
+/// into `vogelleiche_input.Gamepad` state updates.
+pub struct EvdevGamepadDriver {
+    pub gamepad_id: u64
+    pub mapping: GamepadMapping
+    pub axis_calibs: Map<u16, EvdevAxisCalib>
+    pub events_processed: u64
+    pub sync_frames: u64
+}
+
+/// Creates a new `EvdevGamepadDriver` with standard stick (`i16`) and trigger (`u8`) calibrations.
+pub fn EvdevGamepadDriver.new(gamepad_id: u64) -> EvdevGamepadDriver {
+    let mapping = GamepadMapping.standard()
+    // Calibration deadzones are applied in `EvdevAxisCalib.normalize`, so avoid double-deadzoning.
+    mapping.axis_deadzone = 0.0
+    let calibs: Map<u16, EvdevAxisCalib> = Map.new()
+    calibs.insert(ABS_X, EvdevAxisCalib.stick_i16(0.05))
+    calibs.insert(ABS_Y, EvdevAxisCalib.stick_i16(0.05))
+    calibs.insert(ABS_RX, EvdevAxisCalib.stick_i16(0.05))
+    calibs.insert(ABS_RY, EvdevAxisCalib.stick_i16(0.05))
+    calibs.insert(ABS_Z, EvdevAxisCalib.trigger_u8(0.02))
+    calibs.insert(ABS_RZ, EvdevAxisCalib.trigger_u8(0.02))
+    EvdevGamepadDriver {
+        gamepad_id
+        mapping
+        axis_calibs: move calibs
+        events_processed: 0
+        sync_frames: 0
+    }
+}
+
+/// Overrides the `EvdevAxisCalib` for a specific Linux `ABS_*` axis code.
+pub fn EvdevGamepadDriver.set_axis_calib(
+    mut driver: EvdevGamepadDriver,
+    code: u16,
+    calib: EvdevAxisCalib,
+) {
+    driver.axis_calibs.insert(code, calib)
+}
+
+/// Translates a single decoded `EvdevEvent` into a `RawGamepadEvent`, if applicable.
+pub fn EvdevGamepadDriver.translate_event(
+    driver: EvdevGamepadDriver,
+    ev: EvdevEvent,
+) -> Option<RawGamepadEvent> {
+    if ev.ev_type == EV_KEY {
+        let .Some(btn) = evdev_key_to_raw_button(ev.code) else {
+            return .None
+        }
+        let val: f32 = if ev.value != 0 { 1.0 } else { 0.0 }
+        return .Some(.ButtonChanged {
+            id: driver.gamepad_id
+            button: btn
+            value: val
+        })
+    }
+    if ev.ev_type == EV_ABS {
+        if ev.code == ABS_HAT0X {
+            let v: f32 = if ev.value > 0 {
+                1.0
+            } else if ev.value < 0 {
+                -1.0
+            } else {
+                0.0
+            }
+            return .Some(.AxisChanged {
+                id: driver.gamepad_id
+                axis: .DPadX
+                value: v
+            })
+        }
+        if ev.code == ABS_HAT0Y {
+            // Linux evdev reports -1 for Up and +1 for Down; map to +1.0 = Up, -1.0 = Down.
+            let v: f32 = if ev.value < 0 {
+                1.0
+            } else if ev.value > 0 {
+                -1.0
+            } else {
+                0.0
+            }
+            return .Some(.AxisChanged {
+                id: driver.gamepad_id
+                axis: .DPadY
+                value: v
+            })
+        }
+        let axis_opt: Option<RawAxisCode> = match ev.code {
+            ABS_X => .Some(.LeftStickX)
+            ABS_Y => .Some(.LeftStickY)
+            ABS_Z => .Some(.LeftZ)
+            ABS_RX => .Some(.RightStickX)
+            ABS_RY => .Some(.RightStickY)
+            ABS_RZ => .Some(.RightZ)
+            _ => .None
+        }
+        let .Some(axis) = axis_opt else {
+            return .None
+        }
+        let default_calib = if ev.code == ABS_Z || ev.code == ABS_RZ {
+            EvdevAxisCalib.trigger_u8(0.02)
+        } else {
+            EvdevAxisCalib.stick_i16(0.05)
+        }
+        let calib = driver.axis_calibs.lookup(ev.code) ?? default_calib
+        let norm = calib.normalize(ev.value)
+        return .Some(.AxisChanged {
+            id: driver.gamepad_id
+            axis
+            value: norm
+        })
+    }
+    .None
+}
+
+/// Decodes raw kernel `evdev` bytes and applies all resulting button/axis changes directly to `gamepad`.
+///
+/// Returns the number of gamepad input events applied.
+pub fn EvdevGamepadDriver.feed_bytes(
+    mut driver: EvdevGamepadDriver,
+    bytes: [u8],
+    mut gamepad: vogelleiche_input.Gamepad,
+) -> u64 fails { EvdevError } {
+    let events = decode_evdev_stream(bytes)?
+    let applied: u64 = 0
+    for i in 0..events.len() {
+        let ev = events[i]
+        driver.events_processed += 1
+        if ev.ev_type == EV_SYN && ev.code == SYN_REPORT {
+            driver.sync_frames += 1
+        } else if driver.translate_event(ev) is .Some(raw_ev) {
+            if driver.mapping.apply_event(mut gamepad, raw_ev) {
+                applied += 1
+            }
+        }
+    }
+    applied
+}
+
+/// Reads raw `evdev` binary events from a Linux input device path (e.g. `/dev/input/event0`)
+/// using `std.sys.Fs` and applies them directly to `gamepad` via `driver`.
+pub fn read_evdev_device(
+    path: str,
+    mut driver: EvdevGamepadDriver,
+    mut gamepad: vogelleiche_input.Gamepad,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, EvdevError } {
+    let bytes = std.sys.Fs.read(path)?
+    driver.feed_bytes(bytes.view_of(), mut gamepad)?
+}
