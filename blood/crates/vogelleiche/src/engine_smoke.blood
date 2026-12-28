@@ -1,0 +1,348 @@
+namespace vogelleiche
+
+/// Result of a single subsystem group check in the end-to-end smoke suite.
+@derive(Eq)
+pub struct SubsystemCheck {
+    pub name: str
+    pub passed: bool
+    pub detail: str
+}
+
+/// Complete report returned by `run_e2e_smoke()`.
+pub struct SmokeReport {
+    pub engine_version: str
+    pub abi_version: str
+    pub checks: Vec<SubsystemCheck>
+    pub passed_count: u64
+    pub total_count: u64
+    pub all_passed: bool
+}
+
+/// Formats `report` as a concise multi-line plain-text summary for stdout or logs.
+pub fn SmokeReport.format_summary(report: SmokeReport) -> str {
+    let out = "Vogelleiche E2E Smoke Report (v${report.engine_version}, ABI ${report.abi_version})\n"
+    for i in 0..report.checks.len() {
+        let status = if report.checks[i].passed { "PASS" } else { "FAIL" }
+        out.push("  [${status}] ${report.checks[i].name}: ${report.checks[i].detail}\n")
+    }
+    let verdict = if report.all_passed { "OK" } else { "FAILED" }
+    out.push("Summary: ${report.passed_count}/${report.total_count} subsystem checks passed (${verdict})\n")
+    out
+}
+
+/// Top-level facade returning the current Vogelleiche version.
+pub fn engine_version() -> vogelleiche_internal.VogelleicheVersion {
+    vogelleiche_internal.VogelleicheVersion.current()
+}
+
+/// Top-level facade returning the dynamic-linking ABI descriptor.
+pub fn dylib_descriptor() -> vogelleiche_dylib.DylibDescriptor {
+    vogelleiche_dylib.dylib_manifest()
+}
+
+priv fn check_internal_and_dylib() -> SubsystemCheck {
+    let min_plugins = vogelleiche_internal.MinimalPlugins.build()
+    let def_plugins = vogelleiche_internal.DefaultPlugins.build()
+    let manifest = dylib_descriptor()
+    let rt = match try vogelleiche_dylib.init_dylib_runtime(
+        manifest.abi.clone_abi(),
+    ) {
+        .Ok(r) => r
+        .Err(_) => {
+            return SubsystemCheck {
+                name: "internal+dylib"
+                passed: false
+                detail: "init_dylib_runtime failed"
+            }
+        }
+    }
+    let ok = min_plugins.len() == 4
+        && def_plugins.len() >= 40
+        && rt.initialized
+        && rt.descriptor.subsystem_count() >= 30
+    SubsystemCheck {
+        name: "internal+dylib"
+        passed: ok
+        detail: "MinimalPlugins=${min_plugins.len()}, DefaultPlugins=${def_plugins.len()}, dylib_subsystems=${rt.descriptor.subsystem_count()}"
+    }
+}
+
+priv fn check_math_color_transform() -> SubsystemCheck {
+    let pos = vogelleiche_math.Vec3.new(1.0, 2.0, 3.0)
+    let rot = vogelleiche_math.Quat.from_rotation_y(1.5707963)
+    let xform = vogelleiche_transform.Transform.from_translation(pos).with_rotation(rot)
+    let mat = xform.to_matrix()
+    let transformed = mat.transform_point3(vogelleiche_math.Vec3.new(1.0, 0.0, 0.0))
+
+    let accent = vogelleiche_color.Color.srgb(0.85, 0.35, 0.22)
+    let oklch = accent.to_oklcha()
+    let roundtrip = vogelleiche_color.Color.oklcha(
+        oklch.lightness,
+        oklch.chroma,
+        oklch.hue,
+        oklch.alpha,
+    ).to_srgba()
+
+    let dr = (roundtrip.red - 0.85).abs()
+    let ok = xform.is_finite() && transformed.is_finite() && dr < 0.02
+    SubsystemCheck {
+        name: "math+color+transform"
+        passed: ok
+        detail: "Mat4 finite=${transformed.is_finite()}, OKLCH->sRGB delta_r<0.02=${dr < 0.02}"
+    }
+}
+
+priv fn check_ecs_app_time_state() -> SubsystemCheck {
+    let ctx_opt: Option<vogelleiche_internal.EngineContext> = try vogelleiche_internal.EngineContext.new(.Editor)
+    let .Some(ctx) = ctx_opt else {
+        return SubsystemCheck {
+            name: "ecs+app+time+state"
+            passed: false
+            detail: "EngineContext.new failed"
+        }
+    }
+    let _e1 = match try ctx.spawn_transformed_entity(
+        vogelleiche_transform.Transform.from_xyz(0.0, 1.0, -5.0),
+    ) {
+        .Ok(e) => e
+        .Err(_) => {
+            return SubsystemCheck {
+                name: "ecs+app+time+state"
+                passed: false
+                detail: "spawn_transformed_entity failed"
+            }
+        }
+    }
+    let transitioned = match try ctx.transition_state("Running") {
+        .Ok(t) => t
+        .Err(_) => false
+    }
+    let tick_opt: Option<vogelleiche_internal.EngineTickSummary> = try ctx.tick(16.0)
+    let .Some(tick) = tick_opt else {
+        return SubsystemCheck {
+            name: "ecs+app+time+state"
+            passed: false
+            detail: "EngineContext.tick failed"
+        }
+    }
+    let ok = transitioned
+        && ctx.state_machine.current_state() == .Some("Running")
+        && tick.frame_count == 1
+        && tick.entity_count >= 1
+        && tick.elapsed_ms >= 15.0
+    SubsystemCheck {
+        name: "ecs+app+time+state"
+        passed: ok
+        detail: "entities=${tick.entity_count}, frame=${tick.frame_count}, state=Running"
+    }
+}
+
+priv fn check_reflect_and_reflect2() -> SubsystemCheck {
+    let reg = vogelleiche_reflect.TypeRegistry.new()
+    let fields: Vec<vogelleiche_reflect.NamedField> = [
+        vogelleiche_reflect.NamedField.new("hp", vogelleiche_reflect.TypeRef.of("i64")),
+        vogelleiche_reflect.NamedField.new("label", vogelleiche_reflect.TypeRef.of("str")),
+    ]
+    let info = vogelleiche_reflect.TypeInfo.Struct {
+        info: vogelleiche_reflect.StructInfo.new(
+            vogelleiche_reflect.TypePathTable.from_full_path("smoke::Player"),
+            move fields,
+        ),
+    }
+    reg.register(move info)
+
+    let ds = vogelleiche_reflect.DynamicStruct.new()
+    ds.insert("hp", .I64 { value: 100 })
+    ds.insert("label", .Str { value: "hero" })
+    let val = vogelleiche_reflect2.Reflect2Value.struct_val("smoke::Player", move ds)
+
+    let set_ok = match try val.set_path("hp", vogelleiche_reflect2.Reflect2Value.i64(85)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    let read_hp: Option<i64> = match try val.get_path("hp") {
+        .Ok(v) => v.as_i64()
+        .Err(_) => .None
+    }
+
+    let ok = reg.len() == 1 && set_ok && read_hp == .Some(85)
+    SubsystemCheck {
+        name: "reflect+reflect2"
+        passed: ok
+        detail: "registry=${reg.len()}, path hp=85 (${read_hp == .Some(85)})"
+    }
+}
+
+priv fn check_mesh_shader_pbr() -> SubsystemCheck {
+    let cuboid = vogelleiche_shape.Cuboid.new(2.0, 2.0, 2.0)
+    let mesh = vogelleiche_mesh.mesh_cuboid(cuboid)
+    let aabb = mesh.compute_aabb()
+
+    let prep = vogelleiche_shader.ShaderPreprocessor.new()
+    let wgsl_src = "#ifdef PBR_ENABLED\nconst MODE: u32 = 1u;\n#else\nconst MODE: u32 = 0u;\n#endif\n"
+    let defs: Vec<vogelleiche_shader.ShaderDefVal> = [
+        .Bool("PBR_ENABLED", true),
+    ]
+    let processed = match try prep.process(wgsl_src, defs.view_of()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    let shader = vogelleiche_shader.Shader.from_wgsl(processed, "smoke/pbr.wgsl")
+
+    let mat = vogelleiche_pbr.StandardMaterial.from_color(
+        vogelleiche_color.Color.srgb(0.9, 0.2, 0.1),
+    )
+    let mat_flags = mat.flags()
+    let has_fog = mat_flags.contains(vogelleiche_pbr.STANDARD_MATERIAL_FLAGS_FOG_ENABLED)
+    let shader_has_mode = match shader.source.as_str() {
+        .Some(src) => src.contains("MODE: u32 = 1u")
+        .None => false
+    }
+
+    let ok = aabb.is_some() && shader_has_mode && has_fog
+    SubsystemCheck {
+        name: "shape+mesh+shader+pbr"
+        passed: ok
+        detail: "cuboid_aabb=${aabb.is_some()}, wgsl_ifdef=${shader_has_mode}, pbr_fog_flag=${has_fog}"
+    }
+}
+
+priv fn smoke_render_node(
+    mut _ctx: vogelleiche_render.RenderGraphContext,
+    mut _world: vogelleiche_ecs.world.World,
+) {}
+
+priv fn check_render_and_solari() -> SubsystemCheck {
+    let graph = vogelleiche_render.RenderGraph.new()
+    let graph_ok = match try {
+        graph.add_node(vogelleiche_render.RenderGraphNode.new("shadow_pass", smoke_render_node))?
+        graph.add_node(vogelleiche_render.RenderGraphNode.new("solari_restir", smoke_render_node))?
+        graph.add_node(vogelleiche_render.RenderGraphNode.new("tonemap", smoke_render_node))?
+        graph.add_node_edge("shadow_pass", "solari_restir")?
+        graph.add_node_edge("solari_restir", "tonemap")?
+        let world = vogelleiche_ecs.world.World.new()
+        let order = graph.run(mut world)?
+        order.len() == 3 && order[0] == "shadow_pass" && order[2] == "tonemap"
+    } {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+
+    let rng = vogelleiche_solari.SolariRng.from_seed(42)
+    let rb = vogelleiche_solari.ReservoirBuilder.new()
+    let _picked = rb.update(
+        vogelleiche_math.Vec3.new(0.0, 5.0, 0.0),
+        vogelleiche_math.Vec2.new(0.0, -1.0),
+        vogelleiche_math.Vec3.new(10.0, 9.0, 8.0),
+        1,
+        7,
+        2.5,
+        0.5,
+        rng.next_f32(),
+    )
+    let reservoir = rb.finalize()
+    let ok = graph_ok && reservoir.is_valid()
+    SubsystemCheck {
+        name: "render+solari"
+        passed: ok
+        detail: "graph_order_ok=${graph_ok}, restir_reservoir_valid=${reservoir.is_valid()}"
+    }
+}
+
+priv fn check_ui_and_feathers() -> SubsystemCheck {
+    let world = vogelleiche_ecs.world.World.new()
+    let root_e = world.spawn_empty()
+    let child_e = world.spawn_empty()
+
+    let tree = vogelleiche_ui.LayoutTree.new(1.0, vogelleiche_math.Vec2.new(1280.0, 720.0))
+    let root_style = vogelleiche_ui.Node.default()
+    root_style.display = .Flex
+    root_style.width = .Px(400.0)
+    root_style.height = .Px(200.0)
+    let root_idx = tree.add_node(root_e, move root_style)
+
+    let child_style = vogelleiche_ui.Node.default()
+    child_style.width = .Px(120.0)
+    child_style.height = .Px(48.0)
+    let child_idx = tree.add_node(child_e, move child_style)
+    tree.add_child(root_idx, child_idx)
+    tree.compute_layout()
+
+    let theme_props = vogelleiche_feathers.create_dark_theme()
+    let ui_theme = vogelleiche_feathers.UiTheme.new(move theme_props)
+    let bg = vogelleiche_feathers.ThemeBackgroundColor.new(vogelleiche_feathers.WINDOW_BG)
+        .resolve(ui_theme, .Base)
+    let ok = tree.computed.len() == 2 && bg.color != vogelleiche_color.COLOR_NONE
+    SubsystemCheck {
+        name: "ui+feathers"
+        passed: ok
+        detail: "layout_nodes=${tree.computed.len()}, dark_theme_window_bg_resolved=true"
+    }
+}
+
+priv fn check_remote_devtools_inspector() -> SubsystemCheck {
+    let methods = vogelleiche_remote.RemoteMethods.with_builtins()
+    let bridge = vogelleiche_remote.RemoteWorldBridge.new()
+    let resp_json = methods.dispatch_json(
+        r#"{"jsonrpc":"2.0","id":1,"method":"rpc.discover"}"#,
+        mut bridge,
+    )
+
+    let fps = vogelleiche_dev_tools.FpsOverlayState.with_config(
+        vogelleiche_dev_tools.FpsOverlayConfig.default(),
+    )
+    fps.record_frame_ms(16.0)
+    fps.record_frame_ms(16.0)
+    let stats = fps.stats()
+
+    let _e = bridge.world.spawn_empty()
+    let resources: Map<str, vogelleiche_reflect2.Reflect2Value> = Map.new()
+    let snap = vogelleiche_inspector.WorldInspectorSnapshot.capture(
+        bridge.world,
+        .Some(bridge.hierarchy),
+        .None,
+        resources,
+        vogelleiche_inspector.InspectorState.default(),
+    )
+
+    let ok = resp_json.contains("openrpc") && stats.sample_count == 2 && snap.entity_count >= 1
+    SubsystemCheck {
+        name: "remote+dev_tools+inspector"
+        passed: ok
+        detail: "vrp_discover=${resp_json.contains("openrpc")}, fps_samples=${stats.sample_count}, inspector_entities=${snap.entity_count}"
+    }
+}
+
+/// Executes the end-to-end headless Vogelleiche smoke suite across 20+ integrated subsystems.
+pub fn run_e2e_smoke() -> SmokeReport {
+    let ver = engine_version()
+    let abi = vogelleiche_dylib.DylibAbiVersion.current()
+
+    let checks: Vec<SubsystemCheck> = [
+        check_internal_and_dylib(),
+        check_math_color_transform(),
+        check_ecs_app_time_state(),
+        check_reflect_and_reflect2(),
+        check_mesh_shader_pbr(),
+        check_render_and_solari(),
+        check_ui_and_feathers(),
+        check_remote_devtools_inspector(),
+    ]
+
+    let passed: u64 = 0
+    for i in 0..checks.len() {
+        if checks[i].passed {
+            passed += 1
+        }
+    }
+    let total = checks.len()
+
+    SmokeReport {
+        engine_version: ver.as_str()
+        abi_version: abi.as_str()
+        checks
+        passed_count: passed
+        total_count: total
+        all_passed: passed == total
+    }
+}

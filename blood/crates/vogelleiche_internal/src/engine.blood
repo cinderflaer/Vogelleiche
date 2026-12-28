@@ -1,0 +1,290 @@
+namespace vogelleiche_internal
+
+/// High-level engine startup preset determining which plugins and subsystems are enabled.
+@derive(Copy, Eq, Hash)
+pub enum EnginePreset {
+    Headless
+    Minimal
+    Default2d
+    Default3d
+    Editor
+}
+
+/// Returns a short lowercase identifier for `preset`.
+pub fn EnginePreset.as_str(preset: EnginePreset) -> str {
+    match preset {
+        .Headless => "headless"
+        .Minimal => "minimal"
+        .Default2d => "default_2d"
+        .Default3d => "default_3d"
+        .Editor => "editor"
+    }
+}
+
+/// Returns the capability matrix for `preset`.
+pub fn EnginePreset.capabilities(preset: EnginePreset) -> EngineCapabilities {
+    match preset {
+        .Minimal => EngineCapabilities.minimal()
+        .Headless => EngineCapabilities.headless()
+        .Default2d => EngineCapabilities {
+            ecs: true
+            app: true
+            time: true
+            transform: true
+            diagnostics: true
+            assets: true
+            render: true
+            ui: true
+            remote: false
+            dev_tools: false
+            inspector: false
+            state: true
+            solari: false
+            pbr: false
+            gltf: false
+            feathers: false
+        }
+        .Default3d => EngineCapabilities {
+            ecs: true
+            app: true
+            time: true
+            transform: true
+            diagnostics: true
+            assets: true
+            render: true
+            ui: true
+            remote: false
+            dev_tools: false
+            inspector: false
+            state: true
+            solari: true
+            pbr: true
+            gltf: true
+            feathers: false
+        }
+        .Editor => EngineCapabilities.full()
+    }
+}
+
+/// Builds the configured `PluginGroupBuilder` for `preset`.
+pub fn EnginePreset.plugin_group(preset: EnginePreset) -> PluginGroupBuilder {
+    match preset {
+        .Minimal => MinimalPlugins.build()
+        .Headless => {
+            let g = DefaultPlugins.build()
+            g = g.disable_category(.Windowing)
+            g = g.disable_category(.Rendering)
+            g = g.disable_category(.Audio)
+            g = g.disable_category(.Ui)
+            g = g.disable_category(.Inspector)
+            g
+        }
+        .Default2d => {
+            let g = DefaultPlugins.build()
+            g = g.disable("PbrPlugin")
+            g = g.disable("GltfPlugin")
+            g = g.disable("SolariPlugin")
+            g = g.disable("InspectorPlugin")
+            g = g.disable("RemotePlugin")
+            g
+        }
+        .Default3d => {
+            let g = DefaultPlugins.build()
+            g = g.disable("InspectorPlugin")
+            g = g.disable("RemotePlugin")
+            g
+        }
+        .Editor => DefaultPlugins.build()
+    }
+}
+
+/// Summary metrics produced by each `EngineContext.tick` call.
+@derive(Eq)
+pub struct EngineTickSummary {
+    pub tick_index: u64
+    pub frame_count: u32
+    pub delta_ms: f64
+    pub elapsed_ms: f64
+    pub entity_count: u64
+    pub render_nodes_executed: u64
+    pub ui_nodes_laid_out: u64
+    pub remote_methods_available: u64
+    pub inspector_entity_count: u64
+}
+
+priv fn default_render_node_noop(
+    mut _ctx: vogelleiche_render.RenderGraphContext,
+    mut _world: vogelleiche_ecs.world.World,
+) {}
+
+priv fn state_identity_name(s: str) -> str {
+    s.clone()
+}
+
+/// Integrated headless engine context wiring core Vogelleiche subsystems together.
+pub struct EngineContext {
+    pub preset: EnginePreset
+    pub capabilities: EngineCapabilities
+    pub app: vogelleiche_app.App
+    pub time: vogelleiche_time.VirtualTime
+    pub frame_count: vogelleiche_diagnostic.FrameCount
+    pub asset_server: vogelleiche_asset.server.AssetServer
+    pub render_graph: vogelleiche_render.RenderGraph
+    pub layout_tree: vogelleiche_ui.LayoutTree
+    pub remote_methods: vogelleiche_remote.RemoteMethods
+    pub remote_bridge: vogelleiche_remote.RemoteWorldBridge
+    pub fps_overlay: vogelleiche_dev_tools.FpsOverlayState
+    pub inspector_state: vogelleiche_inspector.InspectorState
+    pub state_machine: vogelleiche_state.StateMachine<str>
+    pub hierarchy: vogelleiche_ecs.hierarchy.HierarchyComponents
+    pub transform_components: vogelleiche_transform.TransformComponents
+    pub ticks: u64
+}
+
+/// Constructs an `EngineContext` for `preset`, applying its plugin group and wiring subsystems.
+pub fn EngineContext.new(
+    preset: EnginePreset,
+) -> EngineContext fails {
+    vogelleiche_app.PluginError,
+    vogelleiche_render.RenderGraphError,
+    vogelleiche_ecs.component.ComponentError,
+} {
+    let app = vogelleiche_app.App.new()
+    let group = preset.plugin_group()
+    group.apply_to_app(mut app)?
+
+    let hierarchy = vogelleiche_ecs.hierarchy.register_hierarchy(mut app.main.world)
+    let transform_components = vogelleiche_transform.register_transform_components(
+        mut app.main.world,
+        hierarchy,
+    )?
+
+    let render_graph = vogelleiche_render.RenderGraph.new()
+    render_graph.add_node(
+        vogelleiche_render.RenderGraphNode.new("prepare_view", default_render_node_noop),
+    )?
+    render_graph.add_node(
+        vogelleiche_render.RenderGraphNode.new("main_pass", default_render_node_noop),
+    )?
+    render_graph.add_node(
+        vogelleiche_render.RenderGraphNode.new("post_process", default_render_node_noop),
+    )?
+    render_graph.add_node_edge("prepare_view", "main_pass")?
+    render_graph.add_node_edge("main_pass", "post_process")?
+
+    let layout_tree = vogelleiche_ui.LayoutTree.new(1.0, vogelleiche_math.Vec2.new(1280.0, 720.0))
+    let remote_methods = vogelleiche_remote.RemoteMethods.with_builtins()
+    let remote_bridge = vogelleiche_remote.RemoteWorldBridge.new()
+    let fps_overlay = vogelleiche_dev_tools.FpsOverlayState.with_config(
+        vogelleiche_dev_tools.FpsOverlayConfig.default(),
+    )
+    let inspector_state = vogelleiche_inspector.InspectorState.default()
+    let state_machine = vogelleiche_state.StateMachine.new("EngineState", "Boot", state_identity_name)
+
+    EngineContext {
+        preset
+        capabilities: preset.capabilities()
+        app
+        time: vogelleiche_time.VirtualTime.new()
+        frame_count: vogelleiche_diagnostic.FrameCount.new()
+        asset_server: vogelleiche_asset.server.AssetServer.new()
+        render_graph
+        layout_tree
+        remote_methods
+        remote_bridge
+        fps_overlay
+        inspector_state
+        state_machine
+        hierarchy
+        transform_components
+        ticks: 0
+    }
+}
+
+/// Spawns an entity in `ctx.app.main.world` with `transform` and propagates global transforms.
+pub fn EngineContext.spawn_transformed_entity(
+    mut ctx: EngineContext,
+    transform: vogelleiche_transform.Transform,
+) -> vogelleiche_ecs.entity.Entity fails { vogelleiche_ecs.world.WorldError } {
+    let entity = ctx.app.main.world.spawn_empty()
+    vogelleiche_transform.set_transform(
+        mut ctx.app.main.world,
+        ctx.transform_components,
+        entity,
+        transform,
+    )?
+    vogelleiche_transform.propagate_transforms(mut ctx.app.main.world, ctx.transform_components)?
+    entity
+}
+
+/// Queues and applies a state transition on `ctx.state_machine`.
+/// Returns `true` if a transition occurred.
+pub fn EngineContext.transition_state(
+    mut ctx: EngineContext,
+    next_state: str,
+) -> bool fails { vogelleiche_ecs.schedule.ScheduleBuildError } {
+    if !ctx.state_machine.initialized {
+        let _ = ctx.state_machine.apply_transition(mut ctx.app)?
+    }
+    ctx.state_machine.set_next(next_state.clone())
+    let ev = ctx.state_machine.apply_transition(mut ctx.app)?
+    ev.is_some()
+}
+
+/// Captures a live `WorldInspectorSnapshot` of `ctx.app.main.world`.
+pub fn EngineContext.capture_inspector_snapshot(
+    ctx: EngineContext,
+) -> vogelleiche_inspector.WorldInspectorSnapshot {
+    let resources: Map<str, vogelleiche_reflect2.Reflect2Value> = Map.new()
+    vogelleiche_inspector.WorldInspectorSnapshot.capture(
+        ctx.app.main.world,
+        .Some(ctx.hierarchy),
+        .None,
+        resources,
+        ctx.inspector_state,
+    )
+}
+
+/// Dispatches a raw JSON-RPC 2.0 request through `ctx.remote_methods` and `ctx.remote_bridge`.
+pub fn EngineContext.dispatch_remote_json(
+    mut ctx: EngineContext,
+    request_json: str,
+) -> str {
+    ctx.remote_methods.dispatch_json(request_json, mut ctx.remote_bridge)
+}
+
+/// Advances the engine by one deterministic frame of `delta_ms` milliseconds.
+pub fn EngineContext.tick(
+    mut ctx: EngineContext,
+    delta_ms: f64,
+) -> EngineTickSummary fails {
+    vogelleiche_ecs.schedule.ScheduleBuildError,
+    vogelleiche_render.RenderGraphError,
+} {
+    let safe_ms = if delta_ms > 0.0 { delta_ms } else { 1.0 }
+    let delta_ns = (safe_ms * 1000000.0).to_u64()
+    let delta = vogelleiche_platform.time.Duration.from_nanos(delta_ns)
+
+    ctx.time.advance_by(delta)
+    ctx.frame_count.increment()
+    ctx.ticks += 1
+
+    ctx.app.update()?
+
+    let executed_nodes = ctx.render_graph.run(mut ctx.app.main.world)?
+    ctx.layout_tree.compute_layout()
+    ctx.fps_overlay.record_frame_ms(safe_ms)
+    let snapshot = ctx.capture_inspector_snapshot()
+
+    EngineTickSummary {
+        tick_index: ctx.ticks
+        frame_count: ctx.frame_count.value
+        delta_ms: safe_ms
+        elapsed_ms: ctx.time.elapsed_secs_f64() * 1000.0
+        entity_count: ctx.app.main.world.entity_count()
+        render_nodes_executed: executed_nodes.len()
+        ui_nodes_laid_out: ctx.layout_tree.computed.len()
+        remote_methods_available: ctx.remote_methods.len()
+        inspector_entity_count: snapshot.entity_count
+    }
+}
