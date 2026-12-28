@@ -1,0 +1,840 @@
+namespace vogelleiche_image
+
+// ============================================================================
+// IEEE 802.3 CRC-32 & Zlib Adler-32
+// ============================================================================
+
+/// Updates a running IEEE 802.3 CRC-32 state (`crc` should start at `0xFFFF_FFFF`
+/// and be finalized by XORing with `0xFFFF_FFFF`).
+pub fn crc32_update(crc: u32, data: [u8]) -> u32 {
+    let state = crc
+    let n = data.len()
+    for i in 0..n {
+        state = state ^ data[i].to_u32()
+        for _ in 0..8 {
+            if (state & 1) != 0 {
+                state = (state >> 1) ^ 0xEDB8_8320
+            } else {
+                state = state >> 1
+            }
+        }
+    }
+    state
+}
+
+/// Computes the IEEE 802.3 CRC-32 checksum of `data`.
+pub fn crc32(data: [u8]) -> u32 {
+    crc32_update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
+}
+
+/// Computes the RFC 1950 zlib Adler-32 checksum of `data`.
+pub fn adler32(data: [u8]) -> u32 {
+    let s1: u32 = 1
+    let s2: u32 = 0
+    let n = data.len()
+    for i in 0..n {
+        s1 = (s1 + data[i].to_u32()) % 65521
+        s2 = (s2 + s1) % 65521
+    }
+    (s2 << 16) | s1
+}
+
+// ============================================================================
+// RFC 1951 DEFLATE Bit Reader & Canonical Huffman Decoder
+// ============================================================================
+
+@derive(Copy)
+priv struct BitReader {
+    priv byte_pos: u64
+    priv bit_buf: u64
+    priv bit_count: u32
+}
+
+priv fn BitReader.new(start_pos: u64) -> BitReader {
+    BitReader {
+        byte_pos: start_pos
+        bit_buf: 0
+        bit_count: 0
+    }
+}
+
+priv fn BitReader.read_bits(mut br: BitReader, data: [u8], count: u32) -> u32 fails { CodecError } {
+    if count == 0 {
+        return 0
+    }
+    let n = data.len()
+    while br.bit_count < count {
+        if br.byte_pos >= n {
+            fail .TruncatedData
+        }
+        br.bit_buf = br.bit_buf | (data[br.byte_pos].to_u64() << br.bit_count.to_u64())
+        br.byte_pos += 1
+        br.bit_count += 8
+    }
+    let mask: u64 = (1 << count.to_u64()) - 1
+    let val = (br.bit_buf & mask).to_u32()
+    br.bit_buf = br.bit_buf >> count.to_u64()
+    br.bit_count -= count
+    val
+}
+
+priv fn BitReader.align_byte(mut br: BitReader) {
+    let whole_bytes = (br.bit_count / 8).to_u64()
+    br.byte_pos -= whole_bytes
+    br.bit_buf = 0
+    br.bit_count = 0
+}
+
+priv struct HuffmanTable {
+    priv counts: Vec<u32>
+    priv first_code: Vec<u32>
+    priv first_sym: Vec<u32>
+    priv symbols: Vec<u16>
+    priv max_bits: u32
+}
+
+priv fn HuffmanTable.build(lengths: [u8]) -> HuffmanTable fails { CodecError } {
+    let counts = Vec.filled<u32>(16, 0)
+    let n = lengths.len()
+    let max_bits: u32 = 0
+    for i in 0..n {
+        let len = lengths[i].to_u32()
+        if len > 15 {
+            fail .InvalidData
+        }
+        if len > 0 {
+            counts[len.to_u64()] += 1
+            if len > max_bits {
+                max_bits = len
+            }
+        }
+    }
+
+    // Check for oversubscribed Huffman tree.
+    let left: i32 = 1
+    for bits in 1..=15 {
+        left = left * 2 - counts[bits].to_i32()
+        if left < 0 {
+            fail .InvalidData
+        }
+    }
+
+    let first_code = Vec.filled<u32>(16, 0)
+    let first_sym = Vec.filled<u32>(16, 0)
+    let code: u32 = 0
+    let sym_offset: u32 = 0
+    for bits in 1..=15 {
+        code = (code + counts[bits - 1]) << 1
+        first_code[bits] = code
+        first_sym[bits] = sym_offset
+        sym_offset += counts[bits]
+    }
+
+    let symbols = Vec.filled<u16>(sym_offset.to_u64(), 0)
+    let offsets = first_sym.clone()
+    for sym in 0..n {
+        let len = lengths[sym].to_u64()
+        if len > 0 {
+            let idx = offsets[len].to_u64()
+            symbols[idx] = sym.to_u16()
+            offsets[len] += 1
+        }
+    }
+
+    HuffmanTable {
+        counts: move counts
+        first_code: move first_code
+        first_sym: move first_sym
+        symbols: move symbols
+        max_bits
+    }
+}
+
+priv fn HuffmanTable.decode(
+    table: HuffmanTable,
+    mut br: BitReader,
+    data: [u8],
+) -> u16 fails { CodecError } {
+    if table.max_bits == 0 {
+        fail .InvalidData
+    }
+    let code: u32 = 0
+    for bits in 1..=table.max_bits {
+        let bit = br.read_bits(data, 1)?
+        code = (code << 1) | bit
+        let b = bits.to_u64()
+        let cnt = table.counts[b]
+        let fc = table.first_code[b]
+        if cnt > 0 && code >= fc && code < fc + cnt {
+            let idx = (table.first_sym[b] + (code - fc)).to_u64()
+            return table.symbols[idx]
+        }
+    }
+    fail .InvalidData
+}
+
+priv fn build_fixed_lit_table() -> HuffmanTable fails { CodecError } {
+    let lens = Vec.filled<u8>(288, 0)
+    for i in 0..=143 {
+        lens[i] = 8
+    }
+    for i in 144..=255 {
+        lens[i] = 9
+    }
+    for i in 256..=279 {
+        lens[i] = 7
+    }
+    for i in 280..=287 {
+        lens[i] = 8
+    }
+    HuffmanTable.build(lens.view_of())?
+}
+
+priv fn build_fixed_dist_table() -> HuffmanTable fails { CodecError } {
+    let lens = Vec.filled<u8>(32, 5)
+    HuffmanTable.build(lens.view_of())?
+}
+
+priv fn length_base_and_extra(sym: u16) -> (u32, u32) fails { CodecError } {
+    match sym {
+        257 => (3, 0)
+        258 => (4, 0)
+        259 => (5, 0)
+        260 => (6, 0)
+        261 => (7, 0)
+        262 => (8, 0)
+        263 => (9, 0)
+        264 => (10, 0)
+        265 => (11, 1)
+        266 => (13, 1)
+        267 => (15, 1)
+        268 => (17, 1)
+        269 => (19, 2)
+        270 => (23, 2)
+        271 => (27, 2)
+        272 => (31, 2)
+        273 => (35, 3)
+        274 => (43, 3)
+        275 => (51, 3)
+        276 => (59, 3)
+        277 => (67, 4)
+        278 => (83, 4)
+        279 => (99, 4)
+        280 => (115, 4)
+        281 => (131, 5)
+        282 => (163, 5)
+        283 => (195, 5)
+        284 => (227, 5)
+        285 => (258, 0)
+        _ => fail .InvalidData
+    }
+}
+
+priv fn dist_base_and_extra(sym: u16) -> (u32, u32) fails { CodecError } {
+    match sym {
+        0 => (1, 0)
+        1 => (2, 0)
+        2 => (3, 0)
+        3 => (4, 0)
+        4 => (5, 1)
+        5 => (7, 1)
+        6 => (9, 2)
+        7 => (13, 2)
+        8 => (17, 3)
+        9 => (25, 3)
+        10 => (33, 4)
+        11 => (49, 4)
+        12 => (65, 5)
+        13 => (97, 5)
+        14 => (129, 6)
+        15 => (193, 6)
+        16 => (257, 7)
+        17 => (385, 7)
+        18 => (513, 8)
+        19 => (769, 8)
+        20 => (1025, 9)
+        21 => (1537, 9)
+        22 => (2049, 10)
+        23 => (3073, 10)
+        24 => (4097, 11)
+        25 => (6145, 11)
+        26 => (8193, 12)
+        27 => (12289, 12)
+        28 => (16385, 13)
+        29 => (24577, 13)
+        _ => fail .InvalidData
+    }
+}
+
+priv fn inflate_huffman_block(
+    mut br: BitReader,
+    data: [u8],
+    lit_table: HuffmanTable,
+    dist_table: HuffmanTable,
+    mut out: Vec<u8>,
+) fails { CodecError } {
+    while true {
+        let sym = lit_table.decode(mut br, data)?
+        if sym < 256 {
+            out.push(sym.to_u8())
+        } else if sym == 256 {
+            break
+        } else if sym <= 285 {
+            let (len_base, len_extra) = length_base_and_extra(sym)?
+            let len_add = br.read_bits(data, len_extra)?
+            let length = (len_base + len_add).to_u64()
+
+            let dist_sym = dist_table.decode(mut br, data)?
+            let (dist_base, dist_extra) = dist_base_and_extra(dist_sym)?
+            let dist_add = br.read_bits(data, dist_extra)?
+            let dist = (dist_base + dist_add).to_u64()
+
+            if dist == 0 || dist > out.len() {
+                fail .InvalidData
+            }
+            for _ in 0..length {
+                let src_idx = out.len() - dist
+                let b = out[src_idx]
+                out.push(b)
+            }
+        } else {
+            fail .InvalidData
+        }
+    }
+}
+
+priv fn decode_dynamic_tables(
+    mut br: BitReader,
+    data: [u8],
+) -> (HuffmanTable, HuffmanTable) fails { CodecError } {
+    let hlit = br.read_bits(data, 5)? + 257
+    let hdist = br.read_bits(data, 5)? + 1
+    let hclen = br.read_bits(data, 4)? + 4
+    if hlit > 286 || hdist > 32 {
+        fail .InvalidData
+    }
+
+    let order: Vec<u64> = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+    ]
+    let cl_lens = Vec.filled<u8>(19, 0)
+    for i in 0..hclen.to_u64() {
+        cl_lens[order[i]] = br.read_bits(data, 3)?.to_u8()
+    }
+    let cl_table = HuffmanTable.build(cl_lens.view_of())?
+
+    let total = (hlit + hdist).to_u64()
+    let all_lens = Vec.with_capacity<u8>(total)
+    while all_lens.len() < total {
+        let sym = cl_table.decode(mut br, data)?
+        if sym < 16 {
+            all_lens.push(sym.to_u8())
+        } else if sym == 16 {
+            if all_lens.is_empty() {
+                fail .InvalidData
+            }
+            let prev = all_lens[all_lens.len() - 1]
+            let rep = br.read_bits(data, 2)?.to_u64() + 3
+            if all_lens.len() + rep > total {
+                fail .InvalidData
+            }
+            for _ in 0..rep {
+                all_lens.push(prev)
+            }
+        } else if sym == 17 {
+            let rep = br.read_bits(data, 3)?.to_u64() + 3
+            if all_lens.len() + rep > total {
+                fail .InvalidData
+            }
+            for _ in 0..rep {
+                all_lens.push(0)
+            }
+        } else if sym == 18 {
+            let rep = br.read_bits(data, 7)?.to_u64() + 11
+            if all_lens.len() + rep > total {
+                fail .InvalidData
+            }
+            for _ in 0..rep {
+                all_lens.push(0)
+            }
+        } else {
+            fail .InvalidData
+        }
+    }
+
+    let lit_lens = all_lens.slice(0, hlit.to_u64())
+    let dist_lens = all_lens.slice(hlit.to_u64(), total)
+    let lit_table = HuffmanTable.build(lit_lens.view_of())?
+    let dist_table = HuffmanTable.build(dist_lens.view_of())?
+    (move lit_table, move dist_table)
+}
+
+priv fn deflate_decompress_at(data: [u8], start_pos: u64) -> (Vec<u8>, u64) fails { CodecError } {
+    let br = BitReader.new(start_pos)
+    let out: Vec<u8> = []
+    let done = false
+
+    while !done {
+        let bfinal = br.read_bits(data, 1)?
+        let btype = br.read_bits(data, 2)?
+        if bfinal != 0 {
+            done = true
+        }
+        if btype == 0 {
+            br.align_byte()
+            if br.byte_pos + 4 > data.len() {
+                fail .TruncatedData
+            }
+            let len = data[br.byte_pos].to_u16() | (data[br.byte_pos + 1].to_u16() << 8)
+            let nlen = data[br.byte_pos + 2].to_u16() | (data[br.byte_pos + 3].to_u16() << 8)
+            br.byte_pos += 4
+            if (len ^ 0xFFFF) != nlen {
+                fail .InvalidData
+            }
+            let len64 = len.to_u64()
+            if br.byte_pos + len64 > data.len() {
+                fail .TruncatedData
+            }
+            for i in 0..len64 {
+                out.push(data[br.byte_pos + i])
+            }
+            br.byte_pos += len64
+        } else if btype == 1 {
+            let lit_table = build_fixed_lit_table()?
+            let dist_table = build_fixed_dist_table()?
+            inflate_huffman_block(mut br, data, lit_table, dist_table, mut out)?
+        } else if btype == 2 {
+            let (lit_table, dist_table) = decode_dynamic_tables(mut br, data)?
+            inflate_huffman_block(mut br, data, lit_table, dist_table, mut out)?
+        } else {
+            fail .InvalidData
+        }
+    }
+
+    br.align_byte()
+    (move out, br.byte_pos)
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE stream (supporting stored, fixed Huffman, and dynamic Huffman blocks).
+pub fn deflate_decompress(bytes: [u8]) -> Vec<u8> fails { CodecError } {
+    let (out, _) = deflate_decompress_at(bytes, 0)?
+    move out
+}
+
+// ============================================================================
+// RFC 1950 Zlib Wrapper (Compress & Decompress)
+// ============================================================================
+
+/// Compresses `data` into a valid RFC 1950 zlib stream using RFC 1951 DEFLATE stored blocks.
+pub fn zlib_compress(data: [u8]) -> Vec<u8> {
+    let n = data.len()
+    let max_block: u64 = 65535
+    let num_blocks: u64 = if n == 0 { 1 } else { (n + max_block - 1) / max_block }
+    let out = std.bytes.Bytes.with_capacity(2 + n + num_blocks * 5 + 4)
+
+    // CMF = 0x78 (DEFLATE, 32K window), FLG = 0x01 (FCHECK makes (CMF<<8|FLG) % 31 == 0)
+    out.push_byte(0x78)
+    out.push_byte(0x01)
+
+    if n == 0 {
+        out.push_byte(0x01)
+        out.push_u16_le(0)
+        out.push_u16_le(0xFFFF)
+    } else {
+        let offset: u64 = 0
+        while offset < n {
+            let remaining = n - offset
+            let chunk_len = if remaining > max_block { max_block } else { remaining }
+            let is_final = offset + chunk_len >= n
+            out.push_byte(if is_final { 0x01 } else { 0x00 })
+            let len16 = chunk_len.to_u16()
+            out.push_u16_le(len16)
+            out.push_u16_le(len16 ^ 0xFFFF)
+            for i in 0..chunk_len {
+                out.push_byte(data[offset + i])
+            }
+            offset += chunk_len
+        }
+    }
+
+    let chk = adler32(data)
+    out.push_u32_be(chk)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decompresses an RFC 1950 zlib stream and verifies its Adler-32 checksum.
+pub fn zlib_decompress(bytes: [u8]) -> Vec<u8> fails { CodecError } {
+    let n = bytes.len()
+    if n < 6 {
+        fail .TruncatedData
+    }
+    let cmf = bytes[0]
+    let flg = bytes[1]
+    if (cmf & 0x0F) != 8 || (cmf >> 4) > 7 {
+        fail .UnsupportedFormat
+    }
+    let header_check = (cmf.to_u32() << 8) | flg.to_u32()
+    if header_check % 31 != 0 {
+        fail .InvalidHeader
+    }
+    if (flg & 0x20) != 0 {
+        // Preset dictionary (FDICT) is not supported.
+        fail .UnsupportedFormat
+    }
+
+    let (out, end_pos) = deflate_decompress_at(bytes, 2)?
+    if end_pos + 4 > n {
+        fail .TruncatedData
+    }
+    let expected_adler = read_u32_be(bytes, end_pos)
+    let actual_adler = adler32(out.view_of())
+    if expected_adler != actual_adler {
+        fail .InvalidChecksum
+    }
+    move out
+}
+
+// ============================================================================
+// RFC 2083 PNG Scanline Filters, Encoder & Decoder
+// ============================================================================
+
+priv fn read_u32_be(bytes: [u8], offset: u64) -> u32 {
+    (bytes[offset].to_u32() << 24)
+        | (bytes[offset + 1].to_u32() << 16)
+        | (bytes[offset + 2].to_u32() << 8)
+        | bytes[offset + 3].to_u32()
+}
+
+priv fn read_u16_be(bytes: [u8], offset: u64) -> u16 {
+    (bytes[offset].to_u16() << 8) | bytes[offset + 1].to_u16()
+}
+
+priv fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+priv fn write_png_chunk(mut out: std.bytes.Bytes, tag: [u8], payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(tag)
+    out.push_bytes(payload)
+    let crc_state = crc32_update(0xFFFF_FFFF, tag)
+    let crc = crc32_update(crc_state, payload) ^ 0xFFFF_FFFF
+    out.push_u32_be(crc)
+}
+
+priv fn tag_matches(bytes: [u8], offset: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    bytes[offset] == b0
+        && bytes[offset + 1] == b1
+        && bytes[offset + 2] == b2
+        && bytes[offset + 3] == b3
+}
+
+/// Encodes an `Image` to RFC 2083 PNG bytes (`IHDR`, `IDAT`, `IEND` with CRC-32 and `Sub` scanline filtering).
+/// Supports `R8Unorm` (color type 0), `Rgba8Unorm` and `Rgba8UnormSrgb` (color type 6), and converts
+/// other convertible formats to `Rgba8UnormSrgb`.
+pub fn encode_png(img: Image) -> Vec<u8> fails { CodecError } {
+    let w = img.width()
+    let h = img.height()
+    if w == 0 || h == 0 {
+        fail .InvalidDimensions
+    }
+
+    let fmt = img.format()
+    let (color_type, bpp, src_img): (u8, u64, Image) = match fmt {
+        .R8Unorm => (0, 1, img.clone())
+        .Rgba8Unorm => (6, 4, img.clone())
+        .Rgba8UnormSrgb => (6, 4, img.clone())
+        _ => {
+            let .Some(converted) = img.convert(.Rgba8UnormSrgb) else {
+                fail .UnsupportedFormat
+            }
+            (6, 4, move converted)
+        }
+    }
+
+    let .Some(src) = src_img.data else {
+        fail .TruncatedData
+    }
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let stride = w64 * bpp
+    if src.len() < stride * h64 {
+        fail .TruncatedData
+    }
+
+    // Apply PNG Sub filter (type 1) per scanline.
+    let filtered = Vec.with_capacity<u8>(h64 * (1 + stride))
+    for row in 0..h64 {
+        filtered.push(1)
+        let row_off = row * stride
+        for i in 0..stride {
+            let cur = src[row_off + i].to_u32()
+            let left: u32 = if i >= bpp { src[row_off + i - bpp].to_u32() } else { 0 }
+            filtered.push(((cur + 256 - left) & 0xFF).to_u8())
+        }
+    }
+
+    let compressed = zlib_compress(filtered.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(8 + 25 + 12 + compressed.len() + 12)
+    // 8-byte PNG signature
+    out.push_byte(0x89)
+    out.push_byte(0x50)
+    out.push_byte(0x4E)
+    out.push_byte(0x47)
+    out.push_byte(0x0D)
+    out.push_byte(0x0A)
+    out.push_byte(0x1A)
+    out.push_byte(0x0A)
+
+    // IHDR chunk (13 bytes)
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_byte(8)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    let ihdr_tag: Vec<u8> = ['I', 'H', 'D', 'R']
+    write_png_chunk(mut out, ihdr_tag.view_of(), ihdr.view_of())
+
+    // IDAT chunk
+    let idat_tag: Vec<u8> = ['I', 'D', 'A', 'T']
+    write_png_chunk(mut out, idat_tag.view_of(), compressed.view_of())
+
+    // IEND chunk
+    let iend_tag: Vec<u8> = ['I', 'E', 'N', 'D']
+    let empty_payload: Vec<u8> = []
+    write_png_chunk(mut out, iend_tag.view_of(), empty_payload.view_of())
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes an RFC 2083 PNG image (color types 0 Gray8, 2 RGB8, 3 Indexed PLTE+tRNS,
+/// 4 GrayAlpha8, 6 RGBA8; 8-bit depth; all 5 scanline filters; CRC-32 and Adler-32 verified).
+pub fn decode_png(bytes: [u8]) -> Image fails { CodecError } {
+    let n = bytes.len()
+    if n < 8
+        || bytes[0] != 0x89
+        || bytes[1] != 0x50
+        || bytes[2] != 0x4E
+        || bytes[3] != 0x47
+        || bytes[4] != 0x0D
+        || bytes[5] != 0x0A
+        || bytes[6] != 0x1A
+        || bytes[7] != 0x0A
+    {
+        fail .InvalidHeader
+    }
+
+    let pos: u64 = 8
+    let saw_ihdr = false
+    let saw_iend = false
+    let width: u32 = 0
+    let height: u32 = 0
+    let bit_depth: u8 = 0
+    let color_type: u8 = 0
+    let palette: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let idat: Vec<u8> = []
+
+    while pos < n {
+        if pos + 12 > n {
+            fail .TruncatedData
+        }
+        let chunk_len = read_u32_be(bytes, pos).to_u64()
+        let tag_off = pos + 4
+        let data_off = pos + 8
+        if data_off + chunk_len + 4 > n {
+            fail .TruncatedData
+        }
+        let crc_off = data_off + chunk_len
+        let expected_crc = read_u32_be(bytes, crc_off)
+        let actual_crc = crc32(bytes[tag_off..crc_off])
+        if actual_crc != expected_crc {
+            fail .InvalidCrc
+        }
+
+        if tag_matches(bytes, tag_off, 'I', 'H', 'D', 'R') {
+            if saw_ihdr || chunk_len != 13 {
+                fail .InvalidHeader
+            }
+            width = read_u32_be(bytes, data_off)
+            height = read_u32_be(bytes, data_off + 4)
+            bit_depth = bytes[data_off + 8]
+            color_type = bytes[data_off + 9]
+            let compression = bytes[data_off + 10]
+            let filter_method = bytes[data_off + 11]
+            let interlace = bytes[data_off + 12]
+            if width == 0 || height == 0 {
+                fail .InvalidDimensions
+            }
+            if bit_depth != 8 || compression != 0 || filter_method != 0 || interlace != 0 {
+                fail .UnsupportedFormat
+            }
+            if color_type != 0 && color_type != 2 && color_type != 3 && color_type != 4 && color_type != 6 {
+                fail .UnsupportedFormat
+            }
+            saw_ihdr = true
+        } else if !saw_ihdr {
+            fail .InvalidHeader
+        } else if tag_matches(bytes, tag_off, 'P', 'L', 'T', 'E') {
+            if chunk_len == 0 || chunk_len % 3 != 0 || chunk_len > 768 {
+                fail .InvalidData
+            }
+            palette.clear()
+            for i in 0..chunk_len {
+                palette.push(bytes[data_off + i])
+            }
+        } else if tag_matches(bytes, tag_off, 't', 'R', 'N', 'S') {
+            trns.clear()
+            for i in 0..chunk_len {
+                trns.push(bytes[data_off + i])
+            }
+        } else if tag_matches(bytes, tag_off, 'I', 'D', 'A', 'T') {
+            for i in 0..chunk_len {
+                idat.push(bytes[data_off + i])
+            }
+        } else if tag_matches(bytes, tag_off, 'I', 'E', 'N', 'D') {
+            if chunk_len != 0 {
+                fail .InvalidData
+            }
+            saw_iend = true
+            break
+        }
+
+        pos = crc_off + 4
+    }
+
+    if !saw_ihdr || !saw_iend || idat.is_empty() {
+        fail .TruncatedData
+    }
+
+    let bpp: u64 = match color_type {
+        0 => 1
+        2 => 3
+        3 => 1
+        4 => 2
+        6 => 4
+        _ => fail .UnsupportedFormat
+    }
+
+    let raw = zlib_decompress(idat.view_of())?
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let stride = w64 * bpp
+    let expected_raw_len = h64 * (1 + stride)
+    if raw.len() != expected_raw_len {
+        fail .InvalidData
+    }
+
+    // Reconstruct scanlines by reversing all 5 PNG filter types.
+    let recon = Vec.filled<u8>(h64 * stride, 0)
+    for row in 0..h64 {
+        let src_row = row * (1 + stride)
+        let filter_type = raw[src_row]
+        let dst_row = row * stride
+        for i in 0..stride {
+            let x = raw[src_row + 1 + i].to_u32()
+            let a: u8 = if i >= bpp { recon[dst_row + i - bpp] } else { 0 }
+            let b: u8 = if row > 0 { recon[dst_row - stride + i] } else { 0 }
+            let c: u8 = if row > 0 && i >= bpp { recon[dst_row - stride + i - bpp] } else { 0 }
+            let pred: u32 = match filter_type {
+                0 => 0
+                1 => a.to_u32()
+                2 => b.to_u32()
+                3 => (a.to_u32() + b.to_u32()) / 2
+                4 => paeth_predictor(a, b, c).to_u32()
+                _ => fail .InvalidData
+            }
+            recon[dst_row + i] = ((x + pred) & 0xFF).to_u8()
+        }
+    }
+
+    let pixel_count = w64 * h64
+    if color_type == 0 {
+        if trns.len() >= 2 {
+            let key = read_u16_be(trns.view_of(), 0)
+            let rgba = Vec.with_capacity<u8>(pixel_count * 4)
+            for i in 0..pixel_count {
+                let g = recon[i]
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(if g.to_u16() == key { 0 } else { 255 })
+            }
+            return Image.new(Extent3d.new_2d(width, height), .D2, move rgba, .Rgba8UnormSrgb)
+        }
+        return Image.new(Extent3d.new_2d(width, height), .D2, move recon, .R8Unorm)
+    }
+
+    if color_type == 6 {
+        return Image.new(Extent3d.new_2d(width, height), .D2, move recon, .Rgba8UnormSrgb)
+    }
+
+    let rgba = Vec.with_capacity<u8>(pixel_count * 4)
+    if color_type == 2 {
+        let has_key = trns.len() >= 6
+        let kr: u16 = if has_key { read_u16_be(trns.view_of(), 0) } else { 0 }
+        let kg: u16 = if has_key { read_u16_be(trns.view_of(), 2) } else { 0 }
+        let kb: u16 = if has_key { read_u16_be(trns.view_of(), 4) } else { 0 }
+        for i in 0..pixel_count {
+            let off = i * 3
+            let r = recon[off]
+            let g = recon[off + 1]
+            let b = recon[off + 2]
+            let alpha: u8 = if has_key && r.to_u16() == kr && g.to_u16() == kg && b.to_u16() == kb {
+                0
+            } else {
+                255
+            }
+            rgba.push(r)
+            rgba.push(g)
+            rgba.push(b)
+            rgba.push(alpha)
+        }
+    } else if color_type == 3 {
+        if palette.is_empty() {
+            fail .InvalidData
+        }
+        let num_entries = palette.len() / 3
+        for i in 0..pixel_count {
+            let idx = recon[i].to_u64()
+            if idx >= num_entries {
+                fail .InvalidData
+            }
+            let p_off = idx * 3
+            rgba.push(palette[p_off])
+            rgba.push(palette[p_off + 1])
+            rgba.push(palette[p_off + 2])
+            let alpha: u8 = if idx < trns.len() { trns[idx] } else { 255 }
+            rgba.push(alpha)
+        }
+    } else if color_type == 4 {
+        for i in 0..pixel_count {
+            let off = i * 2
+            let g = recon[off]
+            let a = recon[off + 1]
+            rgba.push(g)
+            rgba.push(g)
+            rgba.push(g)
+            rgba.push(a)
+        }
+    }
+
+    Image.new(Extent3d.new_2d(width, height), .D2, move rgba, .Rgba8UnormSrgb)
+}

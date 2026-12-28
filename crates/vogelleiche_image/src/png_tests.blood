@@ -1,0 +1,291 @@
+namespace vogelleiche_image
+
+priv fn build_test_png_chunk(mut out: std.bytes.Bytes, tag: [u8], payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(tag)
+    out.push_bytes(payload)
+    let state = crc32_update(0xFFFF_FFFF, tag)
+    let c = crc32_update(state, payload) ^ 0xFFFF_FFFF
+    out.push_u32_be(c)
+}
+
+priv fn push_png_sig(mut out: std.bytes.Bytes) {
+    out.push_byte(0x89)
+    out.push_byte(0x50)
+    out.push_byte(0x4E)
+    out.push_byte(0x47)
+    out.push_byte(0x0D)
+    out.push_byte(0x0A)
+    out.push_byte(0x1A)
+    out.push_byte(0x0A)
+}
+
+test "crc32 and adler32 standard test vectors" {
+    let empty: Vec<u8> = []
+    assert(crc32(empty.view_of()) == 0x0000_0000)
+    assert(adler32(empty.view_of()) == 0x0000_0001)
+
+    let digits = std.bytes.of_str("123456789")
+    assert(crc32(digits.view_of()) == 0xCBF4_3926)
+    assert(adler32(digits.view_of()) == 0x091E_01DE)
+
+    let wiki = std.bytes.of_str("Wikipedia")
+    assert(adler32(wiki.view_of()) == 0x11E6_0398)
+}
+
+test "deflate and zlib stored, fixed huffman, and dynamic huffman decompression" {
+    // 1. Stored block (BTYPE=0) round-trip via zlib_compress / zlib_decompress.
+    let stored_in = std.bytes.of_str("Vogelleiche Pure-Blood stored block round-trip!")
+    let stored_z = zlib_compress(stored_in.view_of())
+    let stored_res = try zlib_decompress(stored_z.view_of())
+    assert(stored_res.is_ok())
+    let .Ok(stored_out) = stored_res else { return }
+    assert(stored_out == stored_in)
+
+    // Empty payload stored block round-trip.
+    let empty_in: Vec<u8> = []
+    let empty_z = zlib_compress(empty_in.view_of())
+    let empty_res = try zlib_decompress(empty_z.view_of())
+    assert(empty_res.is_ok())
+    let .Ok(empty_out) = empty_res else { return }
+    assert(empty_out.is_empty())
+
+    // 2. Fixed Huffman block (BTYPE=1) with LZ77 + overlapping RLE back-reference.
+    // Standard zlib Z_FIXED stream for: "Hello, Vogelleiche! Vogelleiche! AAAAAAAAAAAAAAAA"
+    let z_fixed: Vec<u8> = [
+        120, 1, 243, 72, 205, 201, 201, 215, 81, 8, 203, 79, 7, 50, 82, 51,
+        147, 51, 82, 21, 81, 57, 142, 104, 0, 0, 163, 163, 15, 161,
+    ]
+    assert(((z_fixed[2] >> 1) & 3) == 1)
+    let fixed_res = try zlib_decompress(z_fixed.view_of())
+    assert(fixed_res.is_ok())
+    let .Ok(fixed_out) = fixed_res else { return }
+    let expected_fixed = std.bytes.of_str("Hello, Vogelleiche! Vogelleiche! AAAAAAAAAAAAAAAA")
+    assert(fixed_out == expected_fixed)
+
+    // 3. Dynamic Huffman block (BTYPE=2) with canonical code-length decoding & LZ77.
+    let z_dyn: Vec<u8> = [
+        120, 218, 205, 141, 193, 13, 128, 48, 12, 3, 103, 2, 38, 112, 220, 38,
+        43, 0, 251, 15, 130, 107, 101, 134, 10, 63, 242, 56, 221, 41, 136, 32,
+        57, 180, 185, 150, 85, 0, 34, 76, 197, 69, 82, 204, 84, 220, 166, 189,
+        181, 178, 201, 238, 199, 180, 137, 238, 131, 54, 179, 251, 194, 63, 30,
+        221, 207, 123, 156, 215, 254, 251, 1, 149, 214, 96, 66,
+    ]
+    assert(((z_dyn[2] >> 1) & 3) == 2)
+    let dyn_res = try zlib_decompress(z_dyn.view_of())
+    assert(dyn_res.is_ok())
+    let .Ok(dyn_out) = dyn_res else { return }
+    assert(dyn_out.len() == 360)
+    assert(adler32(dyn_out.view_of()) == 0x95D6_6042)
+    assert(crc32(dyn_out.view_of()) == 0xEF54_A5B4)
+    assert(dyn_out[0] == 'A' && dyn_out[1] == 'B' && dyn_out[2] == 'B' && dyn_out[3] == 'C')
+    assert(dyn_out[357] == '1' && dyn_out[358] == '2' && dyn_out[359] == '3')
+}
+
+test "png encode and decode pixel-exact round-trip for rgba gradient and grayscale" {
+    let w: u32 = 16
+    let h: u32 = 12
+    let rgba = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let r = (x * 16).to_u8()
+            let g = (y * 21).to_u8()
+            let b = ((x + y) * 9).to_u8()
+            let a = (255 - (x * 10)).to_u8()
+            rgba.push(r)
+            rgba.push(g)
+            rgba.push(b)
+            rgba.push(a)
+        }
+    }
+    let img = Image.new(Extent3d.new_2d(w, h), .D2, move rgba, .Rgba8UnormSrgb)
+    let enc_res = try encode_png(img)
+    assert(enc_res.is_ok())
+    let .Ok(png_bytes) = enc_res else { return }
+    assert(ImageFormat.from_magic_bytes(png_bytes.view_of()) == .Some(.Png))
+
+    let dec_res = try decode_png(png_bytes.view_of())
+    assert(dec_res.is_ok())
+    let .Ok(decoded) = dec_res else { return }
+    assert(decoded.width() == w && decoded.height() == h)
+    assert(decoded.format() == .Rgba8UnormSrgb)
+    assert(decoded.data == img.data)
+
+    // R8Unorm grayscale round-trip.
+    let gray: Vec<u8> = [0, 32, 64, 96, 128, 160, 192, 224, 255]
+    let g_img = Image.new(Extent3d.new_2d(3, 3), .D2, move gray, .R8Unorm)
+    let g_enc = try encode_png(g_img)
+    assert(g_enc.is_ok())
+    let .Ok(g_png) = g_enc else { return }
+    let g_dec = try decode_png(g_png.view_of())
+    assert(g_dec.is_ok())
+    let .Ok(g_out) = g_dec else { return }
+    assert(g_out.format() == .R8Unorm)
+    assert(g_out.data == g_img.data)
+}
+
+test "png decode all five scanline filters including paeth predictor" {
+    // 4x5 RGBA8 image where row y uses PNG filter type y (0=None, 1=Sub, 2=Up, 3=Average, 4=Paeth).
+    let w: u32 = 4
+    let h: u32 = 5
+    let bpp: u64 = 4
+    let stride: u64 = w.to_u64() * bpp
+    let pixels = Vec.with_capacity<u8>(h.to_u64() * stride)
+    for y in 0..h {
+        for x in 0..w {
+            pixels.push(((x * 53 + y * 37 + 11) & 0xFF).to_u8())
+            pixels.push(((x * 29 + y * 71 + 43) & 0xFF).to_u8())
+            pixels.push(((x * 97 + y * 13 + 7) & 0xFF).to_u8())
+            pixels.push(((200 + x * 11 - y * 17) & 0xFF).to_u8())
+        }
+    }
+
+    let filtered = Vec.with_capacity<u8>(h.to_u64() * (1 + stride))
+    for row in 0..h.to_u64() {
+        let ftype = row.to_u8()
+        filtered.push(ftype)
+        let r_off = row * stride
+        for i in 0..stride {
+            let cur = pixels[r_off + i].to_u32()
+            let a: u8 = if i >= bpp { pixels[r_off + i - bpp] } else { 0 }
+            let b: u8 = if row > 0 { pixels[r_off - stride + i] } else { 0 }
+            let c: u8 = if row > 0 && i >= bpp { pixels[r_off - stride + i - bpp] } else { 0 }
+            let pred: u32 = match ftype {
+                0 => 0
+                1 => a.to_u32()
+                2 => b.to_u32()
+                3 => (a.to_u32() + b.to_u32()) / 2
+                4 => {
+                    let ai = a.to_i32()
+                    let bi = b.to_i32()
+                    let ci = c.to_i32()
+                    let p = ai + bi - ci
+                    let pa = if p >= ai { p - ai } else { ai - p }
+                    let pb = if p >= bi { p - bi } else { bi - p }
+                    let pc = if p >= ci { p - ci } else { ci - p }
+                    if pa <= pb && pa <= pc {
+                        a.to_u32()
+                    } else if pb <= pc {
+                        b.to_u32()
+                    } else {
+                        c.to_u32()
+                    }
+                }
+                _ => 0
+            }
+            filtered.push(((cur + 256 - pred) & 0xFF).to_u8())
+        }
+    }
+
+    let compressed = zlib_compress(filtered.view_of())
+    let png = std.bytes.Bytes.new()
+    push_png_sig(mut png)
+
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_byte(8)
+    ihdr.push_byte(6)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    let ihdr_tag: Vec<u8> = ['I', 'H', 'D', 'R']
+    build_test_png_chunk(mut png, ihdr_tag.view_of(), ihdr.view_of())
+
+    // Split IDAT across two chunks to test IDAT concatenation as well.
+    let split = compressed.len() / 2
+    let idat_tag: Vec<u8> = ['I', 'D', 'A', 'T']
+    build_test_png_chunk(mut png, idat_tag.view_of(), compressed[0..split])
+    build_test_png_chunk(mut png, idat_tag.view_of(), compressed[split..compressed.len()])
+
+    let iend_tag: Vec<u8> = ['I', 'E', 'N', 'D']
+    let empty: Vec<u8> = []
+    build_test_png_chunk(mut png, iend_tag.view_of(), empty.view_of())
+
+    let png_vec = std.bytes.Bytes.into_vec(move png)
+    let dec_res = try decode_png(png_vec.view_of())
+    assert(dec_res.is_ok())
+    let .Ok(decoded) = dec_res else { return }
+    assert(decoded.width() == w && decoded.height() == h)
+    let .Some(dec_data) = decoded.data else {
+        assert(false)
+        return
+    }
+    assert(dec_data == pixels)
+}
+
+test "png decode indexed palette with plte and trns" {
+    // 2x2 indexed PNG (color_type = 3) with 3 palette entries and 2 tRNS alpha entries.
+    let png = std.bytes.Bytes.new()
+    push_png_sig(mut png)
+
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(2)
+    ihdr.push_u32_be(2)
+    ihdr.push_byte(8)
+    ihdr.push_byte(3)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    let ihdr_tag: Vec<u8> = ['I', 'H', 'D', 'R']
+    build_test_png_chunk(mut png, ihdr_tag.view_of(), ihdr.view_of())
+
+    // Palette: 0 = red (255,0,0), 1 = green (0,255,0), 2 = blue (0,0,255)
+    let plte: Vec<u8> = [255, 0, 0, 0, 255, 0, 0, 0, 255]
+    let plte_tag: Vec<u8> = ['P', 'L', 'T', 'E']
+    build_test_png_chunk(mut png, plte_tag.view_of(), plte.view_of())
+
+    // tRNS: idx 0 alpha=0, idx 1 alpha=128, idx 2 defaults to 255
+    let trns: Vec<u8> = [0, 128]
+    let trns_tag: Vec<u8> = ['t', 'R', 'N', 'S']
+    build_test_png_chunk(mut png, trns_tag.view_of(), trns.view_of())
+
+    // Scanlines (filter=0): row 0 = [0, 1], row 1 = [2, 0]
+    let raw: Vec<u8> = [0, 0, 1, 0, 2, 0]
+    let z = zlib_compress(raw.view_of())
+    let idat_tag: Vec<u8> = ['I', 'D', 'A', 'T']
+    build_test_png_chunk(mut png, idat_tag.view_of(), z.view_of())
+
+    let iend_tag: Vec<u8> = ['I', 'E', 'N', 'D']
+    let empty: Vec<u8> = []
+    build_test_png_chunk(mut png, iend_tag.view_of(), empty.view_of())
+
+    let png_vec = std.bytes.Bytes.into_vec(move png)
+    let dec_res = try decode_png(png_vec.view_of())
+    assert(dec_res.is_ok())
+    let .Ok(img) = dec_res else { return }
+    assert(img.width() == 2 && img.height() == 2)
+    let .Some(p00) = img.pixel_bytes(0, 0) else { return }
+    let .Some(p10) = img.pixel_bytes(1, 0) else { return }
+    let .Some(p01) = img.pixel_bytes(0, 1) else { return }
+    assert(p00[0] == 255 && p00[1] == 0 && p00[2] == 0 && p00[3] == 0)
+    assert(p10[0] == 0 && p10[1] == 255 && p10[2] == 0 && p10[3] == 128)
+    assert(p01[0] == 0 && p01[1] == 0 && p01[2] == 255 && p01[3] == 255)
+}
+
+test "png rejects corrupt signature, corrupt crc, and corrupt adler32" {
+    let img = Image.default()
+    let enc = try encode_png(img)
+    assert(enc.is_ok())
+    let .Ok(valid_png) = enc else { return }
+
+    // 1. Corrupt signature byte.
+    let bad_sig = valid_png.clone()
+    bad_sig[0] = 0x00
+    let r_sig = try decode_png(bad_sig.view_of())
+    assert(r_sig == .Err(.InvalidHeader))
+
+    // 2. Corrupt IHDR CRC byte.
+    let bad_crc = valid_png.clone()
+    bad_crc[32] = bad_crc[32] ^ 0xFF
+    let r_crc = try decode_png(bad_crc.view_of())
+    assert(r_crc == .Err(.InvalidCrc))
+
+    // 3. Corrupt Adler-32 in zlib stream.
+    let payload = std.bytes.of_str("checksum check")
+    let z = zlib_compress(payload.view_of())
+    let last = z.len() - 1
+    z[last] = z[last] ^ 0x01
+    let r_adler = try zlib_decompress(z.view_of())
+    assert(r_adler == .Err(.InvalidChecksum))
+}
