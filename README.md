@@ -5,13 +5,13 @@
 <p align="center">
   <a href="/workspace.blood"><img src="https://img.shields.io/badge/100%25%20Pure%20Blood-v0.0.25-e51e3b?style=flat-square" alt="100% Pure Blood v0.0.25"></a>
   <!-- BLOOD-STATS:START -->
-  <a href="#engine-packages"><img src="https://img.shields.io/badge/Engine%20Packages-63%20%2B%204%20Ex-e51e3b?style=flat-square" alt="63 Engine Packages + 4 Examples"></a>
-  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood%20LOC-126,990-b8142c?style=flat-square" alt="126,990 lines of Pure Blood"></a>
+  <a href="#engine-packages"><img src="https://img.shields.io/badge/Engine%20Packages-63%20%2B%205%20Ex-e51e3b?style=flat-square" alt="63 Engine Packages + 5 Examples"></a>
+  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood%20LOC-129,760-b8142c?style=flat-square" alt="129,760 lines of Pure Blood"></a>
   <a href="#engine-packages"><img src="https://img.shields.io/badge/WESL%20Shaders-168-7c0719?style=flat-square" alt="168 WESL Shaders"></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-504%2F504%20Passing-2f855a?style=flat-square" alt="504/504 Tests Passing"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-506%2F506%20Passing-2f855a?style=flat-square" alt="506/506 Tests Passing"></a>
   <!-- BLOOD-STATS:END -->
   <a href="/workspace.blood"><img src="https://img.shields.io/badge/Pure%20Library-0%20Unsafe%20%C2%B7%200%20FFI%20%C2%B7%200%20Editor-2f855a?style=flat-square" alt="Pure Library Zero Unsafe Zero FFI Zero Editor"></a>
-  <a href="https://github.com/cinderflaer/rust2blood"><img src="https://img.shields.io/badge/Transpiler-rust2blood%200.1.1-4a5568?style=flat-square" alt="rust2blood 0.1.1"></a>
+  <a href="https://github.com/cinderflaer/rust2blood"><img src="https://img.shields.io/badge/Transpiler-rust2blood%200.1.2-4a5568?style=flat-square" alt="rust2blood 0.1.2"></a>
   <a href="/LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-3a7ca5?style=flat-square" alt="MIT / Apache-2.0 License"></a>
 </p>
 
@@ -28,13 +28,13 @@
 
 **Vogelleiche** is a code-first, data-driven game engine and ECS library written in **100% Pure Blood `v0.0.25`** — built so you write games directly in **Blood** instead of Rust, with zero UI editor bloat, zero FFI, zero `std.Unsafe`, zero `TODO` stubs, and zero Rust/Cargo files anywhere in the repository.
 
-> **Verified Workspace:** `63` engine library packages + `4` standalone runnable Blood examples (`516` `.blood` files · `126,990` lines of Pure Blood · `168` bundled `.wesl` shaders totaling `28,346` lines · `0` `.rs` files). Passes `blood test --all-reaching` (`504/504`), `blood check` (`ok`), `blood lint` (`0` findings), and compiles all `5` native `--release` ELF binaries cleanly.
+> **Verified Workspace:** `63` engine library packages + `5` standalone runnable Blood examples (`520` `.blood` files · `129,760` lines of Pure Blood · `168` bundled `.wesl` shaders totaling `28,346` lines · `0` `.rs` files). Passes `blood test --all-reaching` (`506/506`), `blood check` (`ok`), `blood lint` (`0` findings), and compiles all `6` native `--release` ELF binaries cleanly.
 
 <table width="100%">
   <tr>
     <td width="25%" valign="top">
       <strong>Write Games in Pure Blood</strong><br>
-      Top-level <code>vogelleiche</code> SDK with <code>Game</code>, <code>FrameRenderer</code> (2D/3D/UI z-buffer, 5×7 pixel font, 24-bit TrueColor <code>▀</code>, PNG/BMP/PPM export), and 4 runnable Blood examples.
+      Top-level <code>vogelleiche</code> SDK with <code>Game</code>, <code>FrameRenderer</code> (2D/3D/UI z-buffer, 5×7 pixel font, 24-bit TrueColor <code>▀</code>, PNG/BMP/PPM export), and 5 runnable Blood examples (incl. a 5,000+ FPS Retro FPS Boomer-Shooter).
     </td>
     <td width="25%" valign="top">
       <strong>Zero-Unsafe Typed ECS</strong><br>
@@ -96,13 +96,14 @@ Requires **Blood `v0.0.25`** and **Clang 16+**. Every command runs directly in t
 git clone https://github.com/cinderflaer/Vogelleiche.git
 cd Vogelleiche
 
-# Run all 504 unit & integration tests across all 67 workspace packages
+# Run all 506 unit & integration tests across all 68 workspace packages
 blood test --all-reaching
 
 # Type-check, ownership-check, and lint the entire Pure-Blood workspace
 blood check && blood lint
 
 # Build and run Pure-Blood game examples natively (with 24-bit TrueColor & PNG export)
+blood build --release blood_arena.main -o /tmp/blood_arena && /tmp/blood_arena --soak 600 --save-dir /tmp/arena_out
 blood build --release space_arcade.main -o /tmp/space_arcade && /tmp/space_arcade --ansi --save /tmp/space_arcade.png
 blood build --release pbr_3d_scene.main -o /tmp/pbr_3d_scene && /tmp/pbr_3d_scene --ansi --save /tmp/pbr_3d.png
 blood build --release hello_game.main -o /tmp/hello_game && /tmp/hello_game --ansi
@@ -112,13 +113,14 @@ blood build --release hello_game.main -o /tmp/hello_game && /tmp/hello_game --an
 
 ## Examples
 
-All **4** standalone Pure-Blood examples live under [`/examples`](/examples) and compile natively with `blood build --release`:
+All **5** standalone Pure-Blood examples live under [`/examples`](/examples) and compile natively with `blood build --release`:
 
 | Example | Entrypoint | Files | LOC | Tests | What It Demonstrates |
 | :--- | :--- | ---: | ---: | ---: | :--- |
 | [`hello_game`](/examples/hello_game/README.md) | `hello_game.main` | 3 | 170 | 1 | Minimal Pure-Blood game: `Game.new`, state transition, 2D sprite motion, pixel-font HUD, `--ansi` TrueColor & `--save` PNG/BMP/PPM |
 | [`space_arcade`](/examples/space_arcade/README.md) | `space_arcade.main` | 3 | 347 | 1 | 40-frame 2D arcade simulation: ship controls, lasers, alien wave, `Aabb2d` collisions, pixel-font HUD, WAV synth SFX, `--ansi` & `--save` PNG/BMP/PPM |
 | [`pbr_3d_scene`](/examples/pbr_3d_scene/README.md) | `pbr_3d_scene.main` | 3 | 306 | 1 | 3D PBR scene: procedural cuboid/sphere, `StandardMaterial`, clustered lighting, `RenderGraph` + Bloom/FXAA, Solari ReSTIR, GLB round-trip, `--ansi` & `--save` PNG/BMP/PPM |
+| [`blood_arena`](/examples/blood_arena/README.md) | `blood_arena.main` | 4 | 2,770 | 2 | **Retro First-Person Boomer-Shooter** (256×144 DDA raycaster, Bhop, Slam-Storage, Rocket-Jump, Wall-Kick, Grav-Flip, stereo WAV, RON save, live TCP VRP, 5,000+ FPS) |
 | [`ecs_remote_ron`](/examples/ecs_remote_ron/README.md) | `ecs_remote_ron.main` | 3 | 213 | 1 | Headless engine tooling: ECS `World`, `Reflect`/`Reflect2`, VRP JSON-RPC 2.0 mutations, pretty RON round-trip & deterministic `CiTestingRunner` |
 
 ---
@@ -202,8 +204,8 @@ All **63** Pure-Blood engine library packages on `main`:
 | **10 · Engine SDK & Tooling** | [`vogelleiche_internal`](/crates/vogelleiche_internal/README.md) | 4 | 983 | 4 | — | Umbrella engine integration: `DefaultPlugins` (46 plugins), `MinimalPlugins`, `EnginePreset` (`Headless`/`Minimal`/`Default2d`/`Default3d`/`Full`) & `EngineContext` |
 | **10 · Engine SDK & Tooling** | [`vogelleiche_dylib`](/crates/vogelleiche_dylib/README.md) | 3 | 323 | 2 | — | Dynamic-linking facade, `DylibAbiVersion`, compatibility verification & 40-subsystem export manifest |
 | **10 · Engine SDK & Tooling** | [`vogelleiche`](/crates/vogelleiche/README.md) | 8 | 1,986 | 9 | — | Top-level Blood Game Engine SDK: ergonomic `Game` facade, `FrameRenderer` (2D/3D/UI z-buffer, 5×7 pixel font, 24-bit ANSI TrueColor `▀`, PNG/BMP/PPM export) & E2E smoke |
-| **Examples** | **4 Standalone Blood Examples** | **12** | **1,036** | **4** | **—** | `hello_game`, `space_arcade`, `pbr_3d_scene`, `ecs_remote_ron` |
-| **Total** | **63 Library Packages + 4 Examples** | **516** | **126,990** | **504** | **168** | `blood test --all-reaching` (`504/504`) · `blood check` OK · `blood lint` (`0` findings) |
+| **Examples** | **5 Standalone Blood Examples** | **16** | **3,806** | **6** | `blood_arena`, `hello_game`, `space_arcade`, `pbr_3d_scene`, `ecs_remote_ron` |
+| **Total** | **63 Library Packages + 5 Examples** | **520** | **129,760** | **506** | **168** | `blood test --all-reaching` (`506/506`) · `blood check` OK · `blood lint` (`0` findings) |
 
 ---
 
@@ -215,6 +217,7 @@ Vogelleiche/
 ├── crates/
 │   └── vogelleiche*/            # 63 Pure-Blood engine library packages + 168 .wesl shaders
 ├── examples/
+│   ├── blood_arena/             # Retro FPS Boomer-Shooter (DDA raycaster, Bhop/Slam-Storage/Rocket-Jump/Wall-Kick/Grav-Flip)
 │   ├── hello_game/              # Minimal Blood game loop + 2D sprite & pixel-font HUD
 │   ├── space_arcade/            # 2D arcade game + AABB collision + WAV synth + TrueColor/PNG output
 │   ├── pbr_3d_scene/            # 3D PBR + clustered light + Solari ReSTIR + GLB + TrueColor/PNG output
