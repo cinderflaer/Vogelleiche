@@ -1,0 +1,229 @@
+namespace vogelleiche_ui_widgets
+
+/// Orientation of an oriented UI control (horizontal or vertical).
+@derive(Copy, Eq, Hash)
+pub enum ControlOrientation {
+    Horizontal
+    Vertical
+}
+
+/// Returns the default `ControlOrientation` (`Vertical`).
+pub fn ControlOrientation.default() -> ControlOrientation {
+    .Vertical
+}
+
+/// Orientation of a `Scrollbar`.
+@derive(Copy, Eq, Hash)
+pub enum ScrollbarOrientation {
+    Horizontal
+    Vertical
+}
+
+/// Returns the default `ScrollbarOrientation` (`Vertical`).
+pub fn ScrollbarOrientation.default() -> ScrollbarOrientation {
+    .Vertical
+}
+
+/// Converts a `ControlOrientation` into a `ScrollbarOrientation`.
+pub fn ScrollbarOrientation.from_control(orient: ControlOrientation) -> ScrollbarOrientation {
+    match orient {
+        .Horizontal => .Horizontal
+        .Vertical => .Vertical
+    }
+}
+
+/// Converts a `ScrollbarOrientation` into a `ControlOrientation`.
+pub fn ScrollbarOrientation.to_control(orient: ScrollbarOrientation) -> ControlOrientation {
+    match orient {
+        .Horizontal => .Horizontal
+        .Vertical => .Vertical
+    }
+}
+
+/// Headless scrollbar widget driving a target scrollable container's `ScrollPosition`.
+@derive(Copy, Eq)
+pub struct Scrollbar {
+    /// Scrollable target container entity.
+    pub target: vogelleiche_ecs.entity.Entity
+    /// Axis controlled by this scrollbar.
+    pub orientation: ScrollbarOrientation
+    /// Minimum thumb length in pixels along the scrollbar's main axis.
+    pub min_thumb_length: f32
+}
+
+/// Constructs a `Scrollbar` targeting `target`.
+pub fn Scrollbar.new(
+    target: vogelleiche_ecs.entity.Entity,
+    orientation: ScrollbarOrientation,
+    min_thumb_length: f32,
+) -> Scrollbar {
+    Scrollbar {
+        target
+        orientation
+        min_thumb_length
+    }
+}
+
+/// Constructs a `Scrollbar` from a `ControlOrientation`.
+pub fn Scrollbar.from_control(
+    target: vogelleiche_ecs.entity.Entity,
+    orientation: ControlOrientation,
+    min_thumb_length: f32,
+) -> Scrollbar {
+    Scrollbar {
+        target
+        orientation: ScrollbarOrientation.from_control(orientation)
+        min_thumb_length
+    }
+}
+
+/// Styling properties for the draggable thumb child of a `Scrollbar`.
+@derive(Copy, Eq)
+pub struct CoreScrollbarThumb {
+    pub border_radius: vogelleiche_ui.BorderRadius
+    pub border: vogelleiche_ui.UiRect
+}
+
+/// Returns a default `CoreScrollbarThumb` with zero border and zero border radius.
+pub fn CoreScrollbarThumb.default() -> CoreScrollbarThumb {
+    CoreScrollbarThumb {
+        border_radius: vogelleiche_ui.BORDER_RADIUS_ZERO
+        border: vogelleiche_ui.UI_RECT_ZERO
+    }
+}
+
+/// Constructs a `CoreScrollbarThumb`.
+pub fn CoreScrollbarThumb.new(
+    border_radius: vogelleiche_ui.BorderRadius,
+    border: vogelleiche_ui.UiRect,
+) -> CoreScrollbarThumb {
+    CoreScrollbarThumb { border_radius, border }
+}
+
+/// Computed thumb geometry along the scrollbar's main axis.
+@derive(Copy, Eq)
+pub struct ScrollbarThumbLayout {
+    /// Computed thumb length in pixels.
+    pub thumb_size: f32
+    /// Offset from the start of the track in pixels.
+    pub thumb_offset: f32
+    /// Whether scrolling is needed (`content_size > visible_size`).
+    pub scrollable: bool
+}
+
+priv fn clamp_scroll(value: f32, max_scroll: f32) -> f32 {
+    if max_scroll <= 0.0 || value < 0.0 {
+        0.0
+    } else if value > max_scroll {
+        max_scroll
+    } else {
+        value
+    }
+}
+
+/// Computes the scrollbar thumb length and offset along the track.
+pub fn Scrollbar.compute_thumb_layout(
+    bar: Scrollbar,
+    track_length: f32,
+    visible_size: f32,
+    content_size: f32,
+    scroll_offset: f32,
+) -> ScrollbarThumbLayout {
+    if track_length <= 0.0 || visible_size <= 0.0 || content_size <= visible_size {
+        return ScrollbarThumbLayout {
+            thumb_size: track_length
+            thumb_offset: 0.0
+            scrollable: false
+        }
+    }
+
+    let raw_thumb = track_length * (visible_size / content_size)
+    let min_len = if bar.min_thumb_length > track_length {
+        track_length
+    } else if bar.min_thumb_length < 0.0 {
+        0.0
+    } else {
+        bar.min_thumb_length
+    }
+    let thumb_size = if raw_thumb < min_len {
+        min_len
+    } else if raw_thumb > track_length {
+        track_length
+    } else {
+        raw_thumb
+    }
+
+    let max_scroll = content_size - visible_size
+    let clamped_scroll = clamp_scroll(scroll_offset, max_scroll)
+    let travel = track_length - thumb_size
+    let thumb_offset = if travel > 0.0 && max_scroll > 0.0 {
+        (clamped_scroll / max_scroll) * travel
+    } else {
+        0.0
+    }
+
+    ScrollbarThumbLayout {
+        thumb_size
+        thumb_offset
+        scrollable: true
+    }
+}
+
+/// Maps a pointer drag delta along the scrollbar track into a new clamped scroll offset.
+pub fn Scrollbar.drag_delta_to_scroll_offset(
+    bar: Scrollbar,
+    start_scroll: f32,
+    drag_delta: f32,
+    track_length: f32,
+    visible_size: f32,
+    content_size: f32,
+) -> f32 {
+    let max_scroll = content_size - visible_size
+    if max_scroll <= 0.0 || track_length <= 0.0 {
+        return 0.0
+    }
+    let layout = bar.compute_thumb_layout(track_length, visible_size, content_size, start_scroll)
+    let travel = track_length - layout.thumb_size
+    if travel <= 0.0 {
+        return clamp_scroll(start_scroll, max_scroll)
+    }
+    let scroll_delta = (drag_delta / travel) * max_scroll
+    clamp_scroll(start_scroll + scroll_delta, max_scroll)
+}
+
+/// Computes the new scroll offset after clicking the scrollbar track at `click_ratio` (`0.0..=1.0`),
+/// paging forward or backward by `visible_size`.
+pub fn Scrollbar.track_click_scroll_offset(
+    current_scroll: f32,
+    click_ratio: f32,
+    visible_size: f32,
+    content_size: f32,
+) -> f32 {
+    let max_scroll = content_size - visible_size
+    if max_scroll <= 0.0 {
+        return 0.0
+    }
+    let click_pos = click_ratio * content_size
+    let next = if click_pos > current_scroll {
+        current_scroll + visible_size
+    } else {
+        current_scroll - visible_size
+    }
+    clamp_scroll(next, max_scroll)
+}
+
+/// Writes `new_offset` into the axis of `scroll_pos` controlled by `bar.orientation`.
+pub fn Scrollbar.apply_to_scroll_position(
+    bar: Scrollbar,
+    mut scroll_pos: vogelleiche_ui.ScrollPosition,
+    new_offset: f32,
+) {
+    match bar.orientation {
+        .Horizontal => {
+            scroll_pos.offset.x = new_offset
+        }
+        .Vertical => {
+            scroll_pos.offset.y = new_offset
+        }
+    }
+}

@@ -1,0 +1,350 @@
+namespace vogelleiche_ui_render
+
+/// A contiguous draw batch of UI nodes sharing camera, pipeline type, texture handle, and clip rect.
+@derive(Eq)
+pub struct UiRenderBatch {
+    pub camera_entity: vogelleiche_ecs.entity.Entity
+    pub node_type: UiNodeType
+    pub image_handle: vogelleiche_asset.handle.Handle
+    pub clip: Option<vogelleiche_math.Rect>
+    pub range_start: u64
+    pub range_end: u64
+    pub vertex_start: u64
+    pub vertex_count: u64
+    pub index_start: u64
+    pub index_count: u64
+}
+
+/// Returns the number of extracted UI nodes merged into `batch`.
+pub fn UiRenderBatch.len(batch: UiRenderBatch) -> u64 {
+    if batch.range_end >= batch.range_start {
+        batch.range_end - batch.range_start
+    } else {
+        0
+    }
+}
+
+/// Returns `true` if `batch` contains zero nodes.
+pub fn UiRenderBatch.is_empty(batch: UiRenderBatch) -> bool {
+    batch.len() == 0
+}
+
+/// Collects extracted UI primitives, sorts them by camera and z-stack order, splits batches
+/// on clip-rect, texture-handle, or node-type transitions, and generates indexed quad geometry.
+pub struct UiBatcher {
+    pub nodes: Vec<ExtractedUiNode>
+    pub batches: Vec<UiRenderBatch>
+    pub vertices: Vec<UiVertex>
+    pub indices: Vec<u32>
+}
+
+/// Creates an empty `UiBatcher`.
+pub fn UiBatcher.new() -> UiBatcher {
+    UiBatcher {
+        nodes: []
+        batches: []
+        vertices: []
+        indices: []
+    }
+}
+
+/// Clears all extracted nodes, batches, vertices, and indices for the next frame.
+pub fn UiBatcher.clear(mut batcher: UiBatcher) {
+    batcher.nodes.clear()
+    batcher.batches.clear()
+    batcher.vertices.clear()
+    batcher.indices.clear()
+}
+
+/// Appends a pre-built `ExtractedUiNode` into `batcher`.
+pub fn UiBatcher.push_node(mut batcher: UiBatcher, move node: ExtractedUiNode) {
+    batcher.nodes.push(move node)
+}
+
+/// Extracts a solid/bordered/textured UI node from `ComputedNode` and `BackgroundColor`.
+pub fn UiBatcher.extract_node(
+    mut batcher: UiBatcher,
+    main_entity: vogelleiche_ecs.entity.Entity,
+    camera_entity: vogelleiche_ecs.entity.Entity,
+    computed: vogelleiche_ui.ComputedNode,
+    background: vogelleiche_ui.BackgroundColor,
+    image_handle: vogelleiche_asset.handle.Handle,
+    clip: Option<vogelleiche_math.Rect>,
+) {
+    let linear = background.color.to_linear()
+    if linear.alpha <= 0.0 {
+        return
+    }
+    let rect = computed.rect()
+    let stack = computed.stack_index.to_f32() + STACK_Z_BACKGROUND
+    batcher.nodes.push(ExtractedUiNode {
+        main_entity
+        camera_entity
+        stack_index: stack
+        rect
+        clip
+        image_handle
+        node_type: .Node
+        item: .Node {
+            color: linear
+            border_radius: computed.border_radius
+            border: computed.border
+            flip_x: false
+            flip_y: false
+        }
+    })
+}
+
+/// Extracts a laid-out `vogelleiche_text.TextLayoutInfo` block into `batcher`.
+pub fn UiBatcher.extract_text(
+    mut batcher: UiBatcher,
+    main_entity: vogelleiche_ecs.entity.Entity,
+    camera_entity: vogelleiche_ecs.entity.Entity,
+    stack_index: u32,
+    origin: vogelleiche_math.Vec2,
+    layout: vogelleiche_text.TextLayoutInfo,
+    color: vogelleiche_color.Color,
+    atlas_handle: vogelleiche_asset.handle.Handle,
+    clip: Option<vogelleiche_math.Rect>,
+) {
+    let glyph_count = layout.glyph_count()
+    if glyph_count == 0 {
+        return
+    }
+    let rect = vogelleiche_math.Rect.from_corners(origin, origin.add(layout.size))
+    batcher.nodes.push(ExtractedUiNode {
+        main_entity
+        camera_entity
+        stack_index: stack_index.to_f32() + STACK_Z_TEXT
+        rect
+        clip
+        image_handle: atlas_handle
+        node_type: .Glyphs
+        item: .Glyphs {
+            glyph_count
+            color: color.to_linear()
+            atlas_texture: atlas_handle
+        }
+    })
+}
+
+/// Extracts a `BoxShadowRenderNode` layer into `batcher`.
+pub fn UiBatcher.extract_box_shadow(
+    mut batcher: UiBatcher,
+    camera_entity: vogelleiche_ecs.entity.Entity,
+    move shadow: BoxShadowRenderNode,
+) {
+    let bounds = shadow.shadow_bounds()
+    let ent = shadow.entity
+    let stack = shadow.stack_index + STACK_Z_BOX_SHADOW
+    let clip = shadow.clip
+    let handle = vogelleiche_asset.handle.Handle.from_uuid(vogelleiche_asset.id.NIL_UUID)
+    batcher.nodes.push(ExtractedUiNode {
+        main_entity: ent
+        camera_entity
+        stack_index: stack
+        rect: bounds
+        clip
+        image_handle: handle
+        node_type: .BoxShadow
+        item: .BoxShadow(move shadow)
+    })
+}
+
+/// Extracts a `GradientRenderNode` layer into `batcher`.
+pub fn UiBatcher.extract_gradient(
+    mut batcher: UiBatcher,
+    camera_entity: vogelleiche_ecs.entity.Entity,
+    move grad: GradientRenderNode,
+) {
+    let z_off = if grad.is_border { STACK_Z_BORDER_GRADIENT } else { STACK_Z_GRADIENT }
+    let ent = grad.entity
+    let stack = grad.stack_index + z_off
+    let rect = grad.rect
+    let clip = grad.clip
+    let handle = vogelleiche_asset.handle.Handle.from_uuid(vogelleiche_asset.id.NIL_UUID)
+    batcher.nodes.push(ExtractedUiNode {
+        main_entity: ent
+        camera_entity
+        stack_index: stack
+        rect
+        clip
+        image_handle: handle
+        node_type: .Gradient
+        item: .Gradient(move grad)
+    })
+}
+
+priv fn emit_quad_for_node(
+    node: ExtractedUiNode,
+    mut vertices: Vec<UiVertex>,
+    mut indices: Vec<u32>,
+) {
+    let base_vertex = vertices.len().to_u32()
+    let c = node.primary_color()
+    let color_v4 = vogelleiche_math.Vec4.new(c.red, c.green, c.blue, c.alpha)
+    let r = node.rect
+    let z = node.stack_index
+
+    let radius_v4 = match node.item {
+        .Node { border_radius, .. } => vogelleiche_math.Vec4.new(
+            border_radius.top_left,
+            border_radius.top_right,
+            border_radius.bottom_right,
+            border_radius.bottom_left,
+        )
+        _ => vogelleiche_math.Vec4.zero()
+    }
+    let border_v4 = match node.item {
+        .Node { border, .. } => vogelleiche_math.Vec4.new(
+            border.left,
+            border.top,
+            border.right,
+            border.bottom,
+        )
+        _ => vogelleiche_math.Vec4.zero()
+    }
+    let flags: u32 = match node.node_type {
+        .Border => UI_SHADER_FLAG_BORDER | UI_SHADER_FLAG_ANTI_ALIAS
+        .Glyphs => UI_SHADER_FLAG_TEXTURED
+        .TextureSlice => UI_SHADER_FLAG_TEXTURED | UI_SHADER_FLAG_ANTI_ALIAS
+        _ => UI_SHADER_FLAG_ANTI_ALIAS
+    }
+
+    // Top-left, Top-right, Bottom-right, Bottom-left
+    vertices.push(UiVertex {
+        position: vogelleiche_math.Vec3.new(r.min.x, r.min.y, z)
+        uv: vogelleiche_math.Vec2.new(0.0, 0.0)
+        color: color_v4
+        flags
+        radius: radius_v4
+        border: border_v4
+    })
+    vertices.push(UiVertex {
+        position: vogelleiche_math.Vec3.new(r.max.x, r.min.y, z)
+        uv: vogelleiche_math.Vec2.new(1.0, 0.0)
+        color: color_v4
+        flags
+        radius: radius_v4
+        border: border_v4
+    })
+    vertices.push(UiVertex {
+        position: vogelleiche_math.Vec3.new(r.max.x, r.max.y, z)
+        uv: vogelleiche_math.Vec2.new(1.0, 1.0)
+        color: color_v4
+        flags
+        radius: radius_v4
+        border: border_v4
+    })
+    vertices.push(UiVertex {
+        position: vogelleiche_math.Vec3.new(r.min.x, r.max.y, z)
+        uv: vogelleiche_math.Vec2.new(0.0, 1.0)
+        color: color_v4
+        flags
+        radius: radius_v4
+        border: border_v4
+    })
+
+    indices.push(base_vertex)
+    indices.push(base_vertex + 1)
+    indices.push(base_vertex + 2)
+    indices.push(base_vertex)
+    indices.push(base_vertex + 2)
+    indices.push(base_vertex + 3)
+}
+
+/// Sorts extracted UI nodes by `(camera_entity, stack_index, main_entity)`,
+/// merges contiguous compatible nodes into `UiRenderBatch` ranges (splitting whenever
+/// camera, `node_type`, `image_handle`, or `clip` changes), and populates `vertices` & `indices`.
+pub fn UiBatcher.sort_and_batch(mut batcher: UiBatcher) {
+    batcher.batches.clear()
+    batcher.vertices.clear()
+    batcher.indices.clear()
+
+    if batcher.nodes.is_empty() {
+        return
+    }
+
+    batcher.nodes.sort_by { a, b =>
+        if a.camera_entity.bits < b.camera_entity.bits {
+            .Less
+        } else if a.camera_entity.bits > b.camera_entity.bits {
+            .Greater
+        } else if a.stack_index < b.stack_index {
+            .Less
+        } else if a.stack_index > b.stack_index {
+            .Greater
+        } else if a.main_entity.bits < b.main_entity.bits {
+            .Less
+        } else if a.main_entity.bits > b.main_entity.bits {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let n = batcher.nodes.len()
+    let cur_cam = batcher.nodes[0].camera_entity
+    let cur_type = batcher.nodes[0].node_type
+    let cur_img = batcher.nodes[0].image_handle
+    let cur_clip = batcher.nodes[0].clip
+    let cur_start: u64 = 0
+    let cur_v_start: u64 = 0
+    let cur_i_start: u64 = 0
+
+    for i in 0..n {
+        let same_batch = i == 0 || (
+            batcher.nodes[i].camera_entity == cur_cam
+                && batcher.nodes[i].node_type == cur_type
+                && batcher.nodes[i].image_handle == cur_img
+                && batcher.nodes[i].clip == cur_clip
+        )
+
+        if !same_batch {
+            batcher.batches.push(UiRenderBatch {
+                camera_entity: cur_cam
+                node_type: cur_type
+                image_handle: cur_img
+                clip: cur_clip
+                range_start: cur_start
+                range_end: i
+                vertex_start: cur_v_start
+                vertex_count: batcher.vertices.len() - cur_v_start
+                index_start: cur_i_start
+                index_count: batcher.indices.len() - cur_i_start
+            })
+            cur_cam = batcher.nodes[i].camera_entity
+            cur_type = batcher.nodes[i].node_type
+            cur_img = batcher.nodes[i].image_handle
+            cur_clip = batcher.nodes[i].clip
+            cur_start = i
+            cur_v_start = batcher.vertices.len()
+            cur_i_start = batcher.indices.len()
+        }
+
+        emit_quad_for_node(batcher.nodes[i], mut batcher.vertices, mut batcher.indices)
+    }
+
+    batcher.batches.push(UiRenderBatch {
+        camera_entity: cur_cam
+        node_type: cur_type
+        image_handle: cur_img
+        clip: cur_clip
+        range_start: cur_start
+        range_end: n
+        vertex_start: cur_v_start
+        vertex_count: batcher.vertices.len() - cur_v_start
+        index_start: cur_i_start
+        index_count: batcher.indices.len() - cur_i_start
+    })
+}
+
+/// Packs all generated `UiVertex` records into a contiguous little-endian GPU byte buffer.
+pub fn UiBatcher.pack_vertex_buffer(batcher: UiBatcher) -> Vec<u8> {
+    let total = batcher.vertices.len() * UI_VERTEX_SIZE
+    let buf = std.bytes.Bytes.with_capacity(total)
+    for v in batcher.vertices {
+        v.write_gpu_bytes(mut buf)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}

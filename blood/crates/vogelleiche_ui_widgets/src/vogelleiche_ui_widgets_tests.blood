@@ -1,0 +1,261 @@
+namespace vogelleiche_ui_widgets
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+test "button activation on click, press, keyboard, and disabled state" {
+    let ent = vogelleiche_ecs.entity.Entity.from_raw(10)
+    let btn = Button.new()
+    let pressed = Pressed.default()
+
+    // Release-activated button: pointer down sets pressed, pointer up inside activates
+    assert(btn.handle_pointer_down(ent, mut pressed, false).is_none())
+    assert(pressed.is_pressed())
+    let act = btn.handle_pointer_up(ent, mut pressed, false, .Inside)
+    assert(act == .Some(Activate.new(ent)))
+    assert(!pressed.is_pressed())
+
+    // Pointer up outside bounds does not activate
+    assert(btn.handle_pointer_down(ent, mut pressed, false).is_none())
+    assert(btn.handle_pointer_up(ent, mut pressed, false, .Outside).is_none())
+
+    // Press-activated button fires immediately on down
+    let press_btn = Button.on_press()
+    assert(press_btn.handle_pointer_down(ent, mut pressed, false) == .Some(Activate.new(ent)))
+    assert(press_btn.handle_pointer_up(ent, mut pressed, false, .Inside).is_none())
+
+    // Keyboard Enter and Space activate; Escape does not; disabled blocks all
+    assert(btn.activate_on_key(ent, .Enter, false) == .Some(Activate.new(ent)))
+    assert(btn.activate_on_key(ent, .Space, false) == .Some(Activate.new(ent)))
+    assert(btn.activate_on_key(ent, .Escape, false).is_none())
+    assert(btn.activate_on_click(ent, true).is_none())
+    assert(btn.activate_on_key(ent, .Enter, true).is_none())
+
+    let a11y = Button.accessibility_node(ent, "Submit", WidgetA11yState { disabled: false, focused: true })
+    assert(a11y.role == .Button)
+    assert(a11y.focused)
+    assert(!a11y.disabled)
+}
+
+test "checkbox toggle, keyboard handling, and self update" {
+    let ent = vogelleiche_ecs.entity.Entity.from_raw(20)
+    let checked = Checked.default()
+    assert(!checked.is_checked())
+
+    let change1 = Checkbox.toggle(ent, checked, false)
+    assert(change1 == .Some(ValueChange { source: ent, value: true, is_final: true }))
+    match change1 {
+        .Some(c) => Checkbox.apply_self_update(mut checked, c)
+        .None => assert(false)
+    }
+    assert(checked.is_checked())
+
+    // Keyboard Space toggles back to false
+    let change2 = Checkbox.handle_key(ent, checked, .Space, false)
+    assert(change2 == .Some(ValueChange { source: ent, value: false, is_final: true }))
+
+    // Disabled blocks toggle
+    assert(Checkbox.toggle(ent, checked, true).is_none())
+    assert(Checkbox.handle_key(ent, checked, .Enter, true).is_none())
+
+    let a11y = Checkbox.accessibility_node(ent, "Enable audio", checked, WidgetA11yState.default())
+    assert(a11y.role == .CheckBox)
+    assert(a11y.checked == .Some(true))
+}
+
+test "radio group mutual exclusion and arrow-key navigation skipping disabled" {
+    let grp_ent = vogelleiche_ecs.entity.Entity.from_raw(100)
+    let r0 = vogelleiche_ecs.entity.Entity.from_raw(101)
+    let r1 = vogelleiche_ecs.entity.Entity.from_raw(102)
+    let r2 = vogelleiche_ecs.entity.Entity.from_raw(103)
+
+    let group = RadioGroup.new()
+    assert(group.add_item(r0, false) == 0)
+    assert(group.add_item(r1, true) == 1)
+    assert(group.add_item(r2, false) == 2)
+    assert(group.len() == 3)
+
+    // Selecting disabled item fails
+    assert(group.select(grp_ent, r1).is_none())
+    // Selecting enabled item succeeds and enforces mutual exclusion
+    assert(group.select(grp_ent, r0) == .Some(ValueChange { source: grp_ent, value: r0, is_final: true }))
+    assert(group.is_selected(r0))
+    assert(!group.is_selected(r2))
+
+    // ArrowDown skips disabled r1 -> selects r2
+    assert(group.handle_key(grp_ent, .ArrowDown) == .Some(ValueChange { source: grp_ent, value: r2, is_final: true }))
+    assert(group.is_selected(r2))
+    assert(!group.is_selected(r0))
+
+    // ArrowDown wraps around to r0
+    assert(group.handle_key(grp_ent, .ArrowDown) == .Some(ValueChange { source: grp_ent, value: r0, is_final: true }))
+    assert(group.selected_index() == .Some(0))
+
+    // ArrowLeft wraps backwards to r2
+    assert(group.handle_key(grp_ent, .ArrowLeft) == .Some(ValueChange { source: grp_ent, value: r2, is_final: true }))
+    assert(group.selected_index() == .Some(2))
+}
+
+test "slider range clamping, precision rounding, snapping, track click, and drag" {
+    let ent = vogelleiche_ecs.entity.Entity.from_raw(30)
+    let range = SliderRange.new(0.0, 100.0)
+    assert(approx_eq(range.span(), 100.0, 0.001))
+    assert(approx_eq(range.clamp(-10.0), 0.0, 0.001))
+    assert(approx_eq(range.clamp(150.0), 100.0, 0.001))
+    assert(approx_eq(range.thumb_position(25.0), 0.25, 0.001))
+    assert(approx_eq(range.value_from_normalized(0.75), 75.0, 0.001))
+
+    // Precision rounding
+    let p2 = SliderPrecision.new(2)
+    assert(approx_eq(p2.round(3.14159), 3.14, 0.001))
+    let p_neg = SliderPrecision.new(-1)
+    assert(approx_eq(p_neg.round(47.0), 50.0, 0.001))
+
+    // Step snapping
+    let step = SliderStep.new(10.0)
+    assert(approx_eq(Slider.snap_to_step(34.0, range, step), 30.0, 0.001))
+    assert(approx_eq(Slider.snap_to_step(36.0, range, step), 40.0, 0.001))
+
+    // TrackClick.Snap & TrackClick.Step
+    let snap_slider = Slider.new(.Snap, .Horizontal)
+    let snapped = snap_slider.compute_track_click(
+        SliderValue.new(20.0),
+        range,
+        step,
+        .Some(SliderPrecision.new(0)),
+        0.63,
+    )
+    assert(approx_eq(snapped, 63.0, 0.001))
+
+    let step_slider = Slider.new(.Step, .Horizontal)
+    let stepped = step_slider.compute_track_click(
+        SliderValue.new(20.0),
+        range,
+        step,
+        .None,
+        0.8,
+    )
+    assert(approx_eq(stepped, 30.0, 0.001))
+
+    // Drag calculation accounts for thumb size: 220px track - 20px thumb = 200px travel
+    // Dragging +50px => +25% of 100 => +25.0 from origin 10.0 => 35.0
+    let dragged = Slider.compute_drag_value(
+        10.0,
+        50.0,
+        220.0,
+        20.0,
+        range,
+        .Some(SliderPrecision.new(1)),
+        false,
+    )
+    assert(approx_eq(dragged, 35.0, 0.01))
+
+    // Keyboard stepping
+    let kb = Slider.handle_key(ent, SliderValue.new(50.0), range, step, .ArrowRight, false)
+    assert(kb == .Some(ValueChange { source: ent, value: 60.0, is_final: true }))
+    assert(Slider.handle_key(ent, SliderValue.new(50.0), range, step, .Home, false) == .Some(ValueChange { source: ent, value: 0.0, is_final: true }))
+    assert(Slider.handle_key(ent, SliderValue.new(50.0), range, step, .End, false) == .Some(ValueChange { source: ent, value: 100.0, is_final: true }))
+}
+
+test "scrollbar thumb layout, min length clamping, and drag-to-scroll mapping" {
+    let target = vogelleiche_ecs.entity.Entity.from_raw(40)
+    let bar = Scrollbar.from_control(target, .Vertical, 20.0)
+    assert(bar.orientation == .Vertical)
+
+    // Viewport 200px, content 1000px, track 200px => thumb = 40px, max_scroll = 800, travel = 160
+    let layout_top = bar.compute_thumb_layout(200.0, 200.0, 1000.0, 0.0)
+    assert(layout_top.scrollable)
+    assert(approx_eq(layout_top.thumb_size, 40.0, 0.01))
+    assert(approx_eq(layout_top.thumb_offset, 0.0, 0.01))
+
+    let layout_mid = bar.compute_thumb_layout(200.0, 200.0, 1000.0, 400.0)
+    assert(approx_eq(layout_mid.thumb_offset, 80.0, 0.01))
+
+    // Huge content clamps thumb to min_thumb_length = 20.0
+    let layout_tiny = bar.compute_thumb_layout(200.0, 200.0, 50000.0, 0.0)
+    assert(approx_eq(layout_tiny.thumb_size, 20.0, 0.01))
+
+    // Dragging thumb by +80px out of 160px travel moves scroll by +400px
+    let new_scroll = bar.drag_delta_to_scroll_offset(0.0, 80.0, 200.0, 200.0, 1000.0)
+    assert(approx_eq(new_scroll, 400.0, 0.01))
+
+    // Apply to ScrollPosition
+    let scroll_pos = vogelleiche_ui.ScrollPosition.default()
+    bar.apply_to_scroll_position(mut scroll_pos, new_scroll)
+    assert(approx_eq(scroll_pos.offset.y, 400.0, 0.01))
+    assert(approx_eq(scroll_pos.offset.x, 0.0, 0.01))
+}
+
+test "menu popup open, arrow navigation, activation, and escape focus restore" {
+    let owner = vogelleiche_ecs.entity.Entity.from_raw(50)
+    let m0 = vogelleiche_ecs.entity.Entity.from_raw(51)
+    let m1 = vogelleiche_ecs.entity.Entity.from_raw(52)
+    let m2 = vogelleiche_ecs.entity.Entity.from_raw(53)
+
+    let popup = MenuPopup.new(.Column, .Some(owner))
+    popup.add_item(MenuItem.new(m0))
+    popup.add_item(MenuItem.disabled(m1))
+    popup.add_item(MenuItem.new(m2))
+
+    let focus = vogelleiche_input_focus.InputFocus.new()
+    popup.apply_action(.OpenFirst, mut focus)
+    assert(popup.is_open())
+    assert(focus.is_focused(m0))
+
+    // ArrowDown skips disabled m1 -> focuses m2
+    assert(popup.handle_key(.ArrowDown, mut focus).is_none())
+    assert(focus.is_focused(m2))
+
+    // Escape closes and restores focus to owner
+    assert(popup.handle_key(.Escape, mut focus).is_none())
+    assert(!popup.is_open())
+    assert(focus.is_focused(owner))
+
+    // Reopen at last item and activate via Enter
+    popup.apply_action(.OpenLast, mut focus)
+    assert(focus.is_focused(m2))
+    let activated = popup.handle_key(.Enter, mut focus)
+    assert(activated == .Some(Activate.new(m2)))
+    assert(!popup.is_open())
+}
+
+test "popover anchor positioning, viewport flip, and edge clamping" {
+    let viewport = vogelleiche_math.Vec2.new(800.0, 600.0)
+    let popover_size = vogelleiche_math.Vec2.new(120.0, 80.0)
+    let popover = Popover.new([PopoverPlacement.new(.Bottom, .Start, 8.0)], 10.0)
+
+    // Plenty of space below: stays Bottom/Start
+    let anchor_top = vogelleiche_math.Rect.new(100.0, 100.0, 180.0, 130.0)
+    let res1 = popover.compute_position(anchor_top, popover_size, viewport)
+    assert(!res1.flipped)
+    assert(!res1.clamped)
+    assert(res1.placement.side == .Bottom)
+    assert(approx_eq(res1.position.x, 100.0, 0.01))
+    assert(approx_eq(res1.position.y, 138.0, 0.01))
+
+    // Near bottom edge: flips to Top (550 - 8 - 80 = 462)
+    let anchor_bottom = vogelleiche_math.Rect.new(100.0, 550.0, 180.0, 580.0)
+    let res2 = popover.compute_position(anchor_bottom, popover_size, viewport)
+    assert(res2.flipped)
+    assert(!res2.clamped)
+    assert(res2.placement.side == .Top)
+    assert(approx_eq(res2.position.y, 462.0, 0.01))
+
+    // Near right edge with tight space: clamps x to 800 - 10 - 120 = 670
+    let anchor_corner = vogelleiche_math.Rect.new(750.0, 550.0, 790.0, 580.0)
+    let res3 = popover.compute_position(anchor_corner, popover_size, viewport)
+    assert(res3.clamped)
+    assert(approx_eq(res3.position.x, 670.0, 0.01))
+}
+
+test "ui widgets plugins register cleanly into app" {
+    let app = vogelleiche_app.App.new()
+    let plugins = UiWidgetsPlugins.default()
+    assert(plugins.plugin_entries().len() == 7)
+    plugins.register(mut app) catch { _ => assert(false) }
+    assert(app.is_plugin_added(BUTTON_PLUGIN_NAME))
+    assert(app.is_plugin_added(SLIDER_PLUGIN_NAME))
+    assert(app.is_plugin_added(POPOVER_PLUGIN_NAME))
+}

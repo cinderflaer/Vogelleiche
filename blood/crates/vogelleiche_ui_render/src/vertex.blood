@@ -1,0 +1,135 @@
+namespace vogelleiche_ui_render
+
+/// Packed GPU byte size of one `UiVertex` (72 bytes).
+pub const UI_VERTEX_SIZE: u64 = 72
+
+/// Shader flag bit indicating textured sampling in `ui.wesl`.
+pub const UI_SHADER_FLAG_TEXTURED: u32 = 1 << 0
+/// Shader flag bit indicating border-only rendering.
+pub const UI_SHADER_FLAG_BORDER: u32 = 1 << 1
+/// Shader flag bit indicating anti-aliased SDF edge rendering.
+pub const UI_SHADER_FLAG_ANTI_ALIAS: u32 = 1 << 2
+
+/// Per-vertex GPU payload emitted by `UiBatcher` for `ui.wesl`.
+@derive(Eq)
+pub struct UiVertex {
+    pub position: vogelleiche_math.Vec3
+    pub uv: vogelleiche_math.Vec2
+    pub color: vogelleiche_math.Vec4
+    pub flags: u32
+    pub radius: vogelleiche_math.Vec4
+    pub border: vogelleiche_math.Vec4
+}
+
+priv fn push_vec2(mut buf: std.bytes.Bytes, v: vogelleiche_math.Vec2) {
+    buf.push_u32_le(v.x.to_bits())
+    buf.push_u32_le(v.y.to_bits())
+}
+
+priv fn push_vec3(mut buf: std.bytes.Bytes, v: vogelleiche_math.Vec3) {
+    buf.push_u32_le(v.x.to_bits())
+    buf.push_u32_le(v.y.to_bits())
+    buf.push_u32_le(v.z.to_bits())
+}
+
+priv fn push_vec4(mut buf: std.bytes.Bytes, v: vogelleiche_math.Vec4) {
+    buf.push_u32_le(v.x.to_bits())
+    buf.push_u32_le(v.y.to_bits())
+    buf.push_u32_le(v.z.to_bits())
+    buf.push_u32_le(v.w.to_bits())
+}
+
+/// Appends `v` as 72 little-endian bytes into `buf`.
+pub fn UiVertex.write_gpu_bytes(v: UiVertex, mut buf: std.bytes.Bytes) {
+    push_vec3(mut buf, v.position)
+    push_vec2(mut buf, v.uv)
+    push_vec4(mut buf, v.color)
+    buf.push_u32_le(v.flags)
+    push_vec4(mut buf, v.radius)
+    push_vec4(mut buf, v.border)
+}
+
+/// Packs `v` into a 72-byte little-endian `Vec<u8>`.
+pub fn UiVertex.to_gpu_bytes(v: UiVertex) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(UI_VERTEX_SIZE)
+    v.write_gpu_bytes(mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Packed GPU byte size of `UiViewUniform` (80 bytes: `Mat4` + `Vec2` + `f32` + `u32`).
+pub const UI_VIEW_UNIFORM_SIZE: u64 = 80
+
+/// Per-camera view uniform uploaded to UI render passes.
+@derive(Eq)
+pub struct UiViewUniform {
+    pub clip_from_world: vogelleiche_math.Mat4
+    pub viewport_size: vogelleiche_math.Vec2
+    pub scale_factor: f32
+    pub anti_alias: u32
+}
+
+/// Builds an orthographic `UiViewUniform` mapping `[0, width] x [0, height]` to NDC `[-1, 1]`.
+pub fn UiViewUniform.from_viewport(
+    viewport: vogelleiche_camera.Viewport,
+    scale_factor: f32,
+    anti_alias: UiAntiAlias,
+) -> UiViewUniform {
+    let w = if viewport.physical_size.x > 0 { viewport.physical_size.x.to_f32() } else { 1.0 }
+    let h = if viewport.physical_size.y > 0 { viewport.physical_size.y.to_f32() } else { 1.0 }
+    let ortho = vogelleiche_math.Mat4.orthographic_rh(0.0, w, h, 0.0, -1000.0, 1000.0)
+    let aa_flag: u32 = match anti_alias {
+        .On => 1
+        .Off => 0
+    }
+    UiViewUniform {
+        clip_from_world: ortho
+        viewport_size: vogelleiche_math.Vec2.new(w, h)
+        scale_factor
+        anti_alias: aa_flag
+    }
+}
+
+/// Packs `u` into 80 little-endian bytes for GPU uniform buffer upload.
+pub fn UiViewUniform.to_gpu_bytes(u: UiViewUniform) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(UI_VIEW_UNIFORM_SIZE)
+    push_vec4(mut buf, u.clip_from_world.x_axis)
+    push_vec4(mut buf, u.clip_from_world.y_axis)
+    push_vec4(mut buf, u.clip_from_world.z_axis)
+    push_vec4(mut buf, u.clip_from_world.w_axis)
+    push_vec2(mut buf, u.viewport_size)
+    buf.push_u32_le(u.scale_factor.to_bits())
+    buf.push_u32_le(u.anti_alias)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Specialization key for UI render pipelines.
+@derive(Copy, Eq, Hash)
+pub struct UiPipelineKey {
+    pub anti_alias: UiAntiAlias
+    pub hdr: bool
+    pub msaa_samples: u32
+}
+
+/// Returns the default `UiPipelineKey` (`UiAntiAlias.On`, `hdr: false`, `msaa_samples: 1`).
+pub fn UiPipelineKey.default() -> UiPipelineKey {
+    UiPipelineKey {
+        anti_alias: .On
+        hdr: false
+        msaa_samples: 1
+    }
+}
+
+/// Converts `key` into compile-time `vogelleiche_shader.ShaderDefVal` preprocessor definitions.
+pub fn UiPipelineKey.to_shader_defs(key: UiPipelineKey) -> Vec<vogelleiche_shader.ShaderDefVal> {
+    let defs: Vec<vogelleiche_shader.ShaderDefVal> = []
+    if key.anti_alias == .On {
+        defs.push(.Bool("ANTI_ALIAS", true))
+    }
+    if key.hdr {
+        defs.push(.Bool("HDR_OUTPUT", true))
+    }
+    if key.msaa_samples > 1 {
+        defs.push(.UInt("MSAA_SAMPLES", key.msaa_samples))
+    }
+    defs
+}

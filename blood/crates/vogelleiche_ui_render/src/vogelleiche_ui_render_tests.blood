@@ -1,0 +1,193 @@
+namespace vogelleiche_ui_render
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= eps } else { d <= eps }
+}
+
+test "ui batcher z-stack sorting, texture merging, and clip-rect splitting" {
+    let cam = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let tex_a = vogelleiche_asset.handle.Handle.from_uuid(vogelleiche_asset.id.Uuid128.new(0, 10))
+    let tex_b = vogelleiche_asset.handle.Handle.from_uuid(vogelleiche_asset.id.Uuid128.new(0, 20))
+    let clip_1: Option<vogelleiche_math.Rect> = .Some(vogelleiche_math.Rect.new(0.0, 0.0, 400.0, 300.0))
+
+    let batcher = UiBatcher.new()
+
+    // Push out-of-order z-stack indices
+    let n3 = vogelleiche_ui.ComputedNode.default()
+    n3.stack_index = 3
+    n3.size = vogelleiche_math.Vec2.new(100.0, 50.0)
+    batcher.extract_node(
+        vogelleiche_ecs.entity.Entity.from_raw(13),
+        cam,
+        n3,
+        vogelleiche_ui.BackgroundColor.new(vogelleiche_color.Color.srgba(0.2, 0.3, 0.4, 1.0)),
+        tex_a,
+        clip_1,
+    )
+
+    let n1 = vogelleiche_ui.ComputedNode.default()
+    n1.stack_index = 1
+    n1.size = vogelleiche_math.Vec2.new(200.0, 100.0)
+    batcher.extract_node(
+        vogelleiche_ecs.entity.Entity.from_raw(11),
+        cam,
+        n1,
+        vogelleiche_ui.BackgroundColor.new(vogelleiche_color.Color.srgba(1.0, 0.0, 0.0, 1.0)),
+        tex_a,
+        .None,
+    )
+
+    let n2 = vogelleiche_ui.ComputedNode.default()
+    n2.stack_index = 2
+    n2.size = vogelleiche_math.Vec2.new(150.0, 80.0)
+    batcher.extract_node(
+        vogelleiche_ecs.entity.Entity.from_raw(12),
+        cam,
+        n2,
+        vogelleiche_ui.BackgroundColor.new(vogelleiche_color.Color.srgba(0.0, 1.0, 0.0, 1.0)),
+        tex_a,
+        .None,
+    )
+
+    let n4 = vogelleiche_ui.ComputedNode.default()
+    n4.stack_index = 4
+    n4.size = vogelleiche_math.Vec2.new(80.0, 40.0)
+    batcher.extract_node(
+        vogelleiche_ecs.entity.Entity.from_raw(14),
+        cam,
+        n4,
+        vogelleiche_ui.BackgroundColor.new(vogelleiche_color.Color.srgba(0.0, 0.0, 1.0, 1.0)),
+        tex_b,
+        clip_1,
+    )
+
+    batcher.sort_and_batch()
+
+    // Expect 3 batches:
+    // Batch 0: n1 + n2 (same tex_a, clip .None)
+    // Batch 1: n3 (same tex_a, different clip clip_1 -> split!)
+    // Batch 2: n4 (different tex_b, clip_1 -> split!)
+    assert(batcher.batches.len() == 3)
+    assert(batcher.batches[0].len() == 2)
+    assert(batcher.batches[0].vertex_count == 8)
+    assert(batcher.batches[0].index_count == 12)
+    assert(batcher.batches[1].len() == 1)
+    assert(batcher.batches[1].clip == clip_1)
+    assert(batcher.batches[2].len() == 1)
+    assert(batcher.batches[2].image_handle == tex_b)
+
+    // Verify z-stack order
+    assert(batcher.nodes[0].stack_index < batcher.nodes[1].stack_index)
+    assert(batcher.nodes[1].stack_index < batcher.nodes[2].stack_index)
+    assert(batcher.nodes[2].stack_index < batcher.nodes[3].stack_index)
+
+    // Vertex buffer byte size: 4 nodes * 4 vertices * 72 bytes = 1152 bytes
+    let bytes = batcher.pack_vertex_buffer()
+    assert(bytes.len() == 4 * 4 * UI_VERTEX_SIZE)
+}
+
+test "ui vertex and view uniform GPU byte packing and pipeline shader defs" {
+    let vp = vogelleiche_camera.Viewport {
+        physical_position: vogelleiche_math.UVec2.zero()
+        physical_size: vogelleiche_math.UVec2.new(1280, 720)
+        depth_min: 0.0
+        depth_max: 1.0
+    }
+    let view_uniform = UiViewUniform.from_viewport(vp, 2.0, .On)
+    assert(approx_eq(view_uniform.viewport_size.x, 1280.0, 0.01))
+    assert(approx_eq(view_uniform.viewport_size.y, 720.0, 0.01))
+    assert(view_uniform.anti_alias == 1)
+    assert(view_uniform.to_gpu_bytes().len() == UI_VIEW_UNIFORM_SIZE)
+
+    let v = UiVertex {
+        position: vogelleiche_math.Vec3.new(10.0, 20.0, 0.0)
+        uv: vogelleiche_math.Vec2.new(0.5, 0.5)
+        color: vogelleiche_math.Vec4.new(1.0, 1.0, 1.0, 1.0)
+        flags: UI_SHADER_FLAG_ANTI_ALIAS
+        radius: vogelleiche_math.Vec4.zero()
+        border: vogelleiche_math.Vec4.zero()
+    }
+    assert(v.to_gpu_bytes().len() == UI_VERTEX_SIZE)
+
+    let key = UiPipelineKey { anti_alias: .On, hdr: true, msaa_samples: 4 }
+    let defs = key.to_shader_defs()
+    assert(defs.len() == 3)
+}
+
+test "box shadow bounds, gradient line length, and 9-slice rects" {
+    let ent = vogelleiche_ecs.entity.Entity.from_raw(70)
+    let cam = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let shadow = BoxShadowRenderNode {
+        entity: ent
+        stack_index: 5.0
+        color: vogelleiche_color.LinearRgba.new(0.0, 0.0, 0.0, 0.5)
+        rect: vogelleiche_math.Rect.new(100.0, 100.0, 200.0, 150.0)
+        offset: vogelleiche_math.Vec2.new(4.0, 6.0)
+        spread_radius: 2.0
+        blur_radius: 5.0
+        border_radius: vogelleiche_ui.RESOLVED_BORDER_RADIUS_ZERO
+        samples: 4
+        clip: .None
+    }
+    // pad = 2 + 5 * 2 = 12; min = (104-12, 106-12) = (92, 94); max = (204+12, 156+12) = (216, 168)
+    let b = shadow.shadow_bounds()
+    assert(approx_eq(b.min.x, 92.0, 0.01))
+    assert(approx_eq(b.min.y, 94.0, 0.01))
+    assert(approx_eq(b.max.x, 216.0, 0.01))
+    assert(approx_eq(b.max.y, 168.0, 0.01))
+
+    // Gradient line length at angle = 0 (vertical) equals box height
+    let len_v = GradientRenderNode.gradient_line_length(0.0, vogelleiche_math.Vec2.new(200.0, 100.0))
+    assert(approx_eq(len_v, 100.0, 0.01))
+
+    // 9-slice rect generation produces 9 rects covering the node bounds
+    let slice = UiTextureSlice.new(
+        vogelleiche_asset.handle.Handle.from_uuid(vogelleiche_asset.id.NIL_UUID),
+        vogelleiche_ui.ResolvedUiRect { left: 10.0, right: 10.0, top: 10.0, bottom: 10.0 },
+    )
+    let rects = slice.compute_nine_slice_rects(vogelleiche_math.Rect.new(0.0, 0.0, 100.0, 60.0))
+    assert(rects.len() == 9)
+    // Center slice (index 4) is [10..90] x [10..50]
+    assert(approx_eq(rects[4].min.x, 10.0, 0.01))
+    assert(approx_eq(rects[4].max.x, 90.0, 0.01))
+    assert(approx_eq(rects[4].min.y, 10.0, 0.01))
+    assert(approx_eq(rects[4].max.y, 50.0, 0.01))
+
+    // Extract shadow & gradient into UiBatcher and verify z-ordering (shadow behind gradient)
+    let shadow_rect = shadow.rect
+    let batcher = UiBatcher.new()
+    batcher.extract_box_shadow(cam, move shadow)
+    let grad = GradientRenderNode {
+        entity: ent
+        stack_index: 5.0
+        rect: shadow_rect
+        angle: 0.0
+        color_space: .Oklaba
+        stops: []
+        border_radius: vogelleiche_ui.RESOLVED_BORDER_RADIUS_ZERO
+        is_border: false
+        clip: .None
+    }
+    batcher.extract_gradient(cam, move grad)
+    batcher.sort_and_batch()
+    assert(batcher.batches.len() == 2)
+    assert(batcher.nodes[0].node_type == .BoxShadow)
+    assert(batcher.nodes[1].node_type == .Gradient)
+}
+
+test "ui debug options, render plugin registration, and 7-shader manifest" {
+    let dbg = UiDebugOptions.default()
+    assert(!dbg.enabled)
+    dbg.toggle()
+    assert(dbg.enabled)
+
+    let app = vogelleiche_app.App.new()
+    let plugin = UiRenderPlugin.default()
+    plugin.register(mut app) catch { _ => assert(false) }
+    assert(app.is_plugin_added(UI_RENDER_PLUGIN_NAME))
+
+    let shaders = ui_render_shader_paths()
+    assert(shaders.len() == UI_RENDER_SHADER_COUNT)
+    assert(UI_RENDER_SHADER_COUNT == 7)
+}
