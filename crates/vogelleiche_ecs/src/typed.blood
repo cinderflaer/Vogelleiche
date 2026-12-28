@@ -1,0 +1,839 @@
+namespace vogelleiche_ecs.typed
+
+priv const SPARSE_EMPTY: u64 = std.u64.MAX
+
+/// High-level typed sparse-set component store keyed by `Entity`.
+///
+/// Tracks per-entity generational validity and `ComponentTicks` (`added`/`changed`),
+/// supports O(1) `insert`, `get`, `get_view`, `get_mut`, `remove`, and `contains`,
+/// dense swap-remove storage for cache-friendly iteration, and stale-generation cleanup.
+pub struct TypedStore<T> {
+    priv sparse: Vec<u64>
+    priv dense_entities: Vec<vogelleiche_ecs.entity.Entity>
+    priv dense_values: Vec<T>
+    priv dense_ticks: Vec<vogelleiche_ecs.change_detection.ComponentTicks>
+}
+
+/// Creates an empty `TypedStore<T>`.
+pub fn TypedStore.new<T>() -> TypedStore<T> {
+    TypedStore {
+        sparse: []
+        dense_entities: []
+        dense_values: []
+        dense_ticks: []
+    }
+}
+
+/// Creates an empty `TypedStore<T>` with preallocated dense capacity.
+pub fn TypedStore.with_capacity<T>(cap: u64) -> TypedStore<T> {
+    TypedStore {
+        sparse: []
+        dense_entities: Vec.with_capacity(cap)
+        dense_values: Vec.with_capacity(cap)
+        dense_ticks: Vec.with_capacity(cap)
+    }
+}
+
+priv fn ensure_sparse_slot<T>(mut store: TypedStore<T>, slot: u64) {
+    let need = slot + 1
+    if store.sparse.len() < need {
+        store.sparse.reserve(need - store.sparse.len())
+        while store.sparse.len() < need {
+            store.sparse.push(SPARSE_EMPTY)
+        }
+    }
+}
+
+priv fn dense_index_of<T>(store: TypedStore<T>, entity: vogelleiche_ecs.entity.Entity) -> Option<u64> {
+    if entity.is_placeholder() {
+        return .None
+    }
+    let slot = entity.index().to_u64()
+    if slot >= store.sparse.len() {
+        return .None
+    }
+    let dense_idx = store.sparse[slot]
+    if dense_idx == SPARSE_EMPTY {
+        return .None
+    }
+    if store.dense_entities[dense_idx] != entity {
+        return .None
+    }
+    .Some(dense_idx)
+}
+
+/// Returns the number of stored component entries (before any deferred stale-entity cleanup).
+pub fn TypedStore.len<T>(store: TypedStore<T>) -> u64 {
+    store.dense_entities.len()
+}
+
+/// Returns `true` if this store contains no entries.
+pub fn TypedStore.is_empty<T>(store: TypedStore<T>) -> bool {
+    store.dense_entities.is_empty()
+}
+
+/// Returns `true` if `entity` (matching exact generation) currently has a component in this store.
+pub fn TypedStore.contains<T>(store: TypedStore<T>, entity: vogelleiche_ecs.entity.Entity) -> bool {
+    dense_index_of(store, entity).is_some()
+}
+
+/// Inserts or updates a component value for `entity` at `tick`.
+///
+/// - If `entity` already has a value with the same generation, overwrites it in place,
+///   updates `changed` to `tick` (preserving `added`), and returns `.Some(previous)`.
+/// - If the slot holds a stale generation, replaces the entry cleanly with fresh ticks
+///   and returns `.None`.
+/// - If `entity` is `PLACEHOLDER`, does nothing and returns `.None`.
+pub fn TypedStore.insert<T: std.Storable>(
+    mut store: TypedStore<T>,
+    entity: vogelleiche_ecs.entity.Entity,
+    move value: T,
+    tick: vogelleiche_ecs.change_detection.Tick,
+) -> Option<T> {
+    if entity.is_placeholder() {
+        return .None
+    }
+    let slot = entity.index().to_u64()
+    ensure_sparse_slot(mut store, slot)
+    let existing = store.sparse[slot]
+    if existing != SPARSE_EMPTY {
+        if store.dense_entities[existing] == entity {
+            let prev = std.mem.replace(mut store.dense_values[existing], move value)
+            store.dense_ticks[existing].set_changed(tick)
+            return .Some(move prev)
+        }
+        store.dense_entities[existing] = entity
+        let _ = std.mem.replace(mut store.dense_values[existing], move value)
+        store.dense_ticks[existing] = vogelleiche_ecs.change_detection.ComponentTicks.new(tick)
+        return .None
+    }
+    let dense_idx = store.dense_entities.len()
+    store.sparse[slot] = dense_idx
+    store.dense_entities.push(entity)
+    store.dense_values.push(move value)
+    store.dense_ticks.push(vogelleiche_ecs.change_detection.ComponentTicks.new(tick))
+    .None
+}
+
+/// Inserts a component for `entity` using `world.change_tick()`, returning `.None` without
+/// inserting if `entity` is not alive in `world`.
+pub fn TypedStore.insert_for<T: std.Storable>(
+    mut store: TypedStore<T>,
+    world: vogelleiche_ecs.world.World,
+    entity: vogelleiche_ecs.entity.Entity,
+    move value: T,
+) -> Option<T> {
+    if !world.contains_entity(entity) {
+        return .None
+    }
+    store.insert(entity, move value, world.change_tick())
+}
+
+/// Returns a cloned copy of `entity`'s component if present with matching generation.
+pub fn TypedStore.get<T: std.Clone>(
+    store: TypedStore<T>,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Option<T> {
+    match dense_index_of(store, entity) {
+        .Some(d) => .Some(store.dense_values[d].clone())
+        .None => .None
+    }
+}
+
+/// Returns a cloned copy of `entity`'s component only if `entity` is alive in `world`.
+pub fn TypedStore.get_live<T: std.Clone>(
+    store: TypedStore<T>,
+    world: vogelleiche_ecs.world.World,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Option<T> {
+    if !world.contains_entity(entity) {
+        return .None
+    }
+    store.get(entity)
+}
+
+/// Returns a zero-copy read-only view of `entity`'s component if present with matching generation.
+pub fn TypedStore.get_view<T>(
+    store: TypedStore<T>,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Option<view T> {
+    match dense_index_of(store, entity) {
+        .Some(d) => store.dense_values.get_view(d)
+        .None => .None
+    }
+}
+
+/// Mutates `entity`'s component in place via `f` and updates its `changed` tick to `tick`.
+///
+/// Returns `true` if `entity` was found and mutated, or `false` if missing/stale.
+pub fn TypedStore.get_mut<T>(
+    mut store: TypedStore<T>,
+    entity: vogelleiche_ecs.entity.Entity,
+    tick: vogelleiche_ecs.change_detection.Tick,
+    f: (mut T) -> () fails E,
+) -> bool fails E {
+    match dense_index_of(store, entity) {
+        .Some(d) => {
+            f(mut store.dense_values[d])?
+            store.dense_ticks[d].set_changed(tick)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Returns the `ComponentTicks` for `entity` if present with matching generation.
+pub fn TypedStore.get_ticks<T>(
+    store: TypedStore<T>,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Option<vogelleiche_ecs.change_detection.ComponentTicks> {
+    match dense_index_of(store, entity) {
+        .Some(d) => .Some(store.dense_ticks[d])
+        .None => .None
+    }
+}
+
+/// Returns `true` if `entity`'s component was added since `since` relative to `current`.
+pub fn TypedStore.is_added_since<T>(
+    store: TypedStore<T>,
+    entity: vogelleiche_ecs.entity.Entity,
+    since: vogelleiche_ecs.change_detection.Tick,
+    current: vogelleiche_ecs.change_detection.Tick,
+) -> bool {
+    match dense_index_of(store, entity) {
+        .Some(d) => store.dense_ticks[d].is_added(since, current)
+        .None => false
+    }
+}
+
+/// Returns `true` if `entity`'s component changed since `since` relative to `current`.
+pub fn TypedStore.is_changed_since<T>(
+    store: TypedStore<T>,
+    entity: vogelleiche_ecs.entity.Entity,
+    since: vogelleiche_ecs.change_detection.Tick,
+    current: vogelleiche_ecs.change_detection.Tick,
+) -> bool {
+    match dense_index_of(store, entity) {
+        .Some(d) => store.dense_ticks[d].is_changed(since, current)
+        .None => false
+    }
+}
+
+priv fn swap_remove_dense_at<T: std.Storable>(mut store: TypedStore<T>, dense_idx: u64) -> Option<T> {
+    let last = store.dense_entities.len() - 1
+    let removed_ent = store.dense_entities[dense_idx]
+    let removed_slot = removed_ent.index().to_u64()
+    if removed_slot < store.sparse.len() && store.sparse[removed_slot] == dense_idx {
+        store.sparse[removed_slot] = SPARSE_EMPTY
+    }
+    if dense_idx == last {
+        let _ = store.dense_entities.pop() catch { NotFound => vogelleiche_ecs.entity.PLACEHOLDER }
+        let _ = store.dense_ticks.pop() catch {
+            NotFound => vogelleiche_ecs.change_detection.ComponentTicks.new(
+                vogelleiche_ecs.change_detection.Tick.new(0),
+            )
+        }
+        return (try store.dense_values.pop()).ok()
+    }
+    let moved_ent = match (try store.dense_entities.pop()).ok() {
+        .Some(e) => e
+        .None => return .None
+    }
+    let moved_ticks = match (try store.dense_ticks.pop()).ok() {
+        .Some(t) => t
+        .None => return .None
+    }
+    let moved_val = match (try store.dense_values.pop()).ok() {
+        .Some(v) => v
+        .None => return .None
+    }
+    store.dense_entities[dense_idx] = moved_ent
+    store.dense_ticks[dense_idx] = moved_ticks
+    let removed_val = std.mem.replace(mut store.dense_values[dense_idx], move moved_val)
+    let moved_slot = moved_ent.index().to_u64()
+    if moved_slot < store.sparse.len() {
+        store.sparse[moved_slot] = dense_idx
+    }
+    .Some(move removed_val)
+}
+
+/// Removes `entity`'s component in O(1) via swap-remove, returning the removed value if present.
+pub fn TypedStore.remove<T: std.Storable>(
+    mut store: TypedStore<T>,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Option<T> {
+    match dense_index_of(store, entity) {
+        .Some(d) => swap_remove_dense_at(mut store, d)
+        .None => .None
+    }
+}
+
+/// Returns a copy of all `Entity` keys currently stored in dense iteration order.
+pub fn TypedStore.entities<T>(store: TypedStore<T>) -> Vec<vogelleiche_ecs.entity.Entity> {
+    store.dense_entities.clone()
+}
+
+/// Returns a read-only slice of all `Entity` keys in dense iteration order.
+pub fn TypedStore.entities_view<T>(store: TypedStore<T>) -> [vogelleiche_ecs.entity.Entity] {
+    store.dense_entities.view_of()
+}
+
+/// Removes all entries whose `Entity` is no longer alive (or has a stale generation) in `world`.
+///
+/// Returns the number of stale entries removed.
+pub fn TypedStore.clear_stale_generations<T: std.Storable>(
+    mut store: TypedStore<T>,
+    world: vogelleiche_ecs.world.World,
+) -> u64 {
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < store.dense_entities.len() {
+        let ent = store.dense_entities[i]
+        if !world.contains_entity(ent) {
+            let _ = swap_remove_dense_at(mut store, i)
+            removed += 1
+        } else {
+            i += 1
+        }
+    }
+    removed
+}
+
+/// Clamps all stored change ticks relative to `check.get()` to prevent 32-bit wrap overflow.
+pub fn TypedStore.check_change_ticks<T>(
+    mut store: TypedStore<T>,
+    check: vogelleiche_ecs.change_detection.CheckChangeTicks,
+) {
+    let cur = check.get()
+    for i in 0..store.dense_ticks.len() {
+        store.dense_ticks[i].check_ticks(cur)
+    }
+}
+
+/// Clears all entries from this store.
+pub fn TypedStore.clear<T>(mut store: TypedStore<T>) {
+    store.sparse.clear()
+    store.dense_entities.clear()
+    store.dense_values.clear()
+    store.dense_ticks.clear()
+}
+
+/// Typed world singleton wrapper with change-detection `Tick` tracking.
+@derive(Copy)
+pub struct TypedResource<T> {
+    priv value: T
+    priv ticks: vogelleiche_ecs.change_detection.ComponentTicks
+}
+
+/// Creates a new `TypedResource<T>` initialized at `tick`.
+pub fn TypedResource.new<T>(
+    move value: T,
+    tick: vogelleiche_ecs.change_detection.Tick,
+) -> TypedResource<T> {
+    TypedResource {
+        value: move value
+        ticks: vogelleiche_ecs.change_detection.ComponentTicks.new(tick)
+    }
+}
+
+/// Returns a cloned copy of the resource value.
+pub fn TypedResource.get<T: std.Clone>(res: TypedResource<T>) -> T {
+    res.value.clone()
+}
+
+/// Overwrites the resource value and marks it changed at `tick`.
+pub fn TypedResource.set<T>(
+    mut res: TypedResource<T>,
+    move value: T,
+    tick: vogelleiche_ecs.change_detection.Tick,
+) {
+    res.value = move value
+    res.ticks.set_changed(tick)
+}
+
+/// Overwrites the resource value, marks it changed at `tick`, and returns the previous value.
+pub fn TypedResource.replace<T: std.Storable>(
+    mut res: TypedResource<T>,
+    move value: T,
+    tick: vogelleiche_ecs.change_detection.Tick,
+) -> T {
+    let prev = std.mem.replace(mut res.value, move value)
+    res.ticks.set_changed(tick)
+    prev
+}
+
+/// Mutates the resource value in place via `f` and marks it changed at `tick`.
+pub fn TypedResource.modify<T>(
+    mut res: TypedResource<T>,
+    tick: vogelleiche_ecs.change_detection.Tick,
+    f: (mut T) -> () fails E,
+) fails E {
+    f(mut res.value)?
+    res.ticks.set_changed(tick)
+}
+
+/// Returns `true` if this resource was changed since `since` relative to `current`.
+pub fn TypedResource.is_changed_since<T>(
+    res: TypedResource<T>,
+    since: vogelleiche_ecs.change_detection.Tick,
+    current: vogelleiche_ecs.change_detection.Tick,
+) -> bool {
+    res.ticks.is_changed(since, current)
+}
+
+/// Returns `true` if this resource was added since `since` relative to `current`.
+pub fn TypedResource.is_added_since<T>(
+    res: TypedResource<T>,
+    since: vogelleiche_ecs.change_detection.Tick,
+    current: vogelleiche_ecs.change_detection.Tick,
+) -> bool {
+    res.ticks.is_added(since, current)
+}
+
+/// Returns the last `Tick` at which this resource was modified.
+pub fn TypedResource.last_changed<T>(res: TypedResource<T>) -> vogelleiche_ecs.change_detection.Tick {
+    res.ticks.changed
+}
+
+/// Returns the `Tick` at which this resource was created.
+pub fn TypedResource.added_tick<T>(res: TypedResource<T>) -> vogelleiche_ecs.change_detection.Tick {
+    res.ticks.added
+}
+
+/// Query result item for a single-component typed query.
+@derive(Copy)
+pub struct QueryItem1<A> {
+    pub entity: vogelleiche_ecs.entity.Entity
+    pub a: A
+}
+
+/// Query result item for a two-component typed query.
+@derive(Copy)
+pub struct QueryItem2<A, B> {
+    pub entity: vogelleiche_ecs.entity.Entity
+    pub a: A
+    pub b: B
+}
+
+/// Query result item for a three-component typed query.
+@derive(Copy)
+pub struct QueryItem3<A, B, C> {
+    pub entity: vogelleiche_ecs.entity.Entity
+    pub a: A
+    pub b: B
+    pub c: C
+}
+
+/// Namespace-style facade grouping typed query operations over `TypedStore<T>`.
+@derive(Copy, Eq)
+pub struct TypedQuery {}
+
+/// Collects all live entities in `world` that have component `A`.
+pub fn query1<A: std.Clone>(
+    world: vogelleiche_ecs.world.World,
+    a: TypedStore<A>,
+) -> Vec<QueryItem1<A>> {
+    let out: Vec<QueryItem1<A>> = []
+    for i in 0..a.dense_entities.len() {
+        let ent = a.dense_entities[i]
+        if world.contains_entity(ent) {
+            out.push(QueryItem1 {
+                entity: ent
+                a: a.dense_values[i].clone()
+            })
+        }
+    }
+    out
+}
+
+/// Collects all live entities in `world` that have both `A` and `B`.
+pub fn query2<A: std.Clone, B: std.Clone>(
+    world: vogelleiche_ecs.world.World,
+    a: TypedStore<A>,
+    b: TypedStore<B>,
+) -> Vec<QueryItem2<A, B>> {
+    let out: Vec<QueryItem2<A, B>> = []
+    if a.dense_entities.len() <= b.dense_entities.len() {
+        for i in 0..a.dense_entities.len() {
+            let ent = a.dense_entities[i]
+            if world.contains_entity(ent) {
+                if dense_index_of(b, ent) is .Some(db) {
+                    out.push(QueryItem2 {
+                        entity: ent
+                        a: a.dense_values[i].clone()
+                        b: b.dense_values[db].clone()
+                    })
+                }
+            }
+        }
+    } else {
+        for i in 0..b.dense_entities.len() {
+            let ent = b.dense_entities[i]
+            if world.contains_entity(ent) {
+                if dense_index_of(a, ent) is .Some(da) {
+                    out.push(QueryItem2 {
+                        entity: ent
+                        a: a.dense_values[da].clone()
+                        b: b.dense_values[i].clone()
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collects all live entities in `world` that have `A`, `B`, and `C`.
+pub fn query3<A: std.Clone, B: std.Clone, C: std.Clone>(
+    world: vogelleiche_ecs.world.World,
+    a: TypedStore<A>,
+    b: TypedStore<B>,
+    c: TypedStore<C>,
+) -> Vec<QueryItem3<A, B, C>> {
+    let out: Vec<QueryItem3<A, B, C>> = []
+    let na = a.dense_entities.len()
+    let nb = b.dense_entities.len()
+    let nc = c.dense_entities.len()
+    if na <= nb && na <= nc {
+        for i in 0..na {
+            let ent = a.dense_entities[i]
+            if world.contains_entity(ent) {
+                if dense_index_of(b, ent) is .Some(db) {
+                    if dense_index_of(c, ent) is .Some(dc) {
+                        out.push(QueryItem3 {
+                            entity: ent
+                            a: a.dense_values[i].clone()
+                            b: b.dense_values[db].clone()
+                            c: c.dense_values[dc].clone()
+                        })
+                    }
+                }
+            }
+        }
+    } else if nb <= nc {
+        for i in 0..nb {
+            let ent = b.dense_entities[i]
+            if world.contains_entity(ent) {
+                if dense_index_of(a, ent) is .Some(da) {
+                    if dense_index_of(c, ent) is .Some(dc) {
+                        out.push(QueryItem3 {
+                            entity: ent
+                            a: a.dense_values[da].clone()
+                            b: b.dense_values[i].clone()
+                            c: c.dense_values[dc].clone()
+                        })
+                    }
+                }
+            }
+        }
+    } else {
+        for i in 0..nc {
+            let ent = c.dense_entities[i]
+            if world.contains_entity(ent) {
+                if dense_index_of(a, ent) is .Some(da) {
+                    if dense_index_of(b, ent) is .Some(db) {
+                        out.push(QueryItem3 {
+                            entity: ent
+                            a: a.dense_values[da].clone()
+                            b: b.dense_values[db].clone()
+                            c: c.dense_values[i].clone()
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collects all live entities in `world` that have `A` and `B` and do NOT have `W`.
+pub fn query2_without<A: std.Clone, B: std.Clone, W>(
+    world: vogelleiche_ecs.world.World,
+    a: TypedStore<A>,
+    b: TypedStore<B>,
+    without_store: TypedStore<W>,
+) -> Vec<QueryItem2<A, B>> {
+    let out: Vec<QueryItem2<A, B>> = []
+    if a.dense_entities.len() <= b.dense_entities.len() {
+        for i in 0..a.dense_entities.len() {
+            let ent = a.dense_entities[i]
+            if world.contains_entity(ent) && !without_store.contains(ent) {
+                if dense_index_of(b, ent) is .Some(db) {
+                    out.push(QueryItem2 {
+                        entity: ent
+                        a: a.dense_values[i].clone()
+                        b: b.dense_values[db].clone()
+                    })
+                }
+            }
+        }
+    } else {
+        for i in 0..b.dense_entities.len() {
+            let ent = b.dense_entities[i]
+            if world.contains_entity(ent) && !without_store.contains(ent) {
+                if dense_index_of(a, ent) is .Some(da) {
+                    out.push(QueryItem2 {
+                        entity: ent
+                        a: a.dense_values[da].clone()
+                        b: b.dense_values[i].clone()
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collects all live entities in `world` whose component `A` changed strictly after `since`.
+pub fn query1_changed<A: std.Clone>(
+    world: vogelleiche_ecs.world.World,
+    a: TypedStore<A>,
+    since: vogelleiche_ecs.change_detection.Tick,
+) -> Vec<QueryItem1<A>> {
+    let cur = world.change_tick()
+    let out: Vec<QueryItem1<A>> = []
+    for i in 0..a.dense_entities.len() {
+        let ent = a.dense_entities[i]
+        if world.contains_entity(ent) && a.dense_ticks[i].is_changed(since, cur) {
+            out.push(QueryItem1 {
+                entity: ent
+                a: a.dense_values[i].clone()
+            })
+        }
+    }
+    out
+}
+
+/// Iterates over all live entities in `world` that have `A`, borrowing `A` without cloning.
+pub fn for_each1<A>(
+    world: vogelleiche_ecs.world.World,
+    a: TypedStore<A>,
+    f: (vogelleiche_ecs.entity.Entity, A) -> () fails E,
+) fails E {
+    for i in 0..a.dense_entities.len() {
+        let ent = a.dense_entities[i]
+        if world.contains_entity(ent) {
+            f(ent, a.dense_values[i])?
+        }
+    }
+}
+
+/// Iterates over all live entities in `world` that have `A` and `B`, borrowing both without cloning.
+pub fn for_each2<A, B>(
+    world: vogelleiche_ecs.world.World,
+    a: TypedStore<A>,
+    b: TypedStore<B>,
+    f: (vogelleiche_ecs.entity.Entity, A, B) -> () fails E,
+) fails E {
+    if a.dense_entities.len() <= b.dense_entities.len() {
+        for i in 0..a.dense_entities.len() {
+            let ent = a.dense_entities[i]
+            if world.contains_entity(ent) {
+                if dense_index_of(b, ent) is .Some(db) {
+                    f(ent, a.dense_values[i], b.dense_values[db])?
+                }
+            }
+        }
+    } else {
+        for i in 0..b.dense_entities.len() {
+            let ent = b.dense_entities[i]
+            if world.contains_entity(ent) {
+                if dense_index_of(a, ent) is .Some(da) {
+                    f(ent, a.dense_values[da], b.dense_values[i])?
+                }
+            }
+        }
+    }
+}
+
+/// Mutates component `A` in place for every live entity in `world` that also has `B`,
+/// marking each updated `A` entry as changed at `world.change_tick()`.
+pub fn update_each2<A, B>(
+    world: vogelleiche_ecs.world.World,
+    mut a: TypedStore<A>,
+    b: TypedStore<B>,
+    f: (vogelleiche_ecs.entity.Entity, mut A, B) -> () fails E,
+) fails E {
+    let tick = world.change_tick()
+    for i in 0..a.dense_entities.len() {
+        let ent = a.dense_entities[i]
+        if world.contains_entity(ent) {
+            if dense_index_of(b, ent) is .Some(db) {
+                f(ent, mut a.dense_values[i], b.dense_values[db])?
+                a.dense_ticks[i].set_changed(tick)
+            }
+        }
+    }
+}
+
+/// Associated-function alias for `query1`.
+pub fn TypedQuery.query1<A: std.Clone>(
+    world: vogelleiche_ecs.world.World,
+    a: TypedStore<A>,
+) -> Vec<QueryItem1<A>> {
+    query1(world, a)
+}
+
+/// Associated-function alias for `query2`.
+pub fn TypedQuery.query2<A: std.Clone, B: std.Clone>(
+    world: vogelleiche_ecs.world.World,
+    a: TypedStore<A>,
+    b: TypedStore<B>,
+) -> Vec<QueryItem2<A, B>> {
+    query2(world, a, b)
+}
+
+/// Associated-function alias for `query3`.
+pub fn TypedQuery.query3<A: std.Clone, B: std.Clone, C: std.Clone>(
+    world: vogelleiche_ecs.world.World,
+    a: TypedStore<A>,
+    b: TypedStore<B>,
+    c: TypedStore<C>,
+) -> Vec<QueryItem3<A, B, C>> {
+    query3(world, a, b, c)
+}
+
+/// Associated-function alias for `query2_without`.
+pub fn TypedQuery.query2_without<A: std.Clone, B: std.Clone, W>(
+    world: vogelleiche_ecs.world.World,
+    a: TypedStore<A>,
+    b: TypedStore<B>,
+    without_store: TypedStore<W>,
+) -> Vec<QueryItem2<A, B>> {
+    query2_without(world, a, b, without_store)
+}
+
+/// Associated-function alias for `query1_changed`.
+pub fn TypedQuery.query1_changed<A: std.Clone>(
+    world: vogelleiche_ecs.world.World,
+    a: TypedStore<A>,
+    since: vogelleiche_ecs.change_detection.Tick,
+) -> Vec<QueryItem1<A>> {
+    query1_changed(world, a, since)
+}
+
+/// Associated-function alias for `for_each1`.
+pub fn TypedQuery.for_each1<A>(
+    world: vogelleiche_ecs.world.World,
+    a: TypedStore<A>,
+    f: (vogelleiche_ecs.entity.Entity, A) -> () fails E,
+) fails E {
+    for_each1(world, a, f)?
+}
+
+/// Associated-function alias for `for_each2`.
+pub fn TypedQuery.for_each2<A, B>(
+    world: vogelleiche_ecs.world.World,
+    a: TypedStore<A>,
+    b: TypedStore<B>,
+    f: (vogelleiche_ecs.entity.Entity, A, B) -> () fails E,
+) fails E {
+    for_each2(world, a, b, f)?
+}
+
+/// Associated-function alias for `update_each2`.
+pub fn TypedQuery.update_each2<A, B>(
+    world: vogelleiche_ecs.world.World,
+    mut a: TypedStore<A>,
+    b: TypedStore<B>,
+    f: (vogelleiche_ecs.entity.Entity, mut A, B) -> () fails E,
+) fails E {
+    update_each2(world, mut a, b, f)?
+}
+
+/// Ergonomic ECS facade bundling `World`, `ObserverRegistry`, `ComponentHookRegistry`,
+/// and a deferred `TriggerQueue`.
+pub struct TypedWorld {
+    pub world: vogelleiche_ecs.world.World
+    pub observers: vogelleiche_ecs.observer.ObserverRegistry
+    pub hooks: vogelleiche_ecs.hooks.ComponentHookRegistry
+    pub trigger_queue: vogelleiche_ecs.observer.TriggerQueue
+}
+
+/// Creates a new `TypedWorld` with default `WorldId(0)`.
+pub fn TypedWorld.new() -> TypedWorld {
+    TypedWorld {
+        world: vogelleiche_ecs.world.World.new()
+        observers: vogelleiche_ecs.observer.ObserverRegistry.new()
+        hooks: vogelleiche_ecs.hooks.ComponentHookRegistry.new()
+        trigger_queue: vogelleiche_ecs.observer.TriggerQueue.new()
+    }
+}
+
+/// Creates a new `TypedWorld` with an explicit `WorldId`.
+pub fn TypedWorld.with_id(id: vogelleiche_ecs.world.WorldId) -> TypedWorld {
+    TypedWorld {
+        world: vogelleiche_ecs.world.World.with_id(id)
+        observers: vogelleiche_ecs.observer.ObserverRegistry.new()
+        hooks: vogelleiche_ecs.hooks.ComponentHookRegistry.new()
+        trigger_queue: vogelleiche_ecs.observer.TriggerQueue.new()
+    }
+}
+
+/// Spawns a new empty entity in the underlying `World`.
+pub fn TypedWorld.spawn(mut tw: TypedWorld) -> vogelleiche_ecs.entity.Entity {
+    tw.world.spawn_empty()
+}
+
+/// Despawns `entity`, firing `OnDespawn` observers and registered component lifecycle hooks
+/// while the entity is still readable, then removing it from `world`.
+///
+/// Returns `true` if the entity was alive and despawned, or `false` if already dead/invalid.
+pub fn TypedWorld.despawn(mut tw: TypedWorld, entity: vogelleiche_ecs.entity.Entity) -> bool {
+    if !tw.world.contains_entity(entity) {
+        return false
+    }
+    let _ = vogelleiche_ecs.observer.trigger_with_hierarchy(
+        mut tw.observers,
+        mut tw.world,
+        vogelleiche_ecs.observer.TriggerEvent.new(.OnDespawn).with_entity(entity),
+    )
+    vogelleiche_ecs.hooks.despawn_with_hooks(mut tw.world, tw.hooks, entity)
+}
+
+/// Returns `true` if `entity` is currently alive in the underlying `World`.
+pub fn TypedWorld.is_alive(tw: TypedWorld, entity: vogelleiche_ecs.entity.Entity) -> bool {
+    tw.world.contains_entity(entity)
+}
+
+/// Returns the number of alive entities in the underlying `World`.
+pub fn TypedWorld.entity_count(tw: TypedWorld) -> u64 {
+    tw.world.entity_count()
+}
+
+/// Returns the current change tick of the underlying `World`.
+pub fn TypedWorld.change_tick(tw: TypedWorld) -> vogelleiche_ecs.change_detection.Tick {
+    tw.world.change_tick()
+}
+
+/// Returns the previous change tick of the underlying `World`.
+pub fn TypedWorld.last_change_tick(tw: TypedWorld) -> vogelleiche_ecs.change_detection.Tick {
+    tw.world.last_change_tick()
+}
+
+/// Advances the world's change tick by 1 and returns the new tick.
+pub fn TypedWorld.advance_tick(mut tw: TypedWorld) -> vogelleiche_ecs.change_detection.Tick {
+    tw.world.increment_change_tick()
+}
+
+/// Immediately dispatches `event` through `observers` (with hierarchy bubbling if `event.propagate`
+/// is `true`), returning the number of observer invocations fired.
+pub fn TypedWorld.trigger(
+    mut tw: TypedWorld,
+    move event: vogelleiche_ecs.observer.TriggerEvent,
+) -> u64 {
+    vogelleiche_ecs.observer.trigger_with_hierarchy(mut tw.observers, mut tw.world, move event)
+}
+
+/// Enqueues `event` into the deferred `trigger_queue` for later FIFO dispatch via `flush_triggers`.
+pub fn TypedWorld.queue_trigger(
+    mut tw: TypedWorld,
+    move event: vogelleiche_ecs.observer.TriggerEvent,
+) {
+    tw.trigger_queue.push(move event)
+}
+
+/// Flushes all queued trigger events in FIFO order, returning the total observer invocations fired.
+pub fn TypedWorld.flush_triggers(mut tw: TypedWorld) -> u64 {
+    tw.trigger_queue.flush(mut tw.observers, mut tw.world)
+}

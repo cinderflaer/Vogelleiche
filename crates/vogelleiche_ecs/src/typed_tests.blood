@@ -1,0 +1,429 @@
+namespace vogelleiche_ecs.typed
+
+@derive(Copy, Eq)
+priv struct Position {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy, Eq)
+priv struct Velocity {
+    pub vx: f64
+    pub vy: f64
+}
+
+@derive(Copy, Eq)
+priv struct Health {
+    pub hp: i64
+}
+
+@derive(Copy, Eq)
+priv struct FrozenTag {}
+
+priv const TYPED_LOG_CAPACITY: u64 = 32
+
+priv fn register_typed_log(mut w: vogelleiche_ecs.world.World) {
+    let cid = w.register_resource(
+        vogelleiche_ecs.component.ComponentDescriptor.new_resource("TypedTestLog", TYPED_LOG_CAPACITY, 1),
+    )
+    let init: Vec<u8> = Vec.filled(TYPED_LOG_CAPACITY, 0)
+    let res = try w.insert_resource(cid, init.view_of())
+    assert(res.is_ok())
+}
+
+priv fn push_typed_log(mut w: vogelleiche_ecs.world.World, code: u8) {
+    let tid = vogelleiche_platform.collections.TypeId.of_name("TypedTestLog")
+    let cid = match w.components.resource_id(tid) {
+        .Some(id) => id
+        .None => return
+    }
+    let bytes = match w.get_resource(cid) {
+        .Some(b) => b
+        .None => return
+    }
+    let count = bytes[0].to_u64()
+    if count + 1 < TYPED_LOG_CAPACITY {
+        bytes[count + 1] = code
+        bytes[0] = (count + 1).to_u8()
+    }
+    let res = try w.insert_resource(cid, bytes.view_of())
+    assert(res.is_ok())
+}
+
+priv fn read_typed_log(w: vogelleiche_ecs.world.World) -> Vec<u8> {
+    let tid = vogelleiche_platform.collections.TypeId.of_name("TypedTestLog")
+    let cid = match w.components.resource_id(tid) {
+        .Some(id) => id
+        .None => return []
+    }
+    let bytes = match w.get_resource(cid) {
+        .Some(b) => b
+        .None => return []
+    }
+    let count = bytes[0].to_u64()
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(bytes[i + 1])
+    }
+    out
+}
+
+priv fn on_custom_ping(mut ctx: vogelleiche_ecs.observer.TriggerContext, mut w: vogelleiche_ecs.world.World) {
+    if ctx.event.payload_str == "wave" {
+        push_typed_log(mut w, 77)
+    } else {
+        push_typed_log(mut w, 11)
+    }
+}
+
+priv fn on_despawn_record(mut ctx: vogelleiche_ecs.observer.TriggerContext, mut w: vogelleiche_ecs.world.World) {
+    let _ = ctx
+    push_typed_log(mut w, 99)
+}
+
+test "typed store crud swap-remove and generational safety" {
+    let w = vogelleiche_ecs.world.World.new()
+    let positions: TypedStore<Position> = TypedStore.new()
+
+    let e0 = w.spawn_empty()
+    let e1 = w.spawn_empty()
+    let e2 = w.spawn_empty()
+
+    let t1 = w.change_tick()
+    assert(positions.insert(e0, Position { x: 1.0, y: 2.0 }, t1).is_none())
+    assert(positions.insert(e1, Position { x: 3.0, y: 4.0 }, t1).is_none())
+    assert(positions.insert(e2, Position { x: 5.0, y: 6.0 }, t1).is_none())
+    assert(positions.len() == 3)
+    assert(positions.contains(e0))
+    assert(positions.contains(e1))
+    assert(positions.contains(e2))
+    assert(positions.get(e1) == .Some(Position { x: 3.0, y: 4.0 }))
+
+    // Overwrite preserves `added` tick and updates `changed` tick.
+    let t2 = w.increment_change_tick()
+    let prev = positions.insert(e1, Position { x: 30.0, y: 40.0 }, t2)
+    assert(prev == .Some(Position { x: 3.0, y: 4.0 }))
+    assert(positions.get(e1) == .Some(Position { x: 30.0, y: 40.0 }))
+    assert(!positions.is_added_since(e1, t1, t2))
+    assert(positions.is_changed_since(e1, t1, t2))
+
+    // In-place get_mut updates value and changed tick.
+    let t3 = w.increment_change_tick()
+    let mutated = positions.get_mut(e2, t3) { mut p =>
+        p.x += 10.0
+    }
+    assert(mutated)
+    assert(positions.get(e2) == .Some(Position { x: 15.0, y: 6.0 }))
+    assert(positions.is_changed_since(e2, t2, t3))
+
+    // Swap-remove middle element `e0` preserves `e1` and `e2`.
+    assert(positions.remove(e0) == .Some(Position { x: 1.0, y: 2.0 }))
+    assert(!positions.contains(e0))
+    assert(positions.len() == 2)
+    assert(positions.get(e1) == .Some(Position { x: 30.0, y: 40.0 }))
+    assert(positions.get(e2) == .Some(Position { x: 15.0, y: 6.0 }))
+
+    // Despawn `e1` and recycle its slot into `e1_recycled` (same index, bumped generation).
+    assert(w.despawn(e1))
+    assert(positions.get_live(w, e1).is_none())
+    let e1_recycled = w.spawn_empty()
+    assert(e1_recycled.index() == e1.index())
+    assert(e1_recycled.generation() != e1.generation())
+
+    // Stale entry for `e1` must NOT match `e1_recycled`.
+    assert(!positions.contains(e1_recycled))
+    assert(positions.get(e1_recycled).is_none())
+
+    // Inserting for `e1_recycled` replaces the stale slot cleanly and invalidates `e1`.
+    assert(positions.insert_for(w, e1_recycled, Position { x: 100.0, y: 200.0 }).is_none())
+    assert(positions.get(e1).is_none())
+    assert(positions.get(e1_recycled) == .Some(Position { x: 100.0, y: 200.0 }))
+
+    // Despawn `e2` and verify `clear_stale_generations` purges it while keeping `e1_recycled`.
+    assert(w.despawn(e2))
+    let pruned = positions.clear_stale_generations(w)
+    assert(pruned == 1)
+    assert(positions.len() == 1)
+    assert(positions.entities() == [e1_recycled])
+}
+
+test "typed resource change detection ticks" {
+    let w = vogelleiche_ecs.world.World.new()
+    let t1 = w.change_tick()
+    let dt: TypedResource<f64> = TypedResource.new(0.016, t1)
+
+    assert(dt.get() == 0.016)
+    assert(dt.last_changed() == t1)
+    assert(dt.is_changed_since(vogelleiche_ecs.change_detection.Tick.new(0), t1))
+    assert(!dt.is_changed_since(t1, t1))
+
+    let t2 = w.increment_change_tick()
+    assert(!dt.is_changed_since(t1, t2))
+
+    dt.set(0.032, t2)
+    assert(dt.get() == 0.032)
+    assert(dt.last_changed() == t2)
+    assert(dt.is_changed_since(t1, t2))
+    assert(!dt.is_added_since(t1, t2))
+
+    let t3 = w.increment_change_tick()
+    dt.modify(t3) { mut v =>
+        v = v * 2.0
+    }
+    assert(dt.get() == 0.064)
+    assert(dt.last_changed() == t3)
+    assert(dt.is_changed_since(t2, t3))
+}
+
+test "typed queries query1 query2 query3 without and changed" {
+    let w = vogelleiche_ecs.world.World.new()
+    let pos: TypedStore<Position> = TypedStore.new()
+    let vel: TypedStore<Velocity> = TypedStore.new()
+    let hp: TypedStore<Health> = TypedStore.new()
+    let frozen: TypedStore<FrozenTag> = TypedStore.new()
+
+    let e0 = w.spawn_empty()
+    let e1 = w.spawn_empty()
+    let e2 = w.spawn_empty()
+    let e3 = w.spawn_empty()
+
+    let t1 = w.change_tick()
+    let _ = pos.insert(e0, Position { x: 1.0, y: 0.0 }, t1)
+    let _ = vel.insert(e0, Velocity { vx: 2.0, vy: 0.0 }, t1)
+    let _ = hp.insert(e0, Health { hp: 100 }, t1)
+
+    let _ = pos.insert(e1, Position { x: 5.0, y: 0.0 }, t1)
+    let _ = vel.insert(e1, Velocity { vx: 3.0, vy: 0.0 }, t1)
+    let _ = frozen.insert(e1, FrozenTag {}, t1)
+
+    let _ = pos.insert(e2, Position { x: 9.0, y: 0.0 }, t1)
+    let _ = hp.insert(e2, Health { hp: 50 }, t1)
+
+    let _ = pos.insert(e3, Position { x: 99.0, y: 0.0 }, t1)
+    let _ = vel.insert(e3, Velocity { vx: 99.0, vy: 0.0 }, t1)
+    let _ = hp.insert(e3, Health { hp: 99 }, t1)
+    // Despawn e3 without clearing stores: queries must skip dead entities automatically.
+    assert(w.despawn(e3))
+
+    let q1 = TypedQuery.query1(w, pos)
+    assert(q1.len() == 3)
+
+    let q2 = TypedQuery.query2(w, pos, vel)
+    assert(q2.len() == 2)
+
+    let q3 = TypedQuery.query3(w, pos, vel, hp)
+    assert(q3.len() == 1)
+    assert(q3[0].entity == e0)
+    assert(q3[0].c == Health { hp: 100 })
+
+    // query2_without filters out frozen entity `e1`.
+    let active_movers = TypedQuery.query2_without(w, pos, vel, frozen)
+    assert(active_movers.len() == 1)
+    assert(active_movers[0].entity == e0)
+
+    // Advance tick and mutate only `e2`'s position -> query1_changed returns only `e2`.
+    let t2 = w.increment_change_tick()
+    let _ = pos.get_mut(e2, t2) { mut p =>
+        p.y = 42.0
+    }
+    let changed = TypedQuery.query1_changed(w, pos, t1)
+    assert(changed.len() == 1)
+    assert(changed[0].entity == e2)
+    assert(changed[0].a == Position { x: 9.0, y: 42.0 })
+}
+
+test "typed update_each2 physics tick and for_each iteration" {
+    let w = vogelleiche_ecs.world.World.new()
+    let pos: TypedStore<Position> = TypedStore.new()
+    let vel: TypedStore<Velocity> = TypedStore.new()
+
+    let e0 = w.spawn_empty()
+    let e1 = w.spawn_empty()
+    let e_static = w.spawn_empty()
+
+    let t1 = w.change_tick()
+    let _ = pos.insert(e0, Position { x: 0.0, y: 0.0 }, t1)
+    let _ = vel.insert(e0, Velocity { vx: 10.0, vy: -4.0 }, t1)
+
+    let _ = pos.insert(e1, Position { x: 5.0, y: 2.0 }, t1)
+    let _ = vel.insert(e1, Velocity { vx: 2.0, vy: 6.0 }, t1)
+
+    let _ = pos.insert(e_static, Position { x: 100.0, y: 100.0 }, t1)
+
+    let dt = 0.5
+    let _ = w.increment_change_tick()
+    update_each2(w, mut pos, vel) { _, mut p, v =>
+        p.x += v.vx * dt
+        p.y += v.vy * dt
+    }
+
+    assert(pos.get(e0) == .Some(Position { x: 5.0, y: -2.0 }))
+    assert(pos.get(e1) == .Some(Position { x: 6.0, y: 5.0 }))
+    assert(pos.get(e_static) == .Some(Position { x: 100.0, y: 100.0 }))
+
+    // Only moving entities were marked changed at the new tick.
+    let moved = query1_changed(w, pos, t1)
+    assert(moved.len() == 2)
+
+    // Verify zero-clone for_each1 and for_each2 sums.
+    let sum_x = 0.0
+    for_each1(w, pos) { _, p =>
+        sum_x += p.x
+    }
+    assert(sum_x == 111.0)
+
+    let sum_vx = 0.0
+    for_each2(w, pos, vel) { _, _, v =>
+        sum_vx += v.vx
+    }
+    assert(sum_vx == 12.0)
+}
+
+test "typed world spawn despawn ticks and observer trigger integration" {
+    let tw = TypedWorld.new()
+    register_typed_log(mut tw.world)
+
+    let e0 = tw.spawn()
+    let e1 = tw.spawn()
+    assert(tw.is_alive(e0))
+    assert(tw.is_alive(e1))
+    assert(tw.entity_count() == 2)
+
+    let _ = tw.observers.observe_global("ping", .Custom("ping"), on_custom_ping)
+    let _ = tw.observers.observe_entity("despawn_e0", .OnDespawn, e0, on_despawn_record)
+
+    let t1 = tw.change_tick()
+    let t2 = tw.advance_tick()
+    assert(t2.get() == t1.get() + 1)
+
+    // Direct trigger
+    let fired = tw.trigger(
+        vogelleiche_ecs.observer.TriggerEvent.new(.Custom("ping"))
+            .with_entity(e0)
+            .with_payload_str("wave"),
+    )
+    assert(fired == 1)
+
+    // Queued triggers flushed in FIFO order
+    tw.queue_trigger(
+        vogelleiche_ecs.observer.TriggerEvent.new(.Custom("ping")).with_payload_str("other"),
+    )
+    tw.queue_trigger(
+        vogelleiche_ecs.observer.TriggerEvent.new(.Custom("ping")).with_payload_str("wave"),
+    )
+    let flushed = tw.flush_triggers()
+    assert(flushed == 2)
+
+    // Despawning `e0` triggers its `OnDespawn` observer and marks it dead.
+    assert(tw.despawn(e0))
+    assert(!tw.is_alive(e0))
+    assert(!tw.despawn(e0))
+    assert(tw.entity_count() == 1)
+
+    let log = read_typed_log(tw.world)
+    assert(log.len() == 4)
+    assert(log[0] == 77)
+    assert(log[1] == 11)
+    assert(log[2] == 77)
+    assert(log[3] == 99)
+}
+
+test "typed query smallest-store join branches and placeholder safety" {
+    let w = vogelleiche_ecs.world.World.new()
+    let a_store: TypedStore<Position> = TypedStore.with_capacity(8)
+    let b_store: TypedStore<Velocity> = TypedStore.with_capacity(8)
+    let c_store: TypedStore<Health> = TypedStore.with_capacity(8)
+    let tag_store: TypedStore<FrozenTag> = TypedStore.new()
+
+    let t1 = w.change_tick()
+    // Placeholder entity is always rejected.
+    assert(a_store.insert(vogelleiche_ecs.entity.PLACEHOLDER, Position { x: 0.0, y: 0.0 }, t1).is_none())
+    assert(!a_store.contains(vogelleiche_ecs.entity.PLACEHOLDER))
+    assert(a_store.is_empty())
+
+    let e0 = w.spawn_empty()
+    let e1 = w.spawn_empty()
+    let e2 = w.spawn_empty()
+    let e3 = w.spawn_empty()
+
+    // Make `a_store` largest (4), `b_store` medium (2), `c_store` smallest (1).
+    let _ = a_store.insert(e0, Position { x: 1.0, y: 1.0 }, t1)
+    let _ = a_store.insert(e1, Position { x: 2.0, y: 2.0 }, t1)
+    let _ = a_store.insert(e2, Position { x: 3.0, y: 3.0 }, t1)
+    let _ = a_store.insert(e3, Position { x: 4.0, y: 4.0 }, t1)
+
+    let _ = b_store.insert(e1, Velocity { vx: 10.0, vy: 0.0 }, t1)
+    let _ = b_store.insert(e2, Velocity { vx: 20.0, vy: 0.0 }, t1)
+
+    let _ = c_store.insert(e2, Health { hp: 75 }, t1)
+    let _ = tag_store.insert(e1, FrozenTag {}, t1)
+
+    // b < a branch in query2, query2_without, for_each2
+    let q2 = query2(w, a_store, b_store)
+    assert(q2.len() == 2)
+    let q2_wo = query2_without(w, a_store, b_store, tag_store)
+    assert(q2_wo.len() == 1)
+    assert(q2_wo[0].entity == e2)
+
+    let acc_vx = 0.0
+    for_each2(w, a_store, b_store) { _, _, v =>
+        acc_vx += v.vx
+    }
+    assert(acc_vx == 30.0)
+
+    // c smallest branch in query3
+    let q3 = query3(w, a_store, b_store, c_store)
+    assert(q3.len() == 1)
+    assert(q3[0].entity == e2)
+    assert(q3[0].c == Health { hp: 75 })
+
+    // b smallest branch in query3 (add more to c)
+    let _ = c_store.insert(e0, Health { hp: 10 }, t1)
+    let _ = c_store.insert(e1, Health { hp: 20 }, t1)
+    let q3_b_min = query3(w, a_store, b_store, c_store)
+    assert(q3_b_min.len() == 2)
+
+    // get_view, entities_view, clear
+    assert(a_store.get_view(e2).is_some())
+    assert(a_store.entities_view().len() == 4)
+    a_store.clear()
+    assert(a_store.is_empty())
+}
+
+test "typed resource replace and typed world hooks on despawn" {
+    let tw = TypedWorld.with_id(vogelleiche_ecs.world.WorldId.new(42))
+    assert(tw.world.id == vogelleiche_ecs.world.WorldId.new(42))
+    register_typed_log(mut tw.world)
+
+    let t1 = tw.change_tick()
+    let score: TypedResource<i64> = TypedResource.new(10, t1)
+    assert(score.added_tick() == t1)
+    let t2 = tw.advance_tick()
+    let old = score.replace(25, t2)
+    assert(old == 10)
+    assert(score.get() == 25)
+    assert(score.last_changed() == t2)
+
+    let tag_id = tw.world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("TypedHookTag", .SparseSet, 0, 1),
+    )
+    tw.hooks.set_on_despawn(tag_id, on_hook_despawn_record)
+
+    let e = tw.spawn()
+    let empty: Vec<u8> = []
+    let ins = try tw.world.insert_component(e, tag_id, empty.view_of())
+    assert(ins.is_ok())
+
+    assert(tw.despawn(e))
+    let log = read_typed_log(tw.world)
+    assert(log.len() == 1)
+    assert(log[0] == 55)
+}
+
+priv fn on_hook_despawn_record(
+    ctx: vogelleiche_ecs.hooks.HookContext,
+    mut w: vogelleiche_ecs.world.World,
+) {
+    let _ = ctx
+    push_typed_log(mut w, 55)
+}
