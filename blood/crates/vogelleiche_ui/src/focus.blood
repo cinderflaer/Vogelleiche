@@ -1,0 +1,271 @@
+namespace vogelleiche_ui
+
+/// Pointer interaction state of a UI node.
+@derive(Copy, Eq, Hash)
+pub enum Interaction {
+    /// The node is actively pressed.
+    Pressed
+    /// The pointer is hovering over the node.
+    Hovered
+    /// No pointer interaction is active.
+    None
+}
+
+/// Returns `Interaction.None`.
+pub fn Interaction.default() -> Interaction {
+    .None
+}
+
+/// Controls whether a UI node blocks pointer picking for nodes stacked behind it.
+@derive(Copy, Eq, Hash)
+pub enum FocusPolicy {
+    /// Blocks pointer events from reaching nodes behind this node.
+    Block
+    /// Allows pointer events to pass through to nodes behind this node.
+    Pass
+}
+
+/// Returns `FocusPolicy.Pass`.
+pub fn FocusPolicy.default() -> FocusPolicy {
+    .Pass
+}
+
+/// Cursor position normalized relative to a UI node's bounds (`(-0.5, -0.5)` top-left to `(0.5, 0.5)` bottom-right).
+@derive(Copy, Eq)
+pub struct RelativeCursorPosition {
+    pub cursor_over: bool
+    pub normalized: Option<vogelleiche_math.Vec2>
+}
+
+/// Returns a default `RelativeCursorPosition` with `cursor_over: false` and `normalized: .None`.
+pub fn RelativeCursorPosition.default() -> RelativeCursorPosition {
+    RelativeCursorPosition { cursor_over: false, normalized: .None }
+}
+
+/// Returns `true` if the cursor is currently over the node.
+pub fn RelativeCursorPosition.mouse_over(pos: RelativeCursorPosition) -> bool {
+    pos.cursor_over
+}
+
+/// Global settings controlling UI pointer picking behavior.
+@derive(Copy, Eq, Hash)
+pub struct UiPickingSettings {
+    /// When `true`, only nodes explicitly marked as pickable participate in UI picking.
+    pub require_markers: bool
+}
+
+/// Returns `UiPickingSettings { require_markers: false }`.
+pub fn UiPickingSettings.default() -> UiPickingSettings {
+    UiPickingSettings { require_markers: false }
+}
+
+/// Marker component enabling UI picking on a camera entity.
+@derive(Copy, Eq, Hash)
+pub struct UiPickingCamera {}
+
+/// Constructs a `UiPickingCamera` marker.
+pub fn UiPickingCamera.new() -> UiPickingCamera {
+    UiPickingCamera {}
+}
+
+/// Snapshot of a UI node's geometry and picking attributes used for z-ordered hit testing.
+@derive(Eq)
+pub struct UiPickableNode {
+    pub entity: vogelleiche_ecs.entity.Entity
+    pub computed: ComputedNode
+    pub clip_rect: Option<vogelleiche_math.Rect>
+    pub focus_policy: FocusPolicy
+    pub pickable: bool
+}
+
+/// Constructs a pickable `UiPickableNode` with `FocusPolicy.Block`.
+pub fn UiPickableNode.new(
+    entity: vogelleiche_ecs.entity.Entity,
+    move computed: ComputedNode,
+    clip_rect: Option<vogelleiche_math.Rect>,
+    focus_policy: FocusPolicy,
+) -> UiPickableNode {
+    UiPickableNode {
+        entity
+        computed: move computed
+        clip_rect
+        focus_policy
+        pickable: true
+    }
+}
+
+/// Returns `true` if `point` lies inside `node`'s border box, respecting rounded corners (`border_radius`).
+pub fn contains_point(node: ComputedNode, point: vogelleiche_math.Vec2) -> bool {
+    if node.is_empty() {
+        return false
+    }
+    let lx = point.x - node.position.x
+    let ly = point.y - node.position.y
+    let w = node.size.x
+    let h = node.size.y
+    if lx < 0.0 || ly < 0.0 || lx > w || ly > h {
+        return false
+    }
+
+    let r = node.border_radius
+    if r.is_zero() {
+        return true
+    }
+
+    // Top-left corner circle check
+    if r.top_left > 0.0 && lx < r.top_left && ly < r.top_left {
+        let dx = r.top_left - lx
+        let dy = r.top_left - ly
+        if dx * dx + dy * dy > r.top_left * r.top_left {
+            return false
+        }
+    }
+    // Top-right corner circle check
+    if r.top_right > 0.0 && lx > w - r.top_right && ly < r.top_right {
+        let dx = lx - (w - r.top_right)
+        let dy = r.top_right - ly
+        if dx * dx + dy * dy > r.top_right * r.top_right {
+            return false
+        }
+    }
+    // Bottom-right corner circle check
+    if r.bottom_right > 0.0 && lx > w - r.bottom_right && ly > h - r.bottom_right {
+        let dx = lx - (w - r.bottom_right)
+        let dy = ly - (h - r.bottom_right)
+        if dx * dx + dy * dy > r.bottom_right * r.bottom_right {
+            return false
+        }
+    }
+    // Bottom-left corner circle check
+    if r.bottom_left > 0.0 && lx < r.bottom_left && ly > h - r.bottom_left {
+        let dx = r.bottom_left - lx
+        let dy = ly - (h - r.bottom_left)
+        if dx * dx + dy * dy > r.bottom_left * r.bottom_left {
+            return false
+        }
+    }
+
+    true
+}
+
+/// Returns `true` if `point` is inside both `node` and its optional ancestor `clip_rect`.
+pub fn contains_point_clipped(
+    node: ComputedNode,
+    clip_rect: Option<vogelleiche_math.Rect>,
+    point: vogelleiche_math.Vec2,
+) -> bool {
+    match clip_rect {
+        .Some(clip) => {
+            if !clip.contains(point) {
+                return false
+            }
+        }
+        .None => {}
+    }
+    contains_point(node, point)
+}
+
+/// Computes the normalized `RelativeCursorPosition` of `point` relative to `node`.
+pub fn compute_relative_cursor_position(
+    node: ComputedNode,
+    point: vogelleiche_math.Vec2,
+) -> RelativeCursorPosition {
+    if node.is_empty() {
+        return RelativeCursorPosition.default()
+    }
+    let nx = (point.x - node.position.x) / node.size.x - 0.5
+    let ny = (point.y - node.position.y) / node.size.y - 0.5
+    let over = contains_point(node, point)
+    RelativeCursorPosition {
+        cursor_over: over
+        normalized: .Some(vogelleiche_math.Vec2.new(nx, ny))
+    }
+}
+
+priv fn find_pickable_node(
+    nodes: [UiPickableNode],
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Option<UiPickableNode> {
+    for n in nodes {
+        if n.entity == entity {
+            return .Some(n.clone())
+        }
+    }
+    .None
+}
+
+/// Performs top-to-bottom z-sorted hit testing against `stack` and `nodes` at `point`.
+///
+/// Nodes are tested from front-most (`stack.uinodes` end) to back-most (`0`).
+/// When a hit node has `FocusPolicy.Block`, hit testing stops propagating to nodes behind it.
+pub fn pick_ui_nodes(
+    nodes: [UiPickableNode],
+    stack: UiStack,
+    point: vogelleiche_math.Vec2,
+) -> Vec<vogelleiche_ecs.entity.Entity> {
+    let hits: Vec<vogelleiche_ecs.entity.Entity> = []
+    let count = stack.uinodes.len()
+    let rev: u64 = 0
+    while rev < count {
+        let idx = count - 1 - rev
+        let entity = stack.uinodes[idx]
+        if find_pickable_node(nodes, entity) is .Some(candidate) {
+            if candidate.pickable && contains_point_clipped(candidate.computed, candidate.clip_rect, point) {
+                hits.push(entity)
+                if candidate.focus_policy == .Block {
+                    return hits
+                }
+            }
+        }
+        rev += 1
+    }
+    hits
+}
+
+/// Returns the single front-most UI entity hit at `point`, or `.None` if no node is hit.
+pub fn pick_top_ui_node(
+    nodes: [UiPickableNode],
+    stack: UiStack,
+    point: vogelleiche_math.Vec2,
+) -> Option<vogelleiche_ecs.entity.Entity> {
+    let hits = pick_ui_nodes(nodes, stack, point)
+    if hits.is_empty() {
+        .None
+    } else {
+        .Some(hits[0])
+    }
+}
+
+/// Builds a `vogelleiche_picking.PointerHits` batch from ordered UI hit entities.
+pub fn build_pointer_hits(
+    camera: vogelleiche_ecs.entity.Entity,
+    pointer: vogelleiche_picking.PointerId,
+    camera_order: f32,
+    hits: [vogelleiche_ecs.entity.Entity],
+    point: vogelleiche_math.Vec2,
+) -> vogelleiche_picking.PointerHits {
+    let picks: Vec<(vogelleiche_ecs.entity.Entity, vogelleiche_picking.HitData)> = []
+    let depth: f32 = 0.0
+    for entity in hits {
+        let hit = vogelleiche_picking.HitData.new(
+            camera,
+            depth,
+            .Some(vogelleiche_math.Vec3.new(point.x, point.y, 0.0)),
+            .Some(vogelleiche_math.Vec3.new(0.0, 0.0, 1.0)),
+        )
+        picks.push((entity, hit))
+        depth += 1.0
+    }
+    vogelleiche_picking.PointerHits.new(pointer, move picks, camera_order)
+}
+
+/// Updates `vogelleiche_input_focus.InputFocus` from a pointer click hit.
+pub fn apply_ui_pointer_focus(
+    mut focus: vogelleiche_input_focus.InputFocus,
+    hit: Option<vogelleiche_ecs.entity.Entity>,
+) {
+    match hit {
+        .Some(entity) => focus.set_with_cause(entity, .Pointer)
+        .None => focus.clear()
+    }
+}

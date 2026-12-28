@@ -1,0 +1,1372 @@
+namespace vogelleiche_ui
+
+/// Internal node entry stored in `LayoutTree`.
+pub struct LayoutNode {
+    pub entity: vogelleiche_ecs.entity.Entity
+    pub style: Node
+    pub border_radius: BorderRadius
+    pub content_size: ContentSize
+    pub z_index: ZIndex
+    pub global_z_index: Option<GlobalZIndex>
+    pub scroll_position: ScrollPosition
+    pub focus_policy: FocusPolicy
+    pub pickable: bool
+    pub children: Vec<u64>
+    pub parent: Option<u64>
+}
+
+/// Pure-Blood deterministic UI layout solver supporting `Display.None`, `Display.Block`,
+/// `Display.Flex`, `Display.Grid`, and `PositionType.Absolute`.
+pub struct LayoutTree {
+    pub nodes: Vec<LayoutNode>
+    pub roots: Vec<u64>
+    pub computed: Vec<ComputedNode>
+    pub clip_rects: Vec<Option<vogelleiche_math.Rect>>
+    pub context: ResolveContext
+}
+
+/// Creates an empty `LayoutTree` for a viewport of `physical_size` and `scale_factor`.
+pub fn LayoutTree.new(scale_factor: f32, physical_size: vogelleiche_math.Vec2) -> LayoutTree {
+    LayoutTree {
+        nodes: []
+        roots: []
+        computed: []
+        clip_rects: []
+        context: ResolveContext.new(scale_factor, physical_size)
+    }
+}
+
+/// Adds a node to `tree` and returns its internal tree index.
+pub fn LayoutTree.add_node(
+    mut tree: LayoutTree,
+    entity: vogelleiche_ecs.entity.Entity,
+    move style: Node,
+) -> u64 {
+    let idx = tree.nodes.len()
+    tree.nodes.push(LayoutNode {
+        entity
+        style: move style
+        border_radius: BORDER_RADIUS_ZERO
+        content_size: .None
+        z_index: ZIndex.default()
+        global_z_index: .None
+        scroll_position: ScrollPosition.default()
+        focus_policy: .Block
+        pickable: true
+        children: []
+        parent: .None
+    })
+    tree.computed.push(ComputedNode.default())
+    tree.clip_rects.push(.None)
+    tree.roots.push(idx)
+    idx
+}
+
+/// Links `child_idx` as a child of `parent_idx`, removing `child_idx` from `roots` if present.
+pub fn LayoutTree.add_child(mut tree: LayoutTree, parent_idx: u64, child_idx: u64) {
+    tree.nodes[parent_idx].children.push(child_idx)
+    tree.nodes[child_idx].parent = .Some(parent_idx)
+    let new_roots: Vec<u64> = []
+    for r in tree.roots {
+        if r != child_idx {
+            new_roots.push(r)
+        }
+    }
+    tree.roots = move new_roots
+}
+
+/// Sets the leaf `ContentSize` measure for node `idx`.
+pub fn LayoutTree.set_content_size(mut tree: LayoutTree, idx: u64, content_size: ContentSize) {
+    tree.nodes[idx].content_size = content_size
+}
+
+/// Sets the `BorderRadius` for node `idx`.
+pub fn LayoutTree.set_border_radius(mut tree: LayoutTree, idx: u64, border_radius: BorderRadius) {
+    tree.nodes[idx].border_radius = border_radius
+}
+
+/// Sets the local `ZIndex` for node `idx`.
+pub fn LayoutTree.set_z_index(mut tree: LayoutTree, idx: u64, z: ZIndex) {
+    tree.nodes[idx].z_index = z
+}
+
+/// Sets the `GlobalZIndex` for node `idx`.
+pub fn LayoutTree.set_global_z_index(mut tree: LayoutTree, idx: u64, z: GlobalZIndex) {
+    tree.nodes[idx].global_z_index = .Some(z)
+}
+
+/// Sets the `ScrollPosition` for node `idx`.
+pub fn LayoutTree.set_scroll_position(mut tree: LayoutTree, idx: u64, scroll: ScrollPosition) {
+    tree.nodes[idx].scroll_position = scroll
+}
+
+/// Sets the `FocusPolicy` for node `idx`.
+pub fn LayoutTree.set_focus_policy(mut tree: LayoutTree, idx: u64, policy: FocusPolicy) {
+    tree.nodes[idx].focus_policy = policy
+}
+
+/// Sets whether node `idx` participates in pointer picking.
+pub fn LayoutTree.set_pickable(mut tree: LayoutTree, idx: u64, pickable: bool) {
+    tree.nodes[idx].pickable = pickable
+}
+
+priv fn clamp_dim(val: f32, min_v: Option<f32>, max_v: Option<f32>) -> f32 {
+    let out = val
+    if min_v is .Some(lo) {
+        if out < lo {
+            out = lo
+        }
+    }
+    if max_v is .Some(hi) {
+        if out > hi {
+            out = hi
+        }
+    }
+    vogelleiche_math.max_f32(0.0, out)
+}
+
+priv fn resolve_outer_dim(
+    v: Val,
+    parent_dim: f32,
+    box_sizing: BoxSizing,
+    edge_sum: f32,
+    ctx: ResolveContext,
+) -> Option<f32> {
+    match v.resolve(parent_dim, ctx) {
+        .Some(px) => match box_sizing {
+            .BorderBox => .Some(vogelleiche_math.max_f32(0.0, px))
+            .ContentBox => .Some(vogelleiche_math.max_f32(0.0, px + edge_sum))
+        }
+        .None => .None
+    }
+}
+
+priv fn apply_aspect_ratio(
+    w: Option<f32>,
+    h: Option<f32>,
+    aspect_ratio: Option<f32>,
+) -> (Option<f32>, Option<f32>) {
+    match aspect_ratio {
+        .Some(ar) if ar > 0.0 => match w {
+            .Some(wv) => match h {
+                .Some(_) => (w, h)
+                .None => (w, .Some(wv / ar))
+            }
+            .None => match h {
+                .Some(hv) => (.Some(hv * ar), h)
+                .None => (w, h)
+            }
+        }
+        _ => (w, h)
+    }
+}
+
+priv fn effective_align(parent_align: AlignItems, child_self: AlignSelf) -> AlignItems {
+    match child_self {
+        .Auto => parent_align
+        .Start => .Start
+        .End => .End
+        .FlexStart => .FlexStart
+        .FlexEnd => .FlexEnd
+        .Center => .Center
+        .Baseline => .Baseline
+        .Stretch => .Stretch
+    }
+}
+
+priv fn effective_justify(parent_justify: JustifyItems, child_self: JustifySelf) -> JustifyItems {
+    match child_self {
+        .Auto => parent_justify
+        .Start => .Start
+        .End => .End
+        .Center => .Center
+        .Baseline => .Baseline
+        .Stretch => .Stretch
+    }
+}
+
+priv fn compute_justify_offsets(
+    justify: JustifyContent,
+    free_space: f32,
+    item_count: u64,
+    base_gap: f32,
+    is_reverse: bool,
+) -> (f32, f32) {
+    let pos_free = vogelleiche_math.max_f32(0.0, free_space)
+    match justify {
+        .Center => (free_space * 0.5, base_gap)
+        .End => (free_space, base_gap)
+        .FlexEnd => if is_reverse { (0.0, base_gap) } else { (free_space, base_gap) }
+        .SpaceBetween => {
+            if item_count <= 1 {
+                (0.0, base_gap)
+            } else {
+                (0.0, base_gap + pos_free / (item_count - 1).to_f32())
+            }
+        }
+        .SpaceAround => {
+            if item_count == 0 {
+                (0.0, base_gap)
+            } else {
+                let per = pos_free / item_count.to_f32()
+                (per * 0.5, base_gap + per)
+            }
+        }
+        .SpaceEvenly => {
+            let per = pos_free / (item_count + 1).to_f32()
+            (per, base_gap + per)
+        }
+        .FlexStart => if is_reverse { (free_space, base_gap) } else { (0.0, base_gap) }
+        _ => (0.0, base_gap)
+    }
+}
+
+priv fn zero_subtree(mut tree: LayoutTree, idx: u64) {
+    tree.computed[idx] = ComputedNode.default()
+    tree.clip_rects[idx] = .None
+    let kids = tree.nodes[idx].children.clone()
+    for c in kids {
+        zero_subtree(mut tree, c)
+    }
+}
+
+priv fn measure_intrinsic_size(
+    tree: LayoutTree,
+    idx: u64,
+    parent_content: vogelleiche_math.Vec2,
+    avail_w: AvailableSpace,
+    avail_h: AvailableSpace,
+) -> vogelleiche_math.Vec2 {
+    let ctx = tree.context
+    if tree.nodes[idx].style.display == .None {
+        return vogelleiche_math.Vec2.zero()
+    }
+
+    let pad = tree.nodes[idx].style.padding.resolve(parent_content.x, ctx)
+    let brd = tree.nodes[idx].style.border.resolve(parent_content.x, ctx)
+    let edge_h = pad.horizontal_sum() + brd.horizontal_sum()
+    let edge_v = pad.vertical_sum() + brd.vertical_sum()
+    let bs = tree.nodes[idx].style.box_sizing
+
+    let explicit_w = resolve_outer_dim(tree.nodes[idx].style.width, parent_content.x, bs, edge_h, ctx)
+    let explicit_h = resolve_outer_dim(tree.nodes[idx].style.height, parent_content.y, bs, edge_v, ctx)
+    let (ar_w, ar_h) = apply_aspect_ratio(explicit_w, explicit_h, tree.nodes[idx].style.aspect_ratio)
+
+    let min_w = resolve_outer_dim(tree.nodes[idx].style.min_width, parent_content.x, bs, edge_h, ctx)
+    let max_w = resolve_outer_dim(tree.nodes[idx].style.max_width, parent_content.x, bs, edge_h, ctx)
+    let min_h = resolve_outer_dim(tree.nodes[idx].style.min_height, parent_content.y, bs, edge_v, ctx)
+    let max_h = resolve_outer_dim(tree.nodes[idx].style.max_height, parent_content.y, bs, edge_v, ctx)
+
+    let inner_w: f32 = 0.0
+    let inner_h: f32 = 0.0
+
+    if tree.nodes[idx].content_size.is_some() {
+        let known_cw: Option<f32> = match ar_w {
+            .Some(w) => .Some(vogelleiche_math.max_f32(0.0, w - edge_h))
+            .None => .None
+        }
+        let known_ch: Option<f32> = match ar_h {
+            .Some(h) => .Some(vogelleiche_math.max_f32(0.0, h - edge_v))
+            .None => .None
+        }
+        let m_args = MeasureArgs {
+            known_width: known_cw
+            known_height: known_ch
+            available_width: avail_w
+            available_height: avail_h
+        }
+        if tree.nodes[idx].content_size.measure(m_args) is .Some(ms) {
+            inner_w = ms.x
+            inner_h = ms.y
+        }
+    } else if !tree.nodes[idx].children.is_empty() {
+        let child_base = vogelleiche_math.Vec2.new(
+            vogelleiche_math.max_f32(0.0, (ar_w ?? parent_content.x) - edge_h),
+            vogelleiche_math.max_f32(0.0, (ar_h ?? parent_content.y) - edge_v),
+        )
+        let row_gap = tree.nodes[idx].style.row_gap.resolve_or(child_base.y, ctx, 0.0)
+        let col_gap = tree.nodes[idx].style.column_gap.resolve_or(child_base.x, ctx, 0.0)
+        let flow_count: u64 = 0
+        let disp = tree.nodes[idx].style.display
+        let is_row_flex = tree.nodes[idx].style.flex_direction.is_row()
+
+        if disp == .Block || (disp == .Flex && !is_row_flex) {
+            let sum_h: f32 = 0.0
+            let max_cw: f32 = 0.0
+            for c in tree.nodes[idx].children {
+                if tree.nodes[c].style.display == .None || tree.nodes[c].style.position_type == .Absolute {
+                    continue
+                }
+                let cm = tree.nodes[c].style.margin.resolve(child_base.x, ctx)
+                let cs = measure_intrinsic_size(tree, c, child_base, .MaxContent, .MaxContent)
+                let ow = cs.x + cm.horizontal_sum()
+                let oh = cs.y + cm.vertical_sum()
+                if ow > max_cw {
+                    max_cw = ow
+                }
+                sum_h += oh
+                flow_count += 1
+            }
+            if flow_count > 1 && disp == .Flex {
+                sum_h += row_gap * (flow_count - 1).to_f32()
+            }
+            inner_w = max_cw
+            inner_h = sum_h
+        } else {
+            let sum_w: f32 = 0.0
+            let max_ch: f32 = 0.0
+            for c in tree.nodes[idx].children {
+                if tree.nodes[c].style.display == .None || tree.nodes[c].style.position_type == .Absolute {
+                    continue
+                }
+                let cm = tree.nodes[c].style.margin.resolve(child_base.x, ctx)
+                let cs = measure_intrinsic_size(tree, c, child_base, .MaxContent, .MaxContent)
+                let ow = cs.x + cm.horizontal_sum()
+                let oh = cs.y + cm.vertical_sum()
+                sum_w += ow
+                if oh > max_ch {
+                    max_ch = oh
+                }
+                flow_count += 1
+            }
+            if flow_count > 1 {
+                sum_w += col_gap * (flow_count - 1).to_f32()
+            }
+            inner_w = sum_w
+            inner_h = max_ch
+        }
+    }
+
+    let final_w = clamp_dim(ar_w ?? (inner_w + edge_h), min_w, max_w)
+    let final_h = clamp_dim(ar_h ?? (inner_h + edge_v), min_h, max_h)
+    vogelleiche_math.Vec2.new(final_w, final_h)
+}
+
+priv fn finalize_computed_node(
+    mut tree: LayoutTree,
+    idx: u64,
+    pos: vogelleiche_math.Vec2,
+    unrounded_size: vogelleiche_math.Vec2,
+    pad: ResolvedUiRect,
+    brd: ResolvedUiRect,
+) {
+    let ctx = tree.context
+    let inv_scale = if ctx.scale_factor > 0.0 { 1.0 / ctx.scale_factor } else { 1.0 }
+    let rounded_w = vogelleiche_math.round(unrounded_size.x)
+    let rounded_h = vogelleiche_math.round(unrounded_size.y)
+    let rounded_size = vogelleiche_math.Vec2.new(rounded_w, rounded_h)
+    let content_w = vogelleiche_math.max_f32(0.0, unrounded_size.x - pad.horizontal_sum() - brd.horizontal_sum())
+    let content_h = vogelleiche_math.max_f32(0.0, unrounded_size.y - pad.vertical_sum() - brd.vertical_sum())
+    let resolved_radius = tree.nodes[idx].border_radius.resolve(rounded_size, ctx)
+
+    tree.computed[idx] = ComputedNode {
+        stack_index: 0
+        size: rounded_size
+        unrounded_size
+        position: vogelleiche_math.Vec2.new(vogelleiche_math.round(pos.x), vogelleiche_math.round(pos.y))
+        content_size: vogelleiche_math.Vec2.new(content_w, content_h)
+        outline_width: 0.0
+        outline_offset: 0.0
+        border: brd
+        padding: pad
+        border_radius: resolved_radius
+        inverse_scale_factor: inv_scale
+    }
+}
+
+priv struct FlexItemInfo {
+    idx: u64
+    base_main: f32
+    base_cross: f32
+    main_margin_start: f32
+    main_margin_end: f32
+    cross_margin_start: f32
+    cross_margin_end: f32
+    grow: f32
+    shrink: f32
+    min_main: Option<f32>
+    max_main: Option<f32>
+    min_cross: Option<f32>
+    max_cross: Option<f32>
+    cross_is_auto: bool
+    align: AlignItems
+    resolved_main: f32
+    resolved_cross: f32
+}
+
+priv fn layout_absolute_children(
+    mut tree: LayoutTree,
+    parent_idx: u64,
+    parent_pos: vogelleiche_math.Vec2,
+    parent_size: vogelleiche_math.Vec2,
+    parent_brd: ResolvedUiRect,
+    scroll: vogelleiche_math.Vec2,
+) {
+    let ctx = tree.context
+    let pad_box_origin = vogelleiche_math.Vec2.new(
+        parent_pos.x + parent_brd.left - scroll.x,
+        parent_pos.y + parent_brd.top - scroll.y,
+    )
+    let pad_box_size = vogelleiche_math.Vec2.new(
+        vogelleiche_math.max_f32(0.0, parent_size.x - parent_brd.horizontal_sum()),
+        vogelleiche_math.max_f32(0.0, parent_size.y - parent_brd.vertical_sum()),
+    )
+
+    let kids = tree.nodes[parent_idx].children.clone()
+    for c in kids {
+        if tree.nodes[c].style.display == .None {
+            zero_subtree(mut tree, c)
+            continue
+        }
+        if tree.nodes[c].style.position_type != .Absolute {
+            continue
+        }
+        let c_pad = tree.nodes[c].style.padding.resolve(pad_box_size.x, ctx)
+        let c_brd = tree.nodes[c].style.border.resolve(pad_box_size.x, ctx)
+        let c_margin = tree.nodes[c].style.margin.resolve(pad_box_size.x, ctx)
+        let edge_h = c_pad.horizontal_sum() + c_brd.horizontal_sum()
+        let edge_v = c_pad.vertical_sum() + c_brd.vertical_sum()
+
+        let left_v = tree.nodes[c].style.left.resolve(pad_box_size.x, ctx)
+        let right_v = tree.nodes[c].style.right.resolve(pad_box_size.x, ctx)
+        let top_v = tree.nodes[c].style.top.resolve(pad_box_size.y, ctx)
+        let bottom_v = tree.nodes[c].style.bottom.resolve(pad_box_size.y, ctx)
+
+        let explicit_w = resolve_outer_dim(tree.nodes[c].style.width, pad_box_size.x, tree.nodes[c].style.box_sizing, edge_h, ctx)
+        let explicit_h = resolve_outer_dim(tree.nodes[c].style.height, pad_box_size.y, tree.nodes[c].style.box_sizing, edge_v, ctx)
+
+        // Stretch from opposing insets if dimension is Auto
+        let stretched_w: Option<f32> = match explicit_w {
+            .Some(w) => .Some(w)
+            .None => match left_v {
+                .Some(lv) => match right_v {
+                    .Some(rv) => .Some(vogelleiche_math.max_f32(0.0, pad_box_size.x - lv - rv - c_margin.horizontal_sum()))
+                    .None => .None
+                }
+                .None => .None
+            }
+        }
+        let stretched_h: Option<f32> = match explicit_h {
+            .Some(h) => .Some(h)
+            .None => match top_v {
+                .Some(tv) => match bottom_v {
+                    .Some(bv) => .Some(vogelleiche_math.max_f32(0.0, pad_box_size.y - tv - bv - c_margin.vertical_sum()))
+                    .None => .None
+                }
+                .None => .None
+            }
+        }
+
+        let (ar_w, ar_h) = apply_aspect_ratio(stretched_w, stretched_h, tree.nodes[c].style.aspect_ratio)
+        let intrinsic = measure_intrinsic_size(tree, c, pad_box_size, .Definite(pad_box_size.x), .Definite(pad_box_size.y))
+
+        let min_w = resolve_outer_dim(tree.nodes[c].style.min_width, pad_box_size.x, tree.nodes[c].style.box_sizing, edge_h, ctx)
+        let max_w = resolve_outer_dim(tree.nodes[c].style.max_width, pad_box_size.x, tree.nodes[c].style.box_sizing, edge_h, ctx)
+        let min_h = resolve_outer_dim(tree.nodes[c].style.min_height, pad_box_size.y, tree.nodes[c].style.box_sizing, edge_v, ctx)
+        let max_h = resolve_outer_dim(tree.nodes[c].style.max_height, pad_box_size.y, tree.nodes[c].style.box_sizing, edge_v, ctx)
+
+        let cw = clamp_dim(ar_w ?? intrinsic.x, min_w, max_w)
+        let ch = clamp_dim(ar_h ?? intrinsic.y, min_h, max_h)
+
+        let cx = match left_v {
+            .Some(lv) => pad_box_origin.x + lv + c_margin.left
+            .None => match right_v {
+                .Some(rv) => pad_box_origin.x + pad_box_size.x - rv - c_margin.right - cw
+                .None => pad_box_origin.x + c_margin.left
+            }
+        }
+        let cy = match top_v {
+            .Some(tv) => pad_box_origin.y + tv + c_margin.top
+            .None => match bottom_v {
+                .Some(bv) => pad_box_origin.y + pad_box_size.y - bv - c_margin.bottom - ch
+                .None => pad_box_origin.y + c_margin.top
+            }
+        }
+
+        layout_node(mut tree, c, vogelleiche_math.Vec2.new(cx, cy), .Some(cw), .Some(ch), pad_box_size)
+    }
+}
+
+priv fn layout_block(
+    mut tree: LayoutTree,
+    idx: u64,
+    content_origin: vogelleiche_math.Vec2,
+    content_size: vogelleiche_math.Vec2,
+) {
+    let ctx = tree.context
+    let cursor_y = content_origin.y
+    let kids = tree.nodes[idx].children.clone()
+    for c in kids {
+        if tree.nodes[c].style.display == .None {
+            zero_subtree(mut tree, c)
+            continue
+        }
+        if tree.nodes[c].style.position_type == .Absolute {
+            continue
+        }
+        let cm = tree.nodes[c].style.margin.resolve(content_size.x, ctx)
+        let c_pad = tree.nodes[c].style.padding.resolve(content_size.x, ctx)
+        let c_brd = tree.nodes[c].style.border.resolve(content_size.x, ctx)
+        let edge_h = c_pad.horizontal_sum() + c_brd.horizontal_sum()
+        let edge_v = c_pad.vertical_sum() + c_brd.vertical_sum()
+
+        let explicit_w = resolve_outer_dim(tree.nodes[c].style.width, content_size.x, tree.nodes[c].style.box_sizing, edge_h, ctx)
+        let explicit_h = resolve_outer_dim(tree.nodes[c].style.height, content_size.y, tree.nodes[c].style.box_sizing, edge_v, ctx)
+        let cw_opt: Option<f32> = match explicit_w {
+            .Some(w) => .Some(w)
+            .None => .Some(vogelleiche_math.max_f32(0.0, content_size.x - cm.horizontal_sum()))
+        }
+        let (ar_w, ar_h) = apply_aspect_ratio(cw_opt, explicit_h, tree.nodes[c].style.aspect_ratio)
+        let cx = content_origin.x + cm.left
+        let cy = cursor_y + cm.top
+        let rel_x = tree.nodes[c].style.left.resolve_or(content_size.x, ctx, 0.0)
+            - tree.nodes[c].style.right.resolve_or(content_size.x, ctx, 0.0)
+        let rel_y = tree.nodes[c].style.top.resolve_or(content_size.y, ctx, 0.0)
+            - tree.nodes[c].style.bottom.resolve_or(content_size.y, ctx, 0.0)
+
+        layout_node(mut tree, c, vogelleiche_math.Vec2.new(cx + rel_x, cy + rel_y), ar_w, ar_h, content_size)
+        cursor_y += cm.top + tree.computed[c].unrounded_size.y + cm.bottom
+    }
+}
+
+priv fn layout_flex(
+    mut tree: LayoutTree,
+    idx: u64,
+    content_origin: vogelleiche_math.Vec2,
+    content_size: vogelleiche_math.Vec2,
+) {
+    let ctx = tree.context
+    let dir = tree.nodes[idx].style.flex_direction
+    let wrap = tree.nodes[idx].style.flex_wrap
+    let justify = tree.nodes[idx].style.justify_content
+    let align_items = tree.nodes[idx].style.align_items
+    let align_content = tree.nodes[idx].style.align_content
+    let is_row = dir.is_row()
+    let is_rev = dir.is_reverse()
+
+    let main_avail = if is_row { content_size.x } else { content_size.y }
+    let cross_avail = if is_row { content_size.y } else { content_size.x }
+    let main_gap = if is_row {
+        tree.nodes[idx].style.column_gap.resolve_or(content_size.x, ctx, 0.0)
+    } else {
+        tree.nodes[idx].style.row_gap.resolve_or(content_size.y, ctx, 0.0)
+    }
+    let cross_gap = if is_row {
+        tree.nodes[idx].style.row_gap.resolve_or(content_size.y, ctx, 0.0)
+    } else {
+        tree.nodes[idx].style.column_gap.resolve_or(content_size.x, ctx, 0.0)
+    }
+
+    let items: Vec<FlexItemInfo> = []
+    let kids = tree.nodes[idx].children.clone()
+    for c in kids {
+        if tree.nodes[c].style.display == .None {
+            zero_subtree(mut tree, c)
+            continue
+        }
+        if tree.nodes[c].style.position_type == .Absolute {
+            continue
+        }
+        let cm = tree.nodes[c].style.margin.resolve(content_size.x, ctx)
+        let cp = tree.nodes[c].style.padding.resolve(content_size.x, ctx)
+        let cb = tree.nodes[c].style.border.resolve(content_size.x, ctx)
+        let edge_h = cp.horizontal_sum() + cb.horizontal_sum()
+        let edge_v = cp.vertical_sum() + cb.vertical_sum()
+        let bs = tree.nodes[c].style.box_sizing
+
+        let intrinsic = measure_intrinsic_size(tree, c, content_size, .Definite(content_size.x), .Definite(content_size.y))
+        let exp_w = resolve_outer_dim(tree.nodes[c].style.width, content_size.x, bs, edge_h, ctx)
+        let exp_h = resolve_outer_dim(tree.nodes[c].style.height, content_size.y, bs, edge_v, ctx)
+        let (ar_w, ar_h) = apply_aspect_ratio(exp_w, exp_h, tree.nodes[c].style.aspect_ratio)
+
+        let basis_resolved = resolve_outer_dim(
+            tree.nodes[c].style.flex_basis,
+            main_avail,
+            bs,
+            if is_row { edge_h } else { edge_v },
+            ctx,
+        )
+
+        let min_w = resolve_outer_dim(tree.nodes[c].style.min_width, content_size.x, bs, edge_h, ctx)
+        let max_w = resolve_outer_dim(tree.nodes[c].style.max_width, content_size.x, bs, edge_h, ctx)
+        let min_h = resolve_outer_dim(tree.nodes[c].style.min_height, content_size.y, bs, edge_v, ctx)
+        let max_h = resolve_outer_dim(tree.nodes[c].style.max_height, content_size.y, bs, edge_v, ctx)
+
+        let base_main = if is_row {
+            basis_resolved ?? (ar_w ?? intrinsic.x)
+        } else {
+            basis_resolved ?? (ar_h ?? intrinsic.y)
+        }
+        let base_cross = if is_row {
+            ar_h ?? intrinsic.y
+        } else {
+            ar_w ?? intrinsic.x
+        }
+        let min_m = if is_row { min_w } else { min_h }
+        let max_m = if is_row { max_w } else { max_h }
+        let min_c = if is_row { min_h } else { min_w }
+        let max_c = if is_row { max_h } else { max_w }
+        let cross_is_auto = if is_row { ar_h.is_none() } else { ar_w.is_none() }
+
+        let clamped_main = clamp_dim(base_main, min_m, max_m)
+        let clamped_cross = clamp_dim(base_cross, min_c, max_c)
+
+        items.push(FlexItemInfo {
+            idx: c
+            base_main: clamped_main
+            base_cross: clamped_cross
+            main_margin_start: if is_row { cm.left } else { cm.top }
+            main_margin_end: if is_row { cm.right } else { cm.bottom }
+            cross_margin_start: if is_row { cm.top } else { cm.left }
+            cross_margin_end: if is_row { cm.bottom } else { cm.right }
+            grow: vogelleiche_math.max_f32(0.0, tree.nodes[c].style.flex_grow)
+            shrink: vogelleiche_math.max_f32(0.0, tree.nodes[c].style.flex_shrink)
+            min_main: min_m
+            max_main: max_m
+            min_cross: min_c
+            max_cross: max_c
+            cross_is_auto
+            align: effective_align(align_items, tree.nodes[c].style.align_self)
+            resolved_main: clamped_main
+            resolved_cross: clamped_cross
+        })
+    }
+
+    if items.is_empty() {
+        return
+    }
+
+    // Partition items into flex lines
+    let line_starts: Vec<u64> = []
+    let line_ends: Vec<u64> = []
+    if wrap == .NoWrap {
+        line_starts.push(0)
+        line_ends.push(items.len())
+    } else {
+        let cur_start: u64 = 0
+        let cur_main: f32 = 0.0
+        for i in 0..items.len() {
+            let item_outer = items[i].base_main + items[i].main_margin_start + items[i].main_margin_end
+            let added = if i > cur_start { main_gap + item_outer } else { item_outer }
+            if i > cur_start && cur_main + added > main_avail + 0.001 {
+                line_starts.push(cur_start)
+                line_ends.push(i)
+                cur_start = i
+                cur_main = item_outer
+            } else {
+                cur_main += added
+            }
+        }
+        line_starts.push(cur_start)
+        line_ends.push(items.len())
+    }
+
+    let num_lines = line_starts.len()
+    let line_cross_sizes: Vec<f32> = []
+    let total_lines_cross: f32 = 0.0
+
+    // Resolve main-axis flex grow/shrink per line and measure each line's cross size
+    for li in 0..num_lines {
+        let s = line_starts[li]
+        let e = line_ends[li]
+        let count = e - s
+        let used_main: f32 = if count > 1 { main_gap * (count - 1).to_f32() } else { 0.0 }
+        let total_grow: f32 = 0.0
+        let total_shrink_scaled: f32 = 0.0
+        for i in s..e {
+            used_main += items[i].base_main + items[i].main_margin_start + items[i].main_margin_end
+            total_grow += items[i].grow
+            total_shrink_scaled += items[i].shrink * items[i].base_main
+        }
+
+        let free_main = main_avail - used_main
+        if free_main > 0.0 && total_grow > 0.0 {
+            for i in s..e {
+                let extra = free_main * (items[i].grow / total_grow)
+                items[i].resolved_main = clamp_dim(items[i].base_main + extra, items[i].min_main, items[i].max_main)
+            }
+        } else if free_main < 0.0 && total_shrink_scaled > 0.0 {
+            for i in s..e {
+                let reduction = (-free_main) * ((items[i].shrink * items[i].base_main) / total_shrink_scaled)
+                items[i].resolved_main = clamp_dim(items[i].base_main - reduction, items[i].min_main, items[i].max_main)
+            }
+        }
+
+        let max_line_cross: f32 = 0.0
+        for i in s..e {
+            let item_cross = items[i].base_cross + items[i].cross_margin_start + items[i].cross_margin_end
+            if item_cross > max_line_cross {
+                max_line_cross = item_cross
+            }
+        }
+        if num_lines == 1 && cross_avail > 0.0 {
+            max_line_cross = cross_avail
+        }
+        line_cross_sizes.push(max_line_cross)
+        total_lines_cross += max_line_cross
+    }
+
+    if num_lines > 1 {
+        total_lines_cross += cross_gap * (num_lines - 1).to_f32()
+    }
+
+    // Align multi-line cross positions via align_content
+    let free_cross = cross_avail - total_lines_cross
+    let cross_cursor: f32 = 0.0
+    let eff_cross_gap = cross_gap
+    if num_lines > 1 {
+        match align_content {
+            .Center => cross_cursor = free_cross * 0.5
+            .End | .FlexEnd => cross_cursor = free_cross
+            .SpaceBetween => eff_cross_gap = cross_gap + vogelleiche_math.max_f32(0.0, free_cross) / (num_lines - 1).to_f32()
+            .SpaceAround => {
+                let per = vogelleiche_math.max_f32(0.0, free_cross) / num_lines.to_f32()
+                cross_cursor = per * 0.5
+                eff_cross_gap = cross_gap + per
+            }
+            .SpaceEvenly => {
+                let per = vogelleiche_math.max_f32(0.0, free_cross) / (num_lines + 1).to_f32()
+                cross_cursor = per
+                eff_cross_gap = cross_gap + per
+            }
+            .Stretch | .Default => {
+                if free_cross > 0.0 {
+                    let add_per = free_cross / num_lines.to_f32()
+                    for li in 0..num_lines {
+                        line_cross_sizes[li] += add_per
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Place each line and lay out its items
+    for li_raw in 0..num_lines {
+        let li = if wrap == .WrapReverse { num_lines - 1 - li_raw } else { li_raw }
+        let s = line_starts[li]
+        let e = line_ends[li]
+        let count = e - s
+        let line_cross = line_cross_sizes[li]
+
+        let used_main: f32 = if count > 1 { main_gap * (count - 1).to_f32() } else { 0.0 }
+        for i in s..e {
+            used_main += items[i].resolved_main + items[i].main_margin_start + items[i].main_margin_end
+        }
+        let rem_main = main_avail - used_main
+        let (main_start_off, eff_main_gap) = compute_justify_offsets(justify, rem_main, count, main_gap, is_rev)
+
+        let main_cursor = main_start_off
+        for step in 0..count {
+            let i = if is_rev { e - 1 - step } else { s + step }
+            let item = items[i]
+            let stretched_cross = match item.align {
+                .Default | .Stretch => if item.cross_is_auto {
+                    clamp_dim(line_cross - item.cross_margin_start - item.cross_margin_end, item.min_cross, item.max_cross)
+                } else {
+                    item.resolved_cross
+                }
+                _ => item.resolved_cross
+            }
+            let cross_free = line_cross - stretched_cross - item.cross_margin_start - item.cross_margin_end
+            let cross_off = match item.align {
+                .Center => item.cross_margin_start + cross_free * 0.5
+                .End | .FlexEnd => item.cross_margin_start + cross_free
+                _ => item.cross_margin_start
+            }
+
+            let m_pos = main_cursor + item.main_margin_start
+            let c_pos = cross_cursor + cross_off
+
+            let rel_x = tree.nodes[item.idx].style.left.resolve_or(content_size.x, ctx, 0.0)
+                - tree.nodes[item.idx].style.right.resolve_or(content_size.x, ctx, 0.0)
+            let rel_y = tree.nodes[item.idx].style.top.resolve_or(content_size.y, ctx, 0.0)
+                - tree.nodes[item.idx].style.bottom.resolve_or(content_size.y, ctx, 0.0)
+
+            let child_pos = if is_row {
+                vogelleiche_math.Vec2.new(content_origin.x + m_pos + rel_x, content_origin.y + c_pos + rel_y)
+            } else {
+                vogelleiche_math.Vec2.new(content_origin.x + c_pos + rel_x, content_origin.y + m_pos + rel_y)
+            }
+            let (cw, ch) = if is_row {
+                (item.resolved_main, stretched_cross)
+            } else {
+                (stretched_cross, item.resolved_main)
+            }
+
+            layout_node(mut tree, item.idx, child_pos, .Some(cw), .Some(ch), content_size)
+            main_cursor += item.main_margin_start + item.resolved_main + item.main_margin_end + eff_main_gap
+        }
+
+        cross_cursor += line_cross + eff_cross_gap
+    }
+}
+
+priv fn expand_template_tracks(repeated: [RepeatedGridTrack]) -> Vec<GridTrack> {
+    let out: Vec<GridTrack> = []
+    for r in repeated {
+        let exp = r.expand()
+        for t in exp {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn resolve_grid_line(line: i16, track_count: u64) -> u64 {
+    if line > 0 {
+        (line - 1).to_u64()
+    } else if line < 0 {
+        let back = (-line - 1).to_u64()
+        if back >= track_count {
+            0
+        } else {
+            track_count - back
+        }
+    } else {
+        0
+    }
+}
+
+priv fn resolve_grid_placement(
+    placement: GridPlacement,
+    explicit_count: u64,
+    fallback_start: u64,
+) -> (u64, u64) {
+    let span: u64 = match placement.span {
+        .Some(sp) => if sp == 0 { 1 } else { sp.to_u64() }
+        .None => 1
+    }
+    match placement.start {
+        .Some(st) => {
+            let s = resolve_grid_line(st, explicit_count)
+            match placement.end {
+                .Some(en) => {
+                    let e = resolve_grid_line(en, explicit_count)
+                    if e > s { (s, e) } else { (s, s + 1) }
+                }
+                .None => (s, s + span)
+            }
+        }
+        .None => match placement.end {
+            .Some(en) => {
+                let e = resolve_grid_line(en, explicit_count)
+                let s = if e >= span { e - span } else { 0 }
+                let final_e = if e > s { e } else { s + span }
+                (s, final_e)
+            }
+            .None => (fallback_start, fallback_start + span)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct GridItemPlacement {
+    idx: u64
+    col_start: u64
+    col_end: u64
+    row_start: u64
+    row_end: u64
+}
+
+priv fn resolve_grid_tracks(
+    tracks: [GridTrack],
+    auto_tracks: [GridTrack],
+    count: u64,
+    available: f32,
+    gap: f32,
+    ctx: ResolveContext,
+    intrinsic_mins: [f32],
+) -> Vec<f32> {
+    let sizes: Vec<f32> = []
+    let fr_weights: Vec<f32> = []
+    let is_auto: Vec<bool> = []
+    let total_fixed: f32 = if count > 1 { gap * (count - 1).to_f32() } else { 0.0 }
+    let total_fr: f32 = 0.0
+    let auto_count: u64 = 0
+
+    for i in 0..count {
+        let track: GridTrack = if i < tracks.len() {
+            tracks[i]
+        } else if !auto_tracks.is_empty() {
+            auto_tracks[i % auto_tracks.len()]
+        } else {
+            .Auto
+        }
+        let min_intr = if i < intrinsic_mins.len() { intrinsic_mins[i] } else { 0.0 }
+
+        match track {
+            .Px(px) => {
+                let v = px * ctx.scale_factor
+                sizes.push(v)
+                fr_weights.push(0.0)
+                is_auto.push(false)
+                total_fixed += v
+            }
+            .Percent(pct) => {
+                let v = available * pct * 0.01
+                sizes.push(v)
+                fr_weights.push(0.0)
+                is_auto.push(false)
+                total_fixed += v
+            }
+            .Fr(fr) => {
+                let w = vogelleiche_math.max_f32(0.0, fr)
+                sizes.push(0.0)
+                fr_weights.push(w)
+                is_auto.push(false)
+                total_fr += w
+            }
+            .MinMax { min, max } => {
+                let min_px: f32 = match min {
+                    .Px(px) => px * ctx.scale_factor
+                    .Percent(pct) => available * pct * 0.01
+                    _ => min_intr
+                }
+                match max {
+                    .Fr(fr) => {
+                        let w = vogelleiche_math.max_f32(0.0, fr)
+                        sizes.push(min_px)
+                        fr_weights.push(w)
+                        is_auto.push(false)
+                        total_fr += w
+                    }
+                    .Px(px) => {
+                        let v = vogelleiche_math.max_f32(min_px, px * ctx.scale_factor)
+                        sizes.push(v)
+                        fr_weights.push(0.0)
+                        is_auto.push(false)
+                        total_fixed += v
+                    }
+                    .Percent(pct) => {
+                        let v = vogelleiche_math.max_f32(min_px, available * pct * 0.01)
+                        sizes.push(v)
+                        fr_weights.push(0.0)
+                        is_auto.push(false)
+                        total_fixed += v
+                    }
+                    _ => {
+                        sizes.push(min_px)
+                        fr_weights.push(0.0)
+                        is_auto.push(true)
+                        total_fixed += min_px
+                        auto_count += 1
+                    }
+                }
+            }
+            .MinContent | .MaxContent => {
+                sizes.push(min_intr)
+                fr_weights.push(0.0)
+                is_auto.push(false)
+                total_fixed += min_intr
+            }
+            .Auto => {
+                sizes.push(min_intr)
+                fr_weights.push(0.0)
+                is_auto.push(true)
+                total_fixed += min_intr
+                auto_count += 1
+            }
+        }
+    }
+
+    let remaining = vogelleiche_math.max_f32(0.0, available - total_fixed)
+    if total_fr > 0.0 {
+        let unit = remaining / total_fr
+        for i in 0..count {
+            if fr_weights[i] > 0.0 {
+                let fr_size = fr_weights[i] * unit
+                if fr_size > sizes[i] {
+                    sizes[i] = fr_size
+                }
+            }
+        }
+    } else if auto_count > 0 && remaining > 0.0 {
+        let extra = remaining / auto_count.to_f32()
+        for i in 0..count {
+            if is_auto[i] {
+                sizes[i] += extra
+            }
+        }
+    }
+
+    sizes
+}
+
+priv fn layout_grid(
+    mut tree: LayoutTree,
+    idx: u64,
+    content_origin: vogelleiche_math.Vec2,
+    content_size: vogelleiche_math.Vec2,
+) {
+    let ctx = tree.context
+    let col_tracks = expand_template_tracks(tree.nodes[idx].style.grid_template_columns.view_of())
+    let row_tracks = expand_template_tracks(tree.nodes[idx].style.grid_template_rows.view_of())
+    let auto_cols = tree.nodes[idx].style.grid_auto_columns.clone()
+    let auto_rows = tree.nodes[idx].style.grid_auto_rows.clone()
+    let flow = tree.nodes[idx].style.grid_auto_flow
+    let col_gap = tree.nodes[idx].style.column_gap.resolve_or(content_size.x, ctx, 0.0)
+    let row_gap = tree.nodes[idx].style.row_gap.resolve_or(content_size.y, ctx, 0.0)
+    let parent_align = tree.nodes[idx].style.align_items
+    let parent_justify = tree.nodes[idx].style.justify_items
+
+    let explicit_cols: u64 = if col_tracks.is_empty() { 1 } else { col_tracks.len() }
+    let explicit_rows: u64 = if row_tracks.is_empty() { 1 } else { row_tracks.len() }
+
+    let placements: Vec<GridItemPlacement> = []
+    let cursor_col: u64 = 0
+    let cursor_row: u64 = 0
+    let max_col = explicit_cols
+    let max_row = explicit_rows
+
+    let kids = tree.nodes[idx].children.clone()
+    for c in kids {
+        if tree.nodes[c].style.display == .None {
+            zero_subtree(mut tree, c)
+            continue
+        }
+        if tree.nodes[c].style.position_type == .Absolute {
+            continue
+        }
+        let gcol = tree.nodes[c].style.grid_column
+        let grow = tree.nodes[c].style.grid_row
+        let has_col = gcol.start.is_some() || gcol.end.is_some()
+        let has_row = grow.start.is_some() || grow.end.is_some()
+
+        let (cs, ce) = resolve_grid_placement(gcol, explicit_cols, cursor_col)
+        let (rs, re) = resolve_grid_placement(grow, explicit_rows, cursor_row)
+
+        if !has_col && !has_row {
+            let is_col_flow = flow == .Column || flow == .ColumnDense
+            if is_col_flow {
+                cursor_row = re
+                if cursor_row >= explicit_rows {
+                    cursor_row = 0
+                    cursor_col += 1
+                }
+            } else {
+                cursor_col = ce
+                if cursor_col >= explicit_cols {
+                    cursor_col = 0
+                    cursor_row += 1
+                }
+            }
+        }
+
+        if ce > max_col {
+            max_col = ce
+        }
+        if re > max_row {
+            max_row = re
+        }
+
+        placements.push(GridItemPlacement {
+            idx: c
+            col_start: cs
+            col_end: ce
+            row_start: rs
+            row_end: re
+        })
+    }
+
+    // Collect intrinsic minimums for single-track items
+    let col_mins: Vec<f32> = Vec.filled(max_col, 0.0)
+    let row_mins: Vec<f32> = Vec.filled(max_row, 0.0)
+    for p in placements {
+        let cm = tree.nodes[p.idx].style.margin.resolve(content_size.x, ctx)
+        let intr = measure_intrinsic_size(tree, p.idx, content_size, .MaxContent, .MaxContent)
+        if p.col_end == p.col_start + 1 {
+            let ow = intr.x + cm.horizontal_sum()
+            if ow > col_mins[p.col_start] {
+                col_mins[p.col_start] = ow
+            }
+        }
+        if p.row_end == p.row_start + 1 {
+            let oh = intr.y + cm.vertical_sum()
+            if oh > row_mins[p.row_start] {
+                row_mins[p.row_start] = oh
+            }
+        }
+    }
+
+    let col_sizes = resolve_grid_tracks(col_tracks.view_of(), auto_cols.view_of(), max_col, content_size.x, col_gap, ctx, col_mins.view_of())
+    let row_sizes = resolve_grid_tracks(row_tracks.view_of(), auto_rows.view_of(), max_row, content_size.y, row_gap, ctx, row_mins.view_of())
+
+    // Prefix offsets for columns and rows
+    let col_offsets: Vec<f32> = []
+    let acc_x: f32 = 0.0
+    for i in 0..max_col {
+        col_offsets.push(acc_x)
+        acc_x += col_sizes[i] + col_gap
+    }
+    let row_offsets: Vec<f32> = []
+    let acc_y: f32 = 0.0
+    for i in 0..max_row {
+        row_offsets.push(acc_y)
+        acc_y += row_sizes[i] + row_gap
+    }
+
+    // Place each grid item within its spanned cell rect
+    for p in placements {
+        let cell_x = col_offsets[p.col_start]
+        let cell_y = row_offsets[p.row_start]
+        let cell_w: f32 = 0.0
+        for ci in p.col_start..p.col_end {
+            cell_w += col_sizes[ci]
+            if ci + 1 < p.col_end {
+                cell_w += col_gap
+            }
+        }
+        let cell_h: f32 = 0.0
+        for ri in p.row_start..p.row_end {
+            cell_h += row_sizes[ri]
+            if ri + 1 < p.row_end {
+                cell_h += row_gap
+            }
+        }
+
+        let cell_size = vogelleiche_math.Vec2.new(cell_w, cell_h)
+        let cm = tree.nodes[p.idx].style.margin.resolve(cell_w, ctx)
+        let cp = tree.nodes[p.idx].style.padding.resolve(cell_w, ctx)
+        let cb = tree.nodes[p.idx].style.border.resolve(cell_w, ctx)
+        let edge_h = cp.horizontal_sum() + cb.horizontal_sum()
+        let edge_v = cp.vertical_sum() + cb.vertical_sum()
+        let bs = tree.nodes[p.idx].style.box_sizing
+
+        let exp_w = resolve_outer_dim(tree.nodes[p.idx].style.width, cell_w, bs, edge_h, ctx)
+        let exp_h = resolve_outer_dim(tree.nodes[p.idx].style.height, cell_h, bs, edge_v, ctx)
+        let (ar_w, ar_h) = apply_aspect_ratio(exp_w, exp_h, tree.nodes[p.idx].style.aspect_ratio)
+        let intr = measure_intrinsic_size(tree, p.idx, cell_size, .Definite(cell_w), .Definite(cell_h))
+
+        let ji = effective_justify(parent_justify, tree.nodes[p.idx].style.justify_self)
+        let ai = effective_align(parent_align, tree.nodes[p.idx].style.align_self)
+
+        let item_w = match ar_w {
+            .Some(w) => w
+            .None => match ji {
+                .Default | .Stretch => vogelleiche_math.max_f32(0.0, cell_w - cm.horizontal_sum())
+                _ => intr.x
+            }
+        }
+        let item_h = match ar_h {
+            .Some(h) => h
+            .None => match ai {
+                .Default | .Stretch => vogelleiche_math.max_f32(0.0, cell_h - cm.vertical_sum())
+                _ => intr.y
+            }
+        }
+
+        let free_x = cell_w - item_w - cm.horizontal_sum()
+        let off_x = match ji {
+            .Center => cm.left + free_x * 0.5
+            .End => cm.left + free_x
+            _ => cm.left
+        }
+        let free_y = cell_h - item_h - cm.vertical_sum()
+        let off_y = match ai {
+            .Center => cm.top + free_y * 0.5
+            .End | .FlexEnd => cm.top + free_y
+            _ => cm.top
+        }
+
+        let pos = vogelleiche_math.Vec2.new(content_origin.x + cell_x + off_x, content_origin.y + cell_y + off_y)
+        layout_node(mut tree, p.idx, pos, .Some(item_w), .Some(item_h), cell_size)
+    }
+}
+
+priv fn layout_node(
+    mut tree: LayoutTree,
+    idx: u64,
+    pos: vogelleiche_math.Vec2,
+    known_w: Option<f32>,
+    known_h: Option<f32>,
+    parent_content: vogelleiche_math.Vec2,
+) {
+    let ctx = tree.context
+    if tree.nodes[idx].style.display == .None {
+        zero_subtree(mut tree, idx)
+        return
+    }
+
+    let pad = tree.nodes[idx].style.padding.resolve(parent_content.x, ctx)
+    let brd = tree.nodes[idx].style.border.resolve(parent_content.x, ctx)
+    let edge_h = pad.horizontal_sum() + brd.horizontal_sum()
+    let edge_v = pad.vertical_sum() + brd.vertical_sum()
+    let bs = tree.nodes[idx].style.box_sizing
+
+    let exp_w: Option<f32> = match known_w {
+        .Some(w) => .Some(w)
+        .None => resolve_outer_dim(tree.nodes[idx].style.width, parent_content.x, bs, edge_h, ctx)
+    }
+    let exp_h: Option<f32> = match known_h {
+        .Some(h) => .Some(h)
+        .None => resolve_outer_dim(tree.nodes[idx].style.height, parent_content.y, bs, edge_v, ctx)
+    }
+    let (ar_w, ar_h) = apply_aspect_ratio(exp_w, exp_h, tree.nodes[idx].style.aspect_ratio)
+
+    let min_w = resolve_outer_dim(tree.nodes[idx].style.min_width, parent_content.x, bs, edge_h, ctx)
+    let max_w = resolve_outer_dim(tree.nodes[idx].style.max_width, parent_content.x, bs, edge_h, ctx)
+    let min_h = resolve_outer_dim(tree.nodes[idx].style.min_height, parent_content.y, bs, edge_v, ctx)
+    let max_h = resolve_outer_dim(tree.nodes[idx].style.max_height, parent_content.y, bs, edge_v, ctx)
+
+    let intrinsic = if ar_w.is_none() || ar_h.is_none() {
+        measure_intrinsic_size(tree, idx, parent_content, .Definite(parent_content.x), .Definite(parent_content.y))
+    } else {
+        vogelleiche_math.Vec2.zero()
+    }
+
+    let w = clamp_dim(ar_w ?? intrinsic.x, min_w, max_w)
+    let h = clamp_dim(ar_h ?? intrinsic.y, min_h, max_h)
+    let size = vogelleiche_math.Vec2.new(w, h)
+
+    finalize_computed_node(mut tree, idx, pos, size, pad, brd)
+
+    let scroll = tree.nodes[idx].scroll_position.offset.mul_scalar(ctx.scale_factor)
+    let content_origin = vogelleiche_math.Vec2.new(
+        pos.x + brd.left + pad.left - scroll.x,
+        pos.y + brd.top + pad.top - scroll.y,
+    )
+    let content_size = vogelleiche_math.Vec2.new(
+        vogelleiche_math.max_f32(0.0, w - edge_h),
+        vogelleiche_math.max_f32(0.0, h - edge_v),
+    )
+
+    match tree.nodes[idx].style.display {
+        .Flex => layout_flex(mut tree, idx, content_origin, content_size)
+        .Grid => layout_grid(mut tree, idx, content_origin, content_size)
+        .Block => layout_block(mut tree, idx, content_origin, content_size)
+        .None => {}
+    }
+
+    layout_absolute_children(mut tree, idx, pos, size, brd, scroll)
+}
+
+priv fn compute_node_own_clip(node: LayoutNode, comp: ComputedNode, scale_factor: f32) -> Option<vogelleiche_math.Rect> {
+    let clip_x = node.style.overflow.x.is_clipped()
+    let clip_y = node.style.overflow.y.is_clipped()
+    if !clip_x && !clip_y {
+        return .None
+    }
+    let base = match node.style.overflow_clip_margin.visual_box {
+        .ContentBox => comp.content_box()
+        .PaddingBox => comp.padding_box()
+        .BorderBox => comp.rect()
+    }
+    let m = node.style.overflow_clip_margin.margin * scale_factor
+    let min_x = if clip_x { base.min.x - m } else { -1_000_000_000.0 }
+    let max_x = if clip_x { base.max.x + m } else { 1_000_000_000.0 }
+    let min_y = if clip_y { base.min.y - m } else { -1_000_000_000.0 }
+    let max_y = if clip_y { base.max.y + m } else { 1_000_000_000.0 }
+    .Some(vogelleiche_math.Rect.new(min_x, min_y, max_x, max_y))
+}
+
+priv fn propagate_clip_rects(
+    mut tree: LayoutTree,
+    idx: u64,
+    inherited: Option<vogelleiche_math.Rect>,
+) {
+    tree.clip_rects[idx] = inherited
+    if tree.nodes[idx].style.display == .None {
+        return
+    }
+    let own = compute_node_own_clip(tree.nodes[idx], tree.computed[idx], tree.context.scale_factor)
+    let next_clip: Option<vogelleiche_math.Rect> = match inherited {
+        .Some(a) => match own {
+            .Some(b) => .Some(a.intersect(b))
+            .None => .Some(a)
+        }
+        .None => own
+    }
+    let kids = tree.nodes[idx].children.clone()
+    for c in kids {
+        propagate_clip_rects(mut tree, c, next_clip)
+    }
+}
+
+/// Computes layout and clipping rectangles for all roots in `tree`.
+pub fn LayoutTree.compute_layout(mut tree: LayoutTree) {
+    let viewport = tree.context.physical_size
+    let roots = tree.roots.clone()
+    for r in roots {
+        layout_node(mut tree, r, vogelleiche_math.Vec2.zero(), .None, .None, viewport)
+        propagate_clip_rects(mut tree, r, .None)
+    }
+}
+
+@derive(Copy)
+priv struct StackEntry {
+    idx: u64
+    global_z: i32
+    local_z: i32
+    order: u64
+}
+
+priv fn collect_stack_entries(
+    tree: LayoutTree,
+    idx: u64,
+    inherited_global: i32,
+    mut counter: u64,
+    mut out: Vec<StackEntry>,
+) {
+    if tree.nodes[idx].style.display == .None {
+        return
+    }
+    let gz = match tree.nodes[idx].global_z_index {
+        .Some(g) => g.value
+        .None => inherited_global
+    }
+    let lz = tree.nodes[idx].z_index.value
+    let order = counter
+    counter += 1
+    out.push(StackEntry { idx, global_z: gz, local_z: lz, order })
+    for c in tree.nodes[idx].children {
+        collect_stack_entries(tree, c, gz, mut counter, mut out)
+    }
+}
+
+/// Builds the z-sorted `UiStack` for `tree` and writes each node's `ComputedNode.stack_index`.
+pub fn LayoutTree.compute_ui_stack(mut tree: LayoutTree) -> UiStack {
+    let entries: Vec<StackEntry> = []
+    let counter: u64 = 0
+    for r in tree.roots {
+        collect_stack_entries(tree, r, 0, mut counter, mut entries)
+    }
+
+    entries.sort_by { a, b =>
+        if a.global_z != b.global_z {
+            if a.global_z < b.global_z { .Less } else { .Greater }
+        } else if a.local_z != b.local_z {
+            if a.local_z < b.local_z { .Less } else { .Greater }
+        } else if a.order < b.order {
+            .Less
+        } else if a.order > b.order {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let stack = UiStack.default()
+    let si: u32 = 0
+    for e in entries {
+        tree.computed[e.idx].stack_index = si
+        stack.push(tree.nodes[e.idx].entity)
+        si += 1
+    }
+    stack
+}
+
+/// Collects `UiPickableNode` snapshots for all nodes in `tree`.
+pub fn LayoutTree.pickable_nodes(tree: LayoutTree) -> Vec<UiPickableNode> {
+    let out: Vec<UiPickableNode> = []
+    for i in 0..tree.nodes.len() {
+        out.push(UiPickableNode {
+            entity: tree.nodes[i].entity
+            computed: tree.computed[i].clone()
+            clip_rect: tree.clip_rects[i]
+            focus_policy: tree.nodes[i].focus_policy
+            pickable: tree.nodes[i].pickable
+        })
+    }
+    out
+}
