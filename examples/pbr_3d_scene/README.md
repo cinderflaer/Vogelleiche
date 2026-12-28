@@ -10,12 +10,14 @@ Demonstrates:
 - `RenderGraph` + `Bloom` + `Fxaa` + `Tonemapping` (`vogelleiche_render`, `vogelleiche_post_process`, `vogelleiche_anti_alias`, `vogelleiche_core_pipeline`)
 - Solari ReSTIR `Reservoir` (`vogelleiche_solari`)
 - GLB 2.0 binary container round-trip (`vogelleiche_gltf`)
-- Z-buffered Lambertian 3D software rasterization via `vogelleiche.FrameRenderer` -> BMP + ASCII preview
+- Z-buffered Lambertian 3D software rasterization via `vogelleiche.FrameRenderer` with 5×7 pixel-font `"VOGELLEICHE PBR 3D"` HUD overlay -> BMP/PPM export (`--save <path>`), 24-bit TrueColor ANSI (`--ansi`), and ASCII preview
 
 ## Run
 
 ```sh
-cd blood
 blood test pbr_3d_scene
-blood build pbr_3d_scene.main -o /tmp/vl_pbr_3d_scene && /tmp/vl_pbr_3d_scene
+blood build pbr_3d_scene.main --release -o /tmp/vl_pbr_3d_scene
+/tmp/vl_pbr_3d_scene
+/tmp/vl_pbr_3d_scene --ansi
+/tmp/vl_pbr_3d_scene --save /tmp/pbr_3d_scene.bmp
 ```

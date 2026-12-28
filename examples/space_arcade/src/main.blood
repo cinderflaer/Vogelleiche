@@ -13,6 +13,8 @@ pub struct ArcadeRunReport {
     pub hud_nodes: u64
     pub pause_button_ready: bool
     pub ascii_frame: str
+    pub ansi_frame: str
+    pub renderer: vogelleiche.FrameRenderer
 }
 
 priv fn synthesize_laser_beep_wav() -> Vec<u8> {
@@ -34,7 +36,8 @@ priv fn synthesize_laser_beep_wav() -> Vec<u8> {
 
 /// Runs a full 40-frame 2D Space Arcade simulation with scripted input, lasers,
 /// alien formation, `vogelleiche_shape.Aabb2d` hit detection, `vogelleiche_ui` HUD,
-/// `vogelleiche_audio` WAV synthesis, and a `128x72` Pure-Blood framebuffer render.
+/// pixel-font score/lives banner, `vogelleiche_audio` WAV synthesis, and a `128x72`
+/// Pure-Blood framebuffer render.
 pub fn run_space_arcade() -> ArcadeRunReport {
     let game = vogelleiche.Game.new("Space Arcade")
         .with_resolution(128, 72)
@@ -46,7 +49,7 @@ pub fn run_space_arcade() -> ArcadeRunReport {
     let hud_root_style = vogelleiche_ui.Node.default()
     hud_root_style.display = .Flex
     hud_root_style.width = .Px(128.0)
-    hud_root_style.height = .Px(9.0)
+    hud_root_style.height = .Px(11.0)
     let hud_root = game.add_ui_panel(
         .None,
         move hud_root_style,
@@ -54,21 +57,21 @@ pub fn run_space_arcade() -> ArcadeRunReport {
     )
 
     let score_style = vogelleiche_ui.Node.default()
-    score_style.width = .Px(48.0)
-    score_style.height = .Px(7.0)
+    score_style.width = .Px(66.0)
+    score_style.height = .Px(9.0)
     let _score_panel = game.add_ui_panel(
         .Some(hud_root),
         move score_style,
-        vogelleiche_color.Color.srgba(0.18, 0.80, 0.55, 0.95),
+        vogelleiche_color.Color.srgba(0.14, 0.45, 0.36, 0.95),
     )
 
     let lives_style = vogelleiche_ui.Node.default()
-    lives_style.width = .Px(36.0)
-    lives_style.height = .Px(7.0)
+    lives_style.width = .Px(54.0)
+    lives_style.height = .Px(9.0)
     let lives_panel = game.add_ui_panel(
         .Some(hud_root),
         move lives_style,
-        vogelleiche_color.Color.srgba(0.92, 0.32, 0.25, 0.95),
+        vogelleiche_color.Color.srgba(0.56, 0.18, 0.20, 0.95),
     )
     let pause_btn = vogelleiche_ui_widgets.Button.new()
     let pause_ready = pause_btn
@@ -203,13 +206,20 @@ pub fn run_space_arcade() -> ArcadeRunReport {
         }
     }
 
-    // Draw starfield & aiming gizmo overlay on the final rendered frame.
+    // Draw starfield, aiming gizmo, and crisp 5x7 pixel-font HUD text on the final frame.
     game.renderer.draw_circle(16, 48, 1, vogelleiche_color.Color.srgb(0.75, 0.85, 1.0))
     game.renderer.draw_circle(108, 42, 1, vogelleiche_color.Color.srgb(0.85, 0.90, 1.0))
     game.renderer.draw_gizmo_segment(
         game.sprites[ship_idx].position,
         vogelleiche_math.Vec2.new(game.sprites[ship_idx].position.x, 12.0),
         vogelleiche_color.Color.srgba(0.25, 0.95, 0.60, 0.45),
+    )
+    game.renderer.draw_text(
+        4,
+        2,
+        "SCORE ${score}  LIVES ${lives}",
+        1,
+        vogelleiche_color.Color.srgb(0.98, 0.99, 1.0),
     )
 
     let remaining: u64 = 0
@@ -225,6 +235,7 @@ pub fn run_space_arcade() -> ArcadeRunReport {
         .Err(_) => []
     }
     let ascii = game.renderer.to_ascii_preview(40, 14)
+    let ansi = game.renderer.to_ansi_truecolor(64, 18)
 
     ArcadeRunReport {
         frames_simulated: game.engine.frame_count.value
@@ -238,21 +249,57 @@ pub fn run_space_arcade() -> ArcadeRunReport {
         hud_nodes: game.engine.layout_tree.computed.len()
         pause_button_ready: pause_ready
         ascii_frame: move ascii
+        ansi_frame: move ansi
+        renderer: move game.renderer
     }
 }
 
-/// CLI entry point running `run_space_arcade()` and printing the summary + ASCII framebuffer.
+/// CLI entry point running `run_space_arcade()`, supporting `--ansi` (24-bit TrueColor
+/// half-block terminal output) and `--save <path>` (BMP/PPM disk export).
 pub fn main() -> u8 {
     let r = run_space_arcade()
-    let out = "=== Space Arcade (Pure Blood) ===\n"
-    out.push("frames=${r.frames_simulated} score=${r.score} lives=${r.lives} shots=${r.shots_fired} hits=${r.hits_scored} aliens_left=${r.aliens_remaining}\n")
-    out.push("hud_nodes=${r.hud_nodes} laser_wav_bytes=${r.laser_wav_bytes} bmp_bytes=${r.bmp_bytes}\n")
-    out.push("${r.ascii_frame}\n")
     let ok = provide { std.sys.Host } {
-        match try std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) {
+        let args = std.os.args()
+        let use_ansi = false
+        let save_path = ""
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--ansi" {
+                use_ansi = true
+            } else if args[i] == "--save" && i + 1 < args.len() {
+                i += 1
+                save_path = args[i].clone()
+            }
+            i += 1
+        }
+
+        let save_ok = if save_path.is_empty() {
+            true
+        } else if save_path.ends_with(".ppm") {
+            let saved: Option<()> = try r.renderer.save_ppm(save_path)
+            saved.is_some()
+        } else {
+            let saved: Option<()> = try r.renderer.save_bmp(save_path)
+            saved.is_some()
+        }
+
+        let out = "=== Space Arcade (Pure Blood) ===\n"
+        out.push("frames=${r.frames_simulated} score=${r.score} lives=${r.lives} shots=${r.shots_fired} hits=${r.hits_scored} aliens_left=${r.aliens_remaining}\n")
+        out.push("hud_nodes=${r.hud_nodes} laser_wav_bytes=${r.laser_wav_bytes} bmp_bytes=${r.bmp_bytes}\n")
+        if !save_path.is_empty() {
+            out.push("saved=${save_path}\n")
+        }
+        if use_ansi {
+            out.push("${r.ansi_frame}\n")
+        } else {
+            out.push("${r.ascii_frame}\n")
+        }
+
+        let write_ok = match try std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) {
             .Ok(_) => true
             .Err(_) => false
         }
+        save_ok && write_ok
     }
     if ok && r.frames_simulated == 40 && r.hits_scored > 0 && r.bmp_bytes == 54 + 128 * 72 * 4 {
         0
