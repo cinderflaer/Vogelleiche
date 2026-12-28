@@ -1,8 +1,8 @@
 (() => {
   "use strict";
 
-  const WIDTH = 320;
-  const HEIGHT = 180;
+  const WIDTH = 640;
+  const HEIGHT = 360;
   const WASM_URL = "dist/vogelleiche_demos.wasm";
 
   const BTN_JUMP = 1;
@@ -22,8 +22,8 @@
       ["SPACE", "Bunny-hop chain & airborne Wall-Kick"],
       ["SHIFT / C + SPACE", "Slam-Storage dive -> super-jump launch"],
       ["LMB / F", "Rocket launcher (look down or near wall = Rocket Jump)"],
-      ["RMB / G", "Gravity-Flip anti-G pulse (+ emerald jump-pads)"],
-      ["TAB / R / M", "Toggle AI Auto-Pilot / Restart / Audio"],
+      ["RMB / G", "Gravity-Flip low-G air-glide + dash (+ emerald jump-pads)"],
+      ["F11 / TAB / R / M", "Fullscreen / AI Auto-Pilot / Restart / Audio"],
     ],
     1: [
       ["A / D or ARROWS", "Strafe starfighter across sector"],
@@ -53,6 +53,7 @@
   const btnAudio = document.getElementById("btn-audio");
   const btnRestart = document.getElementById("btn-restart");
   const btnFullscreen = document.getElementById("btn-fullscreen");
+  const btnExitFs = document.getElementById("btn-exit-fs");
   const tabButtons = Array.from(document.querySelectorAll(".tab-btn"));
 
   let wasm = null;
@@ -213,14 +214,37 @@
     }
   }
 
+  function isFullscreen() {
+    return document.fullscreenElement === viewportFrame || document.webkitFullscreenElement === viewportFrame;
+  }
+
+  function toggleFullscreen() {
+    if (!isFullscreen()) {
+      const req = viewportFrame.requestFullscreen || viewportFrame.webkitRequestFullscreen;
+      if (req) req.call(viewportFrame).catch(() => {});
+    } else {
+      const exit = document.exitFullscreen || document.webkitExitFullscreen;
+      if (exit) exit.call(document).catch(() => {});
+    }
+  }
+
   function syncButtonsUi() {
     if (!wasm) return;
     const isAuto = wasm.vl_stat(statePtr, 8) !== 0;
+    const locked = document.pointerLockElement === canvas;
+    const fs = isFullscreen();
+    viewportFrame.classList.toggle("is-fs-locked", fs && locked);
+
     btnAuto.textContent = isAuto ? "AUTO-PILOT: ON [TAB]" : "AUTO-PILOT: OFF [TAB]";
     btnAuto.classList.toggle("is-toggled", isAuto);
     btnAudio.textContent = audioEnabled ? "AUDIO: ON [M]" : "AUDIO: OFF [M]";
     btnAudio.classList.toggle("is-toggled", audioEnabled);
-    if (document.pointerLockElement === canvas) {
+    btnFullscreen.textContent = fs ? "EXIT FULLSCREEN [F11]" : "FULLSCREEN [F11]";
+    btnFullscreen.classList.toggle("is-toggled", fs);
+
+    if (fs && !locked) {
+      statusPill.textContent = "CLICK CANVAS TO LOCK MOUSE \u00B7 ESC EXIT \u00B7 TAB AI \u00B7 R RESTART";
+    } else if (locked) {
       statusPill.textContent = "POINTER LOCKED — ESC TO RELEASE";
     } else if (currentDemo === 2) {
       statusPill.textContent = "DRAG CANVAS OR WASD TO ORBIT";
@@ -304,10 +328,14 @@
 
   // Input listeners
   window.addEventListener("keydown", (ev) => {
-    if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Tab"].includes(ev.code)) {
+    if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Tab", "F11"].includes(ev.code)) {
       ev.preventDefault();
     }
     ensureAudio();
+    if (ev.code === "F11") {
+      toggleFullscreen();
+      return;
+    }
     if (ev.code === "Tab") {
       pulseButtons |= BTN_AUTOPILOT;
       return;
@@ -340,6 +368,7 @@
     dragging = false;
   });
 
+  viewportFrame.addEventListener("contextmenu", (ev) => ev.preventDefault());
   canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
 
   canvas.addEventListener("mousedown", (ev) => {
@@ -364,12 +393,15 @@
 
   window.addEventListener("mousemove", (ev) => {
     if (document.pointerLockElement === canvas || dragging) {
+      if (Math.abs(ev.movementX) > 120 || Math.abs(ev.movementY) > 120) return;
       mouseDx += ev.movementX;
       mouseDy += ev.movementY;
     }
   });
 
   document.addEventListener("pointerlockchange", syncButtonsUi);
+  document.addEventListener("fullscreenchange", syncButtonsUi);
+  document.addEventListener("webkitfullscreenchange", syncButtonsUi);
 
   for (const btn of tabButtons) {
     btn.addEventListener("click", () => {
@@ -406,12 +438,15 @@
   });
 
   btnFullscreen.addEventListener("click", () => {
-    if (!document.fullscreenElement && viewportFrame.requestFullscreen) {
-      viewportFrame.requestFullscreen().catch(() => {});
-    } else if (document.fullscreenElement && document.exitFullscreen) {
-      document.exitFullscreen().catch(() => {});
-    }
+    toggleFullscreen();
   });
+
+  if (btnExitFs) {
+    btnExitFs.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (isFullscreen()) toggleFullscreen();
+    });
+  }
 
   async function boot() {
     renderControlsLegend(0);
