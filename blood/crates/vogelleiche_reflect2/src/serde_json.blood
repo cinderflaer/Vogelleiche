@@ -1,0 +1,485 @@
+namespace vogelleiche_reflect2
+
+/// Encodes a `Reflect2Value` into compact RFC 8259 JSON (unwrapped value form,
+/// matching `TypedReflectSerializer`).
+pub fn to_json(value: Reflect2Value) -> str {
+    vogelleiche_reflect.reflect_to_json(value.value)
+}
+
+/// Encodes a `Reflect2Value` into pretty-printed RFC 8259 JSON.
+pub fn to_json_pretty(value: Reflect2Value) -> str fails { Reflect2Error } {
+    vogelleiche_reflect.reflect_to_json_pretty(value.value) catch {
+        e => fail .JsonError { message: std.text.show(e) }
+    }
+}
+
+/// Encodes a `Reflect2Value` in the reflection v2 type-path envelope format:
+/// `{"full::TypePath": <value>}` (matching `ReflectSerializer`).
+pub fn to_json_wrapped(value: Reflect2Value) -> str {
+    let out = "{"
+    out.push(std.json.encode(value.type_path))
+    out.push(":")
+    out.push(to_json(value))
+    out.push("}")
+    out
+}
+
+/// Encodes a `Reflect2Value` in pretty-printed reflection v2 envelope format.
+pub fn to_json_wrapped_pretty(value: Reflect2Value) -> str fails { Reflect2Error } {
+    let compact = to_json_wrapped(value)
+    std.json.format_pretty(compact) catch {
+        e => fail .JsonError { message: std.text.show(e) }
+    }
+}
+
+/// Decodes a schema-less JSON string into a `Reflect2Value`.
+pub fn from_json_dynamic(text: str) -> Reflect2Value fails { Reflect2Error } {
+    let v1 = vogelleiche_reflect.reflect_from_json(text) catch {
+        e => fail .JsonError { message: std.text.show(e) }
+    }
+    infer_reflect2_value(move v1)
+}
+
+/// Decodes a JSON string into a `Reflect2Value` guided by `meta` and `reg`
+/// (recursively resolving nested registered types, field defaults, and ignored fields).
+pub fn from_json_typed(
+    text: str,
+    meta: TypeMeta,
+    reg: Reflect2Registry,
+) -> Reflect2Value fails { Reflect2Error } {
+    from_json_typed_with_defaults(text, meta, reg, false)?
+}
+
+/// Decodes a JSON string into a `Reflect2Value` guided by `meta` and `reg`.
+/// When `use_type_defaults` is `true`, missing struct/variant fields without a per-field
+/// default fall back to the field type's registered default in `reg`.
+pub fn from_json_typed_with_defaults(
+    text: str,
+    meta: TypeMeta,
+    reg: Reflect2Registry,
+    use_type_defaults: bool,
+) -> Reflect2Value fails { Reflect2Error } {
+    let dom = std.json.Value.parse(text) catch {
+        e => fail .JsonError { message: std.text.show(e) }
+    }
+    let v1 = decode_dom_with_meta(dom, meta, reg, use_type_defaults)?
+    Reflect2Value.from_meta(meta, move v1)
+}
+
+/// Decodes a type-path wrapped JSON envelope `{"full::TypePath": <value>}`
+/// (matching `ReflectDeserializer`), resolving the type in `reg` by full path or
+/// unambiguous short path.
+pub fn from_json_wrapped(
+    text: str,
+    reg: Reflect2Registry,
+) -> Reflect2Value fails { Reflect2Error } {
+    from_json_wrapped_with_defaults(text, reg, false)?
+}
+
+/// Decodes a type-path wrapped JSON envelope with optional type-level missing-field defaults.
+pub fn from_json_wrapped_with_defaults(
+    text: str,
+    reg: Reflect2Registry,
+    use_type_defaults: bool,
+) -> Reflect2Value fails { Reflect2Error } {
+    let dom = std.json.Value.parse(text) catch {
+        e => fail .JsonError { message: std.text.show(e) }
+    }
+    match dom {
+        .Object { keys, values } => {
+            if keys.len() != 1 {
+                fail .JsonError { message: "expected single-key envelope object {\"TypePath\": value}" }
+            }
+            let tp = keys[0]
+            let entry = resolve_registration(reg, tp)?
+            let v1 = decode_dom_with_meta(values[0], entry.meta, reg, use_type_defaults)?
+            Reflect2Value.from_meta(entry.meta, move v1)
+        }
+        _ => fail .JsonError { message: "expected JSON object for wrapped reflected value" }
+    }
+}
+
+priv fn resolve_registration(
+    reg: Reflect2Registry,
+    path: str,
+) -> TypeRegistration2 fails { Reflect2Error } {
+    if reg.get_with_type_path(path) is .Some(entry) {
+        return entry
+    }
+    if reg.is_ambiguous(path) {
+        fail .AmbiguousShortPath { short_path: path.clone() }
+    }
+    let .Some(entry) = reg.get_with_short_type_path(path) else {
+        fail .UnknownType { path: path.clone() }
+    }
+    entry
+}
+
+priv fn decode_dom_for_type_id(
+    dom: std.json.Value,
+    type_id: TypeId2,
+    reg: Reflect2Registry,
+    use_type_defaults: bool,
+) -> vogelleiche_reflect.ReflectValue fails { Reflect2Error } {
+    if reg.get_meta(type_id) is .Some(child_meta) {
+        return decode_dom_with_meta(dom, child_meta, reg, use_type_defaults)?
+    }
+    decode_dom_dynamic(dom)
+}
+
+priv fn decode_dom_dynamic(dom: std.json.Value) -> vogelleiche_reflect.ReflectValue {
+    match dom {
+        .Null => .Unit
+        .Bool { value } => .Bool { value }
+        .Number { .. } => {
+            if dom.as_i64() is .Some(n) {
+                return .I64 { value: n }
+            }
+            if dom.as_u64() is .Some(n) {
+                return .U64 { value: n }
+            }
+            .F64 { value: dom.as_f64() ?? 0.0 }
+        }
+        .Str { value } => .Str { value: value.clone() }
+        .List { items } => {
+            let list = vogelleiche_reflect.DynamicList.new()
+            for i in 0..items.len() {
+                list.push(decode_dom_dynamic(items[i]))
+            }
+            .List { value: move list }
+        }
+        .Object { keys, values } => {
+            let s = vogelleiche_reflect.DynamicStruct.new()
+            for i in 0..keys.len() {
+                s.insert(keys[i], decode_dom_dynamic(values[i]))
+            }
+            .Struct { value: move s }
+        }
+    }
+}
+
+priv fn decode_named_fields(
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    fields: Vec<NamedFieldMeta>,
+    ignored_fields: Vec<NamedFieldMeta>,
+    reg: Reflect2Registry,
+    use_type_defaults: bool,
+) -> vogelleiche_reflect.DynamicStruct fails { Reflect2Error } {
+    let key_map: Map<str, u64> = Map.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        key_map.insert(keys[i].clone(), i)
+    }
+
+    let out = vogelleiche_reflect.DynamicStruct.new()
+    for i in 0..fields.len() {
+        let fm = fields[i]
+        if key_map.lookup(fm.name) is .Some(val_idx) {
+            let decoded = decode_dom_for_type_id(values[val_idx], fm.type_id, reg, use_type_defaults)?
+            out.insert(fm.name, move decoded)
+        } else if fm.default_value is .Some(def_v) {
+            out.insert(fm.name, def_v.clone())
+        } else if use_type_defaults {
+            if reg.get(fm.type_id) is .Some(freg) {
+                if freg.create_default() is .Some(def_val) {
+                    out.insert(fm.name, move def_val.value)
+                } else {
+                    fail .MissingField { field: fm.name.clone() }
+                }
+            } else {
+                fail .MissingField { field: fm.name.clone() }
+            }
+        } else {
+            fail .MissingField { field: fm.name.clone() }
+        }
+    }
+
+    for i in 0..ignored_fields.len() {
+        let ig = ignored_fields[i]
+        if ig.default_value is .Some(def_v) {
+            out.insert(ig.name, def_v.clone())
+        }
+    }
+    out
+}
+
+priv fn decode_dom_with_meta(
+    dom: std.json.Value,
+    meta: TypeMeta,
+    reg: Reflect2Registry,
+    use_type_defaults: bool,
+) -> vogelleiche_reflect.ReflectValue fails { Reflect2Error } {
+    match meta.body {
+        .Opaque { meta: om } => match om.primitive {
+            .Unit => match dom {
+                .Null => .Unit
+                _ => fail .JsonError { message: "expected JSON null for unit type" }
+            }
+            .Bool => match dom {
+                .Bool { value } => .Bool { value }
+                _ => fail .JsonError { message: "expected JSON boolean" }
+            }
+            .Int => match dom {
+                .Number { .. } => {
+                    if meta.type_path() == "u8"
+                        || meta.type_path() == "u16"
+                        || meta.type_path() == "u32"
+                        || meta.type_path() == "u64"
+                    {
+                        if dom.as_u64() is .Some(n) {
+                            return .U64 { value: n }
+                        }
+                    }
+                    if dom.as_i64() is .Some(n) {
+                        return .I64 { value: n }
+                    }
+                    if dom.as_u64() is .Some(n) {
+                        return .U64 { value: n }
+                    }
+                    fail .JsonError { message: "expected JSON integer" }
+                }
+                _ => fail .JsonError { message: "expected JSON integer" }
+            }
+            .Float => match dom {
+                .Number { .. } => {
+                    let .Some(f) = dom.as_f64() else {
+                        fail .JsonError { message: "expected JSON float" }
+                    }
+                    .F64 { value: f }
+                }
+                _ => fail .JsonError { message: "expected JSON float" }
+            }
+            .Char => match dom {
+                .Str { value } => .Str { value: value.clone() }
+                _ => fail .JsonError { message: "expected JSON string for char" }
+            }
+            .String => match dom {
+                .Str { value } => .Str { value: value.clone() }
+                _ => fail .JsonError { message: "expected JSON string" }
+            }
+            .Never => fail .JsonError { message: "cannot deserialize never type" }
+            .Opaque => decode_dom_dynamic(dom)
+        }
+        .Struct { meta: sm } => match dom {
+            .Object { keys, values } => {
+                let s = decode_named_fields(
+                    keys,
+                    values,
+                    sm.fields,
+                    sm.ignored_fields,
+                    reg,
+                    use_type_defaults,
+                )?
+                .Struct { value: s.with_type_name(meta.type_path()) }
+            }
+            _ => fail .JsonError { message: "expected JSON object for struct" }
+        }
+        .TupleStruct { meta: tsm } => match dom {
+            .List { items } => {
+                if items.len() != tsm.fields.len() {
+                    fail .ArrayLengthMismatch { expected: tsm.fields.len(), actual: items.len() }
+                }
+                let ts = vogelleiche_reflect.DynamicTupleStruct.new()
+                    .with_type_name(meta.type_path())
+                for i in 0..items.len() {
+                    let decoded = decode_dom_for_type_id(
+                        items[i],
+                        tsm.fields[i].type_id,
+                        reg,
+                        use_type_defaults,
+                    )?
+                    ts.insert(move decoded)
+                }
+                .TupleStruct { value: move ts }
+            }
+            _ => fail .JsonError { message: "expected JSON array for tuple struct" }
+        }
+        .Tuple { meta: tm } => match dom {
+            .List { items } => {
+                if items.len() != tm.fields.len() {
+                    fail .ArrayLengthMismatch { expected: tm.fields.len(), actual: items.len() }
+                }
+                let t = vogelleiche_reflect.DynamicTuple.new()
+                for i in 0..items.len() {
+                    let decoded = decode_dom_for_type_id(
+                        items[i],
+                        tm.fields[i].type_id,
+                        reg,
+                        use_type_defaults,
+                    )?
+                    t.insert(move decoded)
+                }
+                .Tuple { value: move t }
+            }
+            _ => fail .JsonError { message: "expected JSON array for tuple" }
+        }
+        .List { meta: lm } => match dom {
+            .List { items } => {
+                let l = vogelleiche_reflect.DynamicList.new()
+                for i in 0..items.len() {
+                    let decoded = decode_dom_for_type_id(
+                        items[i],
+                        lm.item_type_id,
+                        reg,
+                        use_type_defaults,
+                    )?
+                    l.push(move decoded)
+                }
+                .List { value: move l }
+            }
+            _ => fail .JsonError { message: "expected JSON array for list" }
+        }
+        .Array { meta: am } => match dom {
+            .List { items } => {
+                if items.len() != am.len {
+                    fail .ArrayLengthMismatch { expected: am.len, actual: items.len() }
+                }
+                let out: Vec<vogelleiche_reflect.ReflectValue> = Vec.with_capacity(items.len())
+                for i in 0..items.len() {
+                    let decoded = decode_dom_for_type_id(
+                        items[i],
+                        am.item_type_id,
+                        reg,
+                        use_type_defaults,
+                    )?
+                    out.push(move decoded)
+                }
+                .Array { value: vogelleiche_reflect.DynamicArray.new(move out) }
+            }
+            _ => fail .JsonError { message: "expected JSON array for fixed array" }
+        }
+        .Map { meta: mm } => match dom {
+            .Object { keys, values } => {
+                let m = vogelleiche_reflect.DynamicMap.new()
+                for i in 0..keys.len() {
+                    let dv = decode_dom_for_type_id(
+                        values[i],
+                        mm.value_type_id,
+                        reg,
+                        use_type_defaults,
+                    )?
+                    let _ = m.insert_str(keys[i], move dv)
+                }
+                .Map { value: move m }
+            }
+            .List { items } => {
+                let m = vogelleiche_reflect.DynamicMap.new()
+                for i in 0..items.len() {
+                    match items[i] {
+                        .List { items: pair } => {
+                            if pair.len() != 2 {
+                                fail .JsonError { message: "expected [key, value] pair for map entry" }
+                            }
+                            let dk = decode_dom_for_type_id(
+                                pair[0],
+                                mm.key_type_id,
+                                reg,
+                                use_type_defaults,
+                            )?
+                            let dv = decode_dom_for_type_id(
+                                pair[1],
+                                mm.value_type_id,
+                                reg,
+                                use_type_defaults,
+                            )?
+                            let _ = m.insert(move dk, move dv)
+                        }
+                        _ => fail .JsonError { message: "expected [key, value] pair for map entry" }
+                    }
+                }
+                .Map { value: move m }
+            }
+            _ => fail .JsonError { message: "expected JSON object or pair array for map" }
+        }
+        .Set { meta: sm } => match dom {
+            .List { items } => {
+                let s = vogelleiche_reflect.DynamicSet.new()
+                for i in 0..items.len() {
+                    let decoded = decode_dom_for_type_id(
+                        items[i],
+                        sm.value_type_id,
+                        reg,
+                        use_type_defaults,
+                    )?
+                    let _ = s.insert(move decoded)
+                }
+                .Set { value: move s }
+            }
+            _ => fail .JsonError { message: "expected JSON array for set" }
+        }
+        .Enum { meta: em } => match dom {
+            .Str { value: vname } => {
+                let .Some(vidx) = em.variant_index(vname) else {
+                    fail .MissingVariant { variant: vname.clone() }
+                }
+                let e = vogelleiche_reflect.DynamicEnum.unit(vname)
+                    .with_type_name(meta.type_path())
+                    .with_variant_index(vidx)
+                .Enum { value: move e }
+            }
+            .Object { keys, values } => {
+                if keys.len() != 1 {
+                    fail .JsonError { message: "expected single-key JSON object for enum variant" }
+                }
+                let vname = keys[0]
+                let .Some(vidx) = em.variant_index(vname) else {
+                    fail .MissingVariant { variant: vname.clone() }
+                }
+                let .Some(vmeta) = em.variant_at(vidx) else {
+                    fail .MissingVariant { variant: vname.clone() }
+                }
+                match vmeta {
+                    .Unit { .. } => {
+                        let e = vogelleiche_reflect.DynamicEnum.unit(vname)
+                            .with_type_name(meta.type_path())
+                            .with_variant_index(vidx)
+                        .Enum { value: move e }
+                    }
+                    .Tuple { fields, .. } => match values[0] {
+                        .List { items } => {
+                            if items.len() != fields.len() {
+                                fail .ArrayLengthMismatch {
+                                    expected: fields.len(),
+                                    actual: items.len(),
+                                }
+                            }
+                            let t = vogelleiche_reflect.DynamicTuple.new()
+                            for i in 0..items.len() {
+                                let decoded = decode_dom_for_type_id(
+                                    items[i],
+                                    fields[i].type_id,
+                                    reg,
+                                    use_type_defaults,
+                                )?
+                                t.insert(move decoded)
+                            }
+                            let e = vogelleiche_reflect.DynamicEnum.tuple(vname, move t)
+                                .with_type_name(meta.type_path())
+                                .with_variant_index(vidx)
+                            .Enum { value: move e }
+                        }
+                        _ => fail .JsonError { message: "expected JSON array for tuple enum variant" }
+                    }
+                    .Struct { fields, .. } => match values[0] {
+                        .Object { keys: fkeys, values: fvals } => {
+                            let s = decode_named_fields(
+                                fkeys,
+                                fvals,
+                                fields,
+                                [],
+                                reg,
+                                use_type_defaults,
+                            )?
+                            let e = vogelleiche_reflect.DynamicEnum.struct_variant(vname, move s)
+                                .with_type_name(meta.type_path())
+                                .with_variant_index(vidx)
+                            .Enum { value: move e }
+                        }
+                        _ => fail .JsonError { message: "expected JSON object for struct enum variant" }
+                    }
+                }
+            }
+            _ => fail .JsonError { message: "expected JSON string or object for enum" }
+        }
+    }
+}
