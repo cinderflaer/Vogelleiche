@@ -1,0 +1,324 @@
+namespace vogelleiche_image
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "texture format metadata and usages bitflags" {
+    assert(TextureFormat.R8Unorm.pixel_size_bytes() == 1)
+    assert(TextureFormat.Rg8Unorm.pixel_size_bytes() == 2)
+    assert(TextureFormat.Rgba8Unorm.pixel_size_bytes() == 4)
+    assert(TextureFormat.Rgba8UnormSrgb.pixel_size_bytes() == 4)
+    assert(TextureFormat.Bgra8Unorm.pixel_size_bytes() == 4)
+    assert(TextureFormat.Bgra8UnormSrgb.pixel_size_bytes() == 4)
+    assert(TextureFormat.Rgba16Float.pixel_size_bytes() == 8)
+    assert(TextureFormat.Rgba32Float.pixel_size_bytes() == 16)
+    assert(TextureFormat.Depth32Float.pixel_size_bytes() == 4)
+    assert(TextureFormat.Depth24PlusStencil8.pixel_size_bytes() == 4)
+
+    assert(TextureFormat.Rgba8UnormSrgb.is_srgb())
+    assert(TextureFormat.Bgra8UnormSrgb.is_srgb())
+    assert(!TextureFormat.Rgba8Unorm.is_srgb())
+    assert(TextureFormat.Rgba8Unorm.add_srgb_suffix() == .Rgba8UnormSrgb)
+    assert(TextureFormat.Bgra8UnormSrgb.remove_srgb_suffix() == .Bgra8Unorm)
+    assert(TextureFormat.Depth32Float.is_depth())
+
+    let u = TextureUsages.default()
+    assert(u.contains(TEXTURE_USAGE_TEXTURE_BINDING))
+    assert(u.contains(TEXTURE_USAGE_COPY_DST))
+    assert(!u.contains(TEXTURE_USAGE_RENDER_ATTACHMENT))
+    u.insert(TEXTURE_USAGE_RENDER_ATTACHMENT)
+    assert(u.contains(TEXTURE_USAGE_RENDER_ATTACHMENT))
+    u.remove(TEXTURE_USAGE_COPY_DST)
+    assert(!u.contains(TEXTURE_USAGE_COPY_DST))
+}
+
+test "image fill get_color_at set_color_at and convert" {
+    let fill: Vec<u8> = [20, 40, 60, 255]
+    let img = Image.new_fill(Extent3d.new_2d(4, 2), .D2, fill, .Rgba8UnormSrgb)
+    assert(img.width() == 4)
+    assert(img.height() == 2)
+    assert(img.depth() == 1)
+    assert(img.size() == vogelleiche_math.UVec2.new(4, 2))
+    assert(approx_eq(img.size_f32().x, 4.0, 0.001))
+    let ar = img.aspect_ratio()
+    assert(ar.is_ok())
+
+    let px = img.pixel_bytes(1, 1)
+    assert(px is .Some(_))
+    let .Some(px_bytes) = px else { return }
+    assert(px_bytes[0] == 20 && px_bytes[1] == 40 && px_bytes[2] == 60 && px_bytes[3] == 255)
+    assert(img.pixel_bytes(4, 0) is .None)
+
+    let red = vogelleiche_color.Color.srgba_u8(255, 0, 128, 200)
+    let set_res = try img.set_color_at(2, 1, red)
+    assert(set_res.is_ok())
+    let got_res = try img.get_color_at(2, 1)
+    assert(got_res.is_ok())
+    let .Ok(got) = got_res else { return }
+    let s = got.to_srgba().to_u8_array()
+    assert(s[0] == 255 && s[1] == 0 && s[2] == 128 && s[3] == 200)
+
+    // Convert sRGB RGBA8 -> BGRA8 sRGB -> Rgba32Float -> Rgba16Float
+    let .Some(bgra) = img.convert(.Bgra8UnormSrgb) else {
+        assert(false)
+        return
+    }
+    let .Some(bgra_px) = bgra.pixel_bytes(2, 1) else {
+        assert(false)
+        return
+    }
+    assert(bgra_px[0] == 128 && bgra_px[1] == 0 && bgra_px[2] == 255 && bgra_px[3] == 200)
+
+    let .Some(f32_img) = img.convert(.Rgba32Float) else {
+        assert(false)
+        return
+    }
+    let .Some(f16_img) = f32_img.convert(.Rgba16Float) else {
+        assert(false)
+        return
+    }
+    let .Ok(c_f16) = try f16_img.get_color_at(2, 1) else {
+        assert(false)
+        return
+    }
+    let s2 = c_f16.to_srgba().to_u8_array()
+    assert(s2[0] == 255 && s2[1] == 0 && s2[2] >= 127 && s2[2] <= 129 && s2[3] >= 199 && s2[3] <= 201)
+}
+
+test "image blit_rect flip_vertical reinterpret_size and generate_mip_level" {
+    let black: Vec<u8> = [0, 0, 0, 255]
+    let white: Vec<u8> = [255, 255, 255, 255]
+    let dst = Image.new_fill(Extent3d.new_2d(4, 4), .D2, black, .Rgba8Unorm)
+    let src = Image.new_fill(Extent3d.new_2d(2, 2), .D2, white, .Rgba8Unorm)
+
+    let blit_res = try dst.blit_rect(
+        src
+        vogelleiche_math.URect.new(0, 0, 2, 2)
+        vogelleiche_math.UVec2.new(2, 0)
+    )
+    assert(blit_res.is_ok())
+
+    // Top-right 2x2 is white, top-left 2x2 is black
+    let .Some(tl) = dst.pixel_bytes(0, 0) else { return }
+    let .Some(tr) = dst.pixel_bytes(3, 0) else { return }
+    assert(tl[0] == 0 && tr[0] == 255)
+
+    // Mipmap 4x4 -> 2x2: (0,0) is black, (1,0) is white, (0,1) is black, (1,1) is black
+    let .Ok(mip) = try dst.generate_mip_level() else {
+        assert(false)
+        return
+    }
+    assert(mip.width() == 2 && mip.height() == 2)
+    let .Some(m00) = mip.pixel_bytes(0, 0) else { return }
+    let .Some(m10) = mip.pixel_bytes(1, 0) else { return }
+    assert(m00[0] == 0 && m10[0] == 255)
+
+    // Flip vertical moves top-right white block to bottom-right
+    let flip_res = try dst.flip_vertical()
+    assert(flip_res.is_ok())
+    let .Some(tr_after) = dst.pixel_bytes(3, 0) else { return }
+    let .Some(br_after) = dst.pixel_bytes(3, 3) else { return }
+    assert(tr_after[0] == 0 && br_after[0] == 255)
+
+    // Reinterpret 4x4 (16 pixels) as 8x2 (16 pixels)
+    let reint_ok = try dst.reinterpret_size(Extent3d.new_2d(8, 2))
+    assert(reint_ok.is_ok())
+    assert(dst.width() == 8 && dst.height() == 2)
+    let reint_bad = try dst.reinterpret_size(Extent3d.new_2d(3, 3))
+    assert(reint_bad.is_err())
+}
+
+test "codec magic bytes detection and PPM BMP TGA round-trip" {
+    let png_magic: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    assert(ImageFormat.from_magic_bytes(png_magic) == .Some(.Png))
+    let jpg_magic: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xE0]
+    assert(ImageFormat.from_magic_bytes(jpg_magic) == .Some(.Jpeg))
+    let gif_magic: Vec<u8> = ['G', 'I', 'F', '8', '9', 'a']
+    assert(ImageFormat.from_magic_bytes(gif_magic) == .Some(.Gif))
+    let webp_magic: Vec<u8> = ['R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'E', 'B', 'P']
+    assert(ImageFormat.from_magic_bytes(webp_magic) == .Some(.WebP))
+    let dds_magic: Vec<u8> = ['D', 'D', 'S', ' ']
+    assert(ImageFormat.from_magic_bytes(dds_magic) == .Some(.Dds))
+    let exr_magic: Vec<u8> = [0x76, 0x2F, 0x31, 0x01]
+    assert(ImageFormat.from_magic_bytes(exr_magic) == .Some(.Exr))
+
+    // Build a 3x2 test image with distinct pixels
+    let pixels: Vec<u8> = [
+        255, 0, 0, 255,     0, 255, 0, 255,     0, 0, 255, 255,
+        10, 20, 30, 128,    40, 50, 60, 200,    70, 80, 90, 255,
+    ]
+    let img = Image.new(Extent3d.new_2d(3, 2), .D2, move pixels, .Rgba8UnormSrgb)
+
+    // PPM round-trip (RGB channels; alpha becomes 255)
+    let .Ok(ppm_bytes) = try encode_ppm(img) else {
+        assert(false)
+        return
+    }
+    assert(ImageFormat.from_magic_bytes(ppm_bytes) == .Some(.Pnm))
+    let .Ok(ppm_img) = try decode_ppm(ppm_bytes) else {
+        assert(false)
+        return
+    }
+    assert(ppm_img.width() == 3 && ppm_img.height() == 2)
+    let .Some(p00) = ppm_img.pixel_bytes(0, 0) else { return }
+    let .Some(p21) = ppm_img.pixel_bytes(2, 1) else { return }
+    assert(p00[0] == 255 && p00[1] == 0 && p00[2] == 0 && p00[3] == 255)
+    assert(p21[0] == 70 && p21[1] == 80 && p21[2] == 90 && p21[3] == 255)
+
+    // BMP round-trip (exact RGBA preservation)
+    let .Ok(bmp_bytes) = try encode_bmp(img) else {
+        assert(false)
+        return
+    }
+    assert(ImageFormat.from_magic_bytes(bmp_bytes) == .Some(.Bmp))
+    let .Ok(bmp_img) = try decode_bmp(bmp_bytes) else {
+        assert(false)
+        return
+    }
+    assert(bmp_img.width() == 3 && bmp_img.height() == 2)
+    let .Some(b01) = bmp_img.pixel_bytes(0, 1) else { return }
+    assert(b01[0] == 10 && b01[1] == 20 && b01[2] == 30 && b01[3] == 128)
+
+    // TGA round-trip (exact RGBA preservation)
+    let .Ok(tga_bytes) = try encode_tga(img) else {
+        assert(false)
+        return
+    }
+    let .Ok(tga_img) = try decode_tga(tga_bytes) else {
+        assert(false)
+        return
+    }
+    assert(tga_img.width() == 3 && tga_img.height() == 2)
+    let .Some(t11) = tga_img.pixel_bytes(1, 1) else { return }
+    assert(t11[0] == 40 && t11[1] == 50 && t11[2] == 60 && t11[3] == 200)
+}
+
+test "texture atlas from_grid and dynamic atlas builder packing" {
+    let grid = TextureAtlasLayout.from_grid(
+        vogelleiche_math.UVec2.new(16, 16)
+        3
+        2
+        .Some(vogelleiche_math.UVec2.new(2, 4))
+        .Some(vogelleiche_math.UVec2.new(1, 1))
+    )
+    assert(grid.len() == 6)
+    assert(!grid.is_empty())
+    assert(grid.size == vogelleiche_math.UVec2.new(52, 36))
+    let .Some(r0) = grid.get_rect(0) else { return }
+    assert(r0 == vogelleiche_math.URect.new(1, 1, 17, 17))
+    let .Some(r1) = grid.get_rect(1) else { return }
+    assert(r1 == vogelleiche_math.URect.new(19, 1, 35, 17))
+    let .Some(r3) = grid.get_rect(3) else { return }
+    assert(r3 == vogelleiche_math.URect.new(1, 21, 17, 37))
+
+    // DynamicTextureAtlasBuilder packing 4 tiles of 10x10 into a 30x30 atlas
+    let atlas_size = vogelleiche_math.UVec2.new(30, 30)
+    let zero: Vec<u8> = [0, 0, 0, 0]
+    let atlas_img = Image.new_fill(Extent3d.new_2d(30, 30), .D2, zero, .Rgba8Unorm)
+    let layout = TextureAtlasLayout.new_empty(atlas_size)
+    let builder = DynamicTextureAtlasBuilder.new(atlas_size, 1)
+
+    let red_px: Vec<u8> = [255, 0, 0, 255]
+    let green_px: Vec<u8> = [0, 255, 0, 255]
+    let blue_px: Vec<u8> = [0, 0, 255, 255]
+    let yellow_px: Vec<u8> = [255, 255, 0, 255]
+
+    let tile_r = Image.new_fill(Extent3d.new_2d(10, 10), .D2, red_px, .Rgba8Unorm)
+    let tile_g = Image.new_fill(Extent3d.new_2d(10, 10), .D2, green_px, .Rgba8Unorm)
+    let tile_b = Image.new_fill(Extent3d.new_2d(10, 10), .D2, blue_px, .Rgba8Unorm)
+    let tile_y = Image.new_fill(Extent3d.new_2d(10, 10), .D2, yellow_px, .Rgba8Unorm)
+
+    let .Ok(i0) = try builder.add_texture(mut layout, tile_r, mut atlas_img) else {
+        assert(false)
+        return
+    }
+    let .Ok(i1) = try builder.add_texture(mut layout, tile_g, mut atlas_img) else {
+        assert(false)
+        return
+    }
+    let .Ok(i2) = try builder.add_texture(mut layout, tile_b, mut atlas_img) else {
+        assert(false)
+        return
+    }
+    let .Ok(i3) = try builder.add_texture(mut layout, tile_y, mut atlas_img) else {
+        assert(false)
+        return
+    }
+    assert(i0 == 0 && i1 == 1 && i2 == 2 && i3 == 3)
+    assert(layout.len() == 4)
+
+    // Verify placed pixels match each tile's color
+    let .Some(rect0) = layout.get_rect(0) else { return }
+    let .Some(rect1) = layout.get_rect(1) else { return }
+    let .Some(c0) = atlas_img.pixel_bytes(rect0.min.x, rect0.min.y) else { return }
+    let .Some(c1) = atlas_img.pixel_bytes(rect1.min.x, rect1.min.y) else { return }
+    assert(c0[0] == 255 && c0[1] == 0 && c0[2] == 0)
+    assert(c1[0] == 0 && c1[1] == 255 && c1[2] == 0)
+
+    // Oversized tile should fail to allocate
+    let huge = Image.new_fill(Extent3d.new_2d(30, 30), .D2, red_px, .Rgba8Unorm)
+    let overflow = try builder.add_texture(mut layout, huge, mut atlas_img)
+    assert(overflow.is_err())
+
+    // TextureAtlas handle & UV rect lookup
+    let atlas = TextureAtlas.new(7, 0).with_index(1).with_layout_id(42)
+    assert(atlas.layout_id == 42 && atlas.index == 1)
+    let .Some(uv0) = grid.get_uv_rect(0) else {
+        assert(false)
+        return
+    }
+    assert(uv0.min.x >= 0.0 && uv0.max.x <= 1.0 && uv0.min.y >= 0.0 && uv0.max.y <= 1.0)
+}
+
+test "image sampler uninit transparent resize and 24-bit bmp decode" {
+    let s_def = ImageSampler.default()
+    let desc = s_def.descriptor_or_default()
+    assert(desc.mag_filter == .Nearest && desc.address_mode_u == .ClampToEdge)
+    desc.set_address_mode(.Repeat)
+    assert(desc.address_mode_u == .Repeat && desc.address_mode_v == .Repeat && desc.address_mode_w == .Repeat)
+
+    let lin = ImageSampler.linear().descriptor_or_default()
+    assert(lin.mag_filter == .Linear && lin.min_filter == .Linear)
+
+    let uninit = Image.new_uninit(Extent3d.new_2d(8, 8), .D2, .Rgba8Unorm)
+    assert(!uninit.is_initialized())
+    assert(uninit.pixel_bytes(0, 0) is .None)
+    uninit.resize(Extent3d.new_2d(2, 2))
+    assert(uninit.is_initialized() && uninit.width() == 2 && uninit.height() == 2)
+
+    let tr = Image.transparent()
+    let .Some(tr_px) = tr.pixel_bytes(0, 0) else { return }
+    assert(tr_px[3] == 0)
+
+    // Hand-built 24-bit 1x1 BMP (4-byte padded row: B=30, G=20, R=10, pad=0)
+    let bmp24 = std.bytes.Bytes.with_capacity(58)
+    bmp24.push_byte('B')
+    bmp24.push_byte('M')
+    bmp24.push_u32_le(58)
+    bmp24.push_u16_le(0)
+    bmp24.push_u16_le(0)
+    bmp24.push_u32_le(54)
+    bmp24.push_u32_le(40)
+    bmp24.push_u32_le(1)
+    bmp24.push_u32_le(1)
+    bmp24.push_u16_le(1)
+    bmp24.push_u16_le(24)
+    bmp24.push_u32_le(0)
+    bmp24.push_u32_le(4)
+    bmp24.push_u32_le(2835)
+    bmp24.push_u32_le(2835)
+    bmp24.push_u32_le(0)
+    bmp24.push_u32_le(0)
+    bmp24.push_byte(30)
+    bmp24.push_byte(20)
+    bmp24.push_byte(10)
+    bmp24.push_byte(0)
+    let bmp24_vec = std.bytes.Bytes.into_vec(move bmp24)
+    let .Ok(dec24) = try decode_bmp(bmp24_vec) else {
+        assert(false)
+        return
+    }
+    let .Some(px24) = dec24.pixel_bytes(0, 0) else { return }
+    assert(px24[0] == 10 && px24[1] == 20 && px24[2] == 30 && px24[3] == 255)
+}

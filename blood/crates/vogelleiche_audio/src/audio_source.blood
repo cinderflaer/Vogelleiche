@@ -1,0 +1,206 @@
+namespace vogelleiche_audio
+
+/// Errors produced when decoding or encoding RIFF/WAVE PCM audio.
+@derive(Copy, Eq, Hash)
+pub enum WavError {
+    InvalidRiffHeader
+    InvalidWaveFormat
+    UnsupportedFormat(u16)
+    UnsupportedBitsPerSample(u16)
+    UnsupportedChannels(u16)
+    MissingFmtChunk
+    MissingDataChunk
+    TruncatedData
+}
+
+/// Decoded interleaved floating-point PCM audio normalized to `[-1.0, 1.0]`.
+@derive(Eq)
+pub struct DecodedAudio {
+    pub samples: Vec<f32>
+    pub sample_rate: u32
+    pub channels: u16
+}
+
+/// Returns the number of multi-channel frames in `d`.
+pub fn DecodedAudio.frame_count(d: DecodedAudio) -> u64 {
+    if d.channels == 0 {
+        return 0
+    }
+    d.samples.len() / d.channels.to_u64()
+}
+
+/// Returns the total duration of `d` in seconds.
+pub fn DecodedAudio.duration_secs(d: DecodedAudio) -> f32 {
+    if d.sample_rate == 0 {
+        return 0.0
+    }
+    d.frame_count().to_f32() / d.sample_rate.to_f32()
+}
+
+/// Raw encoded audio asset bytes (e.g. RIFF/WAVE PCM).
+@derive(Eq)
+pub struct AudioSource {
+    pub bytes: Vec<u8>
+}
+
+/// Wraps raw audio file bytes in an `AudioSource`.
+pub fn AudioSource.new(move bytes: Vec<u8>) -> AudioSource {
+    AudioSource { bytes: move bytes }
+}
+
+/// Decodes this `AudioSource` as a RIFF/WAVE PCM file into normalized `f32` interleaved frames.
+pub fn AudioSource.decode_wav(src: AudioSource) -> DecodedAudio fails { WavError } {
+    decode_wav(src.bytes)?
+}
+
+/// Encodes interleaved normalized `f32` samples into a 16-bit PCM WAV `AudioSource`.
+pub fn AudioSource.encode_wav(
+    samples: [f32],
+    sample_rate: u32,
+    channels: u16,
+) -> AudioSource fails { WavError } {
+    let bytes = encode_wav(samples, sample_rate, channels)?
+    AudioSource { bytes: move bytes }
+}
+
+priv fn tag_eq(bytes: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    at + 4 <= bytes.len()
+        && bytes[at] == a
+        && bytes[at + 1] == b
+        && bytes[at + 2] == c
+        && bytes[at + 3] == d
+}
+
+/// Decodes a RIFF/WAVE PCM buffer (8-bit unsigned or 16-bit signed LE, mono or stereo)
+/// into normalized `[-1.0, 1.0]` interleaved `f32` samples.
+pub fn decode_wav(bytes: [u8]) -> DecodedAudio fails { WavError } {
+    let n = bytes.len()
+    if n < 12 || !tag_eq(bytes, 0, 'R', 'I', 'F', 'F') {
+        fail .InvalidRiffHeader
+    }
+    if !tag_eq(bytes, 8, 'W', 'A', 'V', 'E') {
+        fail .InvalidWaveFormat
+    }
+
+    let has_fmt = false
+    let has_data = false
+    let audio_format: u16 = 0
+    let channels: u16 = 0
+    let sample_rate: u32 = 0
+    let bits_per_sample: u16 = 0
+    let data_start: u64 = 0
+    let data_size: u64 = 0
+
+    let pos: u64 = 12
+    while pos + 8 <= n {
+        let chunk_size = std.bytes.load_u32_le(bytes, pos + 4).to_u64()
+        let body_start = pos + 8
+        if body_start + chunk_size > n {
+            fail .TruncatedData
+        }
+        if tag_eq(bytes, pos, 'f', 'm', 't', ' ') {
+            if chunk_size < 16 {
+                fail .TruncatedData
+            }
+            audio_format = std.bytes.load_u16_le(bytes, body_start)
+            channels = std.bytes.load_u16_le(bytes, body_start + 2)
+            sample_rate = std.bytes.load_u32_le(bytes, body_start + 4)
+            bits_per_sample = std.bytes.load_u16_le(bytes, body_start + 14)
+            has_fmt = true
+        } else if tag_eq(bytes, pos, 'd', 'a', 't', 'a') {
+            data_start = body_start
+            data_size = chunk_size
+            has_data = true
+        }
+        // RIFF chunks are padded to even byte boundaries.
+        let padded = chunk_size + (chunk_size & 1)
+        pos = body_start + padded
+    }
+
+    if !has_fmt {
+        fail .MissingFmtChunk
+    }
+    if !has_data {
+        fail .MissingDataChunk
+    }
+    if audio_format != 1 {
+        fail .UnsupportedFormat(audio_format)
+    }
+    if channels != 1 && channels != 2 {
+        fail .UnsupportedChannels(channels)
+    }
+    if bits_per_sample != 8 && bits_per_sample != 16 {
+        fail .UnsupportedBitsPerSample(bits_per_sample)
+    }
+
+    if bits_per_sample == 8 {
+        let samples = Vec.with_capacity<f32>(data_size)
+        for i in 0..data_size {
+            let u = bytes[data_start + i].to_f32()
+            samples.push((u - 128.0) / 128.0)
+        }
+        DecodedAudio {
+            samples: move samples
+            sample_rate
+            channels
+        }
+    } else {
+        let sample_count = data_size / 2
+        let samples = Vec.with_capacity<f32>(sample_count)
+        for i in 0..sample_count {
+            let s = std.bytes.load_i16_le(bytes, data_start + i * 2)
+            samples.push(s.to_f32() / 32768.0)
+        }
+        DecodedAudio {
+            samples: move samples
+            sample_rate
+            channels
+        }
+    }
+}
+
+/// Encodes interleaved normalized `[-1.0, 1.0]` `f32` samples as a 16-bit signed PCM RIFF/WAVE buffer.
+pub fn encode_wav(samples: [f32], sample_rate: u32, channels: u16) -> Vec<u8> fails { WavError } {
+    if channels != 1 && channels != 2 {
+        fail .UnsupportedChannels(channels)
+    }
+    if sample_rate == 0 {
+        fail .InvalidWaveFormat
+    }
+    let data_bytes = samples.len() * 2
+    let riff_size = 36 + data_bytes
+    let byte_rate = sample_rate * channels.to_u32() * 2
+    let block_align: u16 = channels * 2
+
+    let out = std.bytes.Bytes.with_capacity(44 + data_bytes)
+    // RIFF header
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size.to_u32())
+    out.push_str("WAVE")
+    // fmt chunk
+    out.push_str("fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(channels)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(block_align)
+    out.push_u16_le(16)
+    // data chunk
+    out.push_str("data")
+    out.push_u32_le(data_bytes.to_u32())
+
+    for i in 0..samples.len() {
+        let clamped = std.f32.clamp(samples[i], -1.0, 1.0)
+        let scaled = if clamped >= 0.0 {
+            clamped * 32767.0
+        } else {
+            clamped * 32768.0
+        }
+        let s16 = std.f32.round(scaled).to_i16()
+        let bits = s16.to_u16()
+        out.push_u16_le(bits)
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}

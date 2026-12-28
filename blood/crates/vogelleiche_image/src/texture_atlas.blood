@@ -1,0 +1,305 @@
+namespace vogelleiche_image
+
+/// Maps sub-texture indices to pixel rectangles within a texture atlas.
+@derive(Eq)
+pub struct TextureAtlasLayout {
+    pub size: vogelleiche_math.UVec2
+    pub textures: Vec<vogelleiche_math.URect>
+}
+
+/// Creates a new empty `TextureAtlasLayout` with the given pixel dimensions.
+pub fn TextureAtlasLayout.new_empty(dimensions: vogelleiche_math.UVec2) -> TextureAtlasLayout {
+    TextureAtlasLayout {
+        size: dimensions
+        textures: []
+    }
+}
+
+/// Generates a grid-based `TextureAtlasLayout` indexed left-to-right, top-to-bottom.
+pub fn TextureAtlasLayout.from_grid(
+    tile_size: vogelleiche_math.UVec2,
+    columns: u32,
+    rows: u32,
+    padding: Option<vogelleiche_math.UVec2>,
+    offset: Option<vogelleiche_math.UVec2>,
+) -> TextureAtlasLayout {
+    let pad = padding ?? vogelleiche_math.UVec2.zero()
+    let off = offset ?? vogelleiche_math.UVec2.zero()
+    let sprites: Vec<vogelleiche_math.URect> = []
+    let cur_pad_y: u32 = 0
+    let cur_pad_x: u32 = 0
+
+    for y in 0..rows {
+        if y > 0 {
+            cur_pad_y = pad.y
+        }
+        for x in 0..columns {
+            if x > 0 {
+                cur_pad_x = pad.x
+            }
+            let rect_min = vogelleiche_math.UVec2.new(
+                (tile_size.x + cur_pad_x) * x + off.x
+                (tile_size.y + cur_pad_y) * y + off.y
+            )
+            sprites.push(vogelleiche_math.URect {
+                min: rect_min
+                max: rect_min.add(tile_size)
+            })
+        }
+    }
+
+    let total_w = if columns == 0 {
+        0
+    } else {
+        (tile_size.x + cur_pad_x) * columns - cur_pad_x
+    }
+    let total_h = if rows == 0 {
+        0
+    } else {
+        (tile_size.y + cur_pad_y) * rows - cur_pad_y
+    }
+
+    TextureAtlasLayout {
+        size: vogelleiche_math.UVec2.new(total_w, total_h)
+        textures: move sprites
+    }
+}
+
+/// Appends a pixel rectangle to the layout and returns its assigned index.
+pub fn TextureAtlasLayout.add_texture(
+    mut layout: TextureAtlasLayout,
+    rect: vogelleiche_math.URect,
+) -> u64 {
+    layout.textures.push(rect)
+    layout.textures.len() - 1
+}
+
+/// Returns the number of textures in the layout.
+pub fn TextureAtlasLayout.len(layout: TextureAtlasLayout) -> u64 {
+    layout.textures.len()
+}
+
+/// Returns `true` if the layout contains no textures.
+pub fn TextureAtlasLayout.is_empty(layout: TextureAtlasLayout) -> bool {
+    layout.textures.is_empty()
+}
+
+/// Returns the pixel `URect` at `index`, or `.None` if out of bounds.
+pub fn TextureAtlasLayout.get_rect(
+    layout: TextureAtlasLayout,
+    index: u64,
+) -> Option<vogelleiche_math.URect> {
+    layout.textures.get_cloned(index)
+}
+
+/// Returns the normalized `[0.0, 1.0]` UV `Rect` for the texture at `index`.
+pub fn TextureAtlasLayout.get_uv_rect(
+    layout: TextureAtlasLayout,
+    index: u64,
+) -> Option<vogelleiche_math.Rect> {
+    let .Some(rect) = layout.get_rect(index) else {
+        return .None
+    }
+    if layout.size.x == 0 || layout.size.y == 0 {
+        return .None
+    }
+    let sx = layout.size.x.to_f32()
+    let sy = layout.size.y.to_f32()
+    .Some(vogelleiche_math.Rect.from_corners(
+        vogelleiche_math.Vec2.new(rect.min.x.to_f32() / sx, rect.min.y.to_f32() / sy)
+        vogelleiche_math.Vec2.new(rect.max.x.to_f32() / sx, rect.max.y.to_f32() / sy)
+    ))
+}
+
+/// Reference to a specific tile inside a `TextureAtlasLayout`.
+@derive(Copy, Eq, Hash)
+pub struct TextureAtlas {
+    pub layout_id: u64
+    pub index: u64
+}
+
+/// Creates a new `TextureAtlas` reference.
+pub fn TextureAtlas.new(layout_id: u64, index: u64) -> TextureAtlas {
+    TextureAtlas { layout_id, index }
+}
+
+/// Returns a copy with `index` replaced.
+pub fn TextureAtlas.with_index(atlas: TextureAtlas, index: u64) -> TextureAtlas {
+    TextureAtlas { index, ..atlas }
+}
+
+/// Returns a copy with `layout_id` replaced.
+pub fn TextureAtlas.with_layout_id(atlas: TextureAtlas, layout_id: u64) -> TextureAtlas {
+    TextureAtlas { layout_id, ..atlas }
+}
+
+/// Error produced by `DynamicTextureAtlasBuilder`.
+@derive(Copy, Eq, Hash)
+pub enum DynamicTextureAtlasBuilderError {
+    FailedToAllocateSpace
+    UninitializedAtlas
+    UninitializedSourceTexture
+    IncompatibleFormat
+    TextureAccess(TextureAccessError)
+}
+
+/// Dynamic 2D guillotine rectangle packer that incrementally packs sub-images into an atlas.
+pub struct DynamicTextureAtlasBuilder {
+    priv free_rects: Vec<vogelleiche_math.URect>
+    priv padding: u32
+}
+
+/// Creates a new `DynamicTextureAtlasBuilder` for an atlas of `size` with `padding` between tiles.
+pub fn DynamicTextureAtlasBuilder.new(
+    size: vogelleiche_math.UVec2,
+    padding: u32,
+) -> DynamicTextureAtlasBuilder {
+    assert(size.x > padding && size.y > padding)
+    let usable = vogelleiche_math.URect.new(0, 0, size.x - padding, size.y - padding)
+    let free_rects: Vec<vogelleiche_math.URect> = [usable]
+    DynamicTextureAtlasBuilder {
+        free_rects: move free_rects
+        padding
+    }
+}
+
+priv fn allocate_guillotine(
+    mut builder: DynamicTextureAtlasBuilder,
+    req_w: u32,
+    req_h: u32,
+) -> Option<vogelleiche_math.URect> {
+    let best_idx: u64 = 0
+    let found = false
+    let best_short_side: u32 = 0xFFFF_FFFF
+    let best_long_side: u32 = 0xFFFF_FFFF
+
+    let count = builder.free_rects.len()
+    for i in 0..count {
+        let r = builder.free_rects[i]
+        let rw = r.width()
+        let rh = r.height()
+        if rw >= req_w && rh >= req_h {
+            let leftover_x = rw - req_w
+            let leftover_y = rh - req_h
+            let short_side = if leftover_x < leftover_y { leftover_x } else { leftover_y }
+            let long_side = if leftover_x > leftover_y { leftover_x } else { leftover_y }
+            if !found
+                || short_side < best_short_side
+                || (short_side == best_short_side && long_side < best_long_side)
+            {
+                best_idx = i
+                best_short_side = short_side
+                best_long_side = long_side
+                found = true
+            }
+        }
+    }
+
+    if !found {
+        return .None
+    }
+
+    let chosen = builder.free_rects[best_idx]
+    // Swap-remove chosen free rect
+    let last_idx = count - 1
+    if best_idx != last_idx {
+        builder.free_rects[best_idx] = builder.free_rects[last_idx]
+    }
+    let _ = builder.free_rects.pop() catch { NotFound { .. } => chosen }
+
+    let placed = vogelleiche_math.URect.new(
+        chosen.min.x
+        chosen.min.y
+        chosen.min.x + req_w
+        chosen.min.y + req_h
+    )
+
+    // Guillotine split along the shorter leftover axis to keep larger contiguous free rects.
+    let rem_w = chosen.width() - req_w
+    let rem_h = chosen.height() - req_h
+
+    if rem_w > 0 && rem_h > 0 {
+        if rem_w <= rem_h {
+            // Horizontal split: right strip next to placed, full-width bottom strip below.
+            builder.free_rects.push(vogelleiche_math.URect.new(
+                chosen.min.x + req_w
+                chosen.min.y
+                chosen.max.x
+                chosen.min.y + req_h
+            ))
+            builder.free_rects.push(vogelleiche_math.URect.new(
+                chosen.min.x
+                chosen.min.y + req_h
+                chosen.max.x
+                chosen.max.y
+            ))
+        } else {
+            // Vertical split: bottom strip under placed, full-height right strip beside.
+            builder.free_rects.push(vogelleiche_math.URect.new(
+                chosen.min.x
+                chosen.min.y + req_h
+                chosen.min.x + req_w
+                chosen.max.y
+            ))
+            builder.free_rects.push(vogelleiche_math.URect.new(
+                chosen.min.x + req_w
+                chosen.min.y
+                chosen.max.x
+                chosen.max.y
+            ))
+        }
+    } else if rem_w > 0 {
+        builder.free_rects.push(vogelleiche_math.URect.new(
+            chosen.min.x + req_w
+            chosen.min.y
+            chosen.max.x
+            chosen.max.y
+        ))
+    } else if rem_h > 0 {
+        builder.free_rects.push(vogelleiche_math.URect.new(
+            chosen.min.x
+            chosen.min.y + req_h
+            chosen.max.x
+            chosen.max.y
+        ))
+    }
+
+    .Some(placed)
+}
+
+/// Allocates space in the atlas, blits `texture` into `atlas_texture`, and records its rect in `atlas_layout`.
+pub fn DynamicTextureAtlasBuilder.add_texture(
+    mut builder: DynamicTextureAtlasBuilder,
+    mut atlas_layout: TextureAtlasLayout,
+    texture: Image,
+    mut atlas_texture: Image,
+) -> u64 fails { DynamicTextureAtlasBuilderError } {
+    if !atlas_texture.is_initialized() {
+        fail .UninitializedAtlas
+    }
+    if !texture.is_initialized() {
+        fail .UninitializedSourceTexture
+    }
+    if atlas_texture.format() != texture.format() {
+        fail .IncompatibleFormat
+    }
+    let req_w = texture.width() + builder.padding
+    let req_h = texture.height() + builder.padding
+    let .Some(alloc) = allocate_guillotine(mut builder, req_w, req_h) else {
+        fail .FailedToAllocateSpace
+    }
+    let placed_rect = vogelleiche_math.URect.new(
+        alloc.min.x + builder.padding
+        alloc.min.y + builder.padding
+        alloc.max.x
+        alloc.max.y
+    )
+    let src_rect = vogelleiche_math.URect.new(0, 0, texture.width(), texture.height())
+    atlas_texture.blit_rect(texture, src_rect, placed_rect.min) catch {
+        e => match e {
+            .Access(a) => fail .TextureAccess(a)
+            _ => fail .IncompatibleFormat
+        }
+    }
+    atlas_layout.add_texture(placed_rect)
+}
