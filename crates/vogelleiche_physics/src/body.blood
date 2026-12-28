@@ -1,0 +1,393 @@
+namespace vogelleiche_physics
+
+/// A 2D rigid body with linear and angular dynamics, damping, axis locks, CCD, and sleep state.
+@derive(Copy, Eq)
+pub struct RigidBody2d {
+    pub id: BodyId
+    pub body_type: RigidBodyType
+    pub position: vogelleiche_math.Vec2
+    pub rotation: f32
+    pub linear_velocity: vogelleiche_math.Vec2
+    pub angular_velocity: f32
+    pub force: vogelleiche_math.Vec2
+    pub torque: f32
+    pub mass: f32
+    pub inv_mass: f32
+    pub inertia: f32
+    pub inv_inertia: f32
+    pub linear_damping: f32
+    pub angular_damping: f32
+    pub gravity_scale: f32
+    pub locked_axes: LockedAxes2d
+    pub ccd_enabled: bool
+    pub sleeping: bool
+    pub sleep_timer: f32
+    pub can_sleep: bool
+}
+
+pub fn RigidBody2d.dynamic(position: vogelleiche_math.Vec2) -> RigidBody2d {
+    RigidBody2d {
+        id: BodyId.new(0)
+        body_type: .Dynamic
+        position
+        rotation: 0.0
+        linear_velocity: vogelleiche_math.Vec2.zero()
+        angular_velocity: 0.0
+        force: vogelleiche_math.Vec2.zero()
+        torque: 0.0
+        mass: 1.0
+        inv_mass: 1.0
+        inertia: 1.0
+        inv_inertia: 1.0
+        linear_damping: 0.0
+        angular_damping: 0.0
+        gravity_scale: 1.0
+        locked_axes: LockedAxes2d.none()
+        ccd_enabled: false
+        sleeping: false
+        sleep_timer: 0.0
+        can_sleep: true
+    }
+}
+
+pub fn RigidBody2d.static_body(position: vogelleiche_math.Vec2) -> RigidBody2d {
+    let b = RigidBody2d.dynamic(position)
+    b.body_type = .Static
+    b.mass = 0.0
+    b.inv_mass = 0.0
+    b.inertia = 0.0
+    b.inv_inertia = 0.0
+    b.can_sleep = false
+    b
+}
+
+pub fn RigidBody2d.kinematic_position(position: vogelleiche_math.Vec2) -> RigidBody2d {
+    let b = RigidBody2d.static_body(position)
+    b.body_type = .KinematicPosition
+    b
+}
+
+pub fn RigidBody2d.kinematic_velocity(position: vogelleiche_math.Vec2) -> RigidBody2d {
+    let b = RigidBody2d.static_body(position)
+    b.body_type = .KinematicVelocity
+    b
+}
+
+pub fn RigidBody2d.set_mass_properties(mut b: RigidBody2d, mass: f32, inertia: f32) {
+    if b.body_type != .Dynamic {
+        b.mass = 0.0
+        b.inv_mass = 0.0
+        b.inertia = 0.0
+        b.inv_inertia = 0.0
+        return
+    }
+    if mass > 0.0 && std.f32.is_finite(mass) {
+        b.mass = mass
+        b.inv_mass = 1.0 / mass
+    } else {
+        b.mass = 0.0
+        b.inv_mass = 0.0
+    }
+    if inertia > 0.0 && std.f32.is_finite(inertia) {
+        b.inertia = inertia
+        b.inv_inertia = 1.0 / inertia
+    } else {
+        b.inertia = 0.0
+        b.inv_inertia = 0.0
+    }
+}
+
+pub fn RigidBody2d.is_dynamic(b: RigidBody2d) -> bool {
+    b.body_type == .Dynamic
+}
+
+pub fn RigidBody2d.wake_up(mut b: RigidBody2d) {
+    b.sleeping = false
+    b.sleep_timer = 0.0
+}
+
+pub fn RigidBody2d.sleep(mut b: RigidBody2d) {
+    if b.body_type == .Dynamic && b.can_sleep {
+        b.sleeping = true
+        b.linear_velocity = vogelleiche_math.Vec2.zero()
+        b.angular_velocity = 0.0
+    }
+}
+
+pub fn RigidBody2d.effective_inv_mass(b: RigidBody2d) -> f32 {
+    if b.body_type != .Dynamic || b.sleeping { 0.0 } else { b.inv_mass }
+}
+
+pub fn RigidBody2d.effective_inv_inertia(b: RigidBody2d) -> f32 {
+    if b.body_type != .Dynamic || b.sleeping || b.locked_axes.lock_rotation {
+        0.0
+    } else {
+        b.inv_inertia
+    }
+}
+
+pub fn RigidBody2d.apply_force(mut b: RigidBody2d, f: vogelleiche_math.Vec2) {
+    if b.body_type == .Dynamic {
+        b.wake_up()
+        b.force = b.force.add(f)
+    }
+}
+
+pub fn RigidBody2d.apply_torque(mut b: RigidBody2d, t: f32) {
+    if b.body_type == .Dynamic {
+        b.wake_up()
+        b.torque = b.torque + t
+    }
+}
+
+pub fn RigidBody2d.apply_impulse(mut b: RigidBody2d, impulse: vogelleiche_math.Vec2) {
+    if b.body_type != .Dynamic || b.inv_mass == 0.0 {
+        return
+    }
+    b.wake_up()
+    let dx = if b.locked_axes.lock_x { 0.0 } else { impulse.x * b.inv_mass }
+    let dy = if b.locked_axes.lock_y { 0.0 } else { impulse.y * b.inv_mass }
+    b.linear_velocity = b.linear_velocity.add(vogelleiche_math.Vec2.new(dx, dy))
+}
+
+pub fn RigidBody2d.apply_impulse_at_point(
+    mut b: RigidBody2d,
+    impulse: vogelleiche_math.Vec2,
+    world_point: vogelleiche_math.Vec2,
+) {
+    if b.body_type != .Dynamic {
+        return
+    }
+    b.apply_impulse(impulse)
+    if !b.locked_axes.lock_rotation && b.inv_inertia > 0.0 {
+        let r = world_point.sub(b.position)
+        b.angular_velocity = b.angular_velocity + r.perp_dot(impulse) * b.inv_inertia
+    }
+}
+
+pub fn RigidBody2d.point_velocity(b: RigidBody2d, world_point: vogelleiche_math.Vec2) -> vogelleiche_math.Vec2 {
+    let r = world_point.sub(b.position)
+    vogelleiche_math.Vec2.new(
+        b.linear_velocity.x - b.angular_velocity * r.y
+        b.linear_velocity.y + b.angular_velocity * r.x
+    )
+}
+
+/// A 3D rigid body with quaternion orientation, diagonal local inertia, axis locks, CCD, and sleep state.
+@derive(Copy, Eq)
+pub struct RigidBody3d {
+    pub id: BodyId
+    pub body_type: RigidBodyType
+    pub position: vogelleiche_math.Vec3
+    pub rotation: vogelleiche_math.Quat
+    pub linear_velocity: vogelleiche_math.Vec3
+    pub angular_velocity: vogelleiche_math.Vec3
+    pub force: vogelleiche_math.Vec3
+    pub torque: vogelleiche_math.Vec3
+    pub mass: f32
+    pub inv_mass: f32
+    pub local_inertia_diag: vogelleiche_math.Vec3
+    pub local_inv_inertia_diag: vogelleiche_math.Vec3
+    pub linear_damping: f32
+    pub angular_damping: f32
+    pub gravity_scale: f32
+    pub locked_axes: LockedAxes3d
+    pub ccd_enabled: bool
+    pub sleeping: bool
+    pub sleep_timer: f32
+    pub can_sleep: bool
+}
+
+pub fn RigidBody3d.dynamic(position: vogelleiche_math.Vec3) -> RigidBody3d {
+    RigidBody3d {
+        id: BodyId.new(0)
+        body_type: .Dynamic
+        position
+        rotation: vogelleiche_math.Quat.identity()
+        linear_velocity: vogelleiche_math.Vec3.zero()
+        angular_velocity: vogelleiche_math.Vec3.zero()
+        force: vogelleiche_math.Vec3.zero()
+        torque: vogelleiche_math.Vec3.zero()
+        mass: 1.0
+        inv_mass: 1.0
+        local_inertia_diag: vogelleiche_math.Vec3.one()
+        local_inv_inertia_diag: vogelleiche_math.Vec3.one()
+        linear_damping: 0.0
+        angular_damping: 0.0
+        gravity_scale: 1.0
+        locked_axes: LockedAxes3d.none()
+        ccd_enabled: false
+        sleeping: false
+        sleep_timer: 0.0
+        can_sleep: true
+    }
+}
+
+pub fn RigidBody3d.static_body(position: vogelleiche_math.Vec3) -> RigidBody3d {
+    let b = RigidBody3d.dynamic(position)
+    b.body_type = .Static
+    b.mass = 0.0
+    b.inv_mass = 0.0
+    b.local_inertia_diag = vogelleiche_math.Vec3.zero()
+    b.local_inv_inertia_diag = vogelleiche_math.Vec3.zero()
+    b.can_sleep = false
+    b
+}
+
+pub fn RigidBody3d.kinematic_position(position: vogelleiche_math.Vec3) -> RigidBody3d {
+    let b = RigidBody3d.static_body(position)
+    b.body_type = .KinematicPosition
+    b
+}
+
+pub fn RigidBody3d.kinematic_velocity(position: vogelleiche_math.Vec3) -> RigidBody3d {
+    let b = RigidBody3d.static_body(position)
+    b.body_type = .KinematicVelocity
+    b
+}
+
+pub fn RigidBody3d.is_dynamic(b: RigidBody3d) -> bool {
+    b.body_type == .Dynamic
+}
+
+pub fn RigidBody3d.set_mass_properties(
+    mut b: RigidBody3d,
+    mass: f32,
+    inertia_diag: vogelleiche_math.Vec3,
+) {
+    if b.body_type != .Dynamic {
+        b.mass = 0.0
+        b.inv_mass = 0.0
+        b.local_inertia_diag = vogelleiche_math.Vec3.zero()
+        b.local_inv_inertia_diag = vogelleiche_math.Vec3.zero()
+        return
+    }
+    if mass > 0.0 && std.f32.is_finite(mass) {
+        b.mass = mass
+        b.inv_mass = 1.0 / mass
+    } else {
+        b.mass = 0.0
+        b.inv_mass = 0.0
+    }
+    b.local_inertia_diag = inertia_diag
+    b.local_inv_inertia_diag = vogelleiche_math.Vec3.new(
+        if inertia_diag.x > 0.0 && std.f32.is_finite(inertia_diag.x) { 1.0 / inertia_diag.x } else { 0.0 }
+        if inertia_diag.y > 0.0 && std.f32.is_finite(inertia_diag.y) { 1.0 / inertia_diag.y } else { 0.0 }
+        if inertia_diag.z > 0.0 && std.f32.is_finite(inertia_diag.z) { 1.0 / inertia_diag.z } else { 0.0 }
+    )
+}
+
+pub fn RigidBody3d.set_box_inertia(mut b: RigidBody3d, mass: f32, half_extents: vogelleiche_math.Vec3) {
+    let sx = 2.0 * half_extents.x
+    let sy = 2.0 * half_extents.y
+    let sz = 2.0 * half_extents.z
+    let k = mass / 12.0
+    b.set_mass_properties(
+        mass,
+        vogelleiche_math.Vec3.new(k * (sy * sy + sz * sz), k * (sx * sx + sz * sz), k * (sx * sx + sy * sy)),
+    )
+}
+
+pub fn RigidBody3d.set_sphere_inertia(mut b: RigidBody3d, mass: f32, radius: f32) {
+    let i = 0.4 * mass * radius * radius
+    b.set_mass_properties(mass, vogelleiche_math.Vec3.splat(i))
+}
+
+pub fn RigidBody3d.wake_up(mut b: RigidBody3d) {
+    b.sleeping = false
+    b.sleep_timer = 0.0
+}
+
+pub fn RigidBody3d.sleep(mut b: RigidBody3d) {
+    if b.body_type == .Dynamic && b.can_sleep {
+        b.sleeping = true
+        b.linear_velocity = vogelleiche_math.Vec3.zero()
+        b.angular_velocity = vogelleiche_math.Vec3.zero()
+    }
+}
+
+pub fn RigidBody3d.effective_inv_mass(b: RigidBody3d) -> f32 {
+    if b.body_type != .Dynamic || b.sleeping { 0.0 } else { b.inv_mass }
+}
+
+/// Computes the world-space inverse inertia tensor `R * I_local^-1 * R^T`, respecting axis locks.
+pub fn RigidBody3d.world_inv_inertia_tensor(b: RigidBody3d) -> vogelleiche_math.Mat3 {
+    if b.body_type != .Dynamic || b.sleeping {
+        return vogelleiche_math.Mat3.zero()
+    }
+    let r = vogelleiche_math.Mat3.from_quat(b.rotation)
+    let diag = vogelleiche_math.Mat3.from_diagonal(b.local_inv_inertia_diag)
+    let w = r.mul_mat3(diag).mul_mat3(r.transpose())
+    let x_col = if b.locked_axes.lock_rot_x { vogelleiche_math.Vec3.zero() } else { w.x_axis }
+    let y_col = if b.locked_axes.lock_rot_y { vogelleiche_math.Vec3.zero() } else { w.y_axis }
+    let z_col = if b.locked_axes.lock_rot_z { vogelleiche_math.Vec3.zero() } else { w.z_axis }
+    vogelleiche_math.Mat3.from_cols(
+        vogelleiche_math.Vec3.new(
+            if b.locked_axes.lock_rot_x { 0.0 } else { x_col.x }
+            if b.locked_axes.lock_rot_y { 0.0 } else { x_col.y }
+            if b.locked_axes.lock_rot_z { 0.0 } else { x_col.z }
+        )
+        vogelleiche_math.Vec3.new(
+            if b.locked_axes.lock_rot_x { 0.0 } else { y_col.x }
+            if b.locked_axes.lock_rot_y { 0.0 } else { y_col.y }
+            if b.locked_axes.lock_rot_z { 0.0 } else { y_col.z }
+        )
+        vogelleiche_math.Vec3.new(
+            if b.locked_axes.lock_rot_x { 0.0 } else { z_col.x }
+            if b.locked_axes.lock_rot_y { 0.0 } else { z_col.y }
+            if b.locked_axes.lock_rot_z { 0.0 } else { z_col.z }
+        )
+    )
+}
+
+pub fn RigidBody3d.apply_force(mut b: RigidBody3d, f: vogelleiche_math.Vec3) {
+    if b.body_type == .Dynamic {
+        b.wake_up()
+        b.force = b.force.add(f)
+    }
+}
+
+pub fn RigidBody3d.apply_torque(mut b: RigidBody3d, t: vogelleiche_math.Vec3) {
+    if b.body_type == .Dynamic {
+        b.wake_up()
+        b.torque = b.torque.add(t)
+    }
+}
+
+pub fn RigidBody3d.apply_impulse(mut b: RigidBody3d, impulse: vogelleiche_math.Vec3) {
+    if b.body_type != .Dynamic || b.inv_mass == 0.0 {
+        return
+    }
+    b.wake_up()
+    let dx = if b.locked_axes.lock_x { 0.0 } else { impulse.x * b.inv_mass }
+    let dy = if b.locked_axes.lock_y { 0.0 } else { impulse.y * b.inv_mass }
+    let dz = if b.locked_axes.lock_z { 0.0 } else { impulse.z * b.inv_mass }
+    b.linear_velocity = b.linear_velocity.add(vogelleiche_math.Vec3.new(dx, dy, dz))
+}
+
+pub fn RigidBody3d.apply_impulse_at_point(
+    mut b: RigidBody3d,
+    impulse: vogelleiche_math.Vec3,
+    world_point: vogelleiche_math.Vec3,
+) {
+    if b.body_type != .Dynamic {
+        return
+    }
+    b.apply_impulse(impulse)
+    let r = world_point.sub(b.position)
+    let inv_i = b.world_inv_inertia_tensor()
+    b.angular_velocity = b.angular_velocity.add(inv_i.mul_vec3(r.cross(impulse)))
+}
+
+pub fn RigidBody3d.point_velocity(b: RigidBody3d, world_point: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    let r = world_point.sub(b.position)
+    b.linear_velocity.add(b.angular_velocity.cross(r))
+}
+
+pub fn RigidBody3d.to_transform(b: RigidBody3d) -> vogelleiche_transform.Transform {
+    vogelleiche_transform.Transform {
+        translation: b.position
+        rotation: b.rotation
+        scale: vogelleiche_math.Vec3.one()
+    }
+}

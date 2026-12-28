@@ -1,0 +1,218 @@
+namespace vogelleiche_physics
+
+/// Mapping between an animation skeleton bone and a 3D physics rigid body / joint.
+@derive(Copy, Eq)
+pub struct RagdollLimb {
+    pub bone_index: u64
+    pub body_id: BodyId
+    pub joint_id: Option<JointId>
+    pub local_offset: vogelleiche_math.Vec3
+    pub local_rotation: vogelleiche_math.Quat
+}
+
+pub fn RagdollLimb.new(
+    bone_index: u64,
+    body_id: BodyId,
+    joint_id: Option<JointId>,
+    local_offset: vogelleiche_math.Vec3,
+) -> RagdollLimb {
+    RagdollLimb {
+        bone_index
+        body_id
+        joint_id
+        local_offset
+        local_rotation: vogelleiche_math.Quat.identity()
+    }
+}
+
+/// Articulated ragdoll binding a set of `RagdollLimb`s between skeletal poses and `PhysicsWorld3d`.
+pub struct Ragdoll {
+    pub is_active: bool
+    pub limbs: Vec<RagdollLimb>
+}
+
+pub fn Ragdoll.new() -> Ragdoll {
+    Ragdoll {
+        is_active: false
+        limbs: []
+    }
+}
+
+pub fn Ragdoll.add_limb(mut r: Ragdoll, limb: RagdollLimb) {
+    r.limbs.push(limb)
+}
+
+/// Activates ragdoll physics, switching all limb bodies to `Dynamic` and waking them up.
+pub fn Ragdoll.activate(mut r: Ragdoll, mut world: PhysicsWorld3d) {
+    r.is_active = true
+    for i in 0..r.limbs.len() {
+        let limb = r.limbs[i]
+        if world.get_body(limb.body_id) is .Some(b0) {
+            let b = b0
+            b.body_type = .Dynamic
+            if b.mass <= 0.0 {
+                b.set_box_inertia(2.0, vogelleiche_math.Vec3.new(0.15, 0.25, 0.15))
+            }
+            b.wake_up()
+            let _ = world.set_body(limb.body_id, b)
+        }
+    }
+}
+
+/// Deactivates ragdoll physics, switching all limb bodies to `KinematicPosition`.
+pub fn Ragdoll.deactivate(mut r: Ragdoll, mut world: PhysicsWorld3d) {
+    r.is_active = false
+    for i in 0..r.limbs.len() {
+        let limb = r.limbs[i]
+        if world.get_body(limb.body_id) is .Some(b0) {
+            let b = b0
+            b.body_type = .KinematicPosition
+            b.linear_velocity = vogelleiche_math.Vec3.zero()
+            b.angular_velocity = vogelleiche_math.Vec3.zero()
+            let _ = world.set_body(limb.body_id, b)
+        }
+    }
+}
+
+/// Copies animated bone transforms into kinematic physics bodies (animation -> physics).
+pub fn Ragdoll.sync_from_pose(
+    r: Ragdoll,
+    mut world: PhysicsWorld3d,
+    bone_transforms: [vogelleiche_transform.Transform],
+) {
+    for i in 0..r.limbs.len() {
+        let limb = r.limbs[i]
+        if limb.bone_index >= bone_transforms.len() {
+            continue
+        }
+        let bone = bone_transforms[limb.bone_index]
+        if world.get_body(limb.body_id) is .Some(b0) {
+            let b = b0
+            b.position = bone.translation.add(bone.rotation.mul_vec3(limb.local_offset))
+            b.rotation = bone.rotation.mul_quat(limb.local_rotation).normalize()
+            b.linear_velocity = vogelleiche_math.Vec3.zero()
+            b.angular_velocity = vogelleiche_math.Vec3.zero()
+            let _ = world.set_body(limb.body_id, b)
+        }
+    }
+}
+
+/// Writes dynamic physics body poses back into skeletal bone transforms (physics -> animation).
+pub fn Ragdoll.sync_to_pose(
+    r: Ragdoll,
+    world: PhysicsWorld3d,
+    mut bone_transforms: Vec<vogelleiche_transform.Transform>,
+) {
+    for i in 0..r.limbs.len() {
+        let limb = r.limbs[i]
+        if limb.bone_index >= bone_transforms.len() {
+            continue
+        }
+        if world.get_body(limb.body_id) is .Some(b) {
+            let bone_rot = b.rotation.mul_quat(limb.local_rotation.conjugate()).normalize()
+            let bone_pos = b.position.sub(bone_rot.mul_vec3(limb.local_offset))
+            let prev = bone_transforms[limb.bone_index]
+            bone_transforms[limb.bone_index] = vogelleiche_transform.Transform {
+                translation: bone_pos
+                rotation: bone_rot
+                scale: prev.scale
+            }
+        }
+    }
+}
+
+/// Convenience builder creating a 6-limb articulated humanoid ragdoll (pelvis, torso, head,
+/// left/right arms, left/right legs) in `world` centered around `root_pos`.
+pub fn Ragdoll.build_humanoid(mut world: PhysicsWorld3d, root_pos: vogelleiche_math.Vec3) -> Ragdoll {
+    let ragdoll = Ragdoll.new()
+
+    // 0: Pelvis
+    let pelvis_body = RigidBody3d.dynamic(root_pos)
+    pelvis_body.set_box_inertia(12.0, vogelleiche_math.Vec3.new(0.20, 0.14, 0.14))
+    let pelvis_id = world.add_body(pelvis_body)
+    let _ = world.add_collider(Collider3d.new(pelvis_id, .Cuboid { half_extents: vogelleiche_math.Vec3.new(0.20, 0.14, 0.14) }))
+    ragdoll.add_limb(RagdollLimb.new(0, pelvis_id, .None, vogelleiche_math.Vec3.zero()))
+
+    // 1: Torso
+    let torso_body = RigidBody3d.dynamic(root_pos.add(vogelleiche_math.Vec3.new(0.0, 0.42, 0.0)))
+    torso_body.set_box_inertia(18.0, vogelleiche_math.Vec3.new(0.22, 0.25, 0.15))
+    let torso_id = world.add_body(torso_body)
+    let _ = world.add_collider(Collider3d.new(torso_id, .Cuboid { half_extents: vogelleiche_math.Vec3.new(0.22, 0.25, 0.15) }))
+    let spine_j = world.add_joint(Joint3d.ball(
+        pelvis_id,
+        torso_id,
+        vogelleiche_math.Vec3.new(0.0, 0.15, 0.0),
+        vogelleiche_math.Vec3.new(0.0, -0.25, 0.0),
+    ))
+    ragdoll.add_limb(RagdollLimb.new(1, torso_id, .Some(spine_j), vogelleiche_math.Vec3.zero()))
+
+    // 2: Head
+    let head_body = RigidBody3d.dynamic(root_pos.add(vogelleiche_math.Vec3.new(0.0, 0.85, 0.0)))
+    head_body.set_sphere_inertia(5.0, 0.15)
+    let head_id = world.add_body(head_body)
+    let _ = world.add_collider(Collider3d.new(head_id, .Ball { radius: 0.15 }))
+    let neck_j = world.add_joint(Joint3d.ball(
+        torso_id,
+        head_id,
+        vogelleiche_math.Vec3.new(0.0, 0.27, 0.0),
+        vogelleiche_math.Vec3.new(0.0, -0.15, 0.0),
+    ))
+    ragdoll.add_limb(RagdollLimb.new(2, head_id, .Some(neck_j), vogelleiche_math.Vec3.zero()))
+
+    // 3: Left Arm
+    let larm_body = RigidBody3d.dynamic(root_pos.add(vogelleiche_math.Vec3.new(-0.42, 0.45, 0.0)))
+    larm_body.set_box_inertia(4.0, vogelleiche_math.Vec3.new(0.16, 0.08, 0.08))
+    let larm_id = world.add_body(larm_body)
+    let _ = world.add_collider(Collider3d.new(larm_id, .Capsule { half_height: 0.12, radius: 0.07 }))
+    let lshoulder_j = world.add_joint(Joint3d.ball(
+        torso_id,
+        larm_id,
+        vogelleiche_math.Vec3.new(-0.24, 0.15, 0.0),
+        vogelleiche_math.Vec3.new(0.18, 0.0, 0.0),
+    ))
+    ragdoll.add_limb(RagdollLimb.new(3, larm_id, .Some(lshoulder_j), vogelleiche_math.Vec3.zero()))
+
+    // 4: Right Arm
+    let rarm_body = RigidBody3d.dynamic(root_pos.add(vogelleiche_math.Vec3.new(0.42, 0.45, 0.0)))
+    rarm_body.set_box_inertia(4.0, vogelleiche_math.Vec3.new(0.16, 0.08, 0.08))
+    let rarm_id = world.add_body(rarm_body)
+    let _ = world.add_collider(Collider3d.new(rarm_id, .Capsule { half_height: 0.12, radius: 0.07 }))
+    let rshoulder_j = world.add_joint(Joint3d.ball(
+        torso_id,
+        rarm_id,
+        vogelleiche_math.Vec3.new(0.24, 0.15, 0.0),
+        vogelleiche_math.Vec3.new(-0.18, 0.0, 0.0),
+    ))
+    ragdoll.add_limb(RagdollLimb.new(4, rarm_id, .Some(rshoulder_j), vogelleiche_math.Vec3.zero()))
+
+    // 5: Left Leg
+    let lleg_body = RigidBody3d.dynamic(root_pos.add(vogelleiche_math.Vec3.new(-0.14, -0.42, 0.0)))
+    lleg_body.set_box_inertia(8.0, vogelleiche_math.Vec3.new(0.09, 0.28, 0.09))
+    let lleg_id = world.add_body(lleg_body)
+    let _ = world.add_collider(Collider3d.new(lleg_id, .Capsule { half_height: 0.22, radius: 0.08 }))
+    let lhip_j = world.add_joint(Joint3d.revolute(
+        pelvis_id,
+        lleg_id,
+        vogelleiche_math.Vec3.new(-0.14, -0.14, 0.0),
+        vogelleiche_math.Vec3.new(0.0, 0.28, 0.0),
+        vogelleiche_math.Vec3.x_axis(),
+    ))
+    ragdoll.add_limb(RagdollLimb.new(5, lleg_id, .Some(lhip_j), vogelleiche_math.Vec3.zero()))
+
+    // 6: Right Leg
+    let rleg_body = RigidBody3d.dynamic(root_pos.add(vogelleiche_math.Vec3.new(0.14, -0.42, 0.0)))
+    rleg_body.set_box_inertia(8.0, vogelleiche_math.Vec3.new(0.09, 0.28, 0.09))
+    let rleg_id = world.add_body(rleg_body)
+    let _ = world.add_collider(Collider3d.new(rleg_id, .Capsule { half_height: 0.22, radius: 0.08 }))
+    let rhip_j = world.add_joint(Joint3d.revolute(
+        pelvis_id,
+        rleg_id,
+        vogelleiche_math.Vec3.new(0.14, -0.14, 0.0),
+        vogelleiche_math.Vec3.new(0.0, 0.28, 0.0),
+        vogelleiche_math.Vec3.x_axis(),
+    ))
+    ragdoll.add_limb(RagdollLimb.new(6, rleg_id, .Some(rhip_j), vogelleiche_math.Vec3.zero()))
+
+    ragdoll.is_active = true
+    ragdoll
+}

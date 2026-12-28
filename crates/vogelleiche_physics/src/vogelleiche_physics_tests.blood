@@ -1,0 +1,699 @@
+namespace vogelleiche_physics
+
+test "gravity free fall kinematics 2d and 3d" {
+    let dt: f32 = 1.0 / 60.0
+    let steps: u64 = 60
+
+    // 2D free fall
+    let w2 = PhysicsWorld2d.new()
+    let b2 = RigidBody2d.dynamic(vogelleiche_math.Vec2.new(0.0, 20.0))
+    b2.can_sleep = false
+    let id2 = w2.add_body(b2)
+    for _i in 0..steps {
+        w2.step(dt)
+    }
+    let .Some(res2) = w2.get_body(id2) else {
+        assert(false)
+        return
+    }
+    // Semi-implicit Euler over 1s with g=-9.81: vy = -9.81, y ≈ 20 - 0.5*9.81*1^2 - 0.5*9.81*dt
+    assert(std.f32.abs(res2.linear_velocity.y - (-9.81)) < 0.05)
+    assert(std.f32.abs(res2.position.y - (20.0 - 4.905)) < 0.25)
+
+    // 3D free fall
+    let w3 = PhysicsWorld3d.new()
+    let b3 = RigidBody3d.dynamic(vogelleiche_math.Vec3.new(0.0, 20.0, 0.0))
+    b3.can_sleep = false
+    let id3 = w3.add_body(b3)
+    for _i in 0..steps {
+        w3.step(dt)
+    }
+    let .Some(res3) = w3.get_body(id3) else {
+        assert(false)
+        return
+    }
+    assert(std.f32.abs(res3.linear_velocity.y - (-9.81)) < 0.05)
+    assert(std.f32.abs(res3.position.y - (20.0 - 4.905)) < 0.25)
+}
+
+test "bouncing restitution 3d" {
+    let dt: f32 = 1.0 / 120.0
+
+    // High restitution (e = 1.0) vs medium restitution (e = 0.5)
+    let w_hi = PhysicsWorld3d.new()
+    let floor_hi = w_hi.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.new(0.0, -0.5, 0.0)))
+    let fc_hi = Collider3d.new(floor_hi, .Cuboid { half_extents: vogelleiche_math.Vec3.new(10.0, 0.5, 10.0) })
+    fc_hi.material = PhysicsMaterial { friction: 0.0, restitution: 1.0, friction_combine: .Average, restitution_combine: .Max }
+    let _ = w_hi.add_collider(move fc_hi)
+
+    let ball_hi_body = RigidBody3d.dynamic(vogelleiche_math.Vec3.new(0.0, 4.0, 0.0))
+    ball_hi_body.set_sphere_inertia(1.0, 0.5)
+    ball_hi_body.can_sleep = false
+    let ball_hi = w_hi.add_body(ball_hi_body)
+    let bc_hi = Collider3d.new(ball_hi, .Ball { radius: 0.5 })
+    bc_hi.material = PhysicsMaterial { friction: 0.0, restitution: 1.0, friction_combine: .Average, restitution_combine: .Max }
+    let _ = w_hi.add_collider(move bc_hi)
+
+    let w_mid = PhysicsWorld3d.new()
+    let floor_mid = w_mid.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.new(0.0, -0.5, 0.0)))
+    let fc_mid = Collider3d.new(floor_mid, .Cuboid { half_extents: vogelleiche_math.Vec3.new(10.0, 0.5, 10.0) })
+    fc_mid.material = PhysicsMaterial.new(0.0, 0.5)
+    let _ = w_mid.add_collider(move fc_mid)
+
+    let ball_mid_body = RigidBody3d.dynamic(vogelleiche_math.Vec3.new(0.0, 4.0, 0.0))
+    ball_mid_body.set_sphere_inertia(1.0, 0.5)
+    ball_mid_body.can_sleep = false
+    let ball_mid = w_mid.add_body(ball_mid_body)
+    let bc_mid = Collider3d.new(ball_mid, .Ball { radius: 0.5 })
+    bc_mid.material = PhysicsMaterial.new(0.0, 0.5)
+    let _ = w_mid.add_collider(move bc_mid)
+
+    let max_vy_hi: f32 = 0.0
+    let max_vy_mid: f32 = 0.0
+    for _i in 0..160 {
+        w_hi.step(dt)
+        w_mid.step(dt)
+        if w_hi.get_body(ball_hi) is .Some(b) {
+            if b.linear_velocity.y > max_vy_hi {
+                max_vy_hi = b.linear_velocity.y
+            }
+        }
+        if w_mid.get_body(ball_mid) is .Some(b) {
+            if b.linear_velocity.y > max_vy_mid {
+                max_vy_mid = b.linear_velocity.y
+            }
+        }
+    }
+    // e=1.0 should rebound strongly (> 6.0 m/s) and significantly higher than e=0.5.
+    assert(max_vy_hi > 6.0)
+    assert(max_vy_mid > 2.0)
+    assert(max_vy_hi > max_vy_mid * 1.5)
+}
+
+test "stable stacked boxes 2d and 3d" {
+    let dt: f32 = 1.0 / 60.0
+
+    // 2D stack of 3 boxes
+    let w2 = PhysicsWorld2d.new()
+    let f2 = w2.add_body(RigidBody2d.static_body(vogelleiche_math.Vec2.new(0.0, -0.5)))
+    let _ = w2.add_collider(Collider2d.new(f2, .Cuboid { half_extents: vogelleiche_math.Vec2.new(10.0, 0.5) }))
+    let boxes2: Vec<BodyId> = []
+    for k in 0..3 {
+        let y = 0.5 + k.to_f32() * 1.01
+        let b = RigidBody2d.dynamic(vogelleiche_math.Vec2.new(0.0, y))
+        b.set_mass_properties(1.0, 1.0 / 6.0)
+        let bid = w2.add_body(b)
+        let c = Collider2d.new(bid, .Cuboid { half_extents: vogelleiche_math.Vec2.new(0.5, 0.5) })
+        c.material = PhysicsMaterial.new(0.8, 0.0)
+        let _ = w2.add_collider(move c)
+        boxes2.push(bid)
+    }
+    for _s in 0..120 {
+        w2.step(dt)
+    }
+    let .Some(b2_0) = w2.get_body(boxes2[0]) else {
+        assert(false)
+        return
+    }
+    let .Some(b2_1) = w2.get_body(boxes2[1]) else {
+        assert(false)
+        return
+    }
+    let .Some(b2_2) = w2.get_body(boxes2[2]) else {
+        assert(false)
+        return
+    }
+    assert(b2_0.position.y > 0.35 && b2_0.position.y < 0.7)
+    assert(b2_1.position.y > 1.3 && b2_1.position.y < 1.7)
+    assert(b2_2.position.y > 2.25 && b2_2.position.y < 2.75)
+
+    // 3D stack of 3 boxes
+    let w3 = PhysicsWorld3d.new()
+    let f3 = w3.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.new(0.0, -0.5, 0.0)))
+    let _ = w3.add_collider(Collider3d.new(f3, .Cuboid { half_extents: vogelleiche_math.Vec3.new(10.0, 0.5, 10.0) }))
+    let boxes3: Vec<BodyId> = []
+    for k in 0..3 {
+        let y = 0.5 + k.to_f32() * 1.01
+        let b = RigidBody3d.dynamic(vogelleiche_math.Vec3.new(0.0, y, 0.0))
+        b.set_box_inertia(1.0, vogelleiche_math.Vec3.splat(0.5))
+        let bid = w3.add_body(b)
+        let c = Collider3d.new(bid, .Cuboid { half_extents: vogelleiche_math.Vec3.splat(0.5) })
+        c.material = PhysicsMaterial.new(0.8, 0.0)
+        let _ = w3.add_collider(move c)
+        boxes3.push(bid)
+    }
+    for _s in 0..120 {
+        w3.step(dt)
+    }
+    let .Some(b3_0) = w3.get_body(boxes3[0]) else {
+        assert(false)
+        return
+    }
+    let .Some(b3_1) = w3.get_body(boxes3[1]) else {
+        assert(false)
+        return
+    }
+    let .Some(b3_2) = w3.get_body(boxes3[2]) else {
+        assert(false)
+        return
+    }
+    assert(b3_0.position.y > 0.35 && b3_0.position.y < 0.7)
+    assert(b3_1.position.y > 1.3 && b3_1.position.y < 1.7)
+    assert(b3_2.position.y > 2.25 && b3_2.position.y < 2.75)
+}
+
+test "friction on inclined plane" {
+    let dt: f32 = 1.0 / 60.0
+    let slope_angle: f32 = -0.35 // ~20 deg slope downward toward +X (tan(0.35) ≈ 0.365)
+
+    // High friction (mu = 0.9 > tan(20°)) should resist sliding
+    let w_hi = PhysicsWorld2d.new()
+    let ramp_hi_body = RigidBody2d.static_body(vogelleiche_math.Vec2.new(0.0, 0.0))
+    ramp_hi_body.rotation = slope_angle
+    let ramp_hi = w_hi.add_body(ramp_hi_body)
+    let rc_hi = Collider2d.new(ramp_hi, .Cuboid { half_extents: vogelleiche_math.Vec2.new(8.0, 0.25) })
+    rc_hi.material = PhysicsMaterial.new(0.9, 0.0)
+    let _ = w_hi.add_collider(move rc_hi)
+
+    let blk_hi_body = RigidBody2d.dynamic(vogelleiche_math.Vec2.new(0.0, 0.78))
+    blk_hi_body.rotation = slope_angle
+    blk_hi_body.set_mass_properties(1.0, 1.0 / 6.0)
+    let blk_hi = w_hi.add_body(blk_hi_body)
+    let bc_hi = Collider2d.new(blk_hi, .Cuboid { half_extents: vogelleiche_math.Vec2.new(0.4, 0.4) })
+    bc_hi.material = PhysicsMaterial.new(0.9, 0.0)
+    let _ = w_hi.add_collider(move bc_hi)
+
+    // Low friction (mu = 0.02 < tan(20°)) should slide down +X
+    let w_lo = PhysicsWorld2d.new()
+    let ramp_lo_body = RigidBody2d.static_body(vogelleiche_math.Vec2.new(0.0, 0.0))
+    ramp_lo_body.rotation = slope_angle
+    let ramp_lo = w_lo.add_body(ramp_lo_body)
+    let rc_lo = Collider2d.new(ramp_lo, .Cuboid { half_extents: vogelleiche_math.Vec2.new(8.0, 0.25) })
+    rc_lo.material = PhysicsMaterial.new(0.02, 0.0)
+    let _ = w_lo.add_collider(move rc_lo)
+
+    let blk_lo_body = RigidBody2d.dynamic(vogelleiche_math.Vec2.new(0.0, 0.78))
+    blk_lo_body.rotation = slope_angle
+    blk_lo_body.set_mass_properties(1.0, 1.0 / 6.0)
+    let blk_lo = w_lo.add_body(blk_lo_body)
+    let bc_lo = Collider2d.new(blk_lo, .Cuboid { half_extents: vogelleiche_math.Vec2.new(0.4, 0.4) })
+    bc_lo.material = PhysicsMaterial.new(0.02, 0.0)
+    let _ = w_lo.add_collider(move bc_lo)
+
+    for _s in 0..90 {
+        w_hi.step(dt)
+        w_lo.step(dt)
+    }
+    let .Some(res_hi) = w_hi.get_body(blk_hi) else {
+        assert(false)
+        return
+    }
+    let .Some(res_lo) = w_lo.get_body(blk_lo) else {
+        assert(false)
+        return
+    }
+    assert(res_lo.position.x > res_hi.position.x + 1.0)
+    assert(std.f32.abs(res_hi.position.x) < 0.6)
+}
+
+test "sleeping and wakeup on collision" {
+    let dt: f32 = 1.0 / 60.0
+    let w = PhysicsWorld3d.new()
+    let floor = w.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.new(0.0, -0.5, 0.0)))
+    let _ = w.add_collider(Collider3d.new(floor, .Cuboid { half_extents: vogelleiche_math.Vec3.new(10.0, 0.5, 10.0) }))
+
+    let sleeper_body = RigidBody3d.dynamic(vogelleiche_math.Vec3.new(0.0, 0.5, 0.0))
+    sleeper_body.set_box_inertia(1.0, vogelleiche_math.Vec3.splat(0.5))
+    let sleeper = w.add_body(sleeper_body)
+    let _ = w.add_collider(Collider3d.new(sleeper, .Cuboid { half_extents: vogelleiche_math.Vec3.splat(0.5) }))
+
+    for _s in 0..90 {
+        w.step(dt)
+    }
+    let .Some(asleep) = w.get_body(sleeper) else {
+        assert(false)
+        return
+    }
+    assert(asleep.sleeping)
+
+    // Drop a striker ball directly onto the sleeping box.
+    let striker_body = RigidBody3d.dynamic(vogelleiche_math.Vec3.new(0.0, 2.2, 0.0))
+    striker_body.linear_velocity = vogelleiche_math.Vec3.new(2.0, -6.0, 0.0)
+    striker_body.set_sphere_inertia(2.0, 0.4)
+    let striker = w.add_body(striker_body)
+    let _ = w.add_collider(Collider3d.new(striker, .Ball { radius: 0.4 }))
+
+    let woke = false
+    for _s in 0..40 {
+        w.step(dt)
+        if w.get_body(sleeper) is .Some(b) {
+            if !b.sleeping {
+                woke = true
+                break
+            }
+        }
+    }
+    assert(woke)
+}
+
+test "sensor and solid collision events" {
+    let dt: f32 = 1.0 / 60.0
+    let w = PhysicsWorld3d.new()
+    w.config.gravity_3d = vogelleiche_math.Vec3.zero()
+
+    let sensor_body = w.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.new(2.0, 0.0, 0.0)))
+    let sc = Collider3d.new(sensor_body, .Ball { radius: 0.5 })
+    sc.is_sensor = true
+    let _ = w.add_collider(move sc)
+
+    let wall_body = w.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.new(5.0, 0.0, 0.0)))
+    let _ = w.add_collider(Collider3d.new(wall_body, .Cuboid { half_extents: vogelleiche_math.Vec3.new(0.5, 2.0, 2.0) }))
+
+    let mover_body = RigidBody3d.dynamic(vogelleiche_math.Vec3.new(0.0, 0.0, 0.0))
+    mover_body.linear_velocity = vogelleiche_math.Vec3.new(6.0, 0.0, 0.0)
+    mover_body.can_sleep = false
+    let mover = w.add_body(mover_body)
+    let _ = w.add_collider(Collider3d.new(mover, .Ball { radius: 0.4 }))
+
+    let saw_sensor_enter = false
+    let saw_sensor_exit = false
+    let saw_solid_start = false
+    let max_impulse: f32 = 0.0
+
+    for _s in 0..90 {
+        w.step(dt)
+        for ei in 0..w.events.len() {
+            let ev = w.events[ei]
+            match ev.kind {
+                .SensorEntered => saw_sensor_enter = true
+                .SensorExited => saw_sensor_exit = true
+                .Started => {
+                    saw_solid_start = true
+                    if ev.impulse > max_impulse {
+                        max_impulse = ev.impulse
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert(saw_sensor_enter)
+    assert(saw_sensor_exit)
+    assert(saw_solid_start)
+    assert(max_impulse > 0.1)
+}
+
+test "all four joints 2d and 3d" {
+    let dt: f32 = 1.0 / 60.0
+
+    // 1. 3D FixedJoint
+    let wf = PhysicsWorld3d.new()
+    let fa = wf.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.zero()))
+    let fb_body = RigidBody3d.dynamic(vogelleiche_math.Vec3.new(1.0, 0.0, 0.0))
+    fb_body.can_sleep = false
+    let fb = wf.add_body(fb_body)
+    let _ = wf.add_joint(Joint3d.fixed(
+        fa,
+        fb,
+        vogelleiche_math.Vec3.new(1.0, 0.0, 0.0),
+        vogelleiche_math.Vec3.zero(),
+        vogelleiche_math.Quat.identity(),
+    ))
+    for _i in 0..60 {
+        wf.step(dt)
+    }
+    let .Some(fb_res) = wf.get_body(fb) else {
+        assert(false)
+        return
+    }
+    assert(fb_res.position.distance(vogelleiche_math.Vec3.new(1.0, 0.0, 0.0)) < 0.05)
+
+    // 2. 3D BallJoint (pendulum)
+    let wb = PhysicsWorld3d.new()
+    let pivot = wb.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.new(0.0, 4.0, 0.0)))
+    let bob_body = RigidBody3d.dynamic(vogelleiche_math.Vec3.new(2.0, 4.0, 0.0))
+    bob_body.can_sleep = false
+    let bob = wb.add_body(bob_body)
+    let _ = wb.add_joint(Joint3d.ball(
+        pivot,
+        bob,
+        vogelleiche_math.Vec3.zero(),
+        vogelleiche_math.Vec3.new(-2.0, 0.0, 0.0),
+    ))
+    for _i in 0..60 {
+        wb.step(dt)
+    }
+    let .Some(bob_res) = wb.get_body(bob) else {
+        assert(false)
+        return
+    }
+    let world_anchor_b = bob_res.position.add(bob_res.rotation.mul_vec3(vogelleiche_math.Vec3.new(-2.0, 0.0, 0.0)))
+    assert(world_anchor_b.distance(vogelleiche_math.Vec3.new(0.0, 4.0, 0.0)) < 0.1)
+    assert(bob_res.position.y < 3.5)
+
+    // 3. 2D RevoluteJoint with motor & angle limits
+    let wr = PhysicsWorld2d.new()
+    wr.config.gravity_2d = vogelleiche_math.Vec2.zero()
+    let ra = wr.add_body(RigidBody2d.static_body(vogelleiche_math.Vec2.zero()))
+    let rb_body = RigidBody2d.dynamic(vogelleiche_math.Vec2.zero())
+    rb_body.can_sleep = false
+    let rb = wr.add_body(rb_body)
+    let rev = Joint2d.revolute(ra, rb, vogelleiche_math.Vec2.zero(), vogelleiche_math.Vec2.zero())
+    rev.kind = .Revolute {
+        limits_enabled: true
+        min_angle: -0.5
+        max_angle: 0.5
+        motor_enabled: true
+        motor_target_velocity: 4.0
+        motor_max_torque: 20.0
+    }
+    let _ = wr.add_joint(rev)
+    for _i in 0..60 {
+        wr.step(dt)
+    }
+    let .Some(rb_res) = wr.get_body(rb) else {
+        assert(false)
+        return
+    }
+    assert(rb_res.rotation > 0.35 && rb_res.rotation < 0.65)
+
+    // 4. 3D PrismaticJoint with distance limits along X
+    let wp = PhysicsWorld3d.new()
+    wp.config.gravity_3d = vogelleiche_math.Vec3.new(10.0, -9.81, 0.0)
+    let pa = wp.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.zero()))
+    let pb_body = RigidBody3d.dynamic(vogelleiche_math.Vec3.zero())
+    pb_body.can_sleep = false
+    let pb = wp.add_body(pb_body)
+    let pris = Joint3d.prismatic(
+        pa,
+        pb,
+        vogelleiche_math.Vec3.zero(),
+        vogelleiche_math.Vec3.zero(),
+        vogelleiche_math.Vec3.x_axis(),
+    )
+    pris.kind = .Prismatic {
+        local_axis_a: vogelleiche_math.Vec3.x_axis()
+        reference_rotation: vogelleiche_math.Quat.identity()
+        limits_enabled: true
+        min_distance: -1.0
+        max_distance: 1.5
+        motor_enabled: false
+        motor_target_velocity: 0.0
+        motor_max_force: 0.0
+    }
+    let _ = wp.add_joint(pris)
+    for _i in 0..90 {
+        wp.step(dt)
+    }
+    let .Some(pb_res) = wp.get_body(pb) else {
+        assert(false)
+        return
+    }
+    assert(pb_res.position.x > 1.2 && pb_res.position.x < 1.65)
+    assert(std.f32.abs(pb_res.position.y) < 0.1)
+    assert(std.f32.abs(pb_res.position.z) < 0.1)
+}
+
+test "heightfield trimesh and spatial queries" {
+    let dt: f32 = 1.0 / 60.0
+
+    // 3D Heightfield + Ball collision + raycast
+    let wh = PhysicsWorld3d.new()
+    let hf_body = wh.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.zero()))
+    let heights: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let _ = wh.add_collider(Collider3d.new(
+        hf_body,
+        .Heightfield3d { rows: 3, cols: 3, heights: move heights, scale: vogelleiche_math.Vec3.new(10.0, 1.0, 10.0) },
+    ))
+    let ball_body = RigidBody3d.dynamic(vogelleiche_math.Vec3.new(0.0, 1.5, 0.0))
+    ball_body.set_sphere_inertia(1.0, 0.5)
+    let ball = wh.add_body(ball_body)
+    let _ = wh.add_collider(Collider3d.new(ball, .Ball { radius: 0.5 }))
+    for _i in 0..90 {
+        wh.step(dt)
+    }
+    let .Some(ball_res) = wh.get_body(ball) else {
+        assert(false)
+        return
+    }
+    assert(ball_res.position.y > 0.35 && ball_res.position.y < 0.75)
+
+    // Raycast down onto heightfield at x=3, z=3 (misses ball at origin)
+    let .Some(hf_hit) = wh.raycast(
+        vogelleiche_math.Vec3.new(3.0, 5.0, 3.0),
+        vogelleiche_math.Vec3.neg_y(),
+        10.0,
+        CollisionGroups.all(),
+    ) else {
+        assert(false)
+        return
+    }
+    assert(hf_hit.body_id == hf_body)
+    assert(std.f32.abs(hf_hit.toi - 5.0) < 0.05)
+
+    // 3D TriMesh from vogelleiche_mesh + raycast + collision groups + shapecast + point_project
+    let wt = PhysicsWorld3d.new()
+    let mesh = vogelleiche_mesh.mesh_cuboid(vogelleiche_shape.Cuboid.new(2.0, 2.0, 2.0))
+    let .Some(tm_shape) = trimesh_from_mesh(mesh) else {
+        assert(false)
+        return
+    }
+    let tm_body = wt.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.new(0.0, 0.0, 0.0)))
+    let tm_col = Collider3d.new(tm_body, move tm_shape)
+    tm_col.groups = CollisionGroups.new(0b0010, 0b0010)
+    let _ = wt.add_collider(move tm_col)
+
+    // Wrong group should miss
+    assert(wt.raycast(
+        vogelleiche_math.Vec3.new(0.0, 5.0, 0.0),
+        vogelleiche_math.Vec3.neg_y(),
+        10.0,
+        CollisionGroups.new(0b0001, 0b0001),
+    ).is_none())
+
+    // Matching group should hit top face at y = 1.0 (toi = 4.0)
+    let .Some(tm_hit) = wt.raycast(
+        vogelleiche_math.Vec3.new(0.0, 5.0, 0.0),
+        vogelleiche_math.Vec3.neg_y(),
+        10.0,
+        CollisionGroups.new(0b0010, 0b0010),
+    ) else {
+        assert(false)
+        return
+    }
+    assert(std.f32.abs(tm_hit.toi - 4.0) < 0.05)
+
+    // Point project onto TriMesh
+    let .Some(proj) = wt.point_project(
+        vogelleiche_math.Vec3.new(0.0, 3.0, 0.0),
+        CollisionGroups.new(0b0010, 0b0010),
+    ) else {
+        assert(false)
+        return
+    }
+    assert(std.f32.abs(proj.point.y - 1.0) < 0.05)
+
+    // Shapecast ball onto a sphere
+    let ws = PhysicsWorld3d.new()
+    let target = ws.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.new(5.0, 0.0, 0.0)))
+    let _ = ws.add_collider(Collider3d.new(target, .Ball { radius: 1.0 }))
+    let .Some(sc_hit) = ws.shapecast_ball(
+        vogelleiche_math.Vec3.zero(),
+        vogelleiche_math.Vec3.x_axis(),
+        0.5,
+        10.0,
+        CollisionGroups.all(),
+    ) else {
+        assert(false)
+        return
+    }
+    assert(std.f32.abs(sc_hit.toi - 3.5) < 0.05)
+}
+
+test "ragdoll kinematic dynamic roundtrip" {
+    let dt: f32 = 1.0 / 60.0
+    let w = PhysicsWorld3d.new()
+    let floor = w.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.new(0.0, -0.5, 0.0)))
+    let _ = w.add_collider(Collider3d.new(floor, .Cuboid { half_extents: vogelleiche_math.Vec3.new(10.0, 0.5, 10.0) }))
+
+    let ragdoll = Ragdoll.build_humanoid(mut w, vogelleiche_math.Vec3.new(0.0, 2.0, 0.0))
+    ragdoll.deactivate(mut w)
+    assert(!ragdoll.is_active)
+
+    // Sync from an animated pose
+    let bones: Vec<vogelleiche_transform.Transform> = []
+    for i in 0..7 {
+        bones.push(vogelleiche_transform.Transform.from_xyz(0.0, 3.0 + i.to_f32() * 0.2, 0.0))
+    }
+    ragdoll.sync_from_pose(mut w, bones.view_of())
+    let .Some(pelvis_kin) = w.get_body(ragdoll.limbs[0].body_id) else {
+        assert(false)
+        return
+    }
+    assert(std.f32.abs(pelvis_kin.position.y - 3.0) < 1e-4)
+
+    // Activate dynamic ragdoll and drop under gravity
+    ragdoll.activate(mut w)
+    assert(ragdoll.is_active)
+    for _s in 0..90 {
+        w.step(dt)
+    }
+    ragdoll.sync_to_pose(w, mut bones)
+    // Pelvis should have fallen significantly below y=3.0 and stopped above floor
+    assert(bones[0].translation.y < 2.0)
+    assert(bones[0].translation.y > -0.2)
+}
+
+test "broadphase sap matches bruteforce" {
+    // 2D differential test including zero-width AABBs, overlaps, sleeping, and group filtering
+    let items2: Vec<BroadphaseItem2d> = [
+        BroadphaseItem2d {
+            collider_index: 0, body_index: 0,
+            aabb: vogelleiche_shape.Aabb2d.from_min_max(vogelleiche_math.Vec2.new(0.0, 0.0), vogelleiche_math.Vec2.new(2.0, 2.0)),
+            groups: CollisionGroups.all(), is_dynamic: true, is_sleeping: false, is_sensor: false,
+        },
+        BroadphaseItem2d {
+            collider_index: 1, body_index: 1,
+            aabb: vogelleiche_shape.Aabb2d.from_min_max(vogelleiche_math.Vec2.new(1.5, 1.5), vogelleiche_math.Vec2.new(1.5, 1.5)), // zero-width!
+            groups: CollisionGroups.all(), is_dynamic: true, is_sleeping: false, is_sensor: false,
+        },
+        BroadphaseItem2d {
+            collider_index: 2, body_index: 2,
+            aabb: vogelleiche_shape.Aabb2d.from_min_max(vogelleiche_math.Vec2.new(-1.0, 0.5), vogelleiche_math.Vec2.new(3.0, 1.0)),
+            groups: CollisionGroups.new(0b0010, 0b0010), is_dynamic: true, is_sleeping: false, is_sensor: false,
+        },
+        BroadphaseItem2d {
+            collider_index: 3, body_index: 3,
+            aabb: vogelleiche_shape.Aabb2d.from_min_max(vogelleiche_math.Vec2.new(1.9, -0.5), vogelleiche_math.Vec2.new(4.0, 3.0)),
+            groups: CollisionGroups.all(), is_dynamic: false, is_sleeping: false, is_sensor: false,
+        },
+        BroadphaseItem2d {
+            collider_index: 4, body_index: 4,
+            aabb: vogelleiche_shape.Aabb2d.from_min_max(vogelleiche_math.Vec2.new(10.0, 10.0), vogelleiche_math.Vec2.new(11.0, 11.0)),
+            groups: CollisionGroups.all(), is_dynamic: true, is_sleeping: false, is_sensor: false,
+        },
+    ]
+    let sap2 = broadphase_sap_2d(items2.view_of())
+    let bf2 = broadphase_bruteforce_2d(items2.view_of())
+    assert(sap2.len() == bf2.len())
+    for i in 0..bf2.len() {
+        assert(sap2.contains(bf2[i]))
+    }
+
+    // 3D differential test
+    let items3: Vec<BroadphaseItem3d> = [
+        BroadphaseItem3d {
+            collider_index: 0, body_index: 0,
+            aabb: vogelleiche_shape.Aabb3d.new(vogelleiche_math.Vec3.zero(), vogelleiche_math.Vec3.splat(1.0)),
+            groups: CollisionGroups.all(), is_dynamic: true, is_sleeping: false, is_sensor: false,
+        },
+        BroadphaseItem3d {
+            collider_index: 1, body_index: 1,
+            aabb: vogelleiche_shape.Aabb3d.new(vogelleiche_math.Vec3.new(0.5, 0.0, 0.0), vogelleiche_math.Vec3.zero()), // zero-width!
+            groups: CollisionGroups.all(), is_dynamic: true, is_sleeping: false, is_sensor: false,
+        },
+        BroadphaseItem3d {
+            collider_index: 2, body_index: 2,
+            aabb: vogelleiche_shape.Aabb3d.new(vogelleiche_math.Vec3.new(0.5, 0.0, 5.0), vogelleiche_math.Vec3.splat(1.0)),
+            groups: CollisionGroups.all(), is_dynamic: true, is_sleeping: false, is_sensor: false,
+        },
+    ]
+    let sap3 = broadphase_sap_3d(items3.view_of())
+    let bf3 = broadphase_bruteforce_3d(items3.view_of())
+    assert(sap3.len() == bf3.len())
+    for i in 0..bf3.len() {
+        assert(sap3.contains(bf3[i]))
+    }
+}
+
+test "gjk convex polygon and cylinder" {
+    // 2D ConvexPolygon vs Ball via GJK/EPA
+    let w2 = PhysicsWorld2d.new()
+    let poly_body = w2.add_body(RigidBody2d.static_body(vogelleiche_math.Vec2.zero()))
+    let tri: Vec<vogelleiche_math.Vec2> = [
+        vogelleiche_math.Vec2.new(-2.0, 0.0),
+        vogelleiche_math.Vec2.new(2.0, 0.0),
+        vogelleiche_math.Vec2.new(0.0, 1.5),
+    ]
+    let _ = w2.add_collider(Collider2d.new(poly_body, .ConvexPolygon { vertices: move tri }))
+    let b2 = RigidBody2d.dynamic(vogelleiche_math.Vec2.new(0.0, 2.2))
+    let id2 = w2.add_body(b2)
+    let _ = w2.add_collider(Collider2d.new(id2, .Ball { radius: 0.4 }))
+    for _s in 0..60 {
+        w2.step(1.0 / 60.0)
+    }
+    let .Some(res2) = w2.get_body(id2) else {
+        assert(false)
+        return
+    }
+    assert(res2.position.y > 0.5)
+
+    // 3D Cylinder vs Floor via GJK/EPA
+    let w3 = PhysicsWorld3d.new()
+    let floor = w3.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.new(0.0, -0.5, 0.0)))
+    let _ = w3.add_collider(Collider3d.new(floor, .Cuboid { half_extents: vogelleiche_math.Vec3.new(10.0, 0.5, 10.0) }))
+    let cyl_body = RigidBody3d.dynamic(vogelleiche_math.Vec3.new(0.0, 1.5, 0.0))
+    let cyl = w3.add_body(cyl_body)
+    let _ = w3.add_collider(Collider3d.new(cyl, .Cylinder { half_height: 0.5, radius: 0.4 }))
+    for _s in 0..90 {
+        w3.step(1.0 / 60.0)
+    }
+    let .Some(res3) = w3.get_body(cyl) else {
+        assert(false)
+        return
+    }
+    assert(res3.position.y > 0.25 && res3.position.y < 0.85)
+}
+
+priv fn run_determinism_scenario() -> (vogelleiche_math.Vec3, vogelleiche_math.Quat, vogelleiche_math.Vec3) {
+    let w = PhysicsWorld3d.new()
+    let floor = w.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.new(0.0, -0.5, 0.0)))
+    let _ = w.add_collider(Collider3d.new(floor, .Cuboid { half_extents: vogelleiche_math.Vec3.new(10.0, 0.5, 10.0) }))
+    let b1 = RigidBody3d.dynamic(vogelleiche_math.Vec3.new(0.1, 2.0, 0.0))
+    b1.set_box_inertia(1.5, vogelleiche_math.Vec3.splat(0.5))
+    b1.angular_velocity = vogelleiche_math.Vec3.new(0.5, 1.2, -0.3)
+    let id1 = w.add_body(b1)
+    let _ = w.add_collider(Collider3d.new(id1, .Cuboid { half_extents: vogelleiche_math.Vec3.splat(0.5) }))
+    for _s in 0..90 {
+        w.step(1.0 / 60.0)
+    }
+    let .Some(res) = w.get_body(id1) else {
+        return (vogelleiche_math.Vec3.zero(), vogelleiche_math.Quat.identity(), vogelleiche_math.Vec3.zero())
+    }
+    (res.position, res.rotation, res.linear_velocity)
+}
+
+test "determinism bit identical 3d" {
+    let (p1, r1, v1) = run_determinism_scenario()
+    let (p2, r2, v2) = run_determinism_scenario()
+    assert(p1 == p2)
+    assert(r1 == r2)
+    assert(v1 == v2)
+}
+
+test "adversarial edge cases and plugin" {
+    // Empty worlds with zero/negative/NaN dt must not trap
+    let w2 = PhysicsWorld2d.new()
+    w2.step(0.0)
+    w2.step(-1.0)
+    w2.step(std.f32.NAN)
+    assert(w2.step_count == 0)
+
+    let w3 = PhysicsWorld3d.new()
+    w3.step(0.0)
+    w3.step(-1.0)
+    w3.step(std.f32.NAN)
+    assert(w3.step_count == 0)
+
+    // PhysicsPlugin registration & FixedUpdate tick
+    let app = vogelleiche_app.App.new()
+    let added = match try app.add_plugin(physics_plugin()) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    assert(added)
+    assert(app.is_plugin_added("vogelleiche_physics.PhysicsPlugin"))
+    let _ = try app.update()
+    let _ = try app.update()
+    assert(physics_step_count(app.main.world) >= 2)
+}

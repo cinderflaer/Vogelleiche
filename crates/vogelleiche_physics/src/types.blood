@@ -1,0 +1,243 @@
+namespace vogelleiche_physics
+
+/// Unique handle identifying a rigid body inside a `PhysicsWorld2d` or `PhysicsWorld3d`.
+@derive(Copy, Eq, Hash)
+pub struct BodyId {
+    pub raw: u64
+}
+
+pub fn BodyId.new(raw: u64) -> BodyId {
+    BodyId { raw }
+}
+
+/// Unique handle identifying a collider attached to a rigid body.
+@derive(Copy, Eq, Hash)
+pub struct ColliderId {
+    pub raw: u64
+}
+
+pub fn ColliderId.new(raw: u64) -> ColliderId {
+    ColliderId { raw }
+}
+
+/// Unique handle identifying a joint connecting two rigid bodies.
+@derive(Copy, Eq, Hash)
+pub struct JointId {
+    pub raw: u64
+}
+
+pub fn JointId.new(raw: u64) -> JointId {
+    JointId { raw }
+}
+
+/// Motion classification of a rigid body (mirrors Fyrox / Rapier semantics).
+@derive(Copy, Eq, Hash)
+pub enum RigidBodyType {
+    /// Simulated by forces, gravity, collisions, and joints.
+    Dynamic
+    /// Immovable body with infinite mass and inertia.
+    Static
+    /// Driven by user-specified target positions; pushes dynamic bodies.
+    KinematicPosition
+    /// Driven by user-specified velocities; pushes dynamic bodies.
+    KinematicVelocity
+}
+
+/// Rule for combining friction or restitution between two colliding materials.
+@derive(Copy, Eq, Hash)
+pub enum CombineRule {
+    Average
+    Min
+    Multiply
+    Max
+}
+
+/// Surface material properties controlling contact friction and bounce.
+@derive(Copy, Eq)
+pub struct PhysicsMaterial {
+    pub friction: f32
+    pub restitution: f32
+    pub friction_combine: CombineRule
+    pub restitution_combine: CombineRule
+}
+
+pub fn PhysicsMaterial.default() -> PhysicsMaterial {
+    PhysicsMaterial {
+        friction: 0.5
+        restitution: 0.0
+        friction_combine: .Average
+        restitution_combine: .Average
+    }
+}
+
+pub fn PhysicsMaterial.new(friction: f32, restitution: f32) -> PhysicsMaterial {
+    PhysicsMaterial {
+        friction: vogelleiche_math.clamp_f32(friction, 0.0, 10.0)
+        restitution: vogelleiche_math.clamp_f32(restitution, 0.0, 1.0)
+        friction_combine: .Average
+        restitution_combine: .Average
+    }
+}
+
+priv fn rule_priority(r: CombineRule) -> u8 {
+    match r {
+        .Average => 0
+        .Min => 1
+        .Multiply => 2
+        .Max => 3
+    }
+}
+
+priv fn pick_combine_rule(a: CombineRule, b: CombineRule) -> CombineRule {
+    if rule_priority(b) > rule_priority(a) { b } else { a }
+}
+
+priv fn apply_combine(rule: CombineRule, a: f32, b: f32) -> f32 {
+    match rule {
+        .Average => 0.5 * (a + b)
+        .Min => std.f32.min(a, b)
+        .Multiply => a * b
+        .Max => std.f32.max(a, b)
+    }
+}
+
+/// Combines friction coefficients of two materials using the highest-priority rule.
+pub fn PhysicsMaterial.combine_friction(a: PhysicsMaterial, b: PhysicsMaterial) -> f32 {
+    apply_combine(pick_combine_rule(a.friction_combine, b.friction_combine), a.friction, b.friction)
+}
+
+/// Combines restitution coefficients of two materials using the highest-priority rule.
+pub fn PhysicsMaterial.combine_restitution(a: PhysicsMaterial, b: PhysicsMaterial) -> f32 {
+    apply_combine(
+        pick_combine_rule(a.restitution_combine, b.restitution_combine),
+        a.restitution,
+        b.restitution,
+    )
+}
+
+/// Bitmask-based collision filtering (32 layers).
+@derive(Copy, Eq, Hash)
+pub struct CollisionGroups {
+    pub memberships: u32
+    pub filters: u32
+}
+
+pub fn CollisionGroups.all() -> CollisionGroups {
+    CollisionGroups { memberships: 0xFFFFFFFF, filters: 0xFFFFFFFF }
+}
+
+pub fn CollisionGroups.none() -> CollisionGroups {
+    CollisionGroups { memberships: 0, filters: 0 }
+}
+
+pub fn CollisionGroups.new(memberships: u32, filters: u32) -> CollisionGroups {
+    CollisionGroups { memberships, filters }
+}
+
+/// Returns `true` if two colliders can interact under symmetric bitmask rules.
+pub fn CollisionGroups.interacts(a: CollisionGroups, b: CollisionGroups) -> bool {
+    (a.memberships & b.filters) != 0 && (b.memberships & a.filters) != 0
+}
+
+/// Translational and rotational axis locks for 2D rigid bodies.
+@derive(Copy, Eq, Hash)
+pub struct LockedAxes2d {
+    pub lock_x: bool
+    pub lock_y: bool
+    pub lock_rotation: bool
+}
+
+pub fn LockedAxes2d.none() -> LockedAxes2d {
+    LockedAxes2d { lock_x: false, lock_y: false, lock_rotation: false }
+}
+
+pub fn LockedAxes2d.rotation_locked() -> LockedAxes2d {
+    LockedAxes2d { lock_x: false, lock_y: false, lock_rotation: true }
+}
+
+/// Translational and rotational axis locks for 3D rigid bodies.
+@derive(Copy, Eq, Hash)
+pub struct LockedAxes3d {
+    pub lock_x: bool
+    pub lock_y: bool
+    pub lock_z: bool
+    pub lock_rot_x: bool
+    pub lock_rot_y: bool
+    pub lock_rot_z: bool
+}
+
+pub fn LockedAxes3d.none() -> LockedAxes3d {
+    LockedAxes3d {
+        lock_x: false
+        lock_y: false
+        lock_z: false
+        lock_rot_x: false
+        lock_rot_y: false
+        lock_rot_z: false
+    }
+}
+
+pub fn LockedAxes3d.rotation_locked() -> LockedAxes3d {
+    LockedAxes3d {
+        lock_x: false
+        lock_y: false
+        lock_z: false
+        lock_rot_x: true
+        lock_rot_y: true
+        lock_rot_z: true
+    }
+}
+
+/// Lifecycle phase of a solid contact or sensor overlap event.
+@derive(Copy, Eq, Hash)
+pub enum CollisionEventKind {
+    Started
+    Persisted
+    Ended
+    SensorEntered
+    SensorExited
+}
+
+/// Event emitted during a physics step for solid contacts and sensor triggers.
+@derive(Copy, Eq)
+pub struct CollisionEvent {
+    pub body_a: BodyId
+    pub body_b: BodyId
+    pub collider_a: ColliderId
+    pub collider_b: ColliderId
+    pub kind: CollisionEventKind
+    pub impulse: f32
+    pub normal_x: f32
+    pub normal_y: f32
+    pub normal_z: f32
+}
+
+/// Solver, gravity, and sleeping configuration shared by 2D and 3D physics worlds.
+@derive(Copy, Eq)
+pub struct PhysicsConfig {
+    pub gravity_2d: vogelleiche_math.Vec2
+    pub gravity_3d: vogelleiche_math.Vec3
+    pub velocity_iterations: u32
+    pub position_iterations: u32
+    pub baumgarte: f32
+    pub slop: f32
+    pub sleep_linear_threshold: f32
+    pub sleep_angular_threshold: f32
+    pub sleep_time_threshold: f32
+    pub enable_sleeping: bool
+}
+
+pub fn PhysicsConfig.default() -> PhysicsConfig {
+    PhysicsConfig {
+        gravity_2d: vogelleiche_math.Vec2.new(0.0, -9.81)
+        gravity_3d: vogelleiche_math.Vec3.new(0.0, -9.81, 0.0)
+        velocity_iterations: 10
+        position_iterations: 4
+        baumgarte: 0.2
+        slop: 0.005
+        sleep_linear_threshold: 0.05
+        sleep_angular_threshold: 0.05
+        sleep_time_threshold: 0.5
+        enable_sleeping: true
+    }
+}

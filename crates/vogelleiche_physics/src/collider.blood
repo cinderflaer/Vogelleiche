@@ -1,0 +1,391 @@
+namespace vogelleiche_physics
+
+/// 2D collision shapes.
+pub enum ColliderShape2d {
+    Ball { radius: f32 }
+    Cuboid { half_extents: vogelleiche_math.Vec2 }
+    /// Vertical capsule centered at origin along local Y with total height `2 * half_height + 2 * radius`.
+    Capsule { half_height: f32, radius: f32 }
+    Segment { a: vogelleiche_math.Vec2, b: vogelleiche_math.Vec2 }
+    ConvexPolygon { vertices: Vec<vogelleiche_math.Vec2> }
+    /// 1D heightfield sampled along local X at intervals `spacing`, centered around `x = 0`.
+    Heightfield2d { heights: Vec<f32>, spacing: f32 }
+}
+
+/// 3D collision shapes.
+pub enum ColliderShape3d {
+    Ball { radius: f32 }
+    Cuboid { half_extents: vogelleiche_math.Vec3 }
+    /// Vertical capsule centered at origin along local Y.
+    Capsule { half_height: f32, radius: f32 }
+    /// Vertical cylinder centered at origin along local Y.
+    Cylinder { half_height: f32, radius: f32 }
+    Segment { a: vogelleiche_math.Vec3, b: vogelleiche_math.Vec3 }
+    /// Triangle mesh with vertex positions and triangle index triples.
+    TriMesh { vertices: Vec<vogelleiche_math.Vec3>, indices: Vec<u32> }
+    /// 2D heightfield grid (`rows * cols` heights in row-major order along Z, X) scaled by `scale`.
+    Heightfield3d { rows: u64, cols: u64, heights: Vec<f32>, scale: vogelleiche_math.Vec3 }
+}
+
+/// 2D collider attached to a `RigidBody2d`.
+pub struct Collider2d {
+    pub id: ColliderId
+    pub body_id: BodyId
+    pub shape: ColliderShape2d
+    pub local_offset: vogelleiche_math.Vec2
+    pub local_rotation: f32
+    pub material: PhysicsMaterial
+    pub groups: CollisionGroups
+    pub is_sensor: bool
+    pub density: f32
+}
+
+pub fn Collider2d.new(body_id: BodyId, move shape: ColliderShape2d) -> Collider2d {
+    Collider2d {
+        id: ColliderId.new(0)
+        body_id
+        shape
+        local_offset: vogelleiche_math.Vec2.zero()
+        local_rotation: 0.0
+        material: PhysicsMaterial.default()
+        groups: CollisionGroups.all()
+        is_sensor: false
+        density: 1.0
+    }
+}
+
+/// 3D collider attached to a `RigidBody3d`.
+pub struct Collider3d {
+    pub id: ColliderId
+    pub body_id: BodyId
+    pub shape: ColliderShape3d
+    pub local_offset: vogelleiche_math.Vec3
+    pub local_rotation: vogelleiche_math.Quat
+    pub material: PhysicsMaterial
+    pub groups: CollisionGroups
+    pub is_sensor: bool
+    pub density: f32
+}
+
+pub fn Collider3d.new(body_id: BodyId, move shape: ColliderShape3d) -> Collider3d {
+    Collider3d {
+        id: ColliderId.new(0)
+        body_id
+        shape
+        local_offset: vogelleiche_math.Vec3.zero()
+        local_rotation: vogelleiche_math.Quat.identity()
+        material: PhysicsMaterial.default()
+        groups: CollisionGroups.all()
+        is_sensor: false
+        density: 1.0
+    }
+}
+
+/// Builds a `ColliderShape3d.TriMesh` from a `vogelleiche_mesh.Mesh` if it has `ATTRIBUTE_POSITION`.
+pub fn trimesh_from_mesh(mesh: vogelleiche_mesh.Mesh) -> Option<ColliderShape3d> {
+    let .Some(pos_attr) = mesh.attribute(vogelleiche_mesh.ATTRIBUTE_POSITION.id) else {
+        return .None
+    }
+    let verts: Vec<vogelleiche_math.Vec3> = []
+    match pos_attr {
+        .Float32x3(arr) => {
+            for i in 0..arr.len() {
+                verts.push(arr[i])
+            }
+        }
+        _ => return .None
+    }
+    let idxs: Vec<u32> = []
+    match mesh.indices() {
+        .Some(ind) => {
+            match ind {
+                .U16(v) => {
+                    for i in 0..v.len() {
+                        idxs.push(v[i].to_u32())
+                    }
+                }
+                .U32(v) => {
+                    for i in 0..v.len() {
+                        idxs.push(v[i])
+                    }
+                }
+            }
+        }
+        .None => {
+            for i in 0..verts.len() {
+                idxs.push(i.to_u32())
+            }
+        }
+    }
+    .Some(.TriMesh { vertices: move verts, indices: move idxs })
+}
+
+/// Rotates a 2D vector by `angle` radians.
+pub fn rot2d(v: vogelleiche_math.Vec2, angle: f32) -> vogelleiche_math.Vec2 {
+    let (s, c) = std.f32.sin_cos(angle)
+    vogelleiche_math.Vec2.new(c * v.x - s * v.y, s * v.x + c * v.y)
+}
+
+/// Computes world-space position and angle of a 2D collider.
+pub fn collider_world_pose_2d(
+    col: Collider2d,
+    body_pos: vogelleiche_math.Vec2,
+    body_rot: f32,
+) -> (vogelleiche_math.Vec2, f32) {
+    (body_pos.add(rot2d(col.local_offset, body_rot)), body_rot + col.local_rotation)
+}
+
+/// Computes world-space position and orientation of a 3D collider.
+pub fn collider_world_pose_3d(
+    col: Collider3d,
+    body_pos: vogelleiche_math.Vec3,
+    body_rot: vogelleiche_math.Quat,
+) -> (vogelleiche_math.Vec3, vogelleiche_math.Quat) {
+    (
+        body_pos.add(body_rot.mul_vec3(col.local_offset)),
+        body_rot.mul_quat(col.local_rotation).normalize(),
+    )
+}
+
+/// Computes the world-space `Aabb2d` enclosing `col`.
+pub fn compute_aabb_2d(
+    col: Collider2d,
+    body_pos: vogelleiche_math.Vec2,
+    body_rot: f32,
+) -> vogelleiche_shape.Aabb2d {
+    let (pos, rot) = collider_world_pose_2d(col, body_pos, body_rot)
+    match col.shape {
+        .Ball { radius } => {
+            let r = std.f32.max(radius, 0.0)
+            vogelleiche_shape.Aabb2d.new(pos, vogelleiche_math.Vec2.splat(r))
+        }
+        .Cuboid { half_extents } => {
+            let (s, c) = std.f32.sin_cos(rot)
+            let ac = std.f32.abs(c)
+            let as_ = std.f32.abs(s)
+            let hx = ac * half_extents.x + as_ * half_extents.y
+            let hy = as_ * half_extents.x + ac * half_extents.y
+            vogelleiche_shape.Aabb2d.new(pos, vogelleiche_math.Vec2.new(hx, hy))
+        }
+        .Capsule { half_height, radius } => {
+            let axis = rot2d(vogelleiche_math.Vec2.new(0.0, half_height), rot)
+            let p0 = pos.sub(axis)
+            let p1 = pos.add(axis)
+            let r = vogelleiche_math.Vec2.splat(std.f32.max(radius, 0.0))
+            vogelleiche_shape.Aabb2d.from_min_max(p0.min(p1).sub(r), p0.max(p1).add(r))
+        }
+        .Segment { a, b } => {
+            let wa = pos.add(rot2d(a, rot))
+            let wb = pos.add(rot2d(b, rot))
+            vogelleiche_shape.Aabb2d.from_min_max(wa.min(wb), wa.max(wb))
+        }
+        .ConvexPolygon { vertices } => {
+            if vertices.is_empty() {
+                return vogelleiche_shape.Aabb2d.new(pos, vogelleiche_math.Vec2.zero())
+            }
+            let first = pos.add(rot2d(vertices[0], rot))
+            let lo = first
+            let hi = first
+            for i in 1..vertices.len() {
+                let p = pos.add(rot2d(vertices[i], rot))
+                lo = lo.min(p)
+                hi = hi.max(p)
+            }
+            vogelleiche_shape.Aabb2d.from_min_max(lo, hi)
+        }
+        .Heightfield2d { heights, spacing } => {
+            if heights.is_empty() {
+                return vogelleiche_shape.Aabb2d.new(pos, vogelleiche_math.Vec2.zero())
+            }
+            let half_w = 0.5 * (heights.len() - 1).to_f32() * spacing
+            let min_h = heights[0]
+            let max_h = heights[0]
+            for i in 1..heights.len() {
+                min_h = std.f32.min(min_h, heights[i])
+                max_h = std.f32.max(max_h, heights[i])
+            }
+            vogelleiche_shape.Aabb2d.from_min_max(
+                vogelleiche_math.Vec2.new(pos.x - half_w, pos.y + min_h - 0.1),
+                vogelleiche_math.Vec2.new(pos.x + half_w, pos.y + max_h + 0.1),
+            )
+        }
+    }
+}
+
+/// Computes the world-space `Aabb3d` enclosing `col`.
+pub fn compute_aabb_3d(
+    col: Collider3d,
+    body_pos: vogelleiche_math.Vec3,
+    body_rot: vogelleiche_math.Quat,
+) -> vogelleiche_shape.Aabb3d {
+    let (pos, rot) = collider_world_pose_3d(col, body_pos, body_rot)
+    match col.shape {
+        .Ball { radius } => {
+            let r = std.f32.max(radius, 0.0)
+            vogelleiche_shape.Aabb3d.new(pos, vogelleiche_math.Vec3.splat(r))
+        }
+        .Cuboid { half_extents } => {
+            let m = vogelleiche_math.Mat3.from_quat(rot)
+            let ex = std.f32.abs(m.x_axis.x) * half_extents.x
+                + std.f32.abs(m.y_axis.x) * half_extents.y
+                + std.f32.abs(m.z_axis.x) * half_extents.z
+            let ey = std.f32.abs(m.x_axis.y) * half_extents.x
+                + std.f32.abs(m.y_axis.y) * half_extents.y
+                + std.f32.abs(m.z_axis.y) * half_extents.z
+            let ez = std.f32.abs(m.x_axis.z) * half_extents.x
+                + std.f32.abs(m.y_axis.z) * half_extents.y
+                + std.f32.abs(m.z_axis.z) * half_extents.z
+            vogelleiche_shape.Aabb3d.new(pos, vogelleiche_math.Vec3.new(ex, ey, ez))
+        }
+        .Capsule { half_height, radius } => {
+            let axis = rot.mul_vec3(vogelleiche_math.Vec3.new(0.0, half_height, 0.0))
+            let p0 = pos.sub(axis)
+            let p1 = pos.add(axis)
+            let r = vogelleiche_math.Vec3.splat(std.f32.max(radius, 0.0))
+            vogelleiche_shape.Aabb3d.from_min_max(p0.min(p1).sub(r), p0.max(p1).add(r))
+        }
+        .Cylinder { half_height, radius } => {
+            let axis = rot.mul_vec3(vogelleiche_math.Vec3.y_axis())
+            let r = std.f32.max(radius, 0.0)
+            let hh = std.f32.max(half_height, 0.0)
+            let ex = std.f32.abs(axis.x) * hh + r * std.f32.sqrt(std.f32.max(0.0, 1.0 - axis.x * axis.x))
+            let ey = std.f32.abs(axis.y) * hh + r * std.f32.sqrt(std.f32.max(0.0, 1.0 - axis.y * axis.y))
+            let ez = std.f32.abs(axis.z) * hh + r * std.f32.sqrt(std.f32.max(0.0, 1.0 - axis.z * axis.z))
+            vogelleiche_shape.Aabb3d.new(pos, vogelleiche_math.Vec3.new(ex, ey, ez))
+        }
+        .Segment { a, b } => {
+            let wa = pos.add(rot.mul_vec3(a))
+            let wb = pos.add(rot.mul_vec3(b))
+            vogelleiche_shape.Aabb3d.from_min_max(wa.min(wb), wa.max(wb))
+        }
+        .TriMesh { vertices, indices: _ } => {
+            if vertices.is_empty() {
+                return vogelleiche_shape.Aabb3d.new(pos, vogelleiche_math.Vec3.zero())
+            }
+            let first = pos.add(rot.mul_vec3(vertices[0]))
+            let lo = first
+            let hi = first
+            for i in 1..vertices.len() {
+                let p = pos.add(rot.mul_vec3(vertices[i]))
+                lo = lo.min(p)
+                hi = hi.max(p)
+            }
+            vogelleiche_shape.Aabb3d.from_min_max(lo, hi)
+        }
+        .Heightfield3d { rows, cols, heights, scale } => {
+            if rows == 0 || cols == 0 || heights.is_empty() {
+                return vogelleiche_shape.Aabb3d.new(pos, vogelleiche_math.Vec3.zero())
+            }
+            let min_h = heights[0]
+            let max_h = heights[0]
+            for i in 1..heights.len() {
+                min_h = std.f32.min(min_h, heights[i])
+                max_h = std.f32.max(max_h, heights[i])
+            }
+            let hx = 0.5 * std.f32.abs(scale.x)
+            let hz = 0.5 * std.f32.abs(scale.z)
+            let sy = scale.y
+            let lo_y = std.f32.min(min_h * sy, max_h * sy) - 0.1
+            let hi_y = std.f32.max(min_h * sy, max_h * sy) + 0.1
+            vogelleiche_shape.Aabb3d.from_min_max(
+                vogelleiche_math.Vec3.new(pos.x - hx, pos.y + lo_y, pos.z - hz),
+                vogelleiche_math.Vec3.new(pos.x + hx, pos.y + hi_y, pos.z + hz),
+            )
+        }
+    }
+}
+
+/// Furthest point on a 2D convex collider along world direction `dir` (for GJK/EPA).
+pub fn support_2d(
+    col: Collider2d,
+    body_pos: vogelleiche_math.Vec2,
+    body_rot: f32,
+    dir: vogelleiche_math.Vec2,
+) -> vogelleiche_math.Vec2 {
+    let (pos, rot) = collider_world_pose_2d(col, body_pos, body_rot)
+    let local_dir = rot2d(dir, -rot)
+    let local_pt = match col.shape {
+        .Ball { radius } => {
+            let len = local_dir.length()
+            if len > 1e-7 { local_dir.mul_scalar(radius / len) } else { vogelleiche_math.Vec2.new(radius, 0.0) }
+        }
+        .Cuboid { half_extents } => {
+            vogelleiche_math.Vec2.new(
+                if local_dir.x >= 0.0 { half_extents.x } else { -half_extents.x }
+                if local_dir.y >= 0.0 { half_extents.y } else { -half_extents.y }
+            )
+        }
+        .Capsule { half_height, radius } => {
+            let seg_y = if local_dir.y >= 0.0 { half_height } else { -half_height }
+            let len = local_dir.length()
+            let off = if len > 1e-7 { local_dir.mul_scalar(radius / len) } else { vogelleiche_math.Vec2.zero() }
+            vogelleiche_math.Vec2.new(off.x, seg_y + off.y)
+        }
+        .Segment { a, b } => {
+            if a.dot(local_dir) >= b.dot(local_dir) { a } else { b }
+        }
+        .ConvexPolygon { vertices } => {
+            if vertices.is_empty() {
+                vogelleiche_math.Vec2.zero()
+            } else {
+                let best = vertices[0]
+                let best_d = best.dot(local_dir)
+                for i in 1..vertices.len() {
+                    let d = vertices[i].dot(local_dir)
+                    if d > best_d {
+                        best_d = d
+                        best = vertices[i]
+                    }
+                }
+                best
+            }
+        }
+        .Heightfield2d { heights: _, spacing: _ } => vogelleiche_math.Vec2.zero()
+    }
+    pos.add(rot2d(local_pt, rot))
+}
+
+/// Furthest point on a 3D convex collider along world direction `dir` (for GJK/EPA).
+pub fn support_3d(
+    col: Collider3d,
+    body_pos: vogelleiche_math.Vec3,
+    body_rot: vogelleiche_math.Quat,
+    dir: vogelleiche_math.Vec3,
+) -> vogelleiche_math.Vec3 {
+    let (pos, rot) = collider_world_pose_3d(col, body_pos, body_rot)
+    let local_dir = rot.conjugate().mul_vec3(dir)
+    let local_pt = match col.shape {
+        .Ball { radius } => {
+            let len = local_dir.length()
+            if len > 1e-7 { local_dir.mul_scalar(radius / len) } else { vogelleiche_math.Vec3.new(radius, 0.0, 0.0) }
+        }
+        .Cuboid { half_extents } => {
+            vogelleiche_math.Vec3.new(
+                if local_dir.x >= 0.0 { half_extents.x } else { -half_extents.x }
+                if local_dir.y >= 0.0 { half_extents.y } else { -half_extents.y }
+                if local_dir.z >= 0.0 { half_extents.z } else { -half_extents.z }
+            )
+        }
+        .Capsule { half_height, radius } => {
+            let seg_y = if local_dir.y >= 0.0 { half_height } else { -half_height }
+            let len = local_dir.length()
+            let off = if len > 1e-7 { local_dir.mul_scalar(radius / len) } else { vogelleiche_math.Vec3.zero() }
+            vogelleiche_math.Vec3.new(off.x, seg_y + off.y, off.z)
+        }
+        .Cylinder { half_height, radius } => {
+            let y = if local_dir.y >= 0.0 { half_height } else { -half_height }
+            let xz_len = std.f32.sqrt(local_dir.x * local_dir.x + local_dir.z * local_dir.z)
+            if xz_len > 1e-7 {
+                vogelleiche_math.Vec3.new(local_dir.x * radius / xz_len, y, local_dir.z * radius / xz_len)
+            } else {
+                vogelleiche_math.Vec3.new(radius, y, 0.0)
+            }
+        }
+        .Segment { a, b } => {
+            if a.dot(local_dir) >= b.dot(local_dir) { a } else { b }
+        }
+        .TriMesh { vertices: _, indices: _ } => vogelleiche_math.Vec3.zero()
+        .Heightfield3d { rows: _, cols: _, heights: _, scale: _ } => vogelleiche_math.Vec3.zero()
+    }
+    pos.add(rot.mul_vec3(local_pt))
+}

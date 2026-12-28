@@ -1,0 +1,1220 @@
+namespace vogelleiche_physics
+
+@derive(Copy, Eq, Hash)
+priv struct ActivePairRecord {
+    pub collider_a: ColliderId
+    pub collider_b: ColliderId
+    pub body_a: BodyId
+    pub body_b: BodyId
+    pub is_sensor: bool
+}
+
+priv fn find_body_idx_2d(bodies: [RigidBody2d], id: BodyId) -> Option<u64> {
+    for i in 0..bodies.len() {
+        if bodies[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_body_idx_3d(bodies: [RigidBody3d], id: BodyId) -> Option<u64> {
+    for i in 0..bodies.len() {
+        if bodies[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pairs_match(a: ActivePairRecord, ca: ColliderId, cb: ColliderId) -> bool {
+    (a.collider_a == ca && a.collider_b == cb) || (a.collider_a == cb && a.collider_b == ca)
+}
+
+priv fn bodies_skip_collision_2d(joints: [Joint2d], ba: BodyId, bb: BodyId) -> bool {
+    for i in 0..joints.len() {
+        let j = joints[i]
+        if j.enabled && !j.collide_connected {
+            if (j.body_a == ba && j.body_b == bb) || (j.body_a == bb && j.body_b == ba) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn bodies_skip_collision_3d(joints: [Joint3d], ba: BodyId, bb: BodyId) -> bool {
+    for i in 0..joints.len() {
+        let j = joints[i]
+        if j.enabled && !j.collide_connected {
+            if (j.body_a == ba && j.body_b == bb) || (j.body_a == bb && j.body_b == ba) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Deterministic 2D rigid-body physics world with broadphase SAP, analytical+GJK narrowphase,
+/// Sequential-Impulse contact/joint solver, spatial queries, and collision events.
+pub struct PhysicsWorld2d {
+    pub config: PhysicsConfig
+    pub bodies: Vec<RigidBody2d>
+    pub colliders: Vec<Collider2d>
+    pub joints: Vec<Joint2d>
+    pub events: Vec<CollisionEvent>
+    pub step_count: u64
+    priv prev_pairs: Vec<ActivePairRecord>
+    priv next_body_id: u64
+    priv next_collider_id: u64
+    priv next_joint_id: u64
+}
+
+pub fn PhysicsWorld2d.new() -> PhysicsWorld2d {
+    PhysicsWorld2d.with_config(PhysicsConfig.default())
+}
+
+pub fn PhysicsWorld2d.with_config(config: PhysicsConfig) -> PhysicsWorld2d {
+    PhysicsWorld2d {
+        config
+        bodies: []
+        colliders: []
+        joints: []
+        events: []
+        step_count: 0
+        prev_pairs: []
+        next_body_id: 1
+        next_collider_id: 1
+        next_joint_id: 1
+    }
+}
+
+pub fn PhysicsWorld2d.add_body(mut w: PhysicsWorld2d, body: RigidBody2d) -> BodyId {
+    let id = BodyId.new(w.next_body_id)
+    w.next_body_id += 1
+    let b = body
+    b.id = id
+    w.bodies.push(b)
+    id
+}
+
+pub fn PhysicsWorld2d.add_collider(mut w: PhysicsWorld2d, move collider: Collider2d) -> ColliderId {
+    let id = ColliderId.new(w.next_collider_id)
+    w.next_collider_id += 1
+    collider.id = id
+    w.colliders.push(move collider)
+    id
+}
+
+pub fn PhysicsWorld2d.add_joint(mut w: PhysicsWorld2d, joint: Joint2d) -> JointId {
+    let id = JointId.new(w.next_joint_id)
+    w.next_joint_id += 1
+    let j = joint
+    j.id = id
+    w.joints.push(j)
+    id
+}
+
+pub fn PhysicsWorld2d.get_body(w: PhysicsWorld2d, id: BodyId) -> Option<RigidBody2d> {
+    if find_body_idx_2d(w.bodies.view_of(), id) is .Some(idx) {
+        .Some(w.bodies[idx])
+    } else {
+        .None
+    }
+}
+
+pub fn PhysicsWorld2d.set_body(mut w: PhysicsWorld2d, id: BodyId, body: RigidBody2d) -> bool {
+    if find_body_idx_2d(w.bodies.view_of(), id) is .Some(idx) {
+        let b = body
+        b.id = id
+        w.bodies[idx] = b
+        true
+    } else {
+        false
+    }
+}
+
+pub fn PhysicsWorld2d.apply_impulse(mut w: PhysicsWorld2d, id: BodyId, impulse: vogelleiche_math.Vec2) -> bool {
+    if find_body_idx_2d(w.bodies.view_of(), id) is .Some(idx) {
+        let b = w.bodies[idx]
+        b.apply_impulse(impulse)
+        w.bodies[idx] = b
+        true
+    } else {
+        false
+    }
+}
+
+/// Advances the 2D physics simulation by fixed timestep `dt` seconds.
+pub fn PhysicsWorld2d.step(mut w: PhysicsWorld2d, dt: f32) {
+    w.events.clear()
+    if dt <= 0.0 || !std.f32.is_finite(dt) {
+        return
+    }
+
+    // 1. Integrate forces & gravity into velocities.
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if b.body_type == .Dynamic && !b.sleeping {
+            if b.inv_mass > 0.0 {
+                let acc = w.config.gravity_2d.mul_scalar(b.gravity_scale).add(b.force.mul_scalar(b.inv_mass))
+                let vx = if b.locked_axes.lock_x { 0.0 } else { b.linear_velocity.x + acc.x * dt }
+                let vy = if b.locked_axes.lock_y { 0.0 } else { b.linear_velocity.y + acc.y * dt }
+                let damp = 1.0 / (1.0 + std.f32.max(0.0, b.linear_damping) * dt)
+                b.linear_velocity = vogelleiche_math.Vec2.new(vx * damp, vy * damp)
+            }
+            if !b.locked_axes.lock_rotation && b.inv_inertia > 0.0 {
+                let ang_damp = 1.0 / (1.0 + std.f32.max(0.0, b.angular_damping) * dt)
+                b.angular_velocity = (b.angular_velocity + b.torque * b.inv_inertia * dt) * ang_damp
+            } else {
+                b.angular_velocity = 0.0
+            }
+            w.bodies[i] = b
+        }
+    }
+
+    // 2. Broadphase SAP.
+    let bp_items: Vec<BroadphaseItem2d> = Vec.with_capacity(w.colliders.len())
+    for i in 0..w.colliders.len() {
+        if find_body_idx_2d(w.bodies.view_of(), w.colliders[i].body_id) is .Some(bi) {
+            let b = w.bodies[bi]
+            bp_items.push(BroadphaseItem2d {
+                collider_index: i
+                body_index: bi
+                aabb: compute_aabb_2d(w.colliders[i], b.position, b.rotation)
+                groups: w.colliders[i].groups
+                is_dynamic: b.body_type == .Dynamic
+                is_sleeping: b.sleeping
+                is_sensor: w.colliders[i].is_sensor
+            })
+        }
+    }
+    let pairs = broadphase_sap_2d(bp_items.view_of())
+
+    // 3. Narrowphase + wakeup.
+    let manifolds: Vec<ContactManifold2d> = []
+    let curr_pairs: Vec<ActivePairRecord> = []
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        let ia = p.index_a
+        let ib = p.index_b
+        let .Some(bia) = find_body_idx_2d(w.bodies.view_of(), w.colliders[ia].body_id) else { continue }
+        let .Some(bib) = find_body_idx_2d(w.bodies.view_of(), w.colliders[ib].body_id) else { continue }
+        let ba = w.bodies[bia]
+        let bb = w.bodies[bib]
+        if bodies_skip_collision_2d(w.joints.view_of(), ba.id, bb.id) {
+            continue
+        }
+        if detect_contacts_2d(w.colliders[ia], ba, w.colliders[ib], bb) is .Some(m) {
+            if !m.is_sensor {
+                let a_awake = ba.body_type == .Dynamic && !ba.sleeping
+                let b_awake = bb.body_type == .Dynamic && !bb.sleeping
+                if a_awake && bb.body_type == .Dynamic && bb.sleeping {
+                    let wake_b = bb
+                    wake_b.wake_up()
+                    w.bodies[bib] = wake_b
+                }
+                if b_awake && ba.body_type == .Dynamic && ba.sleeping {
+                    let wake_a = ba
+                    wake_a.wake_up()
+                    w.bodies[bia] = wake_a
+                }
+            }
+            curr_pairs.push(ActivePairRecord {
+                collider_a: m.collider_a
+                collider_b: m.collider_b
+                body_a: m.body_a
+                body_b: m.body_b
+                is_sensor: m.is_sensor
+            })
+            manifolds.push(move m)
+        }
+    }
+
+    // 4. Precompute restitution velocity biases, then run Sequential-Impulse velocity solver.
+    for mi in 0..manifolds.len() {
+        if manifolds[mi].is_sensor {
+            continue
+        }
+        let .Some(bia) = find_body_idx_2d(w.bodies.view_of(), manifolds[mi].body_a) else { continue }
+        let .Some(bib) = find_body_idx_2d(w.bodies.view_of(), manifolds[mi].body_b) else { continue }
+        let ba = w.bodies[bia]
+        let bb = w.bodies[bib]
+        let rest = manifolds[mi].restitution
+        for ci in 0..manifolds[mi].contacts.len() {
+            let c = manifolds[mi].contacts[ci]
+            let vn0 = bb.point_velocity(c.point).sub(ba.point_velocity(c.point)).dot(c.normal)
+            c.restitution_bias = if vn0 < -1.0 { rest * vn0 } else { 0.0 }
+            manifolds[mi].contacts[ci] = c
+        }
+    }
+    let iters = w.config.velocity_iterations
+    for _iter in 0..iters {
+        for mi in 0..manifolds.len() {
+            if manifolds[mi].is_sensor {
+                continue
+            }
+            let .Some(bia) = find_body_idx_2d(w.bodies.view_of(), manifolds[mi].body_a) else { continue }
+            let .Some(bib) = find_body_idx_2d(w.bodies.view_of(), manifolds[mi].body_b) else { continue }
+            let ba = w.bodies[bia]
+            let bb = w.bodies[bib]
+            let ima = ba.effective_inv_mass()
+            let imb = bb.effective_inv_mass()
+            let iia = ba.effective_inv_inertia()
+            let iib = bb.effective_inv_inertia()
+            if ima + imb == 0.0 {
+                continue
+            }
+            let mu = manifolds[mi].friction
+            for ci in 0..manifolds[mi].contacts.len() {
+                let c = manifolds[mi].contacts[ci]
+                let ra = c.point.sub(ba.position)
+                let rb = c.point.sub(bb.position)
+                let va = ba.point_velocity(c.point)
+                let vb = bb.point_velocity(c.point)
+                let rv = vb.sub(va)
+                let vn = rv.dot(c.normal)
+
+                let rna = ra.perp_dot(c.normal)
+                let rnb = rb.perp_dot(c.normal)
+                let k_n = ima + imb + rna * rna * iia + rnb * rnb * iib
+                if k_n > 1e-9 {
+                    let jn = -(vn + c.restitution_bias) / k_n
+                    let old_n = c.normal_impulse
+                    let new_n = std.f32.max(0.0, old_n + jn)
+                    let dn = new_n - old_n
+                    c.normal_impulse = new_n
+                    let imp_n = c.normal.mul_scalar(dn)
+                    if ima > 0.0 {
+                        let dx = if ba.locked_axes.lock_x { 0.0 } else { imp_n.x * ima }
+                        let dy = if ba.locked_axes.lock_y { 0.0 } else { imp_n.y * ima }
+                        ba.linear_velocity = ba.linear_velocity.sub(vogelleiche_math.Vec2.new(dx, dy))
+                        ba.angular_velocity = ba.angular_velocity - ra.perp_dot(imp_n) * iia
+                    }
+                    if imb > 0.0 {
+                        let dx = if bb.locked_axes.lock_x { 0.0 } else { imp_n.x * imb }
+                        let dy = if bb.locked_axes.lock_y { 0.0 } else { imp_n.y * imb }
+                        bb.linear_velocity = bb.linear_velocity.add(vogelleiche_math.Vec2.new(dx, dy))
+                        bb.angular_velocity = bb.angular_velocity + rb.perp_dot(imp_n) * iib
+                    }
+
+                    // Coulomb friction tangent impulse.
+                    let tangent = c.normal.perp()
+                    let rv2 = bb.point_velocity(c.point).sub(ba.point_velocity(c.point))
+                    let vt = rv2.dot(tangent)
+                    let rta = ra.perp_dot(tangent)
+                    let rtb = rb.perp_dot(tangent)
+                    let k_t = ima + imb + rta * rta * iia + rtb * rtb * iib
+                    if k_t > 1e-9 {
+                        let jt = -vt / k_t
+                        let max_f = mu * c.normal_impulse
+                        let old_t = c.tangent_impulse
+                        let new_t = vogelleiche_math.clamp_f32(old_t + jt, -max_f, max_f)
+                        let dt_imp = new_t - old_t
+                        c.tangent_impulse = new_t
+                        let imp_t = tangent.mul_scalar(dt_imp)
+                        if ima > 0.0 {
+                            let dx = if ba.locked_axes.lock_x { 0.0 } else { imp_t.x * ima }
+                            let dy = if ba.locked_axes.lock_y { 0.0 } else { imp_t.y * ima }
+                            ba.linear_velocity = ba.linear_velocity.sub(vogelleiche_math.Vec2.new(dx, dy))
+                            ba.angular_velocity = ba.angular_velocity - ra.perp_dot(imp_t) * iia
+                        }
+                        if imb > 0.0 {
+                            let dx = if bb.locked_axes.lock_x { 0.0 } else { imp_t.x * imb }
+                            let dy = if bb.locked_axes.lock_y { 0.0 } else { imp_t.y * imb }
+                            bb.linear_velocity = bb.linear_velocity.add(vogelleiche_math.Vec2.new(dx, dy))
+                            bb.angular_velocity = bb.angular_velocity + rb.perp_dot(imp_t) * iib
+                        }
+                    }
+                    manifolds[mi].contacts[ci] = c
+                }
+            }
+            w.bodies[bia] = ba
+            w.bodies[bib] = bb
+        }
+
+        for ji in 0..w.joints.len() {
+            let j = w.joints[ji]
+            let .Some(bia) = find_body_idx_2d(w.bodies.view_of(), j.body_a) else { continue }
+            let .Some(bib) = find_body_idx_2d(w.bodies.view_of(), j.body_b) else { continue }
+            let ba = w.bodies[bia]
+            let bb = w.bodies[bib]
+            solve_joint_velocity_2d(j, mut ba, mut bb, dt)
+            w.bodies[bia] = ba
+            w.bodies[bib] = bb
+        }
+    }
+
+    // 5. Integrate positions & rotations.
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if (b.body_type == .Dynamic && !b.sleeping) || b.body_type == .KinematicVelocity {
+            let dx = if b.locked_axes.lock_x { 0.0 } else { b.linear_velocity.x * dt }
+            let dy = if b.locked_axes.lock_y { 0.0 } else { b.linear_velocity.y * dt }
+            b.position = b.position.add(vogelleiche_math.Vec2.new(dx, dy))
+            if !b.locked_axes.lock_rotation {
+                b.rotation = b.rotation + b.angular_velocity * dt
+            }
+            w.bodies[i] = b
+        }
+    }
+
+    // 6. Positional correction (Baumgarte / slop).
+    for _piter in 0..w.config.position_iterations {
+        for mi in 0..manifolds.len() {
+            if manifolds[mi].is_sensor {
+                continue
+            }
+            let .Some(bia) = find_body_idx_2d(w.bodies.view_of(), manifolds[mi].body_a) else { continue }
+            let .Some(bib) = find_body_idx_2d(w.bodies.view_of(), manifolds[mi].body_b) else { continue }
+            let ba = w.bodies[bia]
+            let bb = w.bodies[bib]
+            let ima = ba.effective_inv_mass()
+            let imb = bb.effective_inv_mass()
+            let inv_sum = ima + imb
+            if inv_sum <= 1e-9 {
+                continue
+            }
+            let max_pen: f32 = 0.0
+            let best_n = vogelleiche_math.Vec2.y_axis()
+            for ci in 0..manifolds[mi].contacts.len() {
+                if manifolds[mi].contacts[ci].penetration > max_pen {
+                    max_pen = manifolds[mi].contacts[ci].penetration
+                    best_n = manifolds[mi].contacts[ci].normal
+                }
+            }
+            let pen = std.f32.max(max_pen - w.config.slop, 0.0)
+            if pen > 0.0 {
+                let corr = best_n.mul_scalar(pen * w.config.baumgarte / inv_sum)
+                if ima > 0.0 {
+                    let dx = if ba.locked_axes.lock_x { 0.0 } else { corr.x * ima }
+                    let dy = if ba.locked_axes.lock_y { 0.0 } else { corr.y * ima }
+                    ba.position = ba.position.sub(vogelleiche_math.Vec2.new(dx, dy))
+                }
+                if imb > 0.0 {
+                    let dx = if bb.locked_axes.lock_x { 0.0 } else { corr.x * imb }
+                    let dy = if bb.locked_axes.lock_y { 0.0 } else { corr.y * imb }
+                    bb.position = bb.position.add(vogelleiche_math.Vec2.new(dx, dy))
+                }
+                w.bodies[bia] = ba
+                w.bodies[bib] = bb
+            }
+        }
+
+        for ji in 0..w.joints.len() {
+            let j = w.joints[ji]
+            let .Some(bia) = find_body_idx_2d(w.bodies.view_of(), j.body_a) else { continue }
+            let .Some(bib) = find_body_idx_2d(w.bodies.view_of(), j.body_b) else { continue }
+            let ba = w.bodies[bia]
+            let bb = w.bodies[bib]
+            solve_joint_position_2d(j, mut ba, mut bb)
+            w.bodies[bia] = ba
+            w.bodies[bib] = bb
+        }
+    }
+
+    // 7. Emit collision & sensor events.
+    for mi in 0..manifolds.len() {
+        let ca = manifolds[mi].collider_a
+        let cb = manifolds[mi].collider_b
+        let was_active = for pi in 0..w.prev_pairs.len() {
+            if pairs_match(w.prev_pairs[pi], ca, cb) {
+                break true
+            }
+        } else {
+            false
+        }
+        let max_imp: f32 = 0.0
+        let nx: f32 = 0.0
+        let ny: f32 = 0.0
+        for ci in 0..manifolds[mi].contacts.len() {
+            let c = manifolds[mi].contacts[ci]
+            if c.normal_impulse >= max_imp {
+                max_imp = c.normal_impulse
+                nx = c.normal.x
+                ny = c.normal.y
+            }
+        }
+        if manifolds[mi].is_sensor {
+            if !was_active {
+                w.events.push(CollisionEvent {
+                    body_a: manifolds[mi].body_a
+                    body_b: manifolds[mi].body_b
+                    collider_a: ca
+                    collider_b: cb
+                    kind: .SensorEntered
+                    impulse: 0.0
+                    normal_x: nx
+                    normal_y: ny
+                    normal_z: 0.0
+                })
+            }
+        } else {
+            let kind: CollisionEventKind = if was_active { .Persisted } else { .Started }
+            w.events.push(CollisionEvent {
+                body_a: manifolds[mi].body_a
+                body_b: manifolds[mi].body_b
+                collider_a: ca
+                collider_b: cb
+                kind
+                impulse: max_imp
+                normal_x: nx
+                normal_y: ny
+                normal_z: 0.0
+            })
+        }
+    }
+    for pi in 0..w.prev_pairs.len() {
+        let prev = w.prev_pairs[pi]
+        let still_active = for ci in 0..curr_pairs.len() {
+            if pairs_match(curr_pairs[ci], prev.collider_a, prev.collider_b) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !still_active {
+            let kind: CollisionEventKind = if prev.is_sensor { .SensorExited } else { .Ended }
+            w.events.push(CollisionEvent {
+                body_a: prev.body_a
+                body_b: prev.body_b
+                collider_a: prev.collider_a
+                collider_b: prev.collider_b
+                kind
+                impulse: 0.0
+                normal_x: 0.0
+                normal_y: 0.0
+                normal_z: 0.0
+            })
+        }
+    }
+    w.prev_pairs = move curr_pairs
+
+    // 8. Sleep evaluation & clear force accumulators.
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        b.force = vogelleiche_math.Vec2.zero()
+        b.torque = 0.0
+        if w.config.enable_sleeping && b.body_type == .Dynamic && b.can_sleep && !b.sleeping {
+            let lin_speed = b.linear_velocity.length()
+            let ang_speed = std.f32.abs(b.angular_velocity)
+            if lin_speed <= w.config.sleep_linear_threshold && ang_speed <= w.config.sleep_angular_threshold {
+                b.sleep_timer = b.sleep_timer + dt
+                if b.sleep_timer >= w.config.sleep_time_threshold {
+                    b.sleep()
+                }
+            } else {
+                b.sleep_timer = 0.0
+            }
+        }
+        w.bodies[i] = b
+    }
+    w.step_count += 1
+}
+
+/// Casts a 2D ray against all colliders matching `groups`, returning the closest hit within `max_toi`.
+pub fn PhysicsWorld2d.raycast(
+    w: PhysicsWorld2d,
+    origin: vogelleiche_math.Vec2,
+    direction: vogelleiche_math.Vec2,
+    max_toi: f32,
+    groups: CollisionGroups,
+) -> Option<RayHit2d> {
+    let dir_len = direction.length()
+    if dir_len <= 1e-8 || max_toi < 0.0 || !std.f32.is_finite(max_toi) {
+        return .None
+    }
+    let dir = direction.div_scalar(dir_len)
+    let best: Option<RayHit2d> = .None
+    let best_t = max_toi
+    for i in 0..w.colliders.len() {
+        if !CollisionGroups.interacts(w.colliders[i].groups, groups) {
+            continue
+        }
+        if find_body_idx_2d(w.bodies.view_of(), w.colliders[i].body_id) is .Some(bi) {
+            let b = w.bodies[bi]
+            if raycast_collider_2d(w.colliders[i], b.position, b.rotation, origin, dir, best_t, 0.0) is .Some(hit) {
+                best_t = hit.toi
+                best = .Some(hit)
+            }
+        }
+    }
+    best
+}
+
+/// Sweeps a 2D circle of `radius` along `direction` up to `max_toi`.
+pub fn PhysicsWorld2d.shapecast_ball(
+    w: PhysicsWorld2d,
+    origin: vogelleiche_math.Vec2,
+    direction: vogelleiche_math.Vec2,
+    radius: f32,
+    max_toi: f32,
+    groups: CollisionGroups,
+) -> Option<RayHit2d> {
+    let dir_len = direction.length()
+    if dir_len <= 1e-8 || max_toi < 0.0 || radius < 0.0 {
+        return .None
+    }
+    let dir = direction.div_scalar(dir_len)
+    let best: Option<RayHit2d> = .None
+    let best_t = max_toi
+    for i in 0..w.colliders.len() {
+        if !CollisionGroups.interacts(w.colliders[i].groups, groups) {
+            continue
+        }
+        if find_body_idx_2d(w.bodies.view_of(), w.colliders[i].body_id) is .Some(bi) {
+            let b = w.bodies[bi]
+            if raycast_collider_2d(w.colliders[i], b.position, b.rotation, origin, dir, best_t, radius) is .Some(hit) {
+                best_t = hit.toi
+                best = .Some(hit)
+            }
+        }
+    }
+    best
+}
+
+/// Projects `point` onto the nearest 2D collider matching `groups`.
+pub fn PhysicsWorld2d.point_project(
+    w: PhysicsWorld2d,
+    point: vogelleiche_math.Vec2,
+    groups: CollisionGroups,
+) -> Option<PointProjection2d> {
+    let best: Option<PointProjection2d> = .None
+    let best_d: f32 = 1e30
+    for i in 0..w.colliders.len() {
+        if !CollisionGroups.interacts(w.colliders[i].groups, groups) {
+            continue
+        }
+        if find_body_idx_2d(w.bodies.view_of(), w.colliders[i].body_id) is .Some(bi) {
+            let b = w.bodies[bi]
+            let proj = point_project_collider_2d(w.colliders[i], b.position, b.rotation, point)
+            if proj.distance < best_d {
+                best_d = proj.distance
+                best = .Some(proj)
+            }
+        }
+    }
+    best
+}
+
+/// Deterministic 3D rigid-body physics world with broadphase SAP, analytical+GJK narrowphase,
+/// Sequential-Impulse contact/joint solver, spatial queries, and collision events.
+pub struct PhysicsWorld3d {
+    pub config: PhysicsConfig
+    pub bodies: Vec<RigidBody3d>
+    pub colliders: Vec<Collider3d>
+    pub joints: Vec<Joint3d>
+    pub events: Vec<CollisionEvent>
+    pub step_count: u64
+    priv prev_pairs: Vec<ActivePairRecord>
+    priv next_body_id: u64
+    priv next_collider_id: u64
+    priv next_joint_id: u64
+}
+
+pub fn PhysicsWorld3d.new() -> PhysicsWorld3d {
+    PhysicsWorld3d.with_config(PhysicsConfig.default())
+}
+
+pub fn PhysicsWorld3d.with_config(config: PhysicsConfig) -> PhysicsWorld3d {
+    PhysicsWorld3d {
+        config
+        bodies: []
+        colliders: []
+        joints: []
+        events: []
+        step_count: 0
+        prev_pairs: []
+        next_body_id: 1
+        next_collider_id: 1
+        next_joint_id: 1
+    }
+}
+
+pub fn PhysicsWorld3d.add_body(mut w: PhysicsWorld3d, body: RigidBody3d) -> BodyId {
+    let id = BodyId.new(w.next_body_id)
+    w.next_body_id += 1
+    let b = body
+    b.id = id
+    w.bodies.push(b)
+    id
+}
+
+pub fn PhysicsWorld3d.add_collider(mut w: PhysicsWorld3d, move collider: Collider3d) -> ColliderId {
+    let id = ColliderId.new(w.next_collider_id)
+    w.next_collider_id += 1
+    collider.id = id
+    w.colliders.push(move collider)
+    id
+}
+
+pub fn PhysicsWorld3d.add_joint(mut w: PhysicsWorld3d, joint: Joint3d) -> JointId {
+    let id = JointId.new(w.next_joint_id)
+    w.next_joint_id += 1
+    let j = joint
+    j.id = id
+    w.joints.push(j)
+    id
+}
+
+pub fn PhysicsWorld3d.get_body(w: PhysicsWorld3d, id: BodyId) -> Option<RigidBody3d> {
+    if find_body_idx_3d(w.bodies.view_of(), id) is .Some(idx) {
+        .Some(w.bodies[idx])
+    } else {
+        .None
+    }
+}
+
+pub fn PhysicsWorld3d.set_body(mut w: PhysicsWorld3d, id: BodyId, body: RigidBody3d) -> bool {
+    if find_body_idx_3d(w.bodies.view_of(), id) is .Some(idx) {
+        let b = body
+        b.id = id
+        w.bodies[idx] = b
+        true
+    } else {
+        false
+    }
+}
+
+pub fn PhysicsWorld3d.apply_impulse(mut w: PhysicsWorld3d, id: BodyId, impulse: vogelleiche_math.Vec3) -> bool {
+    if find_body_idx_3d(w.bodies.view_of(), id) is .Some(idx) {
+        let b = w.bodies[idx]
+        b.apply_impulse(impulse)
+        w.bodies[idx] = b
+        true
+    } else {
+        false
+    }
+}
+
+pub fn PhysicsWorld3d.apply_impulse_at_point(
+    mut w: PhysicsWorld3d,
+    id: BodyId,
+    impulse: vogelleiche_math.Vec3,
+    world_point: vogelleiche_math.Vec3,
+) -> bool {
+    if find_body_idx_3d(w.bodies.view_of(), id) is .Some(idx) {
+        let b = w.bodies[idx]
+        b.apply_impulse_at_point(impulse, world_point)
+        w.bodies[idx] = b
+        true
+    } else {
+        false
+    }
+}
+
+priv fn tangent_basis_3d(n: vogelleiche_math.Vec3) -> (vogelleiche_math.Vec3, vogelleiche_math.Vec3) {
+    let ref_v = if std.f32.abs(n.x) < 0.9 {
+        vogelleiche_math.Vec3.x_axis()
+    } else {
+        vogelleiche_math.Vec3.y_axis()
+    }
+    let t1 = n.cross(ref_v).normalize()
+    let t2 = n.cross(t1).normalize()
+    (t1, t2)
+}
+
+/// Advances the 3D physics simulation by fixed timestep `dt` seconds.
+pub fn PhysicsWorld3d.step(mut w: PhysicsWorld3d, dt: f32) {
+    w.events.clear()
+    if dt <= 0.0 || !std.f32.is_finite(dt) {
+        return
+    }
+
+    // 1. Integrate forces & gravity into velocities.
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if b.body_type == .Dynamic && !b.sleeping {
+            if b.inv_mass > 0.0 {
+                let acc = w.config.gravity_3d.mul_scalar(b.gravity_scale).add(b.force.mul_scalar(b.inv_mass))
+                let vx = if b.locked_axes.lock_x { 0.0 } else { b.linear_velocity.x + acc.x * dt }
+                let vy = if b.locked_axes.lock_y { 0.0 } else { b.linear_velocity.y + acc.y * dt }
+                let vz = if b.locked_axes.lock_z { 0.0 } else { b.linear_velocity.z + acc.z * dt }
+                let damp = 1.0 / (1.0 + std.f32.max(0.0, b.linear_damping) * dt)
+                b.linear_velocity = vogelleiche_math.Vec3.new(vx * damp, vy * damp, vz * damp)
+            }
+            let inv_i = b.world_inv_inertia_tensor()
+            let ang_acc = inv_i.mul_vec3(b.torque)
+            let ang_damp = 1.0 / (1.0 + std.f32.max(0.0, b.angular_damping) * dt)
+            let wx = if b.locked_axes.lock_rot_x { 0.0 } else { (b.angular_velocity.x + ang_acc.x * dt) * ang_damp }
+            let wy = if b.locked_axes.lock_rot_y { 0.0 } else { (b.angular_velocity.y + ang_acc.y * dt) * ang_damp }
+            let wz = if b.locked_axes.lock_rot_z { 0.0 } else { (b.angular_velocity.z + ang_acc.z * dt) * ang_damp }
+            b.angular_velocity = vogelleiche_math.Vec3.new(wx, wy, wz)
+            w.bodies[i] = b
+        }
+    }
+
+    // 2. Broadphase SAP.
+    let bp_items: Vec<BroadphaseItem3d> = Vec.with_capacity(w.colliders.len())
+    for i in 0..w.colliders.len() {
+        if find_body_idx_3d(w.bodies.view_of(), w.colliders[i].body_id) is .Some(bi) {
+            let b = w.bodies[bi]
+            bp_items.push(BroadphaseItem3d {
+                collider_index: i
+                body_index: bi
+                aabb: compute_aabb_3d(w.colliders[i], b.position, b.rotation)
+                groups: w.colliders[i].groups
+                is_dynamic: b.body_type == .Dynamic
+                is_sleeping: b.sleeping
+                is_sensor: w.colliders[i].is_sensor
+            })
+        }
+    }
+    let pairs = broadphase_sap_3d(bp_items.view_of())
+
+    // 3. Narrowphase + wakeup.
+    let manifolds: Vec<ContactManifold3d> = []
+    let curr_pairs: Vec<ActivePairRecord> = []
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        let ia = p.index_a
+        let ib = p.index_b
+        let .Some(bia) = find_body_idx_3d(w.bodies.view_of(), w.colliders[ia].body_id) else { continue }
+        let .Some(bib) = find_body_idx_3d(w.bodies.view_of(), w.colliders[ib].body_id) else { continue }
+        let ba = w.bodies[bia]
+        let bb = w.bodies[bib]
+        if bodies_skip_collision_3d(w.joints.view_of(), ba.id, bb.id) {
+            continue
+        }
+        if detect_contacts_3d(w.colliders[ia], ba, w.colliders[ib], bb) is .Some(m) {
+            if !m.is_sensor {
+                let a_awake = ba.body_type == .Dynamic && !ba.sleeping
+                let b_awake = bb.body_type == .Dynamic && !bb.sleeping
+                if a_awake && bb.body_type == .Dynamic && bb.sleeping {
+                    let wake_b = bb
+                    wake_b.wake_up()
+                    w.bodies[bib] = wake_b
+                }
+                if b_awake && ba.body_type == .Dynamic && ba.sleeping {
+                    let wake_a = ba
+                    wake_a.wake_up()
+                    w.bodies[bia] = wake_a
+                }
+            }
+            curr_pairs.push(ActivePairRecord {
+                collider_a: m.collider_a
+                collider_b: m.collider_b
+                body_a: m.body_a
+                body_b: m.body_b
+                is_sensor: m.is_sensor
+            })
+            manifolds.push(move m)
+        }
+    }
+
+    // 4. Precompute restitution velocity biases, then run Sequential-Impulse velocity solver.
+    for mi in 0..manifolds.len() {
+        if manifolds[mi].is_sensor {
+            continue
+        }
+        let .Some(bia) = find_body_idx_3d(w.bodies.view_of(), manifolds[mi].body_a) else { continue }
+        let .Some(bib) = find_body_idx_3d(w.bodies.view_of(), manifolds[mi].body_b) else { continue }
+        let ba = w.bodies[bia]
+        let bb = w.bodies[bib]
+        let rest = manifolds[mi].restitution
+        for ci in 0..manifolds[mi].contacts.len() {
+            let c = manifolds[mi].contacts[ci]
+            let vn0 = bb.point_velocity(c.point).sub(ba.point_velocity(c.point)).dot(c.normal)
+            c.restitution_bias = if vn0 < -1.0 { rest * vn0 } else { 0.0 }
+            manifolds[mi].contacts[ci] = c
+        }
+    }
+    let iters = w.config.velocity_iterations
+    for _iter in 0..iters {
+        for mi in 0..manifolds.len() {
+            if manifolds[mi].is_sensor {
+                continue
+            }
+            let .Some(bia) = find_body_idx_3d(w.bodies.view_of(), manifolds[mi].body_a) else { continue }
+            let .Some(bib) = find_body_idx_3d(w.bodies.view_of(), manifolds[mi].body_b) else { continue }
+            let ba = w.bodies[bia]
+            let bb = w.bodies[bib]
+            let ima = ba.effective_inv_mass()
+            let imb = bb.effective_inv_mass()
+            if ima + imb == 0.0 {
+                continue
+            }
+            let iia = ba.world_inv_inertia_tensor()
+            let iib = bb.world_inv_inertia_tensor()
+            let mu = manifolds[mi].friction
+            for ci in 0..manifolds[mi].contacts.len() {
+                let c = manifolds[mi].contacts[ci]
+                let ra = c.point.sub(ba.position)
+                let rb = c.point.sub(bb.position)
+                let rv = bb.point_velocity(c.point).sub(ba.point_velocity(c.point))
+                let vn = rv.dot(c.normal)
+
+                let rna = ra.cross(c.normal)
+                let rnb = rb.cross(c.normal)
+                let k_n = ima + imb + rna.dot(iia.mul_vec3(rna)) + rnb.dot(iib.mul_vec3(rnb))
+                if k_n > 1e-9 {
+                    let jn = -(vn + c.restitution_bias) / k_n
+                    let old_n = c.normal_impulse
+                    let new_n = std.f32.max(0.0, old_n + jn)
+                    let dn = new_n - old_n
+                    c.normal_impulse = new_n
+                    let imp_n = c.normal.mul_scalar(dn)
+                    if ima > 0.0 {
+                        let dx = if ba.locked_axes.lock_x { 0.0 } else { imp_n.x * ima }
+                        let dy = if ba.locked_axes.lock_y { 0.0 } else { imp_n.y * ima }
+                        let dz = if ba.locked_axes.lock_z { 0.0 } else { imp_n.z * ima }
+                        ba.linear_velocity = ba.linear_velocity.sub(vogelleiche_math.Vec3.new(dx, dy, dz))
+                        ba.angular_velocity = ba.angular_velocity.sub(iia.mul_vec3(ra.cross(imp_n)))
+                    }
+                    if imb > 0.0 {
+                        let dx = if bb.locked_axes.lock_x { 0.0 } else { imp_n.x * imb }
+                        let dy = if bb.locked_axes.lock_y { 0.0 } else { imp_n.y * imb }
+                        let dz = if bb.locked_axes.lock_z { 0.0 } else { imp_n.z * imb }
+                        bb.linear_velocity = bb.linear_velocity.add(vogelleiche_math.Vec3.new(dx, dy, dz))
+                        bb.angular_velocity = bb.angular_velocity.add(iib.mul_vec3(rb.cross(imp_n)))
+                    }
+
+                    // Two orthogonal Coulomb friction tangents.
+                    let (t1, t2) = tangent_basis_3d(c.normal)
+                    let max_f = mu * c.normal_impulse
+
+                    let rv_t1 = bb.point_velocity(c.point).sub(ba.point_velocity(c.point))
+                    let rta1 = ra.cross(t1)
+                    let rtb1 = rb.cross(t1)
+                    let k_t1 = ima + imb + rta1.dot(iia.mul_vec3(rta1)) + rtb1.dot(iib.mul_vec3(rtb1))
+                    if k_t1 > 1e-9 {
+                        let jt1 = -rv_t1.dot(t1) / k_t1
+                        let old_t1 = c.tangent1_impulse
+                        let new_t1 = vogelleiche_math.clamp_f32(old_t1 + jt1, -max_f, max_f)
+                        let d1 = new_t1 - old_t1
+                        c.tangent1_impulse = new_t1
+                        let imp_t1 = t1.mul_scalar(d1)
+                        if ima > 0.0 {
+                            let dx = if ba.locked_axes.lock_x { 0.0 } else { imp_t1.x * ima }
+                            let dy = if ba.locked_axes.lock_y { 0.0 } else { imp_t1.y * ima }
+                            let dz = if ba.locked_axes.lock_z { 0.0 } else { imp_t1.z * ima }
+                            ba.linear_velocity = ba.linear_velocity.sub(vogelleiche_math.Vec3.new(dx, dy, dz))
+                            ba.angular_velocity = ba.angular_velocity.sub(iia.mul_vec3(ra.cross(imp_t1)))
+                        }
+                        if imb > 0.0 {
+                            let dx = if bb.locked_axes.lock_x { 0.0 } else { imp_t1.x * imb }
+                            let dy = if bb.locked_axes.lock_y { 0.0 } else { imp_t1.y * imb }
+                            let dz = if bb.locked_axes.lock_z { 0.0 } else { imp_t1.z * imb }
+                            bb.linear_velocity = bb.linear_velocity.add(vogelleiche_math.Vec3.new(dx, dy, dz))
+                            bb.angular_velocity = bb.angular_velocity.add(iib.mul_vec3(rb.cross(imp_t1)))
+                        }
+                    }
+
+                    let rv_t2 = bb.point_velocity(c.point).sub(ba.point_velocity(c.point))
+                    let rta2 = ra.cross(t2)
+                    let rtb2 = rb.cross(t2)
+                    let k_t2 = ima + imb + rta2.dot(iia.mul_vec3(rta2)) + rtb2.dot(iib.mul_vec3(rtb2))
+                    if k_t2 > 1e-9 {
+                        let jt2 = -rv_t2.dot(t2) / k_t2
+                        let old_t2 = c.tangent2_impulse
+                        let new_t2 = vogelleiche_math.clamp_f32(old_t2 + jt2, -max_f, max_f)
+                        let d2 = new_t2 - old_t2
+                        c.tangent2_impulse = new_t2
+                        let imp_t2 = t2.mul_scalar(d2)
+                        if ima > 0.0 {
+                            let dx = if ba.locked_axes.lock_x { 0.0 } else { imp_t2.x * ima }
+                            let dy = if ba.locked_axes.lock_y { 0.0 } else { imp_t2.y * ima }
+                            let dz = if ba.locked_axes.lock_z { 0.0 } else { imp_t2.z * ima }
+                            ba.linear_velocity = ba.linear_velocity.sub(vogelleiche_math.Vec3.new(dx, dy, dz))
+                            ba.angular_velocity = ba.angular_velocity.sub(iia.mul_vec3(ra.cross(imp_t2)))
+                        }
+                        if imb > 0.0 {
+                            let dx = if bb.locked_axes.lock_x { 0.0 } else { imp_t2.x * imb }
+                            let dy = if bb.locked_axes.lock_y { 0.0 } else { imp_t2.y * imb }
+                            let dz = if bb.locked_axes.lock_z { 0.0 } else { imp_t2.z * imb }
+                            bb.linear_velocity = bb.linear_velocity.add(vogelleiche_math.Vec3.new(dx, dy, dz))
+                            bb.angular_velocity = bb.angular_velocity.add(iib.mul_vec3(rb.cross(imp_t2)))
+                        }
+                    }
+
+                    manifolds[mi].contacts[ci] = c
+                }
+            }
+            w.bodies[bia] = ba
+            w.bodies[bib] = bb
+        }
+
+        for ji in 0..w.joints.len() {
+            let j = w.joints[ji]
+            let .Some(bia) = find_body_idx_3d(w.bodies.view_of(), j.body_a) else { continue }
+            let .Some(bib) = find_body_idx_3d(w.bodies.view_of(), j.body_b) else { continue }
+            let ba = w.bodies[bia]
+            let bb = w.bodies[bib]
+            solve_joint_velocity_3d(j, mut ba, mut bb, dt)
+            w.bodies[bia] = ba
+            w.bodies[bib] = bb
+        }
+    }
+
+    // 5. Integrate positions & orientations.
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if (b.body_type == .Dynamic && !b.sleeping) || b.body_type == .KinematicVelocity {
+            let dx = if b.locked_axes.lock_x { 0.0 } else { b.linear_velocity.x * dt }
+            let dy = if b.locked_axes.lock_y { 0.0 } else { b.linear_velocity.y * dt }
+            let dz = if b.locked_axes.lock_z { 0.0 } else { b.linear_velocity.z * dt }
+            b.position = b.position.add(vogelleiche_math.Vec3.new(dx, dy, dz))
+
+            let w_dt = b.angular_velocity.mul_scalar(dt)
+            if w_dt.length_squared() > 1e-12 {
+                let dq = vogelleiche_math.Quat.from_scaled_axis(w_dt)
+                b.rotation = dq.mul_quat(b.rotation).normalize()
+            }
+            w.bodies[i] = b
+        }
+    }
+
+    // 6. Positional correction.
+    for _piter in 0..w.config.position_iterations {
+        for mi in 0..manifolds.len() {
+            if manifolds[mi].is_sensor {
+                continue
+            }
+            let .Some(bia) = find_body_idx_3d(w.bodies.view_of(), manifolds[mi].body_a) else { continue }
+            let .Some(bib) = find_body_idx_3d(w.bodies.view_of(), manifolds[mi].body_b) else { continue }
+            let ba = w.bodies[bia]
+            let bb = w.bodies[bib]
+            let ima = ba.effective_inv_mass()
+            let imb = bb.effective_inv_mass()
+            let inv_sum = ima + imb
+            if inv_sum <= 1e-9 {
+                continue
+            }
+            let max_pen: f32 = 0.0
+            let best_n = vogelleiche_math.Vec3.y_axis()
+            for ci in 0..manifolds[mi].contacts.len() {
+                if manifolds[mi].contacts[ci].penetration > max_pen {
+                    max_pen = manifolds[mi].contacts[ci].penetration
+                    best_n = manifolds[mi].contacts[ci].normal
+                }
+            }
+            let pen = std.f32.max(max_pen - w.config.slop, 0.0)
+            if pen > 0.0 {
+                let corr = best_n.mul_scalar(pen * w.config.baumgarte / inv_sum)
+                if ima > 0.0 {
+                    let dx = if ba.locked_axes.lock_x { 0.0 } else { corr.x * ima }
+                    let dy = if ba.locked_axes.lock_y { 0.0 } else { corr.y * ima }
+                    let dz = if ba.locked_axes.lock_z { 0.0 } else { corr.z * ima }
+                    ba.position = ba.position.sub(vogelleiche_math.Vec3.new(dx, dy, dz))
+                }
+                if imb > 0.0 {
+                    let dx = if bb.locked_axes.lock_x { 0.0 } else { corr.x * imb }
+                    let dy = if bb.locked_axes.lock_y { 0.0 } else { corr.y * imb }
+                    let dz = if bb.locked_axes.lock_z { 0.0 } else { corr.z * imb }
+                    bb.position = bb.position.add(vogelleiche_math.Vec3.new(dx, dy, dz))
+                }
+                w.bodies[bia] = ba
+                w.bodies[bib] = bb
+            }
+        }
+
+        for ji in 0..w.joints.len() {
+            let j = w.joints[ji]
+            let .Some(bia) = find_body_idx_3d(w.bodies.view_of(), j.body_a) else { continue }
+            let .Some(bib) = find_body_idx_3d(w.bodies.view_of(), j.body_b) else { continue }
+            let ba = w.bodies[bia]
+            let bb = w.bodies[bib]
+            solve_joint_position_3d(j, mut ba, mut bb)
+            w.bodies[bia] = ba
+            w.bodies[bib] = bb
+        }
+    }
+
+    // 7. Emit collision & sensor events.
+    for mi in 0..manifolds.len() {
+        let ca = manifolds[mi].collider_a
+        let cb = manifolds[mi].collider_b
+        let was_active = for pi in 0..w.prev_pairs.len() {
+            if pairs_match(w.prev_pairs[pi], ca, cb) {
+                break true
+            }
+        } else {
+            false
+        }
+        let max_imp: f32 = 0.0
+        let nx: f32 = 0.0
+        let ny: f32 = 0.0
+        let nz: f32 = 0.0
+        for ci in 0..manifolds[mi].contacts.len() {
+            let c = manifolds[mi].contacts[ci]
+            if c.normal_impulse >= max_imp {
+                max_imp = c.normal_impulse
+                nx = c.normal.x
+                ny = c.normal.y
+                nz = c.normal.z
+            }
+        }
+        if manifolds[mi].is_sensor {
+            if !was_active {
+                w.events.push(CollisionEvent {
+                    body_a: manifolds[mi].body_a
+                    body_b: manifolds[mi].body_b
+                    collider_a: ca
+                    collider_b: cb
+                    kind: .SensorEntered
+                    impulse: 0.0
+                    normal_x: nx
+                    normal_y: ny
+                    normal_z: nz
+                })
+            }
+        } else {
+            let kind: CollisionEventKind = if was_active { .Persisted } else { .Started }
+            w.events.push(CollisionEvent {
+                body_a: manifolds[mi].body_a
+                body_b: manifolds[mi].body_b
+                collider_a: ca
+                collider_b: cb
+                kind
+                impulse: max_imp
+                normal_x: nx
+                normal_y: ny
+                normal_z: nz
+            })
+        }
+    }
+    for pi in 0..w.prev_pairs.len() {
+        let prev = w.prev_pairs[pi]
+        let still_active = for ci in 0..curr_pairs.len() {
+            if pairs_match(curr_pairs[ci], prev.collider_a, prev.collider_b) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !still_active {
+            let kind: CollisionEventKind = if prev.is_sensor { .SensorExited } else { .Ended }
+            w.events.push(CollisionEvent {
+                body_a: prev.body_a
+                body_b: prev.body_b
+                collider_a: prev.collider_a
+                collider_b: prev.collider_b
+                kind
+                impulse: 0.0
+                normal_x: 0.0
+                normal_y: 0.0
+                normal_z: 0.0
+            })
+        }
+    }
+    w.prev_pairs = move curr_pairs
+
+    // 8. Sleep evaluation & clear force accumulators.
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        b.force = vogelleiche_math.Vec3.zero()
+        b.torque = vogelleiche_math.Vec3.zero()
+        if w.config.enable_sleeping && b.body_type == .Dynamic && b.can_sleep && !b.sleeping {
+            let lin_speed = b.linear_velocity.length()
+            let ang_speed = b.angular_velocity.length()
+            if lin_speed <= w.config.sleep_linear_threshold && ang_speed <= w.config.sleep_angular_threshold {
+                b.sleep_timer = b.sleep_timer + dt
+                if b.sleep_timer >= w.config.sleep_time_threshold {
+                    b.sleep()
+                }
+            } else {
+                b.sleep_timer = 0.0
+            }
+        }
+        w.bodies[i] = b
+    }
+    w.step_count += 1
+}
+
+/// Casts a 3D ray against all colliders matching `groups`, returning the closest hit within `max_toi`.
+pub fn PhysicsWorld3d.raycast(
+    w: PhysicsWorld3d,
+    origin: vogelleiche_math.Vec3,
+    direction: vogelleiche_math.Vec3,
+    max_toi: f32,
+    groups: CollisionGroups,
+) -> Option<RayHit3d> {
+    let dir_len = direction.length()
+    if dir_len <= 1e-8 || max_toi < 0.0 || !std.f32.is_finite(max_toi) {
+        return .None
+    }
+    let dir = direction.div_scalar(dir_len)
+    let best: Option<RayHit3d> = .None
+    let best_t = max_toi
+    for i in 0..w.colliders.len() {
+        if !CollisionGroups.interacts(w.colliders[i].groups, groups) {
+            continue
+        }
+        if find_body_idx_3d(w.bodies.view_of(), w.colliders[i].body_id) is .Some(bi) {
+            let b = w.bodies[bi]
+            if raycast_collider_3d(w.colliders[i], b.position, b.rotation, origin, dir, best_t, 0.0) is .Some(hit) {
+                best_t = hit.toi
+                best = .Some(hit)
+            }
+        }
+    }
+    best
+}
+
+/// Sweeps a 3D sphere of `radius` along `direction` up to `max_toi`.
+pub fn PhysicsWorld3d.shapecast_ball(
+    w: PhysicsWorld3d,
+    origin: vogelleiche_math.Vec3,
+    direction: vogelleiche_math.Vec3,
+    radius: f32,
+    max_toi: f32,
+    groups: CollisionGroups,
+) -> Option<RayHit3d> {
+    let dir_len = direction.length()
+    if dir_len <= 1e-8 || max_toi < 0.0 || radius < 0.0 {
+        return .None
+    }
+    let dir = direction.div_scalar(dir_len)
+    let best: Option<RayHit3d> = .None
+    let best_t = max_toi
+    for i in 0..w.colliders.len() {
+        if !CollisionGroups.interacts(w.colliders[i].groups, groups) {
+            continue
+        }
+        if find_body_idx_3d(w.bodies.view_of(), w.colliders[i].body_id) is .Some(bi) {
+            let b = w.bodies[bi]
+            if raycast_collider_3d(w.colliders[i], b.position, b.rotation, origin, dir, best_t, radius) is .Some(hit) {
+                best_t = hit.toi
+                best = .Some(hit)
+            }
+        }
+    }
+    best
+}
+
+/// Sweeps a 3D cuboid of `half_extents` along `direction` up to `max_toi` (using circumscribed radius).
+pub fn PhysicsWorld3d.shapecast_cuboid(
+    w: PhysicsWorld3d,
+    origin: vogelleiche_math.Vec3,
+    direction: vogelleiche_math.Vec3,
+    half_extents: vogelleiche_math.Vec3,
+    max_toi: f32,
+    groups: CollisionGroups,
+) -> Option<RayHit3d> {
+    let r = std.f32.max(half_extents.x, std.f32.max(half_extents.y, half_extents.z))
+    w.shapecast_ball(origin, direction, r, max_toi, groups)
+}
+
+/// Projects `point` onto the nearest 3D collider matching `groups`.
+pub fn PhysicsWorld3d.point_project(
+    w: PhysicsWorld3d,
+    point: vogelleiche_math.Vec3,
+    groups: CollisionGroups,
+) -> Option<PointProjection3d> {
+    let best: Option<PointProjection3d> = .None
+    let best_d: f32 = 1e30
+    for i in 0..w.colliders.len() {
+        if !CollisionGroups.interacts(w.colliders[i].groups, groups) {
+            continue
+        }
+        if find_body_idx_3d(w.bodies.view_of(), w.colliders[i].body_id) is .Some(bi) {
+            let b = w.bodies[bi]
+            let proj = point_project_collider_3d(w.colliders[i], b.position, b.rotation, point)
+            if proj.distance < best_d {
+                best_d = proj.distance
+                best = .Some(proj)
+            }
+        }
+    }
+    best
+}

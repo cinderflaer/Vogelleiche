@@ -1,0 +1,213 @@
+namespace vogelleiche_physics
+
+/// Candidate collider index pair returned by broadphase culling.
+@derive(Copy, Eq, Hash)
+pub struct BroadphasePair {
+    pub index_a: u64
+    pub index_b: u64
+}
+
+/// Entry used by 2D Sweep-and-Prune broadphase.
+@derive(Copy, Eq)
+pub struct BroadphaseItem2d {
+    pub collider_index: u64
+    pub body_index: u64
+    pub aabb: vogelleiche_shape.Aabb2d
+    pub groups: CollisionGroups
+    pub is_dynamic: bool
+    pub is_sleeping: bool
+    pub is_sensor: bool
+}
+
+/// Entry used by 3D Sweep-and-Prune broadphase.
+@derive(Copy, Eq)
+pub struct BroadphaseItem3d {
+    pub collider_index: u64
+    pub body_index: u64
+    pub aabb: vogelleiche_shape.Aabb3d
+    pub groups: CollisionGroups
+    pub is_dynamic: bool
+    pub is_sleeping: bool
+    pub is_sensor: bool
+}
+
+priv fn should_pair_2d(a: BroadphaseItem2d, b: BroadphaseItem2d) -> bool {
+    if a.body_index == b.body_index {
+        return false
+    }
+    if !a.is_dynamic && !b.is_dynamic && !a.is_sensor && !b.is_sensor {
+        return false
+    }
+    if a.is_sleeping && b.is_sleeping {
+        return false
+    }
+    if (!a.is_dynamic && b.is_sleeping) || (!b.is_dynamic && a.is_sleeping) {
+        return false
+    }
+    CollisionGroups.interacts(a.groups, b.groups)
+}
+
+priv fn should_pair_3d(a: BroadphaseItem3d, b: BroadphaseItem3d) -> bool {
+    if a.body_index == b.body_index {
+        return false
+    }
+    if !a.is_dynamic && !b.is_dynamic && !a.is_sensor && !b.is_sensor {
+        return false
+    }
+    if a.is_sleeping && b.is_sleeping {
+        return false
+    }
+    if (!a.is_dynamic && b.is_sleeping) || (!b.is_dynamic && a.is_sleeping) {
+        return false
+    }
+    CollisionGroups.interacts(a.groups, b.groups)
+}
+
+priv fn canonical_pair(a: u64, b: u64) -> BroadphasePair {
+    if a < b {
+        BroadphasePair { index_a: a, index_b: b }
+    } else {
+        BroadphasePair { index_a: b, index_b: a }
+    }
+}
+
+/// Deterministic X-axis Sweep-and-Prune broadphase for 2D colliders.
+pub fn broadphase_sap_2d(items: [BroadphaseItem2d]) -> Vec<BroadphasePair> {
+    let n = items.len()
+    if n < 2 {
+        return []
+    }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    // Insertion sort by min.x (deterministic, fast on nearly-sorted physics frames).
+    for i in 1..n {
+        let key = order[i]
+        let key_x = items[key].aabb.min.x
+        let j = i
+        while j > 0 && items[order[j - 1]].aabb.min.x > key_x {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+    }
+
+    let pairs: Vec<BroadphasePair> = []
+    for i in 0..n {
+        let ia = order[i]
+        let a = items[ia]
+        if !std.f32.is_finite(a.aabb.min.x) || !std.f32.is_finite(a.aabb.max.x) {
+            continue
+        }
+        for j in (i + 1)..n {
+            let ib = order[j]
+            let b = items[ib]
+            if b.aabb.min.x > a.aabb.max.x {
+                break
+            }
+            if a.aabb.min.y <= b.aabb.max.y && a.aabb.max.y >= b.aabb.min.y && should_pair_2d(a, b) {
+                pairs.push(canonical_pair(a.collider_index, b.collider_index))
+            }
+        }
+    }
+    pairs
+}
+
+/// Brute-force O(n^2) 2D broadphase reference for differential verification.
+pub fn broadphase_bruteforce_2d(items: [BroadphaseItem2d]) -> Vec<BroadphasePair> {
+    let n = items.len()
+    let pairs: Vec<BroadphasePair> = []
+    for i in 0..n {
+        let a = items[i]
+        if !std.f32.is_finite(a.aabb.min.x) || !std.f32.is_finite(a.aabb.max.x) {
+            continue
+        }
+        for j in (i + 1)..n {
+            let b = items[j]
+            if !std.f32.is_finite(b.aabb.min.x) || !std.f32.is_finite(b.aabb.max.x) {
+                continue
+            }
+            if a.aabb.intersects(b.aabb) && should_pair_2d(a, b) {
+                pairs.push(canonical_pair(a.collider_index, b.collider_index))
+            }
+        }
+    }
+    pairs
+}
+
+/// Deterministic X-axis Sweep-and-Prune broadphase for 3D colliders.
+pub fn broadphase_sap_3d(items: [BroadphaseItem3d]) -> Vec<BroadphasePair> {
+    let n = items.len()
+    if n < 2 {
+        return []
+    }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    for i in 1..n {
+        let key = order[i]
+        let key_x = items[key].aabb.min.x
+        let j = i
+        while j > 0 && items[order[j - 1]].aabb.min.x > key_x {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+    }
+
+    let pairs: Vec<BroadphasePair> = []
+    for i in 0..n {
+        let ia = order[i]
+        let a = items[ia]
+        if !std.f32.is_finite(a.aabb.min.x) || !std.f32.is_finite(a.aabb.max.x) {
+            continue
+        }
+        for j in (i + 1)..n {
+            let ib = order[j]
+            let b = items[ib]
+            if b.aabb.min.x > a.aabb.max.x {
+                break
+            }
+            if a.aabb.min.y <= b.aabb.max.y
+                && a.aabb.max.y >= b.aabb.min.y
+                && a.aabb.min.z <= b.aabb.max.z
+                && a.aabb.max.z >= b.aabb.min.z
+                && should_pair_3d(a, b)
+            {
+                pairs.push(canonical_pair(a.collider_index, b.collider_index))
+            }
+        }
+    }
+    pairs
+}
+
+/// Brute-force O(n^2) 3D broadphase reference for differential verification.
+pub fn broadphase_bruteforce_3d(items: [BroadphaseItem3d]) -> Vec<BroadphasePair> {
+    let n = items.len()
+    let pairs: Vec<BroadphasePair> = []
+    for i in 0..n {
+        let a = items[i]
+        if !std.f32.is_finite(a.aabb.min.x) || !std.f32.is_finite(a.aabb.max.x) {
+            continue
+        }
+        for j in (i + 1)..n {
+            let b = items[j]
+            if !std.f32.is_finite(b.aabb.min.x) || !std.f32.is_finite(b.aabb.max.x) {
+                continue
+            }
+            if a.aabb.min.x <= b.aabb.max.x
+                && a.aabb.max.x >= b.aabb.min.x
+                && a.aabb.min.y <= b.aabb.max.y
+                && a.aabb.max.y >= b.aabb.min.y
+                && a.aabb.min.z <= b.aabb.max.z
+                && a.aabb.max.z >= b.aabb.min.z
+                && should_pair_3d(a, b)
+            {
+                pairs.push(canonical_pair(a.collider_index, b.collider_index))
+            }
+        }
+    }
+    pairs
+}
