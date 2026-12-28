@@ -1,0 +1,190 @@
+namespace bevy_bsn
+
+test "lex" {
+    let src = "true false Foo foo_bar1 Foo2Bar { }\n( ) [ ] :: : , # @ 1 10 0.1 1.0 10.1\n\"hello\" \"a \\\" \\t\"\n- --\n"
+    let res = try Span.from_str(src).lex_all()
+    let .Ok(results) = res else {
+        assert(false)
+        return
+    }
+    let expected: Vec<Token> = [
+        Token.Bool(true),
+        Token.Bool(false),
+        Token.Ident("Foo"),
+        Token.Ident("foo_bar1"),
+        Token.Ident("Foo2Bar"),
+        Token.LBrace,
+        Token.RBrace,
+        Token.LParen,
+        Token.RParen,
+        Token.LBracket,
+        Token.RBracket,
+        Token.DoubleColon,
+        Token.Colon,
+        Token.Comma,
+        Token.Hash,
+        Token.At,
+        Token.Int(1),
+        Token.Int(10),
+        Token.Float(0.1),
+        Token.Float(1.0),
+        Token.Float(10.1),
+        Token.StringLit("hello"),
+        Token.StringLit("a \" \t"),
+        Token.Minus,
+        Token.DoubleMinus,
+    ]
+    assert(results == expected)
+}
+
+test "lex_hex_negative_and_escapes" {
+    let src = "0x10 -42 -0.5 .25 1.0e3 \"\\x41\\n\\r\\0\\\\\""
+    let res = try Span.from_str(src).lex_all()
+    let .Ok(results) = res else {
+        assert(false)
+        return
+    }
+    let expected: Vec<Token> = [
+        Token.Int(16),
+        Token.Int(-42),
+        Token.Float(-0.5),
+        Token.Float(0.25),
+        Token.Float(1000.0),
+        Token.StringLit("A\n\r\0\\"),
+    ]
+    assert(results == expected)
+}
+
+test "lex_unexpected_char" {
+    let res = try Span.from_str("$").lex_all()
+    assert(res is .Err(LexError.UnexpectedChar { ch: 36 }))
+}
+
+test "parse_basics" {
+    let input = ParseStream.from_span(Span.from_str("@"))
+    assert(At.peek(mut input))
+    assert(!input.is_empty())
+    assert(At.peek(mut input))
+    let first = try At.parse(mut input)
+    assert(first is .Ok(_))
+    let second = try At.parse(mut input)
+    assert(second is .Err(ParseError.EndOfInput))
+    assert(input.is_empty())
+}
+
+test "path_to_type_path" {
+    let segs: Vec<str> = ["bevy_transform", "Transform"]
+    let p = Path.from_segments(segs.view_of())
+    assert(p.to_type_path() == "bevy_transform::Transform")
+}
+
+test "parse_bsn" {
+    let src = """
+#A
+:"inherited.bsn"
+bevy_transform::Transform { x: 1.0 }
+Children [
+    bevy_transform::Transform
+    Foo { nested: Bar { value: 1 } }
+    Marker
+    Score(0, 1)
+    --
+    #B
+    Marker
+    Children [
+        #C
+    ]
+]
+"""
+    let input = ParseStream.from_span(Span.from_str(src))
+    let res = try BsnRoot.parse(mut input)
+    let .Ok(bsn_root) = res else {
+        assert(false)
+        return
+    }
+
+    let p_transform: Vec<str> = ["bevy_transform", "Transform"]
+    let p_children: Vec<str> = ["Children"]
+    let p_foo: Vec<str> = ["Foo"]
+    let p_bar: Vec<str> = ["Bar"]
+    let p_marker: Vec<str> = ["Marker"]
+    let p_score: Vec<str> = ["Score"]
+
+    let expected = BsnRoot {
+        bsn: Bsn {
+            entries: [
+                BsnEntry.Name(Ident.from_str("A")),
+                BsnEntry.CachedScene(BsnScene.Asset(StringLit.from_str("inherited.bsn"))),
+                BsnEntry.FromTemplatePatch(BsnType.new(
+                    Path.from_segments(p_transform.view_of()),
+                    BsnFields.NamedFields([BsnNamedField.new("x", BsnValue.Float(1.0))])
+                )),
+                BsnEntry.RelatedSceneList {
+                    relationship_target_path: Path.from_segments(p_children.view_of())
+                    scene_list: BsnSceneList {
+                        items: BsnSceneListItems {
+                            scenes: [
+                                Bsn {
+                                    entries: [
+                                        BsnEntry.FromTemplatePatch(BsnType.path(
+                                            Path.from_segments(p_transform.view_of())
+                                        )),
+                                        BsnEntry.FromTemplatePatch(BsnType.new(
+                                            Path.from_segments(p_foo.view_of()),
+                                            BsnFields.NamedFields([BsnNamedField.new(
+                                                "nested",
+                                                BsnValue.Type(BsnType.new(
+                                                    Path.from_segments(p_bar.view_of()),
+                                                    BsnFields.NamedFields([BsnNamedField.new(
+                                                        "value",
+                                                        BsnValue.Int(1)
+                                                    )])
+                                                ))
+                                            )])
+                                        )),
+                                        BsnEntry.FromTemplatePatch(BsnType.path(
+                                            Path.from_segments(p_marker.view_of())
+                                        )),
+                                        BsnEntry.FromTemplatePatch(BsnType.new(
+                                            Path.from_segments(p_score.view_of()),
+                                            BsnFields.UnnamedFields([
+                                                BsnValue.Int(0),
+                                                BsnValue.Int(1),
+                                            ])
+                                        )),
+                                    ]
+                                },
+                                Bsn {
+                                    entries: [
+                                        BsnEntry.Name(Ident.from_str("B")),
+                                        BsnEntry.FromTemplatePatch(BsnType.path(
+                                            Path.from_segments(p_marker.view_of())
+                                        )),
+                                        BsnEntry.RelatedSceneList {
+                                            relationship_target_path: Path.from_segments(p_children.view_of())
+                                            scene_list: BsnSceneList {
+                                                items: BsnSceneListItems {
+                                                    scenes: [
+                                                        Bsn {
+                                                            entries: [
+                                                                BsnEntry.Name(Ident.from_str("C")),
+                                                            ]
+                                                        },
+                                                    ]
+                                                }
+                                            }
+                                        },
+                                    ]
+                                },
+                            ]
+                        }
+                    }
+                },
+            ]
+        }
+    }
+
+    assert(bsn_root == expected)
+    let res2 = try parse_root(src)
+    assert(res2 == .Ok(expected))
+}
