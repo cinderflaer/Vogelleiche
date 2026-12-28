@@ -1,0 +1,162 @@
+namespace vogelleiche_pbr
+
+/// Minimum perceptual roughness clamped by PBR shaders to avoid GGX singularity.
+pub const MIN_PERCEPTUAL_ROUGHNESS: f32 = 0.089
+
+/// Converts artist-authored `perceptual_roughness` in `[0.0, 1.0]` to GGX alpha roughness `r^2`.
+pub fn perceptual_roughness_to_roughness(perceptual_roughness: f32) -> f32 {
+    let clamped = std.f32.clamp(perceptual_roughness, MIN_PERCEPTUAL_ROUGHNESS, 1.0)
+    clamped * clamped
+}
+
+/// Maps linear dielectric `reflectance` (`0.5` -> `0.04`) to base normal-incidence specular `F0`.
+pub fn f0_dielectric(reflectance: f32) -> f32 {
+    let r = std.f32.clamp(reflectance, 0.0, 1.0)
+    0.16 * r * r
+}
+
+/// Schlick's Fresnel approximation: `f0 + (1 - f0) * (1 - cos_theta)^5`.
+pub fn fresnel_schlick(cos_theta: f32, f0: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    let c = 1.0 - std.f32.clamp(cos_theta, 0.0, 1.0)
+    let c2 = c * c
+    let c5 = c2 * c2 * c
+    vogelleiche_math.Vec3.new(
+        f0.x + (1.0 - f0.x) * c5
+        f0.y + (1.0 - f0.y) * c5
+        f0.z + (1.0 - f0.z) * c5
+    )
+}
+
+/// Trowbridge-Reitz GGX normal distribution function `D(N·H, alpha)`.
+pub fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
+    let nh = std.f32.clamp(n_dot_h, 0.0, 1.0)
+    let a = std.f32.max(roughness, 0.001)
+    let a2 = a * a
+    let nh2 = nh * nh
+    let denom = nh2 * (a2 - 1.0) + 1.0
+    a2 / (vogelleiche_math.PI * denom * denom)
+}
+
+/// Single-direction Schlick-GGX geometry masking/shadowing term `G1(N·X, alpha)`.
+priv fn geometry_schlick_ggx(n_dot_x: f32, roughness: f32) -> f32 {
+    let nx = std.f32.clamp(n_dot_x, 0.0, 1.0)
+    let k = (roughness * roughness) * 0.5
+    let denom = nx * (1.0 - k) + k
+    if denom <= 0.000001 {
+        0.0
+    } else {
+        nx / denom
+    }
+}
+
+/// Smith GGX geometry shadowing-masking function `G(N·V, N·L, alpha)`.
+pub fn geometry_smith_ggx(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
+    geometry_schlick_ggx(n_dot_v, roughness) * geometry_schlick_ggx(n_dot_l, roughness)
+}
+
+/// Evaluates direct Cook-Torrance PBR radiance for a single directional/point light sample.
+///
+/// - `material`: surface `StandardMaterial`
+/// - `n`: surface normal (normalized internally)
+/// - `v`: view vector pointing toward the camera (normalized internally)
+/// - `l`: light vector pointing toward the light source (normalized internally)
+/// - `light_color`: incoming linear light radiance
+pub fn evaluate_pbr_direct(
+    material: StandardMaterial,
+    n: vogelleiche_math.Vec3,
+    v: vogelleiche_math.Vec3,
+    l: vogelleiche_math.Vec3,
+    light_color: vogelleiche_color.LinearRgba,
+) -> vogelleiche_color.LinearRgba {
+    let base = material.base_color.to_linear()
+    if material.unlit {
+        return base
+    }
+
+    let nv_norm = n.normalize_or_zero()
+    let vv_norm = v.normalize_or_zero()
+    let lv_norm = l.normalize_or_zero()
+
+    let n_dot_l = std.f32.max(nv_norm.dot(lv_norm), 0.0)
+    if n_dot_l <= 0.0 {
+        return vogelleiche_color.LinearRgba.new(0.0, 0.0, 0.0, base.alpha)
+    }
+
+    let n_dot_v = std.f32.max(nv_norm.dot(vv_norm), 0.0001)
+    let half = vv_norm.add(lv_norm).normalize_or_zero()
+    let n_dot_h = std.f32.max(nv_norm.dot(half), 0.0)
+    let v_dot_h = std.f32.max(vv_norm.dot(half), 0.0)
+
+    let alpha = perceptual_roughness_to_roughness(material.perceptual_roughness)
+    let metallic = std.f32.clamp(material.metallic, 0.0, 1.0)
+    let base_rgb = vogelleiche_math.Vec3.new(base.red, base.green, base.blue)
+    let tint = material.specular_tint.to_linear()
+    let dielectric_f0_scalar = f0_dielectric(material.reflectance)
+    let dielectric_f0 = vogelleiche_math.Vec3.new(
+        dielectric_f0_scalar * tint.red
+        dielectric_f0_scalar * tint.green
+        dielectric_f0_scalar * tint.blue
+    )
+    let inv_m = 1.0 - metallic
+    let f0 = vogelleiche_math.Vec3.new(
+        dielectric_f0.x * inv_m + base_rgb.x * metallic
+        dielectric_f0.y * inv_m + base_rgb.y * metallic
+        dielectric_f0.z * inv_m + base_rgb.z * metallic
+    )
+
+    let d = distribution_ggx(n_dot_h, alpha)
+    let g = geometry_smith_ggx(n_dot_v, n_dot_l, alpha)
+    let f = fresnel_schlick(v_dot_h, f0)
+
+    let denom = std.f32.max(4.0 * n_dot_v * n_dot_l, 0.000001)
+    let spec_scale = (d * g) / denom
+    let specular = vogelleiche_math.Vec3.new(
+        f.x * spec_scale
+        f.y * spec_scale
+        f.z * spec_scale
+    )
+
+    let kd = vogelleiche_math.Vec3.new(
+        (1.0 - f.x) * inv_m
+        (1.0 - f.y) * inv_m
+        (1.0 - f.z) * inv_m
+    )
+    let inv_pi = 1.0 / vogelleiche_math.PI
+    let diffuse = vogelleiche_math.Vec3.new(
+        kd.x * base_rgb.x * inv_pi
+        kd.y * base_rgb.y * inv_pi
+        kd.z * base_rgb.z * inv_pi
+    )
+
+    let brdf = vogelleiche_math.Vec3.new(
+        diffuse.x + specular.x
+        diffuse.y + specular.y
+        diffuse.z + specular.z
+    )
+
+    // Optional clearcoat layer (Filament model, F0 = 0.04)
+    let cc = std.f32.clamp(material.clearcoat, 0.0, 1.0)
+    let final_brdf = if cc > 0.0 {
+        let cc_alpha = perceptual_roughness_to_roughness(material.clearcoat_perceptual_roughness)
+        let cc_d = distribution_ggx(n_dot_h, cc_alpha)
+        let cc_g = geometry_smith_ggx(n_dot_v, n_dot_l, cc_alpha)
+        let cc_f_vec = fresnel_schlick(v_dot_h, vogelleiche_math.Vec3.new(0.04, 0.04, 0.04))
+        let cc_f = cc_f_vec.x * cc
+        let cc_spec = (cc_d * cc_g * cc_f) / denom
+        let atten = 1.0 - cc_f
+        vogelleiche_math.Vec3.new(
+            brdf.x * atten + cc_spec
+            brdf.y * atten + cc_spec
+            brdf.z * atten + cc_spec
+        )
+    } else {
+        brdf
+    }
+
+    vogelleiche_color.LinearRgba.new(
+        final_brdf.x * light_color.red * n_dot_l
+        final_brdf.y * light_color.green * n_dot_l
+        final_brdf.z * light_color.blue * n_dot_l
+        base.alpha
+    )
+}
