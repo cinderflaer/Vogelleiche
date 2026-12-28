@@ -1,0 +1,280 @@
+namespace vogelleiche_material
+
+priv fn has_def(defs: [vogelleiche_shader.ShaderDefVal], name: str) -> bool {
+    for d in defs {
+        if d.name() == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_def(
+    defs: [vogelleiche_shader.ShaderDefVal],
+    name: str,
+) -> Option<vogelleiche_shader.ShaderDefVal> {
+    for d in defs {
+        if d.name() == name {
+            return .Some(d.clone_def())
+        }
+    }
+    .None
+}
+
+priv fn custom_specialize_hook(
+    key: MaterialPipelineKey,
+    mut pipeline: SpecializedMaterialPipeline,
+) {
+    if (key.mesh_key_bits & 0x10) != 0 {
+        pipeline.cull_mode = .Front
+        pipeline.depth_bias = pipeline.depth_bias + 2.5
+        pipeline.shader_defs.push(.Bool("SKINNED_MESH", true))
+    }
+}
+
+test "alpha mode predicates and render phase classification" {
+    assert(AlphaMode.Opaque.is_opaque())
+    assert(!AlphaMode.Opaque.is_transparent())
+    assert(!AlphaMode.Opaque.is_mask())
+    assert(AlphaMode.Opaque.mask_cutoff().is_none())
+
+    let mask = AlphaMode.Mask(0.5)
+    assert(!mask.is_opaque())
+    assert(!mask.is_transparent())
+    assert(mask.is_mask())
+    assert(mask.mask_cutoff() is .Some(c) && c == 0.5)
+
+    assert(AlphaMode.Blend.is_transparent())
+    assert(AlphaMode.Premultiplied.is_transparent())
+    assert(AlphaMode.Add.is_transparent())
+    assert(AlphaMode.Multiply.is_transparent())
+    assert(!AlphaMode.AlphaToCoverage.is_transparent())
+
+    // Signed zero canonicalization for Eq + Hash consistency
+    let m_pos = AlphaMode.Mask(0.0)
+    let m_neg = AlphaMode.Mask(-0.0)
+    assert(m_pos == m_neg)
+    assert(std.Hash.hash(m_pos) == std.Hash.hash(m_neg))
+    assert(AlphaMode.Mask(0.25) != AlphaMode.Mask(0.75))
+
+    // Phase classification across forward, deferred, and transmissive
+    assert(classify_render_phase(.Opaque, .Forward, .Forward, false) == .Opaque)
+    assert(classify_render_phase(.Opaque, .Auto, .Deferred, false) == .Deferred)
+    assert(classify_render_phase(.Mask(0.5), .Forward, .Forward, false) == .AlphaMask)
+    assert(classify_render_phase(.Mask(0.5), .Deferred, .Forward, false) == .Deferred)
+    assert(classify_render_phase(.AlphaToCoverage, .Deferred, .Deferred, false) == .Opaque)
+    assert(classify_render_phase(.Blend, .Deferred, .Deferred, false) == .Transparent)
+    assert(classify_render_phase(.Opaque, .Forward, .Forward, true) == .Transmissive)
+
+    assert(RenderPhaseType.Opaque.writes_depth())
+    assert(RenderPhaseType.AlphaMask.writes_depth())
+    assert(RenderPhaseType.Deferred.writes_depth())
+    assert(!RenderPhaseType.Transparent.writes_depth())
+    assert(RenderPhaseType.Transparent.requires_sorting())
+    assert(RenderPhaseType.Transmissive.requires_sorting())
+    assert(!RenderPhaseType.Opaque.requires_sorting())
+}
+
+test "material pipeline key equality, hashing, and cache map lookup" {
+    let ek1 = ErasedMaterialKey.from_bits("StandardMaterial", 0b1011)
+    let ek2 = ErasedMaterialKey.from_bits("StandardMaterial", 0b1011)
+    let ek3 = ErasedMaterialKey.from_bits("StandardMaterial", 0b1111)
+    let ek_bytes = ErasedMaterialKey.from_bytes("CustomMaterial", [1, 2, 3, 4])
+
+    assert(ek1 == ek2)
+    assert(std.Hash.hash(ek1) == std.Hash.hash(ek2))
+    assert(ek1 != ek3)
+    assert(ek1 != ek_bytes)
+
+    let defs_a: Vec<vogelleiche_shader.ShaderDefVal> = [
+        .Bool("TONEMAP_IN_SHADER", true),
+        .UInt("MAX_CASCADES", 4),
+    ]
+    let defs_b: Vec<vogelleiche_shader.ShaderDefVal> = [
+        .Bool("TONEMAP_IN_SHADER", true),
+        .UInt("MAX_CASCADES", 4),
+    ]
+    let defs_c: Vec<vogelleiche_shader.ShaderDefVal> = [
+        .Bool("TONEMAP_IN_SHADER", false),
+        .UInt("MAX_CASCADES", 4),
+    ]
+
+    let k1 = MaterialPipelineKey.new(0x0001_0003, ek1, .Mask(0.5), move defs_a)
+    let k2 = MaterialPipelineKey.new(0x0001_0003, ek2, .Mask(0.5), move defs_b)
+    let k3 = MaterialPipelineKey.new(0x0001_0003, ek1, .Mask(0.5), move defs_c)
+    let k4 = MaterialPipelineKey.new(0x0001_0003, ek1, .Blend, [])
+
+    assert(k1 == k2)
+    assert(std.Hash.hash(k1) == std.Hash.hash(k2))
+    assert(k1 != k3)
+    assert(k1 != k4)
+
+    // Verify MaterialPipelineKey works directly as a pipeline cache Map key
+    let cache: Map<MaterialPipelineKey, vogelleiche_shader.CachedPipelineId> = Map.new()
+    cache.insert(k1.clone_key(), vogelleiche_shader.CachedPipelineId { id: 101 })
+    cache.insert(k3.clone_key(), vogelleiche_shader.CachedPipelineId { id: 202 })
+    cache.insert(k4.clone_key(), vogelleiche_shader.CachedPipelineId { id: 303 })
+
+    assert(cache.lookup(k2) == .Some(vogelleiche_shader.CachedPipelineId { id: 101 }))
+    assert(cache.lookup(k3) == .Some(vogelleiche_shader.CachedPipelineId { id: 202 }))
+    assert(cache.lookup(k4) == .Some(vogelleiche_shader.CachedPipelineId { id: 303 }))
+    assert(cache.len() == 3)
+}
+
+test "material bind group layout validation" {
+    let layout = MaterialBindGroupLayout.new("pbr_material", 2)
+    layout.add_entry(
+        MaterialBindGroupEntry.uniform_buffer(2, 0, STAGE_VERTEX_FRAGMENT, 128, "material_uniform"),
+    )
+    layout.add_entry(
+        MaterialBindGroupEntry.texture_2d(2, 1, STAGE_FRAGMENT, "base_color_texture"),
+    )
+    layout.add_entry(
+        MaterialBindGroupEntry.sampler(2, 2, STAGE_FRAGMENT, "base_color_sampler"),
+    )
+    layout.add_entry(
+        MaterialBindGroupEntry.storage_buffer(2, 3, STAGE_FRAGMENT, 64, true, "extra_data"),
+    )
+
+    assert(layout.entry_count() == 4)
+    assert((try layout.validate()).is_ok())
+    assert(layout.find_binding(1) is .Some(e) && e.kind == .Texture2d && e.label == "base_color_texture")
+    assert(layout.find_binding(99).is_none())
+
+    // Duplicate binding slot fails
+    let dup = layout.clone_layout()
+    dup.add_entry(MaterialBindGroupEntry.sampler(2, 1, STAGE_FRAGMENT, "dup_slot"))
+    let dup_res = try dup.validate()
+    assert(dup_res is .Err(.DuplicateSlot(s)) && s == MaterialBindGroupSlot.new(2, 1))
+
+    // Empty visibility fails
+    let bad_vis = MaterialBindGroupLayout.new("bad_vis", 2)
+    bad_vis.add_entry(MaterialBindGroupEntry.texture_2d(2, 0, STAGE_NONE, "invisible"))
+    let vis_res = try bad_vis.validate()
+    assert(vis_res is .Err(.EmptyVisibility(s)) && s.binding == 0)
+
+    // Mixed group index fails
+    let mixed = MaterialBindGroupLayout.new("mixed", 2)
+    mixed.add_entry(MaterialBindGroupEntry.uniform_buffer(3, 0, STAGE_FRAGMENT, 32, "wrong_group"))
+    let mixed_res = try mixed.validate()
+    assert(mixed_res is .Err(.MixedGroup { expected: 2, found: 3, binding: 0 }))
+}
+
+test "material descriptor shader defs and specialization hook" {
+    let vs_id = vogelleiche_asset.id.AssetId.from_index(vogelleiche_asset.id.AssetIndex.new(1, 0))
+    let fs_id = vogelleiche_asset.id.AssetId.from_index(vogelleiche_asset.id.AssetIndex.new(2, 0))
+    let def_fs_id = vogelleiche_asset.id.AssetId.from_index(vogelleiche_asset.id.AssetIndex.new(3, 0))
+
+    let desc = MaterialDescriptor.new("foliage")
+    desc.vertex_shader = .Some(vogelleiche_asset.handle.Handle.weak_from_id(vs_id))
+    desc.fragment_shader = .Some(vogelleiche_asset.handle.Handle.weak_from_id(fs_id))
+    desc.deferred_fragment_shader = .Some(vogelleiche_asset.handle.Handle.weak_from_id(def_fs_id))
+    desc.alpha_mode = .Mask(0.4)
+    desc.opaque_render_method = .Auto
+    desc.double_sided = true
+    desc.unlit = false
+    desc.depth_bias = 1.0
+    desc.shader_defs.push(.Int("WIND_QUALITY", 2))
+    desc.specialize = .Some(custom_specialize_hook)
+
+    assert(desc.effective_cull_mode() == .None)
+    assert(desc.render_phase_type(.Forward) == .AlphaMask)
+    assert(desc.render_phase_type(.Deferred) == .Deferred)
+
+    let extra: Vec<vogelleiche_shader.ShaderDefVal> = [
+        .Int("WIND_QUALITY", 3),
+        .Bool("VERTEX_COLORS", true),
+    ]
+    let key = MaterialPipelineKey.new(
+        0x10,
+        ErasedMaterialKey.from_bits("FoliageMaterial", 7),
+        desc.alpha_mode,
+        move extra,
+    )
+
+    let specialized = desc.specialize_pipeline(key, DrawFunctionId.new(42), .Deferred)
+    assert(specialized.phase.phase_type == .Deferred)
+    assert(specialized.phase.draw_function == DrawFunctionId.new(42))
+    assert(specialized.fragment_shader == .Some(vogelleiche_asset.handle.Handle.weak_from_id(def_fs_id)))
+    assert(specialized.vertex_shader == .Some(vogelleiche_asset.handle.Handle.weak_from_id(vs_id)))
+    // Hook overrode cull_mode and depth_bias and appended SKINNED_MESH
+    assert(specialized.cull_mode == .Front)
+    assert(specialized.depth_bias == 3.5)
+    assert(has_def(specialized.shader_defs.view_of(), "DOUBLE_SIDED"))
+    assert(has_def(specialized.shader_defs.view_of(), "ALPHA_MASK"))
+    assert(has_def(specialized.shader_defs.view_of(), "DEFERRED_RENDERING"))
+    assert(has_def(specialized.shader_defs.view_of(), "SKINNED_MESH"))
+    assert(has_def(specialized.shader_defs.view_of(), "VERTEX_COLORS"))
+    // Extra def overrode descriptor's WIND_QUALITY=2 with 3
+    assert(find_def(specialized.shader_defs.view_of(), "WIND_QUALITY") == .Some(.Int("WIND_QUALITY", 3)))
+}
+
+test "material registry lifecycle, phase routing, and dirty tracking" {
+    let reg = MaterialRegistry.new()
+    assert(reg.is_empty())
+    assert(reg.default_opaque_method() == .Forward)
+
+    reg.set_draw_function(.Opaque, DrawFunctionId.new(10))
+    reg.set_draw_function(.Transparent, DrawFunctionId.new(20))
+    reg.set_draw_function(.Deferred, DrawFunctionId.new(30))
+
+    let id_opaque = vogelleiche_asset.id.AssetId.from_index(vogelleiche_asset.id.AssetIndex.new(0, 1))
+    let id_glass = vogelleiche_asset.id.AssetId.from_index(vogelleiche_asset.id.AssetIndex.new(1, 1))
+
+    let stone = MaterialDescriptor.new("stone")
+    stone.opaque_render_method = .Auto
+
+    let glass = MaterialDescriptor.new("glass")
+    glass.alpha_mode = .Blend
+    glass.unlit = true
+
+    reg.register(id_opaque, move stone)
+    reg.register(id_glass, move glass)
+
+    assert(reg.len() == 2)
+    assert(reg.contains(id_opaque))
+    assert(reg.is_dirty(id_opaque))
+    assert(reg.is_dirty(id_glass))
+    assert(reg.dirty_count() == 2)
+
+    assert(reg.render_phase_for(id_opaque) == .Some(.Opaque))
+    assert(reg.render_phase_for(id_glass) == .Some(.Transparent))
+
+    let glass_phase = reg.material_render_phase_for(id_glass)
+    assert(glass_phase is .Some(p) && p.draw_function == DrawFunctionId.new(20) && p.sorted && !p.depth_write)
+
+    let glass_defs = reg.shader_defs_for(id_glass, [])
+    assert(glass_defs is .Some(ds) && has_def(ds.view_of(), "UNLIT") && has_def(ds.view_of(), "ALPHA_BLEND"))
+
+    // Drain dirty list for render extraction
+    let extracted = reg.take_dirty()
+    assert(extracted.len() == 2)
+    assert(reg.dirty_count() == 0)
+    assert(!reg.is_dirty(id_opaque))
+
+    // Switching default opaque method to Deferred marks all registered materials dirty
+    reg.set_default_opaque_method(.Deferred)
+    assert(reg.dirty_count() == 2)
+    assert(reg.render_phase_for(id_opaque) == .Some(.Deferred))
+    let deferred_phase = reg.material_render_phase_for(id_opaque)
+    assert(deferred_phase is .Some(p) && p.draw_function == DrawFunctionId.new(30) && p.depth_write)
+
+    // Updating a material marks it dirty; updating an unknown id returns false
+    reg.clear_dirty()
+    let updated_stone = MaterialDescriptor.new("stone_v2")
+    updated_stone.opaque_render_method = .Forward
+    assert(reg.update(id_opaque, move updated_stone))
+    assert(reg.is_dirty(id_opaque))
+    assert(!reg.is_dirty(id_glass))
+    assert(reg.render_phase_for(id_opaque) == .Some(.Opaque))
+
+    let missing_id = vogelleiche_asset.id.AssetId.from_index(vogelleiche_asset.id.AssetIndex.new(99, 0))
+    assert(!reg.update(missing_id, MaterialDescriptor.new("ghost")))
+
+    // Removing a material cleans up both storage and dirty tracking
+    let removed = reg.remove(id_opaque)
+    assert(removed.is_some())
+    assert(!reg.contains(id_opaque))
+    assert(!reg.is_dirty(id_opaque))
+    assert(reg.len() == 1)
+}

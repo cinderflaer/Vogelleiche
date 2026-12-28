@@ -1,0 +1,162 @@
+namespace vogelleiche_material
+
+/// Which render phase a material is scheduled into.
+@derive(Copy, Eq, Hash)
+pub enum RenderPhaseType {
+    Opaque
+    AlphaMask
+    Transmissive
+    Transparent
+    Deferred
+}
+
+/// Returns the default `RenderPhaseType` (`Opaque`).
+pub fn RenderPhaseType.default() -> RenderPhaseType {
+    .Opaque
+}
+
+/// Returns `true` if this phase writes opaque depth (forward opaque, alpha mask, or deferred).
+pub fn RenderPhaseType.writes_depth(phase: RenderPhaseType) -> bool {
+    match phase {
+        .Opaque => true
+        .AlphaMask => true
+        .Deferred => true
+        .Transmissive => false
+        .Transparent => false
+    }
+}
+
+/// Returns `true` if draw items in this phase require back-to-front depth sorting.
+pub fn RenderPhaseType.requires_sorting(phase: RenderPhaseType) -> bool {
+    match phase {
+        .Transparent => true
+        .Transmissive => true
+        .Opaque => false
+        .AlphaMask => false
+        .Deferred => false
+    }
+}
+
+/// Returns `true` if this phase targets the deferred G-buffer pass.
+pub fn RenderPhaseType.is_deferred(phase: RenderPhaseType) -> bool {
+    phase is .Deferred
+}
+
+/// Identifier for a draw function registered in a render phase.
+@derive(Copy, Eq, Ord, Hash)
+pub struct DrawFunctionId {
+    pub id: u32
+}
+
+/// Sentinel invalid `DrawFunctionId`.
+pub const INVALID_DRAW_FUNCTION_ID: DrawFunctionId = DrawFunctionId { id: std.u32.MAX }
+
+/// Creates a `DrawFunctionId` from a raw `u32` index.
+pub fn DrawFunctionId.new(id: u32) -> DrawFunctionId {
+    DrawFunctionId { id }
+}
+
+/// Returns the sentinel invalid `DrawFunctionId`.
+pub fn DrawFunctionId.invalid() -> DrawFunctionId {
+    INVALID_DRAW_FUNCTION_ID
+}
+
+/// Returns `true` if `draw_fn` is not the invalid sentinel.
+pub fn DrawFunctionId.is_valid(draw_fn: DrawFunctionId) -> bool {
+    draw_fn.id != std.u32.MAX
+}
+
+/// Render method used for opaque and alpha-masked materials.
+@derive(Copy, Eq, Hash)
+pub enum OpaqueRendererMethod {
+    Forward
+    Deferred
+    Auto
+}
+
+/// Returns the default `OpaqueRendererMethod` (`Forward`).
+pub fn OpaqueRendererMethod.default() -> OpaqueRendererMethod {
+    .Forward
+}
+
+/// Resolves `Auto` against `fallback`, defaulting to `Forward` if both are `Auto`.
+pub fn OpaqueRendererMethod.resolve(
+    method: OpaqueRendererMethod,
+    fallback: OpaqueRendererMethod,
+) -> OpaqueRendererMethod {
+    match method {
+        .Forward => .Forward
+        .Deferred => .Deferred
+        .Auto => match fallback {
+            .Deferred => .Deferred
+            .Forward => .Forward
+            .Auto => .Forward
+        }
+    }
+}
+
+/// Complete render-phase routing configuration for a material.
+@derive(Copy, Eq, Hash)
+pub struct MaterialRenderPhase {
+    pub phase_type: RenderPhaseType
+    pub draw_function: DrawFunctionId
+    pub opaque_method: OpaqueRendererMethod
+    pub depth_write: bool
+    pub sorted: bool
+}
+
+/// Computes the `RenderPhaseType` for a material given its `alpha_mode`,
+/// `opaque_method`, `default_opaque_method`, and whether it reads the view transmission texture.
+pub fn classify_render_phase(
+    alpha_mode: AlphaMode,
+    opaque_method: OpaqueRendererMethod,
+    default_opaque_method: OpaqueRendererMethod,
+    reads_view_transmission_texture: bool,
+) -> RenderPhaseType {
+    if reads_view_transmission_texture {
+        return .Transmissive
+    }
+    let resolved = opaque_method.resolve(default_opaque_method)
+    match alpha_mode {
+        .Opaque => if resolved is .Deferred { .Deferred } else { .Opaque }
+        .AlphaToCoverage => .Opaque
+        .Mask(_) => if resolved is .Deferred { .Deferred } else { .AlphaMask }
+        .Blend => .Transparent
+        .Premultiplied => .Transparent
+        .Add => .Transparent
+        .Multiply => .Transparent
+    }
+}
+
+/// Constructs a `MaterialRenderPhase` from explicit phase parameters.
+pub fn MaterialRenderPhase.new(
+    phase_type: RenderPhaseType,
+    draw_function: DrawFunctionId,
+    opaque_method: OpaqueRendererMethod,
+) -> MaterialRenderPhase {
+    MaterialRenderPhase {
+        phase_type
+        draw_function
+        opaque_method
+        depth_write: phase_type.writes_depth()
+        sorted: phase_type.requires_sorting()
+    }
+}
+
+/// Computes a `MaterialRenderPhase` directly from material alpha and renderer settings.
+pub fn MaterialRenderPhase.from_material(
+    alpha_mode: AlphaMode,
+    opaque_method: OpaqueRendererMethod,
+    default_opaque_method: OpaqueRendererMethod,
+    reads_view_transmission_texture: bool,
+    draw_function: DrawFunctionId,
+) -> MaterialRenderPhase {
+    let resolved = opaque_method.resolve(default_opaque_method)
+    let phase_type = classify_render_phase(
+        alpha_mode,
+        resolved,
+        default_opaque_method,
+        reads_view_transmission_texture,
+    )
+    MaterialRenderPhase.new(phase_type, draw_function, resolved)
+}
