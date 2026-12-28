@@ -1,0 +1,279 @@
+namespace vogelleiche_gizmos
+
+/// A colored text span for multi-colored stroke text layout.
+pub struct StrokeTextSection {
+    pub text: str
+    pub color: vogelleiche_color.Color
+}
+
+/// Creates a `StrokeTextSection` with `text` and `color`.
+pub fn StrokeTextSection.new(move text: str, color: vogelleiche_color.Color) -> StrokeTextSection {
+    StrokeTextSection { text, color }
+}
+
+/// A rendered polyline stroke with its color and 2D vertices in layout space.
+pub struct RenderedStroke {
+    pub color: vogelleiche_color.Color
+    pub points: Vec<vogelleiche_math.Vec2>
+}
+
+/// Text alignment anchor in normalized box coordinates:
+/// `(-0.5, -0.5)` = bottom-left, `(0.0, 0.0)` = center, `(0.5, 0.5)` = top-right.
+@derive(Copy, Eq)
+pub struct TextAnchor {
+    pub offset: vogelleiche_math.Vec2
+}
+
+/// Center text anchor `(0.0, 0.0)`.
+pub fn TextAnchor.center() -> TextAnchor {
+    TextAnchor { offset: vogelleiche_math.Vec2.new(0.0, 0.0) }
+}
+
+/// Top-left text anchor `(-0.5, 0.5)`.
+pub fn TextAnchor.top_left() -> TextAnchor {
+    TextAnchor { offset: vogelleiche_math.Vec2.new(-0.5, 0.5) }
+}
+
+/// Bottom-left text anchor `(-0.5, -0.5)`.
+pub fn TextAnchor.bottom_left() -> TextAnchor {
+    TextAnchor { offset: vogelleiche_math.Vec2.new(-0.5, -0.5) }
+}
+
+/// Layout metrics and configuration for rendering Simplex Hershey stroke text.
+@derive(Copy, Eq)
+pub struct StrokeTextLayout {
+    pub scale: f32
+    pub line_height: f32
+    pub margin_top: f32
+    pub space_advance: f32
+    pub tab_advance: f32
+}
+
+/// Builds a `StrokeTextLayout` for the requested `font_size` (cap height in world/pixel units).
+pub fn StrokeTextLayout.new(font_size: f32) -> StrokeTextLayout {
+    let scale = font_size / SIMPLEX_CAP_HEIGHT
+    let glyph_height = SIMPLEX_HEIGHT * scale
+    let line_height = SIMPLEX_LINE_HEIGHT * glyph_height
+    let margin_top = line_height - glyph_height
+    let space_advance = SIMPLEX_GLYPHS[0].advance.to_f32() * scale
+    let tab_advance = space_advance * SIMPLEX_TAB_WIDTH_SPACES.to_f32()
+    StrokeTextLayout {
+        scale
+        line_height
+        margin_top
+        space_advance
+        tab_advance
+    }
+}
+
+/// Looks up the `StrokeGlyph` for a Unicode scalar value `code` (printable ASCII `0x20..=0x7E`).
+pub fn lookup_simplex_glyph(code: u32) -> Option<StrokeGlyph> {
+    if code >= 0x20 && code <= 0x7E {
+        let idx = (code - 0x20).to_u64()
+        .Some(SIMPLEX_GLYPHS[idx])
+    } else {
+        .None
+    }
+}
+
+priv fn next_tab_stop(x: f32, tab_advance: f32) -> f32 {
+    if tab_advance <= 0.0 {
+        return x
+    }
+    let stops = vogelleiche_math.floor(x / tab_advance) + 1.0
+    stops * tab_advance
+}
+
+/// Measures the bounding `(width, height)` of `text` under `layout`.
+pub fn StrokeTextLayout.measure(layout: StrokeTextLayout, text: str) -> vogelleiche_math.Vec2 {
+    let max_width: f32 = 0.0
+    let total_height: f32 = layout.line_height
+    let line_width: f32 = 0.0
+
+    for c in text.chars() {
+        if c == 10 {
+            if line_width > max_width {
+                max_width = line_width
+            }
+            line_width = 0.0
+            total_height += layout.line_height
+        } else if c == 9 {
+            line_width = next_tab_stop(line_width, layout.tab_advance)
+        } else {
+            let adv = match lookup_simplex_glyph(c) {
+                .Some(g) => g.advance.to_f32() * layout.scale
+                .None => layout.space_advance
+            }
+            line_width += adv
+        }
+    }
+    if line_width > max_width {
+        max_width = line_width
+    }
+    vogelleiche_math.Vec2.new(max_width, total_height)
+}
+
+/// Measures the bounding `(width, height)` of multi-section text under `layout`.
+pub fn StrokeTextLayout.measure_sections(
+    layout: StrokeTextLayout,
+    sections: [StrokeTextSection],
+) -> vogelleiche_math.Vec2 {
+    let max_width: f32 = 0.0
+    let total_height: f32 = layout.line_height
+    let line_width: f32 = 0.0
+
+    for sec in sections {
+        for c in sec.text.chars() {
+            if c == 10 {
+                if line_width > max_width {
+                    max_width = line_width
+                }
+                line_width = 0.0
+                total_height += layout.line_height
+            } else if c == 9 {
+                line_width = next_tab_stop(line_width, layout.tab_advance)
+            } else {
+                let adv = match lookup_simplex_glyph(c) {
+                    .Some(g) => g.advance.to_f32() * layout.scale
+                    .None => layout.space_advance
+                }
+                line_width += adv
+            }
+        }
+    }
+    if line_width > max_width {
+        max_width = line_width
+    }
+    vogelleiche_math.Vec2.new(max_width, total_height)
+}
+
+/// Renders `sections` into a list of colored 2D polylines in layout space (origin at top-left, +Y up).
+pub fn StrokeTextLayout.render_sections(
+    layout: StrokeTextLayout,
+    sections: [StrokeTextSection],
+) -> Vec<RenderedStroke> {
+    let out: Vec<RenderedStroke> = []
+    let x: f32 = 0.0
+    let y: f32 = -layout.margin_top
+
+    for sec in sections {
+        let color = sec.color
+        for c in sec.text.chars() {
+            if c == 10 {
+                x = 0.0
+                y -= layout.line_height
+            } else if c == 9 {
+                x = next_tab_stop(x, layout.tab_advance)
+            } else if lookup_simplex_glyph(c) is .Some(glyph) {
+                let s_start = glyph.stroke_start.to_u64()
+                let s_end = glyph.stroke_end.to_u64()
+                for si in s_start..s_end {
+                    let sr = SIMPLEX_STROKES[si]
+                    let p_start = sr.start.to_u64()
+                    let p_end = sr.end.to_u64()
+                    if p_end - p_start >= 2 {
+                        let pts: Vec<vogelleiche_math.Vec2> = []
+                        for pi in p_start..p_end {
+                            let pt = SIMPLEX_POSITIONS[pi]
+                            let px = x + layout.scale * pt.x.to_f32()
+                            let py = y - layout.scale * (SIMPLEX_CAP_HEIGHT - pt.y.to_f32())
+                            pts.push(vogelleiche_math.Vec2.new(px, py))
+                        }
+                        out.push(RenderedStroke { color, points: move pts })
+                    }
+                }
+                x += glyph.advance.to_f32() * layout.scale
+            } else {
+                x += layout.space_advance
+            }
+        }
+    }
+    out
+}
+
+/// Draws a 2D vector stroke-font debug label at `isometry` with `font_size`, `anchor`, and `color`.
+pub fn GizmoBuffer.text_2d(
+    mut buf: GizmoBuffer,
+    isometry: vogelleiche_math.Isometry2d,
+    text: str,
+    font_size: f32,
+    anchor: TextAnchor,
+    color: vogelleiche_color.Color,
+) {
+    if !buf.enabled || text.is_empty() {
+        return
+    }
+    let sections: Vec<StrokeTextSection> = [StrokeTextSection.new(text.clone(), color)]
+    buf.text_2d_sections(isometry, sections.view_of(), font_size, anchor)
+}
+
+/// Draws multi-colored 2D vector stroke-font debug text at `isometry`.
+pub fn GizmoBuffer.text_2d_sections(
+    mut buf: GizmoBuffer,
+    isometry: vogelleiche_math.Isometry2d,
+    sections: [StrokeTextSection],
+    font_size: f32,
+    anchor: TextAnchor,
+) {
+    if !buf.enabled || sections.len() == 0 {
+        return
+    }
+    let layout = StrokeTextLayout.new(font_size)
+    let size = layout.measure_sections(sections)
+    let align_offset = vogelleiche_math.Vec2.new(
+        -size.x * (anchor.offset.x + 0.5)
+        size.y * (0.5 - anchor.offset.y)
+    )
+    let strokes = layout.render_sections(sections)
+    for stroke in strokes {
+        let world_pts: Vec<vogelleiche_math.Vec2> = []
+        for p in stroke.points {
+            world_pts.push(isometry.transform_point(p.add(align_offset)))
+        }
+        buf.linestrip_2d(world_pts.view_of(), stroke.color)
+    }
+}
+
+/// Draws a 3D vector stroke-font debug label in the local XY plane of `isometry`.
+pub fn GizmoBuffer.text_3d(
+    mut buf: GizmoBuffer,
+    isometry: vogelleiche_math.Isometry3d,
+    text: str,
+    font_size: f32,
+    anchor: TextAnchor,
+    color: vogelleiche_color.Color,
+) {
+    if !buf.enabled || text.is_empty() {
+        return
+    }
+    let sections: Vec<StrokeTextSection> = [StrokeTextSection.new(text.clone(), color)]
+    buf.text_3d_sections(isometry, sections.view_of(), font_size, anchor)
+}
+
+/// Draws multi-colored 3D vector stroke-font debug text in the local XY plane of `isometry`.
+pub fn GizmoBuffer.text_3d_sections(
+    mut buf: GizmoBuffer,
+    isometry: vogelleiche_math.Isometry3d,
+    sections: [StrokeTextSection],
+    font_size: f32,
+    anchor: TextAnchor,
+) {
+    if !buf.enabled || sections.len() == 0 {
+        return
+    }
+    let layout = StrokeTextLayout.new(font_size)
+    let size = layout.measure_sections(sections)
+    let align_offset = vogelleiche_math.Vec2.new(
+        -size.x * (anchor.offset.x + 0.5)
+        size.y * (0.5 - anchor.offset.y)
+    )
+    let strokes = layout.render_sections(sections)
+    for stroke in strokes {
+        let world_pts: Vec<vogelleiche_math.Vec3> = []
+        for p in stroke.points {
+            let shifted = p.add(align_offset)
+            world_pts.push(isometry.transform_point(shifted.extend(0.0)))
+        }
+        buf.linestrip(world_pts.view_of(), stroke.color)
+    }
+}
