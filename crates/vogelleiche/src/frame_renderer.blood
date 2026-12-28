@@ -498,6 +498,106 @@ pub fn FrameRenderer.draw_mesh_3d(
     r.triangles_drawn += drawn
 }
 
+/// Measures the horizontal pixel width of `text` rendered with the built-in 5x7 bitmap font at `scale`.
+/// For multi-line strings separated by `\n`, returns the width of the widest line.
+pub fn FrameRenderer.measure_text_width(text: str, scale: u32) -> u32 {
+    if text.is_empty() || scale == 0 {
+        return 0
+    }
+    let max_chars: u32 = 0
+    let cur_chars: u32 = 0
+    for i in 0..text.len() {
+        let ch = text.byte(i)
+        if ch == 10 {
+            if cur_chars > max_chars {
+                max_chars = cur_chars
+            }
+            cur_chars = 0
+        } else {
+            cur_chars += 1
+        }
+    }
+    if cur_chars > max_chars {
+        max_chars = cur_chars
+    }
+    if max_chars == 0 {
+        0
+    } else {
+        (max_chars * FONT_5X7_ADVANCE - 1) * scale
+    }
+}
+
+/// Renders crisp scaled 5x7 bitmap text onto the RGBA8 framebuffer at `(x, y)` with
+/// alpha blending and viewport clipping. Supports `\n` line breaks.
+pub fn FrameRenderer.draw_text(
+    mut r: FrameRenderer,
+    x: i32,
+    y: i32,
+    text: str,
+    scale: u32,
+    color: vogelleiche_color.Color,
+) {
+    if text.is_empty() || scale == 0 {
+        return
+    }
+    let rgba = color.to_srgba().to_u8_array()
+    let .Some(buf) = std.mem.replace(mut r.image.data, .None) else {
+        return
+    }
+    let rw = r.width.to_i32()
+    let rh = r.height.to_i32()
+    let stride = r.width.to_u64()
+    let s = scale.to_i32()
+    let adv_x = FONT_5X7_ADVANCE.to_i32() * s
+    let adv_y = FONT_5X7_LINE_HEIGHT.to_i32() * s
+    let cursor_x = x
+    let cursor_y = y
+
+    for i in 0..text.len() {
+        let ch = text.byte(i)
+        if ch == 10 {
+            cursor_x = x
+            cursor_y += adv_y
+            continue
+        }
+        let rows = glyph_bitmap_5x7(ch)
+        for gy in 0..7 {
+            let bits = rows[gy]
+            if bits == 0 {
+                continue
+            }
+            let base_y = cursor_y + gy.to_i32() * s
+            for gx in 0..5 {
+                let shift = (4 - gx).to_u8()
+                if ((bits >> shift) & 1) != 0 {
+                    let base_x = cursor_x + gx.to_i32() * s
+                    let sy: i32 = 0
+                    while sy < s {
+                        let py = base_y + sy
+                        if py >= 0 && py < rh {
+                            let row_base = py.to_u64() * stride
+                            let sx: i32 = 0
+                            while sx < s {
+                                let px = base_x + sx
+                                if px >= 0 && px < rw {
+                                    let off = (row_base + px.to_u64()) * 4
+                                    blend_rgba8_at(mut buf, off, rgba[0], rgba[1], rgba[2], rgba[3])
+                                }
+                                sx += 1
+                            }
+                        }
+                        sy += 1
+                    }
+                }
+            }
+        }
+        cursor_x += adv_x
+    }
+
+    r.image.data = .Some(move buf)
+    r.draw_calls += 1
+}
+
 /// Encodes the current framebuffer to uncompressed 32-bit BGRA BMP bytes via `vogelleiche_image`.
 pub fn FrameRenderer.to_bmp_bytes(r: FrameRenderer) -> Vec<u8> fails { vogelleiche_image.CodecError } {
     vogelleiche_image.encode_bmp(r.image)?
@@ -506,6 +606,117 @@ pub fn FrameRenderer.to_bmp_bytes(r: FrameRenderer) -> Vec<u8> fails { vogelleic
 /// Encodes the current framebuffer to binary PPM (`P6`) bytes via `vogelleiche_image`.
 pub fn FrameRenderer.to_ppm_bytes(r: FrameRenderer) -> Vec<u8> fails { vogelleiche_image.CodecError } {
     vogelleiche_image.encode_ppm(r.image)?
+}
+
+/// Writes the current framebuffer to `path` as an uncompressed 32-bit BGRA BMP file.
+pub fn FrameRenderer.save_bmp(
+    r: FrameRenderer,
+    path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, vogelleiche_image.CodecError } {
+    let bytes = r.to_bmp_bytes()?
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Writes the current framebuffer to `path` as a binary PPM (`P6`) image file.
+pub fn FrameRenderer.save_ppm(
+    r: FrameRenderer,
+    path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, vogelleiche_image.CodecError } {
+    let bytes = r.to_ppm_bytes()?
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn sample_cell_rgb(
+    buf: [u8],
+    w64: u64,
+    h64: u64,
+    col: u64,
+    cols: u64,
+    subrow: u64,
+    subrows: u64,
+) -> (u64, u64, u64) {
+    let x0 = (col * w64) / cols
+    let x1 = ((col + 1) * w64) / cols
+    let xe = if x1 > x0 { x1 } else { x0 + 1 }
+    let y0 = (subrow * h64) / subrows
+    let y1 = ((subrow + 1) * h64) / subrows
+    let ye = if y1 > y0 { y1 } else { y0 + 1 }
+
+    let sum_r: u64 = 0
+    let sum_g: u64 = 0
+    let sum_b: u64 = 0
+    let samples: u64 = 0
+    let py = y0
+    while py < ye && py < h64 {
+        let px = x0
+        while px < xe && px < w64 {
+            let off = (py * w64 + px) * 4
+            sum_r += buf[off].to_u64()
+            sum_g += buf[off + 1].to_u64()
+            sum_b += buf[off + 2].to_u64()
+            samples += 1
+            px += 1
+        }
+        py += 1
+    }
+    if samples == 0 {
+        (0, 0, 0)
+    } else {
+        (sum_r / samples, sum_g / samples, sum_b / samples)
+    }
+}
+
+/// Renders the RGBA8 framebuffer at 2x vertical resolution using Unicode upper-half-block (`▀`)
+/// characters and 24-bit ANSI TrueColor foreground/background escape sequences.
+pub fn FrameRenderer.to_ansi_truecolor(r: FrameRenderer, cols: u32, rows: u32) -> str {
+    if cols == 0 || rows == 0 {
+        return ""
+    }
+    let .Some(buf) = r.image.data else {
+        return ""
+    }
+    let w64 = r.width.to_u64()
+    let h64 = r.height.to_u64()
+    let cols64 = cols.to_u64()
+    let rows64 = rows.to_u64()
+    let subrows = rows64 * 2
+    let out = std.bytes.Bytes.with_capacity(cols64 * rows64 * 40 + rows64 * 6)
+    let view = buf.view_of()
+
+    for row in 0..rows64 {
+        let top_row = row * 2
+        let bot_row = top_row + 1
+        for col in 0..cols64 {
+            let (r1, g1, b1) = sample_cell_rgb(view, w64, h64, col, cols64, top_row, subrows)
+            let (r2, g2, b2) = sample_cell_rgb(view, w64, h64, col, cols64, bot_row, subrows)
+            out.push_byte(27)
+            out.push_str("[38;2;")
+            out.push_u64(r1)
+            out.push_byte(59)
+            out.push_u64(g1)
+            out.push_byte(59)
+            out.push_u64(b1)
+            out.push_byte(109)
+            out.push_byte(27)
+            out.push_str("[48;2;")
+            out.push_u64(r2)
+            out.push_byte(59)
+            out.push_u64(g2)
+            out.push_byte(59)
+            out.push_u64(b2)
+            out.push_byte(109)
+            out.push_str("▀")
+        }
+        out.push_byte(27)
+        out.push_str("[0m")
+        if row + 1 < rows64 {
+            out.push_byte(10)
+        }
+    }
+    match try out.to_str() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
 }
 
 /// Renders a compact luminance-mapped ASCII preview of the framebuffer at `cols x rows`.

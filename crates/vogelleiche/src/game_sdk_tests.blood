@@ -146,3 +146,93 @@ test "game_sdk_facade_step_sprites_meshes_ui_and_state" {
     assert(g.sprites[s_idx].position.x > 22.5)
     assert(r1.format_line().contains("SDK Smoke Game"))
 }
+
+test "frame_renderer_pixel_font_draw_text_scale_and_clipping" {
+    assert(FrameRenderer.measure_text_width("SCORE 200", 1) == 53)
+    assert(FrameRenderer.measure_text_width("SCORE 200", 2) == 106)
+    assert(FrameRenderer.measure_text_width("", 1) == 0)
+    assert(FrameRenderer.measure_text_width("ABC", 0) == 0)
+
+    let r = FrameRenderer.new(64, 32)
+    r.clear(vogelleiche_color.Color.srgb(0.0, 0.0, 0.0))
+    r.draw_text(2, 2, "SCORE 200", 1, vogelleiche_color.Color.srgb(1.0, 1.0, 1.0))
+
+    // 'S' row 0 is 0x0F (01111): col 0 at x=2 is dark, col 1 at x=3 is lit.
+    if r.image.pixel_bytes(2, 2) is .Some(px) {
+        assert(px[0] == 0)
+    } else {
+        assert(false)
+    }
+    if r.image.pixel_bytes(3, 2) is .Some(px) {
+        assert(px[0] == 255 && px[1] == 255 && px[2] == 255)
+    } else {
+        assert(false)
+    }
+
+    // Verify scale=2 writes a 2x2 block for a lit glyph bit ('I' row 0 is 0x0E -> col 1 lit).
+    r.clear(vogelleiche_color.Color.srgb(0.0, 0.0, 0.0))
+    r.draw_text(4, 4, "I", 2, vogelleiche_color.Color.srgb(0.2, 1.0, 0.4))
+    if r.image.pixel_bytes(6, 4) is .Some(px) {
+        assert(px[1] == 255)
+    } else {
+        assert(false)
+    }
+    if r.image.pixel_bytes(7, 5) is .Some(px) {
+        assert(px[1] == 255)
+    } else {
+        assert(false)
+    }
+
+    // Verify clipping at negative and right/bottom boundary coordinates does not trap.
+    r.draw_text(-8, -3, "SCORE 200", 1, vogelleiche_color.Color.srgb(1.0, 0.5, 0.0))
+    r.draw_text(52, 28, "SCORE 200", 1, vogelleiche_color.Color.srgb(0.5, 0.8, 1.0))
+    assert(r.draw_calls >= 3)
+}
+
+test "frame_renderer_ansi_truecolor_half_blocks" {
+    let r = FrameRenderer.new(4, 4)
+    r.fill_rect(0, 0, 4, 2, vogelleiche_color.Color.srgb(1.0, 0.0, 0.0))
+    r.fill_rect(0, 2, 4, 2, vogelleiche_color.Color.srgb(0.0, 0.0, 1.0))
+
+    let ansi_single = r.to_ansi_truecolor(4, 1)
+    assert(ansi_single.contains("[38;2;255;0;0m"))
+    assert(ansi_single.contains("[48;2;0;0;255m"))
+    assert(ansi_single.contains("▀"))
+    assert(ansi_single.contains("[0m"))
+    assert(ansi_single.byte(0) == 27)
+    assert(ansi_single.ends_with("[0m"))
+
+    let ansi_two = r.to_ansi_truecolor(4, 2)
+    assert(ansi_two.contains("\n"))
+    assert(ansi_two.contains("▀"))
+}
+
+test "frame_renderer_save_bmp_and_ppm_memfs" {
+    let r = FrameRenderer.new(8, 4)
+    r.clear(vogelleiche_color.Color.srgb(0.1, 0.2, 0.4))
+    r.fill_rect(1, 1, 6, 2, vogelleiche_color.Color.srgb(0.9, 0.5, 0.2))
+
+    let saved_ok = provide { std.sys.MemFs } {
+        let bmp_res: Option<()> = try r.save_bmp("frame.bmp")
+        let ppm_res: Option<()> = try r.save_ppm("frame.ppm")
+        let bmp_ok = bmp_res.is_some()
+        let ppm_ok = ppm_res.is_some()
+        let bmp_data: Vec<u8> = match try std.sys.Fs.read("frame.bmp") {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+        let ppm_data: Vec<u8> = match try std.sys.Fs.read("frame.ppm") {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+        bmp_ok
+            && ppm_ok
+            && bmp_data.len() == 54 + 8 * 4 * 4
+            && bmp_data[0] == 'B'
+            && bmp_data[1] == 'M'
+            && ppm_data.len() > 8 * 4 * 3
+            && ppm_data[0] == 'P'
+            && ppm_data[1] == '6'
+    }
+    assert(saved_ok)
+}
