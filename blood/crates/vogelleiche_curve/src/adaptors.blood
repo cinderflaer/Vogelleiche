@@ -1,0 +1,201 @@
+namespace vogelleiche_curve
+
+/// A curve returning a constant value over its domain.
+@derive(Copy, Eq)
+pub struct ConstantCurve<T> {
+    pub domain: Interval
+    pub value: T
+}
+
+/// Creates a new `ConstantCurve` over `domain` always yielding `value`.
+pub fn ConstantCurve.new<T: CurveValue>(domain: Interval, value: T) -> ConstantCurve<T> {
+    ConstantCurve { domain: domain, value: CurveValue.copy_owned(value) }
+}
+
+impl<T: CurveValue> Curve<T> for ConstantCurve<T> {
+    fn domain(c: ConstantCurve<T>) -> Interval {
+        c.domain
+    }
+
+    fn sample_unchecked(c: ConstantCurve<T>, _t: f32) -> T {
+        CurveValue.copy_owned(c.value)
+    }
+}
+
+/// A curve defined by a pure function `fn(f32) -> T` over a domain.
+@derive(Copy)
+pub struct FunctionCurve<T> {
+    pub domain: Interval
+    pub f: fn(f32) -> T
+}
+
+/// Creates a new `FunctionCurve` over `domain` driven by `function`.
+pub fn FunctionCurve.new<T>(domain: Interval, function: fn(f32) -> T) -> FunctionCurve<T> {
+    FunctionCurve { domain: domain, f: function }
+}
+
+impl<T> Curve<T> for FunctionCurve<T> {
+    fn domain(c: FunctionCurve<T>) -> Interval {
+        c.domain
+    }
+
+    fn sample_unchecked(c: FunctionCurve<T>, t: f32) -> T {
+        let f = c.f
+        f(t)
+    }
+}
+
+/// A curve reversing the direction of a bounded base curve.
+@derive(Copy)
+pub struct ReverseCurve<C> {
+    pub curve: C
+}
+
+/// Creates a `ReverseCurve` from a bounded curve `curve`.
+pub fn ReverseCurve.new<C>(move curve: C) -> ReverseCurve<C> {
+    ReverseCurve { curve: curve }
+}
+
+impl<T, C: Curve<T>> Curve<T> for ReverseCurve<C> {
+    fn domain(c: ReverseCurve<C>) -> Interval {
+        c.curve.domain()
+    }
+
+    fn sample_unchecked(c: ReverseCurve<C>, t: f32) -> T {
+        let d = c.curve.domain()
+        c.curve.sample_unchecked(d.end - (t - d.start))
+    }
+}
+
+/// A curve that plays `curve` forward and then backward over double its domain length.
+@derive(Copy)
+pub struct PingPongCurve<C> {
+    pub curve: C
+}
+
+/// Creates a `PingPongCurve` from a bounded curve `curve`.
+pub fn PingPongCurve.new<C>(move curve: C) -> PingPongCurve<C> {
+    PingPongCurve { curve: curve }
+}
+
+impl<T, C: Curve<T>> Curve<T> for PingPongCurve<C> {
+    fn domain(c: PingPongCurve<C>) -> Interval {
+        let d = c.curve.domain()
+        Interval { start: d.start, end: d.end + d.length() }
+    }
+
+    fn sample_unchecked(c: PingPongCurve<C>, t: f32) -> T {
+        let d = c.curve.domain()
+        let final_t = if t > d.end { d.end * 2.0 - t } else { t }
+        c.curve.sample_unchecked(final_t)
+    }
+}
+
+/// A curve that chains `first` followed immediately by `second`.
+@derive(Copy)
+pub struct ChainCurve<C, D> {
+    pub first: C
+    pub second: D
+}
+
+/// Creates a `ChainCurve` concatenating `first` and `second`.
+pub fn ChainCurve.new<C, D>(move first: C, move second: D) -> ChainCurve<C, D> {
+    ChainCurve { first: first, second: second }
+}
+
+impl<T, C: Curve<T>, D: Curve<T>> Curve<T> for ChainCurve<C, D> {
+    fn domain(c: ChainCurve<C, D>) -> Interval {
+        let d1 = c.first.domain()
+        let d2 = c.second.domain()
+        Interval { start: d1.start, end: d1.end + d2.length() }
+    }
+
+    fn sample_unchecked(c: ChainCurve<C, D>, t: f32) -> T {
+        let d1 = c.first.domain()
+        if t > d1.end {
+            let d2 = c.second.domain()
+            c.second.sample_unchecked(t - d1.end + d2.start)
+        } else {
+            c.first.sample_unchecked(t)
+        }
+    }
+}
+
+/// A curve whose input parameter is transformed by `f` before sampling `base`.
+@derive(Copy)
+pub struct ReparametrizedCurve<C> {
+    pub domain: Interval
+    pub base: C
+    pub f: fn(f32) -> f32
+}
+
+/// Creates a `ReparametrizedCurve` over `domain` mapping input times via `f`.
+pub fn ReparametrizedCurve.new<C>(domain: Interval, move base: C, f: fn(f32) -> f32) -> ReparametrizedCurve<C> {
+    ReparametrizedCurve { domain: domain, base: base, f: f }
+}
+
+impl<T, C: Curve<T>> Curve<T> for ReparametrizedCurve<C> {
+    fn domain(c: ReparametrizedCurve<C>) -> Interval {
+        c.domain
+    }
+
+    fn sample_unchecked(c: ReparametrizedCurve<C>, t: f32) -> T {
+        let f = c.f
+        c.base.sample_unchecked(f(t))
+    }
+}
+
+/// A curve linearly reparametrized onto `new_domain`.
+@derive(Copy)
+pub struct LinearReparamCurve<C> {
+    pub base: C
+    pub new_domain: Interval
+}
+
+/// Creates a `LinearReparamCurve` mapping `new_domain` linearly onto `base.domain()`.
+pub fn LinearReparamCurve.new<T, C: Curve<T>>(new_domain: Interval, move base: C) -> Result<LinearReparamCurve<C>, LinearMapError> {
+    if !new_domain.is_bounded() {
+        return .Err(.SourceUnbounded)
+    }
+    if !base.domain().is_bounded() {
+        return .Err(.TargetUnbounded)
+    }
+    .Ok(LinearReparamCurve { base: base, new_domain: new_domain })
+}
+
+impl<T, C: Curve<T>> Curve<T> for LinearReparamCurve<C> {
+    fn domain(c: LinearReparamCurve<C>) -> Interval {
+        c.new_domain
+    }
+
+    fn sample_unchecked(c: LinearReparamCurve<C>, t: f32) -> T {
+        let dst = c.base.domain()
+        let scale = dst.length() / c.new_domain.length()
+        let mapped = (t - c.new_domain.start) * scale + dst.start
+        c.base.sample_unchecked(mapped)
+    }
+}
+
+/// A curve whose output values are transformed by `f: fn(move S) -> T`.
+@derive(Copy)
+pub struct MapCurve<S, T, C> {
+    pub preimage: C
+    pub f: fn(move S) -> T
+}
+
+/// Creates a `MapCurve` applying `f` to every sample of `preimage`.
+pub fn MapCurve.new<S, T, C>(move preimage: C, f: fn(move S) -> T) -> MapCurve<S, T, C> {
+    MapCurve { preimage: preimage, f: f }
+}
+
+impl<S, T, C: Curve<S>> Curve<T> for MapCurve<S, T, C> {
+    fn domain(c: MapCurve<S, T, C>) -> Interval {
+        c.preimage.domain()
+    }
+
+    fn sample_unchecked(c: MapCurve<S, T, C>, t: f32) -> T {
+        let f = c.f
+        let v = c.preimage.sample_unchecked(t)
+        f(move v)
+    }
+}

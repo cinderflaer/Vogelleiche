@@ -1,0 +1,191 @@
+namespace vogelleiche_curve
+
+/// Relationship of a parameter `t` to a discrete family of samples.
+@derive(Copy, Eq)
+pub enum InterpolationDatum<T> {
+    Exact { value: T }
+    LeftTail { value: T }
+    RightTail { value: T }
+    Between { lower: T, upper: T, t: f32 }
+}
+
+/// Error returned when constructing an `EvenCore` or `SampleAutoCurve`.
+@derive(Copy, Eq)
+pub enum EvenCoreError {
+    NotEnoughSamples { samples: u64 }
+    UnboundedDomain
+}
+
+/// Error returned when constructing an `UnevenCore` or `UnevenSampleAutoCurve`.
+@derive(Copy, Eq)
+pub enum UnevenCoreError {
+    NotEnoughSamples { samples: u64 }
+}
+
+/// Computes the interpolation datum for `samples` evenly-spaced points across `domain` at time `t`.
+pub fn even_interp(domain: Interval, samples: u64, t: f32) -> InterpolationDatum<u64> {
+    let subdivs = samples - 1
+    let step = domain.length() / subdivs.to_f32()
+    let t_shifted = t - domain.start
+    let steps_taken = t_shifted / step
+
+    if steps_taken <= 0.0 {
+        .LeftTail { value: 0 }
+    } else if steps_taken >= subdivs.to_f32() {
+        .RightTail { value: samples - 1 }
+    } else {
+        let floor_val = vogelleiche_math.floor(steps_taken)
+        let lower = floor_val.to_u64()
+        let frac = steps_taken - floor_val
+        if frac == 0.0 {
+            .Exact { value: lower }
+        } else {
+            .Between { lower: lower, upper: lower + 1, t: frac }
+        }
+    }
+}
+
+/// Evenly-spaced sample curve using `StableInterpolate` between neighbors.
+pub struct SampleAutoCurve<T> {
+    pub domain: Interval
+    pub samples: Vec<T>
+}
+
+/// Creates a `SampleAutoCurve` over a bounded `domain` with at least 2 samples.
+pub fn SampleAutoCurve.new<T>(domain: Interval, move samples: Vec<T>) -> Result<SampleAutoCurve<T>, EvenCoreError> {
+    if samples.len() < 2 {
+        return .Err(.NotEnoughSamples { samples: samples.len() })
+    }
+    if !domain.is_bounded() {
+        return .Err(.UnboundedDomain)
+    }
+    .Ok(SampleAutoCurve { domain: domain, samples: samples })
+}
+
+impl<T: vogelleiche_math.StableInterpolate + CurveValue> Curve<T> for SampleAutoCurve<T> {
+    fn domain(c: SampleAutoCurve<T>) -> Interval {
+        c.domain
+    }
+
+    fn sample_unchecked(c: SampleAutoCurve<T>, t: f32) -> T {
+        match even_interp(c.domain, c.samples.len(), t) {
+            .Exact { value } => CurveValue.copy_owned(c.samples[value])
+            .LeftTail { value } => CurveValue.copy_owned(c.samples[value])
+            .RightTail { value } => CurveValue.copy_owned(c.samples[value])
+            .Between { lower, upper, t: s } => {
+                vogelleiche_math.StableInterpolate.interpolate_stable(
+                    CurveValue.copy_owned(c.samples[lower])
+                    CurveValue.copy_owned(c.samples[upper])
+                    s
+                )
+            }
+        }
+    }
+}
+
+/// A timed sample entry `(time, value)`.
+@derive(Copy)
+pub struct TimedSample<T> {
+    pub time: f32
+    pub value: T
+}
+
+/// Unevenly-spaced sample curve using `StableInterpolate` between sorted timed samples.
+pub struct UnevenSampleAutoCurve<T> {
+    pub times: Vec<f32>
+    pub samples: Vec<T>
+}
+
+/// Creates an `UnevenSampleAutoCurve` from `(time, value)` pairs, filtering non-finite times,
+/// sorting by ascending time, and deduplicating equal timestamps (keeping the last).
+pub fn UnevenSampleAutoCurve.new<T: Clone>(move timed_samples: Vec<TimedSample<T>>) -> Result<UnevenSampleAutoCurve<T>, UnevenCoreError> {
+    let finite: Vec<TimedSample<T>> = []
+    for i in 0..timed_samples.len() {
+        if std.f32.is_finite(timed_samples[i].time) {
+            finite.push(TimedSample {
+                time: timed_samples[i].time
+                value: timed_samples[i].value.clone()
+            })
+        }
+    }
+    // Insertion sort by ascending time (stable).
+    let n = finite.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && finite[j - 1].time > finite[j].time {
+            let tmp_t = finite[j - 1].time
+            let tmp_v = finite[j - 1].value.clone()
+            finite[j - 1] = TimedSample { time: finite[j].time, value: finite[j].value.clone() }
+            finite[j] = TimedSample { time: tmp_t, value: tmp_v }
+            j -= 1
+        }
+        i += 1
+    }
+    let times: Vec<f32> = []
+    let samples: Vec<T> = []
+    for k in 0..n {
+        if times.len() > 0 && times[times.len() - 1] == finite[k].time {
+            let last = times.len() - 1
+            samples[last] = finite[k].value.clone()
+        } else {
+            times.push(finite[k].time)
+            samples.push(finite[k].value.clone())
+        }
+    }
+    if times.len() < 2 {
+        return .Err(.NotEnoughSamples { samples: times.len() })
+    }
+    .Ok(UnevenSampleAutoCurve { times: times, samples: samples })
+}
+
+/// Binary-searches sorted `times` for `t` and returns an `InterpolationDatum<u64>`.
+pub fn uneven_interp(times: [f32], t: f32) -> InterpolationDatum<u64> {
+    let n = times.len()
+    if t <= times[0] {
+        return .LeftTail { value: 0 }
+    }
+    if t >= times[n - 1] {
+        return .RightTail { value: n - 1 }
+    }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if times[mid] <= t {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let t0 = times[lo]
+    let t1 = times[hi]
+    if t == t0 {
+        .Exact { value: lo }
+    } else if t == t1 {
+        .Exact { value: hi }
+    } else {
+        .Between { lower: lo, upper: hi, t: (t - t0) / (t1 - t0) }
+    }
+}
+
+impl<T: vogelleiche_math.StableInterpolate + CurveValue> Curve<T> for UnevenSampleAutoCurve<T> {
+    fn domain(c: UnevenSampleAutoCurve<T>) -> Interval {
+        Interval { start: c.times[0], end: c.times[c.times.len() - 1] }
+    }
+
+    fn sample_unchecked(c: UnevenSampleAutoCurve<T>, t: f32) -> T {
+        match uneven_interp(c.times.view_of(), t) {
+            .Exact { value } => CurveValue.copy_owned(c.samples[value])
+            .LeftTail { value } => CurveValue.copy_owned(c.samples[value])
+            .RightTail { value } => CurveValue.copy_owned(c.samples[value])
+            .Between { lower, upper, t: s } => {
+                vogelleiche_math.StableInterpolate.interpolate_stable(
+                    CurveValue.copy_owned(c.samples[lower])
+                    CurveValue.copy_owned(c.samples[upper])
+                    s
+                )
+            }
+        }
+    }
+}
