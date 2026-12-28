@@ -1,0 +1,146 @@
+namespace vogelleiche_remote
+
+/// Name of the schedule that processes Vogelleiche Remote Protocol requests.
+pub const REMOTE_LAST_SCHEDULE: str = "RemoteLast"
+
+/// Name of the system set that processes incoming and watching VRP requests.
+pub const REMOTE_PROCESS_REQUESTS_SET: str = "RemoteSystems.ProcessRequests"
+
+/// Name of the system set that cleans up closed watch subscriptions.
+pub const REMOTE_CLEANUP_SET: str = "RemoteSystems.Cleanup"
+
+/// Resource marker name registered on `App` when `RemotePlugin` is installed.
+pub const REMOTE_PLUGIN_RESOURCE_NAME: str = "vogelleiche_remote.RemotePlugin"
+
+/// System sets within the `RemoteLast` schedule.
+@derive(Eq, Hash, Copy)
+pub enum RemoteSystems {
+    ProcessRequests
+    Cleanup
+}
+
+/// Returns the `ScheduleLabel` for `RemoteLast`.
+pub fn remote_last_schedule() -> vogelleiche_ecs.schedule.ScheduleLabel {
+    vogelleiche_ecs.schedule.ScheduleLabel.new(REMOTE_LAST_SCHEDULE)
+}
+
+/// Returns the `SystemSet` corresponding to `set`.
+pub fn remote_system_set(set: RemoteSystems) -> vogelleiche_ecs.schedule.SystemSet {
+    match set {
+        .ProcessRequests => vogelleiche_ecs.schedule.SystemSet.new(REMOTE_PROCESS_REQUESTS_SET)
+        .Cleanup => vogelleiche_ecs.schedule.SystemSet.new(REMOTE_CLEANUP_SET)
+    }
+}
+
+priv fn remote_process_noop(mut _world: vogelleiche_ecs.world.World) {}
+
+priv fn remote_cleanup_noop(mut _world: vogelleiche_ecs.world.World) {}
+
+priv fn install_remote_plugin(mut app: vogelleiche_app.App) {
+    let label = remote_last_schedule()
+    app.init_schedule(label)
+    let _ = app.add_system(label, "vogelleiche_remote.process_requests", remote_process_noop)
+    let _ = app.add_system(label, "vogelleiche_remote.cleanup_watchers", remote_cleanup_noop)
+    app.add_system_to_set(
+        label,
+        "vogelleiche_remote.process_requests",
+        remote_system_set(.ProcessRequests),
+    )
+    app.add_system_to_set(
+        label,
+        "vogelleiche_remote.cleanup_watchers",
+        remote_system_set(.Cleanup),
+    )
+    app.configure_sets(
+        label,
+        remote_system_set(.ProcessRequests),
+        remote_system_set(.Cleanup),
+    )
+    let desc = vogelleiche_ecs.component.ComponentDescriptor.new_resource(
+        REMOTE_PLUGIN_RESOURCE_NAME,
+        0,
+        1,
+    )
+    let res_id = app.register_resource(move desc)
+    let empty: Vec<u8> = []
+    let inserted = try app.insert_resource(res_id, empty)
+    assert(inserted.is_ok())
+}
+
+/// Plugin configuring the Vogelleiche Remote Protocol (VRP) methods, optional HTTP
+/// transport config, and `RemoteLast` schedule wiring on a `vogelleiche_app.App`.
+pub struct RemotePlugin {
+    pub methods: RemoteMethods
+    pub http_config: Option<RemoteHttpConfig>
+}
+
+/// Creates a `RemotePlugin` with all built-in VRP methods registered and no HTTP transport.
+pub fn RemotePlugin.default() -> RemotePlugin {
+    RemotePlugin {
+        methods: RemoteMethods.with_builtins(),
+        http_config: .None,
+    }
+}
+
+impl std.Default for RemotePlugin {
+    fn default() -> RemotePlugin {
+        RemotePlugin.default()
+    }
+}
+
+/// Creates a `RemotePlugin` with no methods registered.
+pub fn RemotePlugin.empty() -> RemotePlugin {
+    RemotePlugin {
+        methods: RemoteMethods.new(),
+        http_config: .None,
+    }
+}
+
+/// Adds or replaces a custom VRP method (e.g. `"vogelleiche/custom_ping"`).
+pub fn RemotePlugin.with_method(
+    move plugin: RemotePlugin,
+    name: str,
+    summary: str,
+    handler: fn(Option<std.json.Value>, mut RemoteWorldBridge) -> VrpResult,
+) -> RemotePlugin {
+    let next = plugin
+    next.methods.insert(name, .Once, summary, handler)
+    next
+}
+
+/// Adds or replaces a custom streaming watch method.
+pub fn RemotePlugin.with_watching_method(
+    move plugin: RemotePlugin,
+    name: str,
+    summary: str,
+    handler: fn(Option<std.json.Value>, mut RemoteWorldBridge) -> VrpResult,
+) -> RemotePlugin {
+    let next = plugin
+    next.methods.insert(name, .Stream, summary, handler)
+    next
+}
+
+/// Attaches a `RemoteHttpConfig` to the plugin.
+pub fn RemotePlugin.with_http(
+    move plugin: RemotePlugin,
+    move config: RemoteHttpConfig,
+) -> RemotePlugin {
+    let next = plugin
+    next.http_config = .Some(move config)
+    next
+}
+
+/// Returns a `vogelleiche_app.PluginEntry` that installs the `RemoteLast` schedule and
+/// system sets into an `App`.
+pub fn RemotePlugin.plugin_entry() -> vogelleiche_app.PluginEntry {
+    vogelleiche_app.PluginEntry.new("vogelleiche_remote.RemotePlugin", install_remote_plugin)
+}
+
+/// Builds `plugin` into `app`, registering the `RemoteLast` schedule and plugin entry.
+pub fn RemotePlugin.build(
+    plugin: RemotePlugin,
+    mut app: vogelleiche_app.App,
+) fails { vogelleiche_app.PluginError } {
+    app.add_plugin(RemotePlugin.plugin_entry())?
+    let _ = plugin.methods.len()
+}

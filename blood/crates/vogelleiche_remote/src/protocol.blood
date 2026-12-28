@@ -1,0 +1,534 @@
+namespace vogelleiche_remote
+
+// Standard JSON-RPC 2.0 error codes (-32768 to -32000).
+
+/// Invalid JSON was received by the server.
+pub const PARSE_ERROR: i64 = -32700
+
+/// The JSON sent is not a valid JSON-RPC 2.0 Request object.
+pub const INVALID_REQUEST: i64 = -32600
+
+/// The method does not exist or is not available.
+pub const METHOD_NOT_FOUND: i64 = -32601
+
+/// Invalid method parameter(s).
+pub const INVALID_PARAMS: i64 = -32602
+
+/// Internal JSON-RPC error.
+pub const INTERNAL_ERROR: i64 = -32603
+
+// Vogelleiche Remote Protocol (VRP) application error codes.
+
+/// Entity was not found in the world.
+pub const ENTITY_NOT_FOUND: i64 = -23401
+
+/// Could not reflect, decode, or locate component type.
+pub const COMPONENT_ERROR: i64 = -23402
+
+/// Requested component was not present on the entity.
+pub const COMPONENT_NOT_PRESENT: i64 = -23403
+
+/// Attempted to reparent an entity to itself.
+pub const SELF_REPARENT: i64 = -23404
+
+/// Component metadata map does not contain the requested type name.
+pub const COMPONENT_NAME_NOT_IN_METADATA: i64 = -23405
+
+/// Could not reflect, decode, or locate resource type.
+pub const RESOURCE_ERROR: i64 = -23501
+
+/// Requested resource was not present in the world.
+pub const RESOURCE_NOT_PRESENT: i64 = -23502
+
+/// A JSON-RPC 2.0 / VRP error object.
+@derive(Eq)
+pub struct VrpError {
+    pub code: i64
+    pub message: str
+    pub data: Option<std.json.Value>
+}
+
+pub fn VrpError.new(code: i64, message: str) -> VrpError {
+    VrpError { code, message: message.clone(), data: .None }
+}
+
+pub fn VrpError.with_data(code: i64, message: str, move data: std.json.Value) -> VrpError {
+    VrpError { code, message: message.clone(), data: .Some(move data) }
+}
+
+pub fn VrpError.parse_error(message: str) -> VrpError {
+    VrpError.new(PARSE_ERROR, message)
+}
+
+pub fn VrpError.invalid_request(message: str) -> VrpError {
+    VrpError.new(INVALID_REQUEST, message)
+}
+
+pub fn VrpError.method_not_found(method: str) -> VrpError {
+    VrpError.new(METHOD_NOT_FOUND, "Method `$method` not found")
+}
+
+pub fn VrpError.invalid_params(message: str) -> VrpError {
+    VrpError.new(INVALID_PARAMS, message)
+}
+
+pub fn VrpError.internal(message: str) -> VrpError {
+    VrpError.new(INTERNAL_ERROR, message)
+}
+
+pub fn VrpError.entity_not_found(entity: vogelleiche_ecs.entity.Entity) -> VrpError {
+    VrpError.new(ENTITY_NOT_FOUND, "Entity ${format_entity_id(entity)} not found")
+}
+
+pub fn VrpError.component_error(message: str) -> VrpError {
+    VrpError.new(COMPONENT_ERROR, message)
+}
+
+pub fn VrpError.component_not_present(
+    component: str,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> VrpError {
+    VrpError.new(
+        COMPONENT_NOT_PRESENT,
+        "Component `$component` not present on Entity ${format_entity_id(entity)}",
+    )
+}
+
+pub fn VrpError.self_reparent(entity: vogelleiche_ecs.entity.Entity) -> VrpError {
+    VrpError.new(
+        SELF_REPARENT,
+        "Cannot reparent Entity ${format_entity_id(entity)} to itself",
+    )
+}
+
+pub fn VrpError.resource_error(message: str) -> VrpError {
+    VrpError.new(RESOURCE_ERROR, message)
+}
+
+pub fn VrpError.resource_not_present(resource: str) -> VrpError {
+    VrpError.new(RESOURCE_NOT_PRESENT, "Resource `$resource` not present in the world")
+}
+
+impl std.Show for VrpError {
+    fn show(err: VrpError, mut s: str) {
+        s.push("VrpError(${err.code}): ${err.message}")
+    }
+}
+
+/// Writes a `VrpError` as a JSON object into `w`.
+pub fn write_vrp_error(mut w: std.json.Writer, err: VrpError) {
+    w.begin_object()
+    w.field_i64("code", err.code)
+    w.field_str("message", err.message)
+    if err.data is .Some(d) {
+        w.key("data")
+        write_json_value(mut w, d)
+    }
+    w.end_object()
+}
+
+/// Encodes a `VrpError` to a compact JSON string.
+pub fn VrpError.to_json(err: VrpError) -> str {
+    let w = std.json.Writer.new()
+    write_vrp_error(mut w, err)
+    w.finish()
+}
+
+/// Converts a `VrpError` to a `std.json.Value`.
+pub fn VrpError.to_json_value(err: VrpError) -> std.json.Value {
+    parse_json_unchecked(err.to_json())
+}
+
+/// Decodes a `VrpError` from a `std.json.Value`.
+pub fn VrpError.from_value(val: std.json.Value) -> VrpError fails { VrpError } {
+    if !val.is_object() {
+        fail VrpError.invalid_request("Error payload must be a JSON object")
+    }
+    let code = match val.get_view("code") {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n
+            .None => fail VrpError.invalid_request("Error `code` must be an integer")
+        }
+        .None => fail VrpError.invalid_request("Missing error `code` field")
+    }
+    let message = match val.get_view("message") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s
+            .None => fail VrpError.invalid_request("Error `message` must be a string")
+        }
+        .None => fail VrpError.invalid_request("Missing error `message` field")
+    }
+    let data: Option<std.json.Value> = match val.get_view("data") {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    VrpError { code, message, data }
+}
+
+/// Result returned by a VRP method handler.
+pub enum VrpResult {
+    Ok { value: std.json.Value }
+    Err { error: VrpError }
+}
+
+pub fn VrpResult.ok(move value: std.json.Value) -> VrpResult {
+    .Ok { value: move value }
+}
+
+pub fn VrpResult.ok_null() -> VrpResult {
+    .Ok { value: .Null }
+}
+
+pub fn VrpResult.err(move error: VrpError) -> VrpResult {
+    .Err { error: move error }
+}
+
+pub fn VrpResult.is_ok(r: VrpResult) -> bool {
+    r is .Ok { .. }
+}
+
+pub fn VrpResult.is_err(r: VrpResult) -> bool {
+    r is .Err { .. }
+}
+
+/// Payload carried by a `VrpResponse` (either `result` or `error`).
+pub enum VrpPayload {
+    Result { value: std.json.Value }
+    Error { error: VrpError }
+}
+
+/// A single JSON-RPC 2.0 request in the Vogelleiche Remote Protocol.
+pub struct VrpRequest {
+    pub method: str
+    pub id: Option<std.json.Value>
+    pub params: Option<std.json.Value>
+}
+
+pub fn VrpRequest.new(
+    method: str,
+    move id: Option<std.json.Value>,
+    move params: Option<std.json.Value>,
+) -> VrpRequest {
+    VrpRequest {
+        method: method.clone(),
+        id: move id,
+        params: move params,
+    }
+}
+
+/// Serializes a `VrpRequest` into a JSON-RPC 2.0 string.
+pub fn VrpRequest.to_json(req: VrpRequest) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_str("method", req.method)
+    if req.id is .Some(id_val) {
+        w.key("id")
+        write_json_value(mut w, id_val)
+    }
+    if req.params is .Some(p_val) {
+        w.key("params")
+        write_json_value(mut w, p_val)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Parses a `VrpRequest` from a `std.json.Value`.
+pub fn VrpRequest.from_value(val: std.json.Value) -> VrpRequest fails { VrpError } {
+    if !val.is_object() {
+        fail VrpError.invalid_request("JSON-RPC request must be an object")
+    }
+    match val.get_view("jsonrpc") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                if s != "2.0" {
+                    fail VrpError.invalid_request("Unsupported jsonrpc version `$s`; expected `2.0`")
+                }
+            }
+            .None => fail VrpError.invalid_request("Field `jsonrpc` must be a string")
+        }
+        .None => fail VrpError.invalid_request("Missing required field `jsonrpc`")
+    }
+
+    let method = match val.get_view("method") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s
+            .None => fail VrpError.invalid_request("Field `method` must be a string")
+        }
+        .None => fail VrpError.invalid_request("Missing required field `method`")
+    }
+
+    let id: Option<std.json.Value> = match val.get_view("id") {
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                .Some(v.to_owned())
+            }
+        }
+        .None => .None
+    }
+
+    let params: Option<std.json.Value> = match val.get_view("params") {
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                .Some(v.to_owned())
+            }
+        }
+        .None => .None
+    }
+
+    VrpRequest { method, id, params }
+}
+
+/// Parses a `VrpRequest` from a raw JSON string.
+pub fn VrpRequest.parse(text: str) -> VrpRequest fails { VrpError } {
+    let val = match try std.json.Value.parse(text) {
+        .Ok(v) => v
+        .Err(e) => fail VrpError.parse_error("Invalid JSON: ${e.format()}")
+    }
+    VrpRequest.from_value(val)?
+}
+
+/// A single JSON-RPC 2.0 response in the Vogelleiche Remote Protocol.
+pub struct VrpResponse {
+    pub id: Option<std.json.Value>
+    pub payload: VrpPayload
+}
+
+pub fn VrpResponse.ok(move id: Option<std.json.Value>, move value: std.json.Value) -> VrpResponse {
+    VrpResponse {
+        id: move id,
+        payload: .Result { value: move value },
+    }
+}
+
+pub fn VrpResponse.err(move id: Option<std.json.Value>, move error: VrpError) -> VrpResponse {
+    VrpResponse {
+        id: move id,
+        payload: .Error { error: move error },
+    }
+}
+
+pub fn VrpResponse.from_result(move id: Option<std.json.Value>, move res: VrpResult) -> VrpResponse {
+    match res {
+        .Ok { value } => VrpResponse.ok(move id, move value)
+        .Err { error } => VrpResponse.err(move id, move error)
+    }
+}
+
+pub fn VrpResponse.is_ok(resp: VrpResponse) -> bool {
+    resp.payload is .Result { .. }
+}
+
+pub fn VrpResponse.is_err(resp: VrpResponse) -> bool {
+    resp.payload is .Error { .. }
+}
+
+/// Writes a `VrpResponse` as a JSON-RPC 2.0 object into `w`.
+pub fn write_vrp_response(mut w: std.json.Writer, resp: VrpResponse) {
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    match resp.id {
+        .Some(id_val) => {
+            w.key("id")
+            write_json_value(mut w, id_val)
+        }
+        .None => w.field_null("id")
+    }
+    match resp.payload {
+        .Result { value } => {
+            w.key("result")
+            write_json_value(mut w, value)
+        }
+        .Error { error } => {
+            w.key("error")
+            write_vrp_error(mut w, error)
+        }
+    }
+    w.end_object()
+}
+
+/// Serializes a `VrpResponse` to a compact JSON string.
+pub fn VrpResponse.to_json(resp: VrpResponse) -> str {
+    let w = std.json.Writer.new()
+    write_vrp_response(mut w, resp)
+    w.finish()
+}
+
+/// Parses a `VrpResponse` from a raw JSON string.
+pub fn VrpResponse.parse(text: str) -> VrpResponse fails { VrpError } {
+    let val = match try std.json.Value.parse(text) {
+        .Ok(v) => v
+        .Err(e) => fail VrpError.parse_error("Invalid JSON: ${e.format()}")
+    }
+    if !val.is_object() {
+        fail VrpError.invalid_request("JSON-RPC response must be an object")
+    }
+    match val.get_view("jsonrpc") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                if s != "2.0" {
+                    fail VrpError.invalid_request("Unsupported jsonrpc version `$s`")
+                }
+            }
+            .None => fail VrpError.invalid_request("Field `jsonrpc` must be a string")
+        }
+        .None => fail VrpError.invalid_request("Missing required field `jsonrpc`")
+    }
+
+    let id: Option<std.json.Value> = match val.get_view("id") {
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                .Some(v.to_owned())
+            }
+        }
+        .None => .None
+    }
+
+    let has_result = val.get_view("result").is_some()
+    let has_error = val.get_view("error").is_some()
+    if has_result && has_error {
+        fail VrpError.invalid_request("Response cannot contain both `result` and `error`")
+    }
+    if val.get_view("result") is .Some(r) {
+        return VrpResponse.ok(move id, r.to_owned())
+    }
+    if val.get_view("error") is .Some(e) {
+        let parsed_err = VrpError.from_value(e.to_owned())?
+        return VrpResponse.err(move id, move parsed_err)
+    }
+    fail VrpError.invalid_request("Response must contain either `result` or `error`")
+}
+
+/// Either a single JSON-RPC 2.0 request value or a batch array of deferred request values.
+pub enum VrpBatchRequest {
+    Single { item: std.json.Value }
+    Batch { items: Vec<std.json.Value> }
+}
+
+/// Parses a raw JSON payload into either a single request or a non-empty batch request.
+pub fn VrpBatchRequest.parse(text: str) -> VrpBatchRequest fails { VrpError } {
+    let val = match try std.json.Value.parse(text) {
+        .Ok(v) => v
+        .Err(e) => fail VrpError.parse_error("Invalid JSON: ${e.format()}")
+    }
+    if val.is_array() {
+        let count = val.len()
+        if count == 0 {
+            fail VrpError.invalid_request("JSON-RPC batch array must not be empty")
+        }
+        let items: Vec<std.json.Value> = []
+        for i in 0..count {
+            if val.at_view(i) is .Some(el) {
+                items.push(el.to_owned())
+            }
+        }
+        return .Batch { items }
+    }
+    .Single { item: val }
+}
+
+/// Either a single JSON-RPC 2.0 response or a batch array of responses.
+pub enum VrpBatchResponse {
+    Single { response: VrpResponse }
+    Batch { responses: Vec<VrpResponse> }
+}
+
+/// Serializes a `VrpBatchResponse` to a compact JSON string.
+pub fn VrpBatchResponse.to_json(resp: VrpBatchResponse) -> str {
+    match resp {
+        .Single { response } => response.to_json()
+        .Batch { responses } => {
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for i in 0..responses.len() {
+                write_vrp_response(mut w, responses[i])
+            }
+            w.end_array()
+            w.finish()
+        }
+    }
+}
+
+/// Formats an ECS `Entity` as the canonical VRP string `"<index>v<generation>"`.
+pub fn format_entity_id(entity: vogelleiche_ecs.entity.Entity) -> str {
+    "${entity.index()}v${entity.generation()}"
+}
+
+/// Encodes an ECS `Entity` into a JSON string value `"<index>v<generation>"`.
+pub fn entity_to_json(entity: vogelleiche_ecs.entity.Entity) -> std.json.Value {
+    .Str { value: format_entity_id(entity) }
+}
+
+/// Parses an ECS `Entity` from either `"<index>v<generation>"` string or a `u64` bit integer.
+pub fn parse_entity_value(val: std.json.Value) -> vogelleiche_ecs.entity.Entity fails { VrpError } {
+    if val.as_u64() is .Some(bits) {
+        return vogelleiche_ecs.entity.Entity.from_bits(bits)
+    }
+    let .Some(s) = val.as_str() else {
+        fail VrpError.invalid_params("Entity must be a `<index>v<generation>` string or u64")
+    }
+    let parts = s.split("v")
+    if parts.len() != 2 {
+        fail VrpError.invalid_params("Invalid entity string `$s`; expected `<index>v<generation>`")
+    }
+    let idx_opt: Option<u64> = try std.num.parse_u64(parts[0])
+    let .Some(idx) = idx_opt else {
+        fail VrpError.invalid_params("Invalid entity index in `$s`")
+    }
+    let gen_opt: Option<u64> = try std.num.parse_u64(parts[1])
+    let .Some(gen) = gen_opt else {
+        fail VrpError.invalid_params("Invalid entity generation in `$s`")
+    }
+    if idx > 4294967295 || gen > 4294967295 {
+        fail VrpError.invalid_params("Entity index or generation out of u32 range in `$s`")
+    }
+    vogelleiche_ecs.entity.Entity.from_raw_and_generation(idx.to_u32(), gen.to_u32())
+}
+
+/// Writes pre-encoded JSON text into `w`, falling back to `null` if invalid.
+pub fn write_raw_json(mut w: std.json.Writer, raw: str) {
+    w.raw(raw) catch { std.json.Bad { .. } => w.null() }
+}
+
+/// Writes an arbitrary `std.json.Value` into a `std.json.Writer`.
+pub fn write_json_value(mut w: std.json.Writer, val: std.json.Value) {
+    write_raw_json(mut w, val.encode())
+}
+
+/// Parses a known-valid JSON string into a `std.json.Value`, falling back to `.Null`.
+pub fn parse_json_unchecked(text: str) -> std.json.Value {
+    match try std.json.Value.parse(text) {
+        .Ok(v) => v
+        .Err(_) => .Null
+    }
+}
+
+/// Converts a `vogelleiche_reflect.ReflectValue` into a `std.json.Value`.
+pub fn reflect_to_json_value(value: vogelleiche_reflect.ReflectValue) -> std.json.Value {
+    parse_json_unchecked(vogelleiche_reflect.reflect_to_json(value))
+}
+
+/// Converts a `std.json.Value` into a `vogelleiche_reflect.ReflectValue`, guided by optional `TypeInfo`.
+pub fn json_value_to_reflect(
+    val: std.json.Value,
+    info: Option<vogelleiche_reflect.TypeInfo>,
+) -> vogelleiche_reflect.ReflectValue fails { VrpError } {
+    let raw = val.encode()
+    match info {
+        .Some(ti) => match try vogelleiche_reflect.reflect_from_json_with_info(raw, ti) {
+            .Ok(rv) => rv
+            .Err(e) => fail VrpError.component_error("Failed to decode reflected value: ${e.format()}")
+        }
+        .None => match try vogelleiche_reflect.reflect_from_json(raw) {
+            .Ok(rv) => rv
+            .Err(e) => fail VrpError.component_error("Failed to decode JSON value: ${e.format()}")
+        }
+    }
+}

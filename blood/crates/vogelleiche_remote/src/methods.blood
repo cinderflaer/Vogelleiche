@@ -1,0 +1,638 @@
+namespace vogelleiche_remote
+
+// Built-in Vogelleiche Remote Protocol (VRP) method names.
+
+pub const VRP_GET_COMPONENTS_METHOD: str = "world.get_components"
+pub const VRP_QUERY_METHOD: str = "world.query"
+pub const VRP_SPAWN_ENTITY_METHOD: str = "world.spawn_entity"
+pub const VRP_INSERT_COMPONENTS_METHOD: str = "world.insert_components"
+pub const VRP_REMOVE_COMPONENTS_METHOD: str = "world.remove_components"
+pub const VRP_DESPAWN_ENTITY_METHOD: str = "world.despawn_entity"
+pub const VRP_REPARENT_ENTITIES_METHOD: str = "world.reparent_entities"
+pub const VRP_LIST_COMPONENTS_METHOD: str = "world.list_components"
+pub const VRP_MUTATE_COMPONENTS_METHOD: str = "world.mutate_components"
+pub const VRP_GET_COMPONENTS_WATCH_METHOD: str = "world.get_components+watch"
+pub const VRP_LIST_COMPONENTS_WATCH_METHOD: str = "world.list_components+watch"
+pub const VRP_GET_RESOURCES_METHOD: str = "world.get_resources"
+pub const VRP_INSERT_RESOURCES_METHOD: str = "world.insert_resources"
+pub const VRP_REMOVE_RESOURCES_METHOD: str = "world.remove_resources"
+pub const VRP_MUTATE_RESOURCES_METHOD: str = "world.mutate_resources"
+pub const VRP_LIST_RESOURCES_METHOD: str = "world.list_resources"
+pub const VRP_TRIGGER_EVENT_METHOD: str = "world.trigger_event"
+pub const VRP_REGISTRY_SCHEMA_METHOD: str = "registry.schema"
+pub const VRP_RPC_DISCOVER_METHOD: str = "rpc.discover"
+
+/// Record of an event triggered via `world.trigger_event`.
+pub struct TriggeredEvent {
+    pub event: str
+    pub value: Option<vogelleiche_reflect.ReflectValue>
+}
+
+/// Bridges a live `vogelleiche_ecs.world.World`, `vogelleiche_reflect.TypeRegistry`,
+/// hierarchy relationships, reflected component/resource values, events, and watch
+/// subscriptions for VRP handlers.
+pub struct RemoteWorldBridge {
+    pub world: vogelleiche_ecs.world.World
+    pub hierarchy: vogelleiche_ecs.hierarchy.HierarchyComponents
+    pub type_registry: vogelleiche_reflect.TypeRegistry
+    pub schema_metadata: SchemaTypesMetadata
+    pub watches: WatchRegistry
+    pub triggered_events: Vec<TriggeredEvent>
+    pub server_url: Option<str>
+    pub discover_methods: Vec<OpenRpcMethod>
+    priv component_ids: Map<str, vogelleiche_ecs.component.ComponentId>
+    priv resource_ids: Map<str, vogelleiche_ecs.component.ComponentId>
+    priv entity_components: Map<u64, Map<str, vogelleiche_reflect.ReflectValue>>
+    priv resources: Map<str, vogelleiche_reflect.ReflectValue>
+}
+
+/// Creates a new `RemoteWorldBridge` backed by a fresh `World` with hierarchy registered.
+pub fn RemoteWorldBridge.new() -> RemoteWorldBridge {
+    let world = vogelleiche_ecs.world.World.new()
+    let hierarchy = vogelleiche_ecs.hierarchy.register_hierarchy(mut world)
+    RemoteWorldBridge {
+        world,
+        hierarchy,
+        type_registry: vogelleiche_reflect.TypeRegistry.new(),
+        schema_metadata: SchemaTypesMetadata.default(),
+        watches: WatchRegistry.new(),
+        triggered_events: [],
+        server_url: .None,
+        discover_methods: [],
+        component_ids: Map.new(),
+        resource_ids: Map.new(),
+        entity_components: Map.new(),
+        resources: Map.new(),
+    }
+}
+
+/// Registers a reflected component type in both `TypeRegistry` and `World`.
+pub fn RemoteWorldBridge.register_component_type(
+    mut bridge: RemoteWorldBridge,
+    move info: vogelleiche_reflect.TypeInfo,
+) -> vogelleiche_ecs.component.ComponentId {
+    let type_path = info.type_path()
+    let reg = vogelleiche_reflect.TypeRegistration.new(move info)
+    reg.insert_tag(TAG_REFLECT_COMPONENT)
+    reg.insert_tag(TAG_REFLECT_SERIALIZE)
+    reg.insert_tag(TAG_REFLECT_DESERIALIZE)
+    bridge.type_registry.add_registration(move reg)
+
+    if bridge.component_ids.lookup(type_path) is .Some(existing) {
+        return existing
+    }
+    let desc = vogelleiche_ecs.component.ComponentDescriptor.new(
+        type_path,
+        .Table,
+        0,
+        1,
+    )
+    let id = bridge.world.register_component(move desc)
+    bridge.component_ids.insert(type_path, id)
+    id
+}
+
+/// Registers a reflected resource type in both `TypeRegistry` and `World`.
+pub fn RemoteWorldBridge.register_resource_type(
+    mut bridge: RemoteWorldBridge,
+    move info: vogelleiche_reflect.TypeInfo,
+) -> vogelleiche_ecs.component.ComponentId {
+    let type_path = info.type_path()
+    let reg = vogelleiche_reflect.TypeRegistration.new(move info)
+    reg.insert_tag(TAG_REFLECT_RESOURCE)
+    reg.insert_tag(TAG_REFLECT_SERIALIZE)
+    reg.insert_tag(TAG_REFLECT_DESERIALIZE)
+    bridge.type_registry.add_registration(move reg)
+
+    if bridge.resource_ids.lookup(type_path) is .Some(existing) {
+        return existing
+    }
+    let desc = vogelleiche_ecs.component.ComponentDescriptor.new_resource(
+        type_path,
+        0,
+        1,
+    )
+    let id = bridge.world.register_resource(move desc)
+    bridge.resource_ids.insert(type_path, id)
+    id
+}
+
+/// Registers a reflected event type in `TypeRegistry`.
+pub fn RemoteWorldBridge.register_event_type(
+    mut bridge: RemoteWorldBridge,
+    move info: vogelleiche_reflect.TypeInfo,
+) {
+    let reg = vogelleiche_reflect.TypeRegistration.new(move info)
+    reg.insert_tag(TAG_REFLECT_EVENT)
+    reg.insert_tag(TAG_REFLECT_SERIALIZE)
+    reg.insert_tag(TAG_REFLECT_DESERIALIZE)
+    bridge.type_registry.add_registration(move reg)
+}
+
+/// Looks up the ECS `ComponentId` for a registered component type path.
+pub fn RemoteWorldBridge.component_id(
+    bridge: RemoteWorldBridge,
+    type_path: str,
+) -> Option<vogelleiche_ecs.component.ComponentId> {
+    bridge.component_ids.lookup(type_path)
+}
+
+/// Looks up the ECS `ComponentId` for a registered resource type path.
+pub fn RemoteWorldBridge.resource_id(
+    bridge: RemoteWorldBridge,
+    type_path: str,
+) -> Option<vogelleiche_ecs.component.ComponentId> {
+    bridge.resource_ids.lookup(type_path)
+}
+
+/// Spawns a new empty entity in the underlying `World`.
+pub fn RemoteWorldBridge.spawn_entity(
+    mut bridge: RemoteWorldBridge,
+) -> vogelleiche_ecs.entity.Entity {
+    let entity = bridge.world.spawn_empty()
+    bridge.entity_components.insert(entity.to_bits(), Map.new())
+    entity
+}
+
+/// Despawns `entity` from `World` and clears its reflected component map.
+pub fn RemoteWorldBridge.despawn_entity(
+    mut bridge: RemoteWorldBridge,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> bool {
+    if !bridge.world.contains_entity(entity) {
+        return false
+    }
+    if vogelleiche_ecs.hierarchy.parent_of(bridge.world, bridge.hierarchy, entity).is_some() {
+        let detached = try vogelleiche_ecs.hierarchy.remove_parent(
+            mut bridge.world,
+            bridge.hierarchy,
+            entity,
+        )
+        if detached.is_err() {
+            return false
+        }
+    }
+    let _ = bridge.entity_components.remove(entity.to_bits())
+    bridge.world.despawn(entity)
+}
+
+/// Inserts or replaces a reflected component value on `entity`.
+pub fn RemoteWorldBridge.insert_component(
+    mut bridge: RemoteWorldBridge,
+    entity: vogelleiche_ecs.entity.Entity,
+    type_path: str,
+    move value: vogelleiche_reflect.ReflectValue,
+) fails { VrpError } {
+    if !bridge.world.contains_entity(entity) {
+        fail VrpError.entity_not_found(entity)
+    }
+    let .Some(comp_id) = bridge.component_ids.lookup(type_path) else {
+        fail VrpError.component_error("Component type `$type_path` is not registered")
+    }
+    let empty: Vec<u8> = []
+    match try bridge.world.insert_component(entity, comp_id, empty) {
+        .Ok(_) => {}
+        .Err(_) => fail VrpError.component_error("Failed to insert component `$type_path`")
+    }
+    let bits = entity.to_bits()
+    let comp_map = bridge.entity_components.lookup(bits) ?? Map.new()
+    comp_map.insert(type_path.clone(), move value)
+    bridge.entity_components.insert(bits, move comp_map)
+}
+
+/// Removes a component from `entity`.
+pub fn RemoteWorldBridge.remove_component(
+    mut bridge: RemoteWorldBridge,
+    entity: vogelleiche_ecs.entity.Entity,
+    type_path: str,
+) fails { VrpError } {
+    if !bridge.world.contains_entity(entity) {
+        fail VrpError.entity_not_found(entity)
+    }
+    let .Some(comp_id) = bridge.component_ids.lookup(type_path) else {
+        fail VrpError.component_error("Component type `$type_path` is not registered")
+    }
+    if bridge.world.has_component(entity, comp_id) {
+        match try bridge.world.remove_component(entity, comp_id) {
+            .Ok(_) => {}
+            .Err(_) => fail VrpError.component_error("Failed to remove component `$type_path`")
+        }
+    }
+    let bits = entity.to_bits()
+    if bridge.entity_components.lookup(bits) is .Some(comp_map) {
+        let _ = comp_map.remove(type_path)
+        bridge.entity_components.insert(bits, move comp_map)
+    }
+}
+
+/// Reads a reflected component value from `entity`.
+pub fn RemoteWorldBridge.get_component(
+    bridge: RemoteWorldBridge,
+    entity: vogelleiche_ecs.entity.Entity,
+    type_path: str,
+) -> Option<vogelleiche_reflect.ReflectValue> {
+    if !bridge.world.contains_entity(entity) {
+        return .None
+    }
+    let .Some(comp_map) = bridge.entity_components.lookup(entity.to_bits()) else {
+        return .None
+    }
+    comp_map.lookup(type_path)
+}
+
+/// Returns `true` if `entity` currently has component `type_path`.
+pub fn RemoteWorldBridge.has_component(
+    bridge: RemoteWorldBridge,
+    entity: vogelleiche_ecs.entity.Entity,
+    type_path: str,
+) -> bool {
+    bridge.get_component(entity, type_path).is_some()
+}
+
+/// Returns the sorted list of component type paths present on `entity`.
+pub fn RemoteWorldBridge.entity_component_names(
+    bridge: RemoteWorldBridge,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Vec<str> {
+    let .Some(comp_map) = bridge.entity_components.lookup(entity.to_bits()) else {
+        return []
+    }
+    let names = comp_map.keys()
+    names.sort()
+    names
+}
+
+/// Returns the sorted list of all registered component type paths.
+pub fn RemoteWorldBridge.registered_component_names(bridge: RemoteWorldBridge) -> Vec<str> {
+    let names = bridge.component_ids.keys()
+    names.sort()
+    names
+}
+
+/// Inserts or replaces a reflected resource value in `World`.
+pub fn RemoteWorldBridge.insert_resource(
+    mut bridge: RemoteWorldBridge,
+    type_path: str,
+    move value: vogelleiche_reflect.ReflectValue,
+) fails { VrpError } {
+    let .Some(res_id) = bridge.resource_ids.lookup(type_path) else {
+        fail VrpError.resource_error("Resource type `$type_path` is not registered")
+    }
+    let empty: Vec<u8> = []
+    match try bridge.world.insert_resource(res_id, empty) {
+        .Ok(_) => {}
+        .Err(_) => fail VrpError.resource_error("Failed to insert resource `$type_path`")
+    }
+    bridge.resources.insert(type_path.clone(), move value)
+}
+
+/// Removes a resource from `World`.
+pub fn RemoteWorldBridge.remove_resource(
+    mut bridge: RemoteWorldBridge,
+    type_path: str,
+) fails { VrpError } {
+    let .Some(res_id) = bridge.resource_ids.lookup(type_path) else {
+        fail VrpError.resource_error("Resource type `$type_path` is not registered")
+    }
+    if !bridge.resources.contains(type_path) {
+        fail VrpError.resource_not_present(type_path)
+    }
+    let _ = bridge.world.remove_resource(res_id)
+    let _ = bridge.resources.remove(type_path)
+}
+
+/// Reads a reflected resource value from `World`.
+pub fn RemoteWorldBridge.get_resource(
+    bridge: RemoteWorldBridge,
+    type_path: str,
+) -> Option<vogelleiche_reflect.ReflectValue> {
+    bridge.resources.lookup(type_path)
+}
+
+/// Returns the sorted list of all registered resource type paths.
+pub fn RemoteWorldBridge.registered_resource_names(bridge: RemoteWorldBridge) -> Vec<str> {
+    let names = bridge.resource_ids.keys()
+    names.sort()
+    names
+}
+
+/// Reparents `entities` under `parent`, or detaches them if `parent` is `.None`.
+pub fn RemoteWorldBridge.reparent_entities(
+    mut bridge: RemoteWorldBridge,
+    entities: Vec<vogelleiche_ecs.entity.Entity>,
+    parent: Option<vogelleiche_ecs.entity.Entity>,
+) fails { VrpError } {
+    if parent is .Some(p) {
+        if !bridge.world.contains_entity(p) {
+            fail VrpError.entity_not_found(p)
+        }
+        for i in 0..entities.len() {
+            let e = entities[i]
+            if e == p {
+                fail VrpError.self_reparent(e)
+            }
+            if !bridge.world.contains_entity(e) {
+                fail VrpError.entity_not_found(e)
+            }
+        }
+        for i in 0..entities.len() {
+            match try vogelleiche_ecs.hierarchy.set_parent(
+                mut bridge.world,
+                bridge.hierarchy,
+                entities[i],
+                p,
+            ) {
+                .Ok(_) => {}
+                .Err(_) => fail VrpError.internal("Failed to reparent entity")
+            }
+        }
+    } else {
+        for i in 0..entities.len() {
+            if !bridge.world.contains_entity(entities[i]) {
+                fail VrpError.entity_not_found(entities[i])
+            }
+        }
+        for i in 0..entities.len() {
+            match try vogelleiche_ecs.hierarchy.remove_parent(
+                mut bridge.world,
+                bridge.hierarchy,
+                entities[i],
+            ) {
+                .Ok(_) => {}
+                .Err(_) => fail VrpError.internal("Failed to detach entity parent")
+            }
+        }
+    }
+}
+
+/// Returns the parent of `entity`, if any.
+pub fn RemoteWorldBridge.parent_of(
+    bridge: RemoteWorldBridge,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Option<vogelleiche_ecs.entity.Entity> {
+    vogelleiche_ecs.hierarchy.parent_of(bridge.world, bridge.hierarchy, entity)
+}
+
+/// Returns the direct children of `parent`.
+pub fn RemoteWorldBridge.children_of(
+    bridge: RemoteWorldBridge,
+    parent: vogelleiche_ecs.entity.Entity,
+) -> Vec<vogelleiche_ecs.entity.Entity> {
+    vogelleiche_ecs.hierarchy.children_of(bridge.world, bridge.hierarchy, parent)
+}
+
+/// Whether a remote method responds once or establishes a streaming watch.
+@derive(Eq, Copy)
+pub enum RemoteMethodKind {
+    Once
+    Stream
+}
+
+/// A registered VRP method entry.
+pub struct RemoteMethodEntry {
+    pub name: str
+    pub kind: RemoteMethodKind
+    pub summary: str
+    pub handler: fn(Option<std.json.Value>, mut RemoteWorldBridge) -> VrpResult
+}
+
+/// Registry mapping VRP method names to their handler functions.
+pub struct RemoteMethods {
+    priv entries: Map<str, RemoteMethodEntry>
+}
+
+pub fn RemoteMethods.new() -> RemoteMethods {
+    RemoteMethods { entries: Map.new() }
+}
+
+/// Creates a `RemoteMethods` registry pre-populated with all built-in VRP verbs.
+pub fn RemoteMethods.with_builtins() -> RemoteMethods {
+    let m = RemoteMethods.new()
+    m.insert(
+        VRP_GET_COMPONENTS_METHOD,
+        .Once,
+        "Retrieve one or more components from an entity",
+        handle_get_components,
+    )
+    m.insert(
+        VRP_QUERY_METHOD,
+        .Once,
+        "Query entities and component values matching a filter",
+        handle_query,
+    )
+    m.insert(
+        VRP_SPAWN_ENTITY_METHOD,
+        .Once,
+        "Spawn a new entity with the provided components",
+        handle_spawn_entity,
+    )
+    m.insert(
+        VRP_INSERT_COMPONENTS_METHOD,
+        .Once,
+        "Insert or replace components on an existing entity",
+        handle_insert_components,
+    )
+    m.insert(
+        VRP_REMOVE_COMPONENTS_METHOD,
+        .Once,
+        "Remove components from an existing entity",
+        handle_remove_components,
+    )
+    m.insert(
+        VRP_DESPAWN_ENTITY_METHOD,
+        .Once,
+        "Despawn an entity from the world",
+        handle_despawn_entity,
+    )
+    m.insert(
+        VRP_REPARENT_ENTITIES_METHOD,
+        .Once,
+        "Assign a new parent to entities or detach them",
+        handle_reparent_entities,
+    )
+    m.insert(
+        VRP_LIST_COMPONENTS_METHOD,
+        .Once,
+        "List registered component types or components on an entity",
+        handle_list_components,
+    )
+    m.insert(
+        VRP_MUTATE_COMPONENTS_METHOD,
+        .Once,
+        "Mutate a reflected field path inside an entity component",
+        handle_mutate_components,
+    )
+    m.insert(
+        VRP_GET_COMPONENTS_WATCH_METHOD,
+        .Stream,
+        "Subscribe to component value changes and removals on an entity",
+        handle_get_components_watch,
+    )
+    m.insert(
+        VRP_LIST_COMPONENTS_WATCH_METHOD,
+        .Stream,
+        "Subscribe to component additions and removals on an entity",
+        handle_list_components_watch,
+    )
+    m.insert(
+        VRP_GET_RESOURCES_METHOD,
+        .Once,
+        "Retrieve the value of a world resource",
+        handle_get_resources,
+    )
+    m.insert(
+        VRP_INSERT_RESOURCES_METHOD,
+        .Once,
+        "Insert or replace a world resource",
+        handle_insert_resources,
+    )
+    m.insert(
+        VRP_REMOVE_RESOURCES_METHOD,
+        .Once,
+        "Remove a resource from the world",
+        handle_remove_resources,
+    )
+    m.insert(
+        VRP_MUTATE_RESOURCES_METHOD,
+        .Once,
+        "Mutate a reflected field path inside a world resource",
+        handle_mutate_resources,
+    )
+    m.insert(
+        VRP_LIST_RESOURCES_METHOD,
+        .Once,
+        "List all registered resource types",
+        handle_list_resources,
+    )
+    m.insert(
+        VRP_TRIGGER_EVENT_METHOD,
+        .Once,
+        "Trigger a reflected event in the world",
+        handle_trigger_event,
+    )
+    m.insert(
+        VRP_REGISTRY_SCHEMA_METHOD,
+        .Once,
+        "Export JSON Schema definitions for registered types",
+        handle_registry_schema,
+    )
+    m.insert(
+        VRP_RPC_DISCOVER_METHOD,
+        .Once,
+        "Return an OpenRPC 1.3.2 service discovery document",
+        handle_rpc_discover,
+    )
+    m
+}
+
+/// Inserts or replaces a method handler in the registry.
+pub fn RemoteMethods.insert(
+    mut m: RemoteMethods,
+    name: str,
+    kind: RemoteMethodKind,
+    summary: str,
+    handler: fn(Option<std.json.Value>, mut RemoteWorldBridge) -> VrpResult,
+) {
+    m.entries.insert(
+        name.clone(),
+        RemoteMethodEntry {
+            name: name.clone(),
+            kind,
+            summary: summary.clone(),
+            handler,
+        },
+    )
+}
+
+/// Looks up a method entry by name.
+pub fn RemoteMethods.get(m: RemoteMethods, name: str) -> Option<RemoteMethodEntry> {
+    m.entries.lookup(name)
+}
+
+/// Returns `true` if `name` is registered.
+pub fn RemoteMethods.contains(m: RemoteMethods, name: str) -> bool {
+    m.entries.contains(name)
+}
+
+/// Returns the number of registered methods.
+pub fn RemoteMethods.len(m: RemoteMethods) -> u64 {
+    m.entries.len()
+}
+
+/// Returns the sorted list of all registered method names.
+pub fn RemoteMethods.methods(m: RemoteMethods) -> Vec<str> {
+    let names = m.entries.keys()
+    names.sort()
+    names
+}
+
+/// Builds OpenRPC method descriptors for all registered methods.
+pub fn RemoteMethods.to_open_rpc_methods(m: RemoteMethods) -> Vec<OpenRpcMethod> {
+    let names = m.methods()
+    let out: Vec<OpenRpcMethod> = []
+    for i in 0..names.len() {
+        let name = names[i]
+        if m.entries.lookup(name) is .Some(entry) {
+            out.push(OpenRpcMethod.new(entry.name, .Some(entry.summary)))
+        }
+    }
+    out
+}
+
+/// Dispatches a parsed `VrpRequest` against `bridge`.
+pub fn RemoteMethods.dispatch(
+    m: RemoteMethods,
+    req: VrpRequest,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResponse {
+    if req.method == VRP_RPC_DISCOVER_METHOD {
+        bridge.discover_methods = m.to_open_rpc_methods()
+    }
+    let .Some(entry) = m.entries.lookup(req.method) else {
+        return VrpResponse.err(req.id.clone(), VrpError.method_not_found(req.method))
+    }
+    let handler = entry.handler
+    let res = handler(req.params, mut bridge)
+    VrpResponse.from_result(req.id.clone(), res.clone())
+}
+
+/// Parses and dispatches a single or batch JSON-RPC 2.0 request string against `bridge`.
+pub fn RemoteMethods.dispatch_batch(
+    m: RemoteMethods,
+    raw_json: str,
+    mut bridge: RemoteWorldBridge,
+) -> VrpBatchResponse {
+    let batch = match try VrpBatchRequest.parse(raw_json) {
+        .Ok(b) => b
+        .Err(err) => return .Single { response: VrpResponse.err(.None, move err) }
+    }
+    match batch {
+        .Single { item } => {
+            let req = match try VrpRequest.from_value(item) {
+                .Ok(r) => r
+                .Err(err) => return .Single { response: VrpResponse.err(.None, move err) }
+            }
+            .Single { response: m.dispatch(req, mut bridge) }
+        }
+        .Batch { items } => {
+            let responses: Vec<VrpResponse> = []
+            for i in 0..items.len() {
+                match try VrpRequest.from_value(items[i]) {
+                    .Ok(req) => responses.push(m.dispatch(req, mut bridge))
+                    .Err(err) => responses.push(VrpResponse.err(.None, move err))
+                }
+            }
+            .Batch { responses }
+        }
+    }
+}
+
+/// Convenience helper that dispatches raw JSON-RPC 2.0 text and returns the JSON response string.
+pub fn RemoteMethods.dispatch_json(
+    m: RemoteMethods,
+    raw_json: str,
+    mut bridge: RemoteWorldBridge,
+) -> str {
+    let resp = m.dispatch_batch(raw_json, mut bridge)
+    resp.to_json()
+}

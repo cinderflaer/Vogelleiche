@@ -1,0 +1,544 @@
+namespace vogelleiche_remote
+
+/// Default reflection type-data tag for ECS components.
+pub const TAG_REFLECT_COMPONENT: str = "ReflectComponent"
+
+/// Default reflection type-data tag for ECS resources.
+pub const TAG_REFLECT_RESOURCE: str = "ReflectResource"
+
+/// Default reflection type-data tag for ECS events.
+pub const TAG_REFLECT_EVENT: str = "ReflectEvent"
+
+/// Default reflection type-data tag for default-constructible types.
+pub const TAG_REFLECT_DEFAULT: str = "ReflectDefault"
+
+/// Default reflection type-data tag for serializable types.
+pub const TAG_REFLECT_SERIALIZE: str = "ReflectSerialize"
+
+/// Default reflection type-data tag for deserializable types.
+pub const TAG_REFLECT_DESERIALIZE: str = "ReflectDeserialize"
+
+/// Default reflection type-data tag for assets.
+pub const TAG_REFLECT_ASSET: str = "ReflectAsset"
+
+/// Maps reflection type-data tags (e.g. `"ReflectComponent"`) to human-readable
+/// schema labels (e.g. `"Component"`) exported in `registry.schema`.
+pub struct SchemaTypesMetadata {
+    pub type_data_map: Map<str, str>
+}
+
+pub fn SchemaTypesMetadata.new() -> SchemaTypesMetadata {
+    SchemaTypesMetadata { type_data_map: Map.new() }
+}
+
+pub fn SchemaTypesMetadata.default() -> SchemaTypesMetadata {
+    let m = SchemaTypesMetadata.new()
+    m.map_type_data(TAG_REFLECT_COMPONENT, "Component")
+    m.map_type_data(TAG_REFLECT_RESOURCE, "Resource")
+    m.map_type_data(TAG_REFLECT_EVENT, "Event")
+    m.map_type_data(TAG_REFLECT_DEFAULT, "Default")
+    m.map_type_data(TAG_REFLECT_SERIALIZE, "Serialize")
+    m.map_type_data(TAG_REFLECT_DESERIALIZE, "Deserialize")
+    m.map_type_data(TAG_REFLECT_ASSET, "Asset")
+    m
+}
+
+impl std.Default for SchemaTypesMetadata {
+    fn default() -> SchemaTypesMetadata {
+        SchemaTypesMetadata.default()
+    }
+}
+
+/// Registers a mapping from a reflection type-data tag to a schema label.
+pub fn SchemaTypesMetadata.map_type_data(
+    mut meta: SchemaTypesMetadata,
+    tag: str,
+    label: str,
+) {
+    meta.type_data_map.insert(tag.clone(), label.clone())
+}
+
+/// Returns the sorted list of schema labels for all mapped tags present on `reg`.
+pub fn SchemaTypesMetadata.get_registered_reflect_types(
+    meta: SchemaTypesMetadata,
+    reg: vogelleiche_reflect.TypeRegistration,
+) -> Vec<str> {
+    let labels: Vec<str> = []
+    let keys = meta.type_data_map.keys()
+    for i in 0..keys.len() {
+        let tag = keys[i]
+        if reg.contains_data(tag) {
+            if meta.type_data_map.lookup(tag) is .Some(label) {
+                labels.push(label)
+            }
+        }
+    }
+    labels.sort()
+    labels
+}
+
+/// Returns `true` if `labels` contains the mapped schema label for `tag`.
+pub fn SchemaTypesMetadata.has_type_data(
+    meta: SchemaTypesMetadata,
+    tag: str,
+    labels: Vec<str>,
+) -> bool {
+    let .Some(expected) = meta.type_data_map.lookup(tag) else {
+        return false
+    }
+    labels.contains(expected)
+}
+
+/// JSON Schema representation of a reflected Vogelleiche type for `registry.schema`.
+pub struct JsonSchemaVrp {
+    pub short_path: str
+    pub type_path: str
+    pub crate_name: Option<str>
+    pub module_path: Option<str>
+    pub reflect_types: Vec<str>
+    pub kind: str
+    pub schema_type: str
+    pub properties: Map<str, str>
+    pub required: Vec<str>
+    pub items_ref: Option<str>
+    pub key_ref: Option<str>
+    pub value_ref: Option<str>
+    pub variants: Vec<str>
+}
+
+/// Builds a `$defs` JSON Schema reference string for `type_path`.
+pub fn schema_type_ref(type_path: str) -> str {
+    "#/$$defs/$type_path"
+}
+
+priv fn opaque_json_type(type_path: str) -> str {
+    if type_path == "bool" {
+        return "boolean"
+    }
+    if type_path == "str" || type_path == "String" || type_path == "char" {
+        return "string"
+    }
+    if type_path == "u8" || type_path == "u16" || type_path == "u32" || type_path == "u64"
+        || type_path == "usize" || type_path == "i8" || type_path == "i16" || type_path == "i32"
+        || type_path == "i64" || type_path == "isize"
+    {
+        return "integer"
+    }
+    if type_path == "f32" || type_path == "f64" {
+        return "number"
+    }
+    "object"
+}
+
+/// Exports a `JsonSchemaVrp` for a single `TypeRegistration`.
+pub fn export_type_schema(
+    reg: vogelleiche_reflect.TypeRegistration,
+    meta: SchemaTypesMetadata,
+) -> JsonSchemaVrp {
+    let info = reg.type_info()
+    let table = info.type_path_table()
+    let reflect_types = meta.get_registered_reflect_types(reg)
+    let properties: Map<str, str> = Map.new()
+    let required: Vec<str> = []
+    let items_ref: Option<str> = .None
+    let key_ref: Option<str> = .None
+    let value_ref: Option<str> = .None
+    let variants: Vec<str> = []
+    let kind = "Opaque"
+    let schema_type = "object"
+
+    match info {
+        .Struct { info: si } => {
+            kind = "Struct"
+            schema_type = "object"
+            for i in 0..si.field_len() {
+                if si.field_at(i) is .Some(f) {
+                    let fname = f.name()
+                    properties.insert(fname.clone(), schema_type_ref(f.type_path()))
+                    required.push(fname)
+                }
+            }
+        }
+        .TupleStruct { info: tsi } => {
+            kind = "TupleStruct"
+            schema_type = if tsi.field_len() == 1 { "any" } else { "array" }
+            if tsi.field_len() > 0 {
+                if tsi.field_at(0) is .Some(f) {
+                    items_ref = .Some(schema_type_ref(f.type_path()))
+                }
+            }
+        }
+        .Tuple { info: ti } => {
+            kind = "Tuple"
+            schema_type = "array"
+            if ti.field_len() > 0 {
+                if ti.field_at(0) is .Some(f) {
+                    items_ref = .Some(schema_type_ref(f.type_path()))
+                }
+            }
+        }
+        .List { info: li } => {
+            kind = "List"
+            schema_type = "array"
+            items_ref = .Some(schema_type_ref(li.item_ty().type_path))
+        }
+        .Array { info: ai } => {
+            kind = "Array"
+            schema_type = "array"
+            items_ref = .Some(schema_type_ref(ai.item_ty().type_path))
+        }
+        .Map { info: mi } => {
+            kind = "Map"
+            schema_type = "object"
+            key_ref = .Some(schema_type_ref(mi.key_ty().type_path))
+            value_ref = .Some(schema_type_ref(mi.value_ty().type_path))
+        }
+        .Set { info: sei } => {
+            kind = "Set"
+            schema_type = "array"
+            items_ref = .Some(schema_type_ref(sei.value_ty().type_path))
+        }
+        .Enum { info: ei } => {
+            kind = "Enum"
+            schema_type = "string"
+            for i in 0..ei.variant_len() {
+                if ei.variant_at(i) is .Some(v) {
+                    variants.push(v.name())
+                    if !(v is .Unit { .. }) {
+                        schema_type = "object"
+                    }
+                }
+            }
+        }
+        .Opaque { info: oi } => {
+            kind = "Opaque"
+            schema_type = opaque_json_type(oi.type_path())
+        }
+    }
+
+    JsonSchemaVrp {
+        short_path: table.short_type_path,
+        type_path: table.type_path,
+        crate_name: table.crate_name,
+        module_path: table.module_path,
+        reflect_types,
+        kind,
+        schema_type,
+        properties,
+        required,
+        items_ref,
+        key_ref,
+        value_ref,
+        variants,
+    }
+}
+
+/// Writes a `JsonSchemaVrp` into a `std.json.Writer`.
+pub fn write_json_schema_vrp(mut w: std.json.Writer, s: JsonSchemaVrp) {
+    w.begin_object()
+    w.field_str("shortPath", s.short_path)
+    w.field_str("typePath", s.type_path)
+    if s.crate_name is .Some(cn) {
+        w.field_str("crateName", cn)
+    }
+    if s.module_path is .Some(mp) {
+        w.field_str("modulePath", mp)
+    }
+    w.field_str("kind", s.kind)
+    w.field_str("type", s.schema_type)
+    if !s.reflect_types.is_empty() {
+        w.key("reflectTypes")
+        w.begin_array()
+        for i in 0..s.reflect_types.len() {
+            w.str(s.reflect_types[i])
+        }
+        w.end_array()
+    }
+    if !s.properties.is_empty() {
+        w.key("properties")
+        w.begin_object()
+        let prop_keys = s.properties.keys()
+        for i in 0..prop_keys.len() {
+            let pk = prop_keys[i]
+            if s.properties.lookup(pk) is .Some(ref_str) {
+                w.key(pk)
+                w.begin_object()
+                w.field_str("$$ref", ref_str)
+                w.end_object()
+            }
+        }
+        w.end_object()
+    }
+    if !s.required.is_empty() {
+        w.key("required")
+        w.begin_array()
+        for i in 0..s.required.len() {
+            w.str(s.required[i])
+        }
+        w.end_array()
+    }
+    if s.items_ref is .Some(iref) {
+        w.key("items")
+        w.begin_object()
+        w.field_str("$$ref", iref)
+        w.end_object()
+    }
+    if s.key_ref is .Some(kref) {
+        w.key("keyType")
+        w.begin_object()
+        w.field_str("$$ref", kref)
+        w.end_object()
+    }
+    if s.value_ref is .Some(vref) {
+        w.key("valueType")
+        w.begin_object()
+        w.field_str("$$ref", vref)
+        w.end_object()
+    }
+    if !s.variants.is_empty() {
+        w.key("oneOf")
+        w.begin_array()
+        for i in 0..s.variants.len() {
+            w.begin_object()
+            w.field_str("const", s.variants[i])
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+/// Encodes a `JsonSchemaVrp` into a `std.json.Value`.
+pub fn JsonSchemaVrp.to_json_value(s: JsonSchemaVrp) -> std.json.Value {
+    let w = std.json.Writer.new()
+    write_json_schema_vrp(mut w, s)
+    parse_json_unchecked(w.finish())
+}
+
+/// Filter parameters for `registry.schema`.
+pub struct RegistrySchemaFilter {
+    pub with_crates: Vec<str>
+    pub without_crates: Vec<str>
+    pub with_types: Vec<str>
+    pub without_types: Vec<str>
+}
+
+pub fn RegistrySchemaFilter.empty() -> RegistrySchemaFilter {
+    RegistrySchemaFilter {
+        with_crates: [],
+        without_crates: [],
+        with_types: [],
+        without_types: [],
+    }
+}
+
+/// Exports schemas for all matching types in `registry`.
+pub fn export_registry_schemas(
+    registry: vogelleiche_reflect.TypeRegistry,
+    meta: SchemaTypesMetadata,
+    filter: RegistrySchemaFilter,
+) -> Map<str, JsonSchemaVrp> {
+    let out: Map<str, JsonSchemaVrp> = Map.new()
+    let regs = registry.iter_registrations()
+    for i in 0..regs.len() {
+        let reg = regs[i]
+        let schema = export_type_schema(reg, meta)
+
+        if !filter.with_crates.is_empty() {
+            let matched = match schema.crate_name {
+                .Some(cn) => filter.with_crates.contains(cn)
+                .None => false
+            }
+            if !matched {
+                continue
+            }
+        }
+
+        if !filter.without_crates.is_empty() {
+            let excluded = match schema.crate_name {
+                .Some(cn) => filter.without_crates.contains(cn)
+                .None => false
+            }
+            if excluded {
+                continue
+            }
+        }
+
+        if !filter.with_types.is_empty() {
+            let all_present = true
+            for j in 0..filter.with_types.len() {
+                if !schema.reflect_types.contains(filter.with_types[j]) {
+                    all_present = false
+                }
+            }
+            if !all_present {
+                continue
+            }
+        }
+
+        if !filter.without_types.is_empty() {
+            let any_excluded = false
+            for j in 0..filter.without_types.len() {
+                if schema.reflect_types.contains(filter.without_types[j]) {
+                    any_excluded = true
+                }
+            }
+            if any_excluded {
+                continue
+            }
+        }
+
+        let key = schema.type_path.clone()
+        out.insert(key, move schema)
+    }
+    out
+}
+
+/// OpenRPC `info` metadata object.
+pub struct OpenRpcInfo {
+    pub title: str
+    pub version: str
+    pub description: Option<str>
+}
+
+pub fn OpenRpcInfo.default() -> OpenRpcInfo {
+    OpenRpcInfo {
+        title: "Vogelleiche Remote Protocol",
+        version: "0.20.0",
+        description: .Some("JSON-RPC 2.0 remote inspection and control protocol for Vogelleiche"),
+    }
+}
+
+/// OpenRPC `server` descriptor object.
+pub struct OpenRpcServer {
+    pub name: str
+    pub url: str
+    pub description: Option<str>
+}
+
+pub fn OpenRpcServer.new(name: str, url: str) -> OpenRpcServer {
+    OpenRpcServer {
+        name: name.clone(),
+        url: url.clone(),
+        description: .None,
+    }
+}
+
+/// OpenRPC method parameter descriptor.
+pub struct OpenRpcParam {
+    pub name: str
+    pub description: Option<str>
+    pub required: bool
+    pub schema_type: str
+}
+
+/// OpenRPC method descriptor.
+pub struct OpenRpcMethod {
+    pub name: str
+    pub summary: Option<str>
+    pub description: Option<str>
+    pub params: Vec<OpenRpcParam>
+}
+
+pub fn OpenRpcMethod.new(name: str, summary: Option<str>) -> OpenRpcMethod {
+    OpenRpcMethod {
+        name: name.clone(),
+        summary: summary.clone(),
+        description: .None,
+        params: [],
+    }
+}
+
+/// OpenRPC 1.3.2 service discovery document returned by `rpc.discover`.
+pub struct OpenRpcDocument {
+    pub openrpc: str
+    pub info: OpenRpcInfo
+    pub methods: Vec<OpenRpcMethod>
+    pub servers: Option<Vec<OpenRpcServer>>
+}
+
+pub fn OpenRpcDocument.new(
+    move info: OpenRpcInfo,
+    move methods: Vec<OpenRpcMethod>,
+    move servers: Option<Vec<OpenRpcServer>>,
+) -> OpenRpcDocument {
+    OpenRpcDocument {
+        openrpc: "1.3.2",
+        info: move info,
+        methods: move methods,
+        servers: move servers,
+    }
+}
+
+/// Encodes an `OpenRpcDocument` into a compact JSON string.
+pub fn OpenRpcDocument.to_json(doc: OpenRpcDocument) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("openrpc", doc.openrpc)
+
+    w.key("info")
+    w.begin_object()
+    w.field_str("title", doc.info.title)
+    w.field_str("version", doc.info.version)
+    if doc.info.description is .Some(desc) {
+        w.field_str("description", desc)
+    }
+    w.end_object()
+
+    w.key("methods")
+    w.begin_array()
+    for i in 0..doc.methods.len() {
+        let m = doc.methods[i]
+        w.begin_object()
+        w.field_str("name", m.name)
+        if m.summary is .Some(sum) {
+            w.field_str("summary", sum)
+        }
+        if m.description is .Some(desc) {
+            w.field_str("description", desc)
+        }
+        w.key("params")
+        w.begin_array()
+        for j in 0..m.params.len() {
+            let p = m.params[j]
+            w.begin_object()
+            w.field_str("name", p.name)
+            if p.description is .Some(pdesc) {
+                w.field_str("description", pdesc)
+            }
+            w.field_bool("required", p.required)
+            w.key("schema")
+            w.begin_object()
+            w.field_str("type", p.schema_type)
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    if doc.servers is .Some(srvs) {
+        w.key("servers")
+        w.begin_array()
+        for i in 0..srvs.len() {
+            let s = srvs[i]
+            w.begin_object()
+            w.field_str("name", s.name)
+            w.field_str("url", s.url)
+            if s.description is .Some(sdesc) {
+                w.field_str("description", sdesc)
+            }
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    w.end_object()
+    w.finish()
+}
+
+/// Converts an `OpenRpcDocument` into a `std.json.Value`.
+pub fn OpenRpcDocument.to_json_value(doc: OpenRpcDocument) -> std.json.Value {
+    parse_json_unchecked(doc.to_json())
+}
