@@ -1,0 +1,148 @@
+namespace vogelleiche_gltf
+
+/// GLB 2.0 binary magic header (`"glTF"` in little-endian: `0x46546C67`).
+pub const GLB_MAGIC: u32 = 0x46546C67
+
+/// Supported GLB container version (`2`).
+pub const GLB_VERSION: u32 = 2
+
+/// GLB JSON chunk type identifier (`"JSON"` in little-endian: `0x4E4F534A`).
+pub const GLB_CHUNK_JSON: u32 = 0x4E4F534A
+
+/// GLB BIN chunk type identifier (`"BIN\0"` in little-endian: `0x004E4942`).
+pub const GLB_CHUNK_BIN: u32 = 0x004E4942
+
+/// Byte length of the GLB 2.0 file header.
+pub const GLB_HEADER_BYTES: u64 = 12
+
+/// Byte length of each GLB 2.0 chunk header (`chunkLength` + `chunkType`).
+pub const GLB_CHUNK_HEADER_BYTES: u64 = 8
+
+/// Parsed GLB 2.0 binary container holding its UTF-8 JSON chunk and optional BIN chunk.
+@derive(Eq)
+pub struct GlbContainer {
+    pub json: str
+    pub bin: Option<Vec<u8>>
+}
+
+/// Parses a GLB 2.0 binary container from `bytes`.
+pub fn parse_glb(bytes: [u8]) -> GlbContainer fails { GltfError } {
+    if bytes.len() < GLB_HEADER_BYTES {
+        fail .InvalidGlb("input shorter than 12-byte GLB header")
+    }
+    let magic = std.bytes.load_u32_le(bytes, 0)
+    if magic != GLB_MAGIC {
+        fail .InvalidGlb("invalid GLB magic header")
+    }
+    let version = std.bytes.load_u32_le(bytes, 4)
+    if version != GLB_VERSION {
+        fail .UnsupportedVersion(version)
+    }
+    let total_length = std.bytes.load_u32_le(bytes, 8).to_u64()
+    if total_length < GLB_HEADER_BYTES || total_length > bytes.len() {
+        fail .InvalidGlb("GLB total length out of bounds")
+    }
+
+    let offset: u64 = GLB_HEADER_BYTES
+    if offset + GLB_CHUNK_HEADER_BYTES > total_length {
+        fail .InvalidGlb("missing required JSON chunk header")
+    }
+    let json_len = std.bytes.load_u32_le(bytes, offset).to_u64()
+    let json_type = std.bytes.load_u32_le(bytes, offset + 4)
+    offset += GLB_CHUNK_HEADER_BYTES
+
+    if json_type != GLB_CHUNK_JSON {
+        fail .InvalidGlb("first GLB chunk must be JSON")
+    }
+    if offset + json_len > total_length {
+        fail .InvalidGlb("JSON chunk extends past GLB total length")
+    }
+
+    // Trim trailing 0x20 space padding added for 4-byte chunk alignment.
+    let json_end = offset + json_len
+    let trimmed_end = json_end
+    while trimmed_end > offset && bytes[trimmed_end - 1] == 32 {
+        trimmed_end -= 1
+    }
+    let json_bytes: Vec<u8> = Vec.with_capacity(trimmed_end - offset)
+    for i in offset..trimmed_end {
+        json_bytes.push(bytes[i])
+    }
+    let json_str = std.text.from_utf8(json_bytes) catch {
+        std.Malformed { .. } => fail .InvalidGlb("JSON chunk is not valid UTF-8")
+    }
+    offset = json_end
+
+    let bin_chunk: Option<Vec<u8>> = .None
+    while offset < total_length {
+        if offset + GLB_CHUNK_HEADER_BYTES > total_length {
+            fail .InvalidGlb("truncated trailing GLB chunk header")
+        }
+        let chunk_len = std.bytes.load_u32_le(bytes, offset).to_u64()
+        let chunk_type = std.bytes.load_u32_le(bytes, offset + 4)
+        offset += GLB_CHUNK_HEADER_BYTES
+        if offset + chunk_len > total_length {
+            fail .InvalidGlb("chunk extends past GLB total length")
+        }
+        if chunk_type == GLB_CHUNK_BIN && bin_chunk is .None {
+            let bin_bytes: Vec<u8> = Vec.with_capacity(chunk_len)
+            for i in offset..(offset + chunk_len) {
+                bin_bytes.push(bytes[i])
+            }
+            bin_chunk = .Some(move bin_bytes)
+        }
+        offset += chunk_len
+    }
+
+    GlbContainer {
+        json: move json_str
+        bin: move bin_chunk
+    }
+}
+
+priv fn pad4_len(len: u64) -> u64 {
+    ((len + 3) / 4) * 4
+}
+
+/// Encodes a JSON string and optional binary buffer into a spec-compliant GLB 2.0 byte vector.
+///
+/// If `bin` is empty, only the JSON chunk is emitted. Both chunks are padded to 4-byte
+/// boundaries (`0x20` for JSON, `0x00` for BIN) as required by the glTF 2.0 specification.
+pub fn encode_glb(json: str, bin: [u8]) -> Vec<u8> {
+    let json_raw_len = json.len()
+    let json_padded_len = pad4_len(json_raw_len)
+    let json_pad = json_padded_len - json_raw_len
+
+    let has_bin = bin.len() > 0
+    let bin_raw_len = bin.len()
+    let bin_padded_len = if has_bin { pad4_len(bin_raw_len) } else { 0 }
+    let bin_pad = bin_padded_len - bin_raw_len
+
+    let total_len = GLB_HEADER_BYTES + GLB_CHUNK_HEADER_BYTES + json_padded_len
+        + if has_bin { GLB_CHUNK_HEADER_BYTES + bin_padded_len } else { 0 }
+
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_u32_le(GLB_MAGIC)
+    out.push_u32_le(GLB_VERSION)
+    out.push_u32_le(total_len.to_u32())
+
+    // JSON chunk
+    out.push_u32_le(json_padded_len.to_u32())
+    out.push_u32_le(GLB_CHUNK_JSON)
+    out.push_str(json)
+    for _ in 0..json_pad {
+        out.push_byte(32)
+    }
+
+    // Optional BIN chunk
+    if has_bin {
+        out.push_u32_le(bin_padded_len.to_u32())
+        out.push_u32_le(GLB_CHUNK_BIN)
+        out.push_bytes(bin)
+        for _ in 0..bin_pad {
+            out.push_byte(0)
+        }
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,301 @@
+namespace vogelleiche_gltf
+
+@derive(Copy)
+priv struct AccessorLayout {
+    buffer_index: u64
+    base_offset: u64
+    stride: u64
+    count: u64
+    component_type: GltfComponentType
+    component_size: u64
+    normalized: bool
+}
+
+priv fn resolve_accessor_layout(
+    doc: GltfDocument,
+    buffers: [Vec<u8>],
+    accessor_index: u64,
+    expected_type: GltfAccessorType,
+) -> AccessorLayout fails { GltfError } {
+    if accessor_index >= doc.accessors.len() {
+        fail .MissingAccessor(accessor_index)
+    }
+    let acc = doc.accessors[accessor_index]
+    if acc.accessor_type != expected_type {
+        fail .InvalidAccessor("accessor $accessor_index type mismatch")
+    }
+    let .Some(bv_idx) = acc.buffer_view else {
+        fail .InvalidAccessor("accessor $accessor_index has no bufferView")
+    }
+    if bv_idx >= doc.buffer_views.len() {
+        fail .MissingBufferView(bv_idx)
+    }
+    let bv = doc.buffer_views[bv_idx]
+    if bv.buffer >= buffers.len() {
+        fail .MissingBuffer(bv.buffer)
+    }
+
+    let comp_size = acc.component_type.byte_size()
+    let comp_count = acc.accessor_type.component_count()
+    let elem_size = comp_size * comp_count
+    let stride = match bv.byte_stride {
+        .Some(s) => s
+        .None => elem_size
+    }
+    if stride < elem_size {
+        fail .InvalidAccessor("bufferView byteStride ($stride) smaller than element size ($elem_size)")
+    }
+
+    let base_offset = bv.byte_offset + acc.byte_offset
+    let buf_len = buffers[bv.buffer].len()
+    if bv.byte_offset + bv.byte_length > buf_len {
+        fail .BufferOutOfBounds("bufferView $bv_idx exceeds buffer ${bv.buffer} length")
+    }
+    if acc.count > 0 {
+        let last_end = base_offset + (acc.count - 1) * stride + elem_size
+        let bv_end = bv.byte_offset + bv.byte_length
+        if last_end > bv_end || last_end > buf_len {
+            fail .BufferOutOfBounds("accessor $accessor_index exceeds bufferView/buffer bounds")
+        }
+    }
+
+    AccessorLayout {
+        buffer_index: bv.buffer
+        base_offset
+        stride
+        count: acc.count
+        component_type: acc.component_type
+        component_size: comp_size
+        normalized: acc.normalized
+    }
+}
+
+priv fn read_i8(buf: [u8], offset: u64) -> i32 {
+    let b = buf[offset].to_i32()
+    if b >= 128 { b - 256 } else { b }
+}
+
+priv fn read_i16_le(buf: [u8], offset: u64) -> i32 {
+    let v = std.bytes.load_u16_le(buf, offset).to_i32()
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+priv fn read_component_as_f32(
+    buf: [u8],
+    offset: u64,
+    ct: GltfComponentType,
+    normalized: bool,
+) -> f32 {
+    match ct {
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(buf, offset))
+        .U8 => {
+            let v = buf[offset].to_f32()
+            if normalized { v / 255.0 } else { v }
+        }
+        .I8 => {
+            let v = read_i8(buf, offset).to_f32()
+            if normalized {
+                let s = v / 127.0
+                if s < -1.0 { -1.0 } else { s }
+            } else {
+                v
+            }
+        }
+        .U16 => {
+            let v = std.bytes.load_u16_le(buf, offset).to_f32()
+            if normalized { v / 65535.0 } else { v }
+        }
+        .I16 => {
+            let v = read_i16_le(buf, offset).to_f32()
+            if normalized {
+                let s = v / 32767.0
+                if s < -1.0 { -1.0 } else { s }
+            } else {
+                v
+            }
+        }
+        .U32 => std.bytes.load_u32_le(buf, offset).to_f32()
+    }
+}
+
+priv fn read_component_as_u32(
+    buf: [u8],
+    offset: u64,
+    ct: GltfComponentType,
+) -> u32 fails { GltfError } {
+    match ct {
+        .U8 => buf[offset].to_u32()
+        .U16 => std.bytes.load_u16_le(buf, offset).to_u32()
+        .U32 => std.bytes.load_u32_le(buf, offset)
+        _ => fail .InvalidAccessor("expected unsigned integer componentType for u32 accessor")
+    }
+}
+
+/// Reads a `SCALAR` accessor as `Vec<f32>`.
+pub fn read_accessor_f32(
+    doc: GltfDocument,
+    buffers: [Vec<u8>],
+    accessor_index: u64,
+) -> Vec<f32> fails { GltfError } {
+    let layout = resolve_accessor_layout(doc, buffers, accessor_index, .Scalar)?
+    let buf = buffers[layout.buffer_index].view_of()
+    let out: Vec<f32> = Vec.with_capacity(layout.count)
+    for i in 0..layout.count {
+        let off = layout.base_offset + i * layout.stride
+        out.push(read_component_as_f32(buf, off, layout.component_type, layout.normalized))
+    }
+    out
+}
+
+/// Reads a `SCALAR` integer accessor (`U8`, `U16`, or `U32`) as `Vec<u32>`.
+pub fn read_accessor_u32(
+    doc: GltfDocument,
+    buffers: [Vec<u8>],
+    accessor_index: u64,
+) -> Vec<u32> fails { GltfError } {
+    let layout = resolve_accessor_layout(doc, buffers, accessor_index, .Scalar)?
+    let buf = buffers[layout.buffer_index].view_of()
+    let out: Vec<u32> = Vec.with_capacity(layout.count)
+    for i in 0..layout.count {
+        let off = layout.base_offset + i * layout.stride
+        out.push(read_component_as_u32(buf, off, layout.component_type)?)
+    }
+    out
+}
+
+/// Reads a `VEC2` accessor as `Vec<vogelleiche_math.Vec2>`.
+pub fn read_accessor_vec2(
+    doc: GltfDocument,
+    buffers: [Vec<u8>],
+    accessor_index: u64,
+) -> Vec<vogelleiche_math.Vec2> fails { GltfError } {
+    let layout = resolve_accessor_layout(doc, buffers, accessor_index, .Vec2)?
+    let buf = buffers[layout.buffer_index].view_of()
+    let cs = layout.component_size
+    let out: Vec<vogelleiche_math.Vec2> = Vec.with_capacity(layout.count)
+    for i in 0..layout.count {
+        let off = layout.base_offset + i * layout.stride
+        let x = read_component_as_f32(buf, off, layout.component_type, layout.normalized)
+        let y = read_component_as_f32(buf, off + cs, layout.component_type, layout.normalized)
+        out.push(vogelleiche_math.Vec2.new(x, y))
+    }
+    out
+}
+
+/// Reads a `VEC3` accessor as `Vec<vogelleiche_math.Vec3>`.
+pub fn read_accessor_vec3(
+    doc: GltfDocument,
+    buffers: [Vec<u8>],
+    accessor_index: u64,
+) -> Vec<vogelleiche_math.Vec3> fails { GltfError } {
+    let layout = resolve_accessor_layout(doc, buffers, accessor_index, .Vec3)?
+    let buf = buffers[layout.buffer_index].view_of()
+    let cs = layout.component_size
+    let out: Vec<vogelleiche_math.Vec3> = Vec.with_capacity(layout.count)
+    for i in 0..layout.count {
+        let off = layout.base_offset + i * layout.stride
+        let x = read_component_as_f32(buf, off, layout.component_type, layout.normalized)
+        let y = read_component_as_f32(buf, off + cs, layout.component_type, layout.normalized)
+        let z = read_component_as_f32(buf, off + cs * 2, layout.component_type, layout.normalized)
+        out.push(vogelleiche_math.Vec3.new(x, y, z))
+    }
+    out
+}
+
+/// Reads a `VEC4` accessor as `Vec<vogelleiche_math.Vec4>`.
+pub fn read_accessor_vec4(
+    doc: GltfDocument,
+    buffers: [Vec<u8>],
+    accessor_index: u64,
+) -> Vec<vogelleiche_math.Vec4> fails { GltfError } {
+    let layout = resolve_accessor_layout(doc, buffers, accessor_index, .Vec4)?
+    let buf = buffers[layout.buffer_index].view_of()
+    let cs = layout.component_size
+    let out: Vec<vogelleiche_math.Vec4> = Vec.with_capacity(layout.count)
+    for i in 0..layout.count {
+        let off = layout.base_offset + i * layout.stride
+        let x = read_component_as_f32(buf, off, layout.component_type, layout.normalized)
+        let y = read_component_as_f32(buf, off + cs, layout.component_type, layout.normalized)
+        let z = read_component_as_f32(buf, off + cs * 2, layout.component_type, layout.normalized)
+        let w = read_component_as_f32(buf, off + cs * 3, layout.component_type, layout.normalized)
+        out.push(vogelleiche_math.Vec4.new(x, y, z, w))
+    }
+    out
+}
+
+/// Reads a `VEC4` rotation accessor as `Vec<vogelleiche_math.Quat>` (`(x, y, z, w)`).
+pub fn read_accessor_quat(
+    doc: GltfDocument,
+    buffers: [Vec<u8>],
+    accessor_index: u64,
+) -> Vec<vogelleiche_math.Quat> fails { GltfError } {
+    let v4s = read_accessor_vec4(doc, buffers, accessor_index)?
+    let out: Vec<vogelleiche_math.Quat> = Vec.with_capacity(v4s.len())
+    for i in 0..v4s.len() {
+        let v = v4s[i]
+        out.push(vogelleiche_math.Quat.from_xyzw(v.x, v.y, v.z, v.w))
+    }
+    out
+}
+
+/// Reads a `MAT4` column-major accessor as `Vec<vogelleiche_math.Mat4>`.
+pub fn read_accessor_mat4(
+    doc: GltfDocument,
+    buffers: [Vec<u8>],
+    accessor_index: u64,
+) -> Vec<vogelleiche_math.Mat4> fails { GltfError } {
+    let layout = resolve_accessor_layout(doc, buffers, accessor_index, .Mat4)?
+    let buf = buffers[layout.buffer_index].view_of()
+    let cs = layout.component_size
+    let out: Vec<vogelleiche_math.Mat4> = Vec.with_capacity(layout.count)
+    for i in 0..layout.count {
+        let off = layout.base_offset + i * layout.stride
+        let c0 = vogelleiche_math.Vec4.new(
+            read_component_as_f32(buf, off + cs * 0, layout.component_type, layout.normalized),
+            read_component_as_f32(buf, off + cs * 1, layout.component_type, layout.normalized),
+            read_component_as_f32(buf, off + cs * 2, layout.component_type, layout.normalized),
+            read_component_as_f32(buf, off + cs * 3, layout.component_type, layout.normalized),
+        )
+        let c1 = vogelleiche_math.Vec4.new(
+            read_component_as_f32(buf, off + cs * 4, layout.component_type, layout.normalized),
+            read_component_as_f32(buf, off + cs * 5, layout.component_type, layout.normalized),
+            read_component_as_f32(buf, off + cs * 6, layout.component_type, layout.normalized),
+            read_component_as_f32(buf, off + cs * 7, layout.component_type, layout.normalized),
+        )
+        let c2 = vogelleiche_math.Vec4.new(
+            read_component_as_f32(buf, off + cs * 8, layout.component_type, layout.normalized),
+            read_component_as_f32(buf, off + cs * 9, layout.component_type, layout.normalized),
+            read_component_as_f32(buf, off + cs * 10, layout.component_type, layout.normalized),
+            read_component_as_f32(buf, off + cs * 11, layout.component_type, layout.normalized),
+        )
+        let c3 = vogelleiche_math.Vec4.new(
+            read_component_as_f32(buf, off + cs * 12, layout.component_type, layout.normalized),
+            read_component_as_f32(buf, off + cs * 13, layout.component_type, layout.normalized),
+            read_component_as_f32(buf, off + cs * 14, layout.component_type, layout.normalized),
+            read_component_as_f32(buf, off + cs * 15, layout.component_type, layout.normalized),
+        )
+        out.push(vogelleiche_math.Mat4.from_cols(c0, c1, c2, c3))
+    }
+    out
+}
+
+/// Reads a `VEC4` unsigned integer accessor (`U8` or `U16`) as `Vec<vogelleiche_mesh.U16x4>` (e.g. `JOINTS_0`).
+pub fn read_accessor_u16x4(
+    doc: GltfDocument,
+    buffers: [Vec<u8>],
+    accessor_index: u64,
+) -> Vec<vogelleiche_mesh.U16x4> fails { GltfError } {
+    let layout = resolve_accessor_layout(doc, buffers, accessor_index, .Vec4)?
+    let buf = buffers[layout.buffer_index].view_of()
+    let cs = layout.component_size
+    let out: Vec<vogelleiche_mesh.U16x4> = Vec.with_capacity(layout.count)
+    for i in 0..layout.count {
+        let off = layout.base_offset + i * layout.stride
+        let x = read_component_as_u32(buf, off, layout.component_type)?.to_u16()
+        let y = read_component_as_u32(buf, off + cs, layout.component_type)?.to_u16()
+        let z = read_component_as_u32(buf, off + cs * 2, layout.component_type)?.to_u16()
+        let w = read_component_as_u32(buf, off + cs * 3, layout.component_type)?.to_u16()
+        out.push(vogelleiche_mesh.U16x4.new(x, y, z, w))
+    }
+    out
+}
