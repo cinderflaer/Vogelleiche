@@ -11,7 +11,6 @@
   const BTN_GRAV_FLIP = 8;
   const BTN_DASH = 16;
   const BTN_RESTART = 32;
-  const BTN_AUTOPILOT = 64;
   const BTN_ALT = 128;
   const BTN_TURN_L = 256;
   const BTN_TURN_R = 512;
@@ -23,13 +22,13 @@
       ["SHIFT / C", "Ground Dash (on floor) / Slam-Storage dive (midair + SPACE)"],
       ["LMB / F", "Rocket launcher (aim straight down at feet = Rocket Jump)"],
       ["RMB / G", "Low-G air-glide hover (+ emerald jump-pads)"],
-      ["F11 / TAB / R / M", "Fullscreen / AI Auto-Pilot / Restart / Audio"],
+      ["F11 / R / M", "Fullscreen / Restart / Audio"],
     ],
     1: [
       ["A / D or ARROWS", "Strafe starfighter across sector"],
       ["SPACE / LMB", "Rapid twin-laser cannons"],
       ["SHIFT", "Invulnerable phase-dash burst"],
-      ["TAB / R / M", "Toggle AI Auto-Pilot / Restart / Audio"],
+      ["F11 / R / M", "Fullscreen / Restart / Audio"],
     ],
     2: [
       ["DRAG / WASD", "Orbit 3D camera yaw & pitch"],
@@ -49,7 +48,6 @@
   const statScore = document.getElementById("stat-score");
   const statWasm = document.getElementById("stat-wasm");
   const btnPlay = document.getElementById("btn-play");
-  const btnAuto = document.getElementById("btn-auto");
   const btnAudio = document.getElementById("btn-audio");
   const btnRestart = document.getElementById("btn-restart");
   const btnFullscreen = document.getElementById("btn-fullscreen");
@@ -230,28 +228,25 @@
 
   function syncButtonsUi() {
     if (!wasm) return;
-    const isAuto = wasm.vl_stat(statePtr, 8) !== 0;
     const locked = document.pointerLockElement === canvas;
     const fs = isFullscreen();
     viewportFrame.classList.toggle("is-fs-locked", fs && locked);
 
-    btnAuto.textContent = isAuto ? "AUTO-PILOT: ON [TAB]" : "AUTO-PILOT: OFF [TAB]";
-    btnAuto.classList.toggle("is-toggled", isAuto);
     btnAudio.textContent = audioEnabled ? "AUDIO: ON [M]" : "AUDIO: OFF [M]";
     btnAudio.classList.toggle("is-toggled", audioEnabled);
     btnFullscreen.textContent = fs ? "EXIT FULLSCREEN [F11]" : "FULLSCREEN [F11]";
     btnFullscreen.classList.toggle("is-toggled", fs);
 
     if (fs && !locked) {
-      statusPill.textContent = "CLICK CANVAS TO LOCK MOUSE \u00B7 ESC EXIT \u00B7 TAB AI \u00B7 R RESTART";
+      statusPill.textContent = "CLICK CANVAS TO LOCK MOUSE \u00B7 ESC EXIT \u00B7 R RESTART";
     } else if (locked) {
       statusPill.textContent = "POINTER LOCKED — ESC TO RELEASE";
     } else if (currentDemo === 2) {
       statusPill.textContent = "DRAG CANVAS OR WASD TO ORBIT";
-    } else if (isAuto) {
-      statusPill.textContent = "AI AUTO-PILOT ACTIVE — CLICK CANVAS TO PLAY";
+    } else if (currentDemo === 0) {
+      statusPill.textContent = "CLICK CANVAS TO LOCK MOUSE & PLAY";
     } else {
-      statusPill.textContent = "MANUAL CONTROL ACTIVE";
+      statusPill.textContent = "USE A/D + SPACE TO PLAY";
     }
   }
 
@@ -336,10 +331,6 @@
       toggleFullscreen();
       return;
     }
-    if (ev.code === "Tab") {
-      pulseButtons |= BTN_AUTOPILOT;
-      return;
-    }
     if (ev.code === "KeyR") {
       pulseButtons |= BTN_RESTART;
       return;
@@ -375,9 +366,6 @@
     ensureAudio();
     if (ev.button === 0) mouseButtons |= 1;
     if (ev.button === 2) mouseButtons |= 2;
-    if (wasm && currentDemo !== 2 && wasm.vl_stat(statePtr, 8) !== 0) {
-      pulseButtons |= BTN_AUTOPILOT;
-    }
     if (currentDemo === 0 && document.pointerLockElement !== canvas && canvas.requestPointerLock) {
       canvas.requestPointerLock();
     } else if (currentDemo === 2) {
@@ -412,18 +400,10 @@
 
   btnPlay.addEventListener("click", () => {
     ensureAudio();
-    if (wasm && currentDemo !== 2 && wasm.vl_stat(statePtr, 8) !== 0) {
-      pulseButtons |= BTN_AUTOPILOT;
-    }
     canvas.focus();
     if (currentDemo === 0 && canvas.requestPointerLock) {
       canvas.requestPointerLock();
     }
-  });
-
-  btnAuto.addEventListener("click", () => {
-    ensureAudio();
-    pulseButtons |= BTN_AUTOPILOT;
   });
 
   btnAudio.addEventListener("click", () => {
