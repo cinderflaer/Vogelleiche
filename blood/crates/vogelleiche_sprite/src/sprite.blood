@@ -1,0 +1,430 @@
+namespace vogelleiche_sprite
+
+/// Modes for proportional scaling of a sprite texture inside `Sprite.custom_size`.
+@derive(Copy, Eq)
+pub enum ScalingMode {
+    /// Fill target rect preserving aspect ratio, centering any cropped overflow.
+    FillCenter
+    /// Fill target rect preserving aspect ratio, aligning overflow to the top-left start.
+    FillStart
+    /// Fill target rect preserving aspect ratio, aligning overflow to the bottom-right end.
+    FillEnd
+    /// Fit entire texture inside target rect preserving aspect ratio, centered.
+    FitCenter
+    /// Fit entire texture inside target rect preserving aspect ratio, top-left aligned.
+    FitStart
+    /// Fit entire texture inside target rect preserving aspect ratio, bottom-right aligned.
+    FitEnd
+}
+
+/// Returns the default `ScalingMode` (`FillCenter`).
+pub fn ScalingMode.default() -> ScalingMode {
+    .FillCenter
+}
+
+/// Controls how a sprite's alpha channel is handled during rendering.
+@derive(Copy, Eq)
+pub enum SpriteAlphaMode {
+    /// Override alpha to fully opaque (`1.0`).
+    Opaque
+    /// Binary alpha cutoff against the given threshold.
+    Mask(f32)
+    /// Standard alpha blending.
+    Blend
+}
+
+/// Returns the default `SpriteAlphaMode` (`Blend`).
+pub fn SpriteAlphaMode.default() -> SpriteAlphaMode {
+    .Blend
+}
+
+/// Controls how a sprite's image is scaled or subdivided when drawn.
+@derive(Copy, Eq)
+pub enum SpriteImageMode {
+    /// Use image size by default, stretching to `custom_size` when set.
+    Auto
+    /// Proportionally scale the texture to fit or fill `custom_size`.
+    Scale(ScalingMode)
+    /// Subdivide the texture into 9 slices preserving border proportions.
+    Sliced(TextureSlicer)
+    /// Repeat the texture when stretched beyond `stretch_value`.
+    Tiled { tile_x: bool, tile_y: bool, stretch_value: f32 }
+}
+
+/// Returns the default `SpriteImageMode` (`Auto`).
+pub fn SpriteImageMode.default() -> SpriteImageMode {
+    .Auto
+}
+
+/// Returns `true` if this mode decomposes the sprite into slices (`Sliced` or `Tiled`).
+pub fn SpriteImageMode.uses_slices(mode: SpriteImageMode) -> bool {
+    match mode {
+        .Sliced(_) => true
+        .Tiled { .. } => true
+        _ => false
+    }
+}
+
+/// Returns the inner `ScalingMode` if `mode` is `Scale`, or `.None` otherwise.
+pub fn SpriteImageMode.scale(mode: SpriteImageMode) -> Option<ScalingMode> {
+    match mode {
+        .Scale(s) => .Some(s)
+        _ => .None
+    }
+}
+
+/// Returns `true` if `mode` is `Sliced` and its border insets do not fit inside `image_size`.
+pub fn SpriteImageMode.slice_border_out_of_bounds(
+    mode: SpriteImageMode,
+    image_size: vogelleiche_math.Vec2,
+) -> bool {
+    match mode {
+        .Sliced(slicer) => {
+            let total = slicer.border.min_inset.add(slicer.border.max_inset)
+            total.x >= image_size.x || total.y >= image_size.y
+        }
+        _ => false
+    }
+}
+
+/// Describes a 2D sprite to be rendered.
+@derive(Eq)
+pub struct Sprite {
+    pub image: vogelleiche_asset.handle.Handle
+    pub texture_atlas: Option<vogelleiche_image.TextureAtlas>
+    pub color: vogelleiche_color.Color
+    pub flip_x: bool
+    pub flip_y: bool
+    pub custom_size: Option<vogelleiche_math.Vec2>
+    pub rect: Option<vogelleiche_math.Rect>
+    pub image_mode: SpriteImageMode
+    pub alpha_mode: SpriteAlphaMode
+}
+
+/// Returns a default white sprite with an empty weak image handle.
+pub fn Sprite.default() -> Sprite {
+    Sprite {
+        image: vogelleiche_asset.handle.Handle.weak_from_id(vogelleiche_asset.id.AssetId.default_id())
+        texture_atlas: .None
+        color: vogelleiche_color.COLOR_WHITE
+        flip_x: false
+        flip_y: false
+        custom_size: .None
+        rect: .None
+        image_mode: .Auto
+        alpha_mode: .Blend
+    }
+}
+
+/// Creates a sprite displaying the given image handle.
+pub fn Sprite.from_image(image: vogelleiche_asset.handle.Handle) -> Sprite {
+    let s = Sprite.default()
+    s.image = image
+    s
+}
+
+/// Creates a solid-colored rectangular sprite with the given `color` and `size`.
+pub fn Sprite.from_color(color: vogelleiche_color.Color, size: vogelleiche_math.Vec2) -> Sprite {
+    let s = Sprite.default()
+    s.color = color
+    s.custom_size = .Some(size)
+    s
+}
+
+/// Creates a sprite from an image handle and a `TextureAtlas` tile selector.
+pub fn Sprite.from_atlas_image(
+    image: vogelleiche_asset.handle.Handle,
+    atlas: vogelleiche_image.TextureAtlas,
+) -> Sprite {
+    let s = Sprite.default()
+    s.image = image
+    s.texture_atlas = .Some(atlas)
+    s
+}
+
+/// Creates a default white sprite with the given `custom_size`.
+pub fn Sprite.sized(custom_size: vogelleiche_math.Vec2) -> Sprite {
+    let s = Sprite.default()
+    s.custom_size = .Some(custom_size)
+    s
+}
+
+/// Looks up the atlas tile `Rect` (in pixel coordinates) for a sprite's `texture_atlas`, if any.
+priv fn lookup_atlas_rect(
+    sprite: Sprite,
+    atlas_layouts: vogelleiche_asset.assets.Assets<vogelleiche_image.TextureAtlasLayout>,
+) -> Option<vogelleiche_math.Rect> {
+    let .Some(atlas) = sprite.texture_atlas else {
+        return .None
+    }
+    let id = vogelleiche_asset.id.AssetId.from_index(
+        vogelleiche_asset.id.AssetIndex.from_bits(atlas.layout_id),
+    )
+    let .Some(layout) = atlas_layouts.get(id) else {
+        return .None
+    }
+    match layout.get_rect(atlas.index) {
+        .Some(ur) => .Some(ur.as_rect())
+        .None => .None
+    }
+}
+
+/// Resolves the effective pixel-space texture `Rect` for `sprite`.
+pub fn Sprite.compute_texture_rect(
+    sprite: Sprite,
+    images: vogelleiche_asset.assets.Assets<vogelleiche_image.Image>,
+    atlas_layouts: vogelleiche_asset.assets.Assets<vogelleiche_image.TextureAtlasLayout>,
+) -> vogelleiche_math.Rect {
+    let image_size = match images.get(sprite.image.id()) {
+        .Some(img) => img.size_f32()
+        .None => vogelleiche_math.Vec2.one()
+    }
+
+    let atlas_rect = lookup_atlas_rect(sprite, atlas_layouts)
+    match (atlas_rect, sprite.rect) {
+        (.None, .None) => vogelleiche_math.Rect.new(0.0, 0.0, image_size.x, image_size.y)
+        (.None, .Some(sprite_rect)) => sprite_rect
+        (.Some(ar), .None) => ar
+        (.Some(ar), .Some(sprite_rect)) => vogelleiche_math.Rect {
+            min: sprite_rect.min.add(ar.min)
+            max: sprite_rect.max.add(ar.min)
+        }
+    }
+}
+
+/// Computes the rendered pixel size of `sprite` from `custom_size`, `rect`, `texture_atlas`,
+/// or the underlying `Image` asset.
+pub fn Sprite.compute_pixel_size(
+    sprite: Sprite,
+    images: vogelleiche_asset.assets.Assets<vogelleiche_image.Image>,
+    atlas_layouts: vogelleiche_asset.assets.Assets<vogelleiche_image.TextureAtlasLayout>,
+) -> Option<vogelleiche_math.Vec2> {
+    if sprite.custom_size is .Some(sz) {
+        return .Some(sz)
+    }
+    if sprite.rect is .Some(r) {
+        return .Some(r.size())
+    }
+    if sprite.texture_atlas is .Some(_) {
+        if lookup_atlas_rect(sprite, atlas_layouts) is .Some(ar) {
+            return .Some(ar.size())
+        }
+        return .None
+    }
+    match images.get(sprite.image.id()) {
+        .Some(img) => .Some(img.size_f32())
+        .None => .None
+    }
+}
+
+/// Computes the single scaled `TextureSlice` for `SpriteImageMode.Scale(scaling_mode)`.
+priv fn compute_scaled_slice(
+    scaling_mode: ScalingMode,
+    texture_rect: vogelleiche_math.Rect,
+    target_size: vogelleiche_math.Vec2,
+) -> TextureSlice {
+    let tex_size = texture_rect.size()
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 || target_size.x <= 0.0 || target_size.y <= 0.0 {
+        return TextureSlice {
+            texture_rect
+            draw_size: target_size
+            offset: vogelleiche_math.Vec2.zero()
+        }
+    }
+
+    let tex_ratio = tex_size.x / tex_size.y
+    let target_ratio = target_size.x / target_size.y
+
+    match scaling_mode {
+        .FillCenter => {
+            if tex_ratio > target_ratio {
+                let vis_w = tex_size.y * target_ratio
+                let extra_x = tex_size.x - vis_w
+                let min_x = texture_rect.min.x + extra_x * 0.5
+                TextureSlice {
+                    texture_rect: vogelleiche_math.Rect.new(min_x, texture_rect.min.y, min_x + vis_w, texture_rect.max.y)
+                    draw_size: target_size
+                    offset: vogelleiche_math.Vec2.zero()
+                }
+            } else {
+                let vis_h = tex_size.x / target_ratio
+                let extra_y = tex_size.y - vis_h
+                let min_y = texture_rect.min.y + extra_y * 0.5
+                TextureSlice {
+                    texture_rect: vogelleiche_math.Rect.new(texture_rect.min.x, min_y, texture_rect.max.x, min_y + vis_h)
+                    draw_size: target_size
+                    offset: vogelleiche_math.Vec2.zero()
+                }
+            }
+        }
+        .FillStart => {
+            if tex_ratio > target_ratio {
+                let vis_w = tex_size.y * target_ratio
+                TextureSlice {
+                    texture_rect: vogelleiche_math.Rect.new(texture_rect.min.x, texture_rect.min.y, texture_rect.min.x + vis_w, texture_rect.max.y)
+                    draw_size: target_size
+                    offset: vogelleiche_math.Vec2.zero()
+                }
+            } else {
+                let vis_h = tex_size.x / target_ratio
+                TextureSlice {
+                    texture_rect: vogelleiche_math.Rect.new(texture_rect.min.x, texture_rect.min.y, texture_rect.max.x, texture_rect.min.y + vis_h)
+                    draw_size: target_size
+                    offset: vogelleiche_math.Vec2.zero()
+                }
+            }
+        }
+        .FillEnd => {
+            if tex_ratio > target_ratio {
+                let vis_w = tex_size.y * target_ratio
+                let min_x = texture_rect.max.x - vis_w
+                TextureSlice {
+                    texture_rect: vogelleiche_math.Rect.new(min_x, texture_rect.min.y, texture_rect.max.x, texture_rect.max.y)
+                    draw_size: target_size
+                    offset: vogelleiche_math.Vec2.zero()
+                }
+            } else {
+                let vis_h = tex_size.x / target_ratio
+                let min_y = texture_rect.max.y - vis_h
+                TextureSlice {
+                    texture_rect: vogelleiche_math.Rect.new(texture_rect.min.x, min_y, texture_rect.max.x, texture_rect.max.y)
+                    draw_size: target_size
+                    offset: vogelleiche_math.Vec2.zero()
+                }
+            }
+        }
+        .FitCenter => {
+            let fit_size = if tex_ratio > target_ratio {
+                vogelleiche_math.Vec2.new(target_size.x, target_size.x / tex_ratio)
+            } else {
+                vogelleiche_math.Vec2.new(target_size.y * tex_ratio, target_size.y)
+            }
+            TextureSlice {
+                texture_rect
+                draw_size: fit_size
+                offset: vogelleiche_math.Vec2.zero()
+            }
+        }
+        .FitStart => {
+            let fit_size = if tex_ratio > target_ratio {
+                vogelleiche_math.Vec2.new(target_size.x, target_size.x / tex_ratio)
+            } else {
+                vogelleiche_math.Vec2.new(target_size.y * tex_ratio, target_size.y)
+            }
+            let diff = target_size.sub(fit_size)
+            TextureSlice {
+                texture_rect
+                draw_size: fit_size
+                offset: vogelleiche_math.Vec2.new(diff.x * -0.5, diff.y * 0.5)
+            }
+        }
+        .FitEnd => {
+            let fit_size = if tex_ratio > target_ratio {
+                vogelleiche_math.Vec2.new(target_size.x, target_size.x / tex_ratio)
+            } else {
+                vogelleiche_math.Vec2.new(target_size.y * tex_ratio, target_size.y)
+            }
+            let diff = target_size.sub(fit_size)
+            TextureSlice {
+                texture_rect
+                draw_size: fit_size
+                offset: vogelleiche_math.Vec2.new(diff.x * 0.5, diff.y * -0.5)
+            }
+        }
+    }
+}
+
+/// Computes the renderable `TextureSlice` list for `sprite` according to its `image_mode`.
+pub fn Sprite.compute_slices(
+    sprite: Sprite,
+    images: vogelleiche_asset.assets.Assets<vogelleiche_image.Image>,
+    atlas_layouts: vogelleiche_asset.assets.Assets<vogelleiche_image.TextureAtlasLayout>,
+) -> Vec<TextureSlice> {
+    let texture_rect = sprite.compute_texture_rect(images, atlas_layouts)
+    let draw_size = match sprite.custom_size {
+        .Some(sz) => sz
+        .None => texture_rect.size()
+    }
+
+    match sprite.image_mode {
+        .Auto => [
+            TextureSlice {
+                texture_rect
+                draw_size
+                offset: vogelleiche_math.Vec2.zero()
+            },
+        ]
+        .Scale(scaling_mode) => [
+            compute_scaled_slice(scaling_mode, texture_rect, draw_size),
+        ]
+        .Sliced(slicer) => compute_slices(slicer, texture_rect, draw_size)
+        .Tiled { tile_x, tile_y, stretch_value } => compute_tiled_slices(
+            texture_rect,
+            draw_size,
+            TileOptions { tile_x, tile_y, stretch_value },
+        )
+    }
+}
+
+/// Computes the local-space 3D `Aabb` for `sprite` given its `anchor`.
+pub fn Sprite.compute_aabb(
+    sprite: Sprite,
+    anchor: Anchor,
+    images: vogelleiche_asset.assets.Assets<vogelleiche_image.Image>,
+    atlas_layouts: vogelleiche_asset.assets.Assets<vogelleiche_image.TextureAtlasLayout>,
+) -> Option<vogelleiche_camera.Aabb> {
+    let .Some(size) = sprite.compute_pixel_size(images, atlas_layouts) else {
+        return .None
+    }
+    let a = anchor.as_vec()
+    let center = vogelleiche_math.Vec2.new(-a.x * size.x, -a.y * size.y).extend(0.0)
+    let half_extents = vogelleiche_math.Vec2.new(0.5 * size.x, 0.5 * size.y).extend(0.0)
+    .Some(vogelleiche_camera.Aabb.new(center, half_extents))
+}
+
+/// Maps a sprite-local 2D point into texture pixel coordinates.
+///
+/// Returns `.Ok(pixel_pos)` if the point lies inside the sprite's bounds, or `.Err(pixel_pos)`
+/// otherwise.
+pub fn Sprite.compute_pixel_space_point(
+    sprite: Sprite,
+    point_relative_to_sprite: vogelleiche_math.Vec2,
+    anchor: Anchor,
+    images: vogelleiche_asset.assets.Assets<vogelleiche_image.Image>,
+    atlas_layouts: vogelleiche_asset.assets.Assets<vogelleiche_image.TextureAtlasLayout>,
+) -> Result<vogelleiche_math.Vec2, vogelleiche_math.Vec2> {
+    let texture_rect = sprite.compute_texture_rect(images, atlas_layouts)
+    let sprite_size = match sprite.custom_size {
+        .Some(sz) => sz
+        .None => texture_rect.size()
+    }
+    let a = anchor.as_vec()
+    let sprite_center = vogelleiche_math.Vec2.new(-a.x * sprite_size.x, -a.y * sprite_size.y)
+    let rel = point_relative_to_sprite.sub(sprite_center)
+
+    if sprite.flip_x {
+        rel.x = -rel.x
+    }
+    // Texture coordinates increase downward (+Y down), whereas world coordinates are +Y up.
+    if !sprite.flip_y {
+        rel.y = -rel.y
+    }
+
+    if sprite_size.x == 0.0 || sprite_size.y == 0.0 {
+        return .Err(rel)
+    }
+
+    let tex_size = texture_rect.size()
+    let ratio = vogelleiche_math.Vec2.new(tex_size.x / sprite_size.x, tex_size.y / sprite_size.y)
+    let tex_center = texture_rect.center()
+    let pixel_point = vogelleiche_math.Vec2.new(
+        rel.x * ratio.x + tex_center.x,
+        rel.y * ratio.y + tex_center.y,
+    )
+
+    if texture_rect.contains(pixel_point) {
+        .Ok(pixel_point)
+    } else {
+        .Err(pixel_point)
+    }
+}

@@ -1,0 +1,408 @@
+namespace vogelleiche_sprite
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn approx_vec2(a: vogelleiche_math.Vec2, b: vogelleiche_math.Vec2, eps: f32) -> bool {
+    approx_eq(a.x, b.x, eps) && approx_eq(a.y, b.y, eps)
+}
+
+priv fn approx_rect(a: vogelleiche_math.Rect, b: vogelleiche_math.Rect, eps: f32) -> bool {
+    approx_vec2(a.min, b.min, eps) && approx_vec2(a.max, b.max, eps)
+}
+
+priv fn make_solid_image(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> vogelleiche_image.Image {
+    let pixel: [u8; 4] = [r, g, b, a]
+    vogelleiche_image.Image.new_fill(
+        vogelleiche_image.Extent3d.new_2d(w, h),
+        .D2,
+        pixel,
+        .Rgba8Unorm,
+    )
+}
+
+test "anchor presets and custom" {
+    assert(Anchor.center().as_vec() == vogelleiche_math.Vec2.new(0.0, 0.0))
+    assert(Anchor.default() == ANCHOR_CENTER)
+    assert(Anchor.bottom_left().as_vec() == vogelleiche_math.Vec2.new(-0.5, -0.5))
+    assert(Anchor.bottom_center().as_vec() == vogelleiche_math.Vec2.new(0.0, -0.5))
+    assert(Anchor.bottom_right().as_vec() == vogelleiche_math.Vec2.new(0.5, -0.5))
+    assert(Anchor.center_left().as_vec() == vogelleiche_math.Vec2.new(-0.5, 0.0))
+    assert(Anchor.center_right().as_vec() == vogelleiche_math.Vec2.new(0.5, 0.0))
+    assert(Anchor.top_left().as_vec() == vogelleiche_math.Vec2.new(-0.5, 0.5))
+    assert(Anchor.top_center().as_vec() == vogelleiche_math.Vec2.new(0.0, 0.5))
+    assert(Anchor.top_right().as_vec() == vogelleiche_math.Vec2.new(0.5, 0.5))
+
+    let custom = Anchor.custom(vogelleiche_math.Vec2.new(0.25, -0.75))
+    assert(custom.as_vec() == vogelleiche_math.Vec2.new(0.25, -0.75))
+}
+
+test "border rect constructors and arithmetic" {
+    let b_all = BorderRect.all(10.0)
+    assert(b_all == BorderRect.square(10.0))
+    assert(b_all.min_inset() == vogelleiche_math.Vec2.new(10.0, 10.0))
+    assert(b_all.max_inset() == vogelleiche_math.Vec2.new(10.0, 10.0))
+
+    let b_axes = BorderRect.axes(8.0, 4.0)
+    assert(b_axes.min_inset == vogelleiche_math.Vec2.new(8.0, 4.0))
+    assert(b_axes.max_inset == vogelleiche_math.Vec2.new(8.0, 4.0))
+
+    let b_new = BorderRect.new(2.0, 6.0, 4.0, 8.0)
+    assert(b_new.min_inset == vogelleiche_math.Vec2.new(2.0, 4.0))
+    assert(b_new.max_inset == vogelleiche_math.Vec2.new(6.0, 8.0))
+
+    let doubled = b_new.mul_scalar(2.0)
+    assert(doubled.min_inset == vogelleiche_math.Vec2.new(4.0, 8.0))
+    assert(doubled.max_inset == vogelleiche_math.Vec2.new(12.0, 16.0))
+    assert(doubled.div_scalar(2.0) == b_new)
+    assert(b_new.add(b_new) == doubled)
+    assert(doubled.sub(b_new) == b_new)
+}
+
+test "9-slice stretch, tiled edges and center, and corner downscaling" {
+    let tex_rect = vogelleiche_math.Rect.new(0.0, 0.0, 40.0, 40.0)
+
+    // 1. Standard 9-slice stretch: 9 slices, corners remain 10x10, center stretches to 80x40.
+    let slicer_stretch = TextureSlicer.new(BorderRect.all(10.0))
+    let slices = compute_slices(slicer_stretch, tex_rect, vogelleiche_math.Vec2.new(100.0, 60.0))
+    assert(slices.len() == 9)
+
+    // Top-left corner
+    assert(approx_vec2(slices[0].draw_size, vogelleiche_math.Vec2.new(10.0, 10.0), 0.001))
+    assert(approx_vec2(slices[0].offset, vogelleiche_math.Vec2.new(-45.0, 25.0), 0.001))
+    assert(approx_rect(slices[0].texture_rect, vogelleiche_math.Rect.new(0.0, 0.0, 10.0, 10.0), 0.001))
+
+    // Center slice (index 4)
+    assert(approx_vec2(slices[4].draw_size, vogelleiche_math.Vec2.new(80.0, 40.0), 0.001))
+    assert(approx_vec2(slices[4].offset, vogelleiche_math.Vec2.new(0.0, 0.0), 0.001))
+    assert(approx_rect(slices[4].texture_rect, vogelleiche_math.Rect.new(10.0, 10.0, 30.0, 30.0), 0.001))
+
+    // Bottom-right corner (index 8)
+    assert(approx_vec2(slices[8].draw_size, vogelleiche_math.Vec2.new(10.0, 10.0), 0.001))
+    assert(approx_vec2(slices[8].offset, vogelleiche_math.Vec2.new(45.0, -25.0), 0.001))
+    assert(approx_rect(slices[8].texture_rect, vogelleiche_math.Rect.new(30.0, 30.0, 40.0, 40.0), 0.001))
+
+    // 2. Tiled edges + tiled center: center texture is 20x20, draw_center is 50x40
+    // With stretch_value=1.0:
+    //   - top/bottom edges: 50 / 20 = 2 full + 1 partial (3 tiles each = 6)
+    //   - left/right edges: 40 / 20 = 2 full tiles each (= 4)
+    //   - center: 3 cols x 2 rows = 6 tiles
+    //   - corners: 4
+    //   Total = 4 + 6 + 4 + 6 = 20 slices, total covered area = 70 * 60 = 4200
+    let slicer_tiled = TextureSlicer.new(BorderRect.all(10.0))
+    slicer_tiled.sides_scale_mode = .Tile { stretch_value: 1.0 }
+    slicer_tiled.center_scale_mode = .Tile { stretch_value: 1.0 }
+    let tiled_slices = compute_slices(slicer_tiled, tex_rect, vogelleiche_math.Vec2.new(70.0, 60.0))
+    assert(tiled_slices.len() == 20)
+    let area: f32 = 0.0
+    for s in tiled_slices {
+        area += s.draw_size.x * s.draw_size.y
+    }
+    assert(approx_eq(area, 70.0 * 60.0, 0.01))
+
+    // 3. Corner downscaling when draw_size is smaller than combined borders:
+    // Borders left+right = 20, top+bottom = 20, draw_size = (10, 20) -> corner_scale = 0.5
+    // Corners shrink to 5x5, horizontal center becomes 0 (omitted), vertical center = 10 ->
+    // 4 corners + 2 side edges (left & right) = 6 slices, total area = 10 * 20 = 200.
+    let small_slices = compute_slices(slicer_stretch, tex_rect, vogelleiche_math.Vec2.new(10.0, 20.0))
+    assert(small_slices.len() == 6)
+    assert(approx_vec2(small_slices[0].draw_size, vogelleiche_math.Vec2.new(5.0, 5.0), 0.001))
+    let small_area: f32 = 0.0
+    for s in small_slices {
+        small_area += s.draw_size.x * s.draw_size.y
+    }
+    assert(approx_eq(small_area, 200.0, 0.01))
+
+    // 4. Standalone compute_tiled_slices
+    let plain_tiled = compute_tiled_slices(
+        vogelleiche_math.Rect.new(0.0, 0.0, 10.0, 10.0),
+        vogelleiche_math.Vec2.new(25.0, 10.0),
+        TileOptions { tile_x: true, tile_y: false, stretch_value: 1.0 },
+    )
+    assert(plain_tiled.len() == 3)
+    assert(approx_eq(plain_tiled[2].draw_size.x, 5.0, 0.001))
+    assert(approx_eq(plain_tiled[2].texture_rect.width(), 5.0, 0.001))
+}
+
+test "sprite scaling modes Fill and Fit" {
+    let images = vogelleiche_asset.assets.Assets.new<vogelleiche_image.Image>()
+    let atlases = vogelleiche_asset.assets.Assets.new<vogelleiche_image.TextureAtlasLayout>()
+    // 200x100 (2:1 aspect) texture drawn into 100x100 (1:1 aspect) target
+    let handle = images.add(make_solid_image(200, 100, 255, 255, 255, 255))
+
+    let sp = Sprite.from_image(handle)
+    sp.custom_size = .Some(vogelleiche_math.Vec2.new(100.0, 100.0))
+
+    // FillCenter: crops horizontally to middle [50..150, 0..100]
+    sp.image_mode = .Scale(.FillCenter)
+    let fill_c = sp.compute_slices(images, atlases)
+    assert(fill_c.len() == 1)
+    assert(approx_rect(fill_c[0].texture_rect, vogelleiche_math.Rect.new(50.0, 0.0, 150.0, 100.0), 0.001))
+    assert(approx_vec2(fill_c[0].draw_size, vogelleiche_math.Vec2.new(100.0, 100.0), 0.001))
+
+    // FillStart: keeps left [0..100, 0..100]
+    sp.image_mode = .Scale(.FillStart)
+    let fill_s = sp.compute_slices(images, atlases)
+    assert(approx_rect(fill_s[0].texture_rect, vogelleiche_math.Rect.new(0.0, 0.0, 100.0, 100.0), 0.001))
+
+    // FillEnd: keeps right [100..200, 0..100]
+    sp.image_mode = .Scale(.FillEnd)
+    let fill_e = sp.compute_slices(images, atlases)
+    assert(approx_rect(fill_e[0].texture_rect, vogelleiche_math.Rect.new(100.0, 0.0, 200.0, 100.0), 0.001))
+
+    // FitCenter: whole texture fits into 100x50 centered at (0, 0)
+    sp.image_mode = .Scale(.FitCenter)
+    let fit_c = sp.compute_slices(images, atlases)
+    assert(approx_rect(fit_c[0].texture_rect, vogelleiche_math.Rect.new(0.0, 0.0, 200.0, 100.0), 0.001))
+    assert(approx_vec2(fit_c[0].draw_size, vogelleiche_math.Vec2.new(100.0, 50.0), 0.001))
+    assert(approx_vec2(fit_c[0].offset, vogelleiche_math.Vec2.new(0.0, 0.0), 0.001))
+
+    // FitStart: top-aligned -> offset (0, +25)
+    sp.image_mode = .Scale(.FitStart)
+    let fit_s = sp.compute_slices(images, atlases)
+    assert(approx_vec2(fit_s[0].draw_size, vogelleiche_math.Vec2.new(100.0, 50.0), 0.001))
+    assert(approx_vec2(fit_s[0].offset, vogelleiche_math.Vec2.new(0.0, 25.0), 0.001))
+
+    // FitEnd: bottom-aligned -> offset (0, -25)
+    sp.image_mode = .Scale(.FitEnd)
+    let fit_e = sp.compute_slices(images, atlases)
+    assert(approx_vec2(fit_e[0].draw_size, vogelleiche_math.Vec2.new(100.0, 50.0), 0.001))
+    assert(approx_vec2(fit_e[0].offset, vogelleiche_math.Vec2.new(0.0, -25.0), 0.001))
+}
+
+test "sprite compute_aabb and pixel size" {
+    let images = vogelleiche_asset.assets.Assets.new<vogelleiche_image.Image>()
+    let atlases = vogelleiche_asset.assets.Assets.new<vogelleiche_image.TextureAtlasLayout>()
+    let handle = images.add(make_solid_image(40, 20, 255, 255, 255, 255))
+
+    let sp = Sprite.from_image(handle)
+    assert(sp.compute_pixel_size(images, atlases) == .Some(vogelleiche_math.Vec2.new(40.0, 20.0)))
+
+    let .Some(aabb_center) = sp.compute_aabb(ANCHOR_CENTER, images, atlases) else {
+        assert(false)
+        return
+    }
+    assert(aabb_center.center == vogelleiche_math.Vec3.new(0.0, 0.0, 0.0))
+    assert(aabb_center.half_extents == vogelleiche_math.Vec3.new(20.0, 10.0, 0.0))
+
+    // With custom rect [0..0.5, 0..1.0] and TOP_RIGHT anchor
+    sp.rect = .Some(vogelleiche_math.Rect.new(0.0, 0.0, 0.5, 1.0))
+    let .Some(aabb_tr) = sp.compute_aabb(ANCHOR_TOP_RIGHT, images, atlases) else {
+        assert(false)
+        return
+    }
+    assert(aabb_tr.center == vogelleiche_math.Vec3.new(-0.25, -0.5, 0.0))
+    assert(aabb_tr.half_extents == vogelleiche_math.Vec3.new(0.25, 0.5, 0.0))
+
+    // Solid color sprite
+    let color_sp = Sprite.from_color(vogelleiche_color.COLOR_BLACK, vogelleiche_math.Vec2.new(50.0, 100.0))
+    let .Some(aabb_color) = color_sp.compute_aabb(ANCHOR_BOTTOM_LEFT, images, atlases) else {
+        assert(false)
+        return
+    }
+    assert(aabb_color.center == vogelleiche_math.Vec3.new(25.0, 50.0, 0.0))
+    assert(aabb_color.half_extents == vogelleiche_math.Vec3.new(25.0, 50.0, 0.0))
+}
+
+test "text2d, text2d shadow, and text2d bounds" {
+    let t = Text2d.new("hello vogelleiche")
+    assert(!t.is_empty())
+    assert(t.len() == 17)
+    assert(t.as_str() == "hello vogelleiche")
+    assert(Text2d.default().is_empty())
+
+    let shadow = Text2dShadow.default()
+    assert(shadow.offset == vogelleiche_math.Vec2.new(4.0, -4.0))
+    assert(shadow.color == vogelleiche_color.COLOR_BLACK)
+
+    let custom_shadow = Text2dShadow.new(
+        vogelleiche_math.Vec2.new(2.0, -2.0),
+        vogelleiche_color.COLOR_WHITE,
+    )
+    assert(custom_shadow.offset == vogelleiche_math.Vec2.new(2.0, -2.0))
+
+    let b = Text2dBounds.new(320.0, 120.0)
+    let tb = b.to_text_bounds()
+    assert(Text2dBounds.from_text_bounds(tb) == b)
+
+    let aabb = compute_text2d_aabb(vogelleiche_math.Vec2.new(100.0, 40.0), ANCHOR_TOP_LEFT)
+    assert(aabb.center == vogelleiche_math.Vec3.new(50.0, -20.0, 0.0))
+    assert(aabb.half_extents == vogelleiche_math.Vec3.new(50.0, 20.0, 0.0))
+}
+
+test "pick_sprite bounding box and alpha threshold on rotated sprite" {
+    let images = vogelleiche_asset.assets.Assets.new<vogelleiche_image.Image>()
+    let atlases = vogelleiche_asset.assets.Assets.new<vogelleiche_image.TextureAtlasLayout>()
+
+    // 4x2 image: left half (x=0,1) transparent (alpha=0), right half (x=2,3) opaque white (alpha=255)
+    let img = make_solid_image(4, 2, 255, 255, 255, 0)
+    let opaque = vogelleiche_color.Color.srgba(1.0, 1.0, 1.0, 1.0)
+    let y: u32 = 0
+    while y < 2 {
+        let x: u32 = 2
+        while x < 4 {
+            try {
+                img.set_color_at(x, y, opaque)?
+            } catch {
+                _ => assert(false)
+            }
+            x += 1
+        }
+        y += 1
+    }
+
+    let handle = images.add(move img)
+    let sprite = Sprite.from_image(handle)
+
+    // Rotate 90 degrees counter-clockwise around Z and translate to (10, 20, 0).
+    // Local +X (right half, opaque) maps to World +Y -> around (10, 21).
+    // Local -X (left half, transparent) maps to World -Y -> around (10, 19).
+    let half_pi: f32 = 1.5707963
+    let tf = vogelleiche_transform.Transform.from_xyz(10.0, 20.0, 0.0)
+        .with_rotation(vogelleiche_math.Quat.from_rotation_z(half_pi))
+    let gtf = vogelleiche_transform.GlobalTransform.from_transform(tf)
+
+    // Point over opaque half: (10, 21) -> hits both BoundingBox and AlphaThreshold(0.1)
+    let hit_opaque_bb = pick_sprite(
+        sprite,
+        gtf,
+        ANCHOR_CENTER,
+        vogelleiche_math.Vec2.new(10.0, 21.0),
+        .BoundingBox,
+        images,
+        atlases,
+    )
+    assert(hit_opaque_bb.is_some())
+
+    let hit_opaque_alpha = pick_sprite(
+        sprite,
+        gtf,
+        ANCHOR_CENTER,
+        vogelleiche_math.Vec2.new(10.0, 21.0),
+        .AlphaThreshold(0.1),
+        images,
+        atlases,
+    )
+    assert(hit_opaque_alpha.is_some())
+
+    // Point over transparent half: (10, 19) -> hits BoundingBox, misses AlphaThreshold(0.1)
+    let hit_trans_bb = pick_sprite(
+        sprite,
+        gtf,
+        ANCHOR_CENTER,
+        vogelleiche_math.Vec2.new(10.0, 19.0),
+        .BoundingBox,
+        images,
+        atlases,
+    )
+    assert(hit_trans_bb.is_some())
+
+    let hit_trans_alpha = pick_sprite(
+        sprite,
+        gtf,
+        ANCHOR_CENTER,
+        vogelleiche_math.Vec2.new(10.0, 19.0),
+        .AlphaThreshold(0.1),
+        images,
+        atlases,
+    )
+    assert(hit_trans_alpha.is_none())
+
+    // Point outside rotated sprite bounds: (15, 20) -> misses both
+    let miss_out = pick_sprite(
+        sprite,
+        gtf,
+        ANCHOR_CENTER,
+        vogelleiche_math.Vec2.new(15.0, 20.0),
+        .BoundingBox,
+        images,
+        atlases,
+    )
+    assert(miss_out.is_none())
+
+    // Flip X: now local -X (world (10, 19)) samples the opaque right half of the texture!
+    let flipped = Sprite.from_image(handle)
+    flipped.flip_x = true
+    let hit_flipped_alpha = pick_sprite(
+        flipped,
+        gtf,
+        ANCHOR_CENTER,
+        vogelleiche_math.Vec2.new(10.0, 19.0),
+        .AlphaThreshold(0.1),
+        images,
+        atlases,
+    )
+    assert(hit_flipped_alpha.is_some())
+
+    let miss_flipped_alpha = pick_sprite(
+        flipped,
+        gtf,
+        ANCHOR_CENTER,
+        vogelleiche_math.Vec2.new(10.0, 21.0),
+        .AlphaThreshold(0.1),
+        images,
+        atlases,
+    )
+    assert(miss_flipped_alpha.is_none())
+}
+
+test "sprite atlas, rect offset, image mode helpers, and pixel space point" {
+    let mut_images = vogelleiche_asset.assets.Assets.new<vogelleiche_image.Image>()
+    let atlases = vogelleiche_asset.assets.Assets.new<vogelleiche_image.TextureAtlasLayout>()
+    let img_handle = mut_images.add(make_solid_image(64, 32, 255, 255, 255, 255))
+
+    let layout = vogelleiche_image.TextureAtlasLayout.from_grid(
+        vogelleiche_math.UVec2.new(16, 16),
+        4,
+        2,
+        .None,
+        .None,
+    )
+    let layout_handle = atlases.add(move layout)
+    let .Some(layout_idx) = layout_handle.id().as_index() else {
+        assert(false)
+        return
+    }
+    let atlas = vogelleiche_image.TextureAtlas.new(layout_idx.to_bits(), 5)
+    // Tile 5 in 4x2 grid of 16x16: col=1 (x=16..32), row=1 (y=16..32)
+    let atlas_sprite = Sprite.from_atlas_image(img_handle, atlas)
+    assert(atlas_sprite.compute_pixel_size(mut_images, atlases) == .Some(vogelleiche_math.Vec2.new(16.0, 16.0)))
+    assert(atlas_sprite.compute_texture_rect(mut_images, atlases) == vogelleiche_math.Rect.new(16.0, 16.0, 32.0, 32.0))
+
+    // Sub-rect relative to atlas tile
+    let sub_sprite = Sprite.from_atlas_image(img_handle, atlas)
+    sub_sprite.rect = .Some(vogelleiche_math.Rect.new(2.0, 4.0, 10.0, 12.0))
+    assert(sub_sprite.compute_texture_rect(mut_images, atlases) == vogelleiche_math.Rect.new(18.0, 20.0, 26.0, 28.0))
+
+    // SpriteImageMode helpers
+    let sliced_mode = SpriteImageMode.Sliced(TextureSlicer.new(BorderRect.all(10.0)))
+    assert(sliced_mode.uses_slices())
+    assert(sliced_mode.scale() == .None)
+    assert(sliced_mode.slice_border_out_of_bounds(vogelleiche_math.Vec2.new(20.0, 30.0)))
+    assert(!sliced_mode.slice_border_out_of_bounds(vogelleiche_math.Vec2.new(25.0, 30.0)))
+
+    let scaled_mode = SpriteImageMode.Scale(.FitStart)
+    assert(!scaled_mode.uses_slices())
+    assert(scaled_mode.scale() == .Some(.FitStart))
+
+    let tiled_mode = SpriteImageMode.Tiled { tile_x: true, tile_y: false, stretch_value: 1.0 }
+    assert(tiled_mode.uses_slices())
+
+    // Color sprite pixel space point
+    let color_sp = Sprite.sized(vogelleiche_math.Vec2.new(10.0, 20.0))
+    let center_pt = color_sp.compute_pixel_space_point(
+        vogelleiche_math.Vec2.zero(),
+        ANCHOR_CENTER,
+        mut_images,
+        atlases,
+    )
+    assert(center_pt.is_ok())
+    let out_pt = color_sp.compute_pixel_space_point(
+        vogelleiche_math.Vec2.new(20.0, 0.0),
+        ANCHOR_CENTER,
+        mut_images,
+        atlases,
+    )
+    assert(out_pt.is_err())
+}
