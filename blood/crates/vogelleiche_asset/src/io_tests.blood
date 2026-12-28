@@ -1,0 +1,97 @@
+namespace vogelleiche_asset.io
+
+test "memory asset reader crud and directory listing" {
+    let reader = MemoryAssetReader.new()
+    reader.write("textures/grass.png", std.bytes.of_str("PNG_GRASS"))
+    reader.write("textures/stone.png", std.bytes.of_str("PNG_STONE"))
+    reader.write("shaders/pbr.wgsl", std.bytes.of_str("fn main() {}"))
+    reader.write_meta("textures/grass.png", std.bytes.of_str("meta:1.0"))
+
+    let grass = reader.read("textures/grass.png")?
+    assert(std.text.from_utf8(grass)? == "PNG_GRASS")
+
+    let meta = reader.read_meta("textures/grass.png")?
+    assert(std.text.from_utf8(meta)? == "meta:1.0")
+
+    assert(reader.is_directory(""))
+    assert(reader.is_directory("textures"))
+    assert(!reader.is_directory("textures/grass.png"))
+
+    let root_entries = reader.read_directory("")?
+    assert(root_entries.len() == 2)
+    assert(root_entries[0] == "shaders")
+    assert(root_entries[1] == "textures")
+
+    let tex_entries = reader.read_directory("textures")?
+    assert(tex_entries.len() == 2)
+    assert(tex_entries[0] == "grass.png")
+    assert(tex_entries[1] == "stone.png")
+
+    // Reading a directory as a file fails with IsDirectory.
+    let is_dir_err = try {
+        let _ = reader.read("textures")?
+        false
+    } catch {
+        err => err is .IsDirectory(_)
+    }
+    assert(is_dir_err)
+
+    // Remove and confirm NotFound.
+    assert(reader.remove("textures/stone.png"))
+    assert(!reader.remove("textures/stone.png"))
+    let nf_err = try {
+        let _ = reader.read("textures/stone.png")?
+        false
+    } catch {
+        err => err is .NotFound(_)
+    }
+    assert(nf_err)
+}
+
+test "fs asset reader with MemFs and asset sources registry" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/assets/levels")?
+        std.sys.write_text("/assets/levels/intro.txt", "welcome")?
+        std.sys.write_text("/assets/levels/intro.txt.meta", "loader:txt")?
+        std.sys.write_text("/assets/levels/boss.txt", "dragon")?
+
+        let fs_reader = FsAssetReader.new("/assets")
+        assert(fs_reader.exists("levels/intro.txt"))
+        assert(!fs_reader.exists("levels/missing.txt"))
+
+        let data = fs_reader.read("levels/intro.txt")?
+        assert(std.text.from_utf8(data)? == "welcome")
+
+        let meta = fs_reader.read_meta("levels/intro.txt")?
+        assert(std.text.from_utf8(meta)? == "loader:txt")
+
+        let dir_list = fs_reader.read_directory("levels")?
+        assert(dir_list.len() == 3)
+        assert(dir_list[0] == "boss.txt")
+        assert(dir_list[1] == "intro.txt")
+        assert(dir_list[2] == "intro.txt.meta")
+
+        // Path traversal is rejected.
+        let escape_err = try {
+            let _ = fs_reader.read("../etc/passwd")?
+            false
+        } catch {
+            err => err is .InvalidPath(_)
+        }
+        assert(escape_err)
+
+        // AssetSources registry routes Default -> Fs and embedded:// -> Memory.
+        let mem = MemoryAssetReader.new()
+        mem.write("builtin.txt", std.bytes.of_str("embedded_payload"))
+
+        let sources = AssetSources.new()
+        sources.register(AssetSource.fs(.Default, move fs_reader))
+        sources.register(AssetSource.memory(.Name("embedded"), move mem))
+        assert(sources.len() == 2)
+
+        let p_fs = vogelleiche_asset.path.AssetPath.parse("levels/boss.txt")?
+        let p_mem = vogelleiche_asset.path.AssetPath.parse("embedded://builtin.txt")?
+        assert(std.text.from_utf8(sources.read_bytes(p_fs)?)? == "dragon")
+        assert(std.text.from_utf8(sources.read_bytes(p_mem)?)? == "embedded_payload")
+    }
+}

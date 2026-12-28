@@ -1,0 +1,280 @@
+namespace vogelleiche_asset.handle
+
+/// Identifies a specific handle instance (pairing its `AssetId` with an optional strong token).
+@derive(Copy, Eq, Ord, Hash)
+pub struct HandleId {
+    pub asset_id: vogelleiche_asset.id.AssetId
+    pub token: u64
+}
+
+/// Constructs a `HandleId`.
+pub fn HandleId.new(asset_id: vogelleiche_asset.id.AssetId, token: u64) -> HandleId {
+    HandleId { asset_id, token }
+}
+
+/// Reference to an asset managed by `Assets<A>` and `AssetHandleAllocator`.
+///
+/// - `Strong`: keeps an asset alive via explicit reference counting in `AssetHandleAllocator`.
+/// - `Weak`: references an asset by `AssetId` without affecting its reference count.
+/// - `Uuid`: stable UUID-keyed handle that never participates in index ref-counting.
+@derive(Copy, Eq, Hash)
+pub enum Handle {
+    Strong { id: vogelleiche_asset.id.AssetId, token: u64 }
+    Weak { id: vogelleiche_asset.id.AssetId }
+    Uuid { uuid: vogelleiche_asset.id.Uuid128 }
+}
+
+/// Creates a weak handle referencing `id`.
+pub fn Handle.weak_from_id(id: vogelleiche_asset.id.AssetId) -> Handle {
+    .Weak { id }
+}
+
+/// Creates a UUID-backed handle.
+pub fn Handle.from_uuid(uuid: vogelleiche_asset.id.Uuid128) -> Handle {
+    .Uuid { uuid }
+}
+
+/// Returns the `AssetId` referenced by this handle.
+pub fn Handle.id(h: Handle) -> vogelleiche_asset.id.AssetId {
+    match h {
+        .Strong { id, .. } => id
+        .Weak { id } => id
+        .Uuid { uuid } => vogelleiche_asset.id.AssetId.from_uuid(uuid)
+    }
+}
+
+/// Returns the `HandleId` (asset ID + handle token; `0` for `Weak`/`Uuid`).
+pub fn Handle.handle_id(h: Handle) -> HandleId {
+    match h {
+        .Strong { id, token } => HandleId { asset_id: id, token }
+        .Weak { id } => HandleId { asset_id: id, token: 0 }
+        .Uuid { uuid } => HandleId { asset_id: vogelleiche_asset.id.AssetId.from_uuid(uuid), token: 0 }
+    }
+}
+
+/// Returns `true` if this is a `Handle.Strong`.
+pub fn Handle.is_strong(h: Handle) -> bool {
+    h is .Strong { .. }
+}
+
+/// Returns `true` if this is a `Handle.Weak`.
+pub fn Handle.is_weak(h: Handle) -> bool {
+    h is .Weak { .. }
+}
+
+/// Returns `true` if this is a `Handle.Uuid`.
+pub fn Handle.is_uuid(h: Handle) -> bool {
+    h is .Uuid { .. }
+}
+
+/// Downgrades any handle to a `Handle.Weak` pointing to the same `AssetId`.
+pub fn Handle.weak(h: Handle) -> Handle {
+    .Weak { id: h.id() }
+}
+
+impl std.Show for Handle {
+    fn show(h: Handle, mut s: str) {
+        match h {
+            .Strong { id, token } => {
+                s.push("Handle.Strong(token: ${token}, ")
+                match id {
+                    .Index { index } => s.push("${index.index}v${index.generation})")
+                    .Uuid { uuid } => s.push("${uuid.hi}:${uuid.lo})")
+                }
+            }
+            .Weak { id } => {
+                s.push("Handle.Weak(")
+                match id {
+                    .Index { index } => s.push("${index.index}v${index.generation})")
+                    .Uuid { uuid } => s.push("${uuid.hi}:${uuid.lo})")
+                }
+            }
+            .Uuid { uuid } => {
+                s.push("Handle.Uuid(${uuid.hi}:${uuid.lo})")
+            }
+        }
+    }
+}
+
+/// Notification emitted when the last strong handle to an `AssetIndex` is dropped.
+@derive(Copy, Eq)
+pub struct DropEvent {
+    pub index: vogelleiche_asset.id.AssetIndex
+}
+
+@derive(Copy, Eq)
+priv struct SlotEntry {
+    pub generation: u32
+    pub alive: bool
+    pub strong_count: u64
+}
+
+/// Generational `AssetIndex` allocator with explicit strong-handle reference counting
+/// and drop-event notifications.
+pub struct AssetHandleAllocator {
+    priv slots: Vec<SlotEntry>
+    priv free_list: Vec<u32>
+    priv active_tokens: Set<u64>
+    priv next_token: u64
+    priv drop_events: Vec<DropEvent>
+}
+
+/// Creates a new empty `AssetHandleAllocator`.
+pub fn AssetHandleAllocator.new() -> AssetHandleAllocator {
+    AssetHandleAllocator {
+        slots: []
+        free_list: []
+        active_tokens: Set.new()
+        next_token: 1
+        drop_events: []
+    }
+}
+
+/// Allocates a new generational `AssetIndex` (recycling freed slots with a bumped generation)
+/// and returns a `Handle.Strong` with reference count `1`.
+pub fn AssetHandleAllocator.reserve(mut alloc: AssetHandleAllocator) -> Handle {
+    let idx: vogelleiche_asset.id.AssetIndex = if !alloc.free_list.is_empty() {
+        let recycled = try { alloc.free_list.pop()? } catch { NotFound => 0 }
+        let slot_i = recycled.to_u64()
+        let gen = alloc.slots[slot_i].generation
+        alloc.slots[slot_i] = SlotEntry {
+            generation: gen
+            alive: true
+            strong_count: 1
+        }
+        vogelleiche_asset.id.AssetIndex.new(recycled, gen)
+    } else {
+        let raw_idx = alloc.slots.len().to_u32()
+        alloc.slots.push(SlotEntry {
+            generation: 0
+            alive: true
+            strong_count: 1
+        })
+        vogelleiche_asset.id.AssetIndex.new(raw_idx, 0)
+    }
+
+    let token = alloc.next_token
+    alloc.next_token += 1
+    let _ = alloc.active_tokens.insert(token)
+    .Strong { id: vogelleiche_asset.id.AssetId.from_index(idx), token }
+}
+
+/// Clones a live `Handle.Strong`, incrementing its asset's strong reference count
+/// and issuing a distinct handle token. Non-strong or stale handles are returned unchanged.
+pub fn AssetHandleAllocator.clone_strong(mut alloc: AssetHandleAllocator, h: Handle) -> Handle {
+    match h {
+        .Strong { id, token } => {
+            if !alloc.active_tokens.contains(token) {
+                return h
+            }
+            if id is .Index { index } {
+                let slot_i = index.index.to_u64()
+                if slot_i < alloc.slots.len() {
+                    let entry = alloc.slots[slot_i]
+                    if entry.alive && entry.generation == index.generation {
+                        alloc.slots[slot_i] = SlotEntry {
+                            generation: entry.generation
+                            alive: true
+                            strong_count: entry.strong_count + 1
+                        }
+                        let new_token = alloc.next_token
+                        alloc.next_token += 1
+                        let _ = alloc.active_tokens.insert(new_token)
+                        return .Strong { id, token: new_token }
+                    }
+                }
+            }
+            h
+        }
+        .Weak { .. } => h
+        .Uuid { .. } => h
+    }
+}
+
+/// Drops a `Handle.Strong`, decrementing its strong reference count.
+///
+/// Returns `true` if this drop caused the strong reference count to reach `0`
+/// (in which case a `DropEvent` is enqueued). Duplicate drops of the same token are ignored.
+pub fn AssetHandleAllocator.drop_handle(mut alloc: AssetHandleAllocator, h: Handle) -> bool {
+    match h {
+        .Strong { id, token } => {
+            if !alloc.active_tokens.remove(token) {
+                return false
+            }
+            if id is .Index { index } {
+                let slot_i = index.index.to_u64()
+                if slot_i < alloc.slots.len() {
+                    let entry = alloc.slots[slot_i]
+                    if entry.alive && entry.generation == index.generation && entry.strong_count > 0 {
+                        let next_count = entry.strong_count - 1
+                        alloc.slots[slot_i] = SlotEntry {
+                            generation: entry.generation
+                            alive: true
+                            strong_count: next_count
+                        }
+                        if next_count == 0 {
+                            alloc.drop_events.push(DropEvent { index })
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .Weak { .. } => false
+        .Uuid { .. } => false
+    }
+}
+
+/// Releases an `AssetIndex` slot back to the free list and bumps its generation
+/// so any previously issued handles to that slot are rejected as stale.
+pub fn AssetHandleAllocator.release_index(mut alloc: AssetHandleAllocator, index: vogelleiche_asset.id.AssetIndex) -> bool {
+    let slot_i = index.index.to_u64()
+    if slot_i >= alloc.slots.len() {
+        return false
+    }
+    let entry = alloc.slots[slot_i]
+    if !entry.alive || entry.generation != index.generation {
+        return false
+    }
+    alloc.slots[slot_i] = SlotEntry {
+        generation: entry.generation + 1
+        alive: false
+        strong_count: 0
+    }
+    alloc.free_list.push(index.index)
+    true
+}
+
+/// Returns the current strong handle reference count for `index` (`0` if stale or unused).
+pub fn AssetHandleAllocator.strong_count(alloc: AssetHandleAllocator, index: vogelleiche_asset.id.AssetIndex) -> u64 {
+    let slot_i = index.index.to_u64()
+    if slot_i >= alloc.slots.len() {
+        return 0
+    }
+    let entry = alloc.slots[slot_i]
+    if !entry.alive || entry.generation != index.generation {
+        return 0
+    }
+    entry.strong_count
+}
+
+/// Returns `true` if `index` refers to a live (non-released) slot with matching generation.
+pub fn AssetHandleAllocator.is_alive(alloc: AssetHandleAllocator, index: vogelleiche_asset.id.AssetIndex) -> bool {
+    let slot_i = index.index.to_u64()
+    if slot_i >= alloc.slots.len() {
+        return false
+    }
+    let entry = alloc.slots[slot_i]
+    entry.alive && entry.generation == index.generation
+}
+
+/// Returns the total number of live strong handle tokens currently tracked.
+pub fn AssetHandleAllocator.live_handle_count(alloc: AssetHandleAllocator) -> u64 {
+    alloc.active_tokens.len()
+}
+
+/// Drains and returns all pending `DropEvent`s emitted since the last drain.
+pub fn AssetHandleAllocator.drain_drop_events(mut alloc: AssetHandleAllocator) -> Vec<DropEvent> {
+    std.mem.replace(mut alloc.drop_events, [])
+}

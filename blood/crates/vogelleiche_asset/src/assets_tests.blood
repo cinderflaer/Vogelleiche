@@ -1,0 +1,101 @@
+namespace vogelleiche_asset.assets
+
+@derive(Eq)
+priv struct TextureAsset {
+    pub width: u32
+    pub height: u32
+    pub label: str
+}
+
+test "assets crud generation recycling and events" {
+    let store: Assets<TextureAsset> = Assets.new()
+    assert(store.is_empty())
+    assert(store.len() == 0)
+
+    // Add asset -> emits Added.
+    let h0 = store.add(TextureAsset { width: 64, height: 64, label: "brick" })
+    let id0 = h0.id()
+    assert(store.len() == 1)
+    assert(!store.is_empty())
+    assert(store.contains(id0))
+
+    if store.get(id0) is .Some(tex) {
+        assert(tex.width == 64)
+        assert(tex.label == "brick")
+    } else {
+        assert(false)
+    }
+
+    // Mutate in place -> emits Modified.
+    let mutated = store.get_mut(id0) { mut tex =>
+        tex.width = 128
+        tex.label = "brick_hd"
+    }
+    assert(mutated)
+    if store.get(id0) is .Some(tex) {
+        assert(tex.width == 128)
+        assert(tex.label == "brick_hd")
+    } else {
+        assert(false)
+    }
+
+    // UUID insert + overwrite.
+    let uuid_id = vogelleiche_asset.id.AssetId.default_id()
+    let prev1 = store.insert(uuid_id, TextureAsset { width: 1, height: 1, label: "white" })
+    assert(prev1.is_none())
+    let prev2 = store.insert(uuid_id, TextureAsset { width: 2, height: 2, label: "white2" })
+    assert(prev2.is_some())
+    assert(store.len() == 2)
+
+    // ids() and iter() cover both dense and UUID assets.
+    let all_ids = store.ids()
+    assert(all_ids.len() == 2)
+    let width_sum: u64 = 0
+    store.iter { _, tex =>
+        width_sum += tex.width.to_u64()
+    }
+    assert(width_sum == 130)
+
+    // Mark LoadedWithDependencies and drop handle -> Unused.
+    store.mark_loaded_with_dependencies(id0)
+    assert(store.drop_handle(h0))
+
+    // Remove id0 -> emits Removed and bumps generation on recycle.
+    let removed = store.remove(id0)
+    assert(removed.is_some())
+    assert(!store.contains(id0))
+    assert(store.get(id0).is_none())
+
+    let events = store.flush_events()
+    // Expected: Added(id0), Modified(id0), Added(uuid), Modified(uuid), LoadedWithDependencies(id0), Removed(id0), Unused(id0)
+    assert(events.len() == 7)
+    assert(events[0].is_added(id0))
+    assert(events[1].is_modified(id0))
+    assert(events[2].is_added(uuid_id))
+    assert(events[3].is_modified(uuid_id))
+    assert(events[4].is_loaded_with_dependencies(id0))
+    assert(events[5].is_removed(id0))
+    assert(events[6].is_unused(id0))
+
+    // Flushing again returns empty.
+    assert(store.flush_events().is_empty())
+
+    // Next add recycles slot 0 with generation 1; stale id0 remains absent.
+    let h0_v1 = store.add(TextureAsset { width: 32, height: 32, label: "recycled" })
+    assert(h0_v1.id() != id0)
+    assert(store.contains(h0_v1.id()))
+    assert(!store.contains(id0))
+}
+
+test "assets reserve_handle and take" {
+    let store: Assets<u64> = Assets.new()
+    let reserved = store.reserve_handle()
+    assert(!store.contains(reserved.id()))
+    let _ = store.insert(reserved.id(), 999)
+    assert(store.contains(reserved.id()))
+
+    let taken = store.take(reserved.id())
+    assert(taken == .Some(999))
+    assert(!store.contains(reserved.id()))
+    assert(store.is_empty())
+}
