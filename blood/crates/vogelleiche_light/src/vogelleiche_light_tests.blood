@@ -1,0 +1,595 @@
+namespace vogelleiche_light
+
+priv fn assert_approx(actual: f32, expected: f32, eps: f32) {
+    assert(vogelleiche_math.approx_eq(actual, expected, eps))
+}
+
+test "ambient light and shadow markers defaults" {
+    let amb = AmbientLight.default()
+    assert(amb.color == vogelleiche_color.COLOR_WHITE)
+    assert_approx(amb.brightness, 80.0, 1.0e-5)
+    assert(amb.affects_lightmapped_meshes)
+
+    let global_amb = GlobalAmbientLight.default()
+    assert_approx(global_amb.brightness, 80.0, 1.0e-5)
+    let none_amb = GlobalAmbientLight.none()
+    assert_approx(none_amb.brightness, 0.0, 1.0e-5)
+
+    let method = ShadowFilteringMethod.default()
+    assert(method == .Gaussian)
+    assert(ShadowFilteringMethod.Hardware2x2 != ShadowFilteringMethod.Temporal)
+
+    let nc = NotShadowCaster.default()
+    let nr = NotShadowReceiver.default()
+    let tr = TransmittedShadowReceiver.default()
+    assert(nc == NotShadowCaster {})
+    assert(nr == NotShadowReceiver {})
+    assert(tr == TransmittedShadowReceiver {})
+}
+
+test "point light attenuation and cubemap frusta" {
+    let pl = PointLight.default()
+    assert_approx(pl.intensity, VERY_LARGE_CINEMA_LIGHT, 1.0e-3)
+    assert_approx(pl.range, 20.0, 1.0e-5)
+    assert(!pl.shadows_enabled)
+    assert(pl.affects_lightmapped_mesh_diffuse)
+    assert_approx(pl.shadow_depth_bias, 0.08, 1.0e-6)
+    assert_approx(pl.shadow_normal_bias, 0.6, 1.0e-6)
+    assert_approx(pl.shadow_map_near_z, 0.1, 1.0e-6)
+
+    // Physical inverse-square attenuation with smooth range windowing
+    let att_near = light_attenuation(1.0, 10.0)
+    let att_mid = light_attenuation(5.0, 10.0)
+    let att_far = light_attenuation(9.0, 10.0)
+    let att_edge = light_attenuation(10.0, 10.0)
+    let att_beyond = light_attenuation(15.0, 10.0)
+    let att_zero_range = light_attenuation(1.0, 0.0)
+
+    assert(att_near > att_mid)
+    assert(att_mid > att_far)
+    assert(att_far > 0.0)
+    assert_approx(att_edge, 0.0, 1.0e-6)
+    assert_approx(att_beyond, 0.0, 1.0e-6)
+    assert_approx(att_zero_range, 0.0, 1.0e-6)
+
+    // Exact formula check at d = 5, range = 10: factor = 25/100 = 0.25,
+    // smooth = 1 - 0.0625 = 0.9375, window = 0.9375^2 = 0.87890625, / 25 = 0.03515625
+    assert_approx(att_mid, 0.03515625, 1.0e-5)
+
+    // Cubemap frusta should cover all 6 axis directions within range and reject beyond range
+    let tf = vogelleiche_transform.GlobalTransform.from_xyz(2.0, 3.0, 4.0)
+    let cf = pl.cubemap_frusta(tf)
+    let probe_in = vogelleiche_camera.Sphere.new(vogelleiche_math.Vec3.new(7.0, 3.0, 4.0), 0.5)
+    let probe_out = vogelleiche_camera.Sphere.new(vogelleiche_math.Vec3.new(50.0, 3.0, 4.0), 0.5)
+
+    let hit_in = false
+    let hit_out = false
+    let i: u64 = 0
+    while i < 6 {
+        if cf.frusta[i].intersects_sphere(probe_in, true) {
+            hit_in = true
+        }
+        if cf.frusta[i].intersects_sphere(probe_out, true) {
+            hit_out = true
+        }
+        i += 1
+    }
+    assert(hit_in)
+    assert(!hit_out)
+}
+
+test "spot light attenuation orthonormalize and frustum" {
+    let sl = SpotLight.default()
+    assert_approx(sl.outer_angle, vogelleiche_math.FRAC_PI_4, 1.0e-5)
+    assert_approx(sl.inner_angle, 0.0, 1.0e-5)
+    assert_approx(sl.range, 20.0, 1.0e-5)
+
+    // Orthonormalize produces an orthonormal right-handed basis
+    let z_dir = vogelleiche_math.Dir3.new_unchecked(
+        vogelleiche_math.Vec3.new(0.0, 0.6, 0.8).normalize(),
+    )
+    let basis = orthonormalize(z_dir)
+    assert_approx(basis.x_axis.length(), 1.0, 1.0e-5)
+    assert_approx(basis.y_axis.length(), 1.0, 1.0e-5)
+    assert_approx(basis.z_axis.length(), 1.0, 1.0e-5)
+    assert_approx(basis.x_axis.dot(basis.y_axis), 0.0, 1.0e-5)
+    assert_approx(basis.x_axis.dot(basis.z_axis), 0.0, 1.0e-5)
+    assert_approx(basis.y_axis.dot(basis.z_axis), 0.0, 1.0e-5)
+    assert_approx(basis.determinant(), 1.0, 1.0e-4)
+
+    // Angular cone attenuation
+    let fwd = vogelleiche_math.Vec3.neg_z()
+    let inner: f32 = 0.2
+    let outer: f32 = 0.6
+    // Center of cone -> 1.0
+    assert_approx(spot_attenuation(fwd, fwd, inner, outer), 1.0, 1.0e-5)
+    // Inside inner cone (angle 0.1 < 0.2) -> 1.0
+    let dir_in = vogelleiche_math.Vec3.new(
+        vogelleiche_math.sin(0.1),
+        0.0,
+        -vogelleiche_math.cos(0.1),
+    )
+    assert_approx(spot_attenuation(fwd, dir_in, inner, outer), 1.0, 1.0e-5)
+    // Midway between inner and outer (angle 0.4) -> strictly in (0, 1)
+    let dir_mid = vogelleiche_math.Vec3.new(
+        vogelleiche_math.sin(0.4),
+        0.0,
+        -vogelleiche_math.cos(0.4),
+    )
+    let att_mid = spot_attenuation(fwd, dir_mid, inner, outer)
+    assert(att_mid > 0.0 && att_mid < 1.0)
+    // Outside outer cone (angle 0.8 > 0.6) -> 0.0
+    let dir_out = vogelleiche_math.Vec3.new(
+        vogelleiche_math.sin(0.8),
+        0.0,
+        -vogelleiche_math.cos(0.8),
+    )
+    assert_approx(spot_attenuation(fwd, dir_out, inner, outer), 0.0, 1.0e-5)
+
+    // Combined spot_light_attenuation
+    let combined_in = spot_light_attenuation(
+        vogelleiche_math.Vec3.zero(),
+        fwd,
+        vogelleiche_math.Vec3.new(0.0, 0.0, -5.0),
+        20.0,
+        inner,
+        outer,
+    )
+    let combined_behind = spot_light_attenuation(
+        vogelleiche_math.Vec3.zero(),
+        fwd,
+        vogelleiche_math.Vec3.new(0.0, 0.0, 5.0),
+        20.0,
+        inner,
+        outer,
+    )
+    assert(combined_in > 0.0)
+    assert_approx(combined_behind, 0.0, 1.0e-6)
+
+    // Spot frustum contains point directly ahead within range, rejects point behind light
+    let tf = vogelleiche_transform.GlobalTransform.identity()
+    let fr = sl.frustum(tf)
+    assert(fr.intersects_sphere(
+        vogelleiche_camera.Sphere.new(vogelleiche_math.Vec3.new(0.0, 0.0, -5.0), 0.25),
+        true,
+    ))
+    assert(!fr.intersects_sphere(
+        vogelleiche_camera.Sphere.new(vogelleiche_math.Vec3.new(0.0, 0.0, 5.0), 0.25),
+        true,
+    ))
+    assert(!fr.intersects_sphere(
+        vogelleiche_camera.Sphere.new(vogelleiche_math.Vec3.new(0.0, 0.0, -30.0), 0.25),
+        true,
+    ))
+}
+
+test "directional light shadow map power of two validation" {
+    let dl = DirectionalLight.default()
+    assert_approx(dl.illuminance, LUX_AMBIENT_DAYLIGHT, 1.0e-3)
+    assert(!dl.shadows_enabled)
+
+    let sm_default = DirectionalLightShadowMap.default()
+    assert(sm_default.size == 2048)
+    assert(sm_default.validated_size() == 2048)
+
+    let sm_npot = DirectionalLightShadowMap { size: 1500 }
+    assert(sm_npot.validated_size() == 2048)
+
+    let pm = PointLightShadowMap.default()
+    assert(pm.size == 1024)
+
+    let sun = SunDisk.earth()
+    assert(sun.angular_size > 0.0)
+    assert_approx(sun.intensity, 1.0, 1.0e-6)
+}
+
+test "cascade shadow config builder geometric splits" {
+    // Default 4 cascades: first=10, max=150 -> ratio = 15^(1/3)
+    let cfg = CascadeShadowConfigBuilder.default().build()
+    assert(cfg.bounds.len() == 4)
+    assert_approx(cfg.minimum_distance, 0.1, 1.0e-6)
+    assert_approx(cfg.overlap_proportion, 0.2, 1.0e-6)
+    assert_approx(cfg.bounds[0], 10.0, 1.0e-4)
+    assert_approx(cfg.bounds[3], 150.0, 1.0e-3)
+
+    // Verify exact geometric ratio between consecutive splits
+    let r0 = cfg.bounds[1] / cfg.bounds[0]
+    let r1 = cfg.bounds[2] / cfg.bounds[1]
+    let r2 = cfg.bounds[3] / cfg.bounds[2]
+    assert_approx(r0, r1, 1.0e-4)
+    assert_approx(r1, r2, 1.0e-4)
+
+    // Single cascade ignores first_cascade_far_bound and uses maximum_distance
+    let single_b = CascadeShadowConfigBuilder {
+        num_cascades: 1
+        minimum_distance: 0.5
+        maximum_distance: 80.0
+        first_cascade_far_bound: 10.0
+        overlap_proportion: 0.1
+    }
+    let single_cfg = single_b.build()
+    assert(single_cfg.bounds.len() == 1)
+    assert_approx(single_cfg.bounds[0], 80.0, 1.0e-4)
+
+    // try_build rejects invalid configs
+    let bad_zero = CascadeShadowConfigBuilder {
+        num_cascades: 0
+        minimum_distance: 0.1
+        maximum_distance: 100.0
+        first_cascade_far_bound: 10.0
+        overlap_proportion: 0.2
+    }
+    let res_zero = try bad_zero.try_build()
+    assert(res_zero.is_err())
+
+    let bad_overlap = CascadeShadowConfigBuilder {
+        num_cascades: 4
+        minimum_distance: 0.1
+        maximum_distance: 100.0
+        first_cascade_far_bound: 10.0
+        overlap_proportion: 1.0
+    }
+    let res_overlap = try bad_overlap.try_build()
+    assert(res_overlap.is_err())
+}
+
+test "build directional light cascades and render layer filtering" {
+    let cam1 = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let cam2 = vogelleiche_ecs.entity.Entity.from_raw(2)
+    let proj = vogelleiche_camera.Projection.Perspective(
+        vogelleiche_camera.PerspectiveProjection.default(),
+    )
+
+    let views: Vec<CascadeViewInput> = [
+        CascadeViewInput {
+            entity: cam1
+            world_from_view: vogelleiche_math.Mat4.identity()
+            projection: proj
+            is_active: true
+            render_layers: vogelleiche_camera.RenderLayers.layer(1)
+        },
+        CascadeViewInput {
+            entity: cam2
+            world_from_view: vogelleiche_math.Mat4.identity()
+            projection: proj
+            is_active: true
+            render_layers: vogelleiche_camera.RenderLayers.layer(2)
+        },
+    ]
+
+    let light_tf = vogelleiche_transform.GlobalTransform.from_rotation(
+        vogelleiche_math.Quat.from_rotation_x(-0.7),
+    )
+    let light = DirectionalLight {
+        color: vogelleiche_color.COLOR_WHITE
+        illuminance: LUX_DIRECT_SUNLIGHT
+        shadows_enabled: true
+        contact_shadows_enabled: false
+        affects_lightmapped_mesh_diffuse: true
+        shadow_depth_bias: DIRECTIONAL_LIGHT_DEFAULT_SHADOW_DEPTH_BIAS
+        shadow_normal_bias: DIRECTIONAL_LIGHT_DEFAULT_SHADOW_NORMAL_BIAS
+    }
+    let cfg = CascadeShadowConfigBuilder.default().build()
+    let shadow_map = DirectionalLightShadowMap.default()
+
+    let cascades = build_directional_light_cascades(
+        light_tf,
+        light,
+        cfg,
+        shadow_map,
+        vogelleiche_camera.RenderLayers.layer(1),
+        views.view_of(),
+    )
+
+    assert(cascades.contains_view(cam1))
+    assert(!cascades.contains_view(cam2))
+    assert(cascades.len() == 1)
+
+    if cascades.get_view(cam1) is .Some(list) {
+        assert(list.len() == 4)
+        // Farther cascades cover larger world volumes, so texel_size increases monotonically
+        assert(list[0].texel_size > 0.0)
+        assert(list[1].texel_size > list[0].texel_size)
+        assert(list[2].texel_size > list[1].texel_size)
+        assert(list[3].texel_size > list[2].texel_size)
+    } else {
+        assert(false)
+    }
+
+    let frusta = cascades.to_frusta()
+    assert(frusta.len() == 1)
+    assert(frusta.get_view(cam1).is_some())
+}
+
+test "probes environment maps and irradiance volume defaults" {
+    let probe = LightProbe.default()
+    assert(probe.falloff == vogelleiche_math.Vec3.zero())
+    let aabb = LightProbe.aabb()
+    assert(aabb.half_extents == vogelleiche_math.Vec3.splat(0.5))
+
+    let env = EnvironmentMapLight.default().with_intensity(250.0)
+    assert_approx(env.intensity, 250.0, 1.0e-5)
+    assert(env.affects_lightmapped_mesh_diffuse)
+    assert(env.rotation == vogelleiche_math.Quat.identity())
+
+    let gen = GeneratedEnvironmentMapLight.default()
+    assert_approx(gen.intensity, 0.0, 1.0e-5)
+
+    let atmo_env = AtmosphereEnvironmentMapLight.default()
+    assert_approx(atmo_env.intensity, 1.0, 1.0e-5)
+    assert(atmo_env.size == vogelleiche_math.UVec2.new(128, 128))
+    assert(atmo_env.filtered)
+
+    let irr = IrradianceVolume.default()
+    assert(irr.affects_lightmapped_meshes)
+
+    let sky = Skybox.default()
+    assert(sky.image.is_none())
+    assert(ParallaxCorrection.default() == .Auto)
+}
+
+test "atmosphere earthlike parameters scattering medium and volumetrics" {
+    let earth = Atmosphere.earthlike()
+    assert_approx(earth.bottom_radius, 6_360_000.0, 1.0)
+    assert_approx(earth.top_radius, 6_460_000.0, 1.0)
+    assert_approx(earth.atmosphere_height(), 100_000.0, 1.0)
+    assert_approx(earth.ground_albedo.x, 0.3, 1.0e-5)
+    assert_approx(earth.ground_albedo.y, 0.3, 1.0e-5)
+    assert_approx(earth.ground_albedo.z, 0.3, 1.0e-5)
+
+    // Blue scatters more strongly than green, green more than red in Rayleigh scattering
+    assert(earth.rayleigh_scattering.z > earth.rayleigh_scattering.y)
+    assert(earth.rayleigh_scattering.y > earth.rayleigh_scattering.x)
+    assert_approx(earth.rayleigh_scattering.x, 5.802e-6, 1.0e-9)
+    assert_approx(earth.rayleigh_scattering.y, 13.558e-6, 1.0e-9)
+    assert_approx(earth.rayleigh_scattering.z, 33.100e-6, 1.0e-9)
+
+    // Ozone absorbs most strongly in green (Chappuis band)
+    assert(earth.ozone_absorption.y > earth.ozone_absorption.x)
+    assert(earth.ozone_absorption.y > earth.ozone_absorption.z)
+    assert_approx(earth.mie_asymmetry, 0.8, 1.0e-5)
+
+    // ScatteringMedium conversion and falloff/phase evaluation
+    let medium = earth.to_scattering_medium(256, 256)
+    assert(medium.terms.len() == 3)
+    assert_approx(Falloff.Linear.sample(0.5), 0.5, 1.0e-5)
+    assert_approx(Falloff.Exponential { scale: 0.08 }.sample(1.0), 1.0, 1.0e-5)
+    assert_approx(Falloff.Exponential { scale: 0.08 }.sample(0.0), 0.0, 1.0e-5)
+    assert_approx(Falloff.Tent { center: 0.75, width: 0.3 }.sample(0.75), 1.0, 1.0e-5)
+    assert_approx(Falloff.Tent { center: 0.75, width: 0.3 }.sample(0.0), 0.0, 1.0e-5)
+
+    // Forward scattering (cos=1) in Mie (g=0.8) is much larger than backscattering (cos=-1)
+    let mie_fwd = PhaseFunction.Mie { asymmetry: 0.8 }.sample(1.0)
+    let mie_back = PhaseFunction.Mie { asymmetry: 0.8 }.sample(-1.0)
+    assert(mie_fwd > mie_back * 10.0)
+
+    let settings = AtmosphereSettings.default()
+    assert(settings.transmittance_lut_size == vogelleiche_math.UVec2.new(256, 128))
+    assert(settings.aerial_view_lut_size == vogelleiche_math.UVec3.new(32, 32, 32))
+
+    let fog = VolumetricFog.default()
+    assert(fog.step_count == 64)
+    assert_approx(fog.ambient_intensity, 0.1, 1.0e-5)
+    let vl = VolumetricLight.default()
+    assert(vl == VolumetricLight {})
+}
+
+test "cluster config dimensions and tiling invariants" {
+    let proj = vogelleiche_camera.PerspectiveProjection.default()
+    let clip_from_view = proj.get_clip_from_view()
+
+    // None config yields zero clusters
+    let d_none = calculate_cluster_dimensions(
+        .None,
+        vogelleiche_math.UVec2.new(1920, 1080),
+        clip_from_view,
+        .None,
+    )
+    assert(d_none.cluster_count() == 0)
+
+    // Single config yields 1x1x1
+    let d_single = calculate_cluster_dimensions(
+        .Single,
+        vogelleiche_math.UVec2.new(1920, 1080),
+        clip_from_view,
+        .None,
+    )
+    assert(d_single.dimensions == vogelleiche_math.UVec3.one())
+    assert(d_single.tile_size == vogelleiche_math.UVec2.new(1920, 1080))
+
+    // FixedZ default covers 1920x1080 with <= 4096 total clusters and tight tile coverage
+    let cfg = ClusterConfig.default()
+    let screen = vogelleiche_math.UVec2.new(1920, 1080)
+    let d_hd = calculate_cluster_dimensions(cfg, screen, clip_from_view, .Some(200.0))
+    assert(d_hd.dimensions.z == 24)
+    assert(d_hd.cluster_count() <= 4096)
+    assert(d_hd.tile_size.x * d_hd.dimensions.x >= screen.x)
+    assert(d_hd.tile_size.y * d_hd.dimensions.y >= screen.y)
+    assert(d_hd.tile_size.x * (d_hd.dimensions.x - 1) < screen.x)
+    assert(d_hd.tile_size.y * (d_hd.dimensions.y - 1) < screen.y)
+
+    // cluster_far_z guarantees far > near even when far <= near
+    let safe_persp = cluster_far_z(5.0, 2.0, false)
+    assert(safe_persp > 5.0)
+    let f_persp = calculate_cluster_factors(5.0, safe_persp, 24.0, false)
+    assert(f_persp.x > 0.0)
+
+    let safe_ortho = cluster_far_z(-10.0, -20.0, true)
+    assert(safe_ortho > -10.0)
+    let f_ortho = calculate_cluster_factors(-10.0, safe_ortho, 24.0, true)
+    assert(f_ortho.y != 0.0)
+}
+
+test "assign lights to clusters places point and spot lights in exact expected cells" {
+    let screen = vogelleiche_math.UVec2.new(800, 600)
+    let persp = vogelleiche_camera.PerspectiveProjection {
+        fov: vogelleiche_math.FRAC_PI_2
+        aspect_ratio: 800.0 / 600.0
+        near: 0.1
+        far: 100.0
+        near_clip_plane: vogelleiche_math.Vec4.new(0.0, 0.0, -1.0, -0.1)
+    }
+    let proj = vogelleiche_camera.Projection.Perspective(persp)
+    let cam_tf = vogelleiche_transform.GlobalTransform.identity()
+
+    // Explicit 8x6x8 grid with first_slice_depth = 5.0 and Constant far = 80.0
+    let cfg = ClusterConfig.XYZ {
+        dimensions: vogelleiche_math.UVec3.new(8, 6, 8)
+        z_config: ClusterZConfig {
+            first_slice_depth: 5.0
+            far_z_mode: .Constant(80.0)
+        }
+        dynamic_resizing: false
+    }
+
+    let e_center_point = vogelleiche_ecs.entity.Entity.from_raw(10)
+    let e_behind_point = vogelleiche_ecs.entity.Entity.from_raw(11)
+    let e_wrong_layer = vogelleiche_ecs.entity.Entity.from_raw(12)
+    let e_left_spot = vogelleiche_ecs.entity.Entity.from_raw(13)
+
+    // Small point light right in front of the center of the camera at z = -10.0 (radius 0.5)
+    let center_light = ClusteredLight.point(
+        e_center_point,
+        vogelleiche_math.Vec3.new(0.0, 0.0, -10.0),
+        0.5,
+    )
+    // Point light behind the camera at z = +10.0 (must be frustum-culled)
+    let behind_light = ClusteredLight.point(
+        e_behind_point,
+        vogelleiche_math.Vec3.new(0.0, 0.0, 10.0),
+        2.0,
+    )
+    // Point light on render layer 3 (must be filtered out when view is layer 0)
+    let wrong_layer_light = ClusteredLight {
+        entity: e_wrong_layer
+        position: vogelleiche_math.Vec3.new(0.0, 0.0, -10.0)
+        range: 2.0
+        kind: .Point
+        shadows_enabled: false
+        volumetric: false
+        render_layers: vogelleiche_camera.RenderLayers.layer(3)
+    }
+    // Narrow spot light at (-5, 0, -10) pointing strictly left (-X) with narrow cone (0.2 rad)
+    let left_spot = ClusteredLight.spot(
+        e_left_spot,
+        vogelleiche_math.Vec3.new(-5.0, 0.0, -10.0),
+        vogelleiche_math.Vec3.neg_x(),
+        4.0,
+        0.2,
+    )
+
+    let lights: Vec<ClusteredLight> = [
+        center_light,
+        behind_light,
+        wrong_layer_light,
+        left_spot,
+    ]
+
+    let grid = ClusteredLightsGrid.assign_lights_to_clusters(
+        cfg,
+        screen,
+        cam_tf,
+        proj,
+        vogelleiche_camera.RenderLayers.default(),
+        lights.view_of(),
+        .None,
+    )
+
+    assert(grid.dimensions.dimensions == vogelleiche_math.UVec3.new(8, 6, 8))
+    assert(grid.cluster_count() == 384)
+    assert(grid.total_assigned_indices > 0)
+
+    // Fragment at exact screen center (400, 300) and view_z = -10.0 must contain e_center_point
+    let center_ijk = grid.fragment_cluster_index(vogelleiche_math.Vec2.new(400.0, 300.0), -10.0)
+    assert(center_ijk.x == 4)
+    assert(center_ijk.y == 3)
+    assert(center_ijk.z > 0 && center_ijk.z < 7)
+
+    if grid.cell_at(center_ijk) is .Some(cell) {
+        assert(cell.contains_entity(e_center_point))
+        assert(!cell.contains_entity(e_behind_point))
+        assert(!cell.contains_entity(e_wrong_layer))
+        assert(!cell.contains_entity(e_left_spot))
+    } else {
+        assert(false)
+    }
+
+    // Top-left corner far slice (0, 0, 7) must NOT contain the small center light
+    if grid.cell_at(vogelleiche_math.UVec3.new(0, 0, 7)) is .Some(corner_cell) {
+        assert(!corner_cell.contains_entity(e_center_point))
+    } else {
+        assert(false)
+    }
+
+    // Verify behind_light and wrong_layer_light were assigned to ZERO clusters,
+    // and left_spot only lands on left-half X tiles (x < 4)
+    let left_spot_hits: u64 = 0
+    let right_spot_hits: u64 = 0
+    let z: u32 = 0
+    while z < 8 {
+        let y: u32 = 0
+        while y < 6 {
+            let x: u32 = 0
+            while x < 8 {
+                if grid.cell_at(vogelleiche_math.UVec3.new(x, y, z)) is .Some(cell) {
+                    assert(!cell.contains_entity(e_behind_point))
+                    assert(!cell.contains_entity(e_wrong_layer))
+                    if cell.contains_entity(e_left_spot) {
+                        if x < 4 {
+                            left_spot_hits += 1
+                        } else {
+                            right_spot_hits += 1
+                        }
+                    }
+                }
+                x += 1
+            }
+            y += 1
+        }
+        z += 1
+    }
+    assert(left_spot_hits > 0)
+    assert(right_spot_hits == 0)
+}
+
+test "orthographic cluster assignment places point light in expected linear z slice" {
+    let screen = vogelleiche_math.UVec2.new(400, 400)
+    let ortho = vogelleiche_camera.OrthographicProjection.default_3d()
+    let proj = vogelleiche_camera.Projection.Orthographic(ortho)
+    let cam_tf = vogelleiche_transform.GlobalTransform.identity()
+
+    let cfg = ClusterConfig.XYZ {
+        dimensions: vogelleiche_math.UVec3.new(4, 4, 4)
+        z_config: ClusterZConfig {
+            first_slice_depth: 5.0
+            far_z_mode: .Constant(40.0)
+        }
+        dynamic_resizing: false
+    }
+
+    let e_light = vogelleiche_ecs.entity.Entity.from_raw(42)
+    let lights: Vec<ClusteredLight> = [
+        ClusteredLight.point(e_light, vogelleiche_math.Vec3.new(0.0, 0.0, -10.0), 0.25),
+    ]
+
+    let grid = ClusteredLightsGrid.assign_lights_to_clusters(
+        cfg,
+        screen,
+        cam_tf,
+        proj,
+        vogelleiche_camera.RenderLayers.default(),
+        lights.view_of(),
+        .None,
+    )
+
+    assert(grid.dimensions.is_orthographic)
+    assert(grid.cluster_count() == 64)
+    assert(grid.total_assigned_indices > 0)
+    let ijk = grid.fragment_cluster_index(vogelleiche_math.Vec2.new(200.0, 200.0), -10.0)
+    if grid.cell_at(ijk) is .Some(cell) {
+        assert(cell.contains_entity(e_light))
+    } else {
+        assert(false)
+    }
+}
+

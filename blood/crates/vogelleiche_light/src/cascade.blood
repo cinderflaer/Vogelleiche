@@ -1,0 +1,400 @@
+namespace vogelleiche_light
+
+/// Validation error returned when `CascadeShadowConfigBuilder.try_build` receives invalid parameters.
+@derive(Copy, Eq, Hash)
+pub enum CascadeConfigError {
+    /// `num_cascades` was 0.
+    ZeroCascades
+    /// `minimum_distance` was negative.
+    NegativeMinimumDistance
+    /// `minimum_distance >= first_cascade_far_bound` when `num_cascades > 1`.
+    MinimumNotLessThanFirstFar
+    /// `maximum_distance <= minimum_distance`.
+    MaximumNotGreaterThanMinimum
+    /// `overlap_proportion` was outside `[0.0, 1.0)`.
+    InvalidOverlapProportion
+}
+
+/// Controls how cascaded shadow mapping splits a camera frustum into depth slices.
+@derive(Eq)
+pub struct CascadeShadowConfig {
+    /// Positive distances to the far boundary of each cascade.
+    pub bounds: Vec<f32>
+    /// Proportion of overlap each cascade shares with the previous cascade, in `[0.0, 1.0)`.
+    pub overlap_proportion: f32
+    /// Positive distance to the near boundary of the first cascade.
+    pub minimum_distance: f32
+}
+
+/// Computes geometrically spaced cascade far bounds from `nearest_bound` to `shadow_maximum_distance`.
+pub fn calculate_cascade_bounds(
+    num_cascades: u64,
+    nearest_bound: f32,
+    shadow_maximum_distance: f32,
+) -> Vec<f32> {
+    let bounds: Vec<f32> = []
+    if num_cascades == 0 {
+        return bounds
+    }
+    if num_cascades == 1 {
+        bounds.push(shadow_maximum_distance)
+        return bounds
+    }
+    let denom = (num_cascades - 1).to_f64().to_f32()
+    let base = vogelleiche_math.powf(shadow_maximum_distance / nearest_bound, 1.0 / denom)
+    let i: u64 = 0
+    while i < num_cascades {
+        let exp = i.to_f64().to_f32()
+        bounds.push(nearest_bound * vogelleiche_math.powf(base, exp))
+        i += 1
+    }
+    bounds
+}
+
+/// Builder for `CascadeShadowConfig`.
+@derive(Copy, Eq)
+pub struct CascadeShadowConfigBuilder {
+    /// Number of shadow cascades (default `4`).
+    pub num_cascades: u64
+    /// Near boundary of the first cascade (default `0.1`).
+    pub minimum_distance: f32
+    /// Maximum shadow distance (default `150.0`).
+    pub maximum_distance: f32
+    /// Far boundary of the first cascade (default `10.0`). Ignored when `num_cascades == 1`.
+    pub first_cascade_far_bound: f32
+    /// Overlap proportion between adjacent cascades in `[0.0, 1.0)` (default `0.2`).
+    pub overlap_proportion: f32
+}
+
+/// Returns the default `CascadeShadowConfigBuilder` (4 cascades, 0.1..150.0, first far 10.0, 20% overlap).
+pub fn CascadeShadowConfigBuilder.default() -> CascadeShadowConfigBuilder {
+    CascadeShadowConfigBuilder {
+        num_cascades: 4
+        minimum_distance: 0.1
+        maximum_distance: 150.0
+        first_cascade_far_bound: 10.0
+        overlap_proportion: 0.2
+    }
+}
+
+impl Default for CascadeShadowConfigBuilder {
+    fn default() -> CascadeShadowConfigBuilder {
+        CascadeShadowConfigBuilder.default()
+    }
+}
+
+/// Validates and builds a `CascadeShadowConfig`, failing with `CascadeConfigError` on invalid input.
+pub fn CascadeShadowConfigBuilder.try_build(
+    b: CascadeShadowConfigBuilder,
+) -> CascadeShadowConfig fails { CascadeConfigError } {
+    if b.num_cascades == 0 {
+        fail .ZeroCascades
+    }
+    if b.minimum_distance < 0.0 {
+        fail .NegativeMinimumDistance
+    }
+    if b.num_cascades > 1 && b.minimum_distance >= b.first_cascade_far_bound {
+        fail .MinimumNotLessThanFirstFar
+    }
+    if b.maximum_distance <= b.minimum_distance {
+        fail .MaximumNotGreaterThanMinimum
+    }
+    if b.overlap_proportion < 0.0 || b.overlap_proportion >= 1.0 {
+        fail .InvalidOverlapProportion
+    }
+    CascadeShadowConfig {
+        bounds: calculate_cascade_bounds(
+            b.num_cascades,
+            b.first_cascade_far_bound,
+            b.maximum_distance,
+        )
+        overlap_proportion: b.overlap_proportion
+        minimum_distance: b.minimum_distance
+    }
+}
+
+/// Builds a `CascadeShadowConfig` from this builder, clamping degenerate parameters safely
+/// if any invariant is violated.
+pub fn CascadeShadowConfigBuilder.build(b: CascadeShadowConfigBuilder) -> CascadeShadowConfig {
+    let num = if b.num_cascades == 0 { 1 } else { b.num_cascades }
+    let min_d = vogelleiche_math.max_f32(b.minimum_distance, 0.0)
+    let max_d = vogelleiche_math.max_f32(b.maximum_distance, min_d + 0.001)
+    let first_far = vogelleiche_math.clamp_f32(
+        b.first_cascade_far_bound,
+        min_d + 0.001,
+        max_d,
+    )
+    let overlap = vogelleiche_math.clamp_f32(b.overlap_proportion, 0.0, 0.9999)
+    CascadeShadowConfig {
+        bounds: calculate_cascade_bounds(num, first_far, max_d)
+        overlap_proportion: overlap
+        minimum_distance: min_d
+    }
+}
+
+/// Returns the default `CascadeShadowConfig`.
+pub fn CascadeShadowConfig.default() -> CascadeShadowConfig {
+    CascadeShadowConfigBuilder.default().build()
+}
+
+impl Default for CascadeShadowConfig {
+    fn default() -> CascadeShadowConfig {
+        CascadeShadowConfig.default()
+    }
+}
+
+/// A single cascade slice of a directional light's cascaded shadow map.
+@derive(Eq)
+pub struct Cascade {
+    /// World-from-cascade view transform (`world_from_cascade`).
+    pub view_transform: vogelleiche_math.Mat4
+    /// Reverse-Z orthographic projection matrix (`clip_from_cascade`).
+    pub projection: vogelleiche_math.Mat4
+    /// Combined world-to-clip matrix computed directly for texel stability.
+    pub clip_from_world: vogelleiche_math.Mat4
+    /// World-space size of one shadow map texel.
+    pub texel_size: f32
+}
+
+/// Returns a default identity `Cascade`.
+pub fn Cascade.default() -> Cascade {
+    Cascade {
+        view_transform: vogelleiche_math.Mat4.identity()
+        projection: vogelleiche_math.Mat4.identity()
+        clip_from_world: vogelleiche_math.Mat4.identity()
+        texel_size: 0.0
+    }
+}
+
+impl Default for Cascade {
+    fn default() -> Cascade {
+        Cascade.default()
+    }
+}
+
+/// Extracts the culling `Frustum` for this `Cascade`.
+pub fn Cascade.frustum(c: Cascade) -> vogelleiche_camera.Frustum {
+    vogelleiche_camera.Frustum.from_clip_from_world(c.clip_from_world)
+}
+
+/// Per-view map of computed `Cascade` slices for a `DirectionalLight`.
+pub struct Cascades {
+    /// Map from camera `Entity` to its ordered list of shadow `Cascade`s.
+    pub cascades: Map<vogelleiche_ecs.entity.Entity, Vec<Cascade>>
+}
+
+/// Creates an empty `Cascades` container.
+pub fn Cascades.new() -> Cascades {
+    Cascades { cascades: Map.new() }
+}
+
+/// Clears all per-view cascade lists.
+pub fn Cascades.clear(mut c: Cascades) {
+    c.cascades = Map.new()
+}
+
+/// Inserts a list of cascades for `view`.
+pub fn Cascades.insert(
+    mut c: Cascades,
+    view: vogelleiche_ecs.entity.Entity,
+    move list: Vec<Cascade>,
+) {
+    c.cascades.insert(view, move list)
+}
+
+/// Returns a borrowed view of the cascades for `view`, if present.
+pub fn Cascades.get_view(
+    c: Cascades,
+    view: vogelleiche_ecs.entity.Entity,
+) -> Option<view Vec<Cascade>> {
+    c.cascades.get_view(view)
+}
+
+/// Returns `true` if `view` has cascades computed.
+pub fn Cascades.contains_view(c: Cascades, view: vogelleiche_ecs.entity.Entity) -> bool {
+    c.cascades.contains(view)
+}
+
+/// Returns the number of views with computed cascades.
+pub fn Cascades.len(c: Cascades) -> u64 {
+    c.cascades.len()
+}
+
+/// Converts all stored `Cascades` into a `CascadesFrusta` container for mesh shadow culling.
+pub fn Cascades.to_frusta(c: Cascades) -> vogelleiche_camera.CascadesFrusta {
+    let out = vogelleiche_camera.CascadesFrusta.new()
+    let keys = c.cascades.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let view_entity = keys[i]
+        if c.cascades.get_view(view_entity) is .Some(list) {
+            let frusta: Vec<vogelleiche_camera.Frustum> = []
+            let j: u64 = 0
+            while j < list.len() {
+                frusta.push(list[j].frustum())
+                j += 1
+            }
+            out.insert(view_entity, move frusta)
+        }
+        i += 1
+    }
+    out
+}
+
+impl Default for Cascades {
+    fn default() -> Cascades {
+        Cascades.new()
+    }
+}
+
+/// Computes a single texel-snapped `Cascade` covering the 8 view-space `frustum_corners`.
+///
+/// `frustum_corners` are ordered: bottom-right, top-right, top-left, bottom-left on the near
+/// plane (indices 0..4), followed by the same order on the far plane (indices 4..8).
+pub fn calculate_cascade(
+    frustum_corners: [vogelleiche_math.Vec3; 8],
+    cascade_texture_size: f32,
+    world_from_light: vogelleiche_math.Mat4,
+    light_from_camera: vogelleiche_math.Mat4,
+) -> Cascade {
+    let min_v = vogelleiche_math.Vec3.splat(3.4028234e38)
+    let max_v = vogelleiche_math.Vec3.splat(-3.4028234e38)
+    let i: u64 = 0
+    while i < 8 {
+        let corner_light = light_from_camera.transform_point3(frustum_corners[i])
+        min_v = vogelleiche_math.Vec3.min(min_v, corner_light)
+        max_v = vogelleiche_math.Vec3.max(max_v, corner_light)
+        i += 1
+    }
+
+    let body_diag_sq = frustum_corners[0].sub(frustum_corners[6]).length_squared()
+    let far_diag_sq = frustum_corners[4].sub(frustum_corners[6]).length_squared()
+    let max_diag_sq = vogelleiche_math.max_f32(body_diag_sq, far_diag_sq)
+    let cascade_diameter = vogelleiche_math.max_f32(
+        vogelleiche_math.ceil(vogelleiche_math.sqrt(max_diag_sq)),
+        1.0,
+    )
+
+    let tex_size = vogelleiche_math.max_f32(cascade_texture_size, 1.0)
+    let cascade_texel_size = cascade_diameter / tex_size
+    let near_plane_center = vogelleiche_math.Vec3.new(
+        vogelleiche_math.floor(0.5 * (min_v.x + max_v.x) / cascade_texel_size) * cascade_texel_size,
+        vogelleiche_math.floor(0.5 * (min_v.y + max_v.y) / cascade_texel_size) * cascade_texel_size,
+        max_v.z,
+    )
+
+    let world_from_light_t = world_from_light.transpose()
+    let cascade_from_world = vogelleiche_math.Mat4.from_cols(
+        world_from_light_t.x_axis,
+        world_from_light_t.y_axis,
+        world_from_light_t.z_axis,
+        near_plane_center.neg().extend(1.0),
+    )
+    let world_from_cascade = vogelleiche_math.Mat4.from_cols(
+        world_from_light.x_axis,
+        world_from_light.y_axis,
+        world_from_light.z_axis,
+        world_from_light.mul_vec4(near_plane_center.extend(1.0)),
+    )
+
+    // Reverse-Z right-handed orthographic projection centered at near_plane_center.
+    let depth = vogelleiche_math.max_f32(max_v.z - min_v.z, 1.0e-5)
+    let r = 1.0 / depth
+    let clip_from_cascade = vogelleiche_math.Mat4.from_cols(
+        vogelleiche_math.Vec4.new(2.0 / cascade_diameter, 0.0, 0.0, 0.0),
+        vogelleiche_math.Vec4.new(0.0, 2.0 / cascade_diameter, 0.0, 0.0),
+        vogelleiche_math.Vec4.new(0.0, 0.0, r, 0.0),
+        vogelleiche_math.Vec4.new(0.0, 0.0, 1.0, 1.0),
+    )
+
+    let clip_from_world = clip_from_cascade.mul_mat4(cascade_from_world)
+    Cascade {
+        view_transform: world_from_cascade
+        projection: clip_from_cascade
+        clip_from_world
+        texel_size: cascade_texel_size
+    }
+}
+
+/// Camera view descriptor passed to `build_directional_light_cascades`.
+@derive(Eq)
+pub struct CascadeViewInput {
+    /// Camera entity ID.
+    pub entity: vogelleiche_ecs.entity.Entity
+    /// Camera world-from-view matrix (`GlobalTransform.to_matrix()`).
+    pub world_from_view: vogelleiche_math.Mat4
+    /// Camera projection.
+    pub projection: vogelleiche_camera.Projection
+    /// Whether the camera is active.
+    pub is_active: bool
+    /// Render layers visible to this camera.
+    pub render_layers: vogelleiche_camera.RenderLayers
+}
+
+/// Builds the ordered `Vec<Cascade>` for a single camera view.
+pub fn build_view_cascades(
+    light_transform: vogelleiche_transform.GlobalTransform,
+    config: CascadeShadowConfig,
+    shadow_map_size: u64,
+    camera_world_from_view: vogelleiche_math.Mat4,
+    projection: vogelleiche_camera.Projection,
+) -> Vec<Cascade> {
+    let world_from_light = vogelleiche_math.Mat4.from_quat(light_transform.rotation())
+    let light_from_world = world_from_light.transpose()
+    let light_view_from_camera = light_from_world.mul_mat4(camera_world_from_view)
+    let overlap_factor = 1.0 - config.overlap_proportion
+    let tex_size = shadow_map_size.to_f64().to_f32()
+
+    let out: Vec<Cascade> = []
+    let i: u64 = 0
+    while i < config.bounds.len() {
+        let far_bound = config.bounds[i]
+        let near_bound = if i == 0 {
+            config.minimum_distance
+        } else {
+            overlap_factor * config.bounds[i - 1]
+        }
+        // Negate bounds because -Z is camera forward in right-handed space.
+        let corners = projection.get_frustum_corners(-near_bound, -far_bound)
+        out.push(calculate_cascade(
+            corners,
+            tex_size,
+            world_from_light,
+            light_view_from_camera,
+        ))
+        i += 1
+    }
+    out
+}
+
+/// Builds `Cascades` for a `DirectionalLight` across all active views whose `RenderLayers`
+/// intersect `light_layers`. Returns an empty `Cascades` if `light.shadows_enabled` is `false`.
+pub fn build_directional_light_cascades(
+    light_transform: vogelleiche_transform.GlobalTransform,
+    light: DirectionalLight,
+    config: CascadeShadowConfig,
+    shadow_map: DirectionalLightShadowMap,
+    light_layers: vogelleiche_camera.RenderLayers,
+    views: [CascadeViewInput],
+) -> Cascades {
+    let result = Cascades.new()
+    if !light.shadows_enabled {
+        return result
+    }
+    let validated_size = shadow_map.validated_size()
+    let i: u64 = 0
+    while i < views.len() {
+        if views[i].is_active && light_layers.intersects(views[i].render_layers) {
+            let list = build_view_cascades(
+                light_transform,
+                config,
+                validated_size,
+                views[i].world_from_view,
+                views[i].projection,
+            )
+            result.insert(views[i].entity, move list)
+        }
+        i += 1
+    }
+    result
+}
