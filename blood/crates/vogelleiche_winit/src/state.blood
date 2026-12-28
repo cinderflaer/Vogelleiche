@@ -1,0 +1,452 @@
+namespace vogelleiche_winit
+
+/// Scheduling directive computed by `WinitEventLoopState` for the host event loop.
+@derive(Copy, Eq)
+pub enum ControlFlowDecision {
+    /// Immediately run the next iteration without sleeping.
+    Poll
+    /// Sleep indefinitely until an OS or user event arrives.
+    Wait
+    /// Sleep until `Instant` or until an enabled event wakes the loop.
+    WaitUntil(vogelleiche_platform.time.Instant)
+    /// Terminate the event loop with the given `AppExit` status.
+    Exit(vogelleiche_app.AppExit)
+}
+
+/// Platform-agnostic event-loop runner and dispatcher translating `RawPlatformEvent` batches
+/// into `vogelleiche_window.WindowEvent`, `vogelleiche_input` state updates, `AppExit`
+/// evaluation, and `UpdateMode` redraw scheduling / wait deadlines.
+pub struct WinitEventLoopState {
+    pub settings: WinitSettings
+    pub exit_condition: vogelleiche_window.ExitCondition
+    pub close_when_requested: bool
+    pub windows: WinitWindowMapping
+    pub key_input: vogelleiche_input.ButtonInput<vogelleiche_input.KeyCode>
+    pub mouse_button_input: vogelleiche_input.ButtonInput<vogelleiche_input.MouseButton>
+    pub touches: vogelleiche_input.Touches
+    pub accumulated_mouse_motion: vogelleiche_math.Vec2
+    pub accumulated_mouse_scroll: vogelleiche_math.Vec2
+    pub pending_events: Vec<vogelleiche_window.WindowEvent>
+    pub lifecycle: vogelleiche_window.ApplicationLifetime
+    pub redraw_requested: bool
+    pub last_update: vogelleiche_platform.time.Instant
+    pub app_exit: Option<vogelleiche_app.AppExit>
+    pub update_count: u64
+}
+
+/// Constructs a `WinitEventLoopState` with explicit settings, exit policy, and starting clock.
+pub fn WinitEventLoopState.new(
+    settings: WinitSettings,
+    exit_condition: vogelleiche_window.ExitCondition,
+    close_when_requested: bool,
+    now: vogelleiche_platform.time.Instant,
+) -> WinitEventLoopState {
+    WinitEventLoopState {
+        settings
+        exit_condition
+        close_when_requested
+        windows: WinitWindowMapping.new()
+        key_input: vogelleiche_input.ButtonInput.new()
+        mouse_button_input: vogelleiche_input.ButtonInput.new()
+        touches: vogelleiche_input.Touches.new()
+        accumulated_mouse_motion: vogelleiche_math.Vec2.zero()
+        accumulated_mouse_scroll: vogelleiche_math.Vec2.zero()
+        pending_events: []
+        lifecycle: .Running
+        redraw_requested: false
+        last_update: now
+        app_exit: .None
+        update_count: 0
+    }
+}
+
+/// Constructs a default `WinitEventLoopState` using `WinitSettings.game()` and `ExitCondition.OnAllClosed`.
+pub fn WinitEventLoopState.default() -> WinitEventLoopState {
+    WinitEventLoopState.new(
+        WinitSettings.game(),
+        .OnAllClosed,
+        true,
+        vogelleiche_platform.time.Instant.from_nanos(0),
+    )
+}
+
+/// Clears per-frame input edge flags, accumulated mouse deltas, and pending window events.
+pub fn WinitEventLoopState.begin_frame(mut s: WinitEventLoopState) {
+    s.key_input.clear()
+    s.mouse_button_input.clear()
+    s.touches.clear()
+    s.accumulated_mouse_motion = vogelleiche_math.Vec2.zero()
+    s.accumulated_mouse_scroll = vogelleiche_math.Vec2.zero()
+    s.pending_events.clear()
+}
+
+/// Returns the effective `UpdateMode` based on whether any tracked window is currently focused.
+pub fn WinitEventLoopState.current_update_mode(s: WinitEventLoopState) -> UpdateMode {
+    s.settings.update_mode(s.windows.any_focused())
+}
+
+priv fn should_wake_for_event(mode: UpdateMode, event: RawPlatformEvent) -> bool {
+    match mode {
+        .Continuous => true
+        .Reactive {
+            react_to_device_events
+            react_to_user_events
+            react_to_window_events
+            ..
+        } => {
+            if event.is_device_event() {
+                react_to_device_events
+            } else if event.is_user_event() {
+                react_to_user_events
+            } else if event.is_window_event() {
+                react_to_window_events
+            } else {
+                true
+            }
+        }
+    }
+}
+
+/// Translates a single `RawPlatformEvent`, updating window mappings, input buffers,
+/// lifecycle state, exit status, and redraw scheduling.
+pub fn WinitEventLoopState.dispatch_event(
+    mut s: WinitEventLoopState,
+    move event: RawPlatformEvent,
+) {
+    let mode = s.current_update_mode()
+    let wakes = should_wake_for_event(mode, event)
+
+    match event {
+        .WindowResized { window_id, physical_width, physical_height } => {
+            if s.windows.sync_resize(window_id, physical_width, physical_height) is .Some(ev) {
+                s.pending_events.push(.WindowResized(ev))
+                if wakes {
+                    s.redraw_requested = true
+                }
+            }
+        }
+        .WindowMoved { window_id, position } => {
+            if s.windows.sync_move(window_id, position) is .Some(ev) {
+                s.pending_events.push(.WindowMoved(ev))
+                if wakes {
+                    s.redraw_requested = true
+                }
+            }
+        }
+        .WindowCloseRequested { window_id } => {
+            if s.windows.get_entity(window_id) is .Some(entity) {
+                s.pending_events.push(.WindowCloseRequested(vogelleiche_window.WindowCloseRequested {
+                    window: entity
+                }))
+                if s.close_when_requested {
+                    s.pending_events.push(.WindowClosing(vogelleiche_window.WindowClosing {
+                        window: entity
+                    }))
+                    let _ = s.windows.unregister_by_winit_id(window_id)
+                    s.pending_events.push(.WindowClosed(vogelleiche_window.WindowClosed {
+                        window: entity
+                    }))
+                    if s.exit_condition.should_exit(
+                        s.windows.window_count(),
+                        s.windows.is_primary_open(),
+                    ) {
+                        s.app_exit = .Some(.Success)
+                    }
+                }
+                if wakes {
+                    s.redraw_requested = true
+                }
+            }
+        }
+        .WindowFocused { window_id, focused } => {
+            if s.windows.sync_focus(window_id, focused) is .Some(ev) {
+                s.pending_events.push(.WindowFocused(ev))
+                if !focused && !s.windows.any_focused() {
+                    s.key_input.release_all()
+                    s.mouse_button_input.release_all()
+                    s.pending_events.push(.KeyboardFocusLost(vogelleiche_window.KeyboardFocusLost {}))
+                }
+                if wakes {
+                    s.redraw_requested = true
+                }
+            }
+        }
+        .ScaleFactorChanged { window_id, scale_factor } => {
+            if s.windows.sync_scale_factor(window_id, scale_factor) is .Some((backend_ev, effective_ev)) {
+                s.pending_events.push(.WindowBackendScaleFactorChanged(backend_ev))
+                if effective_ev is .Some(eff) {
+                    s.pending_events.push(.WindowScaleFactorChanged(eff))
+                }
+                if wakes {
+                    s.redraw_requested = true
+                }
+            }
+        }
+        .ThemeChanged { window_id, theme } => {
+            if s.windows.sync_theme(window_id, theme) is .Some(ev) {
+                s.pending_events.push(.WindowThemeChanged(ev))
+                if wakes {
+                    s.redraw_requested = true
+                }
+            }
+        }
+        .CursorMoved { window_id, physical_position } => {
+            if s.windows.sync_cursor_moved(window_id, physical_position) is .Some(ev) {
+                s.pending_events.push(.CursorMoved(ev))
+                if wakes {
+                    s.redraw_requested = true
+                }
+            }
+        }
+        .CursorEntered { window_id } => {
+            if s.windows.get_entity(window_id) is .Some(entity) {
+                s.pending_events.push(.CursorEntered(vogelleiche_window.CursorEntered {
+                    window: entity
+                }))
+                if wakes {
+                    s.redraw_requested = true
+                }
+            }
+        }
+        .CursorLeft { window_id } => {
+            if s.windows.sync_cursor_left(window_id) is .Some(ev) {
+                s.pending_events.push(.CursorLeft(ev))
+                if wakes {
+                    s.redraw_requested = true
+                }
+            }
+        }
+        .MouseInput { window_id, button, state } => {
+            if s.windows.get_entity(window_id) is .Some(entity) {
+                match state {
+                    .Pressed => s.mouse_button_input.press(button)
+                    .Released => s.mouse_button_input.release(button)
+                }
+                s.pending_events.push(.MouseButtonInput(vogelleiche_input.MouseButtonInput {
+                    button
+                    state
+                    window: entity.to_bits()
+                }))
+                if wakes {
+                    s.redraw_requested = true
+                }
+            }
+        }
+        .MouseWheel { window_id, unit, x, y } => {
+            if s.windows.get_entity(window_id) is .Some(entity) {
+                s.accumulated_mouse_scroll = s.accumulated_mouse_scroll.add(
+                    vogelleiche_math.Vec2.new(x, y),
+                )
+                s.pending_events.push(.MouseWheel(vogelleiche_input.MouseWheel {
+                    unit
+                    x
+                    y
+                    window: entity.to_bits()
+                }))
+                if wakes {
+                    s.redraw_requested = true
+                }
+            }
+        }
+        .MouseMotion { delta } => {
+            s.accumulated_mouse_motion = s.accumulated_mouse_motion.add(delta)
+            s.pending_events.push(.MouseMotion(vogelleiche_input.MouseMotion { delta }))
+            if wakes {
+                s.redraw_requested = true
+            }
+        }
+        .KeyboardInput { window_id, key_code, logical_key, state, text, repeat } => {
+            if s.windows.get_entity(window_id) is .Some(entity) {
+                match state {
+                    .Pressed => s.key_input.press(key_code)
+                    .Released => s.key_input.release(key_code)
+                }
+                s.pending_events.push(.KeyboardInput(vogelleiche_input.KeyboardInput {
+                    key_code
+                    logical_key
+                    state
+                    text
+                    repeat
+                    window: entity.to_bits()
+                }))
+                if wakes {
+                    s.redraw_requested = true
+                }
+            }
+        }
+        .Touch { window_id, id, phase, position, force, timestamp } => {
+            if s.windows.get_entity(window_id) is .Some(entity) {
+                let touch_ev = vogelleiche_input.TouchInput {
+                    phase
+                    position
+                    window: entity.to_bits()
+                    force
+                    id
+                    timestamp
+                }
+                s.touches.process_touch_event(touch_ev)
+                s.pending_events.push(.TouchInput(touch_ev))
+                if wakes {
+                    s.redraw_requested = true
+                }
+            }
+        }
+        .FileDropped { window_id, path } => {
+            if s.windows.get_entity(window_id) is .Some(entity) {
+                s.pending_events.push(.FileDragAndDrop(.DroppedFile {
+                    window: entity
+                    path_buf: path
+                }))
+                if wakes {
+                    s.redraw_requested = true
+                }
+            }
+        }
+        .FileHovered { window_id, path } => {
+            if s.windows.get_entity(window_id) is .Some(entity) {
+                s.pending_events.push(.FileDragAndDrop(.HoveredFile {
+                    window: entity
+                    path_buf: path
+                }))
+                if wakes {
+                    s.redraw_requested = true
+                }
+            }
+        }
+        .FileHoveredCancelled { window_id } => {
+            if s.windows.get_entity(window_id) is .Some(entity) {
+                s.pending_events.push(.FileDragAndDrop(.HoveredFileCanceled {
+                    window: entity
+                }))
+                if wakes {
+                    s.redraw_requested = true
+                }
+            }
+        }
+        .RedrawRequested { window_id } => {
+            if s.windows.get_entity(window_id).is_some() {
+                s.pending_events.push(.RequestRedraw(vogelleiche_window.RequestRedraw {}))
+                s.redraw_requested = true
+            }
+        }
+        .Suspended => {
+            s.lifecycle = .Suspended
+            s.pending_events.push(.ApplicationLifetime(.Suspended))
+        }
+        .Resumed => {
+            s.lifecycle = .Running
+            s.pending_events.push(.ApplicationLifetime(.Running))
+            s.redraw_requested = true
+        }
+        .UserEvent(_) => {
+            if wakes {
+                s.redraw_requested = true
+            }
+        }
+    }
+}
+
+/// Dispatches a batch of `RawPlatformEvent`s in delivery order.
+pub fn WinitEventLoopState.dispatch_batch(
+    mut s: WinitEventLoopState,
+    events: [RawPlatformEvent],
+) {
+    for ev in events {
+        s.dispatch_event(ev.clone())
+    }
+}
+
+/// Returns `true` if the application should execute an update tick at `now`.
+pub fn WinitEventLoopState.should_update(
+    s: WinitEventLoopState,
+    now: vogelleiche_platform.time.Instant,
+) -> bool {
+    if s.app_exit.is_some() {
+        return false
+    }
+    if !s.lifecycle.is_active() {
+        return false
+    }
+    if s.redraw_requested {
+        return true
+    }
+    match s.current_update_mode() {
+        .Continuous => true
+        .Reactive { wait, .. } => {
+            if wait == vogelleiche_platform.time.DURATION_MAX {
+                false
+            } else {
+                now.saturating_duration_since(s.last_update) >= wait
+            }
+        }
+    }
+}
+
+/// Runs one `App.update()` if scheduled at `now`, recording exit status and returning whether an update ran.
+pub fn WinitEventLoopState.step_app(
+    mut s: WinitEventLoopState,
+    mut app: vogelleiche_app.App,
+    now: vogelleiche_platform.time.Instant,
+) -> bool {
+    if !s.should_update(now) {
+        return false
+    }
+    let updated = match try app.update() {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if !updated {
+        s.app_exit = .Some(vogelleiche_app.AppExit.error())
+        s.redraw_requested = false
+        return false
+    }
+    s.update_count += 1
+    s.last_update = now
+    s.redraw_requested = false
+    if app.should_exit() is .Some(exit) {
+        s.app_exit = .Some(exit)
+    }
+    true
+}
+
+/// Computes the next host event-loop `ControlFlowDecision` at timestamp `now`.
+pub fn WinitEventLoopState.next_control_flow(
+    s: WinitEventLoopState,
+    now: vogelleiche_platform.time.Instant,
+) -> ControlFlowDecision {
+    if s.app_exit is .Some(exit) {
+        return .Exit(exit)
+    }
+    if !s.lifecycle.is_active() {
+        return .Wait
+    }
+    if s.redraw_requested {
+        return .Poll
+    }
+    match s.current_update_mode() {
+        .Continuous => .Poll
+        .Reactive { wait, .. } => {
+            if wait == vogelleiche_platform.time.DURATION_MAX {
+                .Wait
+            } else {
+                match s.last_update.checked_add(wait) {
+                    .Some(deadline) => {
+                        if now >= deadline {
+                            .Poll
+                        } else {
+                            .WaitUntil(deadline)
+                        }
+                    }
+                    .None => .Wait
+                }
+            }
+        }
+    }
+}
+
+/// Drains and returns all translated `vogelleiche_window.WindowEvent`s queued since the last drain.
+pub fn WinitEventLoopState.drain_events(
+    mut s: WinitEventLoopState,
+) -> Vec<vogelleiche_window.WindowEvent> {
+    std.mem.replace(mut s.pending_events, [])
+}

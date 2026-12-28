@@ -1,0 +1,213 @@
+namespace vogelleiche_camera_controller
+
+/// Scales raw mouse motion deltas into radians of yaw/pitch rotation.
+pub const RADIANS_PER_DOT: f32 = 1.0 / 180.0
+
+/// Controls whether vertical free-camera inputs move along world Y or camera-local up.
+@derive(Copy, Eq, Hash)
+pub enum VerticalMovementAxis {
+    World
+    Local
+}
+
+/// Configuration for a 3D fly/free camera controller.
+@derive(Eq)
+pub struct FreeCamera {
+    pub sensitivity: f32
+    pub key_forward: vogelleiche_input.KeyCode
+    pub key_back: vogelleiche_input.KeyCode
+    pub key_left: vogelleiche_input.KeyCode
+    pub key_right: vogelleiche_input.KeyCode
+    pub key_up: vogelleiche_input.KeyCode
+    pub key_down: vogelleiche_input.KeyCode
+    pub key_run: vogelleiche_input.KeyCode
+    pub mouse_key_cursor_grab: vogelleiche_input.MouseButton
+    pub keyboard_key_toggle_cursor_grab: vogelleiche_input.KeyCode
+    pub walk_speed: f32
+    pub run_speed: f32
+    pub scroll_factor: f32
+    pub friction: f32
+    pub pitch_limit: f32
+    pub vertical_movement_axis: VerticalMovementAxis
+}
+
+/// Returns the default `FreeCamera` configuration (WASD + QE, Shift run, RMB / M cursor grab).
+pub fn FreeCamera.default() -> FreeCamera {
+    FreeCamera {
+        sensitivity: 0.2
+        key_forward: .KeyW
+        key_back: .KeyS
+        key_left: .KeyA
+        key_right: .KeyD
+        key_up: .KeyE
+        key_down: .KeyQ
+        key_run: .ShiftLeft
+        mouse_key_cursor_grab: .Right
+        keyboard_key_toggle_cursor_grab: .KeyM
+        walk_speed: 5.0
+        run_speed: 15.0
+        scroll_factor: 0.04879016
+        friction: 40.0
+        pitch_limit: vogelleiche_math.FRAC_PI_2 - 0.01
+        vertical_movement_axis: .World
+    }
+}
+
+/// Dynamic runtime state tracked for a `FreeCamera` controller.
+@derive(Copy, Eq)
+pub struct FreeCameraState {
+    pub enabled: bool
+    pub initialized: bool
+    pub pitch: f32
+    pub yaw: f32
+    pub velocity_factor: f32
+    pub velocity: vogelleiche_math.Vec3
+    pub cursor_grab_toggled: bool
+}
+
+/// Returns the default initial `FreeCameraState`.
+pub fn FreeCameraState.default() -> FreeCameraState {
+    FreeCameraState {
+        enabled: true
+        initialized: false
+        pitch: 0.0
+        yaw: 0.0
+        velocity_factor: 1.0
+        velocity: vogelleiche_math.Vec3.zero()
+        cursor_grab_toggled: false
+    }
+}
+
+/// Extracts `(yaw, pitch)` in YXZ Euler convention from a quaternion orientation.
+pub fn quat_to_yaw_pitch(q: vogelleiche_math.Quat) -> (f32, f32) {
+    let n = q.normalize()
+    let forward = n.mul_vec3(vogelleiche_math.Vec3.new(0.0, 0.0, -1.0))
+    let pitch = vogelleiche_math.asin(vogelleiche_math.clamp_f32(forward.y, -1.0, 1.0))
+    let yaw = vogelleiche_math.atan2(-forward.x, -forward.z)
+    (yaw, pitch)
+}
+
+/// Advances a `FreeCamera` by one frame of duration `dt` seconds.
+///
+/// Updates `transform` and `state` with:
+/// - one-time yaw/pitch initialization from `transform.rotation`
+/// - exponential scroll-wheel speed scaling (`velocity_factor *= exp(scroll_factor * mouse_scroll)`)
+/// - smooth yaw and clamped pitch rotation when cursor grab is active
+/// - normalized WASD+QE local-axis movement with exponential friction damping
+///
+/// Returns `true` while cursor grab is active.
+pub fn update_free_camera(
+    mut transform: vogelleiche_transform.Transform,
+    mut state: FreeCameraState,
+    config: FreeCamera,
+    dt: f32,
+    keys: vogelleiche_input.ButtonInput<vogelleiche_input.KeyCode>,
+    mouse_delta: vogelleiche_math.Vec2,
+    mouse_scroll: f32,
+    mouse_buttons: vogelleiche_input.ButtonInput<vogelleiche_input.MouseButton>,
+) -> bool {
+    let limit = vogelleiche_math.abs(config.pitch_limit)
+
+    if !state.initialized {
+        let (yaw, pitch) = quat_to_yaw_pitch(transform.rotation)
+        state.yaw = yaw
+        state.pitch = vogelleiche_math.clamp_f32(pitch, -limit, limit)
+        state.initialized = true
+    }
+
+    if !state.enabled {
+        state.cursor_grab_toggled = false
+        return false
+    }
+
+    if mouse_scroll != 0.0 {
+        let scaled = state.velocity_factor * vogelleiche_math.exp(config.scroll_factor * mouse_scroll)
+        state.velocity_factor = vogelleiche_math.clamp_f32(scaled, 0.0001, 100000.0)
+    }
+
+    if keys.just_pressed(config.keyboard_key_toggle_cursor_grab) {
+        state.cursor_grab_toggled = !state.cursor_grab_toggled
+    }
+    let cursor_grab = state.cursor_grab_toggled || mouse_buttons.pressed(config.mouse_key_cursor_grab)
+
+    // Mouse look (yaw / clamped pitch)
+    if cursor_grab && (mouse_delta.x != 0.0 || mouse_delta.y != 0.0) {
+        let next_pitch = state.pitch - mouse_delta.y * RADIANS_PER_DOT * config.sensitivity
+        state.pitch = vogelleiche_math.clamp_f32(next_pitch, -limit, limit)
+        state.yaw = state.yaw - mouse_delta.x * RADIANS_PER_DOT * config.sensitivity
+        transform.rotation = vogelleiche_math.Quat.from_euler_yxz(state.yaw, state.pitch, 0.0)
+    }
+
+    // Keyboard movement axes
+    let axis_x: f32 = 0.0
+    let axis_y: f32 = 0.0
+    let axis_z: f32 = 0.0
+    if keys.pressed(config.key_forward) {
+        axis_z += 1.0
+    }
+    if keys.pressed(config.key_back) {
+        axis_z -= 1.0
+    }
+    if keys.pressed(config.key_right) {
+        axis_x += 1.0
+    }
+    if keys.pressed(config.key_left) {
+        axis_x -= 1.0
+    }
+    if keys.pressed(config.key_up) {
+        axis_y += 1.0
+    }
+    if keys.pressed(config.key_down) {
+        axis_y -= 1.0
+    }
+
+    let axis_input = vogelleiche_math.Vec3.new(axis_x, axis_y, axis_z)
+    if axis_input.length_squared() > 0.0 {
+        let base_speed = if keys.pressed(config.key_run) {
+            config.run_speed
+        } else {
+            config.walk_speed
+        }
+        let max_speed = base_speed * state.velocity_factor
+        state.velocity = axis_input.normalize().mul_scalar(max_speed)
+    } else {
+        let friction = vogelleiche_math.max_f32(config.friction, 0.0)
+        let clamped_dt = vogelleiche_math.max_f32(dt, 0.0)
+        let decay = vogelleiche_math.exp(-friction * clamped_dt)
+        state.velocity = state.velocity.mul_scalar(decay)
+        if state.velocity.length_squared() < 0.000001 {
+            state.velocity = vogelleiche_math.Vec3.zero()
+        }
+    }
+
+    if state.velocity.length_squared() > 0.0 && dt > 0.0 {
+        let forward = transform.forward().as_vec3()
+        let right = transform.right().as_vec3()
+        let up = match config.vertical_movement_axis {
+            .World => vogelleiche_math.Vec3.y_axis()
+            .Local => transform.up().as_vec3()
+        }
+        let delta = right.mul_scalar(state.velocity.x * dt)
+            .add(up.mul_scalar(state.velocity.y * dt))
+            .add(forward.mul_scalar(state.velocity.z * dt))
+        transform.translation = transform.translation.add(delta)
+    }
+
+    cursor_grab
+}
+
+/// Plugin marker for registering `FreeCamera` systems with `vogelleiche_app.App`.
+@derive(Copy, Eq, Hash)
+pub struct FreeCameraPlugin {}
+
+priv fn build_free_camera_plugin(mut app: vogelleiche_app.App) {
+    let _ = app
+}
+
+/// Builds a `vogelleiche_app.PluginEntry` representing `FreeCameraPlugin`.
+pub fn FreeCameraPlugin.plugin_entry() -> vogelleiche_app.PluginEntry {
+    vogelleiche_app.PluginEntry.new(
+        "vogelleiche_camera_controller::FreeCameraPlugin",
+        build_free_camera_plugin,
+    )
+}
