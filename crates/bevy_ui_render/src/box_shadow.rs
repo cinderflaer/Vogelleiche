@@ -1,0 +1,568 @@
+//! Box shadows rendering
+
+use core::{hash::Hash, ops::Range};
+
+use bevy_app::prelude::*;
+use bevy_asset::*;
+use bevy_color::{Alpha, ColorToComponents, LinearRgba};
+use bevy_ecs::entity::EntityIndexMap;
+use bevy_ecs::prelude::*;
+use bevy_ecs::{
+    prelude::Component,
+    system::{
+        lifetimeless::{Read, SRes},
+        *,
+    },
+};
+use bevy_math::{vec2, Affine2, FloatOrd, Vec2};
+use bevy_mesh::VertexBufferLayout;
+use bevy_render::sync_world::{MainEntity, MainEntityHashMap, MainEntityHashSet};
+use bevy_render::{
+    render_phase::*,
+    render_resource::{binding_types::uniform_buffer, *},
+    renderer::{RenderDevice, RenderQueue},
+    view::*,
+    Extract, ExtractSchedule, Render, RenderSystems,
+};
+use bevy_render::{GpuResourceAppExt, RenderApp, RenderStartup};
+use bevy_shader::{Shader, ShaderDefVal};
+use bevy_ui::{
+    BoxShadow, ComputedUiRenderTargetInfo, ResolvedBorderRadius, ShadowStyle, Val, ValContext,
+};
+use bevy_utils::default;
+use bytemuck::{Pod, Zeroable};
+
+use crate::{
+    clipping::clip_polygon, BoxShadowSamples, ExtractedUiLayout, RenderUiSystems, TransparentUi,
+};
+
+use super::{stack_z_offsets, UiCameraView, QUAD_VERTEX_POSITIONS};
+
+/// A plugin that enables the rendering of box shadows.
+pub struct BoxShadowPlugin;
+
+impl Plugin for BoxShadowPlugin {
+    fn build(&self, app: &mut App) {
+        embedded_asset!(app, "box_shadow.wesl");
+
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app
+                .add_render_command::<TransparentUi, DrawBoxShadows>()
+                .init_resource::<ExtractedBoxShadows>()
+                .init_gpu_resource::<BoxShadowMeta>()
+                .init_gpu_resource::<SpecializedRenderPipelines<BoxShadowPipeline>>()
+                .add_systems(RenderStartup, init_box_shadow_pipeline)
+                .add_systems(
+                    ExtractSchedule,
+                    extract_shadows.in_set(RenderUiSystems::ExtractBoxShadows),
+                )
+                .add_systems(
+                    Render,
+                    (
+                        queue_shadows.in_set(RenderSystems::Queue),
+                        prepare_shadows.in_set(RenderSystems::PrepareBindGroups),
+                    ),
+                );
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct BoxShadowVertex {
+    position: [f32; 3],
+    uvs: [f32; 2],
+    vertex_color: [f32; 4],
+    size: [f32; 2],
+    radius: [[f32; 4]; 2],
+    blur: f32,
+    bounds: [f32; 2],
+}
+
+#[derive(Component)]
+pub struct UiShadowsBatch {
+    pub range: Range<u32>,
+    pub camera: Entity,
+}
+
+/// Contains the vertices and bind groups to be sent to the GPU
+#[derive(Resource)]
+pub struct BoxShadowMeta {
+    vertices: RawBufferVec<BoxShadowVertex>,
+    indices: RawBufferVec<u32>,
+    view_bind_group: Option<BindGroup>,
+}
+
+impl Default for BoxShadowMeta {
+    fn default() -> Self {
+        Self {
+            vertices: RawBufferVec::new(BufferUsages::VERTEX),
+            indices: RawBufferVec::new(BufferUsages::INDEX),
+            view_bind_group: None,
+        }
+    }
+}
+
+#[derive(Resource)]
+pub struct BoxShadowPipeline {
+    pub view_layout: BindGroupLayoutDescriptor,
+    pub shader: Handle<Shader>,
+}
+
+pub fn init_box_shadow_pipeline(mut commands: Commands, asset_server: Res<AssetServer>) {
+    let view_layout = BindGroupLayoutDescriptor::new(
+        "box_shadow_view_layout",
+        &BindGroupLayoutEntries::single(
+            ShaderStages::VERTEX_FRAGMENT,
+            uniform_buffer::<ViewUniform>(true),
+        ),
+    );
+
+    commands.insert_resource(BoxShadowPipeline {
+        view_layout,
+        shader: load_embedded_asset!(asset_server.as_ref(), "box_shadow.wesl"),
+    });
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub struct BoxShadowPipelineKey {
+    pub target_format: TextureFormat,
+    /// Number of samples, a higher value results in better quality shadows.
+    pub samples: u32,
+}
+
+impl SpecializedRenderPipeline for BoxShadowPipeline {
+    type Key = BoxShadowPipelineKey;
+
+    fn specialize(&self, key: Self::Key) -> RenderPipelineDescriptor {
+        let vertex_layout = VertexBufferLayout::from_vertex_formats(
+            VertexStepMode::Vertex,
+            vec![
+                // position
+                VertexFormat::Float32x3,
+                // uv
+                VertexFormat::Float32x2,
+                // color
+                VertexFormat::Float32x4,
+                // target rect size
+                VertexFormat::Float32x2,
+                // corner radius x values (top left, top right, bottom right, bottom left)
+                VertexFormat::Float32x4,
+                // corner radius y values (top left, top right, bottom right, bottom left)
+                VertexFormat::Float32x4,
+                // blur radius
+                VertexFormat::Float32,
+                // outer size
+                VertexFormat::Float32x2,
+            ],
+        );
+        let shader_defs = vec![ShaderDefVal::UInt("SHADOW_SAMPLES".into(), key.samples)];
+
+        RenderPipelineDescriptor {
+            vertex: VertexState {
+                shader: self.shader.clone(),
+                shader_defs: shader_defs.clone(),
+                buffers: vec![vertex_layout],
+                ..default()
+            },
+            fragment: Some(FragmentState {
+                shader: self.shader.clone(),
+                shader_defs,
+                targets: vec![Some(ColorTargetState {
+                    format: key.target_format,
+                    blend: Some(BlendState::ALPHA_BLENDING),
+                    write_mask: ColorWrites::ALL,
+                })],
+                ..default()
+            }),
+            layout: vec![self.view_layout.clone()],
+            label: Some("box_shadow_pipeline".into()),
+            ..default()
+        }
+    }
+}
+
+/// Description of a shadow to be sorted and queued for rendering
+pub struct ExtractedBoxShadow {
+    pub style: ShadowStyle,
+    pub target: ComputedUiRenderTargetInfo,
+}
+
+/// List of extracted shadows to be sorted and queued for rendering
+#[derive(Resource, Default)]
+pub struct ExtractedBoxShadows {
+    /// Box shadows grouped by their main-world UI entity.
+    pub box_shadows: MainEntityHashMap<EntityIndexMap<ExtractedBoxShadow>>,
+    /// List of UI entities with changed shadows, cleared each frame before extraction.
+    pub changed_this_frame: MainEntityHashSet,
+}
+
+pub fn extract_shadows(
+    mut commands: Commands,
+    mut extracted_box_shadows: ResMut<ExtractedBoxShadows>,
+    box_shadow_query: Extract<
+        Query<
+            (Entity, &BoxShadow, &ComputedUiRenderTargetInfo),
+            Or<(Changed<BoxShadow>, Changed<ComputedUiRenderTargetInfo>)>,
+        >,
+    >,
+    (mut removed_box_shadow_query, mut removed_computed_ui_render_target_info_query): (
+        Extract<RemovedComponents<BoxShadow>>,
+        Extract<RemovedComponents<ComputedUiRenderTargetInfo>>,
+    ),
+) {
+    extracted_box_shadows.changed_this_frame.clear();
+
+    for (entity, box_shadow, target) in &box_shadow_query {
+        let main_entity = MainEntity::from(entity);
+        extracted_box_shadows.changed_this_frame.insert(main_entity);
+
+        let shadows = extracted_box_shadows
+            .box_shadows
+            .entry(main_entity)
+            .or_default();
+        let mut shadow_count = 0;
+
+        for drop_shadow in box_shadow.iter() {
+            if drop_shadow.color.is_fully_transparent() {
+                continue;
+            }
+
+            let extracted_shadow = ExtractedBoxShadow {
+                style: *drop_shadow,
+                target: *target,
+            };
+            if let Some((_, shadow)) = shadows.get_index_mut(shadow_count) {
+                *shadow = extracted_shadow;
+            } else {
+                shadows.insert(commands.spawn_empty().id(), extracted_shadow);
+            }
+            shadow_count += 1;
+        }
+
+        for (render_entity, _) in shadows.drain(shadow_count..) {
+            commands.entity(render_entity).despawn();
+        }
+
+        if shadows.is_empty() {
+            extracted_box_shadows.box_shadows.remove(&main_entity);
+        }
+    }
+
+    // Only remove the render-world data if we didn't handle the node above.
+    // It's possible that a relevant component was removed and added in the same
+    // frame.
+    for main_entity in removed_box_shadow_query
+        .read()
+        .chain(removed_computed_ui_render_target_info_query.read())
+    {
+        let main_entity = MainEntity::from(main_entity);
+        if extracted_box_shadows
+            .changed_this_frame
+            .contains(&main_entity)
+        {
+            continue;
+        }
+        let Some(mut extracted_nodes) = extracted_box_shadows.box_shadows.remove(&main_entity)
+        else {
+            continue;
+        };
+        for (render_entity, _) in extracted_nodes.drain(..) {
+            commands.entity(render_entity).despawn();
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "it's a system that needs a lot of them"
+)]
+pub fn queue_shadows(
+    extracted_box_shadows: Res<ExtractedBoxShadows>,
+    extracted_layout: Res<ExtractedUiLayout>,
+    box_shadow_pipeline: Res<BoxShadowPipeline>,
+    mut pipelines: ResMut<SpecializedRenderPipelines<BoxShadowPipeline>>,
+    mut transparent_render_phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
+    render_views: Query<(&UiCameraView, Option<&BoxShadowSamples>), With<ExtractedView>>,
+    camera_views: Query<&ExtractedView>,
+    pipeline_cache: Res<PipelineCache>,
+    draw_functions: Res<DrawFunctions<TransparentUi>>,
+) {
+    let draw_function = draw_functions.read().id::<DrawBoxShadows>();
+    let mut current_camera_entity = Entity::PLACEHOLDER;
+    let mut current_phase = None;
+
+    for (main_entity, extracted_sub_shadows) in extracted_box_shadows.box_shadows.iter() {
+        let Some(layout) = extracted_layout.layout.get(main_entity) else {
+            continue;
+        };
+
+        if !layout.visible {
+            continue;
+        }
+
+        if current_camera_entity != layout.extracted_camera {
+            current_phase = render_views.get(layout.extracted_camera).ok().and_then(
+                |(default_camera_view, shadow_samples)| {
+                    camera_views
+                        .get(default_camera_view.0)
+                        .ok()
+                        .and_then(|view| {
+                            transparent_render_phases
+                                .get_mut(&view.retained_view_entity)
+                                .map(|transparent_phase| {
+                                    let pipeline = pipelines.specialize(
+                                        &pipeline_cache,
+                                        &box_shadow_pipeline,
+                                        BoxShadowPipelineKey {
+                                            target_format: view.target_format,
+                                            samples: shadow_samples.copied().unwrap_or_default().0,
+                                        },
+                                    );
+                                    (pipeline, transparent_phase)
+                                })
+                        })
+                },
+            );
+            current_camera_entity = layout.extracted_camera;
+        }
+
+        let Some((pipeline, transparent_phase)) = current_phase.as_mut() else {
+            continue;
+        };
+        for (entity, _) in extracted_sub_shadows.iter() {
+            transparent_phase.add_transient(TransparentUi {
+                draw_function,
+                pipeline: *pipeline,
+                entity: (*entity, *main_entity),
+                sort_key: FloatOrd(layout.stack_index as f32 + stack_z_offsets::BOX_SHADOW),
+                batch_range: 0..0,
+                extra_index: PhaseItemExtraIndex::None,
+                indexed: true,
+                batch_index: None,
+            });
+        }
+    }
+}
+
+pub fn prepare_shadows(
+    mut commands: Commands,
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+    pipeline_cache: Res<PipelineCache>,
+    mut ui_meta: ResMut<BoxShadowMeta>,
+    extracted_shadows: Res<ExtractedBoxShadows>,
+    extracted_geometry: Res<ExtractedUiLayout>,
+    view_uniforms: Res<ViewUniforms>,
+    box_shadow_pipeline: Res<BoxShadowPipeline>,
+    mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
+    mut previous_len: Local<usize>,
+) {
+    if extracted_shadows.box_shadows.is_empty() || extracted_geometry.layout.is_empty() {
+        return;
+    }
+
+    if let Some(view_binding) = view_uniforms.uniforms.binding() {
+        let mut batches: Vec<(Entity, UiShadowsBatch)> = Vec::with_capacity(*previous_len);
+
+        ui_meta.vertices.clear();
+        ui_meta.indices.clear();
+        ui_meta.view_bind_group = Some(render_device.create_bind_group(
+            "box_shadow_view_bind_group",
+            &pipeline_cache.get_bind_group_layout(&box_shadow_pipeline.view_layout),
+            &BindGroupEntries::single(view_binding),
+        ));
+
+        // Buffer indexes
+        let mut vertices_index = 0;
+        let mut indices_index = 0;
+
+        for ui_phase in phases.values_mut() {
+            for item_index in 0..ui_phase.items.len() {
+                let item = &mut ui_phase.items[item_index];
+                let Some(shadow) = extracted_shadows
+                    .box_shadows
+                    .get(&item.main_entity())
+                    .and_then(|shadows| shadows.get(&item.entity()))
+                else {
+                    continue;
+                };
+                let Some(geometry) = extracted_geometry.layout.get(&item.main_entity()) else {
+                    continue;
+                };
+
+                let uinode = &geometry.uinode;
+                if uinode.is_empty() {
+                    continue;
+                }
+
+                let physical_viewport_size = shadow.target.physical_size().as_vec2();
+                let scale_factor = shadow.target.scale_factor();
+                let resolve_val = |val: Val, base, scale_factor| {
+                    val.resolve(
+                        &ValContext {
+                            scale_factor,
+                            physical_size: physical_viewport_size,
+                            em_size: uinode.em_size.0,
+                            rem_size: uinode.rem_size.0,
+                        },
+                        base,
+                    )
+                    .unwrap_or(0.)
+                };
+                let spread_x =
+                    resolve_val(shadow.style.spread_radius, uinode.size().x, scale_factor);
+                let spread_ratio = (spread_x + uinode.size().x) / uinode.size().x;
+                let spread = vec2(spread_x, uinode.size().y * spread_ratio - uinode.size().y);
+                let blur_radius =
+                    resolve_val(shadow.style.blur_radius, uinode.size().x, scale_factor);
+                let offset = vec2(
+                    resolve_val(shadow.style.x_offset, uinode.size().x, scale_factor),
+                    resolve_val(shadow.style.y_offset, uinode.size().y, scale_factor),
+                );
+                let shadow_size = uinode.size() + spread;
+                if shadow_size.cmple(Vec2::ZERO).any() {
+                    continue;
+                }
+
+                let radius = ResolvedBorderRadius {
+                    top_left: uinode.border_radius.top_left * spread_ratio,
+                    top_right: uinode.border_radius.top_right * spread_ratio,
+                    bottom_left: uinode.border_radius.bottom_left * spread_ratio,
+                    bottom_right: uinode.border_radius.bottom_right * spread_ratio,
+                };
+                let bounds = shadow_size + 6. * blur_radius;
+                let transform = geometry.transform * Affine2::from_translation(offset);
+
+                // Initialize the batch range to be zero-length initially.
+                // We'll extend it as we accumulate items into this batch.
+                item.batch_range = (item_index as u32)..(item_index as u32);
+                let rect_size = bounds;
+
+                // Specify the corners of the node
+                let positions =
+                    QUAD_VERTEX_POSITIONS.map(|pos| transform.transform_point2(pos * rect_size));
+
+                let uvs = [
+                    Vec2::ZERO,
+                    Vec2::new(bounds.x, 0.),
+                    bounds,
+                    Vec2::new(0., bounds.y),
+                ]
+                .map(|pos| pos / bounds);
+
+                let vertices = clip_polygon(
+                    geometry.clip.as_ref(),
+                    &[
+                        (positions[0], uvs[0]),
+                        (positions[1], uvs[1]),
+                        (positions[2], uvs[2]),
+                        (positions[3], uvs[3]),
+                    ],
+                    Vec2::lerp,
+                );
+                if vertices.is_empty() {
+                    continue;
+                }
+
+                let color: LinearRgba = shadow.style.color.into();
+                for vertex in &vertices {
+                    ui_meta.vertices.push(BoxShadowVertex {
+                        position: vertex.0.extend(0.).into(),
+                        uvs: vertex.1.into(),
+                        vertex_color: color.to_f32_array(),
+                        size: shadow_size.into(),
+                        radius: radius.into(),
+                        blur: blur_radius,
+                        bounds: rect_size.into(),
+                    });
+                }
+
+                for i in 1..vertices.len() as u32 - 1 {
+                    ui_meta.indices.push(indices_index);
+                    ui_meta.indices.push(indices_index + i);
+                    ui_meta.indices.push(indices_index + i + 1);
+                }
+
+                let index_count = 3 * (vertices.len() as u32 - 2);
+
+                batches.push((
+                    item.entity(),
+                    UiShadowsBatch {
+                        range: vertices_index..vertices_index + index_count,
+                        camera: geometry.extracted_camera,
+                    },
+                ));
+
+                vertices_index += index_count;
+                indices_index += vertices.len() as u32;
+
+                // shadows are sent to the gpu non-batched
+                *ui_phase.items[item_index].batch_range_mut() =
+                    item_index as u32..item_index as u32 + 1;
+            }
+        }
+        ui_meta.vertices.write_buffer(&render_device, &render_queue);
+        ui_meta.indices.write_buffer(&render_device, &render_queue);
+        *previous_len = batches.len();
+        commands.try_insert_batch(batches);
+    }
+}
+
+pub type DrawBoxShadows = (SetItemPipeline, SetBoxShadowViewBindGroup<0>, DrawBoxShadow);
+
+pub struct SetBoxShadowViewBindGroup<const I: usize>;
+impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetBoxShadowViewBindGroup<I> {
+    type Param = SRes<BoxShadowMeta>;
+    type ViewQuery = Read<ViewUniformOffset>;
+    type ItemQuery = ();
+
+    fn render<'w>(
+        _item: &P,
+        view_uniform: &'w ViewUniformOffset,
+        _entity: Option<()>,
+        ui_meta: SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        let Some(view_bind_group) = ui_meta.into_inner().view_bind_group.as_ref() else {
+            return RenderCommandResult::Failure("view_bind_group not available");
+        };
+        pass.set_bind_group(I, view_bind_group, &[view_uniform.offset]);
+        RenderCommandResult::Success
+    }
+}
+
+pub struct DrawBoxShadow;
+impl<P: PhaseItem> RenderCommand<P> for DrawBoxShadow {
+    type Param = SRes<BoxShadowMeta>;
+    type ViewQuery = ();
+    type ItemQuery = Read<UiShadowsBatch>;
+
+    #[inline]
+    fn render<'w>(
+        _item: &P,
+        _view: (),
+        batch: Option<&'w UiShadowsBatch>,
+        ui_meta: SystemParamItem<'w, '_, Self::Param>,
+        pass: &mut TrackedRenderPass<'w>,
+    ) -> RenderCommandResult {
+        let Some(batch) = batch else {
+            return RenderCommandResult::Skip;
+        };
+        let ui_meta = ui_meta.into_inner();
+        let Some(vertices) = ui_meta.vertices.buffer() else {
+            return RenderCommandResult::Failure("missing vertices to draw ui");
+        };
+        let Some(indices) = ui_meta.indices.buffer() else {
+            return RenderCommandResult::Failure("missing indices to draw ui");
+        };
+
+        // Store the vertices
+        pass.set_vertex_buffer(0, vertices.slice(..));
+        // Define how to "connect" the vertices
+        pass.set_index_buffer(indices.slice(..), IndexFormat::Uint32);
+        // Draw the vertices
+        pass.draw_indexed(batch.range.clone(), 0, 0..1);
+        RenderCommandResult::Success
+    }
+}
