@@ -1,0 +1,246 @@
+namespace vogelleiche_spatial
+
+/// Triangle defined by three indices into the source vertex slice.
+@derive(Copy, Eq, Hash)
+pub struct TriIndex {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+}
+
+/// Stateless 2D and 3D ear-clipping polygon triangulator.
+@derive(Copy, Eq)
+pub struct Triangulator {}
+
+priv const TRI_EPS: f32 = 1e-7
+
+priv fn cross_2d(a: vogelleiche_math.Vec2, b: vogelleiche_math.Vec2, c: vogelleiche_math.Vec2) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn point_in_ccw_triangle_2d(
+    p: vogelleiche_math.Vec2,
+    a: vogelleiche_math.Vec2,
+    b: vogelleiche_math.Vec2,
+    c: vogelleiche_math.Vec2,
+) -> bool {
+    let c1 = cross_2d(a, b, p)
+    let c2 = cross_2d(b, c, p)
+    let c3 = cross_2d(c, a, p)
+    c1 >= -TRI_EPS && c2 >= -TRI_EPS && c3 >= -TRI_EPS
+}
+
+/// Computes twice the signed area of a 2D polygon (`> 0` for CCW, `< 0` for CW).
+pub fn polygon_signed_area_2d(vertices: [vogelleiche_math.Vec2]) -> f32 {
+    if vertices.len() < 3 {
+        return 0.0
+    }
+    let acc: f32 = 0.0
+    let n = vertices.len()
+    for i in 0..n {
+        let j = (i + 1) % n
+        acc = acc + (vertices[i].x * vertices[j].y - vertices[j].x * vertices[i].y)
+    }
+    acc * 0.5
+}
+
+priv fn vec2_is_finite(v: vogelleiche_math.Vec2) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y)
+}
+
+priv fn vec3_is_finite(v: vogelleiche_math.Vec3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+priv fn is_ear_2d(
+    vertices: [vogelleiche_math.Vec2],
+    ring: Vec<u64>,
+    prev_slot: u64,
+    curr_slot: u64,
+    next_slot: u64,
+) -> bool {
+    let a = vertices[ring[prev_slot]]
+    let b = vertices[ring[curr_slot]]
+    let c = vertices[ring[next_slot]]
+    if cross_2d(a, b, c) <= TRI_EPS {
+        return false
+    }
+    for i in 0..ring.len() {
+        if i == prev_slot || i == curr_slot || i == next_slot {
+            continue
+        }
+        let p = vertices[ring[i]]
+        if p.distance_squared(a) <= TRI_EPS * TRI_EPS
+            || p.distance_squared(b) <= TRI_EPS * TRI_EPS
+            || p.distance_squared(c) <= TRI_EPS * TRI_EPS
+        {
+            continue
+        }
+        if point_in_ccw_triangle_2d(p, a, b, c) {
+            return false
+        }
+    }
+    true
+}
+
+/// Triangulates a simple 2D polygon (convex or concave) using ear clipping.
+///
+/// Normalizes clockwise polygons to counter-clockwise winding, skips consecutive
+/// duplicate and collinear vertices, and safely returns empty for degenerate or
+/// non-finite inputs.
+pub fn Triangulator.triangulate_2d(vertices: [vogelleiche_math.Vec2]) -> Vec<TriIndex> {
+    let out: Vec<TriIndex> = []
+    if vertices.len() < 3 {
+        return move out
+    }
+    for i in 0..vertices.len() {
+        if !vec2_is_finite(vertices[i]) {
+            return move out
+        }
+    }
+
+    let ring: Vec<u64> = []
+    for i in 0..vertices.len() {
+        if ring.is_empty() {
+            ring.push(i)
+        } else {
+            let prev = vertices[ring[ring.len() - 1]]
+            if vertices[i].distance_squared(prev) > TRI_EPS * TRI_EPS {
+                ring.push(i)
+            }
+        }
+    }
+    while ring.len() > 1 {
+        let first = vertices[ring[0]]
+        let last = vertices[ring[ring.len() - 1]]
+        if first.distance_squared(last) <= TRI_EPS * TRI_EPS {
+            let _ = (try ring.pop()).ok()
+        } else {
+            break
+        }
+    }
+    if ring.len() < 3 {
+        return move out
+    }
+
+    let signed_twice: f32 = 0.0
+    let rn = ring.len()
+    for i in 0..rn {
+        let j = (i + 1) % rn
+        let pi = vertices[ring[i]]
+        let pj = vertices[ring[j]]
+        signed_twice = signed_twice + (pi.x * pj.y - pj.x * pi.y)
+    }
+    if vogelleiche_math.abs(signed_twice) <= TRI_EPS {
+        return move out
+    }
+    if signed_twice < 0.0 {
+        let lo: u64 = 0
+        let hi: u64 = rn - 1
+        while lo < hi {
+            let tmp = ring[lo]
+            ring[lo] = ring[hi]
+            ring[hi] = tmp
+            lo = lo + 1
+            hi = hi - 1
+        }
+    }
+
+    let guard = ring.len() * ring.len() + 4
+    let steps: u64 = 0
+    while ring.len() > 3 && steps < guard {
+        steps = steps + 1
+        let m = ring.len()
+        let clipped = for i in 0..m {
+            let prev_slot = if i == 0 { m - 1 } else { i - 1 }
+            let next_slot = if i + 1 == m { 0 } else { i + 1 }
+            if is_ear_2d(vertices, ring, prev_slot, i, next_slot) {
+                out.push(TriIndex {
+                    a: ring[prev_slot]
+                    b: ring[i]
+                    c: ring[next_slot]
+                })
+                let _ = (try ring.remove(i)).ok()
+                break true
+            }
+        } else {
+            false
+        }
+
+        if !clipped {
+            let removed_collinear = for i in 0..m {
+                let prev_slot = if i == 0 { m - 1 } else { i - 1 }
+                let next_slot = if i + 1 == m { 0 } else { i + 1 }
+                let c = cross_2d(
+                    vertices[ring[prev_slot]],
+                    vertices[ring[i]],
+                    vertices[ring[next_slot]],
+                )
+                if vogelleiche_math.abs(c) <= TRI_EPS {
+                    let _ = (try ring.remove(i)).ok()
+                    break true
+                }
+            } else {
+                false
+            }
+            if !removed_collinear {
+                break
+            }
+        }
+    }
+
+    if ring.len() == 3 {
+        let c = cross_2d(vertices[ring[0]], vertices[ring[1]], vertices[ring[2]])
+        if c > TRI_EPS {
+            out.push(TriIndex { a: ring[0], b: ring[1], c: ring[2] })
+        }
+    }
+    move out
+}
+
+/// Triangulates a planar (or nearly planar) simple 3D polygon by projecting onto
+/// its Newell normal plane and running 2D ear clipping.
+pub fn Triangulator.triangulate_3d(vertices: [vogelleiche_math.Vec3]) -> Vec<TriIndex> {
+    let empty: Vec<TriIndex> = []
+    if vertices.len() < 3 {
+        return move empty
+    }
+    for i in 0..vertices.len() {
+        if !vec3_is_finite(vertices[i]) {
+            return move empty
+        }
+    }
+
+    let nx: f32 = 0.0
+    let ny: f32 = 0.0
+    let nz: f32 = 0.0
+    let n = vertices.len()
+    for i in 0..n {
+        let curr = vertices[i]
+        let next = vertices[(i + 1) % n]
+        nx = nx + (curr.y - next.y) * (curr.z + next.z)
+        ny = ny + (curr.z - next.z) * (curr.x + next.x)
+        nz = nz + (curr.x - next.x) * (curr.y + next.y)
+    }
+    let normal = vogelleiche_math.Vec3.new(nx, ny, nz)
+    let len_sq = normal.length_squared()
+    if len_sq <= 1e-12 || !std.f32.is_finite(len_sq) {
+        return move empty
+    }
+    let unit_n = normal.div_scalar(vogelleiche_math.sqrt(len_sq))
+    let ref_axis = if vogelleiche_math.abs(unit_n.x) < 0.9 {
+        vogelleiche_math.Vec3.x_axis()
+    } else {
+        vogelleiche_math.Vec3.y_axis()
+    }
+    let u = unit_n.cross(ref_axis).normalize()
+    let v = unit_n.cross(u)
+
+    let projected: Vec<vogelleiche_math.Vec2> = []
+    projected.reserve(n)
+    for i in 0..n {
+        let p = vertices[i]
+        projected.push(vogelleiche_math.Vec2.new(p.dot(u), p.dot(v)))
+    }
+    Triangulator.triangulate_2d(projected.view_of())
+}

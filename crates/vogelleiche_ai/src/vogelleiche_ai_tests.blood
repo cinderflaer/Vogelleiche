@@ -1,0 +1,271 @@
+namespace vogelleiche_ai
+
+test "astar graph shortest path, blocked vertices, and unreachable target" {
+    let g = AStarGraph.new()
+    let v0 = g.add_vertex(vogelleiche_math.Vec3.new(0.0, 0.0, 0.0))
+    let v1 = g.add_vertex(vogelleiche_math.Vec3.new(1.0, 0.0, 0.0))
+    let v2 = g.add_vertex(vogelleiche_math.Vec3.new(2.0, 0.0, 0.0))
+    let v3 = g.add_vertex(vogelleiche_math.Vec3.new(1.0, 2.0, 0.0))
+    let v4 = g.add_vertex(vogelleiche_math.Vec3.new(10.0, 10.0, 0.0))
+
+    // Direct 0->1->2 has cost 2.0; detour 0->3->2 has cost 2*sqrt(5) ~= 4.472
+    assert(g.add_euclidean_edge(v0, v1))
+    assert(g.add_euclidean_edge(v1, v2))
+    assert(g.add_euclidean_edge(v0, v3))
+    assert(g.add_euclidean_edge(v3, v2))
+
+    let .Some(p1) = g.find_path(v0, v2) else {
+        assert(false)
+        return
+    }
+    assert(p1.vertices.len() == 3)
+    assert(p1.vertices[0] == v0 && p1.vertices[1] == v1 && p1.vertices[2] == v2)
+    assert(vogelleiche_math.approx_eq(p1.cost, 2.0, 1e-4))
+
+    // Block v1 -> must route through v3.
+    assert(g.set_blocked(v1, true))
+    let .Some(p2) = g.find_path(v0, v2) else {
+        assert(false)
+        return
+    }
+    assert(p2.vertices.len() == 3)
+    assert(p2.vertices[1] == v3)
+    assert(vogelleiche_math.approx_eq(p2.cost, 2.0 * vogelleiche_math.sqrt(5.0), 1e-4))
+
+    // Unreachable vertex v4.
+    assert(g.find_path(v0, v4).is_none())
+
+    // Same start and goal.
+    let .Some(p_same) = g.find_path(v0, v0) else {
+        assert(false)
+        return
+    }
+    assert(p_same.vertices.len() == 1 && vogelleiche_math.approx_eq(p_same.cost, 0.0, 1e-6))
+}
+
+test "grid astar 4-way maze and 8-way diagonal corner-cut prevention" {
+    // 5x5 grid with a vertical wall at x=2, y=0..3 leaving gap at (2, 4).
+    let grid = GridAStar.new(5, 5)
+    assert(grid.set_blocked(GridCoord.new(2, 0), true))
+    assert(grid.set_blocked(GridCoord.new(2, 1), true))
+    assert(grid.set_blocked(GridCoord.new(2, 2), true))
+    assert(grid.set_blocked(GridCoord.new(2, 3), true))
+
+    let .Some(p4) = grid.find_path(GridCoord.new(0, 0), GridCoord.new(4, 0), GridConnectivity.FourWay) else {
+        assert(false)
+        return
+    }
+    // Must go down 4, right 4, up 4 => exact cost 12.0.
+    assert(vogelleiche_math.approx_eq(p4.cost, 12.0, 1e-4))
+    assert(p4.cells[0] == GridCoord.new(0, 0))
+    assert(p4.cells[p4.cells.len() - 1] == GridCoord.new(4, 0))
+
+    // Diagonal corner-cut test on 2x2 grid: (1,0) and (0,1) blocked -> (0,0) to (1,1) MUST fail in 8-way!
+    let corner_grid = GridAStar.new(2, 2)
+    assert(corner_grid.set_blocked(GridCoord.new(1, 0), true))
+    assert(corner_grid.set_blocked(GridCoord.new(0, 1), true))
+    assert(corner_grid.find_path(GridCoord.new(0, 0), GridCoord.new(1, 1), GridConnectivity.EightWay).is_none())
+
+    // Open 3x3 diagonal: (0,0) -> (2,2) has cost 2 * sqrt(2).
+    let open_grid = GridAStar.new(3, 3)
+    let .Some(p8) = open_grid.find_path(GridCoord.new(0, 0), GridCoord.new(2, 2), GridConnectivity.EightWay) else {
+        assert(false)
+        return
+    }
+    assert(p8.cells.len() == 3)
+    assert(vogelleiche_math.approx_eq(p8.cost, 2.0 * vogelleiche_math.SQRT_2, 1e-4))
+}
+
+test "navmesh L-shaped corridor funnel smoothing, off-mesh link, and agent steering" {
+    // L-shaped navmesh in XZ plane (y = 0):
+    // Bottom horizontal bar: x in [0, 4], z in [0, 2]
+    // Top-left vertical bar: x in [0, 2], z in [2, 4]
+    let verts: Vec<vogelleiche_math.Vec3> = [
+        vogelleiche_math.Vec3.new(0.0, 0.0, 0.0), // 0
+        vogelleiche_math.Vec3.new(2.0, 0.0, 0.0), // 1
+        vogelleiche_math.Vec3.new(4.0, 0.0, 0.0), // 2
+        vogelleiche_math.Vec3.new(4.0, 0.0, 2.0), // 3
+        vogelleiche_math.Vec3.new(2.0, 0.0, 2.0), // 4 (inner corner)
+        vogelleiche_math.Vec3.new(2.0, 0.0, 4.0), // 5
+        vogelleiche_math.Vec3.new(0.0, 0.0, 4.0), // 6
+        vogelleiche_math.Vec3.new(0.0, 0.0, 2.0), // 7
+        // Separate island for off-mesh link: x in [8, 10], z in [0, 2]
+        vogelleiche_math.Vec3.new(8.0, 0.0, 0.0),  // 8
+        vogelleiche_math.Vec3.new(10.0, 0.0, 0.0), // 9
+        vogelleiche_math.Vec3.new(10.0, 0.0, 2.0), // 10
+        vogelleiche_math.Vec3.new(8.0, 0.0, 2.0),  // 11
+    ]
+    let tris: Vec<NavTriangle> = [
+        // Bottom-left square (0,1,4,7)
+        NavTriangle { a: 0, b: 1, c: 4 },
+        NavTriangle { a: 0, b: 4, c: 7 },
+        // Bottom-right square (1,2,3,4)
+        NavTriangle { a: 1, b: 2, c: 3 },
+        NavTriangle { a: 1, b: 3, c: 4 },
+        // Top-left square (7,4,5,6)
+        NavTriangle { a: 7, b: 4, c: 5 },
+        NavTriangle { a: 7, b: 5, c: 6 },
+        // Disconnected island (8,9,10,11)
+        NavTriangle { a: 8, b: 9, c: 10 },
+        NavTriangle { a: 8, b: 10, c: 11 },
+    ]
+    let nav = NavMesh.new(verts.view_of(), tris.view_of())
+    assert(nav.triangle_count() == 8)
+
+    // Path bending around inner corner (2, 0, 2): from (3.5, 0, 1.5) to (1.5, 0, 3.5).
+    // Straight line passes through (2.5, 0, 2.5) outside the L-shape, so funnel MUST hug (2, 0, 2)!
+    let start = vogelleiche_math.Vec3.new(3.5, 0.0, 1.5)
+    let goal = vogelleiche_math.Vec3.new(1.5, 0.0, 3.5)
+    let .Some(path) = nav.find_path(start, goal) else {
+        assert(false)
+        return
+    }
+    assert(path.len() == 3)
+    assert(path[0].abs_diff_eq(start, 1e-4))
+    assert(path[1].abs_diff_eq(vogelleiche_math.Vec3.new(2.0, 0.0, 2.0), 1e-4))
+    assert(path[2].abs_diff_eq(goal, 1e-4))
+
+    // Collinear path (3.5, 0, 0.5) -> (0.5, 0, 3.5) grazes (2, 0, 2) cleanly in 2 waypoints.
+    let .Some(straight) = nav.find_path(
+        vogelleiche_math.Vec3.new(3.5, 0.0, 0.5),
+        vogelleiche_math.Vec3.new(0.5, 0.0, 3.5),
+    ) else {
+        assert(false)
+        return
+    }
+    assert(straight.len() == 2)
+
+    // Out-of-bounds clamping: (-5, 0, -5) clamps to (0, 0, 0).
+    let .Some(clamped) = nav.query_closest_point(vogelleiche_math.Vec3.new(-5.0, 0.0, -5.0)) else {
+        assert(false)
+        return
+    }
+    assert(clamped.position.abs_diff_eq(vogelleiche_math.Vec3.new(0.0, 0.0, 0.0), 1e-4))
+
+    // Island is unreachable before off-mesh link.
+    let island_pt = vogelleiche_math.Vec3.new(9.0, 0.0, 1.0)
+    assert(nav.find_path(start, island_pt).is_none())
+
+    // Add off-mesh link from (4,0,1) -> (8,0,1).
+    assert(nav.add_off_mesh_link(
+        vogelleiche_math.Vec3.new(4.0, 0.0, 1.0),
+        vogelleiche_math.Vec3.new(8.0, 0.0, 1.0),
+        4.0,
+        true,
+    ))
+    let .Some(jump_path) = nav.find_path(start, island_pt) else {
+        assert(false)
+        return
+    }
+    assert(jump_path.len() >= 3)
+    assert(jump_path[0].abs_diff_eq(start, 1e-4))
+    assert(jump_path[jump_path.len() - 1].abs_diff_eq(island_pt, 1e-4))
+
+    // NavMeshAgent steering + Transform sync.
+    let agent = NavMeshAgent.new(start, 2.0)
+    assert(agent.set_target(nav, goal))
+    assert(!agent.has_arrived())
+    for step in 0..20 {
+        let _ = step
+        let _ = agent.update(0.25)
+    }
+    assert(agent.has_arrived())
+    assert(agent.position.distance(goal) <= 0.06)
+    let tf = vogelleiche_transform.Transform.identity()
+    agent.apply_to_transform(mut tf)
+    assert(tf.translation.abs_diff_eq(agent.position, 1e-5))
+}
+
+priv fn cond_ready(bb: Blackboard) -> bool {
+    match bb.get_bool("ready") {
+        .Some(v) => v
+        .None => false
+    }
+}
+
+priv fn act_two_tick_charge(mut bb: Blackboard, dt: f32) -> BtStatus {
+    let _ = dt
+    let ticks = match bb.get_i64("charge_ticks") {
+        .Some(n) => n
+        .None => 0
+    }
+    bb.set_i64("charge_ticks", ticks + 1)
+    if ticks + 1 >= 2 {
+        BtStatus.Success
+    } else {
+        BtStatus.Running
+    }
+}
+
+priv fn act_increment_runs(mut bb: Blackboard, dt: f32) -> BtStatus {
+    let _ = dt
+    let runs = match bb.get_i64("runs") {
+        .Some(n) => n
+        .None => 0
+    }
+    bb.set_i64("runs", runs + 1)
+    BtStatus.Success
+}
+
+priv fn act_always_fail(mut bb: Blackboard, dt: f32) -> BtStatus {
+    let _ = bb
+    let _ = dt
+    BtStatus.Failure
+}
+
+test "behavior tree running resume, cooldown, selector fallback, inverter, and plugin" {
+    let bb = Blackboard.new()
+    bb.set_bool("ready", true)
+    bb.set_f32("health", 100.0)
+    bb.set_str("state", "patrol")
+    bb.set_vec3("home", vogelleiche_math.Vec3.new(1.0, 2.0, 3.0))
+    bb.set_entity("target", 42)
+    assert(bb.get_f32("health") == .Some(100.0))
+    assert(bb.get_entity("target") == .Some(42))
+
+    // Sequence: [Condition(ready), Action(two_tick_charge), Cooldown(1.0s, Action(increment_runs))]
+    let bt = BehaviorTree.new()
+    let c_ready = bt.add_condition(cond_ready)
+    let a_charge = bt.add_action(act_two_tick_charge)
+    let a_inc = bt.add_action(act_increment_runs)
+    let cd_inc = bt.add_cooldown(a_inc, 1.0)
+    let seq_children: Vec<BtNodeId> = [c_ready, a_charge, cd_inc]
+    let seq = bt.add_sequence(move seq_children)
+    assert(bt.set_root(seq))
+
+    // Tick 1: condition succeeds, charge returns Running (charge_ticks = 1).
+    assert(bt.tick(mut bb, 0.25) == BtStatus.Running)
+    assert(bb.get_i64("charge_ticks") == .Some(1))
+    assert(bb.get_i64("runs").is_none())
+
+    // Tick 2: sequence resumes at charge -> Success (charge_ticks = 2), then cd_inc runs -> Success (runs = 1).
+    assert(bt.tick(mut bb, 0.25) == BtStatus.Success)
+    assert(bb.get_i64("charge_ticks") == .Some(2))
+    assert(bb.get_i64("runs") == .Some(1))
+
+    // Tick 3 (dt=0.4 < 1.0 cooldown): cd_inc fails because cooldown still active!
+    assert(bt.tick(mut bb, 0.4) == BtStatus.Failure)
+    assert(bb.get_i64("runs") == .Some(1))
+
+    // Tick 4 (dt=0.7 -> total elapsed >= 1.0): cooldown expires, cd_inc succeeds (runs = 2)!
+    assert(bt.tick(mut bb, 0.7) == BtStatus.Success)
+    assert(bb.get_i64("runs") == .Some(2))
+
+    // Selector fallback + Inverter test.
+    let bt2 = BehaviorTree.new()
+    let fail_leaf = bt2.add_action(act_always_fail)
+    let inv_fail = bt2.add_inverter(fail_leaf)
+    let sel_children: Vec<BtNodeId> = [fail_leaf, inv_fail]
+    let sel = bt2.add_selector(move sel_children)
+    assert(bt2.set_root(sel))
+    assert(bt2.tick(mut bb, 0.1) == BtStatus.Success)
+
+    // AiPlugin registration check.
+    let app = vogelleiche_app.App.new()
+    let plugin = AiPlugin.default()
+    let reg_ok = match (try plugin.register(mut app)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    assert(reg_ok)
+}
