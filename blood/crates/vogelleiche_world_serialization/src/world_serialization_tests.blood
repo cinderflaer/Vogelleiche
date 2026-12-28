@@ -1,0 +1,626 @@
+namespace vogelleiche_world_serialization
+
+// ============================================================================
+// Test helpers: structured component codecs for World <-> RON round-trips
+// ============================================================================
+
+priv const POS_TYPE: str = "game.Position"
+priv const HP_TYPE: str = "game.Health"
+priv const TAG_TYPE: str = "game.EditorOnlyTag"
+priv const SCORE_TYPE: str = "game.Score"
+priv const SECRET_RES_TYPE: str = "game.SecretRuntime"
+
+priv fn encode_i64_le(n: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_u64_le(n.to_u64())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_i64_le(bytes: [u8], offset: u64) -> i64 {
+    let v: u64 = 0
+    for i in 0..8 {
+        v = v | (bytes[offset + i].to_u64() << (i * 8))
+    }
+    v.to_i64()
+}
+
+priv fn encode_pos_bytes(x: i64, y: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u64_le(x.to_u64())
+    b.push_u64_le(y.to_u64())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pos_codec_encode(
+    val: vogelleiche_reflect.ReflectValue,
+) -> Result<Vec<u8>, vogelleiche_scene.SceneSpawnError> {
+    let .Struct { value: s } = val else {
+        return .Err(.ComponentEncodeError { type_path: POS_TYPE, reason: "expected struct" })
+    }
+    let x = match s.field("x") {
+        .Some(.I64 { value: n }) => n
+        .Some(.U64 { value: n }) => n.to_i64()
+        _ => return .Err(.ComponentEncodeError { type_path: POS_TYPE, reason: "missing x" })
+    }
+    let y = match s.field("y") {
+        .Some(.I64 { value: n }) => n
+        .Some(.U64 { value: n }) => n.to_i64()
+        _ => return .Err(.ComponentEncodeError { type_path: POS_TYPE, reason: "missing y" })
+    }
+    .Ok(encode_pos_bytes(x, y))
+}
+
+priv fn pos_codec_decode(
+    bytes: [u8],
+) -> Result<vogelleiche_reflect.ReflectValue, vogelleiche_scene.SceneSpawnError> {
+    if bytes.len() != 16 {
+        return .Err(.ComponentDecodeError { type_path: POS_TYPE, reason: "expected 16 bytes" })
+    }
+    let x = decode_i64_le(bytes, 0)
+    let y = decode_i64_le(bytes, 8)
+    let s = vogelleiche_reflect.DynamicStruct.new().with_type_name("Position")
+    s.insert("x", .I64 { value: x })
+    s.insert("y", .I64 { value: y })
+    .Ok(.Struct { value: move s })
+}
+
+priv fn hp_codec_encode(
+    val: vogelleiche_reflect.ReflectValue,
+) -> Result<Vec<u8>, vogelleiche_scene.SceneSpawnError> {
+    match val {
+        .I64 { value: n } => .Ok(encode_i64_le(n))
+        .U64 { value: n } => .Ok(encode_i64_le(n.to_i64()))
+        _ => .Err(.ComponentEncodeError { type_path: HP_TYPE, reason: "expected int" })
+    }
+}
+
+priv fn hp_codec_decode(
+    bytes: [u8],
+) -> Result<vogelleiche_reflect.ReflectValue, vogelleiche_scene.SceneSpawnError> {
+    if bytes.len() != 8 {
+        return .Err(.ComponentDecodeError { type_path: HP_TYPE, reason: "expected 8 bytes" })
+    }
+    .Ok(.I64 { value: decode_i64_le(bytes, 0) })
+}
+
+priv fn build_test_codecs() -> vogelleiche_scene.SceneCodecRegistry {
+    let reg = vogelleiche_scene.SceneCodecRegistry.new()
+    reg.register(
+        vogelleiche_scene.ComponentCodec.new(
+            POS_TYPE,
+            .Table,
+            16,
+            8,
+            { v => pos_codec_encode(v) },
+            { b => pos_codec_decode(b) },
+        ),
+    )
+    reg.register(
+        vogelleiche_scene.ComponentCodec.new(
+            HP_TYPE,
+            .Table,
+            8,
+            8,
+            { v => hp_codec_encode(v) },
+            { b => hp_codec_decode(b) },
+        ),
+    )
+    reg.register(
+        vogelleiche_scene.ComponentCodec.new(
+            SCORE_TYPE,
+            .Table,
+            8,
+            8,
+            { v => hp_codec_encode(v) },
+            { b => hp_codec_decode(b) },
+        ),
+    )
+    reg
+}
+
+// ============================================================================
+// 1. RON Tokenizer, Parser, and Pretty-Printer Tests
+// ============================================================================
+
+test "ron parse and format primitives escapes comments and nested structs" {
+    let src = """
+#![enable(implicit_some)]
+// Top-level scene config
+/* Outer comment /* nested block comment */ still commented */
+SceneConfig(
+    unit_val: (),
+    flag_t: true,
+    flag_f: false,
+    dec_int: -1_024,
+    hex_int: 0xFF,
+    bin_int: 0b1010_0101,
+    oct_int: 0o755,
+    pi: 3.14159,
+    sci: -2.5e2,
+    whole_float: 4.0,
+    ch_ascii: 'Z',
+    ch_esc: '\\n',
+    text: "line1\\nline2\\t\\\"quoted\\\"\\\\slash\\x41\\u{03BB}",
+    raw_text: r#"raw "string" with \\backslash"#,
+    opt_none: None,
+    opt_some: Some(42),
+    color: Rgb(255, 128, 0),
+    state: Active,
+    coords: (10, 20, "origin"),
+    tags: ["alpha", "beta",],
+    lookup: {
+        "hp": 100,
+        7: (nested: true, items: [1, 2, 3]),
+    },
+)
+"""
+
+    let parsed = parse_ron(src)?
+    let .Struct { name, fields } = parsed else {
+        assert(false)
+        return
+    }
+    assert(name == .Some("SceneConfig"))
+    assert(fields.len() == 21)
+
+    // Verify parsed field values
+    let (k0, v0) = fields[0]
+    assert(k0 == "unit_val" && v0 == .Unit)
+    let (_, v1) = fields[1]
+    assert(v1 == .Bool(true))
+    let (_, v2) = fields[2]
+    assert(v2 == .Bool(false))
+    let (_, v3) = fields[3]
+    assert(v3 == .Int(-1024))
+    let (_, v4) = fields[4]
+    assert(v4 == .Int(255))
+    let (_, v5) = fields[5]
+    assert(v5 == .Int(165))
+    let (_, v6) = fields[6]
+    assert(v6 == .Int(493))
+    let (_, v7) = fields[7]
+    assert(v7 == .Float(3.14159))
+    let (_, v8) = fields[8]
+    assert(v8 == .Float(-250.0))
+    let (_, v9) = fields[9]
+    assert(v9 == .Float(4.0))
+    let (_, v10) = fields[10]
+    assert(v10 == .Char(90))
+    let (_, v11) = fields[11]
+    assert(v11 == .Char(10))
+    let (_, v12) = fields[12]
+    assert(v12 == .Str("line1\nline2\t\"quoted\"\\slashAλ"))
+    let (_, v13) = fields[13]
+    assert(v13 == .Str("raw \"string\" with \\backslash"))
+    let (_, v14) = fields[14]
+    assert(v14 == .Option(.None))
+    let (_, v15) = fields[15]
+    assert(v15 == .Option(.Some(.Int(42))))
+    let (_, v16) = fields[16]
+    assert(v16 == .TupleStruct { name: "Rgb", fields: [.Int(255), .Int(128), .Int(0)] })
+    let (_, v17) = fields[17]
+    assert(v17 == .Struct { name: .Some("Active"), fields: [] })
+    let (_, v18) = fields[18]
+    assert(v18 == .Tuple([.Int(10), .Int(20), .Str("origin")]))
+
+    // Round-trip through compact formatter
+    let compact = format_ron(parsed)
+    let reparsed_compact = parse_ron(compact)?
+    assert(reparsed_compact == parsed)
+
+    // Round-trip through pretty formatter
+    let pretty = format_ron_pretty(parsed)
+    assert(pretty.contains("\n"))
+    assert(pretty.contains("SceneConfig("))
+    let reparsed_pretty = parse_ron(pretty)?
+    assert(reparsed_pretty == parsed)
+}
+
+test "ron parser rejects malformed inputs with typed errors" {
+    let err_eof = try {
+        let _ = parse_ron("")?
+        false
+    } catch {
+        e => e is .UnexpectedEof { .. }
+    }
+    assert(err_eof)
+
+    let err_str = try {
+        let _ = parse_ron("\"unterminated")?
+        false
+    } catch {
+        e => e is .UnterminatedString { .. }
+    }
+    assert(err_str)
+
+    let err_comment = try {
+        let _ = parse_ron("/* outer /* inner */")?
+        false
+    } catch {
+        e => e is .UnterminatedComment { .. }
+    }
+    assert(err_comment)
+
+    let err_trailing = try {
+        let _ = parse_ron("42 99")?
+        false
+    } catch {
+        e => e is .TrailingTokens { .. }
+    }
+    assert(err_trailing)
+
+    let err_esc = try {
+        let _ = parse_ron("\"\\q\"")?
+        false
+    } catch {
+        e => e is .InvalidEscape { .. }
+    }
+    assert(err_esc)
+}
+
+// ============================================================================
+// 2. Bidirectional RonValue <-> ReflectValue Conversion Tests
+// ============================================================================
+
+test "bidirectional ron_to_reflect and reflect_to_ron conversion" {
+    let ds = vogelleiche_reflect.DynamicStruct.new().with_type_name("Transform")
+    ds.insert("x", .F64 { value: 12.5 })
+    ds.insert("enabled", .Bool { value: true })
+    ds.insert("label", .Str { value: "hero" })
+
+    let tup = vogelleiche_reflect.DynamicTuple.new()
+    tup.insert(.I64 { value: 1 })
+    tup.insert(.I64 { value: 2 })
+    ds.insert("pair", .Tuple { value: move tup })
+
+    let list = vogelleiche_reflect.DynamicList.new()
+    list.push(.I64 { value: 10 })
+    list.push(.I64 { value: 20 })
+    ds.insert("scores", .List { value: move list })
+
+    let map = vogelleiche_reflect.DynamicMap.new()
+    let _ = map.insert_str("a", .I64 { value: 7 })
+    ds.insert("meta", .Map { value: move map })
+
+    let ts = vogelleiche_reflect.DynamicTupleStruct.new().with_type_name("Meters")
+    ts.insert(.F64 { value: 3.5 })
+    ds.insert("radius", .TupleStruct { value: move ts })
+
+    let opt_some_tup = vogelleiche_reflect.DynamicTuple.new()
+    opt_some_tup.insert(.Str { value: "sword" })
+    ds.insert("weapon", .Enum { value: vogelleiche_reflect.DynamicEnum.tuple("Some", move opt_some_tup) })
+    ds.insert("shield", .Enum { value: vogelleiche_reflect.DynamicEnum.unit("None") })
+
+    let original = vogelleiche_reflect.ReflectValue.Struct { value: move ds }
+    let as_ron = reflect_to_ron(original)
+    let ron_text = format_ron_pretty(as_ron)
+    let reparsed_ron = parse_ron(ron_text)?
+    assert(reparsed_ron == as_ron)
+
+    let back_to_reflect = ron_to_reflect(reparsed_ron)
+    assert(vogelleiche_reflect.ReflectValue.equals(back_to_reflect, original))
+}
+
+// ============================================================================
+// 3. WorldFilter Allow/Deny Logic Tests
+// ============================================================================
+
+test "world filter allow_all deny_all allow_list and deny_list semantics" {
+    let f_all = WorldFilter.allow_all()
+    assert(f_all.is_allowed(POS_TYPE))
+    assert(!f_all.is_denied(POS_TYPE))
+    assert(f_all.is_empty())
+
+    let f_none = WorldFilter.deny_all()
+    assert(!f_none.is_allowed(POS_TYPE))
+    assert(f_none.is_denied(POS_TYPE))
+
+    // Narrowing AllowAll via allow_by_path produces an AllowList
+    let f_allow = WorldFilter.allow_all()
+        .allow_by_path(POS_TYPE)
+        .allow_by_path(HP_TYPE)
+    assert(f_allow is .AllowList(_))
+    assert(f_allow.len() == 2)
+    assert(f_allow.is_allowed(POS_TYPE))
+    assert(f_allow.is_allowed(HP_TYPE))
+    assert(f_allow.is_denied(TAG_TYPE))
+
+    // Denying a path in AllowList removes it
+    let f_allow2 = f_allow.deny_by_path(HP_TYPE)
+    assert(f_allow2.len() == 1)
+    assert(f_allow2.is_allowed(POS_TYPE))
+    assert(f_allow2.is_denied(HP_TYPE))
+
+    // Narrowing AllowAll via deny_by_path produces a DenyList
+    let f_deny = WorldFilter.allow_all()
+        .deny_by_path(TAG_TYPE)
+        .deny_by_path(SECRET_RES_TYPE)
+    assert(f_deny is .DenyList(_))
+    assert(f_deny.len() == 2)
+    assert(f_deny.is_allowed(POS_TYPE))
+    assert(f_deny.is_denied(TAG_TYPE))
+    assert(f_deny.is_denied(SECRET_RES_TYPE))
+
+    // Allowing a path in DenyList removes it from the deny set
+    let f_deny2 = f_deny.allow_by_path(TAG_TYPE)
+    assert(f_deny2.len() == 1)
+    assert(f_deny2.is_allowed(TAG_TYPE))
+    assert(f_deny2.is_denied(SECRET_RES_TYPE))
+
+    // DenyAll + allow_by_path transitions to AllowList
+    let f_from_deny = WorldFilter.deny_all().allow_by_path(SCORE_TYPE)
+    assert(f_from_deny.is_allowed(SCORE_TYPE))
+    assert(f_from_deny.is_denied(SECRET_RES_TYPE))
+}
+
+// ============================================================================
+// 4. DynamicWorldBuilder Filtered Extraction & World -> RON -> World Round-Trip
+// ============================================================================
+
+test "dynamic world builder filtered extraction and full world ron round-trip" {
+    let world = vogelleiche_ecs.world.World.new()
+    let codecs = build_test_codecs()
+
+    let cid_pos = world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new(POS_TYPE, .Table, 16, 8),
+    )
+    let cid_hp = world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new(HP_TYPE, .Table, 8, 8),
+    )
+    let cid_tag = world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new(TAG_TYPE, .Table, 1, 1),
+    )
+    let rid_score = world.register_resource(
+        vogelleiche_ecs.component.ComponentDescriptor.new_resource(SCORE_TYPE, 8, 8),
+    )
+    let rid_secret = world.register_resource(
+        vogelleiche_ecs.component.ComponentDescriptor.new_resource(SECRET_RES_TYPE, 8, 8),
+    )
+
+    world.insert_resource(rid_score, encode_i64_le(9001).view_of())?
+    world.insert_resource(rid_secret, encode_i64_le(1337).view_of())?
+
+    let h = vogelleiche_ecs.hierarchy.register_hierarchy(mut world)
+
+    let parent = world.spawn_empty()
+    world.insert_component(parent, cid_pos, encode_pos_bytes(10, 20).view_of())?
+    world.insert_component(parent, cid_hp, encode_i64_le(100).view_of())?
+    world.insert_component(parent, cid_tag, [1])?
+
+    let child = world.spawn_empty()
+    world.insert_component(child, cid_pos, encode_pos_bytes(30, 40).view_of())?
+    vogelleiche_ecs.hierarchy.set_parent(mut world, h, child, parent)?
+
+    let editor_only = world.spawn_empty()
+    world.insert_component(editor_only, cid_tag, [1])?
+
+    // Extract denying TAG_TYPE and SECRET_RES_TYPE, and pruning empty entities.
+    let dynamic_scene = DynamicWorldBuilder.new()
+        .with_codecs(build_test_codecs())
+        .deny_component(TAG_TYPE)
+        .deny_resource(SECRET_RES_TYPE)
+        .extract_all(world)?
+        .remove_empty_entities()
+        .build()
+
+    // editor_only had only TAG_TYPE -> pruned; only parent & child remain.
+    assert(dynamic_scene.entity_len() == 2)
+    assert(dynamic_scene.resource_len() == 1)
+    assert(dynamic_scene.get_resource(SCORE_TYPE) == .Some(.I64 { value: 9001 }))
+    assert(dynamic_scene.get_resource(SECRET_RES_TYPE).is_none())
+
+    // Serialize to pretty RON and deserialize back
+    let ron_text = serialize_dynamic_scene_ron_pretty(dynamic_scene)
+    assert(ron_text.contains("resources:"))
+    assert(ron_text.contains("entities:"))
+    assert(ron_text.contains("game.Position"))
+    assert(!ron_text.contains("game.EditorOnlyTag"))
+    assert(!ron_text.contains("game.SecretRuntime"))
+
+    let decoded_scene = deserialize_dynamic_scene_ron(ron_text)?
+    assert(decoded_scene.entity_len() == 2)
+    assert(decoded_scene.resource_len() == 1)
+
+    // Write decoded scene into a fresh World and verify data + hierarchy remapping!
+    let dst_world = vogelleiche_ecs.world.World.new()
+    let entity_map = vogelleiche_scene.EntityMap.new()
+    decoded_scene.write_to_world_with_codecs(mut dst_world, mut entity_map, codecs)?
+
+    assert(dst_world.entity_count() == 2)
+
+    // Verify Score resource survived
+    let dst_score_tid = vogelleiche_platform.collections.TypeId.of_name(SCORE_TYPE)
+    let .Some(dst_rid_score) = dst_world.components.resource_id(dst_score_tid) else {
+        assert(false)
+        return
+    }
+    let .Some(score_bytes) = dst_world.get_resource(dst_rid_score) else {
+        assert(false)
+        return
+    }
+    assert(decode_i64_le(score_bytes.view_of(), 0) == 9001)
+
+    // Verify parent & child components and remapped ChildOf
+    let .Some(dst_parent) = entity_map.get(parent) else {
+        assert(false)
+        return
+    }
+    let .Some(dst_child) = entity_map.get(child) else {
+        assert(false)
+        return
+    }
+    let dst_pos_tid = vogelleiche_platform.collections.TypeId.of_name(POS_TYPE)
+    let .Some(dst_cid_pos) = dst_world.components.component_id(dst_pos_tid) else {
+        assert(false)
+        return
+    }
+    let .Some(p_pos) = dst_world.get_component(dst_parent, dst_cid_pos) else {
+        assert(false)
+        return
+    }
+    assert(decode_i64_le(p_pos.view_of(), 0) == 10)
+    assert(decode_i64_le(p_pos.view_of(), 8) == 20)
+
+    let dst_child_of_tid = vogelleiche_platform.collections.TypeId.of_name(
+        vogelleiche_scene.CHILD_OF_TYPE_PATH,
+    )
+    let .Some(dst_cid_co) = dst_world.components.component_id(dst_child_of_tid) else {
+        assert(false)
+        return
+    }
+    let .Some(co_bytes) = dst_world.get_component(dst_child, dst_cid_co) else {
+        assert(false)
+        return
+    }
+    let .Some(co) = vogelleiche_ecs.hierarchy.ChildOf.from_bytes(co_bytes.view_of()) else {
+        assert(false)
+        return
+    }
+    assert(co.parent == dst_parent)
+}
+
+// ============================================================================
+// 5. WorldAssetLoader via AssetServer & WorldAssetSpawner Hot-Reload Tests
+// ============================================================================
+
+test "world asset loader with asset server for scn.ron and scn.json" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/assets/scenes")?
+
+        // Build a small DynamicScene and write both .scn.ron and .scn.json
+        let scene = vogelleiche_scene.DynamicScene.new()
+        scene.add_resource(SCORE_TYPE, .I64 { value: 555 })
+        let ent = vogelleiche_scene.DynamicEntity.new(vogelleiche_ecs.entity.Entity.from_bits(1))
+            .with_component(HP_TYPE, .I64 { value: 80 })
+        scene.add_entity(move ent)
+
+        let ron_text = serialize_dynamic_scene_ron_pretty(scene)
+        let json_text = serialize_dynamic_scene_json_pretty(scene)?
+
+        std.sys.write_text("/assets/scenes/level1.scn.ron", ron_text)?
+        std.sys.write_text("/assets/scenes/level1.scn.json", json_text)?
+        std.sys.write_text("/assets/scenes/broken.scn.ron", "(resources: { broken")?
+
+        let server = vogelleiche_asset.server.AssetServer.new()
+        server.register_source(
+            vogelleiche_asset.io.AssetSource.fs(
+                .Default,
+                vogelleiche_asset.io.FsAssetReader.new("/assets"),
+            ),
+        )
+        WorldAssetLoader.register(mut server)
+
+        // Load .scn.ron
+        let p_ron = vogelleiche_asset.path.AssetPath.parse("scenes/level1.scn.ron")?
+        let h_ron = server.load_from_reader(p_ron)?
+        assert(server.get_load_state(h_ron.id()) == .Loaded)
+        let asset_ron = WorldAssetLoader.load_world_asset(server, h_ron.id())?
+        assert(asset_ron.format == .Ron)
+        assert(asset_ron.is_dynamic())
+        let ds_ron = asset_ron.to_dynamic_scene()
+        assert(ds_ron.entity_len() == 1)
+        assert(ds_ron.get_resource(SCORE_TYPE) == .Some(.I64 { value: 555 }))
+
+        // Load .scn.json
+        let p_json = vogelleiche_asset.path.AssetPath.parse("scenes/level1.scn.json")?
+        let h_json = server.load_from_reader(p_json)?
+        assert(server.get_load_state(h_json.id()) == .Loaded)
+        let asset_json = WorldAssetLoader.load_world_asset(server, h_json.id())?
+        assert(asset_json.format == .Json)
+        let ds_json = asset_json.to_dynamic_scene()
+        assert(ds_json.entity_len() == 1)
+        assert(ds_json.get_resource(SCORE_TYPE) == .Some(.I64 { value: 555 }))
+
+        // Broken RON fails with LoaderError
+        let p_bad = vogelleiche_asset.path.AssetPath.parse("scenes/broken.scn.ron")?
+        let bad_failed = try {
+            let _ = server.load_from_reader(p_bad)?
+            false
+        } catch {
+            err => err is .LoaderError { .. }
+        }
+        assert(bad_failed)
+
+        // WorldAssetRoot / DynamicWorldRoot wrappers
+        let static_root = WorldAssetRoot.new(h_ron)
+        assert(static_root.id() == h_ron.id())
+        let dyn_root = DynamicWorldRoot.new(h_json)
+        assert(dyn_root.id() == h_json.id())
+    }
+}
+
+test "world asset spawner deferred spawn ready events and hot reload" {
+    let world = vogelleiche_ecs.world.World.new()
+    let scenes: vogelleiche_asset.assets.Assets<vogelleiche_scene.Scene> =
+        vogelleiche_asset.assets.Assets.new()
+    let dynamic_scenes: vogelleiche_asset.assets.Assets<vogelleiche_scene.DynamicScene> =
+        vogelleiche_asset.assets.Assets.new()
+    let spawner = WorldAssetSpawner.new()
+    let codecs = build_test_codecs()
+
+    // Initial DynamicScene with 1 entity
+    let s1 = vogelleiche_scene.DynamicScene.new()
+    s1.add_entity(
+        vogelleiche_scene.DynamicEntity.new(vogelleiche_ecs.entity.Entity.from_bits(10))
+            .with_component(HP_TYPE, .I64 { value: 50 }),
+    )
+    let handle = dynamic_scenes.add(move s1)
+
+    let inst_id = spawner.spawn_dynamic(handle)
+    assert(spawner.pending_spawn_count() == 1)
+    assert(!spawner.instance_is_ready(inst_id))
+
+    let empty_scene_ev: Vec<vogelleiche_asset.assets.AssetEvent<vogelleiche_scene.Scene>> = []
+    let empty_dyn_ev: Vec<vogelleiche_asset.assets.AssetEvent<vogelleiche_scene.DynamicScene>> = []
+
+    spawner.update_spawned_worlds_with_codecs(
+        mut world,
+        scenes,
+        dynamic_scenes,
+        empty_scene_ev.view_of(),
+        empty_dyn_ev.view_of(),
+        codecs,
+    )?
+
+    assert(spawner.instance_is_ready(inst_id))
+    assert(spawner.active_instance_count() == 1)
+    assert(spawner.iter_instance_entities(inst_id).len() == 1)
+    let ready = spawner.drain_ready_events()
+    assert(ready.len() == 1)
+    assert(ready[0].instance_id == inst_id)
+
+    // Hot-reload asset with 2 entities
+    let s2 = vogelleiche_scene.DynamicScene.new()
+    s2.add_entity(
+        vogelleiche_scene.DynamicEntity.new(vogelleiche_ecs.entity.Entity.from_bits(10))
+            .with_component(HP_TYPE, .I64 { value: 75 }),
+    )
+    s2.add_entity(
+        vogelleiche_scene.DynamicEntity.new(vogelleiche_ecs.entity.Entity.from_bits(11))
+            .with_component(HP_TYPE, .I64 { value: 99 }),
+    )
+    let _ = dynamic_scenes.insert(handle.id(), move s2)
+
+    let mod_ev: Vec<vogelleiche_asset.assets.AssetEvent<vogelleiche_scene.DynamicScene>> = [
+        .Modified { id: handle.id() },
+    ]
+    spawner.update_spawned_worlds_with_codecs(
+        mut world,
+        scenes,
+        dynamic_scenes,
+        empty_scene_ev.view_of(),
+        mod_ev.view_of(),
+        codecs,
+    )?
+
+    assert(spawner.iter_instance_entities(inst_id).len() == 2)
+    assert(world.entity_count() == 2)
+    let ready2 = spawner.drain_ready_events()
+    assert(ready2.len() == 1)
+
+    // Despawn synchronously
+    spawner.despawn_instance_sync(mut world, inst_id)
+    assert(!spawner.instance_is_ready(inst_id))
+    assert(spawner.active_instance_count() == 0)
+    assert(world.entity_count() == 0)
+}
