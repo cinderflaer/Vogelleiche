@@ -1,0 +1,654 @@
+namespace vogelleiche_light
+
+// ============================================================================
+// Earth & Mars Physical Constants
+// ============================================================================
+
+/// Mean Earth radius used by `Atmosphere.earthlike` (meters).
+pub const EARTH_BOTTOM_RADIUS: f32 = 6_360_000.0
+
+/// Height of Earth's atmosphere from surface to outer boundary (meters).
+pub const EARTH_ATMOSPHERE_HEIGHT: f32 = 100_000.0
+
+/// Outer radius of Earth's atmosphere (meters).
+pub const EARTH_TOP_RADIUS: f32 = 6_460_000.0
+
+/// Mean Mars radius (meters).
+pub const MARS_BOTTOM_RADIUS: f32 = 3_389_500.0
+
+/// Outer radius of Mars's atmosphere (meters).
+pub const MARS_TOP_RADIUS: f32 = 3_509_500.0
+
+// ============================================================================
+// Scattering Falloff & Phase Functions
+// ============================================================================
+
+/// Altitude density falloff distribution for a `ScatteringTerm`, parameterized by `p` in `[0, 1]`
+/// where `p = 1` is at the planet surface and `p = 0` is at the top of the atmosphere.
+@derive(Copy, Eq)
+pub enum Falloff {
+    /// Linear falloff: `f(p) = p`.
+    Linear
+    /// Exponential falloff with proportional scale height `scale = scale_height / atmosphere_height`.
+    Exponential { scale: f32 }
+    /// Triangular tent distribution peaking at `center` with total width `width`.
+    Tent { center: f32, width: f32 }
+}
+
+/// Returns the default `Falloff` (`.Linear`).
+pub fn Falloff.default() -> Falloff {
+    .Linear
+}
+
+impl Default for Falloff {
+    fn default() -> Falloff {
+        .Linear
+    }
+}
+
+/// Evaluates the falloff density factor at normalized altitude parameter `p` in `[0, 1]`.
+pub fn Falloff.sample(f: Falloff, p: f32) -> f32 {
+    match f {
+        .Linear => p
+        .Exponential { scale } => {
+            if scale == 0.0 {
+                p
+            } else {
+                let s = -1.0 / scale
+                let exp_p_s = vogelleiche_math.exp((1.0 - p) * s)
+                let exp_s = vogelleiche_math.exp(s)
+                (exp_p_s - exp_s) / (1.0 - exp_s)
+            }
+        }
+        .Tent { center, width } => {
+            if width <= 0.0 {
+                return 0.0
+            }
+            let v = 1.0 - vogelleiche_math.abs(p - center) / (0.5 * width)
+            vogelleiche_math.max_f32(v, 0.0)
+        }
+    }
+}
+
+/// Directional scattering phase function for a `ScatteringTerm`.
+@derive(Copy, Eq)
+pub enum PhaseFunction {
+    /// Uniform scattering in all directions (`1 / (4 * PI)`).
+    Isotropic
+    /// Rayleigh molecular scattering (`(3 / (16 * PI)) * (1 + cos^2(theta))`).
+    Rayleigh
+    /// Henyey-Greenstein phase function approximating Mie aerosol scattering.
+    Mie { asymmetry: f32 }
+}
+
+/// Returns the default `PhaseFunction` (`.Mie { asymmetry: 0.8 }`).
+pub fn PhaseFunction.default() -> PhaseFunction {
+    .Mie { asymmetry: 0.8 }
+}
+
+impl Default for PhaseFunction {
+    fn default() -> PhaseFunction {
+        PhaseFunction.default()
+    }
+}
+
+/// Evaluates the scalar phase function at `neg_l_dot_v = cos(theta)` in `[-1, 1]`.
+pub fn PhaseFunction.sample(pf: PhaseFunction, neg_l_dot_v: f32) -> f32 {
+    let frac_4_pi = 0.25 / vogelleiche_math.PI
+    let frac_3_16_pi = 0.1875 / vogelleiche_math.PI
+    match pf {
+        .Isotropic => frac_4_pi
+        .Rayleigh => frac_3_16_pi * (1.0 + neg_l_dot_v * neg_l_dot_v)
+        .Mie { asymmetry } => {
+            let g2 = asymmetry * asymmetry
+            let denom = vogelleiche_math.max_f32(1.0 + g2 - 2.0 * asymmetry * neg_l_dot_v, 1.0e-6)
+            frac_4_pi * (1.0 - g2) / (denom * vogelleiche_math.sqrt(denom))
+        }
+    }
+}
+
+// ============================================================================
+// Aerosol & ScatteringMedium
+// ============================================================================
+
+/// Aerosol layer specification (haze, dust, smoke) with exponential altitude falloff.
+@derive(Copy, Eq)
+pub struct Aerosol {
+    /// Vertical optical depth at 550 nm.
+    pub optical_depth: f32
+    /// Angstrom exponent controlling wavelength dependence.
+    pub angstrom_exponent: f32
+    /// Single-scattering albedo in `[0, 1]`.
+    pub single_scattering_albedo: f32
+    /// Henyey-Greenstein asymmetry parameter in `[-1, 1]`.
+    pub asymmetry: f32
+    /// Exponential scale height in meters.
+    pub scale_height: f32
+}
+
+/// Returns the default Bruneton 2017 / Hillaire 2020 clear-sky `Aerosol`.
+pub fn Aerosol.default() -> Aerosol {
+    Aerosol {
+        optical_depth: 0.005328
+        angstrom_exponent: 0.0
+        single_scattering_albedo: 0.9
+        asymmetry: 0.8
+        scale_height: 1_200.0
+    }
+}
+
+/// Remote continental clean air (OPAC).
+pub fn Aerosol.continental_clean() -> Aerosol {
+    Aerosol {
+        optical_depth: 0.064
+        angstrom_exponent: 1.42
+        single_scattering_albedo: 0.972
+        asymmetry: 0.709
+        scale_height: 2_500.0
+    }
+}
+
+/// Average continental air (OPAC).
+pub fn Aerosol.continental_average() -> Aerosol {
+    Aerosol {
+        optical_depth: 0.151
+        angstrom_exponent: 1.42
+        single_scattering_albedo: 0.925
+        asymmetry: 0.703
+        scale_height: 2_000.0
+    }
+}
+
+/// Polluted urban air (OPAC).
+pub fn Aerosol.urban() -> Aerosol {
+    Aerosol {
+        optical_depth: 0.643
+        angstrom_exponent: 1.43
+        single_scattering_albedo: 0.817
+        asymmetry: 0.689
+        scale_height: 1_800.0
+    }
+}
+
+/// Desert air outside dust storms (OPAC).
+pub fn Aerosol.desert() -> Aerosol {
+    Aerosol {
+        optical_depth: 0.286
+        angstrom_exponent: 0.17
+        single_scattering_albedo: 0.888
+        asymmetry: 0.729
+        scale_height: 2_000.0
+    }
+}
+
+/// Clean maritime air over remote ocean (OPAC).
+pub fn Aerosol.maritime_clean() -> Aerosol {
+    Aerosol {
+        optical_depth: 0.096
+        angstrom_exponent: 0.08
+        single_scattering_albedo: 0.997
+        asymmetry: 0.772
+        scale_height: 1_100.0
+    }
+}
+
+impl Default for Aerosol {
+    fn default() -> Aerosol {
+        Aerosol.default()
+    }
+}
+
+/// An individual optical constituent of a `ScatteringMedium` (e.g. Rayleigh air, Mie haze, ozone).
+@derive(Copy, Eq)
+pub struct ScatteringTerm {
+    /// Optical absorption coefficient per meter (RGB wavelengths 680, 550, 440 nm).
+    pub absorption: vogelleiche_math.Vec3
+    /// Optical scattering coefficient per meter (RGB wavelengths 680, 550, 440 nm).
+    pub scattering: vogelleiche_math.Vec3
+    /// Altitude density falloff distribution.
+    pub falloff: Falloff
+    /// Directional scattering phase function.
+    pub phase: PhaseFunction
+}
+
+/// Returns a default `ScatteringTerm`.
+pub fn ScatteringTerm.default() -> ScatteringTerm {
+    ScatteringTerm {
+        absorption: vogelleiche_math.Vec3.zero()
+        scattering: vogelleiche_math.Vec3.zero()
+        falloff: Falloff.default()
+        phase: PhaseFunction.default()
+    }
+}
+
+impl Default for ScatteringTerm {
+    fn default() -> ScatteringTerm {
+        ScatteringTerm.default()
+    }
+}
+
+/// Converts this `Aerosol` layer into a `ScatteringTerm` for an atmosphere of `atmosphere_height` meters.
+pub fn Aerosol.scattering_term(a: Aerosol, atmosphere_height: f32) -> ScatteringTerm {
+    let scale = a.scale_height / atmosphere_height
+    let exp_m1 = vogelleiche_math.exp(1.0 / scale) - 1.0
+    let falloff_integral = atmosphere_height * (scale - 1.0 / exp_m1)
+    let r_scale = vogelleiche_math.powf(680.0 / 550.0, -a.angstrom_exponent)
+    let g_scale = 1.0
+    let b_scale = vogelleiche_math.powf(440.0 / 550.0, -a.angstrom_exponent)
+    let base_ext = a.optical_depth / falloff_integral
+    let extinction = vogelleiche_math.Vec3.new(
+        r_scale * base_ext,
+        g_scale * base_ext,
+        b_scale * base_ext,
+    )
+    ScatteringTerm {
+        absorption: extinction.mul_scalar(1.0 - a.single_scattering_albedo)
+        scattering: extinction.mul_scalar(a.single_scattering_albedo)
+        falloff: .Exponential { scale }
+        phase: .Mie { asymmetry: a.asymmetry }
+    }
+}
+
+/// Asset describing the optical scattering and absorption constituents of an atmosphere.
+@derive(Eq)
+pub struct ScatteringMedium {
+    /// Optional human-readable label.
+    pub label: Option<str>
+    /// Resolution for sampling the altitude falloff LUT.
+    pub falloff_resolution: u32
+    /// Resolution for sampling the phase function LUT.
+    pub phase_resolution: u32
+    /// Scattering and absorption terms composing this medium.
+    pub terms: Vec<ScatteringTerm>
+}
+
+/// Creates a `ScatteringMedium` with the given resolutions and terms.
+pub fn ScatteringMedium.new(
+    falloff_resolution: u32,
+    phase_resolution: u32,
+    move terms: Vec<ScatteringTerm>,
+) -> ScatteringMedium {
+    ScatteringMedium {
+        label: .None
+        falloff_resolution
+        phase_resolution
+        terms
+    }
+}
+
+/// Returns an Earth-like `ScatteringMedium` (Bruneton 2017 / Hillaire 2020) with the given `aerosol`.
+pub fn ScatteringMedium.earth_with_aerosol(
+    falloff_resolution: u32,
+    phase_resolution: u32,
+    aerosol: Aerosol,
+) -> ScatteringMedium {
+    let rayleigh_scale_height: f32 = 8_000.0
+    let ozone_peak_altitude: f32 = 25_000.0
+    let ozone_layer_width: f32 = 30_000.0
+
+    let rayleigh = ScatteringTerm {
+        absorption: vogelleiche_math.Vec3.zero()
+        scattering: vogelleiche_math.Vec3.new(5.802e-6, 13.558e-6, 33.100e-6)
+        falloff: .Exponential { scale: rayleigh_scale_height / EARTH_ATMOSPHERE_HEIGHT }
+        phase: .Rayleigh
+    }
+    let mie = aerosol.scattering_term(EARTH_ATMOSPHERE_HEIGHT)
+    let ozone = ScatteringTerm {
+        absorption: vogelleiche_math.Vec3.new(0.650e-6, 1.881e-6, 0.085e-6)
+        scattering: vogelleiche_math.Vec3.zero()
+        falloff: .Tent {
+            center: 1.0 - ozone_peak_altitude / EARTH_ATMOSPHERE_HEIGHT
+            width: ozone_layer_width / EARTH_ATMOSPHERE_HEIGHT
+        }
+        phase: .Isotropic
+    }
+
+    let terms: Vec<ScatteringTerm> = [rayleigh, mie, ozone]
+    ScatteringMedium {
+        label: .Some("earth_atmosphere")
+        falloff_resolution
+        phase_resolution
+        terms
+    }
+}
+
+/// Returns the default Earth `ScatteringMedium` (Rayleigh + default Mie aerosol + ozone).
+pub fn ScatteringMedium.earth(
+    falloff_resolution: u32,
+    phase_resolution: u32,
+) -> ScatteringMedium {
+    ScatteringMedium.earth_with_aerosol(
+        falloff_resolution,
+        phase_resolution,
+        Aerosol.default(),
+    )
+}
+
+/// Returns a copy of this `ScatteringMedium` with all term densities scaled by `multiplier`.
+pub fn ScatteringMedium.with_density_multiplier(
+    m: ScatteringMedium,
+    multiplier: f32,
+) -> ScatteringMedium {
+    let out_terms: Vec<ScatteringTerm> = []
+    let i: u64 = 0
+    while i < m.terms.len() {
+        let t = m.terms[i]
+        out_terms.push(ScatteringTerm {
+            absorption: t.absorption.mul_scalar(multiplier)
+            scattering: t.scattering.mul_scalar(multiplier)
+            falloff: t.falloff
+            phase: t.phase
+        })
+        i += 1
+    }
+    ScatteringMedium {
+        label: m.label.clone()
+        falloff_resolution: m.falloff_resolution
+        phase_resolution: m.phase_resolution
+        terms: out_terms
+    }
+}
+
+/// Returns the default `ScatteringMedium` (`ScatteringMedium.earth(256, 256)`).
+pub fn ScatteringMedium.default() -> ScatteringMedium {
+    ScatteringMedium.earth(256, 256)
+}
+
+impl Default for ScatteringMedium {
+    fn default() -> ScatteringMedium {
+        ScatteringMedium.default()
+    }
+}
+
+// ============================================================================
+// Atmosphere & AtmosphereSettings
+// ============================================================================
+
+/// Physically-based planetary atmosphere component (Hillaire 2020 / Bruneton 2017).
+@derive(Eq)
+pub struct Atmosphere {
+    /// Radius of the planet surface in meters (Earth: `6_360_000.0`).
+    pub bottom_radius: f32
+    /// Outer radius of the atmosphere in meters (Earth: `6_460_000.0`).
+    pub top_radius: f32
+    /// Average ground surface albedo used for multiple scattering.
+    pub ground_albedo: vogelleiche_math.Vec3
+    /// Rayleigh molecular scattering coefficients at sea level (m^-1, RGB).
+    pub rayleigh_scattering: vogelleiche_math.Vec3
+    /// Exponential density scale for Rayleigh scattering (`-1.0 / scale_height`, m^-1).
+    pub rayleigh_density_exp_scale: f32
+    /// Mie aerosol scattering coefficients at sea level (m^-1, RGB).
+    pub mie_scattering: vogelleiche_math.Vec3
+    /// Mie aerosol absorption coefficients at sea level (m^-1, RGB).
+    pub mie_absorption: vogelleiche_math.Vec3
+    /// Exponential density scale for Mie aerosols (`-1.0 / scale_height`, m^-1).
+    pub mie_density_exp_scale: f32
+    /// Henyey-Greenstein Mie asymmetry factor `g` in `[-1, 1]`.
+    pub mie_asymmetry: f32
+    /// Ozone absorption coefficients at peak altitude (m^-1, RGB).
+    pub ozone_absorption: vogelleiche_math.Vec3
+    /// Altitude of peak ozone concentration in meters.
+    pub ozone_layer_altitude: f32
+    /// Width of the triangular ozone layer in meters.
+    pub ozone_layer_width: f32
+    /// Optional handle to a custom `ScatteringMedium` asset.
+    pub medium: Option<vogelleiche_asset.handle.Handle>
+}
+
+/// Returns an Earth-like `Atmosphere` using Bruneton 2017 / Hillaire 2020 physical parameters.
+pub fn Atmosphere.earthlike() -> Atmosphere {
+    Atmosphere {
+        bottom_radius: EARTH_BOTTOM_RADIUS
+        top_radius: EARTH_TOP_RADIUS
+        ground_albedo: vogelleiche_math.Vec3.splat(0.3)
+        rayleigh_scattering: vogelleiche_math.Vec3.new(5.802e-6, 13.558e-6, 33.100e-6)
+        rayleigh_density_exp_scale: -1.0 / 8_000.0
+        mie_scattering: vogelleiche_math.Vec3.splat(3.996e-6)
+        mie_absorption: vogelleiche_math.Vec3.splat(4.44e-7)
+        mie_density_exp_scale: -1.0 / 1_200.0
+        mie_asymmetry: 0.8
+        ozone_absorption: vogelleiche_math.Vec3.new(0.650e-6, 1.881e-6, 0.085e-6)
+        ozone_layer_altitude: 25_000.0
+        ozone_layer_width: 30_000.0
+        medium: .None
+    }
+}
+
+/// Returns an Earth-like `Atmosphere` bound to a `ScatteringMedium` handle.
+pub fn Atmosphere.earth(medium: vogelleiche_asset.handle.Handle) -> Atmosphere {
+    let a = Atmosphere.earthlike()
+    Atmosphere {
+        bottom_radius: a.bottom_radius
+        top_radius: a.top_radius
+        ground_albedo: a.ground_albedo
+        rayleigh_scattering: a.rayleigh_scattering
+        rayleigh_density_exp_scale: a.rayleigh_density_exp_scale
+        mie_scattering: a.mie_scattering
+        mie_absorption: a.mie_absorption
+        mie_density_exp_scale: a.mie_density_exp_scale
+        mie_asymmetry: a.mie_asymmetry
+        ozone_absorption: a.ozone_absorption
+        ozone_layer_altitude: a.ozone_layer_altitude
+        ozone_layer_width: a.ozone_layer_width
+        medium: .Some(medium)
+    }
+}
+
+/// Returns a Mars-like `Atmosphere` bound to an optional `ScatteringMedium` handle.
+pub fn Atmosphere.mars(medium: Option<vogelleiche_asset.handle.Handle>) -> Atmosphere {
+    Atmosphere {
+        bottom_radius: MARS_BOTTOM_RADIUS
+        top_radius: MARS_TOP_RADIUS
+        ground_albedo: vogelleiche_math.Vec3.splat(0.1)
+        rayleigh_scattering: vogelleiche_math.Vec3.new(9.91e-8, 2.32e-7, 5.65e-7)
+        rayleigh_density_exp_scale: -1.0 / 8_000.0
+        mie_scattering: vogelleiche_math.Vec3.new(30.67e-6, 25.39e-6, 20.93e-6)
+        mie_absorption: vogelleiche_math.Vec3.new(1.26e-6, 5.25e-6, 9.33e-6)
+        mie_density_exp_scale: -1.0 / 4_000.0
+        mie_asymmetry: 0.72
+        ozone_absorption: vogelleiche_math.Vec3.zero()
+        ozone_layer_altitude: 0.0
+        ozone_layer_width: 0.0
+        medium
+    }
+}
+
+/// Returns the total thickness of the atmosphere (`top_radius - bottom_radius`) in meters.
+pub fn Atmosphere.atmosphere_height(a: Atmosphere) -> f32 {
+    a.top_radius - a.bottom_radius
+}
+
+/// Converts this `Atmosphere`'s physical parameters into a `ScatteringMedium`.
+pub fn Atmosphere.to_scattering_medium(
+    a: Atmosphere,
+    falloff_resolution: u32,
+    phase_resolution: u32,
+) -> ScatteringMedium {
+    let height = vogelleiche_math.max_f32(a.top_radius - a.bottom_radius, 1.0)
+    let rayleigh_scale = if a.rayleigh_density_exp_scale != 0.0 {
+        (-1.0 / a.rayleigh_density_exp_scale) / height
+    } else {
+        0.0
+    }
+    let mie_scale = if a.mie_density_exp_scale != 0.0 {
+        (-1.0 / a.mie_density_exp_scale) / height
+    } else {
+        0.0
+    }
+    let terms: Vec<ScatteringTerm> = [
+        ScatteringTerm {
+            absorption: vogelleiche_math.Vec3.zero()
+            scattering: a.rayleigh_scattering
+            falloff: .Exponential { scale: rayleigh_scale }
+            phase: .Rayleigh
+        },
+        ScatteringTerm {
+            absorption: a.mie_absorption
+            scattering: a.mie_scattering
+            falloff: .Exponential { scale: mie_scale }
+            phase: .Mie { asymmetry: a.mie_asymmetry }
+        },
+        ScatteringTerm {
+            absorption: a.ozone_absorption
+            scattering: vogelleiche_math.Vec3.zero()
+            falloff: .Tent {
+                center: 1.0 - a.ozone_layer_altitude / height
+                width: a.ozone_layer_width / height
+            }
+            phase: .Isotropic
+        },
+    ]
+    ScatteringMedium.new(falloff_resolution, phase_resolution, move terms)
+}
+
+impl Default for Atmosphere {
+    fn default() -> Atmosphere {
+        Atmosphere.earthlike()
+    }
+}
+
+/// Per-camera LUT resolution and raymarching quality settings for `Atmosphere` rendering.
+@derive(Eq)
+pub struct AtmosphereSettings {
+    /// Resolution of the transmittance LUT (default `256x128`).
+    pub transmittance_lut_size: vogelleiche_math.UVec2
+    /// Resolution of the multiscattering LUT (default `32x32`).
+    pub multiscattering_lut_size: vogelleiche_math.UVec2
+    /// Resolution of the sky-view LUT (default `400x200`).
+    pub sky_view_lut_size: vogelleiche_math.UVec2
+    /// Resolution of the 3D aerial-perspective LUT (default `32x32x32`).
+    pub aerial_view_lut_size: vogelleiche_math.UVec3
+    /// Raymarching samples per transmittance LUT texel (default `40`).
+    pub transmittance_lut_samples: u32
+    /// Number of isotropic directions sampled for multiscattering (default `64`).
+    pub multiscattering_lut_dirs: u32
+    /// Raymarching samples per multiscattering direction (default `20`).
+    pub multiscattering_lut_samples: u32
+    /// Raymarching samples per sky-view LUT texel (default `16`).
+    pub sky_view_lut_samples: u32
+    /// Raymarching samples per aerial-view LUT slice (default `10`).
+    pub aerial_view_lut_samples: u32
+    /// Maximum distance covered by the aerial-view LUT in meters (default `32_000.0`).
+    pub aerial_view_lut_max_distance: f32
+    /// Scale factor converting scene world units to meters (default `1.0`).
+    pub scene_units_to_m: f32
+    /// Maximum raymarching samples when raymarching the sky directly (default `16`).
+    pub sky_max_samples: u32
+}
+
+/// Returns the default `AtmosphereSettings`.
+pub fn AtmosphereSettings.default() -> AtmosphereSettings {
+    AtmosphereSettings {
+        transmittance_lut_size: vogelleiche_math.UVec2.new(256, 128)
+        multiscattering_lut_size: vogelleiche_math.UVec2.new(32, 32)
+        sky_view_lut_size: vogelleiche_math.UVec2.new(400, 200)
+        aerial_view_lut_size: vogelleiche_math.UVec3.new(32, 32, 32)
+        transmittance_lut_samples: 40
+        multiscattering_lut_dirs: 64
+        multiscattering_lut_samples: 20
+        sky_view_lut_samples: 16
+        aerial_view_lut_samples: 10
+        aerial_view_lut_max_distance: 32_000.0
+        scene_units_to_m: 1.0
+        sky_max_samples: 16
+    }
+}
+
+impl Default for AtmosphereSettings {
+    fn default() -> AtmosphereSettings {
+        AtmosphereSettings.default()
+    }
+}
+
+// ============================================================================
+// Volumetric Fog & Volumetric Light
+// ============================================================================
+
+/// Marker component added to a shadow-casting light so it interacts with `VolumetricFog`
+/// to produce light shafts / god rays.
+@derive(Copy, Eq, Hash)
+pub struct VolumetricLight {}
+
+/// Returns a `VolumetricLight` marker.
+pub fn VolumetricLight.default() -> VolumetricLight {
+    VolumetricLight {}
+}
+
+impl Default for VolumetricLight {
+    fn default() -> VolumetricLight {
+        VolumetricLight {}
+    }
+}
+
+/// Camera component enabling raymarched volumetric fog and light shafts.
+@derive(Copy, Eq)
+pub struct VolumetricFog {
+    /// Ambient light color inside the volumetric medium (default white).
+    pub ambient_color: vogelleiche_color.Color
+    /// Brightness of ambient light in volumetric fog (default `0.1`).
+    pub ambient_intensity: f32
+    /// Maximum random ray origin jitter in meters for TAA (default `0.0`).
+    pub jitter: f32
+    /// Number of raymarching steps (default `64`).
+    pub step_count: u32
+}
+
+/// Returns the default `VolumetricFog`.
+pub fn VolumetricFog.default() -> VolumetricFog {
+    VolumetricFog {
+        ambient_color: vogelleiche_color.COLOR_WHITE
+        ambient_intensity: 0.1
+        jitter: 0.0
+        step_count: 64
+    }
+}
+
+impl Default for VolumetricFog {
+    fn default() -> VolumetricFog {
+        VolumetricFog.default()
+    }
+}
+
+/// A unit cube of participating fog medium positioned and scaled via `Transform`.
+@derive(Eq)
+pub struct FogVolume {
+    /// Albedo color of the fog (default white).
+    pub fog_color: vogelleiche_color.Color
+    /// Optical density multiplier (default `0.1`).
+    pub density_factor: f32
+    /// Optional 3D voxel density texture handle.
+    pub density_texture: Option<vogelleiche_asset.handle.Handle>
+    /// UVW scroll offset for `density_texture`.
+    pub density_texture_offset: vogelleiche_math.Vec3
+    /// Fraction of light absorbed per step (default `0.3`).
+    pub absorption: f32
+    /// Fraction of light scattered per step (default `0.3`).
+    pub scattering: f32
+    /// Forward/backward scattering asymmetry in `[-1, 1]` (default `0.5`).
+    pub scattering_asymmetry: f32
+    /// Nonphysical tint applied to scattered light (default white).
+    pub light_tint: vogelleiche_color.Color
+    /// Multiplier for scattered light intensity (default `1.0`).
+    pub light_intensity: f32
+}
+
+/// Returns the default `FogVolume`.
+pub fn FogVolume.default() -> FogVolume {
+    FogVolume {
+        fog_color: vogelleiche_color.COLOR_WHITE
+        density_factor: 0.1
+        density_texture: .None
+        density_texture_offset: vogelleiche_math.Vec3.zero()
+        absorption: 0.3
+        scattering: 0.3
+        scattering_asymmetry: 0.5
+        light_tint: vogelleiche_color.COLOR_WHITE
+        light_intensity: 1.0
+    }
+}
+
+impl Default for FogVolume {
+    fn default() -> FogVolume {
+        FogVolume.default()
+    }
+}

@@ -1,0 +1,1147 @@
+namespace vogelleiche_light
+
+/// Maximum total number of 3D frustum clusters supported per view.
+pub const MAX_CLUSTERS: u32 = 4096
+
+/// Fallback far Z depth used on the first frame for `ClusterFarZMode.MaxClusterableObjectRange`.
+pub const DEFAULT_CLUSTER_FAR_DEPTH: f32 = 1000.0
+
+// ============================================================================
+// Cluster Configuration
+// ============================================================================
+
+/// Controls how the far Z plane of the furthest depth slice is determined.
+@derive(Copy, Eq)
+pub enum ClusterFarZMode {
+    /// Dynamically fit the far Z plane to the farthest clusterable object from the previous frame.
+    MaxClusterableObjectRange
+    /// Use a fixed constant maximum Z depth.
+    Constant(f32)
+}
+
+/// Depth-slicing strategy for clustered forward rendering.
+@derive(Copy, Eq)
+pub struct ClusterZConfig {
+    /// Far Z plane distance of the first depth slice (default `5.0`).
+    pub first_slice_depth: f32
+    /// Strategy for determining the far Z plane of the last depth slice.
+    pub far_z_mode: ClusterFarZMode
+}
+
+/// Returns the default `ClusterZConfig` (`first_slice_depth: 5.0`, `.MaxClusterableObjectRange`).
+pub fn ClusterZConfig.default() -> ClusterZConfig {
+    ClusterZConfig {
+        first_slice_depth: 5.0
+        far_z_mode: .MaxClusterableObjectRange
+    }
+}
+
+impl Default for ClusterZConfig {
+    fn default() -> ClusterZConfig {
+        ClusterZConfig.default()
+    }
+}
+
+/// Configuration of the 3D frustum clustering grid for a camera view.
+@derive(Copy, Eq)
+pub enum ClusterConfig {
+    /// Disable cluster assignment for this view.
+    None
+    /// One single cluster covering the entire frustum.
+    Single
+    /// Explicit `(X, Y, Z)` cluster grid dimensions.
+    XYZ {
+        dimensions: vogelleiche_math.UVec3
+        z_config: ClusterZConfig
+        dynamic_resizing: bool
+    }
+    /// Fixed number of Z slices; X and Y are derived to produce approximately square screen tiles
+    /// with at most `total` total clusters.
+    FixedZ {
+        total: u32
+        z_slices: u32
+        z_config: ClusterZConfig
+        dynamic_resizing: bool
+    }
+}
+
+/// Returns the default `ClusterConfig` (`FixedZ { total: 4096, z_slices: 24 }`).
+pub fn ClusterConfig.default() -> ClusterConfig {
+    .FixedZ {
+        total: MAX_CLUSTERS
+        z_slices: 24
+        z_config: ClusterZConfig.default()
+        dynamic_resizing: true
+    }
+}
+
+impl Default for ClusterConfig {
+    fn default() -> ClusterConfig {
+        ClusterConfig.default()
+    }
+}
+
+/// Returns the requested `(X, Y, Z)` cluster counts for `screen_size`.
+pub fn ClusterConfig.dimensions_for_screen_size(
+    cfg: ClusterConfig,
+    screen_size: vogelleiche_math.UVec2,
+) -> vogelleiche_math.UVec3 {
+    match cfg {
+        .None => vogelleiche_math.UVec3.zero()
+        .Single => vogelleiche_math.UVec3.one()
+        .XYZ { dimensions, .. } => dimensions
+        .FixedZ { total, z_slices, .. } => {
+            if screen_size.x == 0 || screen_size.y == 0 || total == 0 || z_slices == 0 {
+                return vogelleiche_math.UVec3.zero()
+            }
+            let aspect_ratio = screen_size.x.to_f64().to_f32() / screen_size.y.to_f64().to_f32()
+            let actual_z = if total < z_slices { total } else { z_slices }
+            let per_layer = total.to_f64().to_f32() / actual_z.to_f64().to_f32()
+            let y_f = vogelleiche_math.sqrt(per_layer / aspect_ratio)
+            let x_u = (y_f * aspect_ratio).to_u64().to_u32()
+            let y_u = y_f.to_u64().to_u32()
+
+            if x_u == 0 {
+                x_u = 1
+                y_u = per_layer.to_u64().to_u32()
+                if y_u == 0 {
+                    y_u = 1
+                }
+            } else if y_u == 0 {
+                x_u = per_layer.to_u64().to_u32()
+                if x_u == 0 {
+                    x_u = 1
+                }
+                y_u = 1
+            }
+
+            vogelleiche_math.UVec3.new(x_u, y_u, actual_z)
+        }
+    }
+}
+
+/// Returns the configured first-slice depth for this `ClusterConfig`.
+pub fn ClusterConfig.first_slice_depth(cfg: ClusterConfig) -> f32 {
+    match cfg {
+        .None => 0.0
+        .Single => 0.0
+        .XYZ { z_config, .. } => z_config.first_slice_depth
+        .FixedZ { z_config, .. } => z_config.first_slice_depth
+    }
+}
+
+/// Returns the configured `ClusterFarZMode` for this `ClusterConfig`.
+pub fn ClusterConfig.far_z_mode(cfg: ClusterConfig) -> ClusterFarZMode {
+    match cfg {
+        .None => .Constant(0.0)
+        .Single => .MaxClusterableObjectRange
+        .XYZ { z_config, .. } => z_config.far_z_mode
+        .FixedZ { z_config, .. } => z_config.far_z_mode
+    }
+}
+
+/// Returns whether dynamic X/Y resizing is enabled for this `ClusterConfig`.
+pub fn ClusterConfig.dynamic_resizing(cfg: ClusterConfig) -> bool {
+    match cfg {
+        .None => false
+        .Single => false
+        .XYZ { dynamic_resizing, .. } => dynamic_resizing
+        .FixedZ { dynamic_resizing, .. } => dynamic_resizing
+    }
+}
+
+// ============================================================================
+// Calculated Cluster Dimensions & Z-Slice Math
+// ============================================================================
+
+/// Computed screen-space tile size, 3D grid dimensions, near/far bounds, and Z-slice factors.
+@derive(Copy, Eq)
+pub struct CalculatedClusterDimensions {
+    /// Width and height of each screen-space tile in pixels (rounded up).
+    pub tile_size: vogelleiche_math.UVec2
+    /// Final `(X, Y, Z)` cluster grid dimensions covering the viewport.
+    pub dimensions: vogelleiche_math.UVec3
+    /// Near plane (far bound of slice 0 for perspective, or view near plane for orthographic).
+    pub near: f32
+    /// Far plane of the last depth slice.
+    pub far: f32
+    /// Precomputed factors for `view_z_to_z_slice`.
+    pub cluster_factors: vogelleiche_math.Vec2
+    /// Whether the view projection is orthographic.
+    pub is_orthographic: bool
+}
+
+/// Returns an empty `CalculatedClusterDimensions`.
+pub fn CalculatedClusterDimensions.empty() -> CalculatedClusterDimensions {
+    CalculatedClusterDimensions {
+        tile_size: vogelleiche_math.UVec2.one()
+        dimensions: vogelleiche_math.UVec3.zero()
+        near: 0.0
+        far: 0.0
+        cluster_factors: vogelleiche_math.Vec2.zero()
+        is_orthographic: false
+    }
+}
+
+/// Returns total number of 3D cluster cells (`x * y * z`).
+pub fn CalculatedClusterDimensions.cluster_count(d: CalculatedClusterDimensions) -> u64 {
+    d.dimensions.x.to_u64() * d.dimensions.y.to_u64() * d.dimensions.z.to_u64()
+}
+
+/// Returns a guaranteed `far > near` depth so logarithmic / linear cluster factors stay finite.
+pub fn cluster_far_z(near: f32, far: f32, is_orthographic: bool) -> f32 {
+    if far > near {
+        far
+    } else if is_orthographic {
+        near + 1.0
+    } else {
+        near * 2.0
+    }
+}
+
+/// Computes the two Z-slicing factors used by `view_z_to_z_slice` (matching the GPU shader).
+pub fn calculate_cluster_factors(
+    near: f32,
+    far: f32,
+    z_slices: f32,
+    is_orthographic: bool,
+) -> vogelleiche_math.Vec2 {
+    if is_orthographic {
+        vogelleiche_math.Vec2.new(-near, z_slices / (-far - -near))
+    } else {
+        let scale = (z_slices - 1.0) / vogelleiche_math.ln(far / near)
+        vogelleiche_math.Vec2.new(scale, vogelleiche_math.ln(near) * scale)
+    }
+}
+
+/// Maps a negative view-space Z coordinate (`view_z`, camera looking down `-Z`) to its Z slice index.
+pub fn view_z_to_z_slice(
+    cluster_factors: vogelleiche_math.Vec2,
+    z_slices: u32,
+    view_z: f32,
+    is_orthographic: bool,
+) -> u32 {
+    if z_slices <= 1 {
+        return 0
+    }
+    let slice_f = if is_orthographic {
+        vogelleiche_math.floor((view_z - cluster_factors.x) * cluster_factors.y)
+    } else {
+        let neg_z = vogelleiche_math.max_f32(-view_z, 1.0e-30)
+        vogelleiche_math.floor(vogelleiche_math.ln(neg_z) * cluster_factors.x - cluster_factors.y + 1.0)
+    }
+    if slice_f <= 0.0 {
+        return 0
+    }
+    let slice_u = slice_f.to_u64().to_u32()
+    if slice_u >= z_slices {
+        z_slices - 1
+    } else {
+        slice_u
+    }
+}
+
+/// Inverse of `view_z_to_z_slice`: returns the view-space Z coordinate (<= 0) of plane `z_slice`.
+pub fn z_slice_to_view_z(
+    near: f32,
+    far: f32,
+    z_slices: u32,
+    z_slice: u32,
+    is_orthographic: bool,
+) -> f32 {
+    if z_slices == 0 {
+        return 0.0
+    }
+    if is_orthographic {
+        return -near - (far - near) * z_slice.to_f64().to_f32() / z_slices.to_f64().to_f32()
+    }
+    if z_slice == 0 {
+        return 0.0
+    }
+    if z_slices <= 1 {
+        return -far
+    }
+    let exp = (z_slice - 1).to_f64().to_f32() / (z_slices - 1).to_f64().to_f32()
+    -near * vogelleiche_math.powf(far / near, exp)
+}
+
+/// Computes `CalculatedClusterDimensions` for a given `ClusterConfig`, viewport `screen_size`,
+/// `clip_from_view` projection matrix, and optional `last_frame_farthest_z`.
+pub fn calculate_cluster_dimensions(
+    config: ClusterConfig,
+    screen_size: vogelleiche_math.UVec2,
+    clip_from_view: vogelleiche_math.Mat4,
+    last_frame_farthest_z: Option<f32>,
+) -> CalculatedClusterDimensions {
+    if config is .None || screen_size.x == 0 || screen_size.y == 0 {
+        return CalculatedClusterDimensions.empty()
+    }
+
+    let requested = config.dimensions_for_screen_size(screen_size)
+    if requested.x == 0 || requested.y == 0 || requested.z == 0 {
+        return CalculatedClusterDimensions.empty()
+    }
+
+    let screen_f = screen_size.as_vec2()
+    let tile_x = vogelleiche_math.max_f32(
+        vogelleiche_math.ceil(screen_f.x / requested.x.to_f64().to_f32()),
+        1.0,
+    ).to_u64().to_u32()
+    let tile_y = vogelleiche_math.max_f32(
+        vogelleiche_math.ceil(screen_f.y / requested.y.to_f64().to_f32()),
+        1.0,
+    ).to_u64().to_u32()
+    let tile_size = vogelleiche_math.UVec2.new(tile_x, tile_y)
+
+    let dim_x = vogelleiche_math.max_f32(
+        vogelleiche_math.ceil(screen_f.x / tile_x.to_f64().to_f32()),
+        1.0,
+    ).to_u64().to_u32()
+    let dim_y = vogelleiche_math.max_f32(
+        vogelleiche_math.ceil(screen_f.y / tile_y.to_f64().to_f32()),
+        1.0,
+    ).to_u64().to_u32()
+    let dimensions = vogelleiche_math.UVec3.new(dim_x, dim_y, requested.z)
+
+    let is_orthographic = clip_from_view.w_axis.w == 1.0
+    let raw_far_z = match config.far_z_mode() {
+        .MaxClusterableObjectRange => last_frame_farthest_z ?? DEFAULT_CLUSTER_FAR_DEPTH
+        .Constant(far) => far
+    }
+
+    let first_slice_depth = if is_orthographic {
+        if clip_from_view.z_axis.z != 0.0 {
+            (clip_from_view.w_axis.z - 1.0) / clip_from_view.z_axis.z
+        } else {
+            0.0
+        }
+    } else if dimensions.z == 1 {
+        vogelleiche_math.max_f32(config.first_slice_depth(), raw_far_z)
+    } else {
+        config.first_slice_depth()
+    }
+
+    let far_z = cluster_far_z(first_slice_depth, raw_far_z, is_orthographic)
+    let cluster_factors = calculate_cluster_factors(
+        first_slice_depth,
+        far_z,
+        dimensions.z.to_f64().to_f32(),
+        is_orthographic,
+    )
+
+    CalculatedClusterDimensions {
+        tile_size
+        dimensions
+        near: first_slice_depth
+        far: far_z
+        cluster_factors
+        is_orthographic
+    }
+}
+
+/// Computes the 3D `(x, y, z)` cluster index containing a fragment at pixel coordinates
+/// `screen_pos` (origin at top-left) and view-space depth `view_z` (negative in front of camera).
+pub fn fragment_cluster_index(
+    dims: CalculatedClusterDimensions,
+    screen_pos: vogelleiche_math.Vec2,
+    view_z: f32,
+) -> vogelleiche_math.UVec3 {
+    if dims.dimensions.x == 0 || dims.dimensions.y == 0 || dims.dimensions.z == 0 {
+        return vogelleiche_math.UVec3.zero()
+    }
+    let tile_f = dims.tile_size.as_vec2()
+    let x_f = vogelleiche_math.floor(vogelleiche_math.max_f32(screen_pos.x, 0.0) / tile_f.x)
+    let y_f = vogelleiche_math.floor(vogelleiche_math.max_f32(screen_pos.y, 0.0) / tile_f.y)
+    let x_u = x_f.to_u64().to_u32()
+    let y_u = y_f.to_u64().to_u32()
+    let cx = if x_u >= dims.dimensions.x { dims.dimensions.x - 1 } else { x_u }
+    let cy = if y_u >= dims.dimensions.y { dims.dimensions.y - 1 } else { y_u }
+    let cz = view_z_to_z_slice(
+        dims.cluster_factors,
+        dims.dimensions.z,
+        view_z,
+        dims.is_orthographic,
+    )
+    vogelleiche_math.UVec3.new(cx, cy, cz)
+}
+
+/// Linearizes 3D cluster coordinates `(x, y, z)` into the flat cell array index:
+/// `((y * dims.x + x) * dims.z + z)`.
+pub fn cluster_flat_index(
+    dims: vogelleiche_math.UVec3,
+    ijk: vogelleiche_math.UVec3,
+) -> u64 {
+    ((ijk.y.to_u64() * dims.x.to_u64() + ijk.x.to_u64()) * dims.z.to_u64()) + ijk.z.to_u64()
+}
+
+// ============================================================================
+// Clustered Lights & 3D Frustum Assignment Engine
+// ============================================================================
+
+/// Kind and geometric bounds of a clustered light source.
+@derive(Copy, Eq)
+pub enum ClusteredLightKind {
+    /// Omnidirectional point light bounded by a sphere of `range`.
+    Point
+    /// Directional spot light bounded by a sphere of `range` and cone of `outer_angle` along `forward`.
+    Spot { forward: vogelleiche_math.Vec3, outer_angle: f32 }
+}
+
+/// A light entry submitted to `ClusteredLightsGrid.assign_lights_to_clusters`.
+@derive(Eq)
+pub struct ClusteredLight {
+    /// Entity ID of the light.
+    pub entity: vogelleiche_ecs.entity.Entity
+    /// World-space position of the light.
+    pub position: vogelleiche_math.Vec3
+    /// Maximum influence radius in world units.
+    pub range: f32
+    /// Point or Spot light geometry.
+    pub kind: ClusteredLightKind
+    /// Whether shadow maps are enabled on this light.
+    pub shadows_enabled: bool
+    /// Whether this light contributes to volumetric fog.
+    pub volumetric: bool
+    /// Render layers this light illuminates.
+    pub render_layers: vogelleiche_camera.RenderLayers
+}
+
+/// Creates a `ClusteredLight` representing a `PointLight`.
+pub fn ClusteredLight.point(
+    entity: vogelleiche_ecs.entity.Entity,
+    position: vogelleiche_math.Vec3,
+    range: f32,
+) -> ClusteredLight {
+    ClusteredLight {
+        entity
+        position
+        range
+        kind: .Point
+        shadows_enabled: false
+        volumetric: false
+        render_layers: vogelleiche_camera.RenderLayers.default()
+    }
+}
+
+/// Creates a `ClusteredLight` representing a `SpotLight` shining along `forward` with half-angle `outer_angle`.
+pub fn ClusteredLight.spot(
+    entity: vogelleiche_ecs.entity.Entity,
+    position: vogelleiche_math.Vec3,
+    forward: vogelleiche_math.Vec3,
+    range: f32,
+    outer_angle: f32,
+) -> ClusteredLight {
+    ClusteredLight {
+        entity
+        position
+        range
+        kind: .Spot { forward: forward.normalize_or_zero(), outer_angle }
+        shadows_enabled: false
+        volumetric: false
+        render_layers: vogelleiche_camera.RenderLayers.default()
+    }
+}
+
+/// Returns the world-space bounding sphere of this `ClusteredLight`.
+pub fn ClusteredLight.sphere(light: ClusteredLight) -> vogelleiche_camera.Sphere {
+    vogelleiche_camera.Sphere.new(light.position, light.range)
+}
+
+/// Lights assigned to a single 3D frustum cluster cell.
+@derive(Eq)
+pub struct ClusterCell {
+    /// Point light entities affecting this cluster cell.
+    pub point_lights: Vec<vogelleiche_ecs.entity.Entity>
+    /// Spot light entities affecting this cluster cell.
+    pub spot_lights: Vec<vogelleiche_ecs.entity.Entity>
+}
+
+/// Creates an empty `ClusterCell`.
+pub fn ClusterCell.new() -> ClusterCell {
+    ClusterCell { point_lights: [], spot_lights: [] }
+}
+
+/// Returns the total number of lights in this cell.
+pub fn ClusterCell.total_lights(cell: ClusterCell) -> u64 {
+    cell.point_lights.len() + cell.spot_lights.len()
+}
+
+/// Returns `true` if `entity` is listed in this cell's point or spot lights.
+pub fn ClusterCell.contains_entity(
+    cell: ClusterCell,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> bool {
+    let i: u64 = 0
+    while i < cell.point_lights.len() {
+        if cell.point_lights[i] == entity {
+            return true
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < cell.spot_lights.len() {
+        if cell.spot_lights[j] == entity {
+            return true
+        }
+        j += 1
+    }
+    false
+}
+
+/// Complete 3D clustered-forward light assignment grid for a single camera view.
+pub struct ClusteredLightsGrid {
+    /// Calculated tile size, grid dimensions, Z-slice range, and factors.
+    pub dimensions: CalculatedClusterDimensions
+    /// Flat array of cluster cells indexed by `((y * dims.x + x) * dims.z + z)`.
+    pub cells: Vec<ClusterCell>
+    /// Total light-to-cluster assignments recorded across all cells.
+    pub total_assigned_indices: u64
+    /// Farthest view-space depth reached by any visible light sphere.
+    pub farthest_z: f32
+}
+
+/// Returns total number of cluster cells in this grid.
+pub fn ClusteredLightsGrid.cluster_count(grid: ClusteredLightsGrid) -> u64 {
+    grid.cells.len()
+}
+
+/// Returns a borrowed view of the `ClusterCell` at 3D index `ijk`, or `.None` if out of bounds.
+pub fn ClusteredLightsGrid.cell_at(
+    grid: ClusteredLightsGrid,
+    ijk: vogelleiche_math.UVec3,
+) -> Option<view ClusterCell> {
+    let dims = grid.dimensions.dimensions
+    if ijk.x >= dims.x || ijk.y >= dims.y || ijk.z >= dims.z {
+        return .None
+    }
+    let idx = cluster_flat_index(dims, ijk)
+    grid.cells.get_view(idx)
+}
+
+/// Computes the 3D `(x, y, z)` cluster index for a screen-space fragment position and view-space Z.
+pub fn ClusteredLightsGrid.fragment_cluster_index(
+    grid: ClusteredLightsGrid,
+    screen_pos: vogelleiche_math.Vec2,
+    view_z: f32,
+) -> vogelleiche_math.UVec3 {
+    fragment_cluster_index(grid.dimensions, screen_pos, view_z)
+}
+
+// --- Internal Clustered Assignment Geometry Helpers ---
+
+priv fn clip_to_view(
+    view_from_clip: vogelleiche_math.Mat4,
+    clip: vogelleiche_math.Vec4,
+) -> vogelleiche_math.Vec4 {
+    let v = view_from_clip.mul_vec4(clip)
+    v.div_scalar(v.w)
+}
+
+priv fn screen_to_view(
+    screen_size: vogelleiche_math.Vec2,
+    view_from_clip: vogelleiche_math.Mat4,
+    screen: vogelleiche_math.Vec2,
+    ndc_z: f32,
+) -> vogelleiche_math.Vec4 {
+    let tx = screen.x / screen_size.x
+    let ty = screen.y / screen_size.y
+    let clip = vogelleiche_math.Vec4.new(tx * 2.0 - 1.0, (1.0 - ty) * 2.0 - 1.0, ndc_z, 1.0)
+    clip_to_view(view_from_clip, clip)
+}
+
+priv fn line_intersection_to_z_plane(
+    origin: vogelleiche_math.Vec3,
+    p: vogelleiche_math.Vec3,
+    z: f32,
+) -> vogelleiche_math.Vec3 {
+    let v = p.sub(origin)
+    let t = (z - origin.z) / v.z
+    origin.add(v.mul_scalar(t))
+}
+
+priv fn compute_aabb_for_cluster(
+    z_near: f32,
+    z_far: f32,
+    tile_size: vogelleiche_math.Vec2,
+    screen_size: vogelleiche_math.Vec2,
+    view_from_clip: vogelleiche_math.Mat4,
+    is_orthographic: bool,
+    cluster_dimensions: vogelleiche_math.UVec3,
+    ijk: vogelleiche_math.UVec3,
+) -> vogelleiche_camera.Aabb {
+    let ix = ijk.x.to_f64().to_f32()
+    let iy = ijk.y.to_f64().to_f32()
+    let iz = ijk.z.to_f64().to_f32()
+    let p_min_px = vogelleiche_math.Vec2.new(ix * tile_size.x, iy * tile_size.y)
+    let p_max_px = p_min_px.add(tile_size)
+
+    if is_orthographic {
+        let p_min4 = screen_to_view(screen_size, view_from_clip, p_min_px, 0.0)
+        let p_max4 = screen_to_view(screen_size, view_from_clip, p_max_px, 0.0)
+        let z_slices_f = cluster_dimensions.z.to_f64().to_f32()
+        let z0 = -z_near + (z_near - z_far) * iz / z_slices_f
+        let z1 = -z_near + (z_near - z_far) * (iz + 1.0) / z_slices_f
+        let v0 = vogelleiche_math.Vec3.new(p_min4.x, p_min4.y, z0)
+        let v1 = vogelleiche_math.Vec3.new(p_max4.x, p_max4.y, z1)
+        return vogelleiche_camera.Aabb.from_min_max(
+            vogelleiche_math.Vec3.min(v0, v1),
+            vogelleiche_math.Vec3.max(v0, v1),
+        )
+    }
+
+    let p_min4 = screen_to_view(screen_size, view_from_clip, p_min_px, 1.0)
+    let p_max4 = screen_to_view(screen_size, view_from_clip, p_max_px, 1.0)
+    let p_min_v = vogelleiche_math.Vec3.new(p_min4.x, p_min4.y, p_min4.z)
+    let p_max_v = vogelleiche_math.Vec3.new(p_max4.x, p_max4.y, p_max4.z)
+
+    let z_ratio = z_far / z_near
+    let cluster_near = if ijk.z == 0 {
+        0.0
+    } else {
+        let denom = (cluster_dimensions.z - 1).to_f64().to_f32()
+        -z_near * vogelleiche_math.powf(z_ratio, (iz - 1.0) / denom)
+    }
+    let cluster_far = if cluster_dimensions.z == 1 {
+        -z_far
+    } else {
+        let denom = (cluster_dimensions.z - 1).to_f64().to_f32()
+        -z_near * vogelleiche_math.powf(z_ratio, iz / denom)
+    }
+
+    let origin = vogelleiche_math.Vec3.zero()
+    let pn = line_intersection_to_z_plane(origin, p_min_v, cluster_near)
+    let pf = line_intersection_to_z_plane(origin, p_min_v, cluster_far)
+    let qn = line_intersection_to_z_plane(origin, p_max_v, cluster_near)
+    let qf = line_intersection_to_z_plane(origin, p_max_v, cluster_far)
+
+    let lo = vogelleiche_math.Vec3.min(
+        vogelleiche_math.Vec3.min(pn, pf),
+        vogelleiche_math.Vec3.min(qn, qf),
+    )
+    let hi = vogelleiche_math.Vec3.max(
+        vogelleiche_math.Vec3.max(pn, pf),
+        vogelleiche_math.Vec3.max(qn, qf),
+    )
+    vogelleiche_camera.Aabb.from_min_max(lo, hi)
+}
+
+priv fn ndc_position_to_cluster(
+    dims: vogelleiche_math.UVec3,
+    cluster_factors: vogelleiche_math.Vec2,
+    is_orthographic: bool,
+    ndc_p: vogelleiche_math.Vec3,
+    view_z: f32,
+) -> vogelleiche_math.UVec3 {
+    let fx = vogelleiche_math.clamp_f32(ndc_p.x * 0.5 + 0.5, 0.0, 1.0)
+    let fy = vogelleiche_math.clamp_f32(ndc_p.y * -0.5 + 0.5, 0.0, 1.0)
+    let x_u = vogelleiche_math.floor(fx * dims.x.to_f64().to_f32()).to_u64().to_u32()
+    let y_u = vogelleiche_math.floor(fy * dims.y.to_f64().to_f32()).to_u64().to_u32()
+    let cx = if x_u >= dims.x { dims.x - 1 } else { x_u }
+    let cy = if y_u >= dims.y { dims.y - 1 } else { y_u }
+    let cz = view_z_to_z_slice(cluster_factors, dims.z, view_z, is_orthographic)
+    vogelleiche_math.UVec3.new(cx, cy, cz)
+}
+
+priv fn cluster_space_sphere_aabb(
+    view_from_world: vogelleiche_math.Mat4,
+    view_from_world_scale: vogelleiche_math.Vec3,
+    clip_from_view: vogelleiche_math.Mat4,
+    sphere: vogelleiche_camera.Sphere,
+) -> (vogelleiche_math.Vec3, vogelleiche_math.Vec3) {
+    let center_v4 = view_from_world.mul_vec4(sphere.center.extend(1.0))
+    let center_v = vogelleiche_math.Vec3.new(center_v4.x, center_v4.y, center_v4.z)
+    let half_ext = view_from_world_scale.abs().mul_scalar(sphere.radius)
+    let view_min = center_v.sub(half_ext)
+    let view_max = center_v.add(half_ext)
+
+    // Constrain view Z strictly in front of camera (< 0) to prevent perspective projection flip.
+    let min_pos: f32 = -1.17549435e-38
+    let vz_min = vogelleiche_math.min_f32(view_min.z, min_pos)
+    let vz_max = vogelleiche_math.min_f32(view_max.z, min_pos)
+
+    let c0 = clip_from_view.mul_vec4(vogelleiche_math.Vec4.new(view_min.x, view_min.y, vz_min, 1.0))
+    let c1 = clip_from_view.mul_vec4(vogelleiche_math.Vec4.new(view_min.x, view_min.y, vz_max, 1.0))
+    let c2 = clip_from_view.mul_vec4(vogelleiche_math.Vec4.new(view_max.x, view_max.y, vz_min, 1.0))
+    let c3 = clip_from_view.mul_vec4(vogelleiche_math.Vec4.new(view_max.x, view_max.y, vz_max, 1.0))
+
+    let n0 = vogelleiche_math.Vec3.new(c0.x / c0.w, c0.y / c0.w, c0.z / c0.w)
+    let n1 = vogelleiche_math.Vec3.new(c1.x / c1.w, c1.y / c1.w, c1.z / c1.w)
+    let n2 = vogelleiche_math.Vec3.new(c2.x / c2.w, c2.y / c2.w, c2.z / c2.w)
+    let n3 = vogelleiche_math.Vec3.new(c3.x / c3.w, c3.y / c3.w, c3.z / c3.w)
+
+    let ndc_min = vogelleiche_math.Vec3.min(
+        vogelleiche_math.Vec3.min(n0, n1),
+        vogelleiche_math.Vec3.min(n2, n3),
+    )
+    let ndc_max = vogelleiche_math.Vec3.max(
+        vogelleiche_math.Vec3.max(n0, n1),
+        vogelleiche_math.Vec3.max(n2, n3),
+    )
+
+    let out_min = vogelleiche_math.Vec3.new(
+        vogelleiche_math.clamp_f32(ndc_min.x, -1.0, 1.0),
+        vogelleiche_math.clamp_f32(ndc_min.y, -1.0, 1.0),
+        vz_min,
+    )
+    let out_max = vogelleiche_math.Vec3.new(
+        vogelleiche_math.clamp_f32(ndc_max.x, -1.0, 1.0),
+        vogelleiche_math.clamp_f32(ndc_max.y, -1.0, 1.0),
+        vz_max,
+    )
+    (out_min, out_max)
+}
+
+priv fn get_distance_x(
+    plane: vogelleiche_shape.HalfSpace,
+    point: vogelleiche_math.Vec3,
+    is_orthographic: bool,
+) -> f32 {
+    if is_orthographic {
+        point.x - plane.d()
+    } else {
+        let nd = plane.normal_d()
+        nd.x * point.x + nd.z * point.z
+    }
+}
+
+priv fn project_to_plane_z(
+    sphere: vogelleiche_camera.Sphere,
+    z_plane: vogelleiche_shape.HalfSpace,
+) -> Option<vogelleiche_camera.Sphere> {
+    let nd = z_plane.normal_d()
+    let z = z_plane.d() / nd.z
+    let dist = z - sphere.center.z
+    if vogelleiche_math.abs(dist) > sphere.radius {
+        return .None
+    }
+    let rem = vogelleiche_math.max_f32(sphere.radius * sphere.radius - dist * dist, 0.0)
+    .Some(vogelleiche_camera.Sphere.new(
+        vogelleiche_math.Vec3.new(sphere.center.x, sphere.center.y, z),
+        vogelleiche_math.sqrt(rem),
+    ))
+}
+
+priv fn project_to_plane_y(
+    sphere: vogelleiche_camera.Sphere,
+    y_plane: vogelleiche_shape.HalfSpace,
+    is_orthographic: bool,
+) -> Option<vogelleiche_camera.Sphere> {
+    let nd = y_plane.normal_d()
+    let dist = if is_orthographic {
+        y_plane.d() - sphere.center.y
+    } else {
+        -(sphere.center.y * nd.y + sphere.center.z * nd.z)
+    }
+    if vogelleiche_math.abs(dist) > sphere.radius {
+        return .None
+    }
+    let rem = vogelleiche_math.max_f32(sphere.radius * sphere.radius - dist * dist, 0.0)
+    .Some(vogelleiche_camera.Sphere.new(
+        sphere.center.add(y_plane.normal().mul_scalar(dist)),
+        vogelleiche_math.sqrt(rem),
+    ))
+}
+
+/// Assigns point and spot lights into a 3D frustum cluster grid using Iterative Sphere Refinement
+/// (Persson et al.) and Wronski cone-vs-sphere culling for spot lights.
+pub fn ClusteredLightsGrid.assign_lights_to_clusters(
+    config: ClusterConfig,
+    screen_size: vogelleiche_math.UVec2,
+    camera_transform: vogelleiche_transform.GlobalTransform,
+    projection: vogelleiche_camera.Projection,
+    view_layers: vogelleiche_camera.RenderLayers,
+    lights: [ClusteredLight],
+    last_frame_farthest_z: Option<f32>,
+) -> ClusteredLightsGrid {
+    let clip_from_view = projection.get_clip_from_view()
+    let calc = calculate_cluster_dimensions(config, screen_size, clip_from_view, last_frame_farthest_z)
+    let cluster_count = calc.cluster_count()
+
+    let cells: Vec<ClusterCell> = []
+    let c_idx: u64 = 0
+    while c_idx < cluster_count {
+        cells.push(ClusterCell.new())
+        c_idx += 1
+    }
+
+    if cluster_count == 0 {
+        return ClusteredLightsGrid {
+            dimensions: calc
+            cells
+            total_assigned_indices: 0
+            farthest_z: 0.0
+        }
+    }
+
+    let world_from_view = camera_transform.affine()
+    let cam_scale = camera_transform.scale()
+    let view_from_world_scale = vogelleiche_math.Vec3.new(
+        if cam_scale.x != 0.0 { 1.0 / cam_scale.x } else { 1.0 },
+        if cam_scale.y != 0.0 { 1.0 / cam_scale.y } else { 1.0 },
+        if cam_scale.z != 0.0 { 1.0 / cam_scale.z } else { 1.0 },
+    )
+    let abs_scale = view_from_world_scale.abs()
+    let view_from_world_scale_max = vogelleiche_math.max_f32(
+        abs_scale.x,
+        vogelleiche_math.max_f32(abs_scale.y, abs_scale.z),
+    )
+    let view_from_world = world_from_view.inverse().to_mat4()
+    let view_from_clip = clip_from_view.inverse()
+    let frustum = projection.compute_frustum(camera_transform)
+    let dims = calc.dimensions
+
+    // Build view-space X, Y, Z cluster frustum half-space planes.
+    let x_planes: Vec<vogelleiche_shape.HalfSpace> = []
+    let y_planes: Vec<vogelleiche_shape.HalfSpace> = []
+    let z_planes: Vec<vogelleiche_shape.HalfSpace> = []
+
+    if calc.is_orthographic {
+        let x_slices_f = dims.x.to_f64().to_f32()
+        let x: u32 = 0
+        while x <= dims.x {
+            let x_pos = (x.to_f64().to_f32() / x_slices_f) * 2.0 - 1.0
+            let view_x = clip_to_view(view_from_clip, vogelleiche_math.Vec4.new(x_pos, 0.0, 1.0, 1.0)).x
+            x_planes.push(vogelleiche_shape.HalfSpace.new(
+                vogelleiche_math.Vec4.new(1.0, 0.0, 0.0, view_x),
+            ))
+            x += 1
+        }
+        let y_slices_f = dims.y.to_f64().to_f32()
+        let y: u32 = 0
+        while y <= dims.y {
+            let y_pos = (1.0 - y.to_f64().to_f32() / y_slices_f) * 2.0 - 1.0
+            let view_y = clip_to_view(view_from_clip, vogelleiche_math.Vec4.new(0.0, y_pos, 1.0, 1.0)).y
+            y_planes.push(vogelleiche_shape.HalfSpace.new(
+                vogelleiche_math.Vec4.new(0.0, 1.0, 0.0, view_y),
+            ))
+            y += 1
+        }
+    } else {
+        let x_slices_f = dims.x.to_f64().to_f32()
+        let x: u32 = 0
+        while x <= dims.x {
+            let x_pos = (x.to_f64().to_f32() / x_slices_f) * 2.0 - 1.0
+            let nb4 = clip_to_view(view_from_clip, vogelleiche_math.Vec4.new(x_pos, -1.0, 1.0, 1.0))
+            let nt4 = clip_to_view(view_from_clip, vogelleiche_math.Vec4.new(x_pos, 1.0, 1.0, 1.0))
+            let nb = vogelleiche_math.Vec3.new(nb4.x, nb4.y, nb4.z)
+            let nt = vogelleiche_math.Vec3.new(nt4.x, nt4.y, nt4.z)
+            let normal = nb.cross(nt)
+            let d = nb.dot(normal)
+            x_planes.push(vogelleiche_shape.HalfSpace.new(normal.extend(d)))
+            x += 1
+        }
+        let y_slices_f = dims.y.to_f64().to_f32()
+        let y: u32 = 0
+        while y <= dims.y {
+            let y_pos = (1.0 - y.to_f64().to_f32() / y_slices_f) * 2.0 - 1.0
+            let nl4 = clip_to_view(view_from_clip, vogelleiche_math.Vec4.new(-1.0, y_pos, 1.0, 1.0))
+            let nr4 = clip_to_view(view_from_clip, vogelleiche_math.Vec4.new(1.0, y_pos, 1.0, 1.0))
+            let nl = vogelleiche_math.Vec3.new(nl4.x, nl4.y, nl4.z)
+            let nr = vogelleiche_math.Vec3.new(nr4.x, nr4.y, nr4.z)
+            let normal = nr.cross(nl)
+            let d = nr.dot(normal)
+            y_planes.push(vogelleiche_shape.HalfSpace.new(normal.extend(d)))
+            y += 1
+        }
+    }
+
+    let z: u32 = 0
+    while z <= dims.z {
+        let view_z = z_slice_to_view_z(calc.near, calc.far, dims.z, z, calc.is_orthographic)
+        let normal = vogelleiche_math.Vec3.neg_z()
+        let d = view_z * normal.z
+        z_planes.push(vogelleiche_shape.HalfSpace.new(normal.extend(d)))
+        z += 1
+    }
+
+    // Lazily cached cluster bounding spheres for spot light cone culling.
+    let cluster_spheres: Vec<Option<vogelleiche_camera.Sphere>> = []
+    let s_idx: u64 = 0
+    while s_idx < cluster_count {
+        cluster_spheres.push(.None)
+        s_idx += 1
+    }
+
+    let total_assigned: u64 = 0
+    let farthest_z: f32 = 0.0
+    let screen_f = screen_size.as_vec2()
+    let tile_f = calc.tile_size.as_vec2()
+
+    let li: u64 = 0
+    while li < lights.len() {
+        let cur_idx = li
+        li += 1
+
+        if !view_layers.intersects(lights[cur_idx].render_layers) {
+            continue
+        }
+        let light_range = lights[cur_idx].range
+        let light_entity = lights[cur_idx].entity
+        let light_kind = lights[cur_idx].kind
+        if light_range <= 0.0 {
+            continue
+        }
+
+        let world_sphere = lights[cur_idx].sphere()
+        if !frustum.intersects_sphere(world_sphere, true) {
+            continue
+        }
+
+        let (aabb_min, aabb_max) = cluster_space_sphere_aabb(
+            view_from_world,
+            view_from_world_scale,
+            clip_from_view,
+            world_sphere,
+        )
+        let c_a = ndc_position_to_cluster(
+            dims,
+            calc.cluster_factors,
+            calc.is_orthographic,
+            aabb_min,
+            aabb_min.z,
+        )
+        let c_b = ndc_position_to_cluster(
+            dims,
+            calc.cluster_factors,
+            calc.is_orthographic,
+            aabb_max,
+            aabb_max.z,
+        )
+        let min_cx = if c_a.x < c_b.x { c_a.x } else { c_b.x }
+        let min_cy = if c_a.y < c_b.y { c_a.y } else { c_b.y }
+        let min_cz = if c_a.z < c_b.z { c_a.z } else { c_b.z }
+        let max_cx = if c_a.x > c_b.x { c_a.x } else { c_b.x }
+        let max_cy = if c_a.y > c_b.y { c_a.y } else { c_b.y }
+        let max_cz = if c_a.z > c_b.z { c_a.z } else { c_b.z }
+
+        let view_center4 = view_from_world.mul_vec4(world_sphere.center.extend(1.0))
+        let view_center = vogelleiche_math.Vec3.new(view_center4.x, view_center4.y, view_center4.z)
+        let view_sphere = vogelleiche_camera.Sphere.new(
+            view_center,
+            world_sphere.radius * view_from_world_scale_max,
+        )
+
+        let this_far_z = -view_center.z + light_range * view_from_world_scale.z
+        farthest_z = vogelleiche_math.max_f32(farthest_z, this_far_z)
+
+        let center_clip = clip_from_view.mul_vec4(view_center.extend(1.0))
+        let center_ndc = vogelleiche_math.Vec3.new(
+            center_clip.x / center_clip.w,
+            center_clip.y / center_clip.w,
+            center_clip.z / center_clip.w,
+        )
+        let center_coords = ndc_position_to_cluster(
+            dims,
+            calc.cluster_factors,
+            calc.is_orthographic,
+            center_ndc,
+            view_center.z,
+        )
+
+        let z_center: Option<u32> = if center_ndc.z <= 1.0 {
+            .Some(center_coords.z)
+        } else {
+            .None
+        }
+        let y_center: Option<u32> = if center_ndc.y > 1.0 {
+            .None
+        } else if center_ndc.y < -1.0 {
+            .Some(dims.y + 1)
+        } else {
+            .Some(center_coords.y)
+        }
+
+        let cz: u32 = min_cz
+        while cz <= max_cz {
+            let z_obj = view_sphere
+            let skip_z = false
+            match z_center {
+                .Some(zc) if cz == zc => {}
+                .Some(zc) if cz < zc => {
+                    match project_to_plane_z(z_obj, z_planes[(cz + 1).to_u64()]) {
+                        .Some(proj) => z_obj = proj
+                        .None => skip_z = true
+                    }
+                }
+                _ => {
+                    match project_to_plane_z(z_obj, z_planes[cz.to_u64()]) {
+                        .Some(proj) => z_obj = proj
+                        .None => skip_z = true
+                    }
+                }
+            }
+            if skip_z {
+                cz += 1
+                continue
+            }
+
+            let cy: u32 = min_cy
+            while cy <= max_cy {
+                let y_obj = z_obj
+                let skip_y = false
+                match y_center {
+                    .Some(yc) if cy == yc => {}
+                    .Some(yc) if cy < yc => {
+                        match project_to_plane_y(
+                            y_obj,
+                            y_planes[(cy + 1).to_u64()],
+                            calc.is_orthographic,
+                        ) {
+                            .Some(proj) => y_obj = proj
+                            .None => skip_y = true
+                        }
+                    }
+                    _ => {
+                        match project_to_plane_y(
+                            y_obj,
+                            y_planes[cy.to_u64()],
+                            calc.is_orthographic,
+                        ) {
+                            .Some(proj) => y_obj = proj
+                            .None => skip_y = true
+                        }
+                    }
+                }
+                if skip_y {
+                    cy += 1
+                    continue
+                }
+
+                // Tighten X bounds using view-space X frustum planes.
+                let cur_min_x = min_cx
+                while cur_min_x < max_cx {
+                    let dist = -get_distance_x(
+                        x_planes[(cur_min_x + 1).to_u64()],
+                        y_obj.center,
+                        calc.is_orthographic,
+                    )
+                    if dist + y_obj.radius > 0.0 {
+                        break
+                    }
+                    cur_min_x += 1
+                }
+
+                let cur_max_x = max_cx
+                while cur_max_x > cur_min_x {
+                    let dist = get_distance_x(
+                        x_planes[cur_max_x.to_u64()],
+                        y_obj.center,
+                        calc.is_orthographic,
+                    )
+                    if dist + y_obj.radius > 0.0 {
+                        break
+                    }
+                    cur_max_x -= 1
+                }
+
+                match light_kind {
+                    .Point => {
+                        let cx: u32 = cur_min_x
+                        while cx <= cur_max_x {
+                            let flat = cluster_flat_index(dims, vogelleiche_math.UVec3.new(cx, cy, cz))
+                            cells[flat].point_lights.push(light_entity)
+                            total_assigned += 1
+                            cx += 1
+                        }
+                    }
+                    .Spot { forward, outer_angle } => {
+                        let (angle_sin, angle_cos) = vogelleiche_math.sin_cos(outer_angle)
+                        let back_world = forward.neg()
+                        let dir4 = view_from_world.mul_vec4(back_world.extend(0.0))
+                        let view_light_dir = vogelleiche_math.Vec3.new(dir4.x, dir4.y, dir4.z)
+                            .normalize_or_zero()
+                        let scaled_range = light_range * view_from_world_scale_max
+
+                        let cx: u32 = cur_min_x
+                        while cx <= cur_max_x {
+                            let ijk = vogelleiche_math.UVec3.new(cx, cy, cz)
+                            let flat = cluster_flat_index(dims, ijk)
+                            let cell_sphere = match cluster_spheres[flat] {
+                                .Some(s) => s
+                                .None => {
+                                    let aabb = compute_aabb_for_cluster(
+                                        calc.near,
+                                        calc.far,
+                                        tile_f,
+                                        screen_f,
+                                        view_from_clip,
+                                        calc.is_orthographic,
+                                        dims,
+                                        ijk,
+                                    )
+                                    let s = vogelleiche_camera.Sphere.new(
+                                        aabb.center,
+                                        aabb.half_extents.length(),
+                                    )
+                                    cluster_spheres[flat] = .Some(s)
+                                    s
+                                }
+                            }
+
+                            // Wronski cone-vs-sphere test
+                            let spot_offset = view_sphere.center.sub(cell_sphere.center)
+                            let dist_sq = spot_offset.length_squared()
+                            let v1_len = spot_offset.dot(view_light_dir)
+                            let perp_sq = vogelleiche_math.max_f32(dist_sq - v1_len * v1_len, 0.0)
+                            let dist_closest = angle_cos * vogelleiche_math.sqrt(perp_sq)
+                                - v1_len * angle_sin
+
+                            let angle_cull = dist_closest > cell_sphere.radius
+                            let front_cull = v1_len > cell_sphere.radius + scaled_range
+                            let back_cull = v1_len < -cell_sphere.radius
+
+                            if !angle_cull && !front_cull && !back_cull {
+                                cells[flat].spot_lights.push(light_entity)
+                                total_assigned += 1
+                            }
+                            cx += 1
+                        }
+                    }
+                }
+
+                cy += 1
+            }
+
+            cz += 1
+        }
+    }
+
+    ClusteredLightsGrid {
+        dimensions: calc
+        cells
+        total_assigned_indices: total_assigned
+        farthest_z
+    }
+}
+
+/// Clustered decal projecting textures onto surfaces inside a unit cube (`-Z` projection).
+@derive(Eq)
+pub struct ClusteredDecal {
+    /// Base color texture handle.
+    pub base_color_texture: Option<vogelleiche_asset.handle.Handle>
+    /// Normal map texture handle.
+    pub normal_map_texture: Option<vogelleiche_asset.handle.Handle>
+    /// Metallic-roughness texture handle.
+    pub metallic_roughness_texture: Option<vogelleiche_asset.handle.Handle>
+    /// Emissive texture handle.
+    pub emissive_texture: Option<vogelleiche_asset.handle.Handle>
+    /// Application-specific tag passed through to shaders.
+    pub tag: u32
+}
+
+/// Returns the default `ClusteredDecal`.
+pub fn ClusteredDecal.default() -> ClusteredDecal {
+    ClusteredDecal {
+        base_color_texture: .None
+        normal_map_texture: .None
+        metallic_roughness_texture: .None
+        emissive_texture: .None
+        tag: 0
+    }
+}
+
+impl Default for ClusteredDecal {
+    fn default() -> ClusteredDecal {
+        ClusteredDecal.default()
+    }
+}
