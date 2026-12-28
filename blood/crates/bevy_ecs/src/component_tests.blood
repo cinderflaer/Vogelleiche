@@ -1,0 +1,61 @@
+namespace bevy_ecs.component
+
+test "components registration idempotency and lookup" {
+    let comps = Components.new()
+    assert(comps.is_empty())
+
+    let pos_desc = ComponentDescriptor.new("game.Position", .Table, 8, 4)
+    let pos_tid = pos_desc.type_id
+    let pos_id = comps.register_component(move pos_desc)
+
+    // Re-registering the same TypeId returns the exact same ComponentId.
+    let pos_id_2 = comps.register_component(ComponentDescriptor.new("game.Position", .Table, 8, 4))
+    assert(pos_id == pos_id_2)
+    assert(comps.len() == 1)
+    assert(comps.component_id(pos_tid) == .Some(pos_id))
+
+    // Resource registration uses separate resource index.
+    let res_desc = ComponentDescriptor.new_resource("game.Time", 16, 8).with_mutable(false)
+    let res_tid = res_desc.type_id
+    let res_id = comps.register_resource(move res_desc)
+    assert(comps.resource_id(res_tid) == .Some(res_id))
+    assert(comps.len() == 2)
+
+    if comps.get_info(res_id) is .Some(info) {
+        assert(info.item_size() == 16)
+        assert(info.item_align() == 8)
+        assert(!info.is_mutable())
+    } else {
+        assert(false)
+    }
+}
+
+test "required components transitive propagation and cycle detection" {
+    let comps = Components.new()
+    let a = comps.register_component(ComponentDescriptor.new("A", .Table, 4, 4))
+    let b = comps.register_component(ComponentDescriptor.new("B", .Table, 4, 4))
+    let c = comps.register_component(ComponentDescriptor.new("C", .Table, 4, 4))
+
+    // B requires C; A requires B -> A transitively requires both B and C.
+    try {
+        comps.register_required_component(b, c, [1, 0, 0, 0])?
+        comps.register_required_component(a, b, [2, 0, 0, 0])?
+    } catch { _ => assert(false) }
+
+    let a_reqs = comps.get_required_components(a)
+    assert(a_reqs.len() == 2)
+
+    // Cycle detection: C requiring A must fail with RequiredCycle.
+    let cycle_err: Option<ComponentError> = .None
+    try {
+        comps.register_required_component(c, a, [3, 0, 0, 0])?
+    } catch { e => cycle_err = .Some(e) }
+    assert(cycle_err == .Some(.RequiredCycle))
+
+    // Size mismatch rejected.
+    let size_err: Option<ComponentError> = .None
+    try {
+        comps.register_required_component(c, b, [1, 2])?
+    } catch { e => size_err = .Some(e) }
+    assert(size_err == .Some(.DefaultSizeMismatch))
+}

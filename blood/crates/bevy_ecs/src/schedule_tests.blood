@@ -1,0 +1,133 @@
+namespace bevy_ecs.schedule
+
+priv fn read_counter(w: bevy_ecs.world.World) -> u32 {
+    let tid = bevy_platform.collections.TypeId.of_name("Counter")
+    let cid = match w.components.resource_id(tid) {
+        .Some(id) => id
+        .None => return 0
+    }
+    match w.get_resource(cid) {
+        .Some(bytes) => std.bytes.load_u32_le(bytes.view_of(), 0)
+        .None => 0
+    }
+}
+
+priv fn write_counter(mut w: bevy_ecs.world.World, val: u32) {
+    let tid = bevy_platform.collections.TypeId.of_name("Counter")
+    let cid = match w.components.resource_id(tid) {
+        .Some(id) => id
+        .None => return
+    }
+    let buf = std.bytes.Bytes.with_capacity(4)
+    buf.push_u32_le(val)
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    let res = try w.insert_resource(cid, raw.view_of())
+    assert(res.is_ok())
+}
+
+priv fn sys_set_10(mut w: bevy_ecs.world.World) {
+    write_counter(mut w, 10)
+}
+
+priv fn sys_mul_3(mut w: bevy_ecs.world.World) {
+    let cur = read_counter(w)
+    write_counter(mut w, cur * 3)
+}
+
+priv fn sys_add_5(mut w: bevy_ecs.world.World) {
+    let cur = read_counter(w)
+    write_counter(mut w, cur + 5)
+}
+
+priv fn cond_never(w: bevy_ecs.world.World) -> bool {
+    let _ = w
+    false
+}
+
+priv fn sys_noop(mut w: bevy_ecs.world.World) {
+    let _ = w
+}
+
+test "schedule topological sort execution and run_if on world" {
+    let w = bevy_ecs.world.World.new()
+    let _ = w.register_resource(bevy_ecs.component.ComponentDescriptor.new_resource("Counter", 4, 4))
+    write_counter(mut w, 0)
+
+    let sched = Schedule.new(ScheduleLabel.new("Update"))
+    // Register in reverse dependency order to prove topological sort reorders them!
+    let _ = sched.add_system("add_5", sys_add_5)
+    let _ = sched.add_system("mul_3", sys_mul_3)
+    let _ = sched.add_system("set_10", sys_set_10)
+    let _ = sched.add_system("skipped", sys_set_10)
+
+    sched.configure_before("set_10", "mul_3")
+    sched.configure_after("add_5", "mul_3")
+    sched.set_run_condition("skipped", cond_never)
+
+    let order = try { sched.build()? } catch { _ => return assert(false) }
+    assert(order.len() == 4)
+    assert(order[0] == "set_10")
+    assert(order[1] == "mul_3")
+    assert(order[2] == "add_5")
+
+    let tick_before = w.change_tick().get()
+    try { sched.run(mut w)? } catch { _ => return assert(false) }
+    // (10 * 3) + 5 = 35, and `skipped` did not reset it to 10!
+    assert(read_counter(w) == 35)
+    assert(w.change_tick().get() == tick_before + 1)
+}
+
+test "schedule system sets ordering" {
+    let sched = Schedule.new(ScheduleLabel.new("FixedUpdate"))
+    let _ = sched.add_system("render", sys_noop)
+    let _ = sched.add_system("physics", sys_noop)
+    let _ = sched.add_system("input", sys_noop)
+
+    sched.add_system_to_set("input", SystemSet.new("Input"))
+    sched.add_system_to_set("physics", SystemSet.new("Physics"))
+    sched.add_system_to_set("render", SystemSet.new("Render"))
+
+    sched.configure_set_before(SystemSet.new("Input"), SystemSet.new("Physics"))
+    sched.configure_set_before(SystemSet.new("Physics"), SystemSet.new("Render"))
+
+    let order = try { sched.build()? } catch { _ => return assert(false) }
+    assert(order.len() == 3)
+    assert(order[0] == "input")
+    assert(order[1] == "physics")
+    assert(order[2] == "render")
+}
+
+test "schedule rejects dependency cycles and duplicate names" {
+    let cyclic = Schedule.new(ScheduleLabel.new("Cyclic"))
+    let _ = cyclic.add_system("a", sys_noop)
+    let _ = cyclic.add_system("b", sys_noop)
+    cyclic.configure_before("a", "b")
+    cyclic.configure_before("b", "a")
+
+    let got_cycle = false
+    try {
+        let _ = cyclic.build()?
+    } catch {
+        ScheduleBuildError.CycleDetected(names) => {
+            assert(names.len() == 2)
+            got_cycle = true
+        }
+        _ => assert(false)
+    }
+    assert(got_cycle)
+
+    let dup = Schedule.new(ScheduleLabel.new("Dup"))
+    let _ = dup.add_system("same", sys_noop)
+    let _ = dup.add_system("same", sys_noop)
+    let got_dup = false
+    try {
+        let _ = dup.build()?
+    } catch {
+        ScheduleBuildError.DuplicateSystem(name) => {
+            assert(name == "same")
+            got_dup = true
+        }
+        _ => assert(false)
+    }
+    assert(got_dup)
+}
