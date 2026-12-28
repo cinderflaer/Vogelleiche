@@ -1,0 +1,595 @@
+namespace vogelleiche_text
+
+/// Cursor position within a UTF-8 text buffer.
+@derive(Copy, Eq, Hash)
+pub struct TextCursor {
+    /// UTF-8 byte offset (always on a valid scalar boundary).
+    pub byte_index: u64
+    /// Visual caret affinity (`true` = trailing edge of previous glyph, `false` = leading edge of next glyph).
+    pub affinity_trailing: bool
+}
+
+/// Creates a `TextCursor` at `byte_index` with leading affinity.
+pub fn TextCursor.new(byte_index: u64) -> TextCursor {
+    TextCursor {
+        byte_index
+        affinity_trailing: false
+    }
+}
+
+/// Returns the default `TextCursor` at byte offset `0`.
+pub fn TextCursor.default() -> TextCursor {
+    TextCursor.new(0)
+}
+
+/// Text selection range defined by an anchor and a movable focus (caret) byte offset.
+@derive(Copy, Eq, Hash)
+pub struct TextSelection {
+    pub anchor: u64
+    pub focus: u64
+}
+
+/// Creates a collapsed (empty) selection at `byte_index`.
+pub fn TextSelection.collapsed(byte_index: u64) -> TextSelection {
+    TextSelection {
+        anchor: byte_index
+        focus: byte_index
+    }
+}
+
+/// Creates a selection spanning from `anchor` to `focus`.
+pub fn TextSelection.new(anchor: u64, focus: u64) -> TextSelection {
+    TextSelection { anchor, focus }
+}
+
+/// Returns `true` when `anchor == focus` (no characters selected).
+pub fn TextSelection.is_collapsed(sel: TextSelection) -> bool {
+    sel.anchor == sel.focus
+}
+
+/// Returns the smaller byte offset of the selection.
+pub fn TextSelection.start(sel: TextSelection) -> u64 {
+    if sel.anchor < sel.focus { sel.anchor } else { sel.focus }
+}
+
+/// Returns the larger byte offset of the selection.
+pub fn TextSelection.end(sel: TextSelection) -> u64 {
+    if sel.anchor > sel.focus { sel.anchor } else { sel.focus }
+}
+
+/// Returns the selected byte length.
+pub fn TextSelection.byte_len(sel: TextSelection) -> u64 {
+    sel.end() - sel.start()
+}
+
+/// Returns `true` if `byte_index` lies within `[start, end)`.
+pub fn TextSelection.contains(sel: TextSelection, byte_index: u64) -> bool {
+    byte_index >= sel.start() && byte_index < sel.end()
+}
+
+/// Password / sensitive-input text masking configuration.
+@derive(Copy, Eq, Hash)
+pub struct TextMasking {
+    pub enabled: bool
+    /// Unicode scalar value used to replace masked characters (default `0x2022` `'•'`).
+    pub mask_char: u32
+    /// Number of leading Unicode scalar values left unmasked.
+    pub unmasked_prefix: u64
+    /// Number of trailing Unicode scalar values left unmasked.
+    pub unmasked_suffix: u64
+}
+
+/// Returns a disabled `TextMasking` configuration.
+pub fn TextMasking.disabled() -> TextMasking {
+    TextMasking {
+        enabled: false
+        mask_char: 0x2022
+        unmasked_prefix: 0
+        unmasked_suffix: 0
+    }
+}
+
+/// Returns the default `TextMasking` (disabled).
+pub fn TextMasking.default() -> TextMasking {
+    TextMasking.disabled()
+}
+
+/// Returns an enabled password masking configuration using `'•'` (`U+2022`).
+pub fn TextMasking.password() -> TextMasking {
+    TextMasking {
+        enabled: true
+        mask_char: 0x2022
+        unmasked_prefix: 0
+        unmasked_suffix: 0
+    }
+}
+
+/// Returns an enabled masking configuration using a custom Unicode scalar `mask_char`.
+pub fn TextMasking.with_char(mask_char: u32) -> TextMasking {
+    TextMasking {
+        enabled: true
+        mask_char
+        unmasked_prefix: 0
+        unmasked_suffix: 0
+    }
+}
+
+/// Returns a copy with `unmasked_prefix` and `unmasked_suffix` character counts set.
+pub fn TextMasking.with_unmasked_edges(
+    m: TextMasking,
+    unmasked_prefix: u64,
+    unmasked_suffix: u64,
+) -> TextMasking {
+    TextMasking {
+        unmasked_prefix
+        unmasked_suffix
+        ..m
+    }
+}
+
+/// Applies masking to `input` at Unicode scalar granularity, preserving `\n` newlines.
+pub fn TextMasking.apply(m: TextMasking, input: str) -> str {
+    if !m.enabled {
+        return input.clone()
+    }
+    // Count total Unicode scalars first so unmasked_suffix works accurately.
+    let total_chars: u64 = 0
+    let pos: u64 = 0
+    let slen = input.len()
+    while pos < slen {
+        let dec = std.text.decode_char(input, pos)
+        total_chars += 1
+        pos += dec.len
+    }
+
+    let out = ""
+    let idx: u64 = 0
+    pos = 0
+    while pos < slen {
+        let dec = std.text.decode_char(input, pos)
+        let cp: u32 = dec.c
+        let keep_prefix = idx < m.unmasked_prefix
+        let keep_suffix = m.unmasked_suffix > 0 && idx + m.unmasked_suffix >= total_chars
+        if cp == 0x0A || keep_prefix || keep_suffix {
+            std.text.push_scalar(mut out, cp)
+        } else {
+            std.text.push_scalar(mut out, m.mask_char)
+        }
+        idx += 1
+        pos += dec.len
+    }
+    move out
+}
+
+/// Viewport scroll state for an editable or scrollable text box.
+@derive(Copy, Eq)
+pub struct TextScroll {
+    pub offset: vogelleiche_math.Vec2
+    pub viewport_size: vogelleiche_math.Vec2
+    pub content_size: vogelleiche_math.Vec2
+}
+
+/// Creates a `TextScroll` with the given `viewport_size` and `content_size` at offset `(0, 0)`.
+pub fn TextScroll.new(
+    viewport_size: vogelleiche_math.Vec2,
+    content_size: vogelleiche_math.Vec2,
+) -> TextScroll {
+    TextScroll {
+        offset: vogelleiche_math.Vec2.zero()
+        viewport_size
+        content_size
+    }
+}
+
+/// Returns a zero-sized `TextScroll`.
+pub fn TextScroll.default() -> TextScroll {
+    TextScroll.new(vogelleiche_math.Vec2.zero(), vogelleiche_math.Vec2.zero())
+}
+
+/// Returns the maximum valid scroll offset `(max(0, content - viewport))`.
+pub fn TextScroll.max_offset(s: TextScroll) -> vogelleiche_math.Vec2 {
+    vogelleiche_math.Vec2.new(
+        std.f32.max(0.0, s.content_size.x - s.viewport_size.x)
+        std.f32.max(0.0, s.content_size.y - s.viewport_size.y)
+    )
+}
+
+/// Clamps `offset` into `[0, max_offset]`.
+pub fn TextScroll.clamp(mut s: TextScroll) {
+    let max_off = s.max_offset()
+    s.offset = vogelleiche_math.Vec2.new(
+        std.f32.clamp(s.offset.x, 0.0, max_off.x)
+        std.f32.clamp(s.offset.y, 0.0, max_off.y)
+    )
+}
+
+/// Scrolls by `delta` and clamps to valid bounds.
+pub fn TextScroll.scroll_by(mut s: TextScroll, delta: vogelleiche_math.Vec2) {
+    s.offset = s.offset.add(delta)
+    s.clamp()
+}
+
+/// Scrolls directly to `target` and clamps to valid bounds.
+pub fn TextScroll.scroll_to(mut s: TextScroll, target: vogelleiche_math.Vec2) {
+    s.offset = target
+    s.clamp()
+}
+
+/// Adjusts `offset` by the minimal amount needed to bring `target_rect` inside the viewport.
+pub fn TextScroll.ensure_rect_visible(mut s: TextScroll, target_rect: vogelleiche_math.Rect) {
+    if target_rect.min.x < s.offset.x {
+        s.offset.x = target_rect.min.x
+    } else if target_rect.max.x > s.offset.x + s.viewport_size.x {
+        s.offset.x = target_rect.max.x - s.viewport_size.x
+    }
+    if target_rect.min.y < s.offset.y {
+        s.offset.y = target_rect.min.y
+    } else if target_rect.max.y > s.offset.y + s.viewport_size.y {
+        s.offset.y = target_rect.max.y - s.viewport_size.y
+    }
+    s.clamp()
+}
+
+priv fn prev_char_boundary(s: str, byte_index: u64) -> u64 {
+    if byte_index == 0 {
+        return 0
+    }
+    let idx = if byte_index > s.len() { s.len() } else { byte_index }
+    idx -= 1
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1
+    }
+    idx
+}
+
+priv fn next_char_boundary(s: str, byte_index: u64) -> u64 {
+    let slen = s.len()
+    if byte_index >= slen {
+        return slen
+    }
+    let start = s.floor_char_boundary(byte_index)
+    let dec = std.text.decode_char(s, start)
+    start + dec.len
+}
+
+priv fn is_word_char(cp: u32) -> bool {
+    (cp >= 0x30 && cp <= 0x39)
+        || (cp >= 0x41 && cp <= 0x5A)
+        || (cp >= 0x61 && cp <= 0x7A)
+        || cp == 0x5F
+        || cp >= 0x80
+}
+
+priv fn prev_word_boundary(s: str, byte_index: u64) -> u64 {
+    let idx = s.floor_char_boundary(if byte_index > s.len() { s.len() } else { byte_index })
+    // Skip non-word characters moving left.
+    while idx > 0 {
+        let p = prev_char_boundary(s, idx)
+        let dec = std.text.decode_char(s, p)
+        if is_word_char(dec.c) {
+            break
+        }
+        idx = p
+    }
+    // Skip word characters moving left.
+    while idx > 0 {
+        let p = prev_char_boundary(s, idx)
+        let dec = std.text.decode_char(s, p)
+        if !is_word_char(dec.c) {
+            break
+        }
+        idx = p
+    }
+    idx
+}
+
+priv fn next_word_boundary(s: str, byte_index: u64) -> u64 {
+    let slen = s.len()
+    let idx = s.floor_char_boundary(if byte_index > slen { slen } else { byte_index })
+    // Skip word characters moving right.
+    while idx < slen {
+        let dec = std.text.decode_char(s, idx)
+        if !is_word_char(dec.c) {
+            break
+        }
+        idx += dec.len
+    }
+    // Skip non-word characters moving right.
+    while idx < slen {
+        let dec = std.text.decode_char(s, idx)
+        if is_word_char(dec.c) {
+            break
+        }
+        idx += dec.len
+    }
+    idx
+}
+
+priv fn line_start_boundary(s: str, byte_index: u64) -> u64 {
+    let idx = s.floor_char_boundary(if byte_index > s.len() { s.len() } else { byte_index })
+    while idx > 0 {
+        let p = prev_char_boundary(s, idx)
+        if s.byte(p) == 0x0A {
+            return idx
+        }
+        idx = p
+    }
+    0
+}
+
+priv fn line_end_boundary(s: str, byte_index: u64) -> u64 {
+    let slen = s.len()
+    let idx = s.floor_char_boundary(if byte_index > slen { slen } else { byte_index })
+    while idx < slen {
+        if s.byte(idx) == 0x0A {
+            return idx
+        }
+        idx = next_char_boundary(s, idx)
+    }
+    slen
+}
+
+priv fn count_scalars(s: str) -> u64 {
+    let count: u64 = 0
+    let pos: u64 = 0
+    let slen = s.len()
+    while pos < slen {
+        let dec = std.text.decode_char(s, pos)
+        count += 1
+        pos += dec.len
+    }
+    count
+}
+
+priv fn take_first_n_scalars(s: str, max_count: u64) -> str {
+    let out = ""
+    let taken: u64 = 0
+    let pos: u64 = 0
+    let slen = s.len()
+    while pos < slen && taken < max_count {
+        let dec = std.text.decode_char(s, pos)
+        std.text.push_scalar(mut out, dec.c)
+        taken += 1
+        pos += dec.len
+    }
+    move out
+}
+
+/// UTF-8 char-boundary-safe editable text buffer with cursor, selection, masking, and scroll state.
+@derive(Eq)
+pub struct TextEditBuffer {
+    pub text: str
+    pub selection: TextSelection
+    pub masking: TextMasking
+    pub scroll: TextScroll
+    pub max_chars: Option<u64>
+}
+
+/// Creates an empty `TextEditBuffer`.
+pub fn TextEditBuffer.new() -> TextEditBuffer {
+    TextEditBuffer {
+        text: ""
+        selection: TextSelection.collapsed(0)
+        masking: TextMasking.disabled()
+        scroll: TextScroll.default()
+        max_chars: .None
+    }
+}
+
+/// Creates a `TextEditBuffer` initialized with `initial` and the cursor at the end.
+pub fn TextEditBuffer.from_str(initial: str) -> TextEditBuffer {
+    let end_pos = initial.len()
+    TextEditBuffer {
+        text: initial.clone()
+        selection: TextSelection.collapsed(end_pos)
+        masking: TextMasking.disabled()
+        scroll: TextScroll.default()
+        max_chars: .None
+    }
+}
+
+/// Returns `buf` with `masking` configured.
+pub fn TextEditBuffer.with_masking(move buf: TextEditBuffer, masking: TextMasking) -> TextEditBuffer {
+    TextEditBuffer { masking, ..buf }
+}
+
+/// Returns `buf` with a maximum Unicode scalar count limit.
+pub fn TextEditBuffer.with_max_chars(move buf: TextEditBuffer, max_chars: u64) -> TextEditBuffer {
+    TextEditBuffer { max_chars: .Some(max_chars), ..buf }
+}
+
+/// Returns the display string after applying `masking`.
+pub fn TextEditBuffer.display_text(buf: TextEditBuffer) -> str {
+    buf.masking.apply(buf.text)
+}
+
+/// Returns the current caret as a `TextCursor`.
+pub fn TextEditBuffer.cursor(buf: TextEditBuffer) -> TextCursor {
+    TextCursor.new(buf.selection.focus)
+}
+
+/// Returns `true` if the buffer text is empty.
+pub fn TextEditBuffer.is_empty(buf: TextEditBuffer) -> bool {
+    buf.text.is_empty()
+}
+
+/// Returns the UTF-8 byte length of the text.
+pub fn TextEditBuffer.byte_len(buf: TextEditBuffer) -> u64 {
+    buf.text.len()
+}
+
+/// Returns the number of Unicode scalar values in the text.
+pub fn TextEditBuffer.char_len(buf: TextEditBuffer) -> u64 {
+    count_scalars(buf.text)
+}
+
+/// Returns the currently selected substring (empty if selection is collapsed).
+pub fn TextEditBuffer.selected_text(buf: TextEditBuffer) -> str {
+    if buf.selection.is_collapsed() {
+        return ""
+    }
+    let a = buf.selection.start()
+    let b = buf.selection.end()
+    buf.text[a..b].clone()
+}
+
+/// Copies and returns the currently selected substring without modifying the buffer.
+pub fn TextEditBuffer.copy_selection(buf: TextEditBuffer) -> str {
+    buf.selected_text()
+}
+
+/// Replaces the current selection (or inserts at cursor if collapsed) with `replacement`, respecting `max_chars`.
+pub fn TextEditBuffer.replace_selection(mut buf: TextEditBuffer, replacement: str) {
+    let start = buf.selection.start()
+    let end = buf.selection.end()
+    let prefix = buf.text[0..start].clone()
+    let suffix = buf.text[end..buf.text.len()].clone()
+
+    let to_insert = match buf.max_chars {
+        .Some(limit) => {
+            let kept = count_scalars(prefix) + count_scalars(suffix)
+            if kept >= limit {
+                ""
+            } else {
+                take_first_n_scalars(replacement, limit - kept)
+            }
+        }
+        .None => replacement.clone()
+    }
+
+    let new_cursor = prefix.len() + to_insert.len()
+    let rebuilt = prefix
+    rebuilt.push(to_insert)
+    rebuilt.push(suffix)
+    buf.text = move rebuilt
+    buf.selection = TextSelection.collapsed(new_cursor)
+}
+
+/// Inserts `s` at the cursor, replacing any active selection.
+pub fn TextEditBuffer.insert_str(mut buf: TextEditBuffer, s: str) {
+    buf.replace_selection(s)
+}
+
+/// Inserts a single Unicode scalar `codepoint` at the cursor, replacing any active selection.
+pub fn TextEditBuffer.insert_char(mut buf: TextEditBuffer, codepoint: u32) {
+    let single = std.text.from_scalar(codepoint)
+    buf.replace_selection(single)
+}
+
+/// Cuts and returns the selected text, collapsing the selection to its start.
+pub fn TextEditBuffer.cut_selection(mut buf: TextEditBuffer) -> str {
+    if buf.selection.is_collapsed() {
+        return ""
+    }
+    let cut = buf.selected_text()
+    buf.replace_selection("")
+    move cut
+}
+
+/// Deletes the active selection, or the Unicode scalar immediately before the cursor if collapsed.
+pub fn TextEditBuffer.backspace(mut buf: TextEditBuffer) {
+    if !buf.selection.is_collapsed() {
+        buf.replace_selection("")
+        return
+    }
+    if buf.selection.focus == 0 {
+        return
+    }
+    let prev = prev_char_boundary(buf.text, buf.selection.focus)
+    buf.selection = TextSelection.new(prev, buf.selection.focus)
+    buf.replace_selection("")
+}
+
+/// Deletes the active selection, or the Unicode scalar immediately after the cursor if collapsed.
+pub fn TextEditBuffer.delete_forward(mut buf: TextEditBuffer) {
+    if !buf.selection.is_collapsed() {
+        buf.replace_selection("")
+        return
+    }
+    if buf.selection.focus >= buf.text.len() {
+        return
+    }
+    let next = next_char_boundary(buf.text, buf.selection.focus)
+    buf.selection = TextSelection.new(buf.selection.focus, next)
+    buf.replace_selection("")
+}
+
+priv fn apply_cursor_move(mut buf: TextEditBuffer, target: u64, extend_selection: bool) {
+    if extend_selection {
+        buf.selection = TextSelection.new(buf.selection.anchor, target)
+    } else {
+        buf.selection = TextSelection.collapsed(target)
+    }
+}
+
+/// Moves the cursor to `byte_index`, clamping to text length and flooring to a valid UTF-8 boundary.
+pub fn TextEditBuffer.set_cursor(mut buf: TextEditBuffer, byte_index: u64) {
+    let clamped = if byte_index > buf.text.len() { buf.text.len() } else { byte_index }
+    let aligned = buf.text.floor_char_boundary(clamped)
+    buf.selection = TextSelection.collapsed(aligned)
+}
+
+/// Moves the cursor one Unicode scalar left (or collapses to selection start when not extending).
+pub fn TextEditBuffer.move_left(mut buf: TextEditBuffer, extend_selection: bool) {
+    if !extend_selection && !buf.selection.is_collapsed() {
+        buf.selection = TextSelection.collapsed(buf.selection.start())
+        return
+    }
+    let target = prev_char_boundary(buf.text, buf.selection.focus)
+    apply_cursor_move(mut buf, target, extend_selection)
+}
+
+/// Moves the cursor one Unicode scalar right (or collapses to selection end when not extending).
+pub fn TextEditBuffer.move_right(mut buf: TextEditBuffer, extend_selection: bool) {
+    if !extend_selection && !buf.selection.is_collapsed() {
+        buf.selection = TextSelection.collapsed(buf.selection.end())
+        return
+    }
+    let target = next_char_boundary(buf.text, buf.selection.focus)
+    apply_cursor_move(mut buf, target, extend_selection)
+}
+
+/// Moves the cursor to the previous word boundary.
+pub fn TextEditBuffer.move_word_left(mut buf: TextEditBuffer, extend_selection: bool) {
+    let target = prev_word_boundary(buf.text, buf.selection.focus)
+    apply_cursor_move(mut buf, target, extend_selection)
+}
+
+/// Moves the cursor to the next word boundary.
+pub fn TextEditBuffer.move_word_right(mut buf: TextEditBuffer, extend_selection: bool) {
+    let target = next_word_boundary(buf.text, buf.selection.focus)
+    apply_cursor_move(mut buf, target, extend_selection)
+}
+
+/// Moves the cursor to the start of the current line.
+pub fn TextEditBuffer.move_home(mut buf: TextEditBuffer, extend_selection: bool) {
+    let target = line_start_boundary(buf.text, buf.selection.focus)
+    apply_cursor_move(mut buf, target, extend_selection)
+}
+
+/// Moves the cursor to the end of the current line.
+pub fn TextEditBuffer.move_end(mut buf: TextEditBuffer, extend_selection: bool) {
+    let target = line_end_boundary(buf.text, buf.selection.focus)
+    apply_cursor_move(mut buf, target, extend_selection)
+}
+
+/// Moves the cursor to byte offset `0`.
+pub fn TextEditBuffer.move_to_start(mut buf: TextEditBuffer, extend_selection: bool) {
+    apply_cursor_move(mut buf, 0, extend_selection)
+}
+
+/// Moves the cursor to the end of the buffer.
+pub fn TextEditBuffer.move_to_end(mut buf: TextEditBuffer, extend_selection: bool) {
+    let end = buf.text.len()
+    apply_cursor_move(mut buf, end, extend_selection)
+}
+
+/// Selects the entire buffer text.
+pub fn TextEditBuffer.select_all(mut buf: TextEditBuffer) {
+    buf.selection = TextSelection.new(0, buf.text.len())
+}
+
+/// Collapses the selection to the current focus without modifying text.
+pub fn TextEditBuffer.clear_selection(mut buf: TextEditBuffer) {
+    buf.selection = TextSelection.collapsed(buf.selection.focus)
+}

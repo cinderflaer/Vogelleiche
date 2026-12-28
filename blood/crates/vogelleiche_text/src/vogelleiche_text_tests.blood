@@ -1,0 +1,278 @@
+namespace vogelleiche_text
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "font metadata, styles, and text buffer span lookup" {
+    let raw: Vec<u8> = [0x00, 0x01, 0x00, 0x00]
+    let font = Font.new(move raw, "FiraMono", FONT_WEIGHT_BOLD, .Italic).with_alias("mono")
+    assert(!font.is_empty())
+    assert(font.byte_len() == 4)
+    assert(font.family == "FiraMono")
+    assert(font.alias == "mono")
+    assert(font.weight.is_bold())
+    assert(FontWeight.new(0).value == 1)
+    assert(FontWeight.new(1500).value == 1000)
+    assert(!FONT_WEIGHT_NORMAL.is_bold())
+
+    let tf = TextFont.from_font_size(20.0)
+        .with_weight(FONT_WEIGHT_SEMIBOLD)
+        .with_style(.Oblique)
+        .with_line_height(.RelativeToFont(1.5))
+        .with_font_smoothing(.None)
+    assert(approx_eq(tf.resolved_line_height(), 30.0, 0.001))
+    assert(approx_eq(LineHeight.Px(18.0).eval(20.0), 18.0, 0.001))
+
+    let ul = Underline.new().with_color(vogelleiche_color.COLOR_WHITE).with_thickness(2.0)
+    let st = Strikethrough.new().with_thickness(1.5)
+    let buf = TextBuffer.new()
+    let s0 = buf.push_span(
+        TextSpan.new("Hello ")
+            .with_font(move tf)
+            .with_color(TEXT_COLOR_WHITE)
+            .with_underline(ul)
+    )
+    let s1 = buf.push_span(
+        TextSpan.new("world!")
+            .with_color(TEXT_COLOR_BLACK)
+            .with_background(TextBackgroundColor.new(vogelleiche_color.COLOR_WHITE))
+            .with_strikethrough(st)
+    )
+    assert(s0 == 0)
+    assert(s1 == 1)
+    assert(buf.span_count() == 2)
+    assert(buf.full_text() == "Hello world!")
+    assert(buf.total_bytes() == 12)
+    assert(buf.span_at_byte_offset(0) == .Some(0))
+    assert(buf.span_at_byte_offset(5) == .Some(0))
+    assert(buf.span_at_byte_offset(6) == .Some(1))
+    assert(buf.span_at_byte_offset(11) == .Some(1))
+    assert(buf.span_at_byte_offset(12) == .None)
+    assert(buf.span_byte_range(1) == .Some(SpanByteRange { start: 6, end: 12 }))
+}
+
+priv fn test_font_atlas_inner() fails { TextError } {
+    let set = FontAtlasSet.with_atlas_size(vogelleiche_math.UVec2.new(32, 32), 1)
+    let font_key = FontAtlasKey.new(1, 16.0, .AntiAliased)
+    let key_a = GlyphCacheKey.new(1, 65, 16.0)
+    let key_b = GlyphCacheKey.new(1, 66, 16.0)
+
+    let info_a1 = set.rasterize_and_cache_glyph(
+        font_key
+        key_a
+        12
+        14
+        vogelleiche_math.Vec2.new(0.0, 2.0)
+    )?
+    assert(set.has_glyph(font_key, key_a))
+    assert(set.glyph_count() == 1)
+    assert(set.atlas_count() == 1)
+
+    // Inserting the same glyph again deduplicates without growing the atlas.
+    let info_a2 = set.rasterize_and_cache_glyph(
+        font_key
+        key_a
+        12
+        14
+        vogelleiche_math.Vec2.new(0.0, 2.0)
+    )?
+    assert(info_a1 == info_a2)
+    assert(set.glyph_count() == 1)
+
+    // Inserting more 12x14 glyphs into a 32x32 atlas overflows cleanly onto a second atlas page.
+    let _ = set.rasterize_and_cache_glyph(font_key, key_b, 12, 14, vogelleiche_math.Vec2.zero())?
+    let key_c = GlyphCacheKey.new(1, 67, 16.0)
+    let key_d = GlyphCacheKey.new(1, 68, 16.0)
+    let key_e = GlyphCacheKey.new(1, 69, 16.0)
+    let _ = set.rasterize_and_cache_glyph(font_key, key_c, 12, 14, vogelleiche_math.Vec2.zero())?
+    let _ = set.rasterize_and_cache_glyph(font_key, key_d, 12, 14, vogelleiche_math.Vec2.zero())?
+    let info_e = set.rasterize_and_cache_glyph(font_key, key_e, 12, 14, vogelleiche_math.Vec2.zero())?
+    assert(set.glyph_count() == 5)
+    assert(set.atlas_count() >= 2)
+    assert(info_e.texture_atlas_index >= 1)
+    assert(set.total_bytes() >= 32 * 32 * 4 * 2)
+}
+
+test "font atlas and atlas set caching, deduplication, and overflow pages" {
+    let res = try test_font_atlas_inner()
+    assert(res.is_ok())
+}
+
+priv fn test_word_wrapping_inner() fails { TextError } {
+    let pipe = TextPipeline.new()
+    let atlases = FontAtlasSet.new()
+    // Standard Latin char advance at 10px is 6.0px, space is 3.0px.
+    // "abcd efgh" -> "abcd" = 24px, " " = 3px, "efgh" = 24px, total = 51px.
+
+    // WordBoundary with width 30px wraps into 2 lines: "abcd" and "efgh".
+    let buf_word = TextBuffer.from_str("abcd efgh", TextFont.from_font_size(10.0))
+        .with_layout(TextLayout.new(.Left, .WordBoundary))
+        .with_bounds(TextBounds.from_width(30.0))
+    let info_word = pipe.layout_text(buf_word, mut atlases, 1.0)?
+    assert(info_word.line_count() == 2)
+    assert(info_word.glyph_count() == 8)
+    assert(info_word.glyphs[0].line_index == 0)
+    assert(info_word.glyphs[3].line_index == 0)
+    assert(info_word.glyphs[4].line_index == 1)
+    assert(info_word.glyphs[7].line_index == 1)
+
+    // AnyCharacter with width 15px wraps "abcdef" (6px each -> 2 chars = 12px per line) into 3 lines.
+    let buf_char = TextBuffer.from_str("abcdef", TextFont.from_font_size(10.0))
+        .with_layout(TextLayout.new(.Left, .AnyCharacter))
+        .with_bounds(TextBounds.from_width(15.0))
+    let info_char = pipe.layout_text(buf_char, mut atlases, 1.0)?
+    assert(info_char.line_count() == 3)
+    assert(info_char.glyphs[0].line_index == 0)
+    assert(info_char.glyphs[2].line_index == 1)
+    assert(info_char.glyphs[4].line_index == 2)
+
+    // NoWrap ignores width bounds and only breaks on explicit '\n'.
+    let buf_nowrap = TextBuffer.from_str("abcd efgh\nxy", TextFont.from_font_size(10.0))
+        .with_layout(TextLayout.new_with_no_wrap())
+        .with_bounds(TextBounds.from_width(20.0))
+    let info_nowrap = pipe.layout_text(buf_nowrap, mut atlases, 1.0)?
+    assert(info_nowrap.line_count() == 2)
+    assert(info_nowrap.glyphs[7].line_index == 0)
+    assert(info_nowrap.glyphs[8].line_index == 1)
+
+    // WordOrCharacter breaks an oversized single word that exceeds bounds width.
+    let buf_woc = TextBuffer.from_str("abcdefgh", TextFont.from_font_size(10.0))
+        .with_layout(TextLayout.new(.Left, .WordOrCharacter))
+        .with_bounds(TextBounds.from_width(24.0))
+    let info_woc = pipe.layout_text(buf_woc, mut atlases, 1.0)?
+    assert(info_woc.line_count() == 2)
+}
+
+test "text pipeline word wrapping modes and explicit newlines" {
+    let res = try test_word_wrapping_inner()
+    assert(res.is_ok())
+}
+
+priv fn test_justify_and_bounds_inner() fails { TextError } {
+    let pipe = TextPipeline.new()
+    let atlases = FontAtlasSet.new()
+    // "ab" = 12px wide inside a 100px wide box.
+
+    let buf_left = TextBuffer.from_str("ab", TextFont.from_font_size(10.0))
+        .with_layout(TextLayout.new(.Left, .WordBoundary))
+        .with_bounds(TextBounds.from_width(100.0))
+    let buf_center = TextBuffer.from_str("ab", TextFont.from_font_size(10.0))
+        .with_layout(TextLayout.new(.Center, .WordBoundary))
+        .with_bounds(TextBounds.from_width(100.0))
+    let buf_right = TextBuffer.from_str("ab", TextFont.from_font_size(10.0))
+        .with_layout(TextLayout.new(.Right, .WordBoundary))
+        .with_bounds(TextBounds.from_width(100.0))
+
+    let left_info = pipe.layout_text(buf_left, mut atlases, 1.0)?
+    let center_info = pipe.layout_text(buf_center, mut atlases, 1.0)?
+    let right_info = pipe.layout_text(buf_right, mut atlases, 1.0)?
+
+    let dx_center = center_info.glyphs[0].position.x - left_info.glyphs[0].position.x
+    let dx_right = right_info.glyphs[0].position.x - left_info.glyphs[0].position.x
+    // Expected extra_space = 100 - 12 = 88 -> center +44, right +88.
+    assert(approx_eq(dx_center, 44.0, 0.01))
+    assert(approx_eq(dx_right, 88.0, 0.01))
+
+    // Justified spreads extra space across word gaps on wrapped lines.
+    let buf_just = TextBuffer.from_str("aa bb cccc", TextFont.from_font_size(10.0))
+        .with_layout(TextLayout.new(.Justified, .WordBoundary))
+        .with_bounds(TextBounds.from_width(40.0))
+    let just_info = pipe.layout_text(buf_just, mut atlases, 1.0)?
+    assert(just_info.line_count() == 2)
+    // Line 0 is "aa bb" (width 27px in 40px box -> +13px added to the single space gap).
+    let gap_x = just_info.glyphs[2].position.x - just_info.glyphs[1].position.x
+    assert(gap_x > 18.0)
+
+    // Multi-span section rects record each span separately.
+    let multi_span = TextBuffer.new()
+    let _ = multi_span.push_span(TextSpan.new("ab").with_font(TextFont.from_font_size(10.0)))
+    let _ = multi_span.push_span(TextSpan.new("cd").with_font(TextFont.from_font_size(10.0)))
+    let multi_info = pipe.layout_text(multi_span, mut atlases, 1.0)?
+    assert(multi_info.section_rects.len() == 2)
+    assert(multi_info.section_rects[0].span_index == 0)
+    assert(multi_info.section_rects[1].span_index == 1)
+
+    // Measure matches layout size and respects height bounds.
+    let multi = TextBuffer.from_str("a\nb\nc", TextFont.from_font_size(10.0))
+        .with_bounds(TextBounds.new(100.0, 24.0))
+    let measured = pipe.measure(multi, 1.0)?
+    // Line height is 12px (10 * 1.2); height bound 24px fits 2 lines.
+    assert(approx_eq(measured.y, 24.0, 0.01))
+
+    // Degenerate scale factor returns error.
+    let bad = try pipe.measure(buf_left, 0.0)
+    assert(bad.is_err())
+}
+
+test "text pipeline justification offsets and bounds measurement" {
+    let res = try test_justify_and_bounds_inner()
+    assert(res.is_ok())
+}
+
+test "text masking and scroll viewport clamping" {
+    let disabled = TextMasking.disabled()
+    assert(disabled.apply("secret") == "secret")
+
+    let pwd = TextMasking.password()
+    assert(pwd.apply("abc") == "•••")
+
+    let star = TextMasking.with_char(0x2A).with_unmasked_edges(1, 2)
+    assert(star.apply("123456") == "1***56")
+    // Preserves newlines and handles multi-byte UTF-8 characters by scalar count.
+    assert(TextMasking.with_char(0x2A).apply("hé\n日!") == "**\n**")
+
+    let scroll = TextScroll.new(
+        vogelleiche_math.Vec2.new(100.0, 50.0)
+        vogelleiche_math.Vec2.new(250.0, 200.0)
+    )
+    scroll.scroll_by(vogelleiche_math.Vec2.new(300.0, -20.0))
+    assert(approx_eq(scroll.offset.x, 150.0, 0.01))
+    assert(approx_eq(scroll.offset.y, 0.0, 0.01))
+    scroll.ensure_rect_visible(vogelleiche_math.Rect.new(10.0, 120.0, 30.0, 140.0))
+    assert(approx_eq(scroll.offset.x, 10.0, 0.01))
+    assert(approx_eq(scroll.offset.y, 90.0, 0.01))
+}
+
+test "text edit buffer UTF-8 safe editing, navigation, and selection" {
+    let ed = TextEditBuffer.from_str("hello café")
+    assert(ed.char_len() == 10)
+    // Backspace deletes the 2-byte 'é' cleanly without corrupting UTF-8.
+    ed.backspace()
+    assert(ed.text == "hello caf")
+    ed.insert_char(0x00E9)
+    assert(ed.text == "hello café")
+
+    // Setting cursor mid-codepoint floors to the valid UTF-8 boundary.
+    let end_bytes = ed.byte_len()
+    ed.set_cursor(end_bytes - 1)
+    assert(ed.cursor().byte_index == end_bytes - 2)
+    ed.delete_forward()
+    assert(ed.text == "hello caf")
+
+    // Word navigation and selection cut/copy/replace.
+    ed.move_word_left(true)
+    assert(ed.copy_selection() == "caf")
+    let cut = ed.cut_selection()
+    assert(cut == "caf")
+    assert(ed.text == "hello ")
+
+    ed.insert_str("world")
+    assert(ed.text == "hello world")
+    ed.move_home(false)
+    assert(ed.cursor().byte_index == 0)
+    ed.move_word_right(true)
+    assert(ed.selected_text() == "hello ")
+    ed.replace_selection("hi ")
+    assert(ed.text == "hi world")
+
+    // Select all and max_chars limit.
+    let limited = TextEditBuffer.new().with_max_chars(4)
+    limited.insert_str("abcdef")
+    assert(limited.text == "abcd")
+    limited.select_all()
+    assert(limited.selected_text() == "abcd")
+    limited.replace_selection("日本語!")
+    assert(limited.text == "日本語!")
+    assert(limited.char_len() == 4)
+}
