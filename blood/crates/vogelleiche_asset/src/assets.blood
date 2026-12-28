@@ -1,0 +1,370 @@
+namespace vogelleiche_asset.assets
+
+/// Lifecycle event emitted by `Assets<A>`.
+@derive(Copy, Eq)
+pub enum AssetEvent<A> {
+    /// Emitted when an asset is added to storage.
+    Added { id: vogelleiche_asset.id.AssetId }
+    /// Emitted when an existing asset is modified in storage.
+    Modified { id: vogelleiche_asset.id.AssetId }
+    /// Emitted when an asset is removed from storage.
+    Removed { id: vogelleiche_asset.id.AssetId }
+    /// Emitted when the last strong handle to an asset is dropped.
+    Unused { id: vogelleiche_asset.id.AssetId }
+    /// Emitted when an asset and all of its recursive dependencies have finished loading.
+    LoadedWithDependencies { id: vogelleiche_asset.id.AssetId }
+}
+
+/// Returns the `AssetId` associated with this `AssetEvent`.
+pub fn AssetEvent.id<A>(ev: AssetEvent<A>) -> vogelleiche_asset.id.AssetId {
+    match ev {
+        .Added { id } => id
+        .Modified { id } => id
+        .Removed { id } => id
+        .Unused { id } => id
+        .LoadedWithDependencies { id } => id
+    }
+}
+
+/// Returns `true` if this event is `Added` for `asset_id`.
+pub fn AssetEvent.is_added<A>(ev: AssetEvent<A>, asset_id: vogelleiche_asset.id.AssetId) -> bool {
+    match ev {
+        .Added { id } => id == asset_id
+        _ => false
+    }
+}
+
+/// Returns `true` if this event is `Modified` for `asset_id`.
+pub fn AssetEvent.is_modified<A>(ev: AssetEvent<A>, asset_id: vogelleiche_asset.id.AssetId) -> bool {
+    match ev {
+        .Modified { id } => id == asset_id
+        _ => false
+    }
+}
+
+/// Returns `true` if this event is `Removed` for `asset_id`.
+pub fn AssetEvent.is_removed<A>(ev: AssetEvent<A>, asset_id: vogelleiche_asset.id.AssetId) -> bool {
+    match ev {
+        .Removed { id } => id == asset_id
+        _ => false
+    }
+}
+
+/// Returns `true` if this event is `Unused` for `asset_id`.
+pub fn AssetEvent.is_unused<A>(ev: AssetEvent<A>, asset_id: vogelleiche_asset.id.AssetId) -> bool {
+    match ev {
+        .Unused { id } => id == asset_id
+        _ => false
+    }
+}
+
+/// Returns `true` if this event is `LoadedWithDependencies` for `asset_id`.
+pub fn AssetEvent.is_loaded_with_dependencies<A>(
+    ev: AssetEvent<A>,
+    asset_id: vogelleiche_asset.id.AssetId,
+) -> bool {
+    match ev {
+        .LoadedWithDependencies { id } => id == asset_id
+        _ => false
+    }
+}
+
+@derive(Copy)
+priv struct AssetSlot<A> {
+    pub generation: u32
+    pub value: A
+}
+
+/// Generational typed asset storage with handle allocation and lifecycle event tracking.
+pub struct Assets<A> {
+    priv dense: Vec<Option<AssetSlot<A>>>
+    priv dense_len: u64
+    priv uuids: Map<vogelleiche_asset.id.Uuid128, A>
+    priv allocator: vogelleiche_asset.handle.AssetHandleAllocator
+    priv events: Vec<AssetEvent<A>>
+}
+
+/// Creates a new empty `Assets<A>` store.
+pub fn Assets.new<A>() -> Assets<A> {
+    Assets {
+        dense: []
+        dense_len: 0
+        uuids: Map.new()
+        allocator: vogelleiche_asset.handle.AssetHandleAllocator.new()
+        events: []
+    }
+}
+
+/// Reserves a new `Handle.Strong` without inserting an asset value yet.
+pub fn Assets.reserve_handle<A>(mut store: Assets<A>) -> vogelleiche_asset.handle.Handle {
+    store.allocator.reserve()
+}
+
+/// Clones a live `Handle.Strong` tracked by this store's allocator.
+pub fn Assets.clone_handle<A>(
+    mut store: Assets<A>,
+    h: vogelleiche_asset.handle.Handle,
+) -> vogelleiche_asset.handle.Handle {
+    store.allocator.clone_strong(h)
+}
+
+/// Drops a `Handle.Strong`. If it was the last strong handle, queues an `Unused` event.
+pub fn Assets.drop_handle<A>(mut store: Assets<A>, h: vogelleiche_asset.handle.Handle) -> bool {
+    store.allocator.drop_handle(h)
+}
+
+/// Adds `asset` into generational storage, returning its owning `Handle.Strong`
+/// and emitting `AssetEvent.Added`.
+pub fn Assets.add<A: std.Storable>(mut store: Assets<A>, move asset: A) -> vogelleiche_asset.handle.Handle {
+    let handle = store.allocator.reserve()
+    let _ = store.insert(handle.id(), move asset)
+    handle
+}
+
+/// Inserts or replaces an asset at `id`, returning the previous asset if one existed.
+///
+/// Emits `AssetEvent.Added` for new entries and `AssetEvent.Modified` when overwriting.
+pub fn Assets.insert<A: std.Storable>(
+    mut store: Assets<A>,
+    id: vogelleiche_asset.id.AssetId,
+    move asset: A,
+) -> Option<A> {
+    match id {
+        .Index { index } => {
+            let slot_i = index.index.to_u64()
+            let need = slot_i + 1
+            if store.dense.len() < need {
+                let extra = need - store.dense.len()
+                store.dense.reserve(extra)
+                for _ in 0..extra {
+                    store.dense.push(.None)
+                }
+            }
+            let prev = std.mem.replace(
+                mut store.dense[slot_i],
+                .Some(AssetSlot { generation: index.generation, value: move asset }),
+            )
+            match prev {
+                .Some(old) => {
+                    if old.generation == index.generation {
+                        store.events.push(.Modified { id })
+                    } else {
+                        store.events.push(.Added { id })
+                    }
+                    .Some(old.value)
+                }
+                .None => {
+                    store.dense_len += 1
+                    store.events.push(.Added { id })
+                    .None
+                }
+            }
+        }
+        .Uuid { uuid } => {
+            let prev = store.uuids.remove(uuid)
+            let existed = prev.is_some()
+            store.uuids.insert(uuid, move asset)
+            if existed {
+                store.events.push(.Modified { id })
+            } else {
+                store.events.push(.Added { id })
+            }
+            prev
+        }
+    }
+}
+
+/// Returns a read-only view of the asset stored at `id`, or `.None` if missing or stale.
+pub fn Assets.get<A>(store: Assets<A>, id: vogelleiche_asset.id.AssetId) -> Option<view A> {
+    match id {
+        .Index { index } => {
+            let slot_i = index.index.to_u64()
+            let slot_opt = store.dense.get_view(slot_i)
+            match slot_opt {
+                .Some(opt) => match opt {
+                    .Some(slot) => {
+                        if slot.generation == index.generation {
+                            .Some(slot.value)
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None
+                }
+                .None => .None
+            }
+        }
+        .Uuid { uuid } => store.uuids.get_view(uuid)
+    }
+}
+
+/// Mutates the asset stored at `id` in place via `f` and emits `AssetEvent.Modified`.
+///
+/// Returns `true` if the asset existed and `f` was invoked, or `false` if missing or stale.
+pub fn Assets.get_mut<A: std.Storable>(
+    mut store: Assets<A>,
+    id: vogelleiche_asset.id.AssetId,
+    f: (mut A) -> (),
+) -> bool {
+    match id {
+        .Index { index } => {
+            let slot_i = index.index.to_u64()
+            if slot_i >= store.dense.len() {
+                return false
+            }
+            let taken = std.mem.replace(mut store.dense[slot_i], .None)
+            match taken {
+                .Some(slot) => {
+                    if slot.generation == index.generation {
+                        let val = slot.value
+                        f(mut val)
+                        store.dense[slot_i] = .Some(AssetSlot { generation: slot.generation, value: move val })
+                        store.events.push(.Modified { id })
+                        true
+                    } else {
+                        store.dense[slot_i] = .Some(slot)
+                        false
+                    }
+                }
+                .None => false
+            }
+        }
+        .Uuid { uuid } => {
+            let taken = store.uuids.remove(uuid)
+            match taken {
+                .Some(val) => {
+                    let v = val
+                    f(mut v)
+                    store.uuids.insert(uuid, move v)
+                    store.events.push(.Modified { id })
+                    true
+                }
+                .None => false
+            }
+        }
+    }
+}
+
+/// Removes and returns the asset at `id`, emitting `AssetEvent.Removed` and releasing
+/// its index slot (bumping its generation) when index-backed.
+pub fn Assets.remove<A: std.Storable>(mut store: Assets<A>, id: vogelleiche_asset.id.AssetId) -> Option<A> {
+    let removed = store.take_internal(id, true)
+    if removed.is_some() {
+        store.events.push(.Removed { id })
+    }
+    removed
+}
+
+/// Removes and returns the asset at `id` without releasing its reserved handle slot,
+/// emitting `AssetEvent.Removed`.
+pub fn Assets.take<A: std.Storable>(mut store: Assets<A>, id: vogelleiche_asset.id.AssetId) -> Option<A> {
+    let removed = store.take_internal(id, false)
+    if removed.is_some() {
+        store.events.push(.Removed { id })
+    }
+    removed
+}
+
+priv fn Assets.take_internal<A: std.Storable>(
+    mut store: Assets<A>,
+    id: vogelleiche_asset.id.AssetId,
+    release_slot: bool,
+) -> Option<A> {
+    match id {
+        .Index { index } => {
+            let slot_i = index.index.to_u64()
+            if slot_i >= store.dense.len() {
+                return .None
+            }
+            let taken = std.mem.replace(mut store.dense[slot_i], .None)
+            match taken {
+                .Some(slot) => {
+                    if slot.generation == index.generation {
+                        store.dense_len -= 1
+                        if release_slot {
+                            let _ = store.allocator.release_index(index)
+                        }
+                        .Some(slot.value)
+                    } else {
+                        store.dense[slot_i] = .Some(slot)
+                        .None
+                    }
+                }
+                .None => .None
+            }
+        }
+        .Uuid { uuid } => store.uuids.remove(uuid)
+    }
+}
+
+/// Returns `true` if `store` currently holds an asset at `id` with matching generation.
+pub fn Assets.contains<A>(store: Assets<A>, id: vogelleiche_asset.id.AssetId) -> bool {
+    store.get(id).is_some()
+}
+
+/// Returns the number of assets currently stored.
+pub fn Assets.len<A>(store: Assets<A>) -> u64 {
+    store.dense_len + store.uuids.len()
+}
+
+/// Returns `true` if no assets are stored.
+pub fn Assets.is_empty<A>(store: Assets<A>) -> bool {
+    store.len() == 0
+}
+
+/// Returns all `AssetId`s currently present in storage.
+pub fn Assets.ids<A>(store: Assets<A>) -> Vec<vogelleiche_asset.id.AssetId> {
+    let out: Vec<vogelleiche_asset.id.AssetId> = Vec.with_capacity(store.len())
+    for i in 0..store.dense.len() {
+        let slot_opt = store.dense.get_view(i)
+        if slot_opt is .Some(opt) {
+            if opt is .Some(slot) {
+                let idx = vogelleiche_asset.id.AssetIndex.new(i.to_u32(), slot.generation)
+                out.push(vogelleiche_asset.id.AssetId.from_index(idx))
+            }
+        }
+    }
+    let keys = store.uuids.keys_view()
+    for i in 0..keys.len() {
+        out.push(vogelleiche_asset.id.AssetId.from_uuid(keys[i]))
+    }
+    out
+}
+
+/// Visits every stored `(AssetId, view A)` pair in storage order.
+pub fn Assets.iter<A>(store: Assets<A>, f: (vogelleiche_asset.id.AssetId, view A) -> ()) {
+    for i in 0..store.dense.len() {
+        let slot_opt = store.dense.get_view(i)
+        if slot_opt is .Some(opt) {
+            if opt is .Some(slot) {
+                let idx = vogelleiche_asset.id.AssetIndex.new(i.to_u32(), slot.generation)
+                let id = vogelleiche_asset.id.AssetId.from_index(idx)
+                f(id, slot.value)
+            }
+        }
+    }
+    let keys = store.uuids.keys_view()
+    for i in 0..keys.len() {
+        let uuid = keys[i]
+        if store.uuids.get_view(uuid) is .Some(val) {
+            f(vogelleiche_asset.id.AssetId.from_uuid(uuid), val)
+        }
+    }
+}
+
+/// Emits `AssetEvent.LoadedWithDependencies` for `id`.
+pub fn Assets.mark_loaded_with_dependencies<A>(
+    mut store: Assets<A>,
+    id: vogelleiche_asset.id.AssetId,
+) {
+    store.events.push(.LoadedWithDependencies { id })
+}
+
+/// Drains pending handle drop events into `AssetEvent.Unused` and returns all queued events.
+pub fn Assets.flush_events<A>(mut store: Assets<A>) -> Vec<AssetEvent<A>> {
+    let drops = store.allocator.drain_drop_events()
+    for i in 0..drops.len() {
+        store.events.push(.Unused { id: vogelleiche_asset.id.AssetId.from_index(drops[i].index) })
+    }
+    std.mem.replace(mut store.events, [])
+}

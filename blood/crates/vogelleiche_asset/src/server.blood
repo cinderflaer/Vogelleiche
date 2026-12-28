@@ -1,0 +1,582 @@
+namespace vogelleiche_asset.server
+
+/// Direct load status of a single asset.
+@derive(Copy, Eq)
+pub enum LoadState {
+    NotLoaded
+    Loading
+    Loaded
+    Failed
+}
+
+/// Load status of an asset's direct dependencies.
+@derive(Copy, Eq)
+pub enum DependencyLoadState {
+    NotLoaded
+    Loading
+    Loaded
+    Failed
+}
+
+/// Load status of an asset's transitive (recursive) dependency graph.
+@derive(Copy, Eq)
+pub enum RecursiveDependencyLoadState {
+    NotLoaded
+    Loading
+    Loaded
+    Failed
+}
+
+/// Error returned when loading or reloading an asset fails.
+@derive(Eq)
+pub enum AssetLoadError {
+    /// No registered loader matches the asset's extension.
+    MissingAssetLoader { extension: str }
+    /// Reading raw asset bytes from the backing source failed.
+    IoError { path: str, message: str }
+    /// The matched loader returned an error while decoding the asset bytes.
+    LoaderError { path: str, message: str }
+    /// The requested asset ID is not tracked by the server.
+    AssetNotFound { id: vogelleiche_asset.id.AssetId }
+}
+
+/// Registered loader entry pairing supported file extensions with a byte-to-asset loader callback.
+pub struct AssetLoaderEntry {
+    pub name: str
+    pub extensions: Vec<str>
+    pub load: fn(Vec<u8>, vogelleiche_asset.path.AssetPath) -> Result<Vec<u8>, str>
+}
+
+/// Creates a new `AssetLoaderEntry`.
+pub fn AssetLoaderEntry.new(
+    name: str,
+    move extensions: Vec<str>,
+    load: fn(Vec<u8>, vogelleiche_asset.path.AssetPath) -> Result<Vec<u8>, str>,
+) -> AssetLoaderEntry {
+    AssetLoaderEntry {
+        name: name.clone()
+        extensions: move extensions
+        load
+    }
+}
+
+/// Returns `true` if this loader handles the given extension (case-sensitive exact match).
+pub fn AssetLoaderEntry.matches_extension(entry: AssetLoaderEntry, ext: str) -> bool {
+    for i in 0..entry.extensions.len() {
+        if entry.extensions[i] == ext {
+            return true
+        }
+    }
+    false
+}
+
+priv struct AssetRecord {
+    pub path: vogelleiche_asset.path.AssetPath
+    pub load_state: LoadState
+    pub payload: Option<Vec<u8>>
+    pub dependencies: Vec<vogelleiche_asset.id.AssetId>
+    pub reload_count: u64
+}
+
+/// Central asset server coordinating asset sources, extension-based loader dispatch,
+/// dependency load-state tracking, and hot-reload notifications.
+pub struct AssetServer {
+    priv sources: vogelleiche_asset.io.AssetSources
+    priv loaders: Vec<AssetLoaderEntry>
+    priv allocator: vogelleiche_asset.handle.AssetHandleAllocator
+    priv records: Map<vogelleiche_asset.id.AssetId, AssetRecord>
+    priv path_to_id: Map<vogelleiche_asset.path.AssetPath, vogelleiche_asset.id.AssetId>
+    priv hot_reload_queue: Vec<vogelleiche_asset.path.AssetPath>
+}
+
+/// Creates a new empty `AssetServer`.
+pub fn AssetServer.new() -> AssetServer {
+    AssetServer {
+        sources: vogelleiche_asset.io.AssetSources.new()
+        loaders: []
+        allocator: vogelleiche_asset.handle.AssetHandleAllocator.new()
+        records: Map.new()
+        path_to_id: Map.new()
+        hot_reload_queue: []
+    }
+}
+
+/// Registers an `AssetSource` with this server.
+pub fn AssetServer.register_source(
+    mut server: AssetServer,
+    move source: vogelleiche_asset.io.AssetSource,
+) {
+    server.sources.register(move source)
+}
+
+/// Registers an `AssetLoaderEntry` for extension-based dispatch.
+pub fn AssetServer.register_loader(mut server: AssetServer, move loader: AssetLoaderEntry) {
+    server.loaders.push(move loader)
+}
+
+/// Finds the index of the first registered loader matching `path`'s extension.
+///
+/// Checks full multi-part extension first (e.g. `"config.ron"`), then falls back
+/// to the final extension segment (e.g. `"ron"`).
+pub fn AssetServer.find_loader_for_path(
+    server: AssetServer,
+    path: vogelleiche_asset.path.AssetPath,
+) -> Option<u64> {
+    let full_ext = match path.get_full_extension() {
+        .Some(e) => e
+        .None => return .None
+    }
+    for i in 0..server.loaders.len() {
+        if server.loaders[i].matches_extension(full_ext) {
+            return .Some(i)
+        }
+    }
+    let last_dot: Option<u64> = .None
+    for i in 0..full_ext.len() {
+        if full_ext.byte(i) == 46 { // '.'
+            last_dot = .Some(i)
+        }
+    }
+    if last_dot is .Some(idx) {
+        let short_ext = full_ext[idx + 1..full_ext.len()].clone()
+        for i in 0..server.loaders.len() {
+            if server.loaders[i].matches_extension(short_ext) {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Reserves a handle for `path` in `LoadState.Loading` (useful for async/deferred loading pipelines).
+pub fn AssetServer.mark_loading(
+    mut server: AssetServer,
+    path: vogelleiche_asset.path.AssetPath,
+) -> vogelleiche_asset.handle.Handle {
+    let handle = server.allocator.reserve()
+    let id = handle.id()
+    server.path_to_id.insert(path.clone_path(), id)
+    server.records.insert(
+        id,
+        AssetRecord {
+            path: path.clone_path()
+            load_state: .Loading
+            payload: .None
+            dependencies: []
+            reload_count: 0
+        },
+    )
+    handle
+}
+
+/// Marks an existing tracked asset as `LoadState.Failed`.
+pub fn AssetServer.mark_failed(
+    mut server: AssetServer,
+    id: vogelleiche_asset.id.AssetId,
+) -> bool {
+    let taken = server.records.remove(id)
+    match taken {
+        .Some(rec) => {
+            server.records.insert(
+                id,
+                AssetRecord {
+                    path: rec.path
+                    load_state: .Failed
+                    payload: .None
+                    dependencies: rec.dependencies
+                    reload_count: rec.reload_count
+                },
+            )
+            true
+        }
+        .None => false
+    }
+}
+
+/// Loads an asset from `raw_bytes` using the loader registered for `path`'s extension.
+pub fn AssetServer.load_bytes(
+    mut server: AssetServer,
+    path: vogelleiche_asset.path.AssetPath,
+    move raw_bytes: Vec<u8>,
+) -> vogelleiche_asset.handle.Handle fails { AssetLoadError } {
+    let loader_idx = match server.find_loader_for_path(path) {
+        .Some(i) => i
+        .None => {
+            let ext = path.get_full_extension() ?? ""
+            fail .MissingAssetLoader { extension: ext }
+        }
+    }
+    let handle = server.allocator.reserve()
+    let id = handle.id()
+    let load_fn = server.loaders[loader_idx].load
+    let res = load_fn(raw_bytes, path.clone_path())
+    match res {
+        .Ok(decoded) => {
+            let owned = decoded.slice(0, decoded.len())
+            server.path_to_id.insert(path.clone_path(), id)
+            server.records.insert(
+                id,
+                AssetRecord {
+                    path: path.clone_path()
+                    load_state: .Loaded
+                    payload: .Some(move owned)
+                    dependencies: []
+                    reload_count: 0
+                },
+            )
+            handle
+        }
+        .Err(msg) => {
+            let err_msg = msg.clone()
+            server.path_to_id.insert(path.clone_path(), id)
+            server.records.insert(
+                id,
+                AssetRecord {
+                    path: path.clone_path()
+                    load_state: .Failed
+                    payload: .None
+                    dependencies: []
+                    reload_count: 0
+                },
+            )
+            fail .LoaderError { path: path.to_string(), message: err_msg }
+        }
+    }
+}
+
+/// Reads raw bytes for `path` from its registered `AssetSource` (supporting `Fs` and `Memory`)
+/// and dispatches to the matching loader.
+pub fn AssetServer.load_from_reader(
+    mut server: AssetServer,
+    path: vogelleiche_asset.path.AssetPath,
+) -> vogelleiche_asset.handle.Handle needs { std.sys.Fs } fails { AssetLoadError } {
+    let raw = try {
+        server.sources.read_bytes(path)?
+    } catch {
+        err => fail .IoError { path: path.to_string(), message: format_io_error(err) }
+    }
+    server.load_bytes(path, move raw)?
+}
+
+/// Reads raw bytes for `path` from a `Memory` source (no `std.sys.Fs` needed) and dispatches to its loader.
+pub fn AssetServer.load_from_memory(
+    mut server: AssetServer,
+    path: vogelleiche_asset.path.AssetPath,
+) -> vogelleiche_asset.handle.Handle fails { AssetLoadError } {
+    let raw = try {
+        server.sources.read_bytes_memory(path)?
+    } catch {
+        err => fail .IoError { path: path.to_string(), message: format_io_error(err) }
+    }
+    server.load_bytes(path, move raw)?
+}
+
+/// Returns the loaded decoded payload bytes for `id`, if loaded.
+pub fn AssetServer.get_loaded_payload(
+    server: AssetServer,
+    id: vogelleiche_asset.id.AssetId,
+) -> Option<Vec<u8>> {
+    match server.records.get_view(id) {
+        .Some(rec) => match rec.payload {
+            .Some(bytes) => .Some(bytes.slice(0, bytes.len()))
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Returns the reload counter for `id` (`0` if never reloaded or unknown).
+pub fn AssetServer.reload_count(server: AssetServer, id: vogelleiche_asset.id.AssetId) -> u64 {
+    match server.records.get_view(id) {
+        .Some(rec) => rec.reload_count
+        .None => 0
+    }
+}
+
+/// Returns the `AssetId` currently registered for `path`, if any.
+pub fn AssetServer.get_id_by_path(
+    server: AssetServer,
+    path: vogelleiche_asset.path.AssetPath,
+) -> Option<vogelleiche_asset.id.AssetId> {
+    server.path_to_id.lookup(path)
+}
+
+/// Returns the direct `LoadState` of `id`.
+pub fn AssetServer.get_load_state(
+    server: AssetServer,
+    id: vogelleiche_asset.id.AssetId,
+) -> LoadState {
+    match server.records.get_view(id) {
+        .Some(rec) => rec.load_state
+        .None => .NotLoaded
+    }
+}
+
+/// Returns the aggregate `DependencyLoadState` of `id`'s direct dependencies.
+pub fn AssetServer.get_dependency_load_state(
+    server: AssetServer,
+    id: vogelleiche_asset.id.AssetId,
+) -> DependencyLoadState {
+    match server.records.get_view(id) {
+        .None => .NotLoaded
+        .Some(rec) => {
+            if rec.load_state == .NotLoaded {
+                return .NotLoaded
+            }
+            let any_loading = false
+            for i in 0..rec.dependencies.len() {
+                let dep_state = server.get_load_state(rec.dependencies[i])
+                match dep_state {
+                    .Failed => return .Failed
+                    .Loading => any_loading = true
+                    .NotLoaded => any_loading = true
+                    .Loaded => {}
+                }
+            }
+            if any_loading {
+                .Loading
+            } else {
+                .Loaded
+            }
+        }
+    }
+}
+
+/// Returns the transitive `RecursiveDependencyLoadState` of `id` and all reachable dependencies.
+///
+/// Handles dependency cycles safely via a visited set.
+pub fn AssetServer.get_recursive_dependency_load_state(
+    server: AssetServer,
+    id: vogelleiche_asset.id.AssetId,
+) -> RecursiveDependencyLoadState {
+    match server.records.get_view(id) {
+        .None => .NotLoaded
+        .Some(rec) => {
+            if rec.load_state == .NotLoaded {
+                return .NotLoaded
+            }
+            let visited: Set<vogelleiche_asset.id.AssetId> = Set.new()
+            let _ = visited.insert(id)
+            let stack: Vec<vogelleiche_asset.id.AssetId> = []
+            for i in 0..rec.dependencies.len() {
+                stack.push(rec.dependencies[i])
+            }
+            let any_loading = false
+            while !stack.is_empty() {
+                let dep_id = try { stack.pop()? } catch { NotFound => break }
+                if !visited.insert(dep_id) {
+                    continue
+                }
+                match server.records.get_view(dep_id) {
+                    .None => any_loading = true
+                    .Some(dep_rec) => {
+                        match dep_rec.load_state {
+                            .Failed => return .Failed
+                            .Loading => any_loading = true
+                            .NotLoaded => any_loading = true
+                            .Loaded => {}
+                        }
+                        for j in 0..dep_rec.dependencies.len() {
+                            stack.push(dep_rec.dependencies[j])
+                        }
+                    }
+                }
+            }
+            if any_loading {
+                .Loading
+            } else {
+                .Loaded
+            }
+        }
+    }
+}
+
+/// Returns `true` if `id` itself is `Loaded` and all of its recursive dependencies are `Loaded`.
+pub fn AssetServer.is_loaded_with_dependencies(
+    server: AssetServer,
+    id: vogelleiche_asset.id.AssetId,
+) -> bool {
+    server.get_load_state(id) == .Loaded
+        && server.get_recursive_dependency_load_state(id) == .Loaded
+}
+
+/// Records that `parent` depends on `dependency` (deduplicated).
+pub fn AssetServer.add_dependency(
+    mut server: AssetServer,
+    parent: vogelleiche_asset.id.AssetId,
+    dependency: vogelleiche_asset.id.AssetId,
+) -> bool {
+    let taken = server.records.remove(parent)
+    match taken {
+        .Some(rec) => {
+            let deps = rec.dependencies
+            if !deps.contains(dependency) {
+                deps.push(dependency)
+            }
+            server.records.insert(
+                parent,
+                AssetRecord {
+                    path: rec.path
+                    load_state: rec.load_state
+                    payload: rec.payload
+                    dependencies: deps
+                    reload_count: rec.reload_count
+                },
+            )
+            true
+        }
+        .None => false
+    }
+}
+
+/// Reloads an asset at `path` from its registered `AssetSource`, preserving its existing `AssetId`
+/// if already tracked and incrementing its `reload_count`.
+pub fn AssetServer.reload(
+    mut server: AssetServer,
+    path: vogelleiche_asset.path.AssetPath,
+) -> vogelleiche_asset.handle.Handle needs { std.sys.Fs } fails { AssetLoadError } {
+    let raw = try {
+        server.sources.read_bytes(path)?
+    } catch {
+        err => fail .IoError { path: path.to_string(), message: format_io_error(err) }
+    }
+    server.reload_bytes(path, move raw)?
+}
+
+/// Reloads an asset at `path` from `raw_bytes`, preserving its existing `AssetId` if tracked.
+pub fn AssetServer.reload_bytes(
+    mut server: AssetServer,
+    path: vogelleiche_asset.path.AssetPath,
+    move raw_bytes: Vec<u8>,
+) -> vogelleiche_asset.handle.Handle fails { AssetLoadError } {
+    let existing_id = server.path_to_id.lookup(path)
+    match existing_id {
+        .None => server.load_bytes(path, move raw_bytes)?
+        .Some(id) => {
+            let loader_idx = match server.find_loader_for_path(path) {
+                .Some(i) => i
+                .None => {
+                    let ext = path.get_full_extension() ?? ""
+                    fail .MissingAssetLoader { extension: ext }
+                }
+            }
+            let prev = server.records.remove(id)
+            let deps: Vec<vogelleiche_asset.id.AssetId> = match prev {
+                .Some(r) => r.dependencies
+                .None => []
+            }
+            let prev_reloads: u64 = match prev {
+                .Some(r) => r.reload_count
+                .None => 0
+            }
+            let load_fn = server.loaders[loader_idx].load
+            let res = load_fn(raw_bytes, path.clone_path())
+            match res {
+                .Ok(decoded) => {
+                    let owned = decoded.slice(0, decoded.len())
+                    server.records.insert(
+                        id,
+                        AssetRecord {
+                            path: path.clone_path()
+                            load_state: .Loaded
+                            payload: .Some(move owned)
+                            dependencies: deps
+                            reload_count: prev_reloads + 1
+                        },
+                    )
+                    vogelleiche_asset.handle.Handle.weak_from_id(id)
+                }
+                .Err(msg) => {
+                    let err_msg = msg.clone()
+                    server.records.insert(
+                        id,
+                        AssetRecord {
+                            path: path.clone_path()
+                            load_state: .Failed
+                            payload: .None
+                            dependencies: deps
+                            reload_count: prev_reloads + 1
+                        },
+                    )
+                    fail .LoaderError { path: path.to_string(), message: err_msg }
+                }
+            }
+        }
+    }
+}
+
+/// Returns all `AssetPath`s currently tracked in `LoadState.Loaded`.
+pub fn AssetServer.loaded_paths(server: AssetServer) -> Vec<vogelleiche_asset.path.AssetPath> {
+    let out: Vec<vogelleiche_asset.path.AssetPath> = []
+    let keys = server.records.keys_view()
+    for i in 0..keys.len() {
+        if server.records.get_view(keys[i]) is .Some(rec) {
+            if rec.load_state == .Loaded {
+                out.push(rec.path.clone_path())
+            }
+        }
+    }
+    out
+}
+
+/// Enqueues `path` into the hot-reload notification queue (deduplicated).
+pub fn AssetServer.notify_file_changed(
+    mut server: AssetServer,
+    path: vogelleiche_asset.path.AssetPath,
+) {
+    for i in 0..server.hot_reload_queue.len() {
+        if server.hot_reload_queue[i] == path {
+            return
+        }
+    }
+    server.hot_reload_queue.push(path.clone_path())
+}
+
+/// Returns the number of queued hot-reload notifications.
+pub fn AssetServer.pending_reload_count(server: AssetServer) -> u64 {
+    server.hot_reload_queue.len()
+}
+
+/// Drains and returns all queued hot-reload paths.
+pub fn AssetServer.drain_changed_paths(
+    mut server: AssetServer,
+) -> Vec<vogelleiche_asset.path.AssetPath> {
+    std.mem.replace(mut server.hot_reload_queue, [])
+}
+
+/// Processes all queued hot-reload paths by reloading each from its registered `AssetSource`.
+///
+/// Returns the list of `AssetId`s that successfully reloaded.
+pub fn AssetServer.process_hot_reloads(
+    mut server: AssetServer,
+) -> Vec<vogelleiche_asset.id.AssetId> needs { std.sys.Fs } {
+    let changed = server.drain_changed_paths()
+    let reloaded: Vec<vogelleiche_asset.id.AssetId> = []
+    for i in 0..changed.len() {
+        let p = changed[i].clone_path()
+        let res: Option<vogelleiche_asset.id.AssetId> = try {
+            let h = server.reload(p)?
+            .Some(h.id())
+        } catch {
+            AssetLoadError.MissingAssetLoader { .. } => .None
+            AssetLoadError.IoError { .. } => .None
+            AssetLoadError.LoaderError { .. } => .None
+            AssetLoadError.AssetNotFound { .. } => .None
+        }
+        if res is .Some(id) {
+            reloaded.push(id)
+        }
+    }
+    reloaded
+}
+
+priv fn format_io_error(err: vogelleiche_asset.io.AssetIoError) -> str {
+    match err {
+        .NotFound(p) => "not found: ${p}"
+        .IoError(m) => "io error: ${m}"
+        .IsDirectory(p) => "is directory: ${p}"
+        .NotDirectory(p) => "not directory: ${p}"
+        .SourceNotFound(s) => "source not found: ${s}"
+        .InvalidPath(p) => "invalid path: ${p}"
+    }
+}

@@ -1,0 +1,165 @@
+namespace vogelleiche_asset.server
+
+priv fn uppercase_txt_loader(raw: Vec<u8>, _path: vogelleiche_asset.path.AssetPath) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b >= 97 && b <= 122 {
+            out.push(b - 32)
+        } else {
+            out.push(b)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn config_ron_loader(raw: Vec<u8>, _path: vogelleiche_asset.path.AssetPath) -> Result<Vec<u8>, str> {
+    if raw.is_empty() {
+        return .Err("empty config")
+    }
+    let out = std.bytes.of_str("CONFIG:")
+    for i in 0..raw.len() {
+        out.push(raw[i])
+    }
+    .Ok(out)
+}
+
+test "asset server loader dispatch memory and fs reader" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/game/assets")?
+        std.sys.write_text("/game/assets/hello.txt", "hello world")?
+        std.sys.write_text("/game/assets/app.config.ron", "fps=60")?
+
+        let server = AssetServer.new()
+        let fs_reader = vogelleiche_asset.io.FsAssetReader.new("/game/assets")
+        server.register_source(vogelleiche_asset.io.AssetSource.fs(.Default, move fs_reader))
+
+        let mem_reader = vogelleiche_asset.io.MemoryAssetReader.new()
+        mem_reader.write("note.txt", std.bytes.of_str("from_mem"))
+        server.register_source(vogelleiche_asset.io.AssetSource.memory(.Name("mem"), move mem_reader))
+
+        server.register_loader(AssetLoaderEntry.new("txt", ["txt"], { b, p => uppercase_txt_loader(b, p) }))
+        server.register_loader(AssetLoaderEntry.new("config_ron", ["config.ron"], { b, p => config_ron_loader(b, p) }))
+
+        // Load from Fs source via load_from_reader.
+        let p_txt = vogelleiche_asset.path.AssetPath.parse("hello.txt")?
+        let h_txt = server.load_from_reader(p_txt)?
+        assert(server.get_load_state(h_txt.id()) == .Loaded)
+        if server.get_loaded_payload(h_txt.id()) is .Some(bytes) {
+            assert(std.text.from_utf8(bytes)? == "HELLO WORLD")
+        } else {
+            assert(false)
+        }
+
+        // Multi-part extension dispatch ("config.ron").
+        let p_cfg = vogelleiche_asset.path.AssetPath.parse("app.config.ron")?
+        let h_cfg = server.load_from_reader(p_cfg)?
+        if server.get_loaded_payload(h_cfg.id()) is .Some(bytes) {
+            assert(std.text.from_utf8(bytes)? == "CONFIG:fps=60")
+        } else {
+            assert(false)
+        }
+
+        // Load from Memory source via load_from_memory.
+        let p_mem = vogelleiche_asset.path.AssetPath.parse("mem://note.txt")?
+        let h_mem = server.load_from_memory(p_mem)?
+        if server.get_loaded_payload(h_mem.id()) is .Some(bytes) {
+            assert(std.text.from_utf8(bytes)? == "FROM_MEM")
+        } else {
+            assert(false)
+        }
+
+        // Missing loader returns MissingAssetLoader.
+        let p_bin = vogelleiche_asset.path.AssetPath.parse("data.unknown")?
+        let missing_loader = try {
+            let _ = server.load_bytes(p_bin, [1, 2, 3])?
+            false
+        } catch {
+            err => err is .MissingAssetLoader { .. }
+        }
+        assert(missing_loader)
+
+        // Loader error marks asset as Failed.
+        let p_empty = vogelleiche_asset.path.AssetPath.parse("empty.config.ron")?
+        let loader_failed = try {
+            let _ = server.load_bytes(p_empty, [])?
+            false
+        } catch {
+            err => err is .LoaderError { .. }
+        }
+        assert(loader_failed)
+
+        assert(server.loaded_paths().len() == 3)
+    }
+}
+
+test "asset server recursive dependency load states and cycles" {
+    let server = AssetServer.new()
+    server.register_loader(AssetLoaderEntry.new("txt", ["txt"], { b, p => uppercase_txt_loader(b, p) }))
+
+    let p_root = vogelleiche_asset.path.AssetPath.parse("scene.txt")?
+    let p_mid = vogelleiche_asset.path.AssetPath.parse("mat.txt")?
+    let p_leaf = vogelleiche_asset.path.AssetPath.parse("tex.txt")?
+
+    let h_root = server.load_bytes(p_root, std.bytes.of_str("root"))?
+    let h_mid = server.load_bytes(p_mid, std.bytes.of_str("mid"))?
+    let h_leaf = server.mark_loading(p_leaf)
+
+    // root -> mid -> leaf (leaf is still Loading).
+    assert(server.add_dependency(h_root.id(), h_mid.id()))
+    assert(server.add_dependency(h_mid.id(), h_leaf.id()))
+
+    assert(server.get_load_state(h_root.id()) == .Loaded)
+    assert(server.get_dependency_load_state(h_root.id()) == .Loaded)
+    assert(server.get_recursive_dependency_load_state(h_root.id()) == .Loading)
+    assert(!server.is_loaded_with_dependencies(h_root.id()))
+
+    // Finish loading leaf via reload_bytes -> recursive state becomes Loaded!
+    let _ = server.reload_bytes(p_leaf, std.bytes.of_str("leaf"))?
+    assert(server.get_recursive_dependency_load_state(h_root.id()) == .Loaded)
+    assert(server.is_loaded_with_dependencies(h_root.id()))
+
+    // Introduce a cycle leaf -> root; traversal must terminate cleanly and remain Loaded.
+    assert(server.add_dependency(h_leaf.id(), h_root.id()))
+    assert(server.get_recursive_dependency_load_state(h_root.id()) == .Loaded)
+
+    // Failing leaf propagates Failed to root's recursive dependency state.
+    assert(server.mark_failed(h_leaf.id()))
+    assert(server.get_recursive_dependency_load_state(h_root.id()) == .Failed)
+    assert(!server.is_loaded_with_dependencies(h_root.id()))
+}
+
+test "asset server hot reload notification queue" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/hot")?
+        std.sys.write_text("/hot/shader.txt", "v1")?
+
+        let server = AssetServer.new()
+        server.register_source(
+            vogelleiche_asset.io.AssetSource.fs(.Default, vogelleiche_asset.io.FsAssetReader.new("/hot")),
+        )
+        server.register_loader(AssetLoaderEntry.new("txt", ["txt"], { b, p => uppercase_txt_loader(b, p) }))
+
+        let p = vogelleiche_asset.path.AssetPath.parse("shader.txt")?
+        let h = server.load_from_reader(p)?
+        assert(server.reload_count(h.id()) == 0)
+
+        // Update file on disk and notify twice (deduplicated).
+        std.sys.write_text("/hot/shader.txt", "v2")?
+        server.notify_file_changed(p)
+        server.notify_file_changed(p)
+        assert(server.pending_reload_count() == 1)
+
+        let reloaded = server.process_hot_reloads()
+        assert(reloaded.len() == 1)
+        assert(reloaded[0] == h.id())
+        assert(server.pending_reload_count() == 0)
+        assert(server.reload_count(h.id()) == 1)
+
+        if server.get_loaded_payload(h.id()) is .Some(bytes) {
+            assert(std.text.from_utf8(bytes)? == "V2")
+        } else {
+            assert(false)
+        }
+    }
+}

@@ -1,0 +1,367 @@
+namespace vogelleiche_asset.io
+
+/// Errors produced by asset readers and asset source registries.
+@derive(Eq)
+pub enum AssetIoError {
+    /// Requested asset or directory does not exist.
+    NotFound(str)
+    /// Underlying filesystem or I/O error.
+    IoError(str)
+    /// Expected a file, but found a directory.
+    IsDirectory(str)
+    /// Expected a directory, but found a file.
+    NotDirectory(str)
+    /// No `AssetSource` is registered for the requested `AssetSourceId`.
+    SourceNotFound(str)
+    /// Path escapes root or is malformed.
+    InvalidPath(str)
+}
+
+/// In-memory virtual asset directory tree storing raw asset bytes and optional `.meta` sidecars.
+pub struct MemoryDir {
+    priv files: Map<str, Vec<u8>>
+    priv metas: Map<str, Vec<u8>>
+}
+
+/// Creates a new empty `MemoryDir`.
+pub fn MemoryDir.new() -> MemoryDir {
+    MemoryDir {
+        files: Map.new()
+        metas: Map.new()
+    }
+}
+
+/// Inserts or overwrites an asset file at `path`.
+pub fn MemoryDir.insert_asset(mut dir: MemoryDir, path: str, move bytes: Vec<u8>) {
+    let key = vogelleiche_asset.path.normalize_asset_path(path)
+    dir.files.insert(key, move bytes)
+}
+
+/// Inserts or overwrites a `.meta` sidecar associated with `path`.
+pub fn MemoryDir.insert_meta(mut dir: MemoryDir, path: str, move bytes: Vec<u8>) {
+    let key = vogelleiche_asset.path.normalize_asset_path(path)
+    dir.metas.insert(key, move bytes)
+}
+
+/// Removes the asset file at `path`, returning its bytes if present.
+pub fn MemoryDir.remove_asset(mut dir: MemoryDir, path: str) -> Option<Vec<u8>> {
+    let key = vogelleiche_asset.path.normalize_asset_path(path)
+    dir.files.remove(key)
+}
+
+/// Removes the `.meta` sidecar associated with `path`, returning its bytes if present.
+pub fn MemoryDir.remove_meta(mut dir: MemoryDir, path: str) -> Option<Vec<u8>> {
+    let key = vogelleiche_asset.path.normalize_asset_path(path)
+    dir.metas.remove(key)
+}
+
+/// Returns a cloned copy of the asset bytes at `path`, or `.None` if absent.
+pub fn MemoryDir.get_asset(dir: MemoryDir, path: str) -> Option<Vec<u8>> {
+    let key = vogelleiche_asset.path.normalize_asset_path(path)
+    match dir.files.get_view(key) {
+        .Some(v) => .Some(v.slice(0, v.len()))
+        .None => .None
+    }
+}
+
+/// Returns a cloned copy of the `.meta` bytes for `path`, or `.None` if absent.
+pub fn MemoryDir.get_meta(dir: MemoryDir, path: str) -> Option<Vec<u8>> {
+    let key = vogelleiche_asset.path.normalize_asset_path(path)
+    match dir.metas.get_view(key) {
+        .Some(v) => .Some(v.slice(0, v.len()))
+        .None => .None
+    }
+}
+
+/// Returns `true` if an asset file exists at `path`.
+pub fn MemoryDir.exists(dir: MemoryDir, path: str) -> bool {
+    let key = vogelleiche_asset.path.normalize_asset_path(path)
+    dir.files.contains(key)
+}
+
+/// Returns `true` if `path` is the root (`""`) or a virtual directory containing at least one file.
+pub fn MemoryDir.is_dir(dir: MemoryDir, path: str) -> bool {
+    let norm = vogelleiche_asset.path.normalize_asset_path(path)
+    if norm.is_empty() {
+        return true
+    }
+    let prefix = "${norm}/"
+    let keys = dir.files.keys_view()
+    for i in 0..keys.len() {
+        if keys[i].starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Lists immediate child entries (files and subdirectories) under `dir_path`, sorted lexicographically.
+pub fn MemoryDir.list_dir(dir: MemoryDir, dir_path: str) -> Vec<str> {
+    let norm = vogelleiche_asset.path.normalize_asset_path(dir_path)
+    let prefix = if norm.is_empty() { "" } else { "${norm}/" }
+    let seen: Set<str> = Set.new()
+    let entries: Vec<str> = []
+    let keys = dir.files.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if !prefix.is_empty() && !k.starts_with(prefix) {
+            continue
+        }
+        let rest = k[prefix.len()..k.len()].clone()
+        if rest.is_empty() {
+            continue
+        }
+        let slash_idx = try { rest.find("/")? } catch { NotFound => rest.len() }
+        let child = rest[0..slash_idx].clone()
+        if seen.insert(child.clone()) {
+            entries.push(child)
+        }
+    }
+    entries.sort()
+    entries
+}
+
+/// Returns the number of files stored in this `MemoryDir`.
+pub fn MemoryDir.len(dir: MemoryDir) -> u64 {
+    dir.files.len()
+}
+
+/// Asset reader backed by an in-memory `MemoryDir`.
+pub struct MemoryAssetReader {
+    priv root: MemoryDir
+}
+
+/// Creates a new empty `MemoryAssetReader`.
+pub fn MemoryAssetReader.new() -> MemoryAssetReader {
+    MemoryAssetReader { root: MemoryDir.new() }
+}
+
+/// Wraps an existing `MemoryDir` in a `MemoryAssetReader`.
+pub fn MemoryAssetReader.from_dir(move root: MemoryDir) -> MemoryAssetReader {
+    MemoryAssetReader { root: move root }
+}
+
+/// Writes or replaces an asset file at `path`.
+pub fn MemoryAssetReader.write(mut reader: MemoryAssetReader, path: str, move bytes: Vec<u8>) {
+    reader.root.insert_asset(path, move bytes)
+}
+
+/// Writes or replaces a `.meta` sidecar for `path`.
+pub fn MemoryAssetReader.write_meta(mut reader: MemoryAssetReader, path: str, move bytes: Vec<u8>) {
+    reader.root.insert_meta(path, move bytes)
+}
+
+/// Removes an asset file at `path`, returning `true` if it existed.
+pub fn MemoryAssetReader.remove(mut reader: MemoryAssetReader, path: str) -> bool {
+    reader.root.remove_asset(path).is_some()
+}
+
+/// Reads the raw bytes of the asset at `path`.
+pub fn MemoryAssetReader.read(reader: MemoryAssetReader, path: str) -> Vec<u8> fails { AssetIoError } {
+    let norm = vogelleiche_asset.path.normalize_asset_path(path)
+    match reader.root.get_asset(norm) {
+        .Some(bytes) => bytes
+        .None => {
+            if reader.root.is_dir(norm) {
+                fail .IsDirectory(norm)
+            }
+            fail .NotFound(norm)
+        }
+    }
+}
+
+/// Reads the `.meta` sidecar bytes for `path`.
+pub fn MemoryAssetReader.read_meta(reader: MemoryAssetReader, path: str) -> Vec<u8> fails { AssetIoError } {
+    let norm = vogelleiche_asset.path.normalize_asset_path(path)
+    match reader.root.get_meta(norm) {
+        .Some(bytes) => bytes
+        .None => fail .NotFound("${norm}.meta")
+    }
+}
+
+/// Lists immediate child entries in `dir_path`.
+pub fn MemoryAssetReader.read_directory(reader: MemoryAssetReader, dir_path: str) -> Vec<str> fails { AssetIoError } {
+    let norm = vogelleiche_asset.path.normalize_asset_path(dir_path)
+    if reader.root.exists(norm) {
+        fail .NotDirectory(norm)
+    }
+    if !reader.root.is_dir(norm) {
+        fail .NotFound(norm)
+    }
+    reader.root.list_dir(norm)
+}
+
+/// Returns `true` if `path` is a directory in this reader.
+pub fn MemoryAssetReader.is_directory(reader: MemoryAssetReader, path: str) -> bool {
+    reader.root.is_dir(path)
+}
+
+/// Asset reader backed by the host or virtual `std.sys.Fs` capability.
+pub struct FsAssetReader {
+    priv root: str
+}
+
+/// Creates a new `FsAssetReader` rooted at `root`.
+pub fn FsAssetReader.new(root: str) -> FsAssetReader {
+    FsAssetReader { root: root.clone() }
+}
+
+/// Returns the root directory path of this `FsAssetReader`.
+pub fn FsAssetReader.root(reader: FsAssetReader) -> str {
+    reader.root.clone()
+}
+
+priv fn FsAssetReader.full_path(reader: FsAssetReader, rel_path: str) -> str fails { AssetIoError } {
+    let norm = vogelleiche_asset.path.normalize_asset_path(rel_path)
+    if norm == ".." || norm.starts_with("../") {
+        fail .InvalidPath(rel_path.clone())
+    }
+    if norm.is_empty() {
+        return reader.root.clone()
+    }
+    std.path.join(reader.root, norm)
+}
+
+/// Reads the raw bytes of the asset at `rel_path` via `std.sys.Fs`.
+pub fn FsAssetReader.read(reader: FsAssetReader, rel_path: str) -> Vec<u8> needs { std.sys.Fs } fails { AssetIoError } {
+    let full = reader.full_path(rel_path)?
+    try {
+        std.sys.Fs.read(full)?
+    } catch {
+        err => {
+            if err.kind == .NotFound {
+                fail .NotFound(rel_path.clone())
+            }
+            fail .IoError(full)
+        }
+    }
+}
+
+/// Reads the `.meta` sidecar (`<rel_path>.meta`) via `std.sys.Fs`.
+pub fn FsAssetReader.read_meta(reader: FsAssetReader, rel_path: str) -> Vec<u8> needs { std.sys.Fs } fails { AssetIoError } {
+    reader.read("${rel_path}.meta")?
+}
+
+/// Lists immediate entry names inside `rel_path` via `std.sys.Fs`.
+pub fn FsAssetReader.read_directory(reader: FsAssetReader, rel_path: str) -> Vec<str> needs { std.sys.Fs } fails { AssetIoError } {
+    let full = reader.full_path(rel_path)?
+    let entries = try {
+        std.sys.Fs.list(full)?
+    } catch {
+        err => {
+            if err.kind == .NotFound {
+                fail .NotFound(rel_path.clone())
+            }
+            fail .IoError(full)
+        }
+    }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    names.sort()
+    names
+}
+
+/// Returns `true` if `rel_path` exists under this reader's root via `std.sys.Fs`.
+pub fn FsAssetReader.exists(reader: FsAssetReader, rel_path: str) -> bool needs { std.sys.Fs } {
+    let full = try {
+        reader.full_path(rel_path)?
+    } catch {
+        AssetIoError.InvalidPath(_) => return false
+        AssetIoError.NotFound(_) => return false
+        AssetIoError.IoError(_) => return false
+        AssetIoError.IsDirectory(_) => return false
+        AssetIoError.NotDirectory(_) => return false
+        AssetIoError.SourceNotFound(_) => return false
+    }
+    try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Backing reader implementation for an `AssetSource`.
+pub enum AssetReaderKind {
+    Memory(MemoryAssetReader)
+    Fs(FsAssetReader)
+}
+
+/// A named (or default) asset source pairing an `AssetSourceId` with its reader backend.
+pub struct AssetSource {
+    pub id: vogelleiche_asset.path.AssetSourceId
+    pub reader: AssetReaderKind
+}
+
+/// Creates a memory-backed `AssetSource`.
+pub fn AssetSource.memory(
+    move id: vogelleiche_asset.path.AssetSourceId,
+    move reader: MemoryAssetReader,
+) -> AssetSource {
+    AssetSource { id: move id, reader: .Memory(move reader) }
+}
+
+/// Creates a filesystem-backed `AssetSource`.
+pub fn AssetSource.fs(
+    move id: vogelleiche_asset.path.AssetSourceId,
+    move reader: FsAssetReader,
+) -> AssetSource {
+    AssetSource { id: move id, reader: .Fs(move reader) }
+}
+
+/// Reads asset bytes from this `AssetSource` (supports both `Memory` and `Fs` backends).
+pub fn AssetSource.read_bytes(source: AssetSource, rel_path: str) -> Vec<u8> needs { std.sys.Fs } fails { AssetIoError } {
+    match source.reader {
+        .Memory(mem) => mem.read(rel_path)?
+        .Fs(fs) => fs.read(rel_path)?
+    }
+}
+
+/// Registry mapping `AssetSourceId`s to their configured `AssetSource` backends.
+pub struct AssetSources {
+    priv sources: Map<vogelleiche_asset.path.AssetSourceId, AssetSource>
+}
+
+/// Creates an empty `AssetSources` registry.
+pub fn AssetSources.new() -> AssetSources {
+    AssetSources { sources: Map.new() }
+}
+
+/// Registers (or replaces) an `AssetSource` under its `source.id`.
+pub fn AssetSources.register(mut reg: AssetSources, move source: AssetSource) {
+    let key = source.id.clone_id()
+    reg.sources.insert(key, move source)
+}
+
+/// Returns a read-only view of the `AssetSource` registered for `id`.
+pub fn AssetSources.get(reg: AssetSources, id: vogelleiche_asset.path.AssetSourceId) -> Option<view AssetSource> {
+    reg.sources.get_view(id)
+}
+
+/// Returns `true` if a source is registered for `id`.
+pub fn AssetSources.contains(reg: AssetSources, id: vogelleiche_asset.path.AssetSourceId) -> bool {
+    reg.sources.contains(id)
+}
+
+/// Returns the number of registered sources.
+pub fn AssetSources.len(reg: AssetSources) -> u64 {
+    reg.sources.len()
+}
+
+/// Reads raw asset bytes for `path` from its matching `AssetSource`.
+pub fn AssetSources.read_bytes(reg: AssetSources, path: vogelleiche_asset.path.AssetPath) -> Vec<u8> needs { std.sys.Fs } fails { AssetIoError } {
+    let src_id = path.source()
+    match reg.sources.get_view(src_id) {
+        .Some(src) => src.read_bytes(path.path())?
+        .None => fail .SourceNotFound(std.text.show(src_id))
+    }
+}
+
+/// Reads raw asset bytes for `path` from a `Memory` source without requiring `std.sys.Fs`.
+pub fn AssetSources.read_bytes_memory(reg: AssetSources, path: vogelleiche_asset.path.AssetPath) -> Vec<u8> fails { AssetIoError } {
+    let src_id = path.source()
+    match reg.sources.get_view(src_id) {
+        .Some(src) => match src.reader {
+            .Memory(mem) => mem.read(path.path())?
+            .Fs(_) => fail .IoError("source requires std.sys.Fs capability")
+        }
+        .None => fail .SourceNotFound(std.text.show(src_id))
+    }
+}
