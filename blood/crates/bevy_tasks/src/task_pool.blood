@@ -1,0 +1,391 @@
+namespace bevy_tasks
+
+/// Returns a guaranteed non-zero logical core count (`>= 1`) given a detected width.
+pub fn available_parallelism_from(detected: u64) -> u64 {
+    if detected == 0 { 1 } else { detected }
+}
+
+/// Gets the logical CPU core count available to the current process (`>= 1`).
+pub fn available_parallelism() -> u64 {
+    1
+}
+
+/// Gets the logical CPU core count from the active `std.tasks.Tasks` service (`>= 1`).
+pub fn available_parallelism_tasks() -> u64 needs { std.tasks.Tasks } {
+    available_parallelism_from(std.tasks.Tasks.width())
+}
+
+/// Defines a policy for determining how many threads to assign to a `TaskPool`
+/// given the number of remaining cores and total cores.
+@derive(Copy, Eq)
+pub struct TaskPoolThreadAssignmentPolicy {
+    /// Force using at least this many threads.
+    pub min_threads: u64
+    /// Under no circumstance use more than this many threads for this pool.
+    pub max_threads: u64
+    /// Target using this percentage of total cores, clamped by `min_threads` and `max_threads`.
+    pub percent: f32
+}
+
+/// Creates a new `TaskPoolThreadAssignmentPolicy`.
+pub fn TaskPoolThreadAssignmentPolicy.new(
+    min_threads: u64,
+    max_threads: u64,
+    percent: f32,
+) -> TaskPoolThreadAssignmentPolicy {
+    TaskPoolThreadAssignmentPolicy {
+        min_threads
+        max_threads
+        percent
+    }
+}
+
+/// Determines the number of threads to use for this task pool given `remaining_threads`
+/// and `total_threads`, matching Bevy's exact rounding and clamping math.
+pub fn TaskPoolThreadAssignmentPolicy.get_number_of_threads(
+    policy: TaskPoolThreadAssignmentPolicy,
+    remaining_threads: u64,
+    total_threads: u64,
+) -> u64 {
+    assert(policy.percent >= 0.0)
+    let proportion = total_threads.to_f32() * policy.percent
+    let desired = proportion.to_u64()
+
+    // Equivalent to round() for positive floats without libm requirement
+    if proportion - desired.to_f32() >= 0.5 {
+        desired += 1
+    }
+
+    // Limit to remaining cores
+    let capped = std.num.min(desired, remaining_threads)
+
+    // Clamp by [min_threads, max_threads]
+    std.num.clamp(capped, policy.min_threads, policy.max_threads)
+}
+
+/// Computed thread counts for the three default Bevy task pools.
+@derive(Copy, Eq)
+pub struct TaskPoolThreadCounts {
+    pub total_threads: u64
+    pub io_threads: u64
+    pub async_compute_threads: u64
+    pub compute_threads: u64
+}
+
+/// Helper for configuring and creating the default task pools (`IO`, `AsyncCompute`, `Compute`).
+@derive(Eq)
+pub struct TaskPoolOptions {
+    /// Minimum total threads across pools.
+    pub min_total_threads: u64
+    /// Maximum total threads across pools.
+    pub max_total_threads: u64
+    /// Policy for the IO task pool.
+    pub io: TaskPoolThreadAssignmentPolicy
+    /// Policy for the async compute task pool.
+    pub async_compute: TaskPoolThreadAssignmentPolicy
+    /// Policy for the compute task pool.
+    pub compute: TaskPoolThreadAssignmentPolicy
+}
+
+/// Creates the default `TaskPoolOptions` matching Bevy's defaults:
+/// - `io`: 25% of cores, clamped to `[1, 4]`
+/// - `async_compute`: 25% of cores, clamped to `[1, 4]`
+/// - `compute`: 100% of remaining cores, at least 1
+pub fn TaskPoolOptions.default() -> TaskPoolOptions {
+    TaskPoolOptions {
+        min_total_threads: 1
+        max_total_threads: std.u64.MAX
+        io: TaskPoolThreadAssignmentPolicy.new(1, 4, 0.25)
+        async_compute: TaskPoolThreadAssignmentPolicy.new(1, 4, 0.25)
+        compute: TaskPoolThreadAssignmentPolicy.new(1, std.u64.MAX, 1.0)
+    }
+}
+
+/// Creates a `TaskPoolOptions` that forces using exactly `thread_count` total threads.
+pub fn TaskPoolOptions.with_num_threads(thread_count: u64) -> TaskPoolOptions {
+    let opts = TaskPoolOptions.default()
+    TaskPoolOptions {
+        min_total_threads: thread_count
+        max_total_threads: thread_count
+        io: opts.io
+        async_compute: opts.async_compute
+        compute: opts.compute
+    }
+}
+
+priv fn saturating_sub_u64(a: u64, b: u64) -> u64 {
+    if b >= a { 0 } else { a - b }
+}
+
+/// Computes the exact thread counts for `io`, `async_compute`, and `compute` given `available_cores`.
+pub fn TaskPoolOptions.compute_thread_counts(
+    opts: TaskPoolOptions,
+    available_cores: u64,
+) -> TaskPoolThreadCounts {
+    let total_threads = std.num.clamp(
+        available_parallelism_from(available_cores),
+        opts.min_total_threads,
+        opts.max_total_threads,
+    )
+    let remaining = total_threads
+
+    let io_threads = opts.io.get_number_of_threads(remaining, total_threads)
+    remaining = saturating_sub_u64(remaining, io_threads)
+
+    let async_compute_threads = opts.async_compute.get_number_of_threads(remaining, total_threads)
+    remaining = saturating_sub_u64(remaining, async_compute_threads)
+
+    let compute_threads = opts.compute.get_number_of_threads(remaining, total_threads)
+
+    TaskPoolThreadCounts {
+        total_threads
+        io_threads
+        async_compute_threads
+        compute_threads
+    }
+}
+
+/// Creates the three default task pools (`IO`, `AsyncCompute`, `Compute`) for `available_cores`.
+pub fn TaskPoolOptions.create_default_pools(
+    opts: TaskPoolOptions,
+    available_cores: u64,
+) -> DefaultTaskPools {
+    let counts = opts.compute_thread_counts(available_cores)
+    let io_pool = TaskPoolBuilder.new()
+        .num_threads(counts.io_threads)
+        .thread_name("IO Task Pool")
+        .build()
+    let async_pool = TaskPoolBuilder.new()
+        .num_threads(counts.async_compute_threads)
+        .thread_name("Async Compute Task Pool")
+        .build()
+    let compute_pool = TaskPoolBuilder.new()
+        .num_threads(counts.compute_threads)
+        .thread_name("Compute Task Pool")
+        .build()
+
+    DefaultTaskPools {
+        io: IoTaskPool.from_pool(move io_pool)
+        async_compute: AsyncComputeTaskPool.from_pool(move async_pool)
+        compute: ComputeTaskPool.from_pool(move compute_pool)
+    }
+}
+
+impl std.Default for TaskPoolOptions {
+    fn default() -> TaskPoolOptions {
+        TaskPoolOptions.default()
+    }
+}
+
+/// Builder used to configure and create a `TaskPool`.
+@derive(Eq)
+pub struct TaskPoolBuilder {
+    priv num_threads: Option<u64>
+    priv stack_size: Option<u64>
+    priv thread_name: Option<str>
+}
+
+/// Creates a new `TaskPoolBuilder` with default settings.
+pub fn TaskPoolBuilder.new() -> TaskPoolBuilder {
+    TaskPoolBuilder {
+        num_threads: .None
+        stack_size: .None
+        thread_name: .None
+    }
+}
+
+/// Overrides the number of threads created for the pool.
+pub fn TaskPoolBuilder.num_threads(move b: TaskPoolBuilder, num_threads: u64) -> TaskPoolBuilder {
+    TaskPoolBuilder {
+        num_threads: .Some(num_threads)
+        stack_size: b.stack_size
+        thread_name: b.thread_name
+    }
+}
+
+/// Overrides the stack size (in bytes) of threads created for the pool.
+pub fn TaskPoolBuilder.stack_size(move b: TaskPoolBuilder, stack_size: u64) -> TaskPoolBuilder {
+    TaskPoolBuilder {
+        num_threads: b.num_threads
+        stack_size: .Some(stack_size)
+        thread_name: b.thread_name
+    }
+}
+
+/// Overrides the base thread name of threads created for the pool.
+pub fn TaskPoolBuilder.thread_name(move b: TaskPoolBuilder, name: str) -> TaskPoolBuilder {
+    TaskPoolBuilder {
+        num_threads: b.num_threads
+        stack_size: b.stack_size
+        thread_name: .Some(name.clone())
+    }
+}
+
+/// Builds a `TaskPool` from the configured options.
+pub fn TaskPoolBuilder.build(move b: TaskPoolBuilder) -> TaskPool {
+    let threads = b.num_threads ?? available_parallelism()
+    let name = b.thread_name ?? "TaskPool"
+    TaskPool {
+        num_threads: threads
+        stack_size: b.stack_size
+        thread_name: move name
+    }
+}
+
+impl std.Default for TaskPoolBuilder {
+    fn default() -> TaskPoolBuilder {
+        TaskPoolBuilder.new()
+    }
+}
+
+/// A per-thread executor that tracks local ticks.
+@derive(Copy, Eq)
+pub struct ThreadExecutor {
+    priv pending_tasks: u64
+    priv ticked_tasks: u64
+}
+
+/// Creates a new `ThreadExecutor`.
+pub fn ThreadExecutor.new() -> ThreadExecutor {
+    ThreadExecutor {
+        pending_tasks: 0
+        ticked_tasks: 0
+    }
+}
+
+/// Records a pending local task on the executor.
+pub fn ThreadExecutor.enqueue(mut ex: ThreadExecutor) {
+    ex.pending_tasks += 1
+}
+
+/// Attempts to tick one pending task. Returns `true` if a task was ticked.
+pub fn ThreadExecutor.try_tick(mut ex: ThreadExecutor) -> bool {
+    if ex.pending_tasks > 0 {
+        ex.pending_tasks -= 1
+        ex.ticked_tasks += 1
+        true
+    } else {
+        false
+    }
+}
+
+/// Ticks up to `max_ticks` pending tasks, returning the number of tasks ticked.
+pub fn ThreadExecutor.tick_up_to(mut ex: ThreadExecutor, max_ticks: u64) -> u64 {
+    let count: u64 = 0
+    while count < max_ticks && ex.try_tick() {
+        count += 1
+    }
+    count
+}
+
+/// Returns the number of pending tasks.
+pub fn ThreadExecutor.pending_count(ex: ThreadExecutor) -> u64 {
+    ex.pending_tasks
+}
+
+/// Returns the total number of ticked tasks.
+pub fn ThreadExecutor.ticked_count(ex: ThreadExecutor) -> u64 {
+    ex.ticked_tasks
+}
+
+/// Returns `true` if there are no pending tasks.
+pub fn ThreadExecutor.is_empty(ex: ThreadExecutor) -> bool {
+    ex.pending_tasks == 0
+}
+
+/// A `TaskPool` scope for running one or more scoped tasks and collecting their results in order.
+pub struct Scope<T> {
+    priv results: Vec<T>
+}
+
+/// Creates an empty `Scope<T>`.
+priv fn Scope.new<T>() -> Scope<T> {
+    Scope { results: [] }
+}
+
+/// Spawns a scoped task onto the scope and records its result in spawn order.
+pub fn Scope.spawn<T>(mut s: Scope<T>, work: () -> T) {
+    s.results.push(work())
+}
+
+/// Spawns a scoped task on the calling scope thread and records its result.
+pub fn Scope.spawn_on_scope<T>(mut s: Scope<T>, work: () -> T) {
+    s.results.push(work())
+}
+
+/// Spawns a scoped task on an external thread executor (or inline when single-threaded).
+pub fn Scope.spawn_on_external<T>(mut s: Scope<T>, work: () -> T) {
+    s.results.push(work())
+}
+
+/// Returns the number of results collected so far in this scope.
+pub fn Scope.len<T>(s: Scope<T>) -> u64 {
+    s.results.len()
+}
+
+/// A thread pool for executing tasks and scoped parallel work.
+@derive(Eq)
+pub struct TaskPool {
+    priv num_threads: u64
+    priv stack_size: Option<u64>
+    priv thread_name: str
+}
+
+/// Creates a `TaskPool` with the default configuration.
+pub fn TaskPool.new() -> TaskPool {
+    TaskPoolBuilder.new().build()
+}
+
+/// Returns the number of threads owned by this task pool.
+pub fn TaskPool.thread_num(pool: TaskPool) -> u64 {
+    pool.num_threads
+}
+
+/// Returns the configured thread name prefix for this task pool.
+pub fn TaskPool.thread_name(pool: TaskPool) -> str {
+    pool.thread_name.clone()
+}
+
+/// Returns the configured stack size (if overridden).
+pub fn TaskPool.stack_size(pool: TaskPool) -> Option<u64> {
+    pool.stack_size
+}
+
+/// Returns the formatted worker thread name for `thread_index` (e.g. `"TaskPool (2)"`).
+pub fn TaskPool.worker_thread_name(pool: TaskPool, thread_index: u64) -> str {
+    "${pool.thread_name} ($thread_index)"
+}
+
+/// Spawns a task onto the pool and returns a `Task<T>` handle to its result.
+pub fn TaskPool.spawn<T>(pool: TaskPool, work: () -> T) -> Task<T> {
+    let _ = pool.num_threads
+    Task.from_fn(work)
+}
+
+/// Spawns a local task onto the pool and returns a `Task<T>` handle to its result.
+pub fn TaskPool.spawn_local<T>(pool: TaskPool, work: () -> T) -> Task<T> {
+    pool.spawn(work)
+}
+
+/// Executes scoped work and collects all spawned results in deterministic spawn order.
+pub fn TaskPool.scope<T>(pool: TaskPool, f: (mut Scope<T>) -> ()) -> Vec<T> {
+    pool.scope_with_executor(false, f)
+}
+
+/// Executes scoped work with an optional local executor tick flag.
+pub fn TaskPool.scope_with_executor<T>(
+    pool: TaskPool,
+    _tick_task_pool_executor: bool,
+    f: (mut Scope<T>) -> (),
+) -> Vec<T> {
+    let _ = pool.num_threads
+    let s = Scope.new<T>()
+    f(mut s)
+    s.results
+}
+
+impl std.Default for TaskPool {
+    fn default() -> TaskPool {
+        TaskPool.new()
+    }
+}

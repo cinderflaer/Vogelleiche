@@ -1,0 +1,161 @@
+namespace bevy_utils
+
+/// A cohesive set of per-slot (thread-local style) values of a given type.
+///
+/// Supports lazy slot initialization via `scope` / `scope_or` and bulk draining via
+/// `drain` / `drain_into`.
+pub struct Parallel<T> {
+    priv slots: Vec<Option<T>>
+}
+
+/// Creates a new `Parallel<T>` with 1 initial slot.
+pub fn Parallel.new<T>() -> Parallel<T> {
+    Parallel.with_slots<T>(1)
+}
+
+/// Creates a new `Parallel<T>` pre-sized for `slot_count` worker slots (minimum 1).
+pub fn Parallel.with_slots<T>(slot_count: u64) -> Parallel<T> {
+    let count = if slot_count == 0 { 1 } else { slot_count }
+    let slots: Vec<Option<T>> = Vec.with_capacity(count)
+    for _ in 0..count {
+        slots.push(.None)
+    }
+    Parallel { slots }
+}
+
+/// Returns the number of configured slots.
+pub fn Parallel.slot_count<T>(p: Parallel<T>) -> u64 {
+    p.slots.len()
+}
+
+/// Returns the number of initialized (occupied) slots.
+pub fn Parallel.occupied_slots<T>(p: Parallel<T>) -> u64 {
+    let count: u64 = 0
+    for i in 0..p.slots.len() {
+        if p.slots[i].is_some() {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Clears all stored per-slot values.
+pub fn Parallel.clear<T>(mut p: Parallel<T>) {
+    for i in 0..p.slots.len() {
+        p.slots[i] = .None
+    }
+}
+
+priv fn ensure_slot<T>(mut p: Parallel<T>, slot: u64) {
+    let need = slot + 1
+    if p.slots.len() < need {
+        p.slots.reserve(need - p.slots.len())
+        while p.slots.len() < need {
+            p.slots.push(.None)
+        }
+    }
+}
+
+/// Retrieves the value in `slot` (initializing it with `create` if absent) and runs `f` on it.
+pub fn Parallel.scope_at_or<T: std.Storable, R>(
+    mut p: Parallel<T>,
+    slot: u64,
+    create: () -> T,
+    f: (mut T) -> R,
+) -> R {
+    ensure_slot(mut p, slot)
+    let val = match std.mem.replace(mut p.slots[slot], .None) {
+        .Some(v) => v
+        .None => create()
+    }
+    let result = f(mut val)
+    p.slots[slot] = .Some(move val)
+    result
+}
+
+/// Retrieves the local (slot 0) value (initializing it with `create` if absent) and runs `f` on it.
+pub fn Parallel.scope_or<T: std.Storable, R>(
+    mut p: Parallel<T>,
+    create: () -> T,
+    f: (mut T) -> R,
+) -> R {
+    p.scope_at_or(0, create, f)
+}
+
+/// Retrieves the value in `slot` (initializing it with `Default.default` if absent) and runs `f` on it.
+pub fn Parallel.scope_at<T: Default + std.Storable, R>(
+    mut p: Parallel<T>,
+    slot: u64,
+    f: (mut T) -> R,
+) -> R {
+    p.scope_at_or(slot, { => Default.default() }, f)
+}
+
+/// Retrieves the local (slot 0) value (initializing it with `Default.default` if absent) and runs `f` on it.
+pub fn Parallel.scope<T: Default + std.Storable, R>(mut p: Parallel<T>, f: (mut T) -> R) -> R {
+    p.scope_at(0, f)
+}
+
+/// Borrows the local (slot 0) value if initialized, returning a view.
+pub fn Parallel.borrow_local<T>(p: Parallel<T>) -> Option<view T> {
+    p.borrow_slot(0)
+}
+
+/// Borrows the value at `slot` if initialized, returning a view.
+pub fn Parallel.borrow_slot<T>(p: Parallel<T>, slot: u64) -> Option<view T> {
+    if slot >= p.slots.len() {
+        return .None
+    }
+    match p.slots.get_view(slot) {
+        .Some(opt) => match opt {
+            .Some(v) => .Some(v)
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Runs `f` mutably over every initialized slot value.
+pub fn Parallel.for_each_mut<T: std.Storable>(mut p: Parallel<T>, f: (mut T) -> ()) {
+    for i in 0..p.slots.len() {
+        if std.mem.replace(mut p.slots[i], .None) is .Some(val) {
+            f(mut val)
+            p.slots[i] = .Some(move val)
+        }
+    }
+}
+
+/// Drains all initialized slot values out of `p` into a `Vec<T>`, leaving all slots empty.
+pub fn Parallel.drain_slots<T: std.Storable>(mut p: Parallel<T>) -> Vec<T> {
+    let out: Vec<T> = []
+    for i in 0..p.slots.len() {
+        if std.mem.replace(mut p.slots[i], .None) is .Some(val) {
+            out.push(move val)
+        }
+    }
+    out
+}
+
+/// Drains all enqueued items from all `Vec<T>` slots and appends them into `out`.
+pub fn drain_into<T: std.Storable>(mut p: Parallel<Vec<T>>, mut out: Vec<T>) {
+    for i in 0..p.slots.len() {
+        if std.mem.replace(mut p.slots[i], .None) is .Some(queue) {
+            queue.drain_with { move item =>
+                out.push(move item)
+            }
+        }
+    }
+}
+
+/// Drains all enqueued items from all `Vec<T>` slots into a new `Vec<T>`.
+pub fn drain_all<T: std.Storable>(mut p: Parallel<Vec<T>>) -> Vec<T> {
+    let out: Vec<T> = []
+    drain_into(mut p, mut out)
+    out
+}
+
+impl<T> std.Default for Parallel<T> {
+    fn default() -> Parallel<T> {
+        Parallel.new<T>()
+    }
+}
