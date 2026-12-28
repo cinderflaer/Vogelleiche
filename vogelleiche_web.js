@@ -17,23 +17,23 @@
 
   const CONTROLS_BY_DEMO = {
     0: [
-      ["WASD + MOUSE", "Move, air-strafe & look (Q/E or Arrows turn)"],
-      ["SPACE", "Bunny-hop chain & airborne Wall-Kick"],
-      ["SHIFT / C", "Ground Dash (on floor) / Slam-Storage dive (midair + SPACE)"],
-      ["LMB / F", "Rocket launcher (aim straight down at feet = Rocket Jump)"],
-      ["RMB / G", "Low-G air-glide hover (+ emerald jump-pads)"],
-      ["F11 / R / M", "Fullscreen / Restart / Audio"],
+      ["WASD + Mouse", "Move, air-strafe, and look (Q/E or Arrows turn)"],
+      ["Space", "Bunny-hop chain and airborne wall-kick"],
+      ["Shift / C", "Ground dash on floor, slam-storage dive midair"],
+      ["LMB / F", "Rocket launcher (aim down at feet to rocket jump)"],
+      ["RMB / G", "Low-G air-glide hover"],
+      ["F11 / R / M", "Fullscreen, restart, or toggle audio"],
     ],
     1: [
-      ["A / D or ARROWS", "Strafe starfighter across sector"],
-      ["SPACE / LMB", "Rapid twin-laser cannons"],
-      ["SHIFT", "Invulnerable phase-dash burst"],
-      ["F11 / R / M", "Fullscreen / Restart / Audio"],
+      ["A / D / Arrows", "Strafe starfighter across sector"],
+      ["Space / LMB", "Rapid twin-laser cannons"],
+      ["Shift", "Invulnerable phase-dash burst"],
+      ["F11 / R / M", "Fullscreen, restart, or toggle audio"],
     ],
     2: [
-      ["DRAG / WASD", "Orbit 3D camera yaw & pitch"],
-      ["SPACE", "Toggle continuous turntable spin"],
-      ["F / CLICK", "Toggle SOLID shaded vs WIREFRAME mode"],
+      ["Drag / WASD", "Orbit 3D camera yaw and pitch"],
+      ["Space", "Toggle continuous turntable spin"],
+      ["F / Click", "Toggle solid shaded and wireframe mode"],
       ["R", "Reset orbit camera"],
     ],
   };
@@ -42,6 +42,9 @@
   const ctx = canvas.getContext("2d", { alpha: false });
   const viewportFrame = document.getElementById("viewport-frame");
   const statusPill = document.getElementById("status-pill");
+  const errorOverlay = document.getElementById("error-overlay");
+  const errorDetail = document.getElementById("error-detail");
+  const btnRetry = document.getElementById("btn-retry");
   const controlsBar = document.getElementById("controls-bar");
   const statFps = document.getElementById("stat-fps");
   const statUps = document.getElementById("stat-ups");
@@ -63,6 +66,7 @@
   let audioEnabled = true;
   let audioCtx = null;
   let dragging = false;
+  let rafId = 0;
 
   const keys = new Set();
   let mouseButtons = 0;
@@ -134,49 +138,49 @@
   function playSfx(code) {
     if (!audioEnabled || !audioCtx || audioCtx.state !== "running") return;
     switch (code) {
-      case 1: // ROCKET
+      case 1:
         playNoise(0.22, 0.16, 620);
         playTone("sawtooth", 145, 42, 0.2, 0.12);
         break;
-      case 2: // LASER
+      case 2:
         playTone("square", 820, 240, 0.075, 0.055);
         break;
-      case 3: // HIT
+      case 3:
         playTone("triangle", 220, 90, 0.06, 0.08);
         break;
-      case 4: // KILL
+      case 4:
         playNoise(0.16, 0.12, 1200);
         playTone("sawtooth", 340, 88, 0.16, 0.09);
         break;
-      case 5: { // BHOP
+      case 5: {
         const f = 330 + (bhopPitchStep % 8) * 55;
         bhopPitchStep++;
         playTone("triangle", f, f * 1.25, 0.08, 0.07);
         break;
       }
-      case 6: // SLAM
+      case 6:
         playNoise(0.26, 0.2, 420);
         playTone("sine", 130, 34, 0.24, 0.16);
         break;
-      case 7: // SLAM_LAUNCH
+      case 7:
         playTone("sawtooth", 190, 760, 0.19, 0.1);
         break;
-      case 8: // WALL_KICK
+      case 8:
         playTone("triangle", 180, 440, 0.09, 0.085);
         break;
-      case 9: // GRAV_FLIP
+      case 9:
         playTone("sine", 260, 620, 0.22, 0.09);
         playTone("triangle", 520, 280, 0.22, 0.06);
         break;
-      case 10: // WAVE_CLEAR
+      case 10:
         playTone("square", 440, 660, 0.12, 0.07);
         setTimeout(() => playTone("square", 660, 880, 0.18, 0.07), 90);
         break;
-      case 11: // PLAYER_HIT
+      case 11:
         playNoise(0.14, 0.15, 500);
         playTone("sawtooth", 120, 55, 0.14, 0.11);
         break;
-      case 12: // PICKUP
+      case 12:
         playTone("sine", 540, 960, 0.12, 0.075);
         break;
       default:
@@ -190,7 +194,7 @@
     for (const [key, desc] of items) {
       const row = document.createElement("div");
       row.className = "ctrl-item";
-      const k = document.createElement("span");
+      const k = document.createElement("kbd");
       k.className = "ctrl-key";
       k.textContent = key;
       const d = document.createElement("span");
@@ -226,27 +230,46 @@
     }
   }
 
+  function setButtonLabelWithKbd(btn, label, keyText) {
+    btn.textContent = "";
+    btn.appendChild(document.createTextNode(`${label} `));
+    const kbd = document.createElement("kbd");
+    kbd.textContent = keyText;
+    btn.appendChild(kbd);
+  }
+
   function syncButtonsUi() {
     if (!wasm) return;
     const locked = document.pointerLockElement === canvas;
     const fs = isFullscreen();
     viewportFrame.classList.toggle("is-fs-locked", fs && locked);
 
-    btnAudio.textContent = audioEnabled ? "AUDIO: ON [M]" : "AUDIO: OFF [M]";
+    if (currentDemo === 0) {
+      btnPlay.textContent = "Play & Lock Mouse";
+    } else if (currentDemo === 1) {
+      btnPlay.textContent = "Focus Game";
+    } else {
+      btnPlay.textContent = "Focus Viewport";
+    }
+
+    setButtonLabelWithKbd(btnAudio, audioEnabled ? "Audio: On" : "Audio: Off", "M");
     btnAudio.classList.toggle("is-toggled", audioEnabled);
-    btnFullscreen.textContent = fs ? "EXIT FULLSCREEN [F11]" : "FULLSCREEN [F11]";
+    btnAudio.setAttribute("aria-pressed", String(audioEnabled));
+
+    setButtonLabelWithKbd(btnFullscreen, fs ? "Exit Fullscreen" : "Fullscreen", "F11");
     btnFullscreen.classList.toggle("is-toggled", fs);
+    btnFullscreen.setAttribute("aria-pressed", String(fs));
 
     if (fs && !locked) {
-      statusPill.textContent = "CLICK CANVAS TO LOCK MOUSE \u00B7 ESC EXIT \u00B7 R RESTART";
+      statusPill.textContent = "Click canvas to lock mouse (Esc to exit, R to restart)";
     } else if (locked) {
-      statusPill.textContent = "POINTER LOCKED — ESC TO RELEASE";
+      statusPill.textContent = "Pointer locked (Esc to release)";
     } else if (currentDemo === 2) {
-      statusPill.textContent = "DRAG CANVAS OR WASD TO ORBIT";
+      statusPill.textContent = "Drag canvas or use WASD to orbit";
     } else if (currentDemo === 0) {
-      statusPill.textContent = "CLICK CANVAS TO LOCK MOUSE & PLAY";
+      statusPill.textContent = "Click canvas to lock mouse and play";
     } else {
-      statusPill.textContent = "USE A/D + SPACE TO PLAY";
+      statusPill.textContent = "Use A/D and Space to play";
     }
   }
 
@@ -254,7 +277,9 @@
     currentDemo = demoId;
     bhopPitchStep = 0;
     for (const btn of tabButtons) {
-      btn.classList.toggle("is-active", Number(btn.dataset.demo) === demoId);
+      const active = Number(btn.dataset.demo) === demoId;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", String(active));
     }
     renderControlsLegend(demoId);
     if (wasm) {
@@ -318,19 +343,24 @@
       fpsAccum = 0;
     }
 
-    requestAnimationFrame(frame);
+    rafId = requestAnimationFrame(frame);
   }
 
-  // Input listeners
   window.addEventListener("keydown", (ev) => {
-    if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Tab", "F11"].includes(ev.code)) {
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+
+    const playing = document.pointerLockElement === canvas || document.activeElement === canvas || document.activeElement === document.body;
+    if (playing && ["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(ev.code)) {
       ev.preventDefault();
     }
-    ensureAudio();
     if (ev.code === "F11") {
+      ev.preventDefault();
       toggleFullscreen();
       return;
     }
+    if (!playing && ev.code === "Space") return;
+
+    ensureAudio();
     if (ev.code === "KeyR") {
       pulseButtons |= BTN_RESTART;
       return;
@@ -364,6 +394,7 @@
 
   canvas.addEventListener("mousedown", (ev) => {
     ensureAudio();
+    canvas.focus();
     if (ev.button === 0) mouseButtons |= 1;
     if (ev.button === 2) mouseButtons |= 2;
     if (currentDemo === 0 && document.pointerLockElement !== canvas && canvas.requestPointerLock) {
@@ -428,8 +459,22 @@
     });
   }
 
+  if (btnRetry) {
+    btnRetry.addEventListener("click", () => {
+      boot();
+    });
+  }
+
   async function boot() {
-    renderControlsLegend(0);
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    renderControlsLegend(currentDemo);
+    errorOverlay.hidden = true;
+    statusPill.classList.remove("is-error");
+    statusPill.textContent = "Loading WASM bundle...";
+
     try {
       const resp = await fetch(WASM_URL);
       if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${WASM_URL}`);
@@ -443,11 +488,16 @@
       const stateSize = wasm.vl_state_size() >>> 0;
       statePtr = wasm.blood_alloc(stateSize, 16) >>> 0;
       fbPtr = wasm.blood_alloc(WIDTH * HEIGHT * 4, 16) >>> 0;
-      selectDemo(0);
-      requestAnimationFrame(frame);
+      cachedBuffer = null;
+      imageData = null;
+      lastTs = 0;
+      selectDemo(currentDemo);
+      rafId = requestAnimationFrame(frame);
     } catch (err) {
-      statusPill.textContent = `WASM ERROR: ${err.message}`;
+      statusPill.textContent = "WASM failed to load";
       statusPill.classList.add("is-error");
+      errorDetail.textContent = err.message;
+      errorOverlay.hidden = false;
     }
   }
 
