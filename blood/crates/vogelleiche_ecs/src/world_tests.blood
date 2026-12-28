@@ -1,0 +1,163 @@
+namespace vogelleiche_ecs.world
+
+priv fn enc_u32(v: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_le(v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn dec_u32(opt: Option<Vec<u8>>) -> Option<u32> {
+    match opt {
+        .Some(bytes) => {
+            if bytes.len() == 4 {
+                .Some(std.bytes.load_u32_le(bytes.view_of(), 0))
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+test "world spawn insert remove despawn and swap-remove relocation integrity" {
+    let w = World.new()
+    let pos_id = w.register_component(vogelleiche_ecs.component.ComponentDescriptor.new("Position", .Table, 4, 4))
+    let vel_id = w.register_component(vogelleiche_ecs.component.ComponentDescriptor.new("Velocity", .Table, 4, 4))
+    let tag_id = w.register_component(vogelleiche_ecs.component.ComponentDescriptor.new("ActiveTag", .SparseSet, 0, 1))
+
+    // Spawn 5 entities with (Position, Velocity) in the same archetype & table.
+    let ents: Vec<vogelleiche_ecs.entity.Entity> = []
+    for i in 0..5 {
+        let v = ((i + 1) * 10).to_u32()
+        let e = try {
+            w.spawn_with([
+                ComponentValue.new(pos_id, enc_u32(v)),
+                ComponentValue.new(vel_id, enc_u32(v * 2)),
+            ])?
+        } catch { _ => return assert(false) }
+        ents.push(e)
+    }
+    assert(w.entity_count() == 5)
+
+    // Attach sparse-set ZST tag to entity 1 and entity 3 (creates shared-table archetype!).
+    let empty_bytes: Vec<u8> = []
+    try {
+        w.insert_component(ents[1], tag_id, empty_bytes.view_of())?
+        w.insert_component(ents[3], tag_id, empty_bytes.view_of())?
+    } catch { _ => return assert(false) }
+    assert(w.has_component(ents[1], tag_id))
+    assert(w.has_component(ents[3], tag_id))
+    assert(!w.has_component(ents[0], tag_id))
+
+    // Despawn entity 0 (first) and entity 2 (middle) -> triggers swap-remove across both archetypes & shared table!
+    assert(w.despawn(ents[0]))
+    assert(!w.despawn(ents[0]))
+    assert(w.despawn(ents[2]))
+    assert(w.entity_count() == 3)
+
+    // Verify all remaining entities still resolve to their exact Position, Velocity, and ActiveTag!
+    assert(dec_u32(w.get_component(ents[1], pos_id)) == .Some(20))
+    assert(dec_u32(w.get_component(ents[1], vel_id)) == .Some(40))
+    assert(w.has_component(ents[1], tag_id))
+
+    assert(dec_u32(w.get_component(ents[3], pos_id)) == .Some(40))
+    assert(dec_u32(w.get_component(ents[3], vel_id)) == .Some(80))
+    assert(w.has_component(ents[3], tag_id))
+
+    assert(dec_u32(w.get_component(ents[4], pos_id)) == .Some(50))
+    assert(dec_u32(w.get_component(ents[4], vel_id)) == .Some(100))
+    assert(!w.has_component(ents[4], tag_id))
+
+    // Remove Velocity from entity 3 and verify Position + ActiveTag survive.
+    let removed_vel = try { w.remove_component(ents[3], vel_id)? } catch { _ => return assert(false) }
+    assert(dec_u32(removed_vel) == .Some(80))
+    assert(!w.has_component(ents[3], vel_id))
+    assert(dec_u32(w.get_component(ents[3], pos_id)) == .Some(40))
+    assert(w.has_component(ents[3], tag_id))
+}
+
+test "world required components auto-inserted on spawn" {
+    let w = World.new()
+    let transform_id = w.register_component(vogelleiche_ecs.component.ComponentDescriptor.new("Transform", .Table, 4, 4))
+    let global_id = w.register_component(vogelleiche_ecs.component.ComponentDescriptor.new("GlobalTransform", .Table, 4, 4))
+    try {
+        w.register_required_component(transform_id, global_id, enc_u32(999))?
+    } catch { _ => return assert(false) }
+
+    let e = try {
+        w.spawn_with([ComponentValue.new(transform_id, enc_u32(7))])?
+    } catch { _ => return assert(false) }
+    assert(dec_u32(w.get_component(e, transform_id)) == .Some(7))
+    assert(dec_u32(w.get_component(e, global_id)) == .Some(999))
+}
+
+test "world query filters with without changed added and or" {
+    let w = World.new()
+    let a_id = w.register_component(vogelleiche_ecs.component.ComponentDescriptor.new("A", .Table, 4, 4))
+    let b_id = w.register_component(vogelleiche_ecs.component.ComponentDescriptor.new("B", .Table, 4, 4))
+
+    // Tick 1: spawn e0(A), e1(A, B), e2(B).
+    let e0 = try { w.spawn_with([ComponentValue.new(a_id, enc_u32(1))])? } catch { _ => return assert(false) }
+    let e1 = try {
+        w.spawn_with([
+            ComponentValue.new(a_id, enc_u32(2)),
+            ComponentValue.new(b_id, enc_u32(20)),
+        ])?
+    } catch { _ => return assert(false) }
+    let e2 = try { w.spawn_with([ComponentValue.new(b_id, enc_u32(30))])? } catch { _ => return assert(false) }
+
+    // With(A) & Without(B) -> only e0.
+    let only_a = w.query_entities(QueryFilter.and([QueryFilter.with(a_id), QueryFilter.without(b_id)]))
+    assert(only_a.len() == 1)
+    assert(only_a[0] == e0)
+
+    // Added(A) on tick 1 (last=0, cur=1) -> e0, e1.
+    let added_a = w.query_entities(QueryFilter.added(a_id))
+    assert(added_a.len() == 2)
+
+    // Advance to tick 2, mutate only e1's A.
+    let _ = w.increment_change_tick()
+    try { w.insert_component(e1, a_id, enc_u32(22).view_of())? } catch { _ => return assert(false) }
+
+    // Changed(A) on tick 2 -> only e1; Added(A) on tick 2 -> empty!
+    let changed_a = w.query_entities(QueryFilter.changed(a_id))
+    assert(changed_a.len() == 1)
+    assert(changed_a[0] == e1)
+    let added_a_t2 = w.query_entities(QueryFilter.added(a_id))
+    assert(added_a_t2.len() == 0)
+
+    // Or(With(A), With(B)) -> all 3 entities (e0, e1, e2).
+    let either = w.query_entities(QueryFilter.or([QueryFilter.with(a_id), QueryFilter.with(b_id)]))
+    assert(either.len() == 3)
+    assert(either.contains(e0))
+    assert(either.contains(e1))
+    assert(either.contains(e2))
+}
+
+test "world resources and command queue" {
+    let w = World.new()
+    let hp_id = w.register_component(vogelleiche_ecs.component.ComponentDescriptor.new("Health", .Table, 4, 4))
+    let score_res = w.register_resource(vogelleiche_ecs.component.ComponentDescriptor.new_resource("Score", 4, 4))
+
+    let e0 = w.spawn_empty()
+    let q = CommandQueue.new()
+    q.insert_component(e0, hp_id, enc_u32(100))
+    q.spawn_with([ComponentValue.new(hp_id, enc_u32(50))])
+    q.insert_resource(score_res, enc_u32(42))
+    assert(q.len() == 3)
+
+    try { q.apply(mut w)? } catch { _ => return assert(false) }
+    assert(q.is_empty())
+    assert(w.entity_count() == 2)
+    assert(dec_u32(w.get_component(e0, hp_id)) == .Some(100))
+    assert(w.contains_resource(score_res))
+    assert(dec_u32(w.get_resource(score_res)) == .Some(42))
+
+    // Remove resource via CommandQueue.
+    q.remove_resource(score_res)
+    q.despawn(e0)
+    try { q.apply(mut w)? } catch { _ => return assert(false) }
+    assert(!w.contains_resource(score_res))
+    assert(!w.contains_entity(e0))
+    assert(w.entity_count() == 1)
+}

@@ -1,0 +1,142 @@
+namespace vogelleiche_utils
+
+/// A fixed-width bitset Bloom filter parameterized by the number of `u64` segments
+/// (`segments * 64` total bits) and the number of hash functions `num_hashes`.
+///
+/// `segments * 64` should be at least the number of items you plan to insert.
+/// `num_hashes` controls false-positive rate (2 is the default).
+@derive(Eq)
+pub struct BloomFilter {
+    priv bits: Vec<u64>
+    priv num_hashes: u64
+}
+
+@overflow(wrap)
+priv fn bloom_bit_index(h1: u64, h2: u64, i: u64, bit_count: u64) -> u64 {
+    (h1 + i * h2) % bit_count
+}
+
+priv fn split_hash(h: u64) -> (u64, u64) {
+    let h1 = h & 0xFFFF_FFFF
+    let h2 = h >> 32
+    (h1, h2)
+}
+
+/// Creates a new, empty Bloom filter with `segments` 64-bit words and `num_hashes` hash functions.
+///
+/// `segments` is clamped to at least 1, and `num_hashes` to at least 1.
+pub fn BloomFilter.new(segments: u64, num_hashes: u64) -> BloomFilter {
+    let segs = if segments == 0 { 1 } else { segments }
+    let hashes = if num_hashes == 0 { 1 } else { num_hashes }
+    BloomFilter {
+        bits: Vec.filled<u64>(segs, 0)
+        num_hashes: hashes
+    }
+}
+
+/// Creates a new, empty Bloom filter with `segments` 64-bit words and the default 2 hash functions.
+pub fn BloomFilter.with_segments(segments: u64) -> BloomFilter {
+    BloomFilter.new(segments, 2)
+}
+
+/// Creates a default Bloom filter with 1 segment (64 bits) and 2 hash functions.
+pub fn BloomFilter.default() -> BloomFilter {
+    BloomFilter.new(1, 2)
+}
+
+/// Returns the total number of bits in the filter (`segments * 64`).
+pub fn BloomFilter.bit_count(bf: BloomFilter) -> u64 {
+    bf.bits.len() * 64
+}
+
+/// Returns the number of 64-bit segments in the filter.
+pub fn BloomFilter.segment_count(bf: BloomFilter) -> u64 {
+    bf.bits.len()
+}
+
+/// Returns the number of hash functions used per operation.
+pub fn BloomFilter.hash_count(bf: BloomFilter) -> u64 {
+    bf.num_hashes
+}
+
+/// Inserts a pre-computed 64-bit hash into the filter.
+pub fn BloomFilter.insert_hash(mut bf: BloomFilter, hash: u64) {
+    let (h1, h2) = split_hash(hash)
+    let m = bf.bits.len() * 64
+    for i in 0..bf.num_hashes {
+        let idx = bloom_bit_index(h1, h2, i, m)
+        let word = idx / 64
+        let bit = idx % 64
+        bf.bits[word] = bf.bits[word] | (1 << bit)
+    }
+}
+
+/// Checks if the filter might contain the given pre-computed 64-bit hash.
+pub fn BloomFilter.contains_hash(bf: BloomFilter, hash: u64) -> bool {
+    let (h1, h2) = split_hash(hash)
+    let m = bf.bits.len() * 64
+    for i in 0..bf.num_hashes {
+        let idx = bloom_bit_index(h1, h2, i, m)
+        let word = idx / 64
+        let bit = idx % 64
+        if (bf.bits[word] & (1 << bit)) == 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Combined `contains_hash` and `insert_hash`.
+///
+/// Returns `true` if the hash was already possibly present, otherwise inserts it and returns `false`.
+pub fn BloomFilter.check_insert_hash(mut bf: BloomFilter, hash: u64) -> bool {
+    let present = bf.contains_hash(hash)
+    if !present {
+        bf.insert_hash(hash)
+    }
+    present
+}
+
+/// Inserts a hashable value into the filter.
+pub fn BloomFilter.insert<T: Hash>(mut bf: BloomFilter, item: T) {
+    let h = std.hash.mix64(Hash.hash(item))
+    bf.insert_hash(h)
+}
+
+/// Checks if the filter might contain the given hashable value.
+pub fn BloomFilter.contains<T: Hash>(bf: BloomFilter, item: T) -> bool {
+    let h = std.hash.mix64(Hash.hash(item))
+    bf.contains_hash(h)
+}
+
+/// Combined `contains` and `insert`.
+///
+/// Returns `true` if the value was already in the filter.
+/// Adds the value to the filter if it was not already present.
+pub fn BloomFilter.check_insert<T: Hash>(mut bf: BloomFilter, item: T) -> bool {
+    let h = std.hash.mix64(Hash.hash(item))
+    bf.check_insert_hash(h)
+}
+
+/// Resets all bits in the filter to zero.
+pub fn BloomFilter.clear(mut bf: BloomFilter) {
+    for i in 0..bf.bits.len() {
+        bf.bits[i] = 0
+    }
+}
+
+/// Returns `true` if no bits are set in the filter.
+pub fn BloomFilter.is_empty(bf: BloomFilter) -> bool {
+    for i in 0..bf.bits.len() {
+        if bf.bits[i] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+impl std.Default for BloomFilter {
+    fn default() -> BloomFilter {
+        BloomFilter.new(1, 2)
+    }
+}

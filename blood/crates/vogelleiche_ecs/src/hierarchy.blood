@@ -1,0 +1,248 @@
+namespace vogelleiche_ecs.hierarchy
+
+/// Relationship component pointing from a child entity to its parent entity.
+@derive(Copy, Eq, Hash)
+pub struct ChildOf {
+    pub parent: vogelleiche_ecs.entity.Entity
+}
+
+pub fn ChildOf.new(parent: vogelleiche_ecs.entity.Entity) -> ChildOf {
+    ChildOf { parent }
+}
+
+pub fn ChildOf.parent(c: ChildOf) -> vogelleiche_ecs.entity.Entity {
+    c.parent
+}
+
+/// Encodes `ChildOf` into an 8-byte little-endian buffer for `World` storage.
+pub fn ChildOf.to_bytes(c: ChildOf) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(8)
+    buf.push_u64_le(c.parent.to_bits())
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes `ChildOf` from an 8-byte little-endian slice.
+pub fn ChildOf.from_bytes(bytes: [u8]) -> Option<ChildOf> {
+    if bytes.len() != 8 {
+        return .None
+    }
+    let bits = std.bytes.load_u64_le(bytes, 0)
+    .Some(ChildOf { parent: vogelleiche_ecs.entity.Entity.from_bits(bits) })
+}
+
+/// Relationship target component storing the ordered list of direct child entities.
+pub struct Children {
+    pub entities: Vec<vogelleiche_ecs.entity.Entity>
+}
+
+pub fn Children.new() -> Children {
+    Children { entities: [] }
+}
+
+pub fn Children.len(c: Children) -> u64 {
+    c.entities.len()
+}
+
+pub fn Children.is_empty(c: Children) -> bool {
+    c.entities.is_empty()
+}
+
+pub fn Children.contains(c: Children, entity: vogelleiche_ecs.entity.Entity) -> bool {
+    c.entities.contains(entity)
+}
+
+pub fn Children.push(mut c: Children, entity: vogelleiche_ecs.entity.Entity) {
+    if !c.entities.contains(entity) {
+        c.entities.push(entity)
+    }
+}
+
+pub fn Children.remove(mut c: Children, entity: vogelleiche_ecs.entity.Entity) -> bool {
+    let kept: Vec<vogelleiche_ecs.entity.Entity> = []
+    let found = false
+    for i in 0..c.entities.len() {
+        if c.entities[i] == entity {
+            found = true
+        } else {
+            kept.push(c.entities[i])
+        }
+    }
+    c.entities = move kept
+    found
+}
+
+/// Component IDs for hierarchy relationships stored inside a `World`.
+@derive(Copy, Eq)
+pub struct HierarchyComponents {
+    pub child_of_id: vogelleiche_ecs.component.ComponentId
+}
+
+/// Registers hierarchy relationship components (`ChildOf`) in `world`.
+pub fn register_hierarchy(mut world: vogelleiche_ecs.world.World) -> HierarchyComponents {
+    let desc = vogelleiche_ecs.component.ComponentDescriptor.new(
+        "vogelleiche_ecs.hierarchy.ChildOf",
+        .Table,
+        8,
+        8,
+    )
+    let child_of_id = world.register_component(move desc)
+    HierarchyComponents { child_of_id }
+}
+
+/// Sets `parent` as the parent of `child` by inserting `ChildOf(parent)` on `child`.
+pub fn set_parent(
+    mut world: vogelleiche_ecs.world.World,
+    h: HierarchyComponents,
+    child: vogelleiche_ecs.entity.Entity,
+    parent: vogelleiche_ecs.entity.Entity,
+) fails { vogelleiche_ecs.world.WorldError } {
+    if !world.contains_entity(parent) || !world.contains_entity(child) {
+        fail .EntityNotFound
+    }
+    let bytes = ChildOf.new(parent).to_bytes()
+    world.insert_component(child, h.child_of_id, bytes.view_of())?
+}
+
+/// Removes the `ChildOf` relationship from `child`.
+pub fn remove_parent(
+    mut world: vogelleiche_ecs.world.World,
+    h: HierarchyComponents,
+    child: vogelleiche_ecs.entity.Entity,
+) fails { vogelleiche_ecs.world.WorldError } {
+    let _ = world.remove_component(child, h.child_of_id)?
+}
+
+/// Returns the direct parent of `entity`, if any.
+pub fn parent_of(
+    world: vogelleiche_ecs.world.World,
+    h: HierarchyComponents,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Option<vogelleiche_ecs.entity.Entity> {
+    let bytes = match world.get_component(entity, h.child_of_id) {
+        .Some(b) => b
+        .None => return .None
+    }
+    match ChildOf.from_bytes(bytes.view_of()) {
+        .Some(c) => .Some(c.parent)
+        .None => .None
+    }
+}
+
+/// Returns all direct children of `parent` currently alive in `world`.
+pub fn children_of(
+    world: vogelleiche_ecs.world.World,
+    h: HierarchyComponents,
+    parent: vogelleiche_ecs.entity.Entity,
+) -> Vec<vogelleiche_ecs.entity.Entity> {
+    let with_parent = world.query_entities(vogelleiche_ecs.world.QueryFilter.with(h.child_of_id))
+    let out: Vec<vogelleiche_ecs.entity.Entity> = []
+    for i in 0..with_parent.len() {
+        let e = with_parent[i]
+        if parent_of(world, h, e) is .Some(p) {
+            if p == parent {
+                out.push(e)
+            }
+        }
+    }
+    out
+}
+
+/// Returns the ancestor chain of `entity` from immediate parent up to the root (cycle-safe).
+pub fn ancestors(
+    world: vogelleiche_ecs.world.World,
+    h: HierarchyComponents,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Vec<vogelleiche_ecs.entity.Entity> {
+    let out: Vec<vogelleiche_ecs.entity.Entity> = []
+    let seen = vogelleiche_ecs.entity.EntityHashSet.new()
+    let _ = seen.insert(entity)
+    let cur = entity
+    while parent_of(world, h, cur) is .Some(p) {
+        if !world.contains_entity(p) || seen.contains(p) {
+            break
+        }
+        let _ = seen.insert(p)
+        out.push(p)
+        cur = p
+    }
+    out
+}
+
+/// Returns all descendants of `root` in breadth-first order (excluding `root`, cycle-safe).
+pub fn descendants_bfs(
+    world: vogelleiche_ecs.world.World,
+    h: HierarchyComponents,
+    root: vogelleiche_ecs.entity.Entity,
+) -> Vec<vogelleiche_ecs.entity.Entity> {
+    let out: Vec<vogelleiche_ecs.entity.Entity> = []
+    let seen = vogelleiche_ecs.entity.EntityHashSet.new()
+    let _ = seen.insert(root)
+    let queue: Vec<vogelleiche_ecs.entity.Entity> = [root]
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        let kids = children_of(world, h, cur)
+        for i in 0..kids.len() {
+            let k = kids[i]
+            if !seen.contains(k) {
+                let _ = seen.insert(k)
+                out.push(k)
+                queue.push(k)
+            }
+        }
+    }
+    out
+}
+
+/// Returns all descendants of `root` in pre-order depth-first order (excluding `root`, cycle-safe).
+pub fn descendants_dfs(
+    world: vogelleiche_ecs.world.World,
+    h: HierarchyComponents,
+    root: vogelleiche_ecs.entity.Entity,
+) -> Vec<vogelleiche_ecs.entity.Entity> {
+    let out: Vec<vogelleiche_ecs.entity.Entity> = []
+    let seen = vogelleiche_ecs.entity.EntityHashSet.new()
+    let _ = seen.insert(root)
+    let stack: Vec<vogelleiche_ecs.entity.Entity> = [root]
+    while !stack.is_empty() {
+        let cur = try { stack.pop()? } catch { NotFound => break }
+        let kids = children_of(world, h, cur)
+        // Push children in reverse so the first child is popped first.
+        let rem = kids.len()
+        while rem > 0 {
+            rem -= 1
+            let k = kids[rem]
+            if !seen.contains(k) {
+                let _ = seen.insert(k)
+                stack.push(k)
+            }
+        }
+        if cur != root {
+            out.push(cur)
+        }
+    }
+    out
+}
+
+/// Despawns `root` and all of its descendants, returning the total number of despawned entities.
+pub fn despawn_recursive(
+    mut world: vogelleiche_ecs.world.World,
+    h: HierarchyComponents,
+    root: vogelleiche_ecs.entity.Entity,
+) -> u64 {
+    let desc = descendants_bfs(world, h, root)
+    let count: u64 = 0
+    // Despawn leaves-first (reverse BFS order) then root.
+    let rem = desc.len()
+    while rem > 0 {
+        rem -= 1
+        if world.despawn(desc[rem]) {
+            count += 1
+        }
+    }
+    if world.despawn(root) {
+        count += 1
+    }
+    count
+}

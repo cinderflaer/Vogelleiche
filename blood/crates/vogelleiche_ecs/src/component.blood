@@ -1,0 +1,329 @@
+namespace vogelleiche_ecs.component
+
+/// Errors returned by component registration and required-component setup.
+@derive(Copy, Eq)
+pub enum ComponentError {
+    /// Component ID has not been registered.
+    NotRegistered
+    /// Invalid alignment (zero or not a power of two).
+    InvalidAlignment
+    /// Registering this required component would create a cycle.
+    RequiredCycle
+    /// Default byte buffer length does not match the required component's `item_size`.
+    DefaultSizeMismatch
+}
+
+/// Unique identifier for a registered component or resource type in a `World`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct ComponentId {
+    pub id: u32
+}
+
+/// Creates a `ComponentId` from a raw `u32`.
+pub fn ComponentId.new(id: u32) -> ComponentId {
+    ComponentId { id }
+}
+
+/// Returns the underlying `u64` index of this `ComponentId`.
+pub fn ComponentId.index(c: ComponentId) -> u64 {
+    c.id.to_u64()
+}
+
+/// Returns the underlying `u32` ID.
+pub fn ComponentId.raw(c: ComponentId) -> u32 {
+    c.id
+}
+
+/// Storage backend for a component type.
+@derive(Copy, Eq, Hash)
+pub enum StorageType {
+    /// Dense archetype table columns (optimal for iteration).
+    Table
+    /// Sparse-set storage (optimal for frequent insert/remove).
+    SparseSet
+}
+
+/// Metadata describing a component or resource layout and behavior.
+pub struct ComponentDescriptor {
+    pub name: vogelleiche_utils.DebugName
+    pub type_id: vogelleiche_platform.collections.TypeId
+    pub storage_type: StorageType
+    pub item_size: u64
+    pub item_align: u64
+    pub is_mutable: bool
+}
+
+/// Creates a mutable `ComponentDescriptor` deriving `TypeId` from `name`.
+pub fn ComponentDescriptor.new(
+    name: str,
+    storage_type: StorageType,
+    item_size: u64,
+    item_align: u64,
+) -> ComponentDescriptor {
+    ComponentDescriptor {
+        name: vogelleiche_utils.DebugName.new(name)
+        type_id: vogelleiche_platform.collections.TypeId.of_name(name)
+        storage_type
+        item_size
+        item_align
+        is_mutable: true
+    }
+}
+
+/// Creates a mutable `ComponentDescriptor` with an explicit `TypeId`.
+pub fn ComponentDescriptor.new_with_type_id(
+    name: str,
+    type_id: vogelleiche_platform.collections.TypeId,
+    storage_type: StorageType,
+    item_size: u64,
+    item_align: u64,
+) -> ComponentDescriptor {
+    ComponentDescriptor {
+        name: vogelleiche_utils.DebugName.new(name)
+        type_id
+        storage_type
+        item_size
+        item_align
+        is_mutable: true
+    }
+}
+
+/// Creates a `ComponentDescriptor` suitable for a `World` resource.
+pub fn ComponentDescriptor.new_resource(
+    name: str,
+    item_size: u64,
+    item_align: u64,
+) -> ComponentDescriptor {
+    ComponentDescriptor.new(name, .Table, item_size, item_align)
+}
+
+/// Returns a copy of this descriptor with `is_mutable` set to `mutable`.
+pub fn ComponentDescriptor.with_mutable(move d: ComponentDescriptor, mutable: bool) -> ComponentDescriptor {
+    ComponentDescriptor {
+        name: move d.name
+        type_id: d.type_id
+        storage_type: d.storage_type
+        item_size: d.item_size
+        item_align: d.item_align
+        is_mutable: mutable
+    }
+}
+
+/// Registered information about a single component or resource.
+pub struct ComponentInfo {
+    pub id: ComponentId
+    pub descriptor: ComponentDescriptor
+}
+
+pub fn ComponentInfo.id(info: ComponentInfo) -> ComponentId {
+    info.id
+}
+
+pub fn ComponentInfo.name(info: ComponentInfo) -> str {
+    info.descriptor.name.as_string()
+}
+
+pub fn ComponentInfo.storage_type(info: ComponentInfo) -> StorageType {
+    info.descriptor.storage_type
+}
+
+pub fn ComponentInfo.item_size(info: ComponentInfo) -> u64 {
+    info.descriptor.item_size
+}
+
+pub fn ComponentInfo.item_align(info: ComponentInfo) -> u64 {
+    info.descriptor.item_align
+}
+
+pub fn ComponentInfo.is_mutable(info: ComponentInfo) -> bool {
+    info.descriptor.is_mutable
+}
+
+/// Single required-component specification with default serialized bytes and inheritance depth.
+pub struct RequiredComponentEntry {
+    pub component_id: ComponentId
+    pub default_bytes: Vec<u8>
+    pub inheritance_depth: u16
+}
+
+/// Set of components automatically required when a target component is inserted.
+pub struct RequiredComponents {
+    priv entries: Map<ComponentId, RequiredComponentEntry>
+}
+
+pub fn RequiredComponents.new() -> RequiredComponents {
+    RequiredComponents { entries: Map.new() }
+}
+
+pub fn RequiredComponents.len(r: RequiredComponents) -> u64 {
+    r.entries.len()
+}
+
+pub fn RequiredComponents.is_empty(r: RequiredComponents) -> bool {
+    r.entries.is_empty()
+}
+
+pub fn RequiredComponents.contains(r: RequiredComponents, id: ComponentId) -> bool {
+    r.entries.contains(id)
+}
+
+/// Registers a required component entry; shallower `inheritance_depth` takes precedence.
+pub fn RequiredComponents.register(
+    mut r: RequiredComponents,
+    id: ComponentId,
+    move default_bytes: Vec<u8>,
+    inheritance_depth: u16,
+) {
+    let should_insert = match r.entries.get_view(id) {
+        .Some(existing) => inheritance_depth <= existing.inheritance_depth
+        .None => true
+    }
+    if should_insert {
+        r.entries.insert(id, RequiredComponentEntry {
+            component_id: id
+            default_bytes: move default_bytes
+            inheritance_depth
+        })
+    }
+}
+
+/// Returns all required component entries as a cloned vector.
+pub fn RequiredComponents.to_vec(r: RequiredComponents) -> Vec<RequiredComponentEntry> {
+    let out: Vec<RequiredComponentEntry> = []
+    let keys = r.entries.keys()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if r.entries.get_view(k) is .Some(entry) {
+            out.push(entry.to_owned())
+        }
+    }
+    out
+}
+
+/// Registry of all components, resources, and required-component relationships in a `World`.
+pub struct Components {
+    priv infos: Vec<ComponentInfo>
+    priv indices: vogelleiche_platform.collections.TypeIdMap<ComponentId>
+    priv resource_indices: vogelleiche_platform.collections.TypeIdMap<ComponentId>
+    priv required: Map<ComponentId, RequiredComponents>
+}
+
+/// Creates an empty `Components` registry.
+pub fn Components.new() -> Components {
+    Components {
+        infos: []
+        indices: vogelleiche_platform.collections.TypeIdMap.new()
+        resource_indices: vogelleiche_platform.collections.TypeIdMap.new()
+        required: Map.new()
+    }
+}
+
+/// Returns the total number of registered components and resources.
+pub fn Components.len(c: Components) -> u64 {
+    c.infos.len()
+}
+
+/// Returns `true` if no components or resources have been registered.
+pub fn Components.is_empty(c: Components) -> bool {
+    c.infos.is_empty()
+}
+
+/// Registers a component descriptor, returning its existing `ComponentId` if already registered.
+pub fn Components.register_component(mut c: Components, move desc: ComponentDescriptor) -> ComponentId {
+    let tid = desc.type_id
+    if c.indices.get(tid) is .Some(existing) {
+        return existing
+    }
+    let id = ComponentId.new(c.infos.len().to_u32())
+    c.infos.push(ComponentInfo {
+        id
+        descriptor: move desc
+    })
+    let _ = c.indices.insert(tid, id)
+    id
+}
+
+/// Registers a resource descriptor, returning its existing `ComponentId` if already registered.
+pub fn Components.register_resource(mut c: Components, move desc: ComponentDescriptor) -> ComponentId {
+    let tid = desc.type_id
+    if c.resource_indices.get(tid) is .Some(existing) {
+        return existing
+    }
+    let id = ComponentId.new(c.infos.len().to_u32())
+    c.infos.push(ComponentInfo {
+        id
+        descriptor: move desc
+    })
+    let _ = c.resource_indices.insert(tid, id)
+    id
+}
+
+/// Looks up the `ComponentId` of a registered component by `TypeId`.
+pub fn Components.component_id(c: Components, type_id: vogelleiche_platform.collections.TypeId) -> Option<ComponentId> {
+    c.indices.get(type_id)
+}
+
+/// Looks up the `ComponentId` of a registered resource by `TypeId`.
+pub fn Components.resource_id(c: Components, type_id: vogelleiche_platform.collections.TypeId) -> Option<ComponentId> {
+    c.resource_indices.get(type_id)
+}
+
+/// Returns a read-only view of the `ComponentInfo` for `id`, if registered.
+pub fn Components.get_info(c: Components, id: ComponentId) -> Option<view ComponentInfo> {
+    c.infos.get_view(id.index())
+}
+
+/// Returns `true` if `id` is registered.
+pub fn Components.contains(c: Components, id: ComponentId) -> bool {
+    id.index() < c.infos.len()
+}
+
+/// Registers that `target` requires `required_id` with `default_bytes`, propagating
+/// transitive requirements from `required_id` into `target`.
+pub fn Components.register_required_component(
+    mut c: Components,
+    target: ComponentId,
+    required_id: ComponentId,
+    move default_bytes: Vec<u8>,
+) fails { ComponentError } {
+    if !c.contains(target) || !c.contains(required_id) {
+        fail .NotRegistered
+    }
+    if target == required_id {
+        fail .RequiredCycle
+    }
+    let req_info = match c.get_info(required_id) {
+        .Some(info) => info.descriptor.item_size
+        .None => fail .NotRegistered
+    }
+    if default_bytes.len() != req_info {
+        fail .DefaultSizeMismatch
+    }
+    // Check if required_id already transitively requires target (cycle detection).
+    let transitive = c.get_required_components(required_id)
+    for i in 0..transitive.len() {
+        if transitive[i].component_id == target {
+            fail .RequiredCycle
+        }
+    }
+    // Ensure target has a RequiredComponents bucket.
+    if !c.required.contains(target) {
+        c.required.insert(target, RequiredComponents.new())
+    }
+    let _ = c.required.modify(target) { mut reqs =>
+        reqs.register(required_id, default_bytes.clone(), 0)
+        for i in 0..transitive.len() {
+            let entry = transitive[i].clone()
+            let next_depth = entry.inheritance_depth + 1
+            reqs.register(entry.component_id, move entry.default_bytes, next_depth)
+        }
+    }
+}
+
+/// Returns all required components (direct and transitive) for `target`.
+pub fn Components.get_required_components(c: Components, target: ComponentId) -> Vec<RequiredComponentEntry> {
+    match c.required.get_view(target) {
+        .Some(reqs) => reqs.to_vec()
+        .None => []
+    }
+}

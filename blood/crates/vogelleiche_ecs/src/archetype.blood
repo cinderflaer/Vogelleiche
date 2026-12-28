@@ -1,0 +1,369 @@
+namespace vogelleiche_ecs.archetype
+
+/// Unique identifier for an `Archetype` inside `Archetypes`.
+@derive(Copy, Eq, Hash)
+pub struct ArchetypeId {
+    pub id: u32
+}
+
+/// The empty archetype (ID 0), containing entities with no components.
+pub const EMPTY_ARCHETYPE_ID: ArchetypeId = ArchetypeId { id: 0 }
+
+/// Sentinel invalid `ArchetypeId`.
+pub const INVALID_ARCHETYPE_ID: ArchetypeId = ArchetypeId { id: 0xFFFF_FFFF }
+
+pub fn ArchetypeId.new(id: u32) -> ArchetypeId {
+    ArchetypeId { id }
+}
+
+pub fn ArchetypeId.empty() -> ArchetypeId {
+    EMPTY_ARCHETYPE_ID
+}
+
+pub fn ArchetypeId.invalid() -> ArchetypeId {
+    INVALID_ARCHETYPE_ID
+}
+
+pub fn ArchetypeId.index(a: ArchetypeId) -> u64 {
+    a.id.to_u64()
+}
+
+/// Row index inside an `Archetype`'s entity list.
+@derive(Copy, Eq, Hash)
+pub struct ArchetypeRow {
+    pub row: u32
+}
+
+pub const INVALID_ARCHETYPE_ROW: ArchetypeRow = ArchetypeRow { row: 0xFFFF_FFFF }
+
+pub fn ArchetypeRow.new(row: u32) -> ArchetypeRow {
+    ArchetypeRow { row }
+}
+
+pub fn ArchetypeRow.index(r: ArchetypeRow) -> u64 {
+    r.row.to_u64()
+}
+
+/// Entry pairing an `Entity` stored in an `Archetype` with its `TableRow`.
+@derive(Copy, Eq)
+pub struct ArchetypeEntity {
+    pub entity: vogelleiche_ecs.entity.Entity
+    pub table_row: vogelleiche_ecs.storage.TableRow
+}
+
+/// Sorted component-ID sets belonging to an `Archetype`.
+pub struct ArchetypeComponents {
+    pub table_components: Vec<vogelleiche_ecs.component.ComponentId>
+    pub sparse_set_components: Vec<vogelleiche_ecs.component.ComponentId>
+    pub all_components: Vec<vogelleiche_ecs.component.ComponentId>
+}
+
+pub fn ArchetypeComponents.new(
+    move table_components: Vec<vogelleiche_ecs.component.ComponentId>,
+    move sparse_set_components: Vec<vogelleiche_ecs.component.ComponentId>,
+) -> ArchetypeComponents {
+    let all: Vec<vogelleiche_ecs.component.ComponentId> = []
+    for i in 0..table_components.len() {
+        all.push(table_components[i])
+    }
+    for i in 0..sparse_set_components.len() {
+        all.push(sparse_set_components[i])
+    }
+    table_components.sort()
+    sparse_set_components.sort()
+    all.sort()
+    ArchetypeComponents {
+        table_components: move table_components
+        sparse_set_components: move sparse_set_components
+        all_components: move all
+    }
+}
+
+/// Binary-searches a sorted slice of `ComponentId`s for `target`.
+pub fn sorted_contains(ids: [vogelleiche_ecs.component.ComponentId], target: vogelleiche_ecs.component.ComponentId) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = ids.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = ids[mid].raw()
+        if cur == target.raw() {
+            return true
+        } else if cur < target.raw() {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+pub fn ArchetypeComponents.contains(ac: ArchetypeComponents, id: vogelleiche_ecs.component.ComponentId) -> bool {
+    sorted_contains(ac.all_components.view_of(), id)
+}
+
+pub fn ArchetypeComponents.contains_table(ac: ArchetypeComponents, id: vogelleiche_ecs.component.ComponentId) -> bool {
+    sorted_contains(ac.table_components.view_of(), id)
+}
+
+pub fn ArchetypeComponents.contains_sparse(ac: ArchetypeComponents, id: vogelleiche_ecs.component.ComponentId) -> bool {
+    sorted_contains(ac.sparse_set_components.view_of(), id)
+}
+
+/// Cached archetype transition edges for O(1) component insert/remove graph traversal.
+pub struct Edges {
+    priv add_archetype: Map<vogelleiche_ecs.component.ComponentId, ArchetypeId>
+    priv remove_archetype: Map<vogelleiche_ecs.component.ComponentId, ArchetypeId>
+}
+
+pub fn Edges.new() -> Edges {
+    Edges {
+        add_archetype: Map.new()
+        remove_archetype: Map.new()
+    }
+}
+
+pub fn Edges.get_add(e: Edges, id: vogelleiche_ecs.component.ComponentId) -> Option<ArchetypeId> {
+    e.add_archetype.lookup(id)
+}
+
+pub fn Edges.insert_add(mut e: Edges, id: vogelleiche_ecs.component.ComponentId, target: ArchetypeId) {
+    e.add_archetype.insert(id, target)
+}
+
+pub fn Edges.get_remove(e: Edges, id: vogelleiche_ecs.component.ComponentId) -> Option<ArchetypeId> {
+    e.remove_archetype.lookup(id)
+}
+
+pub fn Edges.insert_remove(mut e: Edges, id: vogelleiche_ecs.component.ComponentId, target: ArchetypeId) {
+    e.remove_archetype.insert(id, target)
+}
+
+/// Result of swap-removing an entity from an `Archetype`.
+@derive(Copy, Eq)
+pub struct ArchetypeSwapRemoveResult {
+    pub swapped_entity: Option<vogelleiche_ecs.entity.Entity>
+    pub table_row: vogelleiche_ecs.storage.TableRow
+}
+
+/// Group of entities sharing the exact same set of component types.
+pub struct Archetype {
+    pub id: ArchetypeId
+    pub table_id: vogelleiche_ecs.storage.TableId
+    pub components: ArchetypeComponents
+    pub entities: Vec<ArchetypeEntity>
+    pub edges: Edges
+}
+
+pub fn Archetype.new(
+    id: ArchetypeId,
+    table_id: vogelleiche_ecs.storage.TableId,
+    move table_components: Vec<vogelleiche_ecs.component.ComponentId>,
+    move sparse_set_components: Vec<vogelleiche_ecs.component.ComponentId>,
+) -> Archetype {
+    Archetype {
+        id
+        table_id
+        components: ArchetypeComponents.new(move table_components, move sparse_set_components)
+        entities: []
+        edges: Edges.new()
+    }
+}
+
+pub fn Archetype.len(a: Archetype) -> u64 {
+    a.entities.len()
+}
+
+pub fn Archetype.is_empty(a: Archetype) -> bool {
+    a.entities.is_empty()
+}
+
+pub fn Archetype.contains(a: Archetype, id: vogelleiche_ecs.component.ComponentId) -> bool {
+    a.components.contains(id)
+}
+
+pub fn Archetype.allocate(
+    mut a: Archetype,
+    entity: vogelleiche_ecs.entity.Entity,
+    table_row: vogelleiche_ecs.storage.TableRow,
+) -> ArchetypeRow {
+    let row = ArchetypeRow.new(a.entities.len().to_u32())
+    a.entities.push(ArchetypeEntity { entity, table_row })
+    row
+}
+
+/// Updates the `table_row` recorded for the entity at `row` (after a table swap-remove).
+pub fn Archetype.set_entity_table_row(
+    mut a: Archetype,
+    row: ArchetypeRow,
+    table_row: vogelleiche_ecs.storage.TableRow,
+) {
+    let idx = row.index()
+    if idx < a.entities.len() {
+        let ent = a.entities[idx].entity
+        a.entities[idx] = ArchetypeEntity { entity: ent, table_row }
+    }
+}
+
+/// Swap-removes the entity at `row`, returning its previous `table_row` and any swapped entity.
+pub fn Archetype.swap_remove(mut a: Archetype, row: ArchetypeRow) -> ArchetypeSwapRemoveResult {
+    let idx = row.index()
+    let removed_table_row = a.entities[idx].table_row
+    let last = a.entities.len() - 1
+    if idx == last {
+        let _ = try { a.entities.pop()? } catch { NotFound => ArchetypeEntity {
+            entity: vogelleiche_ecs.entity.PLACEHOLDER
+            table_row: vogelleiche_ecs.storage.INVALID_TABLE_ROW
+        } }
+        ArchetypeSwapRemoveResult {
+            swapped_entity: .None
+            table_row: removed_table_row
+        }
+    } else {
+        let moved = try { a.entities.pop()? } catch { NotFound => ArchetypeEntity {
+            entity: vogelleiche_ecs.entity.PLACEHOLDER
+            table_row: vogelleiche_ecs.storage.INVALID_TABLE_ROW
+        } }
+        a.entities[idx] = moved
+        ArchetypeSwapRemoveResult {
+            swapped_entity: .Some(moved.entity)
+            table_row: removed_table_row
+        }
+    }
+}
+
+pub fn Archetype.clear_entities(mut a: Archetype) {
+    a.entities.clear()
+}
+
+/// Archetype graph storing all archetypes in a `World` with sorted component-set lookup.
+pub struct Archetypes {
+    priv archetypes: Vec<Archetype>
+    priv by_components: Map<str, ArchetypeId>
+}
+
+/// Creates a new `Archetypes` graph seeded with the empty archetype (`ArchetypeId.empty()`).
+pub fn Archetypes.new() -> Archetypes {
+    let empty_table_comps: Vec<vogelleiche_ecs.component.ComponentId> = []
+    let empty_sparse_comps: Vec<vogelleiche_ecs.component.ComponentId> = []
+    let empty = Archetype.new(
+        EMPTY_ARCHETYPE_ID,
+        vogelleiche_ecs.storage.EMPTY_TABLE_ID,
+        move empty_table_comps,
+        move empty_sparse_comps,
+    )
+    let by_comps: Map<str, ArchetypeId> = Map.new()
+    by_comps.insert("", EMPTY_ARCHETYPE_ID)
+    Archetypes {
+        archetypes: [move empty]
+        by_components: move by_comps
+    }
+}
+
+pub fn Archetypes.len(archs: Archetypes) -> u64 {
+    archs.archetypes.len()
+}
+
+pub fn Archetypes.is_empty(archs: Archetypes) -> bool {
+    archs.archetypes.is_empty()
+}
+
+pub fn Archetypes.empty_id(archs: Archetypes) -> ArchetypeId {
+    let _ = archs
+    EMPTY_ARCHETYPE_ID
+}
+
+pub fn Archetypes.get(archs: Archetypes, id: ArchetypeId) -> Option<view Archetype> {
+    archs.archetypes.get_view(id.index())
+}
+
+/// Returns the `ArchetypeId` for the given component sets, creating a new archetype if needed.
+pub fn Archetypes.get_id_or_insert(
+    mut archs: Archetypes,
+    table_id: vogelleiche_ecs.storage.TableId,
+    move table_components: Vec<vogelleiche_ecs.component.ComponentId>,
+    move sparse_set_components: Vec<vogelleiche_ecs.component.ComponentId>,
+) -> ArchetypeId {
+    let all: Vec<vogelleiche_ecs.component.ComponentId> = []
+    for i in 0..table_components.len() {
+        all.push(table_components[i])
+    }
+    for i in 0..sparse_set_components.len() {
+        all.push(sparse_set_components[i])
+    }
+    all.sort()
+    let key = vogelleiche_ecs.storage.component_ids_key(all.view_of())
+    if archs.by_components.lookup(key) is .Some(existing) {
+        return existing
+    }
+    let id = ArchetypeId.new(archs.archetypes.len().to_u32())
+    let arch = Archetype.new(id, table_id, move table_components, move sparse_set_components)
+    archs.archetypes.push(move arch)
+    archs.by_components.insert(move key, id)
+    id
+}
+
+/// Mutates archetype `id` in-place via `f`.
+pub fn Archetypes.modify(
+    mut archs: Archetypes,
+    id: ArchetypeId,
+    f: (mut Archetype) -> () fails E,
+) -> bool fails E {
+    let idx = id.index()
+    if idx >= archs.archetypes.len() {
+        return false
+    }
+    f(mut archs.archetypes[idx])?
+    true
+}
+
+/// Records a cached `add` transition edge from `from_id` + `component_id` -> `to_id`.
+pub fn Archetypes.record_add_edge(
+    mut archs: Archetypes,
+    from_id: ArchetypeId,
+    component_id: vogelleiche_ecs.component.ComponentId,
+    to_id: ArchetypeId,
+) {
+    let _ = archs.modify(from_id) { mut a =>
+        a.edges.insert_add(component_id, to_id)
+    }
+}
+
+/// Records a cached `remove` transition edge from `from_id` - `component_id` -> `to_id`.
+pub fn Archetypes.record_remove_edge(
+    mut archs: Archetypes,
+    from_id: ArchetypeId,
+    component_id: vogelleiche_ecs.component.ComponentId,
+    to_id: ArchetypeId,
+) {
+    let _ = archs.modify(from_id) { mut a =>
+        a.edges.insert_remove(component_id, to_id)
+    }
+}
+
+pub fn Archetypes.get_add_edge(
+    archs: Archetypes,
+    from_id: ArchetypeId,
+    component_id: vogelleiche_ecs.component.ComponentId,
+) -> Option<ArchetypeId> {
+    match archs.get(from_id) {
+        .Some(a) => a.edges.get_add(component_id)
+        .None => .None
+    }
+}
+
+pub fn Archetypes.get_remove_edge(
+    archs: Archetypes,
+    from_id: ArchetypeId,
+    component_id: vogelleiche_ecs.component.ComponentId,
+) -> Option<ArchetypeId> {
+    match archs.get(from_id) {
+        .Some(a) => a.edges.get_remove(component_id)
+        .None => .None
+    }
+}
+
+pub fn Archetypes.clear_entities(mut archs: Archetypes) {
+    for i in 0..archs.archetypes.len() {
+        archs.archetypes[i].clear_entities()
+    }
+}

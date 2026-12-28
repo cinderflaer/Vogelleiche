@@ -1,0 +1,234 @@
+namespace vogelleiche_reflect
+
+/// A single registered type entry in a `TypeRegistry`, holding its `TypeInfo`
+/// and any associated custom type data tags/payloads.
+pub struct TypeRegistration {
+    pub type_info: TypeInfo
+    priv data: Map<str, ReflectValue>
+}
+
+/// Creates a new `TypeRegistration` for `type_info`.
+pub fn TypeRegistration.new(move type_info: TypeInfo) -> TypeRegistration {
+    TypeRegistration { type_info, data: Map.new() }
+}
+
+pub fn TypeRegistration.type_id(reg: TypeRegistration) -> vogelleiche_platform.collections.TypeId {
+    reg.type_info.type_id()
+}
+
+pub fn TypeRegistration.type_info(reg: TypeRegistration) -> TypeInfo {
+    reg.type_info.clone()
+}
+
+pub fn TypeRegistration.type_path(reg: TypeRegistration) -> str {
+    reg.type_info.type_path()
+}
+
+pub fn TypeRegistration.short_type_path(reg: TypeRegistration) -> str {
+    reg.type_info.short_type_path()
+}
+
+/// Associates a named type data payload (e.g. `"ReflectDefault"`, `"ReflectComponent"`)
+/// with this registration.
+pub fn TypeRegistration.insert_data(
+    mut reg: TypeRegistration,
+    tag: str,
+    move value: ReflectValue,
+) {
+    reg.data.insert(tag.clone(), move value)
+}
+
+/// Associates a marker tag (with `ReflectValue.Unit` payload) with this registration.
+pub fn TypeRegistration.insert_tag(mut reg: TypeRegistration, tag: str) {
+    reg.data.insert(tag.clone(), .Unit)
+}
+
+/// Looks up a named type data payload on this registration.
+pub fn TypeRegistration.data(reg: TypeRegistration, tag: str) -> Option<ReflectValue> {
+    reg.data.lookup(tag)
+}
+
+/// Returns `true` if this registration has the named type data tag.
+pub fn TypeRegistration.contains_data(reg: TypeRegistration, tag: str) -> bool {
+    reg.data.contains(tag)
+}
+
+/// Removes and returns a named type data payload from this registration.
+pub fn TypeRegistration.remove_data(mut reg: TypeRegistration, tag: str) -> Option<ReflectValue> {
+    reg.data.remove(tag)
+}
+
+/// Returns all type data tags attached to this registration.
+pub fn TypeRegistration.data_tags(reg: TypeRegistration) -> Vec<str> {
+    reg.data.keys()
+}
+
+pub fn TypeRegistration.data_len(reg: TypeRegistration) -> u64 {
+    reg.data.len()
+}
+
+/// Registry of reflected types supporting lookup by `TypeId`, full `type_path`,
+/// and unambiguous `short_type_path` (with automatic ambiguity detection).
+pub struct TypeRegistry {
+    priv registrations: Map<vogelleiche_platform.collections.TypeId, TypeRegistration>
+    priv full_path_to_id: Map<str, vogelleiche_platform.collections.TypeId>
+    priv short_path_to_id: Map<str, vogelleiche_platform.collections.TypeId>
+    priv ambiguous_short_paths: Set<str>
+}
+
+/// Creates an empty `TypeRegistry`.
+pub fn TypeRegistry.new() -> TypeRegistry {
+    TypeRegistry {
+        registrations: Map.new(),
+        full_path_to_id: Map.new(),
+        short_path_to_id: Map.new(),
+        ambiguous_short_paths: Set.new(),
+    }
+}
+
+/// Registers a `TypeInfo` in the registry (no-op if already registered with the same `TypeId`).
+pub fn TypeRegistry.register(mut reg: TypeRegistry, move info: TypeInfo) {
+    let entry = TypeRegistration.new(move info)
+    reg.add_registration(move entry)
+}
+
+/// Registers a `TypeRegistration` (or overwrites its entry if the same `TypeId` is re-added).
+pub fn TypeRegistry.add_registration(mut reg: TypeRegistry, move entry: TypeRegistration) {
+    let id = entry.type_id()
+    let full_path = entry.type_path()
+    let short_path = entry.short_type_path()
+
+    reg.full_path_to_id.insert(full_path, id)
+
+    if !reg.ambiguous_short_paths.contains(short_path) {
+        if reg.short_path_to_id.lookup(short_path) is .Some(existing_id) {
+            if existing_id != id {
+                let _ = reg.short_path_to_id.remove(short_path)
+                let _ = reg.ambiguous_short_paths.insert(short_path.clone())
+            }
+        } else {
+            reg.short_path_to_id.insert(short_path, id)
+        }
+    }
+
+    reg.registrations.insert(id, move entry)
+}
+
+/// Looks up a `TypeRegistration` by `TypeId`.
+pub fn TypeRegistry.get(
+    reg: TypeRegistry,
+    id: vogelleiche_platform.collections.TypeId,
+) -> Option<TypeRegistration> {
+    reg.registrations.lookup(id)
+}
+
+/// Looks up a `TypeRegistration` by its fully qualified `type_path`.
+pub fn TypeRegistry.get_with_type_path(reg: TypeRegistry, path: str) -> Option<TypeRegistration> {
+    let .Some(id) = reg.full_path_to_id.lookup(path) else {
+        return .None
+    }
+    reg.registrations.lookup(id)
+}
+
+/// Looks up a `TypeRegistration` by its `short_type_path`.
+/// Returns `.None` if no type matches or if the short path is ambiguous across multiple types.
+pub fn TypeRegistry.get_with_short_type_path(
+    reg: TypeRegistry,
+    short_path: str,
+) -> Option<TypeRegistration> {
+    if reg.ambiguous_short_paths.contains(short_path) {
+        return .None
+    }
+    let .Some(id) = reg.short_path_to_id.lookup(short_path) else {
+        return .None
+    }
+    reg.registrations.lookup(id)
+}
+
+/// Looks up a `TypeRegistration` by full `type_path` first, falling back to an unambiguous
+/// `short_type_path`.
+pub fn TypeRegistry.get_with_type_path_or_short(
+    reg: TypeRegistry,
+    path: str,
+) -> Option<TypeRegistration> {
+    if reg.get_with_type_path(path) is .Some(found) {
+        return .Some(move found)
+    }
+    reg.get_with_short_type_path(path)
+}
+
+/// Returns `true` if multiple registered types share `short_path`.
+pub fn TypeRegistry.is_short_path_ambiguous(reg: TypeRegistry, short_path: str) -> bool {
+    reg.ambiguous_short_paths.contains(short_path)
+}
+
+/// Returns `true` if `id` is registered.
+pub fn TypeRegistry.contains(reg: TypeRegistry, id: vogelleiche_platform.collections.TypeId) -> bool {
+    reg.registrations.contains(id)
+}
+
+/// Attaches a named type data payload to an already-registered type.
+/// Returns `false` if `id` is not registered.
+pub fn TypeRegistry.register_type_data(
+    mut reg: TypeRegistry,
+    id: vogelleiche_platform.collections.TypeId,
+    tag: str,
+    move data: ReflectValue,
+) -> bool {
+    let .Some(existing) = reg.registrations.lookup(id) else {
+        return false
+    }
+    existing.insert_data(tag, move data)
+    reg.registrations.insert(id, move existing)
+    true
+}
+
+/// Attaches a marker tag (`ReflectValue.Unit`) to an already-registered type.
+/// Returns `false` if `id` is not registered.
+pub fn TypeRegistry.register_tag(
+    mut reg: TypeRegistry,
+    id: vogelleiche_platform.collections.TypeId,
+    tag: str,
+) -> bool {
+    reg.register_type_data(id, tag, .Unit)
+}
+
+/// Retrieves a named type data payload for `id`.
+pub fn TypeRegistry.get_type_data(
+    reg: TypeRegistry,
+    id: vogelleiche_platform.collections.TypeId,
+    tag: str,
+) -> Option<ReflectValue> {
+    let .Some(entry) = reg.registrations.lookup(id) else {
+        return .None
+    }
+    entry.data(tag)
+}
+
+/// Returns the number of registered types.
+pub fn TypeRegistry.len(reg: TypeRegistry) -> u64 {
+    reg.registrations.len()
+}
+
+/// Returns `true` if no types are registered.
+pub fn TypeRegistry.is_empty(reg: TypeRegistry) -> bool {
+    reg.registrations.is_empty()
+}
+
+/// Returns all registered `TypeId`s in insertion order.
+pub fn TypeRegistry.iter_ids(reg: TypeRegistry) -> Vec<vogelleiche_platform.collections.TypeId> {
+    reg.registrations.keys()
+}
+
+/// Returns clones of all registered `TypeRegistration`s.
+pub fn TypeRegistry.iter_registrations(reg: TypeRegistry) -> Vec<TypeRegistration> {
+    reg.registrations.values()
+}
+
+/// Calls `f` for each `(TypeId, TypeRegistration)` in the registry.
+pub fn TypeRegistry.for_each(
+    reg: TypeRegistry,
+    f: (vogelleiche_platform.collections.TypeId, TypeRegistration) -> () fails E,
+) fails E {
+    reg.registrations.for_each(f)?
+}

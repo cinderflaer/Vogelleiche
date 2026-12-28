@@ -1,0 +1,555 @@
+namespace vogelleiche_fuzzy
+
+/// The maximum number of haystack chars considered when matching.
+///
+/// Chars past this limit are ignored, so a pattern that only matches beyond it does not match.
+pub const MAX_HAYSTACK_CHARS: u64 = 1024
+
+priv const SCORE_MATCH: i32 = 16
+priv const GAP_START: i32 = 6
+priv const GAP_EXTEND: i32 = 2
+priv const GAP_MAX: i32 = 14
+priv const BONUS_BOUNDARY: i32 = 8
+priv const BONUS_CAMEL: i32 = 7
+priv const BONUS_CONSECUTIVE: i32 = 6
+priv const FIRST_CHAR_MULTIPLIER: i32 = 2
+
+priv const UNREACHABLE: i32 = -1073741824
+priv const NO_PREDECESSOR: u32 = std.u32.MAX
+
+/// A parsed fuzzy search pattern.
+///
+/// Whitespace splits the pattern into atoms, and every atom must match. Matching ignores case
+/// by comparing the simple lowercase mapping of each Unicode scalar, with Greek final sigma
+/// treated as sigma. An empty or whitespace-only pattern matches everything with a score of 1.0.
+///
+/// Each char folds to exactly one char, so that matched indices stay valid for the haystack.
+/// Case foldings that change the length do not apply: the German sharp s does not match `ss`,
+/// and a ligature does not match its separate letters.
+@derive(Eq)
+pub struct FuzzyPattern {
+    priv atoms: Vec<Vec<u32>>
+}
+
+/// A successful match of a `FuzzyPattern` against a haystack.
+pub struct FuzzyMatch {
+    /// The match quality from 0.0 to 1.0. Higher is better, and 1.0 means every atom matched
+    /// in full from a word start.
+    pub score: f32
+    /// The sorted, de-duplicated char indices of the matched haystack chars.
+    pub indices: Vec<u64>
+}
+
+impl std.Eq for FuzzyMatch {
+    fn eq(a: FuzzyMatch, b: FuzzyMatch) -> bool {
+        a.score == b.score && a.indices == b.indices
+    }
+}
+
+/// An item that matched in `FuzzyPattern.rank`.
+pub struct RankedMatch {
+    /// The index of the item in the ranked slice.
+    pub index: u64
+    /// The match for the item's key.
+    pub matched: FuzzyMatch
+}
+
+impl std.Eq for RankedMatch {
+    fn eq(a: RankedMatch, b: RankedMatch) -> bool {
+        a.index == b.index && a.matched == b.matched
+    }
+}
+
+/// A highlighted segment produced by `segments`.
+@derive(Eq)
+pub struct Segment {
+    pub text: str
+    pub matched: bool
+}
+
+/// The iterator returned by `segments`.
+pub struct Segments {
+    priv haystack: str
+    priv byte_offset: u64
+    priv char_index: u64
+    priv indices: Vec<u64>
+    priv idx_pos: u64
+}
+
+priv struct Haystack {
+    priv chars: Vec<u32>
+    priv bonus: Vec<i32>
+}
+
+priv struct RawRanked {
+    priv raw: u32
+    priv char_len: u64
+    priv ranked: RankedMatch
+}
+
+priv fn sat_add_u32(a: u32, b: u32) -> u32 {
+    if a > std.u32.MAX - b {
+        std.u32.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn sat_mul_u32(a: u32, b: u32) -> u32 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > std.u32.MAX / b {
+        std.u32.MAX
+    } else {
+        a * b
+    }
+}
+
+priv fn fold(c: std.text.Char) -> u32 {
+    let raw: u32 = c
+    if raw < 128 {
+        if raw >= 65 && raw <= 90 {
+            raw + 32
+        } else {
+            raw
+        }
+    } else {
+        let lower: u32 = std.text.lower_char(c)
+        if lower == 0x03C2 {
+            // Greek final sigma -> sigma
+            0x03C3
+        } else {
+            lower
+        }
+    }
+}
+
+priv fn is_separator(c: std.text.Char) -> bool {
+    let raw: u32 = c
+    if raw == 95 || raw == 45 || raw == 46 || raw == 47 || raw == 58 {
+        // '_', '-', '.', '/', ':'
+        true
+    } else {
+        std.text.is_whitespace(c)
+    }
+}
+
+priv fn is_lowercase_char(c: std.text.Char) -> bool {
+    let raw: u32 = c
+    if raw < 128 {
+        raw >= 97 && raw <= 122
+    } else if raw == 0x00DF {
+        // German sharp s (no simple 1:1 uppercase mapping in UnicodeData)
+        true
+    } else {
+        let up: u32 = std.text.upper_char(c)
+        up != raw
+    }
+}
+
+priv fn is_uppercase_char(c: std.text.Char) -> bool {
+    let raw: u32 = c
+    if raw < 128 {
+        raw >= 65 && raw <= 90
+    } else {
+        let lo: u32 = std.text.lower_char(c)
+        lo != raw
+    }
+}
+
+priv fn is_numeric_char(c: std.text.Char) -> bool {
+    let raw: u32 = c
+    if raw < 128 {
+        raw >= 48 && raw <= 57
+    } else {
+        std.text.is_alphanumeric(c) && !std.text.is_alphabetic(c)
+    }
+}
+
+priv fn char_bonus(prev: Option<std.text.Char>, c: std.text.Char, next: Option<std.text.Char>) -> i32 {
+    let .Some(p) = prev else {
+        return BONUS_BOUNDARY
+    }
+    if is_separator(c) {
+        return 0
+    }
+    if is_separator(p) {
+        return BONUS_BOUNDARY
+    }
+    let next_is_lower = match next {
+        .Some(n) => is_lowercase_char(n)
+        .None => false
+    }
+    if (is_lowercase_char(p) && is_uppercase_char(c))
+        || (is_uppercase_char(p) && is_uppercase_char(c) && next_is_lower)
+        || (std.text.is_alphabetic(p) && is_numeric_char(c))
+        || (is_numeric_char(p) && std.text.is_alphabetic(c))
+    {
+        BONUS_CAMEL
+    } else {
+        0
+    }
+}
+
+priv fn dedup_sorted(mut xs: Vec<u64>) {
+    let len = xs.len()
+    if len <= 1 {
+        return
+    }
+    let out: Vec<u64> = Vec.with_capacity(len)
+    out.push(xs[0])
+    for i in 1..len {
+        if xs[i] != xs[i - 1] {
+            out.push(xs[i])
+        }
+    }
+    xs = out
+}
+
+priv fn Haystack.new(haystack: str) -> Haystack {
+    let raw_chars: Vec<std.text.Char> = []
+    for c in haystack.chars() {
+        if raw_chars.len() >= MAX_HAYSTACK_CHARS {
+            break
+        }
+        raw_chars.push(c)
+    }
+    let n = raw_chars.len()
+    let chars: Vec<u32> = Vec.with_capacity(n)
+    let bonus: Vec<i32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let c = raw_chars[i]
+        let prev: Option<std.text.Char> = if i > 0 { .Some(raw_chars[i - 1]) } else { .None }
+        let next: Option<std.text.Char> = if i + 1 < n { .Some(raw_chars[i + 1]) } else { .None }
+        chars.push(fold(c))
+        bonus.push(char_bonus(prev, c, next))
+    }
+    Haystack { chars, bonus }
+}
+
+priv fn Haystack.align(h: Haystack, atom: [u32], tracing: bool, mut indices: Vec<u64>) -> Option<u32> {
+    let n = h.chars.len()
+    let atom_len = atom.len()
+    if atom_len == 0 {
+        return .Some(0)
+    }
+
+    // Fast subsequence pre-check
+    let ai: u64 = 0
+    for j in 0..n {
+        if ai < atom_len && h.chars[j] == atom[ai] {
+            ai += 1
+        }
+    }
+    if ai < atom_len {
+        return .None
+    }
+
+    let trace: Vec<u32> = if tracing {
+        Vec.with_capacity(atom_len * n)
+    } else {
+        []
+    }
+    let prev: Vec<i32> = Vec.filled(n, UNREACHABLE)
+    let prev_run: Vec<i32> = Vec.filled(n, 0)
+    let cur: Vec<i32> = Vec.filled(n, UNREACHABLE)
+    let cur_run: Vec<i32> = Vec.filled(n, 0)
+
+    for i in 0..atom_len {
+        let c = atom[i]
+        let gap_best: i32 = UNREACHABLE
+        let gap_from: u32 = NO_PREDECESSOR
+        let max_prev: i32 = UNREACHABLE
+        let max_from: u32 = NO_PREDECESSOR
+        for j in 0..n {
+            if i > 0 && j >= 2 {
+                if gap_best > UNREACHABLE {
+                    gap_best -= GAP_EXTEND
+                }
+                let p = prev[j - 2]
+                if p > UNREACHABLE {
+                    if p - GAP_START > gap_best {
+                        gap_best = p - GAP_START
+                        gap_from = (j - 2).to_u32()
+                    }
+                    if p > max_prev {
+                        max_prev = p
+                        max_from = (j - 2).to_u32()
+                    }
+                }
+            }
+
+            let best: i32 = UNREACHABLE
+            let from_idx: u32 = NO_PREDECESSOR
+            let run: i32 = 0
+            if h.chars[j] == c {
+                let b = h.bonus[j]
+                if i == 0 {
+                    best = SCORE_MATCH + b * FIRST_CHAR_MULTIPLIER
+                    run = b
+                } else {
+                    if j > 0 && prev[j - 1] > UNREACHABLE {
+                        let chunk = std.num.max(prev_run[j - 1], b)
+                        best = prev[j - 1] + SCORE_MATCH + std.num.max(chunk, BONUS_CONSECUTIVE)
+                        from_idx = (j - 1).to_u32()
+                        run = chunk
+                    }
+                    let use_max = max_prev - GAP_MAX > gap_best
+                    let gap = if use_max { max_prev - GAP_MAX } else { gap_best }
+                    let gap_source = if use_max { max_from } else { gap_from }
+                    if gap > UNREACHABLE && gap + SCORE_MATCH + b > best {
+                        best = gap + SCORE_MATCH + b
+                        from_idx = gap_source
+                        run = b
+                    }
+                }
+            }
+            cur[j] = best
+            cur_run[j] = run
+            if tracing {
+                trace.push(from_idx)
+            }
+        }
+        std.mem.swap(mut prev, mut cur)
+        std.mem.swap(mut prev_run, mut cur_run)
+    }
+
+    let end: u64 = 0
+    for j in 1..n {
+        if prev[j] > prev[end] {
+            end = j
+        }
+    }
+    if tracing {
+        let j = end
+        let i = atom_len
+        while i > 0 {
+            i -= 1
+            indices.push(j)
+            j = trace[i * n + j].to_u64()
+        }
+    }
+    let best_score = prev[end]
+    if best_score > 0 {
+        .Some(best_score.to_u32())
+    } else {
+        .Some(0)
+    }
+}
+
+/// Parses a pattern, splitting it into atoms on whitespace.
+pub fn FuzzyPattern.new(pattern: str) -> FuzzyPattern {
+    let atoms: Vec<Vec<u32>> = []
+    let cur: Vec<u32> = []
+    for c in pattern.chars() {
+        if std.text.is_whitespace(c) {
+            if !cur.is_empty() {
+                atoms.push(std.mem.take(mut cur))
+            }
+        } else {
+            cur.push(fold(c))
+        }
+    }
+    if !cur.is_empty() {
+        atoms.push(cur)
+    }
+    FuzzyPattern { atoms }
+}
+
+/// Returns an empty pattern that matches everything.
+pub fn FuzzyPattern.default() -> FuzzyPattern {
+    FuzzyPattern { atoms: [] }
+}
+
+/// Returns `true` if the pattern has no atoms and so matches everything.
+pub fn FuzzyPattern.is_empty(p: FuzzyPattern) -> bool {
+    p.atoms.is_empty()
+}
+
+/// Returns the unnormalized raw DP score of the best match in `haystack`, or `.None` if it does
+/// not match.
+pub fn FuzzyPattern.raw_score(p: FuzzyPattern, haystack: str) -> Option<u32> {
+    let dummy: Vec<u64> = []
+    p.run(haystack, false, mut dummy)
+}
+
+/// Returns the score of the best match in `haystack`, from 0.0 to 1.0, or `.None` if it does
+/// not match.
+pub fn FuzzyPattern.score(p: FuzzyPattern, haystack: str) -> Option<f32> {
+    match p.raw_score(haystack) {
+        .Some(raw) => .Some(p.normalize(raw))
+        .None => .None
+    }
+}
+
+/// Matches `haystack`, returning the score and the matched char indices.
+pub fn FuzzyPattern.match_str(p: FuzzyPattern, haystack: str) -> Option<FuzzyMatch> {
+    match p.match_raw(haystack) {
+        .Some((_, matched)) => .Some(matched)
+        .None => .None
+    }
+}
+
+/// Matches every item's key and returns the matching items.
+///
+/// Results are sorted by score descending, then by shorter key, then by original order. An
+/// empty pattern matches every item and keeps the original order.
+pub fn FuzzyPattern.rank<T>(p: FuzzyPattern, items: [T], key: (T) -> str) -> Vec<RankedMatch> {
+    if p.is_empty() {
+        let out: Vec<RankedMatch> = Vec.with_capacity(items.len())
+        for index in 0..items.len() {
+            out.push(RankedMatch {
+                index
+                matched: FuzzyMatch { score: 1.0, indices: [] }
+            })
+        }
+        return out
+    }
+    let ranked: Vec<RawRanked> = []
+    for index in 0..items.len() {
+        let haystack = key(items[index])
+        if p.match_raw(haystack) is .Some((raw, matched)) {
+            ranked.push(RawRanked {
+                raw
+                char_len: std.text.char_count(haystack)
+                ranked: RankedMatch { index, matched }
+            })
+        }
+    }
+    ranked.sort_by { a, b =>
+        if a.raw > b.raw {
+            Ordering.Less
+        } else if a.raw < b.raw {
+            Ordering.Greater
+        } else if a.char_len < b.char_len {
+            Ordering.Less
+        } else if a.char_len > b.char_len {
+            Ordering.Greater
+        } else if a.ranked.index < b.ranked.index {
+            Ordering.Less
+        } else if a.ranked.index > b.ranked.index {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let out: Vec<RankedMatch> = Vec.with_capacity(ranked.len())
+    for item in ranked {
+        out.push(item.ranked.clone())
+    }
+    out
+}
+
+priv fn FuzzyPattern.match_raw(p: FuzzyPattern, haystack: str) -> Option<(u32, FuzzyMatch)> {
+    let indices: Vec<u64> = []
+    let .Some(raw) = p.run(haystack, true, mut indices) else {
+        return .None
+    }
+    indices.sort()
+    dedup_sorted(mut indices)
+    let score = p.normalize(raw)
+    .Some((raw, FuzzyMatch { score, indices }))
+}
+
+priv fn FuzzyPattern.max_raw(p: FuzzyPattern) -> u32 {
+    let first = (SCORE_MATCH + BONUS_BOUNDARY * FIRST_CHAR_MULTIPLIER).to_u32()
+    let rest = (SCORE_MATCH + std.num.max(BONUS_BOUNDARY, BONUS_CONSECUTIVE)).to_u32()
+    let total: u32 = 0
+    for atom in p.atoms {
+        let tail_u64 = atom.len() - 1
+        let tail = if tail_u64 > std.u32.MAX.to_u64() {
+            std.u32.MAX
+        } else {
+            tail_u64.to_u32()
+        }
+        let atom_max = sat_add_u32(first, sat_mul_u32(tail, rest))
+        total = sat_add_u32(total, atom_max)
+    }
+    total
+}
+
+priv fn FuzzyPattern.normalize(p: FuzzyPattern, raw: u32) -> f32 {
+    if p.is_empty() {
+        1.0
+    } else {
+        raw.to_f32() / p.max_raw().to_f32()
+    }
+}
+
+priv fn FuzzyPattern.run(p: FuzzyPattern, haystack: str, tracing: bool, mut indices: Vec<u64>) -> Option<u32> {
+    if p.atoms.is_empty() {
+        return .Some(0)
+    }
+    let hs = Haystack.new(haystack)
+    let total: u32 = 0
+    for atom in p.atoms {
+        let .Some(atom_score) = hs.align(atom.view_of(), tracing, mut indices) else {
+            return .None
+        }
+        total = sat_add_u32(total, atom_score)
+    }
+    .Some(total)
+}
+
+/// Splits `haystack` into consecutive segments, each paired with whether its chars are matched.
+///
+/// `indices` are sorted char indices, as in `FuzzyMatch.indices`. Concatenating the segment
+/// texts gives back `haystack`.
+pub fn segments(haystack: str, indices: [u64]) -> Segments {
+    let owned_indices: Vec<u64> = Vec.with_capacity(indices.len())
+    for i in 0..indices.len() {
+        owned_indices.push(indices[i])
+    }
+    Segments {
+        haystack: haystack.clone()
+        byte_offset: 0
+        char_index: 0
+        indices: owned_indices
+        idx_pos: 0
+    }
+}
+
+priv fn Segments.is_matched(mut s: Segments, char_index: u64) -> bool {
+    while s.idx_pos < s.indices.len() {
+        let first = s.indices[s.idx_pos]
+        if first >= char_index {
+            return first == char_index
+        }
+        s.idx_pos += 1
+    }
+    false
+}
+
+/// Returns the next highlighted segment, or `.None` when the haystack is exhausted.
+pub fn Segments.next(mut s: Segments) -> Option<Segment> {
+    let total_len = s.haystack.len()
+    if s.byte_offset >= total_len {
+        return .None
+    }
+    let matched = s.is_matched(s.char_index)
+    let start_byte = s.byte_offset
+    let end_byte = total_len
+    let pos = start_byte
+    while pos < total_len {
+        if s.is_matched(s.char_index) != matched {
+            end_byte = pos
+            break
+        }
+        let decoded = std.text.decode_char(s.haystack, pos)
+        pos += decoded.len
+        s.char_index += 1
+    }
+    s.byte_offset = end_byte
+    let text = s.haystack[start_byte..end_byte].clone()
+    .Some(Segment { text, matched })
+}
+
+/// Collects all remaining segments into a `Vec<Segment>`.
+pub fn Segments.collect_all(move s: Segments) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    while s.next() is .Some(seg) {
+        out.push(seg)
+    }
+    out
+}

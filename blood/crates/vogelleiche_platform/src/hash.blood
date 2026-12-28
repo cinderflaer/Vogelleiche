@@ -1,0 +1,184 @@
+namespace vogelleiche_platform.hash
+
+/// Deterministic fixed seed matching Vogelleiche's `FIXED_HASHER` seed.
+pub const FIXED_SEED: u64 = 0x95EE_04C4_0326_B278
+
+/// FNV-1a 64-bit prime constant.
+pub const FNV_PRIME: u64 = 0x0000_0100_0000_01B3
+
+/// Fast deterministic incremental hasher combining folded multiplication and FNV-1a mixing.
+@derive(Copy, Eq)
+pub struct HashState {
+    pub state: u64
+}
+
+pub fn HashState.new() -> HashState {
+    HashState { state: FIXED_SEED }
+}
+
+pub fn HashState.with_seed(seed: u64) -> HashState {
+    HashState { state: seed }
+}
+
+@overflow(wrap)
+priv fn fold_mix(state: u64, value: u64) -> u64 {
+    std.hash.wymix(state ^ value, FNV_PRIME)
+}
+
+pub fn HashState.write_u8(mut h: HashState, v: u8) {
+    h.state = fold_mix(h.state, v.to_u64())
+}
+
+pub fn HashState.write_u32(mut h: HashState, v: u32) {
+    h.state = fold_mix(h.state, v.to_u64())
+}
+
+pub fn HashState.write_u64(mut h: HashState, v: u64) {
+    h.state = fold_mix(h.state, v)
+}
+
+pub fn HashState.write_i64(mut h: HashState, v: i64) {
+    h.state = fold_mix(h.state, v.to_u64())
+}
+
+pub fn HashState.write_bytes(mut h: HashState, bytes: [u8]) {
+    let chunk_hash = std.hash.fnv1a_from(h.state, bytes)
+    h.state = fold_mix(chunk_hash, bytes.len())
+}
+
+pub fn HashState.write_str(mut h: HashState, s: str) {
+    let raw = std.bytes.of_str(s)
+    h.write_bytes(raw.view_of())
+}
+
+pub fn HashState.finish(h: HashState) -> u64 {
+    std.hash.mix64(h.state)
+}
+
+/// Deterministic hasher builder with a fixed seed.
+@derive(Copy, Eq)
+pub struct FixedState {
+    pub seed: u64
+}
+
+pub fn FixedState.default() -> FixedState {
+    FixedState { seed: FIXED_SEED }
+}
+
+pub fn FixedState.with_seed(seed: u64) -> FixedState {
+    FixedState { seed }
+}
+
+pub fn FixedState.build_hasher(s: FixedState) -> HashState {
+    HashState.with_seed(s.seed)
+}
+
+pub fn FixedState.hash_u64(s: FixedState, v: u64) -> u64 {
+    let h = s.build_hasher()
+    h.write_u64(v)
+    h.finish()
+}
+
+pub fn FixedState.hash_bytes(s: FixedState, bytes: [u8]) -> u64 {
+    let h = s.build_hasher()
+    h.write_bytes(bytes)
+    h.finish()
+}
+
+pub fn FixedState.hash_str(s: FixedState, text: str) -> u64 {
+    let h = s.build_hasher()
+    h.write_str(text)
+    h.finish()
+}
+
+pub fn FixedState.hash_one<T: std.Hash>(s: FixedState, value: T) -> u64 {
+    s.hash_u64(value.hash())
+}
+
+/// Pass-through hasher for types that already contain a high-quality 64-bit hash.
+@derive(Copy, Eq)
+pub struct NoOpHash {
+    pub hash: u64
+}
+
+pub fn NoOpHash.new() -> NoOpHash {
+    NoOpHash { hash: 0 }
+}
+
+pub fn NoOpHash.write_u64(mut h: NoOpHash, v: u64) {
+    h.hash = v
+}
+
+@overflow(wrap)
+pub fn NoOpHash.write_bytes(mut h: NoOpHash, bytes: [u8]) {
+    let acc: u64 = h.hash
+    for i in 0..bytes.len() {
+        let rotated = (acc << 8) | (acc >> 56)
+        acc = rotated + bytes[i].to_u64()
+    }
+    h.hash = acc
+}
+
+pub fn NoOpHash.finish(h: NoOpHash) -> u64 {
+    h.hash
+}
+
+/// A pre-hashed value that memoizes its 64-bit hash and short-circuits equality checks.
+@derive(Copy)
+pub struct Hashed<V> {
+    pub hash: u64
+    pub value: V
+}
+
+pub fn Hashed.new<V: std.Hash>(move value: V) -> Hashed<V> {
+    let h = fixed_hash_one(value)
+    Hashed { hash: h, value }
+}
+
+pub fn Hashed.with_hash<V>(hash: u64, move value: V) -> Hashed<V> {
+    Hashed { hash, value }
+}
+
+pub fn Hashed.hash<V>(h: Hashed<V>) -> u64 {
+    h.hash
+}
+
+pub fn Hashed.value<V>(h: Hashed<V>) -> view V {
+    h.value
+}
+
+pub fn Hashed.into_inner<V>(move h: Hashed<V>) -> V {
+    h.value
+}
+
+impl<V: std.Eq> std.Eq for Hashed<V> {
+    fn eq(a: Hashed<V>, b: Hashed<V>) -> bool {
+        a.hash == b.hash && a.value == b.value
+    }
+}
+
+impl<V> std.Hash for Hashed<V> {
+    fn hash(h: Hashed<V>) -> u64 {
+        h.hash
+    }
+}
+
+/// Hashes a single `u64` deterministically with `FixedState.default()`.
+pub fn hash_u64(v: u64) -> u64 {
+    FixedState.default().hash_u64(v)
+}
+
+/// Hashes a byte slice deterministically with `FixedState.default()`.
+pub fn hash_bytes(bytes: [u8]) -> u64 {
+    FixedState.default().hash_bytes(bytes)
+}
+
+/// Hashes a string deterministically with `FixedState.default()`.
+pub fn hash_str(s: str) -> u64 {
+    FixedState.default().hash_str(s)
+}
+
+/// Hashes any `std.Hash` value deterministically with `FixedState.default()`.
+pub fn fixed_hash_one<T: std.Hash>(value: T) -> u64 {
+    FixedState.default().hash_one(value)
+}
