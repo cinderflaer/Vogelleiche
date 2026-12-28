@@ -1,0 +1,822 @@
+namespace bevy_reflect
+
+/// A single access step within a `ParsedPath`.
+@derive(Eq)
+pub enum Access {
+    /// Named struct or struct-variant field (e.g. `.foo` or `foo`).
+    Field { name: str }
+    /// Indexed struct or struct-variant field (e.g. `#0`).
+    FieldIndex { index: u64 }
+    /// Positional tuple, tuple-struct, or tuple-variant field (e.g. `.0`).
+    TupleIndex { index: u64 }
+    /// Indexed list or array element (e.g. `[0]`).
+    ListIndex { index: u64 }
+    /// String key lookup in a map or set (e.g. `["key"]`).
+    Key { key: str }
+}
+
+impl std.Show for Access {
+    fn show(a: Access, mut s: str) {
+        match a {
+            .Field { name } => {
+                s.push(".")
+                s.push(name)
+            }
+            .FieldIndex { index } => {
+                s.push("#")
+                std.text.push_u64(mut s, index)
+            }
+            .TupleIndex { index } => {
+                s.push(".")
+                std.text.push_u64(mut s, index)
+            }
+            .ListIndex { index } => {
+                s.push("[")
+                std.text.push_u64(mut s, index)
+                s.push("]")
+            }
+            .Key { key } => {
+                s.push("[\"")
+                for i in 0..key.len() {
+                    let b = key.byte(i)
+                    if b == '"' {
+                        s.push("\\\"")
+                    } else if b == '\\' {
+                        s.push("\\\\")
+                    } else {
+                        s.push(key[i..i + 1])
+                    }
+                }
+                s.push("\"]")
+            }
+        }
+    }
+}
+
+/// An `Access` step paired with its optional byte offset in the source path string.
+@derive(Eq)
+pub struct OffsetAccess {
+    pub access: Access
+    pub offset: Option<u64>
+}
+
+/// Kind of syntax error encountered while parsing a reflect path.
+@derive(Eq)
+pub enum ParseErrorKind {
+    NoIdent
+    ExpectedIdent { found: str }
+    InvalidIndex { text: str }
+    UnclosedBracket
+    BadClose { found: str }
+    CloseBeforeOpen
+    UnclosedQuote
+    InvalidEscape
+}
+
+/// Error returned by `ParsedPath.parse`.
+@derive(Eq)
+pub struct ParseError {
+    pub kind: ParseErrorKind
+    pub offset: u64
+    pub path: str
+}
+
+impl std.Show for ParseError {
+    fn show(e: ParseError, mut s: str) {
+        s.push("parse error at offset ")
+        std.text.push_u64(mut s, e.offset)
+        s.push(" in path '")
+        s.push(e.path)
+        s.push("': ")
+        match e.kind {
+            .NoIdent => s.push("expected an identifier, reached end of path")
+            .ExpectedIdent { found } => {
+                s.push("expected an identifier, got '")
+                s.push(found)
+                s.push("'")
+            }
+            .InvalidIndex { text } => {
+                s.push("invalid integer index '")
+                s.push(text)
+                s.push("'")
+            }
+            .UnclosedBracket => s.push("unclosed '[' before end of path")
+            .BadClose { found } => {
+                s.push("expected ']', got '")
+                s.push(found)
+                s.push("'")
+            }
+            .CloseBeforeOpen => s.push("found ']' before opening '['")
+            .UnclosedQuote => s.push("unclosed '\"' before end of path")
+            .InvalidEscape => s.push("invalid escape in key, only '\\\"' and '\\\\' are supported")
+        }
+    }
+}
+
+/// Kind of runtime error encountered while evaluating a `ParsedPath` against a `ReflectValue`.
+@derive(Copy, Eq)
+pub enum AccessErrorKind {
+    MissingField { kind: ReflectKind }
+    IncompatibleTypes { expected: ReflectKind, actual: ReflectKind }
+    IncompatibleEnumVariantTypes { expected: VariantType, actual: VariantType }
+    MutableSetAccess
+}
+
+/// Error returned when reading or mutating a `ReflectValue` through a `ParsedPath`.
+@derive(Eq)
+pub struct AccessError {
+    pub kind: AccessErrorKind
+    pub access: Access
+    pub offset: Option<u64>
+}
+
+impl std.Show for AccessError {
+    fn show(e: AccessError, mut s: str) {
+        s.push("error accessing element with `")
+        s.push(std.text.show(e.access))
+        s.push("`")
+        if e.offset is .Some(off) {
+            s.push(" (offset ")
+            std.text.push_u64(mut s, off)
+            s.push(")")
+        }
+        s.push(": ")
+        match e.kind {
+            .MissingField { kind } => {
+                s.push(std.text.show(kind))
+                s.push(" does not contain requested element")
+            }
+            .IncompatibleTypes { expected, actual } => {
+                s.push("expected ")
+                s.push(std.text.show(expected))
+                s.push(", found ")
+                s.push(std.text.show(actual))
+            }
+            .IncompatibleEnumVariantTypes { expected, actual } => {
+                s.push("expected ")
+                s.push(std.text.show(expected))
+                s.push(" enum variant, found ")
+                s.push(std.text.show(actual))
+            }
+            .MutableSetAccess => s.push("set elements cannot be mutated in place")
+        }
+    }
+}
+
+/// A parsed sequence of reflection access steps (`a.b[0].c`, `.0`, `#1`, `m["key"]`).
+@derive(Eq)
+pub struct ParsedPath {
+    pub segments: Vec<OffsetAccess>
+}
+
+pub fn ParsedPath.is_empty(p: ParsedPath) -> bool {
+    p.segments.is_empty()
+}
+
+pub fn ParsedPath.len(p: ParsedPath) -> u64 {
+    p.segments.len()
+}
+
+impl std.Show for ParsedPath {
+    fn show(p: ParsedPath, mut s: str) {
+        for i in 0..p.segments.len() {
+            s.push(std.text.show(p.segments[i].access))
+        }
+    }
+}
+
+/// Parses a reflection path string into a `ParsedPath`.
+pub fn ParsedPath.parse(path: str) -> ParsedPath fails { ParseError } {
+    let segs: Vec<OffsetAccess> = []
+    let pos: u64 = 0
+    let n = path.len()
+
+    while pos < n {
+        let tok = next_token(path, mut pos)
+        let .Some(t) = tok else {
+            break
+        }
+        let offset = pos
+        let access = parse_access_following(path, t, mut pos, offset)?
+        segs.push(OffsetAccess { access, offset: .Some(offset) })
+    }
+
+    ParsedPath { segments: segs }
+}
+
+/// Evaluates this path against `root`, returning a clone of the nested `ReflectValue`.
+pub fn ParsedPath.reflect_element(
+    p: ParsedPath,
+    root: ReflectValue,
+) -> ReflectValue fails { AccessError } {
+    let current = root.clone()
+    for i in 0..p.segments.len() {
+        let seg = p.segments[i].clone()
+        current = eval_step(current, seg.access, seg.offset)?
+    }
+    current
+}
+
+/// Mutates the element at this path inside `root` to `value`.
+pub fn ParsedPath.set_element(
+    p: ParsedPath,
+    mut root: ReflectValue,
+    move value: ReflectValue,
+) fails { AccessError } {
+    if p.segments.is_empty() {
+        root = move value
+        return
+    }
+    let updated = set_step(root.clone(), p.segments.view_of(), 0, move value)?
+    root = move updated
+}
+
+/// Convenience helper: parses `path` and reads the nested value from `root`.
+pub fn ReflectValue.path(
+    root: ReflectValue,
+    path: str,
+) -> ReflectValue fails { ParseError, AccessError } {
+    let parsed = ParsedPath.parse(path)?
+    parsed.reflect_element(root)?
+}
+
+/// Convenience helper: parses `path` and mutates the nested value inside `root`.
+pub fn ReflectValue.set_path(
+    mut root: ReflectValue,
+    path: str,
+    move value: ReflectValue,
+) fails { ParseError, AccessError } {
+    let parsed = ParsedPath.parse(path)?
+    parsed.set_element(mut root, move value)?
+}
+
+// --- Parser internals ---
+
+priv enum PathToken {
+    Dot
+    Pound
+    OpenBracket
+    CloseBracket
+    Ident { text: str }
+}
+
+priv fn token_str(t: PathToken) -> str {
+    match t {
+        .Dot => "."
+        .Pound => "#"
+        .OpenBracket => "["
+        .CloseBracket => "]"
+        .Ident { text } => text.clone()
+    }
+}
+
+priv fn is_path_symbol(b: u8) -> bool {
+    b == '.' || b == '#' || b == '[' || b == ']'
+}
+
+priv fn next_token(path: str, mut pos: u64) -> Option<PathToken> {
+    let n = path.len()
+    if pos >= n {
+        return .None
+    }
+    let b = path.byte(pos)
+    if b == '.' {
+        pos += 1
+        return .Some(.Dot)
+    }
+    if b == '#' {
+        pos += 1
+        return .Some(.Pound)
+    }
+    if b == '[' {
+        pos += 1
+        return .Some(.OpenBracket)
+    }
+    if b == ']' {
+        pos += 1
+        return .Some(.CloseBracket)
+    }
+    let start = pos
+    while pos < n && !is_path_symbol(path.byte(pos)) {
+        pos += 1
+    }
+    .Some(.Ident { text: path[start..pos].clone() })
+}
+
+priv fn next_ident(path: str, mut pos: u64, err_offset: u64) -> str fails { ParseError } {
+    match next_token(path, mut pos) {
+        .Some(.Ident { text }) => text
+        .Some(other) => fail ParseError {
+            kind: .ExpectedIdent { found: token_str(other) },
+            offset: err_offset,
+            path: path.clone(),
+        }
+        .None => fail ParseError {
+            kind: .NoIdent,
+            offset: err_offset,
+            path: path.clone(),
+        }
+    }
+}
+
+priv fn parse_u64_index(text: str, path: str, err_offset: u64) -> u64 fails { ParseError } {
+    if text.is_empty() {
+        fail ParseError {
+            kind: .InvalidIndex { text: text.clone() },
+            offset: err_offset,
+            path: path.clone(),
+        }
+    }
+    let parsed = std.num.parse_u64(text) catch {
+        Malformed { .. } => fail ParseError {
+            kind: .InvalidIndex { text: text.clone() },
+            offset: err_offset,
+            path: path.clone(),
+        }
+        std.Overflow { .. } => fail ParseError {
+            kind: .InvalidIndex { text: text.clone() },
+            offset: err_offset,
+            path: path.clone(),
+        }
+    }
+    parsed
+}
+
+priv fn ident_to_field_or_tuple(text: str) -> Access {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    match parsed {
+        .Some(idx) => .TupleIndex { index: idx }
+        .None => .Field { name: text.clone() }
+    }
+}
+
+priv fn parse_quoted_key(path: str, mut pos: u64, err_offset: u64) -> Access fails { ParseError } {
+    let n = path.len()
+    let out = ""
+    while pos < n {
+        let b = path.byte(pos)
+        if b == '"' {
+            pos += 1
+            return .Key { key: out }
+        }
+        if b == '\\' {
+            pos += 1
+            if pos >= n {
+                fail ParseError {
+                    kind: .UnclosedQuote,
+                    offset: err_offset,
+                    path: path.clone(),
+                }
+            }
+            let esc = path.byte(pos)
+            if esc == '"' {
+                out.push("\"")
+                pos += 1
+            } else if esc == '\\' {
+                out.push("\\")
+                pos += 1
+            } else {
+                fail ParseError {
+                    kind: .InvalidEscape,
+                    offset: err_offset,
+                    path: path.clone(),
+                }
+            }
+        } else {
+            let next_pos = pos + 1
+            while next_pos < n && !path.is_char_boundary(next_pos) {
+                next_pos += 1
+            }
+            out.push(path[pos..next_pos])
+            pos = next_pos
+        }
+    }
+    fail ParseError {
+        kind: .UnclosedQuote,
+        offset: err_offset,
+        path: path.clone(),
+    }
+}
+
+priv fn parse_access_following(
+    path: str,
+    token: PathToken,
+    mut pos: u64,
+    err_offset: u64,
+) -> Access fails { ParseError } {
+    match token {
+        .Dot => {
+            let ident = next_ident(path, mut pos, err_offset)?
+            ident_to_field_or_tuple(ident)
+        }
+        .Pound => {
+            let ident = next_ident(path, mut pos, err_offset)?
+            let idx = parse_u64_index(ident, path, err_offset)?
+            .FieldIndex { index: idx }
+        }
+        .Ident { text } => ident_to_field_or_tuple(text)
+        .CloseBracket => fail ParseError {
+            kind: .CloseBeforeOpen,
+            offset: err_offset,
+            path: path.clone(),
+        }
+        .OpenBracket => {
+            let access: Access = if pos < path.len() && path.byte(pos) == '"' {
+                pos += 1
+                parse_quoted_key(path, mut pos, err_offset)?
+            } else {
+                let ident = next_ident(path, mut pos, err_offset)?
+                let idx = parse_u64_index(ident, path, err_offset)?
+                .ListIndex { index: idx }
+            }
+            match next_token(path, mut pos) {
+                .Some(.CloseBracket) => access
+                .Some(other) => fail ParseError {
+                    kind: .BadClose { found: token_str(other) },
+                    offset: err_offset,
+                    path: path.clone(),
+                }
+                .None => fail ParseError {
+                    kind: .UnclosedBracket,
+                    offset: err_offset,
+                    path: path.clone(),
+                }
+            }
+        }
+    }
+}
+
+// --- Evaluator internals ---
+
+priv fn make_access_err(
+    kind: AccessErrorKind,
+    access: Access,
+    offset: Option<u64>,
+) -> AccessError {
+    AccessError { kind, access: access.clone(), offset }
+}
+
+priv fn eval_step(
+    current: ReflectValue,
+    access: Access,
+    offset: Option<u64>,
+) -> ReflectValue fails { AccessError } {
+    match access {
+        .Field { name } => match current {
+            .Struct { value } => {
+                let .Some(v) = value.field(name) else {
+                    fail make_access_err(.MissingField { kind: .Struct }, access, offset)
+                }
+                v
+            }
+            .Enum { value } => match value.variant {
+                .Struct { value: sv } => {
+                    let .Some(v) = sv.field(name) else {
+                        fail make_access_err(.MissingField { kind: .Enum }, access, offset)
+                    }
+                    v
+                }
+                _ => fail make_access_err(
+                    .IncompatibleEnumVariantTypes {
+                        expected: .Struct,
+                        actual: value.variant_type(),
+                    },
+                    access,
+                    offset,
+                )
+            }
+            _ => fail make_access_err(
+                .IncompatibleTypes { expected: .Struct, actual: current.kind() },
+                access,
+                offset,
+            )
+        }
+        .FieldIndex { index } => match current {
+            .Struct { value } => {
+                let .Some(v) = value.field_at(index) else {
+                    fail make_access_err(.MissingField { kind: .Struct }, access, offset)
+                }
+                v
+            }
+            .Enum { value } => match value.variant {
+                .Struct { value: sv } => {
+                    let .Some(v) = sv.field_at(index) else {
+                        fail make_access_err(.MissingField { kind: .Enum }, access, offset)
+                    }
+                    v
+                }
+                _ => fail make_access_err(
+                    .IncompatibleEnumVariantTypes {
+                        expected: .Struct,
+                        actual: value.variant_type(),
+                    },
+                    access,
+                    offset,
+                )
+            }
+            _ => fail make_access_err(
+                .IncompatibleTypes { expected: .Struct, actual: current.kind() },
+                access,
+                offset,
+            )
+        }
+        .TupleIndex { index } => match current {
+            .Tuple { value } => {
+                let .Some(v) = value.field_at(index) else {
+                    fail make_access_err(.MissingField { kind: .Tuple }, access, offset)
+                }
+                v
+            }
+            .TupleStruct { value } => {
+                let .Some(v) = value.field_at(index) else {
+                    fail make_access_err(.MissingField { kind: .TupleStruct }, access, offset)
+                }
+                v
+            }
+            .Enum { value } => match value.variant {
+                .Tuple { value: tv } => {
+                    let .Some(v) = tv.field_at(index) else {
+                        fail make_access_err(.MissingField { kind: .Enum }, access, offset)
+                    }
+                    v
+                }
+                _ => fail make_access_err(
+                    .IncompatibleEnumVariantTypes {
+                        expected: .Tuple,
+                        actual: value.variant_type(),
+                    },
+                    access,
+                    offset,
+                )
+            }
+            _ => fail make_access_err(
+                .IncompatibleTypes { expected: .Tuple, actual: current.kind() },
+                access,
+                offset,
+            )
+        }
+        .ListIndex { index } => match current {
+            .List { value } => {
+                let .Some(v) = value.get(index) else {
+                    fail make_access_err(.MissingField { kind: .List }, access, offset)
+                }
+                v
+            }
+            .Array { value } => {
+                let .Some(v) = value.get(index) else {
+                    fail make_access_err(.MissingField { kind: .Array }, access, offset)
+                }
+                v
+            }
+            _ => fail make_access_err(
+                .IncompatibleTypes { expected: .List, actual: current.kind() },
+                access,
+                offset,
+            )
+        }
+        .Key { key } => match current {
+            .Map { value } => {
+                let .Some(v) = value.get_str(key) else {
+                    fail make_access_err(.MissingField { kind: .Map }, access, offset)
+                }
+                v
+            }
+            .Set { value } => {
+                let .Some(v) = value.get(.Str { value: key.clone() }) else {
+                    fail make_access_err(.MissingField { kind: .Set }, access, offset)
+                }
+                v
+            }
+            _ => fail make_access_err(
+                .IncompatibleTypes { expected: .Map, actual: current.kind() },
+                access,
+                offset,
+            )
+        }
+    }
+}
+
+priv fn set_step(
+    current: ReflectValue,
+    segments: [OffsetAccess],
+    seg_idx: u64,
+    move new_val: ReflectValue,
+) -> ReflectValue fails { AccessError } {
+    if seg_idx >= segments.len() {
+        return new_val
+    }
+    let access = segments[seg_idx].access.clone()
+    let offset = segments[seg_idx].offset
+    let is_last = seg_idx + 1 == segments.len()
+
+    match access {
+        .Field { name } => match current {
+            .Struct { value } => {
+                let s = value.clone()
+                let .Some(existing) = s.field(name) else {
+                    fail make_access_err(.MissingField { kind: .Struct }, access, offset)
+                }
+                let updated_child = if is_last {
+                    move new_val
+                } else {
+                    set_step(existing, segments, seg_idx + 1, move new_val)?
+                }
+                let _ = s.set_field(name, move updated_child)
+                .Struct { value: move s }
+            }
+            .Enum { value } => {
+                let e = value.clone()
+                match e.variant {
+                    .Struct { value: sv } => {
+                        let s = sv.clone()
+                        let .Some(existing) = s.field(name) else {
+                            fail make_access_err(.MissingField { kind: .Enum }, access, offset)
+                        }
+                        let updated_child = if is_last {
+                            move new_val
+                        } else {
+                            set_step(existing, segments, seg_idx + 1, move new_val)?
+                        }
+                        let _ = s.set_field(name, move updated_child)
+                        e.variant = .Struct { value: move s }
+                        .Enum { value: move e }
+                    }
+                    _ => fail make_access_err(
+                        .IncompatibleEnumVariantTypes {
+                            expected: .Struct,
+                            actual: e.variant_type(),
+                        },
+                        access,
+                        offset,
+                    )
+                }
+            }
+            _ => fail make_access_err(
+                .IncompatibleTypes { expected: .Struct, actual: current.kind() },
+                access,
+                offset,
+            )
+        }
+        .FieldIndex { index } => match current {
+            .Struct { value } => {
+                let s = value.clone()
+                let .Some(existing) = s.field_at(index) else {
+                    fail make_access_err(.MissingField { kind: .Struct }, access, offset)
+                }
+                let updated_child = if is_last {
+                    move new_val
+                } else {
+                    set_step(existing, segments, seg_idx + 1, move new_val)?
+                }
+                let _ = s.set_field_at(index, move updated_child)
+                .Struct { value: move s }
+            }
+            .Enum { value } => {
+                let e = value.clone()
+                match e.variant {
+                    .Struct { value: sv } => {
+                        let s = sv.clone()
+                        let .Some(existing) = s.field_at(index) else {
+                            fail make_access_err(.MissingField { kind: .Enum }, access, offset)
+                        }
+                        let updated_child = if is_last {
+                            move new_val
+                        } else {
+                            set_step(existing, segments, seg_idx + 1, move new_val)?
+                        }
+                        let _ = s.set_field_at(index, move updated_child)
+                        e.variant = .Struct { value: move s }
+                        .Enum { value: move e }
+                    }
+                    _ => fail make_access_err(
+                        .IncompatibleEnumVariantTypes {
+                            expected: .Struct,
+                            actual: e.variant_type(),
+                        },
+                        access,
+                        offset,
+                    )
+                }
+            }
+            _ => fail make_access_err(
+                .IncompatibleTypes { expected: .Struct, actual: current.kind() },
+                access,
+                offset,
+            )
+        }
+        .TupleIndex { index } => match current {
+            .Tuple { value } => {
+                let t = value.clone()
+                let .Some(existing) = t.field_at(index) else {
+                    fail make_access_err(.MissingField { kind: .Tuple }, access, offset)
+                }
+                let updated_child = if is_last {
+                    move new_val
+                } else {
+                    set_step(existing, segments, seg_idx + 1, move new_val)?
+                }
+                let _ = t.set_field_at(index, move updated_child)
+                .Tuple { value: move t }
+            }
+            .TupleStruct { value } => {
+                let ts = value.clone()
+                let .Some(existing) = ts.field_at(index) else {
+                    fail make_access_err(.MissingField { kind: .TupleStruct }, access, offset)
+                }
+                let updated_child = if is_last {
+                    move new_val
+                } else {
+                    set_step(existing, segments, seg_idx + 1, move new_val)?
+                }
+                let _ = ts.set_field_at(index, move updated_child)
+                .TupleStruct { value: move ts }
+            }
+            .Enum { value } => {
+                let e = value.clone()
+                match e.variant {
+                    .Tuple { value: tv } => {
+                        let t = tv.clone()
+                        let .Some(existing) = t.field_at(index) else {
+                            fail make_access_err(.MissingField { kind: .Enum }, access, offset)
+                        }
+                        let updated_child = if is_last {
+                            move new_val
+                        } else {
+                            set_step(existing, segments, seg_idx + 1, move new_val)?
+                        }
+                        let _ = t.set_field_at(index, move updated_child)
+                        e.variant = .Tuple { value: move t }
+                        .Enum { value: move e }
+                    }
+                    _ => fail make_access_err(
+                        .IncompatibleEnumVariantTypes {
+                            expected: .Tuple,
+                            actual: e.variant_type(),
+                        },
+                        access,
+                        offset,
+                    )
+                }
+            }
+            _ => fail make_access_err(
+                .IncompatibleTypes { expected: .Tuple, actual: current.kind() },
+                access,
+                offset,
+            )
+        }
+        .ListIndex { index } => match current {
+            .List { value } => {
+                let l = value.clone()
+                let .Some(existing) = l.get(index) else {
+                    fail make_access_err(.MissingField { kind: .List }, access, offset)
+                }
+                let updated_child = if is_last {
+                    move new_val
+                } else {
+                    set_step(existing, segments, seg_idx + 1, move new_val)?
+                }
+                let _ = l.set(index, move updated_child)
+                .List { value: move l }
+            }
+            .Array { value } => {
+                let a = value.clone()
+                let .Some(existing) = a.get(index) else {
+                    fail make_access_err(.MissingField { kind: .Array }, access, offset)
+                }
+                let updated_child = if is_last {
+                    move new_val
+                } else {
+                    set_step(existing, segments, seg_idx + 1, move new_val)?
+                }
+                let _ = a.set(index, move updated_child)
+                .Array { value: move a }
+            }
+            _ => fail make_access_err(
+                .IncompatibleTypes { expected: .List, actual: current.kind() },
+                access,
+                offset,
+            )
+        }
+        .Key { key } => match current {
+            .Map { value } => {
+                let m = value.clone()
+                let .Some(existing) = m.get_str(key) else {
+                    fail make_access_err(.MissingField { kind: .Map }, access, offset)
+                }
+                let updated_child = if is_last {
+                    move new_val
+                } else {
+                    set_step(existing, segments, seg_idx + 1, move new_val)?
+                }
+                let _ = m.insert_str(key, move updated_child)
+                .Map { value: move m }
+            }
+            .Set { .. } => fail make_access_err(.MutableSetAccess, access, offset)
+            _ => fail make_access_err(
+                .IncompatibleTypes { expected: .Map, actual: current.kind() },
+                access,
+                offset,
+            )
+        }
+    }
+}
