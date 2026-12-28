@@ -1,0 +1,210 @@
+namespace vogelleiche_terrain
+
+test "bilinear height and normal accuracy on flat and sloped heightmaps" {
+    // Flat heightmap at y = 2.0
+    let flat = TerrainChunk.new(0, 0, 5, 5, 1.0, vogelleiche_math.Vec3.new(0.0, 2.0, 0.0))
+    assert(std.f32.abs(flat.sample_height(2.3, 1.7) - 2.0) < 1e-5)
+    let fn_ = flat.sample_normal(2.3, 1.7)
+    assert(fn_.abs_diff_eq(vogelleiche_math.Vec3.y_axis(), 1e-4))
+
+    // Exact linear plane: h(x, z) = 0.5 * x + 0.25 * z
+    let sloped = TerrainChunk.new(0, 0, 9, 9, 1.0, vogelleiche_math.Vec3.zero())
+    for iz in 0..9 {
+        for ix in 0..9 {
+            sloped.set_height(ix, iz, 0.5 * ix.to_f32() + 0.25 * iz.to_f32())
+        }
+    }
+    let h_mid = sloped.sample_height(3.4, 5.6)
+    let h_expected = 0.5 * 3.4 + 0.25 * 5.6
+    assert(std.f32.abs(h_mid - h_expected) < 1e-4)
+
+    let n_mid = sloped.sample_normal(4.0, 4.0)
+    let n_expected = vogelleiche_math.Vec3.new(-0.5, 1.0, -0.25).normalize()
+    assert(n_mid.abs_diff_eq(n_expected, 1e-3))
+
+    // Clamping outside bounds must not trap or return NaN
+    assert(std.f32.is_finite(sloped.sample_height(-100.0, 100.0)))
+    assert(std.f32.abs(sloped.sample_height(-10.0, -10.0) - 0.0) < 1e-5)
+}
+
+test "quadtree lod monotonicity neighbor delta clamping and stitch indices" {
+    // 4x4 grid of chunks (each 9x9 vertices, cell_size=1.0 -> 8m x 8m per chunk)
+    let t = Terrain.new(4, 4, 9, 9, 1.0, vogelleiche_math.Vec3.zero())
+    t.lod_distances = [6.0, 14.0, 24.0]
+    t.max_lod = 3
+
+    // Camera near chunk (0, 0)
+    let sel = t.select_visible_chunks(vogelleiche_math.Vec3.new(2.0, 2.0, 2.0), .None)
+    assert(sel.len() == 16)
+
+    // Verify monotonicity: chunk (0,0) has finest LOD (0), far corner (3,3) is coarser
+    let lod_near: u32 = 99
+    let lod_far: u32 = 0
+    for i in 0..sel.len() {
+        let s = sel[i]
+        if s.chunk_x == 0 && s.chunk_z == 0 {
+            lod_near = s.lod
+        }
+        if s.chunk_x == 3 && s.chunk_z == 3 {
+            lod_far = s.lod
+        }
+        // Verify neighbor LOD delta <= 1 on all 4 cardinal borders
+        let dn = if s.lod > s.neighbor_north_lod { s.lod - s.neighbor_north_lod } else { s.neighbor_north_lod - s.lod }
+        let ds = if s.lod > s.neighbor_south_lod { s.lod - s.neighbor_south_lod } else { s.neighbor_south_lod - s.lod }
+        let de = if s.lod > s.neighbor_east_lod { s.lod - s.neighbor_east_lod } else { s.neighbor_east_lod - s.lod }
+        let dw = if s.lod > s.neighbor_west_lod { s.lod - s.neighbor_west_lod } else { s.neighbor_west_lod - s.lod }
+        assert(dn <= 1)
+        assert(ds <= 1)
+        assert(de <= 1)
+        assert(dw <= 1)
+
+        // Build stitched indices and verify all indices are in-bounds and multiple of 3
+        let idx = build_stitched_indices(
+            t.chunks[s.chunk_index],
+            s.lod,
+            s.neighbor_north_lod,
+            s.neighbor_south_lod,
+            s.neighbor_east_lod,
+            s.neighbor_west_lod,
+        )
+        assert(idx.len() > 0)
+        assert(idx.len() % 3 == 0)
+        let max_v = (t.chunk_width * t.chunk_length).to_u32()
+        for k in 0..idx.len() {
+            assert(idx[k] < max_v)
+        }
+    }
+    assert(lod_near == 0)
+    assert(lod_far >= lod_near)
+
+    // Verify stitching collapses odd border triangles cleanly (fewer indices than unstitched when neighbor is coarser)
+    let unstitched = build_stitched_indices(t.chunks[0], 0, 0, 0, 0, 0)
+    let stitched = build_stitched_indices(t.chunks[0], 0, 1, 0, 1, 0)
+    assert(stitched.len() > 0 && stitched.len() < unstitched.len())
+}
+
+test "splat weight normalization and hole carving omits triangles" {
+    let chunk = TerrainChunk.new(0, 0, 5, 5, 1.0, vogelleiche_math.Vec3.zero())
+
+    // Paint multiple layers and verify every vertex sums to 1.0
+    brush_paint_splat(mut chunk, 2.0, 2.0, 2.5, 2, 0.6, .Smooth)
+    brush_paint_splat(mut chunk, 2.0, 2.0, 1.5, 5, 0.4, .Linear)
+    for iz in 0..5 {
+        for ix in 0..5 {
+            let sw = chunk.get_splat(ix, iz)
+            assert(std.f32.abs(sw.sum() - 1.0) < 1e-4)
+        }
+    }
+    assert(chunk.get_splat(2, 2).get(5) > 0.2)
+
+    // Hole carving omits triangles from mesh
+    let full_indices = build_stitched_indices(chunk, 0, 0, 0, 0, 0)
+    // 4x4 cells * 2 tris * 3 indices = 96
+    assert(full_indices.len() == 96)
+
+    chunk.set_hole(1, 1, true)
+    assert(chunk.is_hole(1, 1))
+    assert(!chunk.is_hole(0, 0))
+    let carved_indices = build_stitched_indices(chunk, 0, 0, 0, 0, 0)
+    // 1 cell removed -> 6 fewer indices = 90
+    assert(carved_indices.len() == 90)
+
+    brush_carve_hole(mut chunk, 2.5, 2.5, 1.2, true)
+    let more_carved = build_stitched_indices(chunk, 0, 0, 0, 0, 0)
+    assert(more_carved.len() < carved_indices.len())
+}
+
+test "procedural fbm determinism thermal erosion mass conservation and brushes" {
+    let params = NoiseGenParams.default()
+    let c1 = TerrainChunk.new(0, 0, 17, 17, 1.0, vogelleiche_math.Vec3.zero())
+    let c2 = TerrainChunk.new(0, 0, 17, 17, 1.0, vogelleiche_math.Vec3.zero())
+    generate_chunk_heights(mut c1, params)
+    generate_chunk_heights(mut c2, params)
+
+    // Bit-identical determinism across runs
+    let sum_before: f32 = 0.0
+    for i in 0..c1.heights.len() {
+        assert(c1.heights[i] == c2.heights[i])
+        sum_before += c1.heights[i]
+    }
+
+    // Thermal erosion conserves total height mass while smoothing steep peaks
+    thermal_erosion_pass(mut c1, 0.2, 0.3, 10)
+    let sum_after: f32 = 0.0
+    for i in 0..c1.heights.len() {
+        sum_after += c1.heights[i]
+    }
+    assert(std.f32.abs(sum_after - sum_before) < 1e-2)
+
+    // Hydraulic erosion runs cleanly and stays finite
+    hydraulic_erosion_pass(mut c1, 99, 40, 0.2, 0.2)
+    for i in 0..c1.heights.len() {
+        assert(std.f32.is_finite(c1.heights[i]))
+    }
+
+    // Procedural brushes: raise, lower, flatten, smooth
+    let b = TerrainChunk.new(0, 0, 9, 9, 1.0, vogelleiche_math.Vec3.zero())
+    brush_raise(mut b, 4.0, 4.0, 2.5, 3.0, .Smooth)
+    assert(b.get_height(4, 4) > 2.5)
+    brush_lower(mut b, 4.0, 4.0, 2.5, 1.0, .Smooth)
+    assert(b.get_height(4, 4) < 2.2)
+    brush_flatten(mut b, 4.0, 4.0, 5.0, 1.5, 1.0, .Constant)
+    assert(std.f32.abs(b.get_height(4, 4) - 1.5) < 1e-4)
+    brush_smooth(mut b, 4.0, 4.0, 3.0, 0.5, 2)
+    assert(std.f32.is_finite(b.get_height(4, 4)))
+}
+
+test "mesh physics heightfield and walkable navmesh bridges plus plugin" {
+    let chunk = TerrainChunk.new(0, 0, 9, 9, 1.0, vogelleiche_math.Vec3.zero())
+    // Build a gentle hill + one steep cliff wall at x=7..8
+    for iz in 0..9 {
+        for ix in 0..9 {
+            let h: f32 = if ix >= 7 { 10.0 } else { 0.0 }
+            chunk.set_height(ix, iz, h)
+        }
+    }
+
+    // 1. Mesh bridge
+    let mesh = build_chunk_mesh(chunk, 0)
+    assert(mesh.attribute(vogelleiche_mesh.ATTRIBUTE_POSITION.id).is_some())
+    assert(mesh.attribute(vogelleiche_mesh.ATTRIBUTE_NORMAL.id).is_some())
+    assert(mesh.attribute(vogelleiche_mesh.ATTRIBUTE_UV_0.id).is_some())
+    assert(mesh.indices().is_some())
+
+    // 2. Physics Heightfield3d bridge: drop a ball onto the flat region (x=3, z=3)
+    let world = vogelleiche_physics.PhysicsWorld3d.new()
+    let ground_id = world.add_body(vogelleiche_physics.RigidBody3d.static_body(vogelleiche_math.Vec3.zero()))
+    let _ = world.add_collider(to_heightfield_collider(chunk, ground_id))
+
+    let ball_body = vogelleiche_physics.RigidBody3d.dynamic(vogelleiche_math.Vec3.new(3.0, 1.8, 3.0))
+    ball_body.set_sphere_inertia(1.0, 0.5)
+    let ball_id = world.add_body(ball_body)
+    let _ = world.add_collider(vogelleiche_physics.Collider3d.new(ball_id, .Ball { radius: 0.5 }))
+
+    for _s in 0..90 {
+        world.step(1.0 / 60.0)
+    }
+    let .Some(ball_res) = world.get_body(ball_id) else {
+        assert(false)
+        return
+    }
+    assert(ball_res.position.y > 0.35 && ball_res.position.y < 0.75)
+
+    // 3. Walkable triangles bridge: cliff cells at ix=6->7 should be excluded at max_slope = 0.6 rad (~34 deg)
+    let all_tris = extract_walkable_triangles(chunk, 1.57)
+    let walkable = extract_walkable_triangles(chunk, 0.6)
+    assert(walkable.triangle_count() > 0)
+    assert(walkable.triangle_count() < all_tris.triangle_count())
+
+    // 4. TerrainPlugin ECS registration & Update tick
+    let app = vogelleiche_app.App.new()
+    let added = match try app.add_plugin(terrain_plugin()) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    assert(added)
+    assert(app.is_plugin_added("vogelleiche_terrain.TerrainPlugin"))
+    let _ = try app.update()
+    let _ = try app.update()
+    assert(terrain_update_count(app.main.world) >= 2)
+}

@@ -1,0 +1,203 @@
+namespace vogelleiche_terrain
+
+/// Multi-chunk 3D heightmap terrain ECS component with LOD distance thresholds.
+pub struct Terrain {
+    pub chunks_x: u64
+    pub chunks_z: u64
+    pub chunk_width: u64
+    pub chunk_length: u64
+    pub cell_size: f32
+    pub origin: vogelleiche_math.Vec3
+    pub chunks: Vec<TerrainChunk>
+    pub lod_distances: Vec<f32>
+    pub max_lod: u32
+}
+
+/// Creates a grid of `chunks_x * chunks_z` contiguous `TerrainChunk`s.
+pub fn Terrain.new(
+    chunks_x: u64,
+    chunks_z: u64,
+    chunk_width: u64,
+    chunk_length: u64,
+    cell_size: f32,
+    origin: vogelleiche_math.Vec3,
+) -> Terrain {
+    let cx_n = if chunks_x == 0 { 1 } else { chunks_x }
+    let cz_n = if chunks_z == 0 { 1 } else { chunks_z }
+    let cw = if chunk_width < 2 { 2 } else { chunk_width }
+    let cl = if chunk_length < 2 { 2 } else { chunk_length }
+    let cs = if cell_size > 1e-6 && std.f32.is_finite(cell_size) { cell_size } else { 1.0 }
+    let span_x = (cw - 1).to_f32() * cs
+    let span_z = (cl - 1).to_f32() * cs
+
+    let chunks: Vec<TerrainChunk> = Vec.with_capacity(cx_n * cz_n)
+    for cz in 0..cz_n {
+        for cx in 0..cx_n {
+            let chunk_origin = vogelleiche_math.Vec3.new(
+                origin.x + cx.to_f32() * span_x
+                origin.y
+                origin.z + cz.to_f32() * span_z
+            )
+            chunks.push(TerrainChunk.new(cx, cz, cw, cl, cs, chunk_origin))
+        }
+    }
+    Terrain {
+        chunks_x: cx_n
+        chunks_z: cz_n
+        chunk_width: cw
+        chunk_length: cl
+        cell_size: cs
+        origin
+        chunks: move chunks
+        lod_distances: [32.0, 64.0, 128.0]
+        max_lod: 3
+    }
+}
+
+priv fn chunk_coords_for_world(t: Terrain, world_x: f32, world_z: f32) -> (u64, u64) {
+    let span_x = (t.chunk_width - 1).to_f32() * t.cell_size
+    let span_z = (t.chunk_length - 1).to_f32() * t.cell_size
+    let gx = std.f32.floor((world_x - t.origin.x) / span_x).to_i64()
+    let gz = std.f32.floor((world_z - t.origin.z) / span_z).to_i64()
+    let cx: u64 = if gx < 0 { 0 } else if gx.to_u64() >= t.chunks_x { t.chunks_x - 1 } else { gx.to_u64() }
+    let cz: u64 = if gz < 0 { 0 } else if gz.to_u64() >= t.chunks_z { t.chunks_z - 1 } else { gz.to_u64() }
+    (cx, cz)
+}
+
+/// Bilinearly samples terrain height across the multi-chunk grid at `(world_x, world_z)`.
+pub fn Terrain.sample_height(t: Terrain, world_x: f32, world_z: f32) -> f32 {
+    let (cx, cz) = chunk_coords_for_world(t, world_x, world_z)
+    t.chunks[cz * t.chunks_x + cx].sample_height(world_x, world_z)
+}
+
+/// Samples the unit surface normal across the multi-chunk grid at `(world_x, world_z)`.
+pub fn Terrain.sample_normal(t: Terrain, world_x: f32, world_z: f32) -> vogelleiche_math.Vec3 {
+    let (cx, cz) = chunk_coords_for_world(t, world_x, world_z)
+    t.chunks[cz * t.chunks_x + cx].sample_normal(world_x, world_z)
+}
+
+/// Runs quadtree frustum culling + LOD selection + neighbor LOD delta clamping for all chunks.
+pub fn Terrain.select_visible_chunks(
+    t: Terrain,
+    camera_pos: vogelleiche_math.Vec3,
+    frustum: Option<vogelleiche_shape.ViewFrustum>,
+) -> Vec<ChunkLodSelection> {
+    select_lod_chunks(
+        t.chunks.view_of(),
+        t.chunks_x,
+        t.chunks_z,
+        camera_pos,
+        frustum,
+        t.lod_distances.view_of(),
+        t.max_lod,
+    )
+}
+
+/// Computes the combined world-space `Aabb3d` of all chunks in `t`.
+pub fn Terrain.world_aabb(t: Terrain) -> vogelleiche_shape.Aabb3d {
+    let merged = t.chunks[0].aabb()
+    for i in 1..t.chunks.len() {
+        merged = vogelleiche_shape.Aabb3d.merge(merged, t.chunks[i].aabb())
+    }
+    merged
+}
+
+priv fn u64_to_le_bytes(v: u64) -> Vec<u8> {
+    [
+        (v & 0xFF).to_u8(),
+        ((v >> 8) & 0xFF).to_u8(),
+        ((v >> 16) & 0xFF).to_u8(),
+        ((v >> 24) & 0xFF).to_u8(),
+        ((v >> 32) & 0xFF).to_u8(),
+        ((v >> 40) & 0xFF).to_u8(),
+        ((v >> 48) & 0xFF).to_u8(),
+        ((v >> 56) & 0xFF).to_u8(),
+    ]
+}
+
+priv fn le_bytes_to_u64(b: [u8]) -> u64 {
+    if b.len() < 8 {
+        return 0
+    }
+    b[0].to_u64()
+        | (b[1].to_u64() << 8)
+        | (b[2].to_u64() << 16)
+        | (b[3].to_u64() << 24)
+        | (b[4].to_u64() << 32)
+        | (b[5].to_u64() << 40)
+        | (b[6].to_u64() << 48)
+        | (b[7].to_u64() << 56)
+}
+
+priv fn find_resource_id_by_name(
+    world: vogelleiche_ecs.world.World,
+    name: str,
+) -> Option<vogelleiche_ecs.component.ComponentId> {
+    let n = world.components.len()
+    for i in 0..n {
+        let cid = vogelleiche_ecs.component.ComponentId.new(i.to_u32())
+        if world.components.get_info(cid) is .Some(info) {
+            if info.name() == name {
+                return .Some(cid)
+            }
+        }
+    }
+    .None
+}
+
+/// ECS system registered by `terrain_plugin()` in `Update`.
+pub fn terrain_update_system(mut world: vogelleiche_ecs.world.World) {
+    if find_resource_id_by_name(world, "vogelleiche_terrain.UpdateCounter") is .Some(cid) {
+        let cur: u64 = match world.get_resource(cid) {
+            .Some(bytes) => le_bytes_to_u64(bytes.view_of())
+            .None => 0
+        }
+        match try world.insert_resource(cid, u64_to_le_bytes(cur + 1).view_of()) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn build_terrain_plugin(mut app: vogelleiche_app.App) {
+    let _cfg_id = app.register_resource(
+        vogelleiche_ecs.component.ComponentDescriptor.new(
+            "vogelleiche_terrain.TerrainConfig",
+            .Table,
+            8,
+            8,
+        ),
+    )
+    let counter_id = app.register_resource(
+        vogelleiche_ecs.component.ComponentDescriptor.new(
+            "vogelleiche_terrain.UpdateCounter",
+            .Table,
+            8,
+            8,
+        ),
+    )
+    match try app.insert_resource(counter_id, u64_to_le_bytes(0).view_of()) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let _ = app.add_system(
+        vogelleiche_app.Update.label(),
+        "vogelleiche_terrain.update",
+        terrain_update_system,
+    )
+}
+
+/// Returns the `PluginEntry` registering terrain resources and the `Update` system.
+pub fn terrain_plugin() -> vogelleiche_app.PluginEntry {
+    vogelleiche_app.PluginEntry.new("vogelleiche_terrain.TerrainPlugin", build_terrain_plugin)
+}
+
+/// Reads the terrain update counter recorded by `terrain_update_system`.
+pub fn terrain_update_count(world: vogelleiche_ecs.world.World) -> u64 {
+    if find_resource_id_by_name(world, "vogelleiche_terrain.UpdateCounter") is .Some(cid) {
+        if world.get_resource(cid) is .Some(bytes) {
+            return le_bytes_to_u64(bytes.view_of())
+        }
+    }
+    0
+}

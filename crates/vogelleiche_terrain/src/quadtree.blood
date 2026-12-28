@@ -1,0 +1,299 @@
+namespace vogelleiche_terrain
+
+/// Selected LOD level and neighbor LOD metadata for a visible terrain chunk.
+@derive(Copy, Eq)
+pub struct ChunkLodSelection {
+    pub chunk_x: u64
+    pub chunk_z: u64
+    pub chunk_index: u64
+    pub lod: u32
+    pub neighbor_north_lod: u32
+    pub neighbor_south_lod: u32
+    pub neighbor_east_lod: u32
+    pub neighbor_west_lod: u32
+}
+
+/// Flat-indexed quadtree node covering a rectangular range of terrain chunks.
+@derive(Copy, Eq)
+pub struct TerrainQuadNode {
+    pub min_cx: u64
+    pub max_cx: u64
+    pub min_cz: u64
+    pub max_cz: u64
+    pub aabb: vogelleiche_shape.Aabb3d
+    pub is_leaf: bool
+}
+
+priv fn aabb_outside_half_space(aabb: vogelleiche_shape.Aabb3d, hs: vogelleiche_shape.HalfSpace) -> bool {
+    let n = hs.normal()
+    let px = if n.x >= 0.0 { aabb.max.x } else { aabb.min.x }
+    let py = if n.y >= 0.0 { aabb.max.y } else { aabb.min.y }
+    let pz = if n.z >= 0.0 { aabb.max.z } else { aabb.min.z }
+    hs.normal_d.x * px + hs.normal_d.y * py + hs.normal_d.z * pz + hs.normal_d.w < 0.0
+}
+
+/// Returns `true` if `aabb` intersects or lies inside `frustum`.
+pub fn aabb_in_frustum(aabb: vogelleiche_shape.Aabb3d, frustum: vogelleiche_shape.ViewFrustum) -> bool {
+    if aabb_outside_half_space(aabb, frustum.left) { return false }
+    if aabb_outside_half_space(aabb, frustum.right) { return false }
+    if aabb_outside_half_space(aabb, frustum.top) { return false }
+    if aabb_outside_half_space(aabb, frustum.bottom) { return false }
+    if aabb_outside_half_space(aabb, frustum.near) { return false }
+    if aabb_outside_half_space(aabb, frustum.far) { return false }
+    true
+}
+
+priv fn distance_to_aabb(p: vogelleiche_math.Vec3, aabb: vogelleiche_shape.Aabb3d) -> f32 {
+    let cx = vogelleiche_math.clamp_f32(p.x, aabb.min.x, aabb.max.x)
+    let cy = vogelleiche_math.clamp_f32(p.y, aabb.min.y, aabb.max.y)
+    let cz = vogelleiche_math.clamp_f32(p.z, aabb.min.z, aabb.max.z)
+    p.distance(vogelleiche_math.Vec3.new(cx, cy, cz))
+}
+
+priv fn choose_lod_for_distance(dist: f32, lod_distances: [f32], max_lod: u32) -> u32 {
+    let lod: u32 = 0
+    for i in 0..lod_distances.len() {
+        if dist >= lod_distances[i] && lod < max_lod {
+            lod += 1
+        }
+    }
+    lod
+}
+
+priv fn range_aabb(
+    aabbs: [vogelleiche_shape.Aabb3d],
+    chunks_x: u64,
+    min_cx: u64,
+    max_cx: u64,
+    min_cz: u64,
+    max_cz: u64,
+) -> vogelleiche_shape.Aabb3d {
+    let merged = aabbs[min_cz * chunks_x + min_cx]
+    for cz in min_cz..=max_cz {
+        for cx in min_cx..=max_cx {
+            merged = vogelleiche_shape.Aabb3d.merge(merged, aabbs[cz * chunks_x + cx])
+        }
+    }
+    merged
+}
+
+priv fn quadtree_cull_range(
+    aabbs: [vogelleiche_shape.Aabb3d],
+    chunks_x: u64,
+    min_cx: u64,
+    max_cx: u64,
+    min_cz: u64,
+    max_cz: u64,
+    frustum: Option<vogelleiche_shape.ViewFrustum>,
+    mut visible: Vec<bool>,
+) {
+    let node_box = range_aabb(aabbs, chunks_x, min_cx, max_cx, min_cz, max_cz)
+    if frustum is .Some(f) {
+        if !aabb_in_frustum(node_box, f) {
+            return
+        }
+    }
+    if min_cx == max_cx && min_cz == max_cz {
+        visible[min_cz * chunks_x + min_cx] = true
+        return
+    }
+    let mid_x = (min_cx + max_cx) / 2
+    let mid_z = (min_cz + max_cz) / 2
+    quadtree_cull_range(aabbs, chunks_x, min_cx, mid_x, min_cz, mid_z, frustum, mut visible)
+    if mid_x < max_cx {
+        quadtree_cull_range(aabbs, chunks_x, mid_x + 1, max_cx, min_cz, mid_z, frustum, mut visible)
+    }
+    if mid_z < max_cz {
+        quadtree_cull_range(aabbs, chunks_x, min_cx, mid_x, mid_z + 1, max_cz, frustum, mut visible)
+    }
+    if mid_x < max_cx && mid_z < max_cz {
+        quadtree_cull_range(aabbs, chunks_x, mid_x + 1, max_cx, mid_z + 1, max_cz, frustum, mut visible)
+    }
+}
+
+/// Selects visible chunks via quadtree frustum culling, assigns camera-distance LOD levels,
+/// and enforces neighbor LOD delta `<= 1` across all 4 cardinal borders for crack-free stitching.
+pub fn select_lod_chunks(
+    chunks: [TerrainChunk],
+    chunks_x: u64,
+    chunks_z: u64,
+    camera_pos: vogelleiche_math.Vec3,
+    frustum: Option<vogelleiche_shape.ViewFrustum>,
+    lod_distances: [f32],
+    max_lod: u32,
+) -> Vec<ChunkLodSelection> {
+    let total = chunks_x * chunks_z
+    if total == 0 || chunks.len() < total {
+        return []
+    }
+    let aabbs: Vec<vogelleiche_shape.Aabb3d> = Vec.with_capacity(total)
+    let visible: Vec<bool> = Vec.with_capacity(total)
+    let lods: Vec<u32> = Vec.with_capacity(total)
+    for i in 0..total {
+        let ab = chunks[i].aabb()
+        aabbs.push(ab)
+        visible.push(false)
+        let d = distance_to_aabb(camera_pos, ab)
+        lods.push(choose_lod_for_distance(d, lod_distances, max_lod))
+    }
+
+    quadtree_cull_range(
+        aabbs.view_of(),
+        chunks_x,
+        0,
+        chunks_x - 1,
+        0,
+        chunks_z - 1,
+        frustum,
+        mut visible,
+    )
+
+    // Iteratively clamp cardinal neighbor LOD delta to <= 1 (upgrading coarser neighbors).
+    let changed = true
+    let guard: u64 = 0
+    while changed && guard < total + 8 {
+        changed = false
+        guard += 1
+        for cz in 0..chunks_z {
+            for cx in 0..chunks_x {
+                let idx = cz * chunks_x + cx
+                let cur = lods[idx]
+                if cx > 0 {
+                    let nb = lods[cz * chunks_x + (cx - 1)]
+                    if cur > nb + 1 {
+                        lods[idx] = nb + 1
+                        cur = nb + 1
+                        changed = true
+                    }
+                }
+                if cx + 1 < chunks_x {
+                    let nb = lods[cz * chunks_x + (cx + 1)]
+                    if cur > nb + 1 {
+                        lods[idx] = nb + 1
+                        cur = nb + 1
+                        changed = true
+                    }
+                }
+                if cz > 0 {
+                    let nb = lods[(cz - 1) * chunks_x + cx]
+                    if cur > nb + 1 {
+                        lods[idx] = nb + 1
+                        cur = nb + 1
+                        changed = true
+                    }
+                }
+                if cz + 1 < chunks_z {
+                    let nb = lods[(cz + 1) * chunks_x + cx]
+                    if cur > nb + 1 {
+                        lods[idx] = nb + 1
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    let out: Vec<ChunkLodSelection> = []
+    for cz in 0..chunks_z {
+        for cx in 0..chunks_x {
+            let idx = cz * chunks_x + cx
+            if !visible[idx] {
+                continue
+            }
+            let cur = lods[idx]
+            let n_lod = if cz > 0 { lods[(cz - 1) * chunks_x + cx] } else { cur }
+            let s_lod = if cz + 1 < chunks_z { lods[(cz + 1) * chunks_x + cx] } else { cur }
+            let w_lod = if cx > 0 { lods[cz * chunks_x + (cx - 1)] } else { cur }
+            let e_lod = if cx + 1 < chunks_x { lods[cz * chunks_x + (cx + 1)] } else { cur }
+            out.push(ChunkLodSelection {
+                chunk_x: cx
+                chunk_z: cz
+                chunk_index: idx
+                lod: cur
+                neighbor_north_lod: n_lod
+                neighbor_south_lod: s_lod
+                neighbor_east_lod: e_lod
+                neighbor_west_lod: w_lod
+            })
+        }
+    }
+    out
+}
+
+priv fn cell_has_hole_in_stride(chunk: TerrainChunk, x0: u64, z0: u64, step: u64) -> bool {
+    let x_end = if x0 + step < chunk.width - 1 { x0 + step } else { chunk.width - 1 }
+    let z_end = if z0 + step < chunk.length - 1 { z0 + step } else { chunk.length - 1 }
+    for cz in z0..z_end {
+        for cx in x0..x_end {
+            if chunk.is_hole(cx, cz) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Generates a T-junction-free triangle index buffer for `chunk` at `lod`,
+/// snapping border vertices where a cardinal neighbor has coarser LOD (`neighbor_lod > lod`).
+pub fn build_stitched_indices(
+    chunk: TerrainChunk,
+    lod: u32,
+    north_lod: u32,
+    south_lod: u32,
+    east_lod: u32,
+    west_lod: u32,
+) -> Vec<u32> {
+    let raw_step: u64 = 1 << lod.to_u64()
+    let max_step_x = chunk.width - 1
+    let max_step_z = chunk.length - 1
+    let step = if raw_step > max_step_x { max_step_x } else if raw_step > max_step_z { max_step_z } else { raw_step }
+    let step = if step == 0 { 1 } else { step }
+    let coarse = step * 2
+
+    let stitch_n = north_lod > lod
+    let stitch_s = south_lod > lod
+    let stitch_w = west_lod > lod
+    let stitch_e = east_lod > lod
+
+    let indices: Vec<u32> = []
+    let z: u64 = 0
+    while z + step < chunk.length {
+        let z1 = z + step
+        let x: u64 = 0
+        while x + step < chunk.width {
+            let x1 = x + step
+            if !cell_has_hole_in_stride(chunk, x, z, step) {
+                // Snap border vertices on coarser neighbor edges to eliminate T-junctions.
+                let x0_n = if stitch_n && z == 0 { (x / coarse) * coarse } else { x }
+                let x1_n = if stitch_n && z == 0 { (x1 / coarse) * coarse } else { x1 }
+                let x0_s = if stitch_s && z1 == chunk.length - 1 { (x / coarse) * coarse } else { x }
+                let x1_s = if stitch_s && z1 == chunk.length - 1 { (x1 / coarse) * coarse } else { x1 }
+
+                let z0_w = if stitch_w && x == 0 { (z / coarse) * coarse } else { z }
+                let z1_w = if stitch_w && x == 0 { (z1 / coarse) * coarse } else { z1 }
+                let z0_e = if stitch_e && x1 == chunk.width - 1 { (z / coarse) * coarse } else { z }
+                let z1_e = if stitch_e && x1 == chunk.width - 1 { (z1 / coarse) * coarse } else { z1 }
+
+                let i00 = (z0_w * chunk.width + x0_n).to_u32()
+                let i10 = (z0_e * chunk.width + x1_n).to_u32()
+                let i01 = (z1_w * chunk.width + x0_s).to_u32()
+                let i11 = (z1_e * chunk.width + x1_s).to_u32()
+
+                // Emit only non-degenerate triangles (collapsed edge triangles naturally disappear).
+                if i00 != i01 && i01 != i10 && i00 != i10 {
+                    indices.push(i00)
+                    indices.push(i01)
+                    indices.push(i10)
+                }
+                if i10 != i01 && i01 != i11 && i10 != i11 {
+                    indices.push(i10)
+                    indices.push(i01)
+                    indices.push(i11)
+                }
+            }
+            x += step
+        }
+        z += step
+    }
+    indices
+}
