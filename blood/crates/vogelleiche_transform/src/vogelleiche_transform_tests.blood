@@ -1,0 +1,178 @@
+namespace vogelleiche_transform
+
+test "transform constructors axes rotations and mul_transform" {
+    let id = Transform.identity()
+    assert(id.is_finite())
+    assert(id.right().as_vec3().abs_diff_eq(vogelleiche_math.Vec3.x_axis(), 1e-5))
+    assert(id.left().as_vec3().abs_diff_eq(vogelleiche_math.Vec3.neg_x(), 1e-5))
+    assert(id.up().as_vec3().abs_diff_eq(vogelleiche_math.Vec3.y_axis(), 1e-5))
+    assert(id.down().as_vec3().abs_diff_eq(vogelleiche_math.Vec3.neg_y(), 1e-5))
+    assert(id.back().as_vec3().abs_diff_eq(vogelleiche_math.Vec3.z_axis(), 1e-5))
+    assert(id.forward().as_vec3().abs_diff_eq(vogelleiche_math.Vec3.neg_z(), 1e-5))
+
+    // Rotate 90 degrees around Y: forward (-Z) rotates to -X
+    let t = Transform.from_xyz(1.0, 2.0, 3.0)
+    t.rotate_y(vogelleiche_math.FRAC_PI_2)
+    assert(t.forward().as_vec3().abs_diff_eq(vogelleiche_math.Vec3.neg_x(), 1e-5))
+    assert(t.right().as_vec3().abs_diff_eq(vogelleiche_math.Vec3.neg_z(), 1e-5))
+
+    // rotate_around origin by 90 deg around Z: (2, 0, 0) -> (0, 2, 0)
+    let orbiter = Transform.from_xyz(2.0, 0.0, 0.0)
+    orbiter.rotate_around(
+        vogelleiche_math.Vec3.zero(),
+        vogelleiche_math.Quat.from_rotation_z(vogelleiche_math.FRAC_PI_2),
+    )
+    assert(orbiter.translation.abs_diff_eq(vogelleiche_math.Vec3.new(0.0, 2.0, 0.0), 1e-5))
+    assert(orbiter.local_x().as_vec3().abs_diff_eq(vogelleiche_math.Vec3.y_axis(), 1e-5))
+
+    // looking_at from (0, 0, 5) toward origin -> forward is -Z, up is +Y
+    let cam = Transform.from_xyz(0.0, 0.0, 5.0).looking_at(
+        vogelleiche_math.Vec3.zero(),
+        vogelleiche_math.Vec3.y_axis(),
+    )
+    assert(cam.forward().as_vec3().abs_diff_eq(vogelleiche_math.Vec3.neg_z(), 1e-5))
+    assert(cam.up().as_vec3().abs_diff_eq(vogelleiche_math.Vec3.y_axis(), 1e-5))
+
+    // looking_at from origin toward (+10, 0, 0) -> forward is +X
+    let side_cam = Transform.identity().looking_at(
+        vogelleiche_math.Vec3.new(10.0, 0.0, 0.0),
+        vogelleiche_math.Vec3.y_axis(),
+    )
+    assert(side_cam.forward().as_vec3().abs_diff_eq(vogelleiche_math.Vec3.x_axis(), 1e-5))
+    assert(side_cam.right().as_vec3().abs_diff_eq(vogelleiche_math.Vec3.z_axis(), 1e-5))
+
+    // mul_transform and from_matrix roundtrip
+    let parent = Transform.from_xyz(10.0, 0.0, 0.0)
+        .with_scale(vogelleiche_math.Vec3.splat(2.0))
+        .with_rotation(vogelleiche_math.Quat.from_rotation_z(vogelleiche_math.FRAC_PI_2))
+    let child = Transform.from_xyz(1.0, 0.0, 0.0)
+    let combined = parent.mul_transform(child)
+    // Scale (1,0,0)*2 = (2,0,0), rotate +90deg Z -> (0,2,0), add (10,0,0) -> (10,2,0)
+    assert(combined.translation.abs_diff_eq(vogelleiche_math.Vec3.new(10.0, 2.0, 0.0), 1e-5))
+    let from_mat = Transform.from_matrix(combined.compute_matrix())
+    assert(from_mat.abs_diff_eq(combined, 1e-4))
+}
+
+test "global transform decomposition axes and reparented_to" {
+    let t1 = Transform.from_xyz(10.0, -4.0, 7.5)
+        .with_rotation(vogelleiche_math.Quat.from_euler_yxz(0.5, 0.3, -0.2))
+        .with_scale(vogelleiche_math.Vec3.splat(2.5))
+    let g1 = GlobalTransform.from_transform(t1)
+    assert(g1.translation().abs_diff_eq(t1.translation, 1e-5))
+    assert(g1.scale().abs_diff_eq(t1.scale, 1e-4))
+    assert(g1.rotation().abs_diff_eq(t1.rotation, 1e-4))
+
+    let (s, r, tr) = g1.to_scale_rotation_translation()
+    assert(s.abs_diff_eq(g1.scale(), 1e-5))
+    assert(r.abs_diff_eq(g1.rotation(), 1e-5))
+    assert(tr.abs_diff_eq(g1.translation(), 1e-5))
+
+    // Reparenting: find local `X` such that `g_parent * X == g1`
+    let g_parent = GlobalTransform.from_transform(
+        Transform.from_xyz(2.0, 5.0, -3.0)
+            .with_rotation(vogelleiche_math.Quat.from_rotation_y(vogelleiche_math.FRAC_PI_2))
+            .with_scale(vogelleiche_math.Vec3.splat(1.5)),
+    )
+    let local_under_parent = g1.reparented_to(g_parent)
+    let reconstructed = g_parent.mul_transform(local_under_parent)
+    assert(reconstructed.abs_diff_eq(g1, 1e-3))
+
+    // Transform point matches matrix multiplication
+    let pt = vogelleiche_math.Vec3.new(1.0, 2.0, 3.0)
+    let via_global = g1.transform_point(pt)
+    let via_mat4 = g1.compute_matrix().transform_point3(pt)
+    assert(via_global.abs_diff_eq(via_mat4, 1e-4))
+}
+
+test "ecs hierarchy propagate_transforms multi-level tree" {
+    let world = vogelleiche_ecs.world.World.new()
+    let hier = vogelleiche_ecs.hierarchy.register_hierarchy(mut world)
+    let tc = match try register_transform_components(mut world, hier) {
+        .Ok(c) => c
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+
+    // Spawn root -> child -> grandchild
+    let root = world.spawn_empty()
+    let child = world.spawn_empty()
+    let grandchild = world.spawn_empty()
+
+    let _ = try {
+        // Root at (10, 0, 0), rotated 90 deg around Z, uniform scale 2
+        set_transform(
+            mut world,
+            tc,
+            root,
+            Transform.from_xyz(10.0, 0.0, 0.0)
+                .with_rotation(vogelleiche_math.Quat.from_rotation_z(vogelleiche_math.FRAC_PI_2))
+                .with_scale(vogelleiche_math.Vec3.splat(2.0)),
+        )?
+        // Child at local (3, 0, 0) -> world: (10, 0, 0) + rotZ(90) * (6, 0, 0) = (10, 6, 0)
+        set_transform(mut world, tc, child, Transform.from_xyz(3.0, 0.0, 0.0))?
+        // Grandchild at local (0, 1, 0) -> in child space (3, 1, 0) -> scaled (6, 2, 0) -> rotZ(90) -> (-2, 6, 0) -> world (8, 6, 0)
+        set_transform(mut world, tc, grandchild, Transform.from_xyz(0.0, 1.0, 0.0))?
+
+        vogelleiche_ecs.hierarchy.set_parent(mut world, hier, child, root)?
+        vogelleiche_ecs.hierarchy.set_parent(mut world, hier, grandchild, child)?
+
+        assert(is_tree_dirty(world, tc, root))
+        assert(is_tree_dirty(world, tc, grandchild))
+
+        propagate_transforms(mut world, tc)?
+    } catch { _ => assert(false) }
+
+    // After propagation, dirty flags are cleared and GlobalTransforms match hierarchy math.
+    assert(!is_tree_dirty(world, tc, root))
+    assert(!is_tree_dirty(world, tc, child))
+    assert(!is_tree_dirty(world, tc, grandchild))
+
+    let g_root = match get_global_transform(world, tc, root) {
+        .Some(g) => g
+        .None => {
+            assert(false)
+            GlobalTransform.identity()
+        }
+    }
+    let g_child = match get_global_transform(world, tc, child) {
+        .Some(g) => g
+        .None => {
+            assert(false)
+            GlobalTransform.identity()
+        }
+    }
+    let g_grand = match get_global_transform(world, tc, grandchild) {
+        .Some(g) => g
+        .None => {
+            assert(false)
+            GlobalTransform.identity()
+        }
+    }
+
+    assert(g_root.translation().abs_diff_eq(vogelleiche_math.Vec3.new(10.0, 0.0, 0.0), 1e-4))
+    assert(g_child.translation().abs_diff_eq(vogelleiche_math.Vec3.new(10.0, 6.0, 0.0), 1e-4))
+    assert(g_grand.translation().abs_diff_eq(vogelleiche_math.Vec3.new(8.0, 6.0, 0.0), 1e-4))
+
+    // Update child local transform, mark_dirty_trees, and re-propagate.
+    let _ = try {
+        set_transform(mut world, tc, child, Transform.from_xyz(5.0, 0.0, 0.0))?
+        mark_dirty_trees(mut world, tc)?
+        assert(is_tree_dirty(world, tc, root))
+        assert(is_tree_dirty(world, tc, child))
+        propagate_transforms(mut world, tc)?
+    } catch { _ => assert(false) }
+
+    // Child now at (5,0,0) -> world (10, 10, 0); grandchild at (5,1,0) -> world (8, 10, 0)
+    if get_global_transform(world, tc, child) is .Some(gc2) {
+        assert(gc2.translation().abs_diff_eq(vogelleiche_math.Vec3.new(10.0, 10.0, 0.0), 1e-4))
+    } else {
+        assert(false)
+    }
+    if get_global_transform(world, tc, grandchild) is .Some(gg2) {
+        assert(gg2.translation().abs_diff_eq(vogelleiche_math.Vec3.new(8.0, 10.0, 0.0), 1e-4))
+    } else {
+        assert(false)
+    }
+}
