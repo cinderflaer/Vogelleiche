@@ -1,0 +1,623 @@
+namespace vogelleiche_remote
+
+priv fn make_test_bridge() -> RemoteWorldBridge {
+    let bridge = RemoteWorldBridge.new()
+
+    // Register vogelleiche_transform::Transform component
+    let t_fields: Vec<vogelleiche_reflect.NamedField> = [
+        vogelleiche_reflect.NamedField.new(
+            "x",
+            vogelleiche_reflect.TypeRef.of("f64"),
+        ),
+        vogelleiche_reflect.NamedField.new(
+            "y",
+            vogelleiche_reflect.TypeRef.of("f64"),
+        ),
+    ]
+    let t_info = vogelleiche_reflect.TypeInfo.Struct {
+        info: vogelleiche_reflect.StructInfo.new(
+            vogelleiche_reflect.TypePathTable.from_full_path(
+                "vogelleiche_transform::Transform",
+            ),
+            move t_fields,
+        ),
+    }
+    let _ = bridge.register_component_type(move t_info)
+
+    // Register vogelleiche_core::Name component
+    let n_fields: Vec<vogelleiche_reflect.NamedField> = [
+        vogelleiche_reflect.NamedField.new(
+            "name",
+            vogelleiche_reflect.TypeRef.of("str"),
+        ),
+    ]
+    let n_info = vogelleiche_reflect.TypeInfo.Struct {
+        info: vogelleiche_reflect.StructInfo.new(
+            vogelleiche_reflect.TypePathTable.from_full_path("vogelleiche_core::Name"),
+            move n_fields,
+        ),
+    }
+    let _ = bridge.register_component_type(move n_info)
+
+    // Register vogelleiche_game::Health component
+    let h_fields: Vec<vogelleiche_reflect.NamedField> = [
+        vogelleiche_reflect.NamedField.new(
+            "hp",
+            vogelleiche_reflect.TypeRef.of("i64"),
+        ),
+    ]
+    let h_info = vogelleiche_reflect.TypeInfo.Struct {
+        info: vogelleiche_reflect.StructInfo.new(
+            vogelleiche_reflect.TypePathTable.from_full_path("vogelleiche_game::Health"),
+            move h_fields,
+        ),
+    }
+    let _ = bridge.register_component_type(move h_info)
+
+    // Register vogelleiche_game::Score resource
+    let s_fields: Vec<vogelleiche_reflect.NamedField> = [
+        vogelleiche_reflect.NamedField.new(
+            "points",
+            vogelleiche_reflect.TypeRef.of("i64"),
+        ),
+        vogelleiche_reflect.NamedField.new(
+            "level",
+            vogelleiche_reflect.TypeRef.of("i64"),
+        ),
+    ]
+    let s_info = vogelleiche_reflect.TypeInfo.Struct {
+        info: vogelleiche_reflect.StructInfo.new(
+            vogelleiche_reflect.TypePathTable.from_full_path("vogelleiche_game::Score"),
+            move s_fields,
+        ),
+    }
+    let _ = bridge.register_resource_type(move s_info)
+
+    // Register vogelleiche_game::DamageEvent event
+    let e_fields: Vec<vogelleiche_reflect.NamedField> = [
+        vogelleiche_reflect.NamedField.new(
+            "amount",
+            vogelleiche_reflect.TypeRef.of("i64"),
+        ),
+    ]
+    let e_info = vogelleiche_reflect.TypeInfo.Struct {
+        info: vogelleiche_reflect.StructInfo.new(
+            vogelleiche_reflect.TypePathTable.from_full_path("vogelleiche_game::DamageEvent"),
+            move e_fields,
+        ),
+    }
+    bridge.register_event_type(move e_info)
+
+    bridge
+}
+
+priv fn custom_ping_handler(
+    params: Option<std.json.Value>,
+    mut _bridge: RemoteWorldBridge,
+) -> VrpResult {
+    match params {
+        .Some(v) => VrpResult.ok(v.clone())
+        .None => VrpResult.ok(.Str { value: "pong" })
+    }
+}
+
+test "vrp jsonrpc request batch parsing and error codes" {
+    // Valid single request without params
+    let req = VrpRequest.parse(
+        r#"{"jsonrpc":"2.0","method":"world.list_components","id":42}"#,
+    ) catch { e => { assert(false); return } }
+    assert(req.method == "world.list_components")
+    assert(req.params.is_none())
+    assert(req.id.is_some())
+
+    let encoded = req.to_json()
+    let reparsed = VrpRequest.parse(encoded) catch { e => { assert(false); return } }
+    assert(reparsed.method == "world.list_components")
+
+    // Parse error (-32700)
+    let bad_json = try VrpRequest.parse("{not valid json")
+    if bad_json is .Err(e) {
+        assert(e.code == PARSE_ERROR)
+    } else {
+        assert(false)
+    }
+
+    // Invalid request (-32600): wrong jsonrpc version
+    let bad_ver = try VrpRequest.parse(r#"{"jsonrpc":"1.0","method":"world.list_components"}"#)
+    if bad_ver is .Err(e) {
+        assert(e.code == INVALID_REQUEST)
+    } else {
+        assert(false)
+    }
+
+    // Empty batch rejected with -32600
+    let empty_batch = try VrpBatchRequest.parse("[]")
+    if empty_batch is .Err(e) {
+        assert(e.code == INVALID_REQUEST)
+    } else {
+        assert(false)
+    }
+
+    // Batch dispatch with valid + unknown method (-32601)
+    let methods = RemoteMethods.with_builtins()
+    let bridge = make_test_bridge()
+    let batch_raw = r#"[
+        {"jsonrpc":"2.0","id":1,"method":"world.list_resources"},
+        {"jsonrpc":"2.0","id":2,"method":"vogelleiche/does_not_exist"}
+    ]"#
+    let batch_out = methods.dispatch_json(batch_raw, mut bridge)
+    let dom = std.json.Value.parse(batch_out) catch { _ => { assert(false); return } }
+    assert(dom.is_array())
+    assert(dom.len() == 2)
+    let first = dom.at_view(0)
+    assert(first.is_some())
+    if first is .Some(f) {
+        assert(f.get_view("result").is_some())
+    }
+    let second = dom.at_view(1)
+    assert(second.is_some())
+    if second is .Some(s) {
+        if s.get_view("error") is .Some(err_obj) {
+            assert(err_obj.get_view("code").is_some())
+            if err_obj.get_view("code") is .Some(code_val) {
+                assert(code_val.as_i64() == .Some(METHOD_NOT_FOUND))
+            }
+        } else {
+            assert(false)
+        }
+    }
+}
+
+test "vrp entity spawn get insert mutate remove reparent despawn lifecycle" {
+    let methods = RemoteMethods.with_builtins()
+    let bridge = make_test_bridge()
+
+    // 1. Spawn entity with Transform + Name
+    let spawn_json = methods.dispatch_json(
+        r#"{"jsonrpc":"2.0","id":1,"method":"world.spawn_entity","params":{"components":{"vogelleiche_transform::Transform":{"x":1.0,"y":2.0},"vogelleiche_core::Name":{"name":"Hero"}}}}"#,
+        mut bridge,
+    )
+    let spawn_resp = VrpResponse.parse(spawn_json) catch { e => { assert(false); return } }
+    assert(spawn_resp.is_ok())
+    let entity_str = ""
+    if spawn_resp.payload is .Result { value } {
+        if value.get_view("entity") is .Some(ev) {
+            entity_str = ev.as_str() ?? ""
+        }
+    }
+    assert(!entity_str.is_empty())
+
+    // 2. Get components (non-strict: 1 present, 1 missing)
+    let get_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"world.get_components\",\"params\":{\"entity\":\"$entity_str\",\"components\":[\"vogelleiche_transform::Transform\",\"vogelleiche_game::Health\"],\"strict\":false}}"
+    let get_resp = VrpResponse.parse(methods.dispatch_json(get_req, mut bridge)) catch {
+        e => { assert(false); return }
+    }
+    assert(get_resp.is_ok())
+    if get_resp.payload is .Result { value } {
+        assert(value.get_view("components").is_some())
+        assert(value.get_view("errors").is_some())
+        if value.get_view("errors") is .Some(errs) {
+            if errs.get_view("vogelleiche_game::Health") is .Some(herr) {
+                if herr.get_view("code") is .Some(cv) {
+                    assert(cv.as_i64() == .Some(COMPONENT_NOT_PRESENT))
+                }
+            } else {
+                assert(false)
+            }
+        }
+    }
+
+    // 3. Strict get fails on missing component
+    let strict_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"world.get_components\",\"params\":{\"entity\":\"$entity_str\",\"components\":[\"vogelleiche_game::Health\"],\"strict\":true}}"
+    let strict_resp = VrpResponse.parse(methods.dispatch_json(strict_req, mut bridge)) catch {
+        e => { assert(false); return }
+    }
+    if strict_resp.payload is .Error { error } {
+        assert(error.code == COMPONENT_NOT_PRESENT)
+    } else {
+        assert(false)
+    }
+
+    // 4. Insert Health component
+    let ins_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"world.insert_components\",\"params\":{\"entity\":\"$entity_str\",\"components\":{\"vogelleiche_game::Health\":{\"hp\":100}}}}"
+    let ins_resp = VrpResponse.parse(methods.dispatch_json(ins_req, mut bridge)) catch {
+        e => { assert(false); return }
+    }
+    assert(ins_resp.is_ok())
+
+    // 5. Mutate Health.hp -> 75
+    let mut_req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"world.mutate_components\",\"params\":{\"entity\":\"$entity_str\",\"component\":\"vogelleiche_game::Health\",\"path\":\"hp\",\"value\":75}}"
+    let mut_resp = VrpResponse.parse(methods.dispatch_json(mut_req, mut bridge)) catch {
+        e => { assert(false); return }
+    }
+    assert(mut_resp.is_ok())
+
+    // Verify mutated value via strict get
+    let check_req = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"world.get_components\",\"params\":{\"entity\":\"$entity_str\",\"components\":[\"vogelleiche_game::Health\"],\"strict\":true}}"
+    let check_resp = VrpResponse.parse(methods.dispatch_json(check_req, mut bridge)) catch {
+        e => { assert(false); return }
+    }
+    assert(check_resp.is_ok())
+    if check_resp.payload is .Result { value } {
+        if value.get_view("vogelleiche_game::Health") is .Some(hval) {
+            if hval.get_view("hp") is .Some(hpv) {
+                assert(hpv.as_i64() == .Some(75))
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+    }
+
+    // 6. List components on entity
+    let list_req = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"world.list_components\",\"params\":{\"entity\":\"$entity_str\"}}"
+    let list_resp = VrpResponse.parse(methods.dispatch_json(list_req, mut bridge)) catch {
+        e => { assert(false); return }
+    }
+    if list_resp.payload is .Result { value } {
+        assert(value.len() == 3)
+    } else {
+        assert(false)
+    }
+
+    // 7. Reparenting (attach child to parent, reject self-reparent, detach)
+    let parent_ent = bridge.spawn_entity()
+    let parent_str = format_entity_id(parent_ent)
+    let child_ent = parse_entity_value(.Str { value: entity_str.clone() }) catch {
+        e => { assert(false); return }
+    }
+
+    let rep_req = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"world.reparent_entities\",\"params\":{\"entities\":[\"$entity_str\"],\"parent\":\"$parent_str\"}}"
+    let rep_resp = VrpResponse.parse(methods.dispatch_json(rep_req, mut bridge)) catch {
+        e => { assert(false); return }
+    }
+    assert(rep_resp.is_ok())
+    assert(bridge.parent_of(child_ent) == .Some(parent_ent))
+
+    // Self-reparent rejected with SELF_REPARENT (-23404)
+    let self_rep = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"world.reparent_entities\",\"params\":{\"entities\":[\"$parent_str\"],\"parent\":\"$parent_str\"}}"
+    let self_resp = VrpResponse.parse(methods.dispatch_json(self_rep, mut bridge)) catch {
+        e => { assert(false); return }
+    }
+    if self_resp.payload is .Error { error } {
+        assert(error.code == SELF_REPARENT)
+    } else {
+        assert(false)
+    }
+
+    // Detach
+    let detach_req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"world.reparent_entities\",\"params\":{\"entities\":[\"$entity_str\"],\"parent\":null}}"
+    let detach_resp = VrpResponse.parse(methods.dispatch_json(detach_req, mut bridge)) catch {
+        e => { assert(false); return }
+    }
+    assert(detach_resp.is_ok())
+    assert(bridge.parent_of(child_ent).is_none())
+
+    // 8. Remove Health component
+    let rem_req = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"world.remove_components\",\"params\":{\"entity\":\"$entity_str\",\"components\":[\"vogelleiche_game::Health\"]}}"
+    let rem_resp = VrpResponse.parse(methods.dispatch_json(rem_req, mut bridge)) catch {
+        e => { assert(false); return }
+    }
+    assert(rem_resp.is_ok())
+    assert(!bridge.has_component(child_ent, "vogelleiche_game::Health"))
+
+    // 9. Despawn entity & verify subsequent lookup fails with ENTITY_NOT_FOUND
+    let despawn_req = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"world.despawn_entity\",\"params\":{\"entity\":\"$entity_str\"}}"
+    let despawn_resp = VrpResponse.parse(methods.dispatch_json(despawn_req, mut bridge)) catch {
+        e => { assert(false); return }
+    }
+    assert(despawn_resp.is_ok())
+    assert(!bridge.world.contains_entity(child_ent))
+
+    let after_despawn = VrpResponse.parse(methods.dispatch_json(despawn_req, mut bridge)) catch {
+        e => { assert(false); return }
+    }
+    if after_despawn.payload is .Error { error } {
+        assert(error.code == ENTITY_NOT_FOUND)
+    } else {
+        assert(false)
+    }
+}
+
+test "vrp resource crud and event triggering" {
+    let methods = RemoteMethods.with_builtins()
+    let bridge = make_test_bridge()
+
+    // List registered resources
+    let list_resp = VrpResponse.parse(
+        methods.dispatch_json(r#"{"jsonrpc":"2.0","id":1,"method":"world.list_resources"}"#, mut bridge),
+    ) catch { e => { assert(false); return } }
+    if list_resp.payload is .Result { value } {
+        assert(value.len() == 1)
+    } else {
+        assert(false)
+    }
+
+    // Getting absent resource returns RESOURCE_NOT_PRESENT
+    let absent_resp = VrpResponse.parse(
+        methods.dispatch_json(
+            r#"{"jsonrpc":"2.0","id":2,"method":"world.get_resources","params":{"resource":"vogelleiche_game::Score"}}"#,
+            mut bridge,
+        ),
+    ) catch { e => { assert(false); return } }
+    if absent_resp.payload is .Error { error } {
+        assert(error.code == RESOURCE_NOT_PRESENT)
+    } else {
+        assert(false)
+    }
+
+    // Insert resource
+    let ins_resp = VrpResponse.parse(
+        methods.dispatch_json(
+            r#"{"jsonrpc":"2.0","id":3,"method":"world.insert_resources","params":{"resource":"vogelleiche_game::Score","value":{"points":10,"level":1}}}"#,
+            mut bridge,
+        ),
+    ) catch { e => { assert(false); return } }
+    assert(ins_resp.is_ok())
+
+    // Mutate resource field
+    let mut_resp = VrpResponse.parse(
+        methods.dispatch_json(
+            r#"{"jsonrpc":"2.0","id":4,"method":"world.mutate_resources","params":{"resource":"vogelleiche_game::Score","path":"points","value":250}}"#,
+            mut bridge,
+        ),
+    ) catch { e => { assert(false); return } }
+    assert(mut_resp.is_ok())
+
+    // Get resource and verify mutation
+    let get_resp = VrpResponse.parse(
+        methods.dispatch_json(
+            r#"{"jsonrpc":"2.0","id":5,"method":"world.get_resources","params":{"resource":"vogelleiche_game::Score"}}"#,
+            mut bridge,
+        ),
+    ) catch { e => { assert(false); return } }
+    if get_resp.payload is .Result { value } {
+        if value.get_view("value") is .Some(rv) {
+            if rv.get_view("points") is .Some(pv) {
+                assert(pv.as_i64() == .Some(250))
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+    } else {
+        assert(false)
+    }
+
+    // Remove resource
+    let rem_resp = VrpResponse.parse(
+        methods.dispatch_json(
+            r#"{"jsonrpc":"2.0","id":6,"method":"world.remove_resources","params":{"resource":"vogelleiche_game::Score"}}"#,
+            mut bridge,
+        ),
+    ) catch { e => { assert(false); return } }
+    assert(rem_resp.is_ok())
+    assert(bridge.get_resource("vogelleiche_game::Score").is_none())
+
+    // Trigger event
+    let ev_resp = VrpResponse.parse(
+        methods.dispatch_json(
+            r#"{"jsonrpc":"2.0","id":7,"method":"world.trigger_event","params":{"event":"vogelleiche_game::DamageEvent","value":{"amount":42}}}"#,
+            mut bridge,
+        ),
+    ) catch { e => { assert(false); return } }
+    assert(ev_resp.is_ok())
+    assert(bridge.triggered_events.len() == 1)
+    assert(bridge.triggered_events[0].event == "vogelleiche_game::DamageEvent")
+}
+
+test "vrp world query filtering and option all" {
+    let methods = RemoteMethods.with_builtins()
+    let bridge = make_test_bridge()
+
+    let _ = methods.dispatch_json(
+        r#"{"jsonrpc":"2.0","id":1,"method":"world.spawn_entity","params":{"components":{"vogelleiche_transform::Transform":{"x":0.0,"y":0.0},"vogelleiche_game::Health":{"hp":50}}}}"#,
+        mut bridge,
+    )
+    let _ = methods.dispatch_json(
+        r#"{"jsonrpc":"2.0","id":2,"method":"world.spawn_entity","params":{"components":{"vogelleiche_transform::Transform":{"x":5.0,"y":10.0},"vogelleiche_core::Name":{"name":"Tree"}}}}"#,
+        mut bridge,
+    )
+
+    // Query Transform with without=[Health] and has=[Name]
+    let q_resp = VrpResponse.parse(
+        methods.dispatch_json(
+            r#"{"jsonrpc":"2.0","id":3,"method":"world.query","params":{"data":{"components":["vogelleiche_transform::Transform"],"option":"all","has":["vogelleiche_core::Name","vogelleiche_game::Health"]},"filter":{"without":["vogelleiche_game::Health"]}}}"#,
+            mut bridge,
+        ),
+    ) catch { e => { assert(false); return } }
+    assert(q_resp.is_ok())
+    if q_resp.payload is .Result { value } {
+        assert(value.is_array())
+        assert(value.len() == 1)
+        if value.at_view(0) is .Some(row) {
+            if row.get_view("has") is .Some(has_obj) {
+                if has_obj.get_view("vogelleiche_core::Name") is .Some(hv) {
+                    assert(hv.as_bool() == .Some(true))
+                }
+                if has_obj.get_view("vogelleiche_game::Health") is .Some(hv2) {
+                    assert(hv2.as_bool() == .Some(false))
+                }
+            } else {
+                assert(false)
+            }
+            if row.get_view("components") is .Some(comps) {
+                assert(comps.get_view("vogelleiche_transform::Transform").is_some())
+                assert(comps.get_view("vogelleiche_core::Name").is_some())
+            }
+        }
+    }
+}
+
+test "vrp watch subscriptions delta tracking across ticks" {
+    let methods = RemoteMethods.with_builtins()
+    let bridge = make_test_bridge()
+
+    let e = bridge.spawn_entity()
+    let estr = format_entity_id(e)
+    let _ = methods.dispatch_json(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"world.insert_components\",\"params\":{\"entity\":\"$estr\",\"components\":{\"vogelleiche_game::Health\":{\"hp\":100}}}}",
+        mut bridge,
+    )
+
+    // Subscribe to get_components+watch and list_components+watch
+    let gw = VrpResponse.parse(
+        methods.dispatch_json(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"world.get_components+watch\",\"params\":{\"entity\":\"$estr\",\"components\":[\"vogelleiche_game::Health\"]}}",
+            mut bridge,
+        ),
+    ) catch { err => { assert(false); return } }
+    assert(gw.is_ok())
+
+    let lw = VrpResponse.parse(
+        methods.dispatch_json(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"world.list_components+watch\",\"params\":{\"entity\":\"$estr\"}}",
+            mut bridge,
+        ),
+    ) catch { err => { assert(false); return } }
+    assert(lw.is_ok())
+    assert(bridge.watches.active_count() == 2)
+
+    // Tick 1: initial snapshot deltas emitted for both subscriptions
+    let d1 = poll_watch_deltas(mut bridge)
+    assert(d1.len() == 2)
+
+    // Tick 2: no changes -> zero deltas
+    let d2 = poll_watch_deltas(mut bridge)
+    assert(d2.is_empty())
+
+    // Tick 3: mutate Health.hp -> only get_components+watch emits
+    let _ = methods.dispatch_json(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"world.mutate_components\",\"params\":{\"entity\":\"$estr\",\"component\":\"vogelleiche_game::Health\",\"path\":\"hp\",\"value\":50}}",
+        mut bridge,
+    )
+    let d3 = poll_watch_deltas(mut bridge)
+    assert(d3.len() == 1)
+    assert(d3[0].subscription_id == 1)
+
+    // Tick 4: remove Health -> both get_components+watch and list_components+watch emit removed
+    let _ = methods.dispatch_json(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"world.remove_components\",\"params\":{\"entity\":\"$estr\",\"components\":[\"vogelleiche_game::Health\"]}}",
+        mut bridge,
+    )
+    let d4 = poll_watch_deltas(mut bridge)
+    assert(d4.len() == 2)
+
+    // Unsubscribe and clean up
+    assert(bridge.watches.unsubscribe(1))
+    assert(bridge.watches.cleanup_inactive() == 1)
+    assert(bridge.watches.active_count() == 1)
+}
+
+test "vrp registry schema and openrpc discovery" {
+    let methods = RemoteMethods.with_builtins()
+    let bridge = make_test_bridge()
+    bridge.server_url = .Some("http://127.0.0.1:15702/")
+
+    // Filtered registry.schema: only crate vogelleiche_game with Resource tag
+    let schema_resp = VrpResponse.parse(
+        methods.dispatch_json(
+            r#"{"jsonrpc":"2.0","id":1,"method":"registry.schema","params":{"with_crates":["vogelleiche_game"],"type_limit":{"with":["Resource"]}}}"#,
+            mut bridge,
+        ),
+    ) catch { e => { assert(false); return } }
+    assert(schema_resp.is_ok())
+    if schema_resp.payload is .Result { value } {
+        assert(value.is_object())
+        assert(value.len() == 1)
+        assert(value.get_view("vogelleiche_game::Score").is_some())
+        if value.get_view("vogelleiche_game::Score") is .Some(sc) {
+            if sc.get_view("kind") is .Some(kv) {
+                assert(kv.as_str() == .Some("Struct"))
+            }
+            assert(sc.get_view("properties").is_some())
+        }
+    }
+
+    // rpc.discover returns OpenRPC 1.3.2 document with all built-in methods and servers
+    let disc_resp = VrpResponse.parse(
+        methods.dispatch_json(r#"{"jsonrpc":"2.0","id":2,"method":"rpc.discover"}"#, mut bridge),
+    ) catch { e => { assert(false); return } }
+    assert(disc_resp.is_ok())
+    if disc_resp.payload is .Result { value } {
+        if value.get_view("openrpc") is .Some(v) {
+            assert(v.as_str() == .Some("1.3.2"))
+        } else {
+            assert(false)
+        }
+        if value.get_view("methods") is .Some(marr) {
+            assert(marr.len() == methods.len())
+        } else {
+            assert(false)
+        }
+        if value.get_view("servers") is .Some(sarr) {
+            assert(sarr.len() == 1)
+        } else {
+            assert(false)
+        }
+    }
+}
+
+test "vrp http framing round trip and plugin setup" {
+    let plugin = RemotePlugin.default()
+        .with_method("vogelleiche/ping", "Custom ping handler", custom_ping_handler)
+        .with_http(
+            RemoteHttpConfig.default()
+                .with_port(15800)
+                .with_header("X-Vogelleiche-Test", "ok"),
+        )
+
+    // Install plugin on App
+    let app = vogelleiche_app.App.new()
+    plugin.build(mut app) catch { _ => { assert(false); return } }
+    assert(app.is_plugin_added("vogelleiche_remote.RemotePlugin"))
+    assert(app.main.has_schedule(remote_last_schedule()))
+
+    let cfg = match plugin.http_config {
+        .Some(c) => c
+        .None => RemoteHttpConfig.default()
+    }
+    assert(cfg.url() == "http://127.0.0.1:15800/")
+
+    // Build HTTP POST request frame, serialize, dispatch, serialize response, and re-parse
+    let req_headers = HttpHeaders.new()
+    req_headers.insert("Host", "127.0.0.1:15800")
+    req_headers.insert("Content-Type", "application/json")
+    let http_req = HttpRequest {
+        method: "POST",
+        path: "/",
+        version: "HTTP/1.1",
+        headers: req_headers,
+        body: r#"{"jsonrpc":"2.0","id":"ping-1","method":"vogelleiche/ping"}"#,
+    }
+    let raw_wire = format_http_request(http_req)
+    let bridge = make_test_bridge()
+    let http_resp = handle_http_rpc(raw_wire, plugin.methods, cfg, mut bridge)
+    assert(http_resp.status_code == 200)
+    assert(http_resp.headers.get("x-vogelleiche-test") == .Some("ok"))
+
+    let wire_resp = format_http_response(http_resp)
+    let parsed_resp = parse_http_response(wire_resp) catch {
+        _ => { assert(false); return }
+    }
+    assert(parsed_resp.status_code == 200)
+    let rpc_resp = VrpResponse.parse(parsed_resp.body) catch {
+        e => { assert(false); return }
+    }
+    if rpc_resp.payload is .Result { value } {
+        assert(value.as_str() == .Some("pong"))
+    } else {
+        assert(false)
+    }
+
+    // Non-POST returns HTTP 405
+    let get_wire = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    let resp_405 = handle_http_rpc(get_wire, plugin.methods, cfg, mut bridge)
+    assert(resp_405.status_code == 405)
+
+    // Malformed HTTP returns HTTP 400
+    let resp_400 = handle_http_rpc("BROKEN", plugin.methods, cfg, mut bridge)
+    assert(resp_400.status_code == 400)
+}

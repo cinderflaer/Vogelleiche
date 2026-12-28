@@ -1,0 +1,304 @@
+namespace vogelleiche_remote
+
+/// Kind of streaming watch subscription.
+@derive(Eq, Copy)
+pub enum WatchKind {
+    GetComponents
+    ListComponents
+}
+
+/// Active watch subscription tracking per-tick deltas for an entity.
+pub struct WatchSubscription {
+    pub id: u64
+    pub kind: WatchKind
+    pub entity: vogelleiche_ecs.entity.Entity
+    pub components: Vec<str>
+    pub last_snapshot: Map<str, str>
+    pub last_present: Set<str>
+    pub initialized: bool
+    pub active: bool
+}
+
+/// A single delta notification emitted when watched state changes.
+pub struct WatchDelta {
+    pub subscription_id: u64
+    pub payload: std.json.Value
+}
+
+/// Registry managing active `world.get_components+watch` and `world.list_components+watch`
+/// subscriptions and computing tick-to-tick deltas.
+pub struct WatchRegistry {
+    priv next_id: u64
+    priv subscriptions: Vec<WatchSubscription>
+}
+
+pub fn WatchRegistry.new() -> WatchRegistry {
+    WatchRegistry {
+        next_id: 1,
+        subscriptions: [],
+    }
+}
+
+/// Subscribes to component value changes and removals on `entity`.
+pub fn WatchRegistry.subscribe_get_components(
+    mut reg: WatchRegistry,
+    entity: vogelleiche_ecs.entity.Entity,
+    move components: Vec<str>,
+) -> u64 {
+    let id = reg.next_id
+    reg.next_id += 1
+    reg.subscriptions.push(WatchSubscription {
+        id,
+        kind: .GetComponents,
+        entity,
+        components: move components,
+        last_snapshot: Map.new(),
+        last_present: Set.new(),
+        initialized: false,
+        active: true,
+    })
+    id
+}
+
+/// Subscribes to component additions and removals on `entity`.
+pub fn WatchRegistry.subscribe_list_components(
+    mut reg: WatchRegistry,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> u64 {
+    let id = reg.next_id
+    reg.next_id += 1
+    reg.subscriptions.push(WatchSubscription {
+        id,
+        kind: .ListComponents,
+        entity,
+        components: [],
+        last_snapshot: Map.new(),
+        last_present: Set.new(),
+        initialized: false,
+        active: true,
+    })
+    id
+}
+
+/// Deactivates a watch subscription by ID. Returns `true` if found and active.
+pub fn WatchRegistry.unsubscribe(mut reg: WatchRegistry, id: u64) -> bool {
+    for i in 0..reg.subscriptions.len() {
+        if reg.subscriptions[i].id == id && reg.subscriptions[i].active {
+            reg.subscriptions[i].active = false
+            return true
+        }
+    }
+    false
+}
+
+/// Removes inactive subscriptions from the registry.
+pub fn WatchRegistry.cleanup_inactive(mut reg: WatchRegistry) -> u64 {
+    let kept: Vec<WatchSubscription> = []
+    let removed: u64 = 0
+    for i in 0..reg.subscriptions.len() {
+        if reg.subscriptions[i].active {
+            kept.push(reg.subscriptions[i].clone())
+        } else {
+            removed += 1
+        }
+    }
+    reg.subscriptions = move kept
+    removed
+}
+
+/// Returns the number of currently active watch subscriptions.
+pub fn WatchRegistry.active_count(reg: WatchRegistry) -> u64 {
+    let count: u64 = 0
+    for i in 0..reg.subscriptions.len() {
+        if reg.subscriptions[i].active {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Polls a single `GetComponents` subscription against `bridge` and returns a delta if any
+/// watched component was added, modified, or removed since the previous poll.
+priv fn poll_get_components_sub(
+    mut sub: WatchSubscription,
+    bridge: RemoteWorldBridge,
+) -> Option<WatchDelta> {
+    let changed_keys: Vec<str> = []
+    let changed_json: Vec<str> = []
+    let removed: Vec<str> = []
+
+    if !bridge.world.contains_entity(sub.entity) {
+        let prev_keys = sub.last_snapshot.keys()
+        for i in 0..prev_keys.len() {
+            removed.push(prev_keys[i].clone())
+        }
+        removed.sort()
+        sub.last_snapshot = Map.new()
+        sub.active = false
+        if removed.is_empty() && sub.initialized {
+            return .None
+        }
+        sub.initialized = true
+        return .Some(WatchDelta {
+            subscription_id: sub.id,
+            payload: build_get_watch_payload(changed_keys, changed_json, removed),
+        })
+    }
+
+    for i in 0..sub.components.len() {
+        let comp_path = sub.components[i]
+        match bridge.get_component(sub.entity, comp_path) {
+            .Some(rv) => {
+                let encoded = vogelleiche_reflect.reflect_to_json(rv)
+                let was_same = match sub.last_snapshot.lookup(comp_path) {
+                    .Some(prev) => prev == encoded
+                    .None => false
+                }
+                if !sub.initialized || !was_same {
+                    changed_keys.push(comp_path.clone())
+                    changed_json.push(encoded.clone())
+                    sub.last_snapshot.insert(comp_path.clone(), encoded)
+                }
+            }
+            .None => {
+                if sub.last_snapshot.contains(comp_path) {
+                    let _ = sub.last_snapshot.remove(comp_path)
+                    removed.push(comp_path.clone())
+                }
+            }
+        }
+    }
+
+    sub.initialized = true
+    if changed_keys.is_empty() && removed.is_empty() {
+        return .None
+    }
+    removed.sort()
+    .Some(WatchDelta {
+        subscription_id: sub.id,
+        payload: build_get_watch_payload(changed_keys, changed_json, removed),
+    })
+}
+
+priv fn build_get_watch_payload(
+    changed_keys: Vec<str>,
+    changed_json: Vec<str>,
+    removed: Vec<str>,
+) -> std.json.Value {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("components")
+    w.begin_object()
+    for i in 0..changed_keys.len() {
+        w.key(changed_keys[i])
+        write_raw_json(mut w, changed_json[i])
+    }
+    w.end_object()
+    w.key("removed")
+    w.begin_array()
+    for i in 0..removed.len() {
+        w.str(removed[i])
+    }
+    w.end_array()
+    w.end_object()
+    parse_json_unchecked(w.finish())
+}
+
+/// Polls a single `ListComponents` subscription against `bridge` and returns a delta if any
+/// components were added to or removed from the entity since the previous poll.
+priv fn poll_list_components_sub(
+    mut sub: WatchSubscription,
+    bridge: RemoteWorldBridge,
+) -> Option<WatchDelta> {
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+
+    if !bridge.world.contains_entity(sub.entity) {
+        let prev_items = sub.last_present.items_view()
+        for i in 0..prev_items.len() {
+            removed.push(prev_items[i].clone())
+        }
+        removed.sort()
+        sub.last_present = Set.new()
+        sub.active = false
+        if removed.is_empty() && sub.initialized {
+            return .None
+        }
+        sub.initialized = true
+        return .Some(WatchDelta {
+            subscription_id: sub.id,
+            payload: build_list_watch_payload(added, removed),
+        })
+    }
+
+    let current_names = bridge.entity_component_names(sub.entity)
+    let current_set: Set<str> = Set.new()
+    for i in 0..current_names.len() {
+        let name = current_names[i]
+        let _ = current_set.insert(name.clone())
+        if !sub.last_present.contains(name) {
+            added.push(name.clone())
+        }
+    }
+
+    let prev_items = sub.last_present.items_view()
+    for i in 0..prev_items.len() {
+        let prev_name = prev_items[i]
+        if !current_set.contains(prev_name) {
+            removed.push(prev_name.clone())
+        }
+    }
+
+    sub.last_present = move current_set
+    sub.initialized = true
+
+    if added.is_empty() && removed.is_empty() {
+        return .None
+    }
+    added.sort()
+    removed.sort()
+    .Some(WatchDelta {
+        subscription_id: sub.id,
+        payload: build_list_watch_payload(added, removed),
+    })
+}
+
+priv fn build_list_watch_payload(added: Vec<str>, removed: Vec<str>) -> std.json.Value {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("added")
+    w.begin_array()
+    for i in 0..added.len() {
+        w.str(added[i])
+    }
+    w.end_array()
+    w.key("removed")
+    w.begin_array()
+    for i in 0..removed.len() {
+        w.str(removed[i])
+    }
+    w.end_array()
+    w.end_object()
+    parse_json_unchecked(w.finish())
+}
+
+/// Polls all active watch subscriptions against `bridge` and returns any emitted deltas.
+pub fn poll_watch_deltas(mut bridge: RemoteWorldBridge) -> Vec<WatchDelta> {
+    let deltas: Vec<WatchDelta> = []
+    let count = bridge.watches.subscriptions.len()
+    for i in 0..count {
+        if !bridge.watches.subscriptions[i].active {
+            continue
+        }
+        let sub = bridge.watches.subscriptions[i].clone()
+        let delta = match sub.kind {
+            .GetComponents => poll_get_components_sub(mut sub, bridge)
+            .ListComponents => poll_list_components_sub(mut sub, bridge)
+        }
+        bridge.watches.subscriptions[i] = move sub
+        if delta is .Some(d) {
+            deltas.push(move d)
+        }
+    }
+    deltas
+}

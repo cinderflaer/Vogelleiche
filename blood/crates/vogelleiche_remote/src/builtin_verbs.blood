@@ -1,0 +1,948 @@
+namespace vogelleiche_remote
+
+priv fn require_params_object(params: Option<std.json.Value>) -> std.json.Value fails { VrpError } {
+    let .Some(p) = params else {
+        fail VrpError.invalid_params("Missing required `params` object")
+    }
+    if !p.is_object() {
+        fail VrpError.invalid_params("`params` must be a JSON object")
+    }
+    p.clone()
+}
+
+priv fn require_entity_field(
+    obj: std.json.Value,
+    key: str,
+) -> vogelleiche_ecs.entity.Entity fails { VrpError } {
+    let .Some(v) = obj.get_view(key) else {
+        fail VrpError.invalid_params("Missing required field `$key`")
+    }
+    parse_entity_value(v.to_owned())?
+}
+
+priv fn require_str_field(obj: std.json.Value, key: str) -> str fails { VrpError } {
+    let .Some(v) = obj.get_view(key) else {
+        fail VrpError.invalid_params("Missing required field `$key`")
+    }
+    let .Some(s) = v.as_str() else {
+        fail VrpError.invalid_params("Field `$key` must be a string")
+    }
+    s
+}
+
+priv fn opt_bool_field(obj: std.json.Value, key: str, fallback: bool) -> bool fails { VrpError } {
+    let .Some(v) = obj.get_view(key) else {
+        return fallback
+    }
+    if v.is_null() {
+        return fallback
+    }
+    let .Some(b) = v.as_bool() else {
+        fail VrpError.invalid_params("Field `$key` must be a boolean")
+    }
+    b
+}
+
+priv fn parse_str_array(val: std.json.Value, field_name: str) -> Vec<str> fails { VrpError } {
+    if !val.is_array() {
+        fail VrpError.invalid_params("Field `$field_name` must be an array of strings")
+    }
+    let out: Vec<str> = []
+    for i in 0..val.len() {
+        if val.at_view(i) is .Some(el) {
+            let .Some(s) = el.as_str() else {
+                fail VrpError.invalid_params("Element $i of `$field_name` must be a string")
+            }
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn opt_str_array_field(obj: std.json.Value, key: str) -> Vec<str> fails { VrpError } {
+    let .Some(v) = obj.get_view(key) else {
+        return []
+    }
+    if v.is_null() {
+        return []
+    }
+    parse_str_array(v.to_owned(), key)?
+}
+
+priv fn decode_value_for_type(
+    bridge: RemoteWorldBridge,
+    type_path: str,
+    val: std.json.Value,
+) -> vogelleiche_reflect.ReflectValue fails { VrpError } {
+    let info_opt: Option<vogelleiche_reflect.TypeInfo> = match bridge.type_registry.get_with_type_path(type_path) {
+        .Some(reg) => .Some(reg.type_info())
+        .None => .None
+    }
+    json_value_to_reflect(val, info_opt)?
+}
+
+/// `world.get_components`: Retrieves one or more components from an entity.
+pub fn handle_get_components(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let obj = match try require_params_object(params) {
+        .Ok(o) => o
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let entity = match try require_entity_field(obj, "entity") {
+        .Ok(e) => e
+        .Err(err) => return VrpResult.err(move err)
+    }
+    let comp_val = match obj.get_view("components") {
+        .Some(v) => v.to_owned()
+        .None => return VrpResult.err(VrpError.invalid_params("Missing required field `components`"))
+    }
+    let components = match try parse_str_array(comp_val, "components") {
+        .Ok(c) => c
+        .Err(err) => return VrpResult.err(move err)
+    }
+    let strict = match try opt_bool_field(obj, "strict", false) {
+        .Ok(b) => b
+        .Err(err) => return VrpResult.err(move err)
+    }
+
+    if !bridge.world.contains_entity(entity) {
+        return VrpResult.err(VrpError.entity_not_found(entity))
+    }
+
+    let found_keys: Vec<str> = []
+    let found_json: Vec<str> = []
+    let err_keys: Vec<str> = []
+    let err_vals: Vec<VrpError> = []
+
+    for i in 0..components.len() {
+        let comp_path = components[i]
+        if bridge.component_id(comp_path).is_none() {
+            let err = VrpError.component_error("Component type `$comp_path` is not registered")
+            if strict {
+                return VrpResult.err(move err)
+            }
+            err_keys.push(comp_path.clone())
+            err_vals.push(move err)
+            continue
+        }
+        match bridge.get_component(entity, comp_path) {
+            .Some(rv) => {
+                found_keys.push(comp_path.clone())
+                found_json.push(vogelleiche_reflect.reflect_to_json(rv))
+            }
+            .None => {
+                let err = VrpError.component_not_present(comp_path, entity)
+                if strict {
+                    return VrpResult.err(move err)
+                }
+                err_keys.push(comp_path.clone())
+                err_vals.push(move err)
+            }
+        }
+    }
+
+    let w = std.json.Writer.new()
+    if strict {
+        w.begin_object()
+        for i in 0..found_keys.len() {
+            w.key(found_keys[i])
+            write_raw_json(mut w, found_json[i])
+        }
+        w.end_object()
+    } else {
+        w.begin_object()
+        w.key("components")
+        w.begin_object()
+        for i in 0..found_keys.len() {
+            w.key(found_keys[i])
+            write_raw_json(mut w, found_json[i])
+        }
+        w.end_object()
+        w.key("errors")
+        w.begin_object()
+        for i in 0..err_keys.len() {
+            w.key(err_keys[i])
+            write_vrp_error(mut w, err_vals[i])
+        }
+        w.end_object()
+        w.end_object()
+    }
+    VrpResult.ok(parse_json_unchecked(w.finish()))
+}
+
+/// `world.query`: Queries entities and component values matching `data` and `filter`.
+pub fn handle_query(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let obj = match try require_params_object(params) {
+        .Ok(o) => o
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let strict = match try opt_bool_field(obj, "strict", false) {
+        .Ok(b) => b
+        .Err(e) => return VrpResult.err(move e)
+    }
+
+    let req_components: Vec<str> = []
+    let opt_components: Vec<str> = []
+    let option_all = false
+    let has_components: Vec<str> = []
+
+    if obj.get_view("data") is .Some(data_val) {
+        if !data_val.is_object() {
+            return VrpResult.err(VrpError.invalid_params("`data` must be a JSON object"))
+        }
+        let data_obj = data_val.to_owned()
+        req_components = match try opt_str_array_field(data_obj, "components") {
+            .Ok(c) => c
+            .Err(e) => return VrpResult.err(move e)
+        }
+        has_components = match try opt_str_array_field(data_obj, "has") {
+            .Ok(c) => c
+            .Err(e) => return VrpResult.err(move e)
+        }
+        if data_obj.get_view("option") is .Some(opt_val) {
+            if opt_val.as_str() is .Some(s) {
+                if s == "all" {
+                    option_all = true
+                } else {
+                    return VrpResult.err(
+                        VrpError.invalid_params("`data.option` string must be `all`"),
+                    )
+                }
+            } else if !opt_val.is_null() {
+                opt_components = match try parse_str_array(opt_val.to_owned(), "option") {
+                    .Ok(c) => c
+                    .Err(e) => return VrpResult.err(move e)
+                }
+            }
+        }
+    }
+
+    let filter_with: Vec<str> = []
+    let filter_without: Vec<str> = []
+    if obj.get_view("filter") is .Some(filter_val) {
+        if !filter_val.is_null() {
+            if !filter_val.is_object() {
+                return VrpResult.err(VrpError.invalid_params("`filter` must be a JSON object"))
+            }
+            let filter_obj = filter_val.to_owned()
+            filter_with = match try opt_str_array_field(filter_obj, "with") {
+                .Ok(c) => c
+                .Err(e) => return VrpResult.err(move e)
+            }
+            filter_without = match try opt_str_array_field(filter_obj, "without") {
+                .Ok(c) => c
+                .Err(e) => return VrpResult.err(move e)
+            }
+        }
+    }
+
+    // Build ECS QueryFilter from required `data.components`, `filter.with`, and `filter.without`.
+    let clauses: Vec<vogelleiche_ecs.world.QueryFilter> = []
+    for i in 0..req_components.len() {
+        let name = req_components[i]
+        match bridge.component_id(name) {
+            .Some(cid) => clauses.push(vogelleiche_ecs.world.QueryFilter.with(cid))
+            .None => {
+                if strict {
+                    return VrpResult.err(
+                        VrpError.component_error("Component type `$name` is not registered"),
+                    )
+                }
+                return VrpResult.ok(parse_json_unchecked("[]"))
+            }
+        }
+    }
+    for i in 0..filter_with.len() {
+        let name = filter_with[i]
+        match bridge.component_id(name) {
+            .Some(cid) => clauses.push(vogelleiche_ecs.world.QueryFilter.with(cid))
+            .None => {
+                if strict {
+                    return VrpResult.err(
+                        VrpError.component_error("Component type `$name` is not registered"),
+                    )
+                }
+                return VrpResult.ok(parse_json_unchecked("[]"))
+            }
+        }
+    }
+    for i in 0..filter_without.len() {
+        let name = filter_without[i]
+        if bridge.component_id(name) is .Some(cid) {
+            clauses.push(vogelleiche_ecs.world.QueryFilter.without(cid))
+        } else if strict {
+            return VrpResult.err(
+                VrpError.component_error("Component type `$name` is not registered"),
+            )
+        }
+    }
+
+    let query_filter = if clauses.is_empty() {
+        vogelleiche_ecs.world.QueryFilter.all()
+    } else {
+        vogelleiche_ecs.world.QueryFilter.and(move clauses)
+    }
+
+    let entities = bridge.world.query_entities(query_filter)
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..entities.len() {
+        let entity = entities[i]
+        w.begin_object()
+        w.field_str("entity", format_entity_id(entity))
+
+        w.key("components")
+        w.begin_object()
+        let emitted: Set<str> = Set.new()
+        for j in 0..req_components.len() {
+            let cname = req_components[j]
+            if bridge.get_component(entity, cname) is .Some(rv) {
+                if emitted.insert(cname.clone()) {
+                    w.key(cname)
+                    write_raw_json(mut w, vogelleiche_reflect.reflect_to_json(rv))
+                }
+            }
+        }
+        if option_all {
+            let all_names = bridge.entity_component_names(entity)
+            for j in 0..all_names.len() {
+                let cname = all_names[j]
+                if !emitted.contains(cname) {
+                    if bridge.get_component(entity, cname) is .Some(rv) {
+                        let _ = emitted.insert(cname.clone())
+                        w.key(cname)
+                        write_raw_json(mut w, vogelleiche_reflect.reflect_to_json(rv))
+                    }
+                }
+            }
+        } else {
+            for j in 0..opt_components.len() {
+                let cname = opt_components[j]
+                if !emitted.contains(cname) {
+                    if bridge.get_component(entity, cname) is .Some(rv) {
+                        let _ = emitted.insert(cname.clone())
+                        w.key(cname)
+                        write_raw_json(mut w, vogelleiche_reflect.reflect_to_json(rv))
+                    }
+                }
+            }
+        }
+        w.end_object()
+
+        if !has_components.is_empty() {
+            w.key("has")
+            w.begin_object()
+            for j in 0..has_components.len() {
+                let cname = has_components[j]
+                w.field_bool(cname, bridge.has_component(entity, cname))
+            }
+            w.end_object()
+        }
+
+        w.end_object()
+    }
+    w.end_array()
+    VrpResult.ok(parse_json_unchecked(w.finish()))
+}
+
+/// `world.spawn_entity`: Spawns a new entity with the provided components map.
+pub fn handle_spawn_entity(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let obj = match try require_params_object(params) {
+        .Ok(o) => o
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let comp_obj = match obj.get_view("components") {
+        .Some(v) => {
+            if !v.is_object() {
+                return VrpResult.err(VrpError.invalid_params("`components` must be a JSON object"))
+            }
+            v.to_owned()
+        }
+        .None => return VrpResult.err(VrpError.invalid_params("Missing required field `components`"))
+    }
+
+    // Validate and decode all components before spawning so failed spawns leave no orphan entity.
+    let decoded_names: Vec<str> = []
+    let decoded_values: Vec<vogelleiche_reflect.ReflectValue> = []
+    if comp_obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let cname = keys[i]
+            if bridge.component_id(cname).is_none() {
+                return VrpResult.err(
+                    VrpError.component_error("Component type `$cname` is not registered"),
+                )
+            }
+            let rv = match try decode_value_for_type(bridge, cname, values[i]) {
+                .Ok(v) => v
+                .Err(e) => return VrpResult.err(move e)
+            }
+            decoded_names.push(cname.clone())
+            decoded_values.push(move rv)
+        }
+    }
+
+    let entity = bridge.spawn_entity()
+    for i in 0..decoded_names.len() {
+        match try bridge.insert_component(entity, decoded_names[i], decoded_values[i].clone()) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let _ = bridge.despawn_entity(entity)
+                return VrpResult.err(move e)
+            }
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("entity", format_entity_id(entity))
+    w.end_object()
+    VrpResult.ok(parse_json_unchecked(w.finish()))
+}
+
+/// `world.insert_components`: Inserts or replaces components on an existing entity.
+pub fn handle_insert_components(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let obj = match try require_params_object(params) {
+        .Ok(o) => o
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let entity = match try require_entity_field(obj, "entity") {
+        .Ok(e) => e
+        .Err(err) => return VrpResult.err(move err)
+    }
+    if !bridge.world.contains_entity(entity) {
+        return VrpResult.err(VrpError.entity_not_found(entity))
+    }
+    let comp_obj = match obj.get_view("components") {
+        .Some(v) => {
+            if !v.is_object() {
+                return VrpResult.err(VrpError.invalid_params("`components` must be a JSON object"))
+            }
+            v.to_owned()
+        }
+        .None => return VrpResult.err(VrpError.invalid_params("Missing required field `components`"))
+    }
+
+    if comp_obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let cname = keys[i]
+            let rv = match try decode_value_for_type(bridge, cname, values[i]) {
+                .Ok(v) => v
+                .Err(e) => return VrpResult.err(move e)
+            }
+            match try bridge.insert_component(entity, cname, move rv) {
+                .Ok(_) => {}
+                .Err(e) => return VrpResult.err(move e)
+            }
+        }
+    }
+    VrpResult.ok_null()
+}
+
+/// `world.remove_components`: Removes one or more components from an entity.
+pub fn handle_remove_components(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let obj = match try require_params_object(params) {
+        .Ok(o) => o
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let entity = match try require_entity_field(obj, "entity") {
+        .Ok(e) => e
+        .Err(err) => return VrpResult.err(move err)
+    }
+    let comp_val = match obj.get_view("components") {
+        .Some(v) => v.to_owned()
+        .None => return VrpResult.err(VrpError.invalid_params("Missing required field `components`"))
+    }
+    let components = match try parse_str_array(comp_val, "components") {
+        .Ok(c) => c
+        .Err(e) => return VrpResult.err(move e)
+    }
+
+    for i in 0..components.len() {
+        match try bridge.remove_component(entity, components[i]) {
+            .Ok(_) => {}
+            .Err(e) => return VrpResult.err(move e)
+        }
+    }
+    VrpResult.ok_null()
+}
+
+/// `world.despawn_entity`: Despawns an entity from the world.
+pub fn handle_despawn_entity(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let obj = match try require_params_object(params) {
+        .Ok(o) => o
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let entity = match try require_entity_field(obj, "entity") {
+        .Ok(e) => e
+        .Err(err) => return VrpResult.err(move err)
+    }
+    if !bridge.despawn_entity(entity) {
+        return VrpResult.err(VrpError.entity_not_found(entity))
+    }
+    VrpResult.ok_null()
+}
+
+/// `world.reparent_entities`: Assigns a new parent to entities or removes their parent.
+pub fn handle_reparent_entities(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let obj = match try require_params_object(params) {
+        .Ok(o) => o
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let ent_val = match obj.get_view("entities") {
+        .Some(v) => v.to_owned()
+        .None => return VrpResult.err(VrpError.invalid_params("Missing required field `entities`"))
+    }
+    if !ent_val.is_array() {
+        return VrpResult.err(VrpError.invalid_params("Field `entities` must be an array"))
+    }
+    let entities: Vec<vogelleiche_ecs.entity.Entity> = []
+    for i in 0..ent_val.len() {
+        if ent_val.at_view(i) is .Some(el) {
+            match try parse_entity_value(el.to_owned()) {
+                .Ok(e) => entities.push(e)
+                .Err(err) => return VrpResult.err(move err)
+            }
+        }
+    }
+
+    let parent: Option<vogelleiche_ecs.entity.Entity> = match obj.get_view("parent") {
+        .Some(pv) => {
+            if pv.is_null() {
+                .None
+            } else {
+                match try parse_entity_value(pv.to_owned()) {
+                    .Ok(pe) => .Some(pe)
+                    .Err(err) => return VrpResult.err(move err)
+                }
+            }
+        }
+        .None => .None
+    }
+
+    match try bridge.reparent_entities(entities, parent) {
+        .Ok(_) => VrpResult.ok_null()
+        .Err(e) => VrpResult.err(move e)
+    }
+}
+
+/// `world.list_components`: Lists all registered component types (no params) or all
+/// components present on a specific entity (`{ "entity": ... }`).
+pub fn handle_list_components(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let names: Vec<str> = match params {
+        .None => bridge.registered_component_names()
+        .Some(p) => {
+            if p.is_null() {
+                bridge.registered_component_names()
+            } else {
+                if !p.is_object() {
+                    return VrpResult.err(VrpError.invalid_params("`params` must be an object or null"))
+                }
+                let entity = match try require_entity_field(p, "entity") {
+                    .Ok(e) => e
+                    .Err(err) => return VrpResult.err(move err)
+                }
+                if !bridge.world.contains_entity(entity) {
+                    return VrpResult.err(VrpError.entity_not_found(entity))
+                }
+                bridge.entity_component_names(entity)
+            }
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..names.len() {
+        w.str(names[i])
+    }
+    w.end_array()
+    VrpResult.ok(parse_json_unchecked(w.finish()))
+}
+
+/// `world.mutate_components`: Mutates a nested field path inside a component on an entity.
+pub fn handle_mutate_components(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let obj = match try require_params_object(params) {
+        .Ok(o) => o
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let entity = match try require_entity_field(obj, "entity") {
+        .Ok(e) => e
+        .Err(err) => return VrpResult.err(move err)
+    }
+    let component = match try require_str_field(obj, "component") {
+        .Ok(s) => s
+        .Err(err) => return VrpResult.err(move err)
+    }
+    let path = match try require_str_field(obj, "path") {
+        .Ok(s) => s
+        .Err(err) => return VrpResult.err(move err)
+    }
+    let val = match obj.get_view("value") {
+        .Some(v) => v.to_owned()
+        .None => return VrpResult.err(VrpError.invalid_params("Missing required field `value`"))
+    }
+
+    if !bridge.world.contains_entity(entity) {
+        return VrpResult.err(VrpError.entity_not_found(entity))
+    }
+    let .Some(existing) = bridge.get_component(entity, component) else {
+        return VrpResult.err(VrpError.component_not_present(component, entity))
+    }
+    let new_field_val = match try json_value_to_reflect(val, .None) {
+        .Ok(rv) => rv
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let updated = existing
+    if path.is_empty() {
+        updated = move new_field_val
+    } else {
+        let ok: Option<()> = try updated.set_path(path, move new_field_val)
+        if ok.is_none() {
+            return VrpResult.err(
+                VrpError.component_error("Failed to mutate path `$path` on `$component`"),
+            )
+        }
+    }
+    match try bridge.insert_component(entity, component, move updated) {
+        .Ok(_) => VrpResult.ok_null()
+        .Err(e) => VrpResult.err(move e)
+    }
+}
+
+/// `world.get_components+watch`: Registers a streaming watch for component value deltas.
+pub fn handle_get_components_watch(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let obj = match try require_params_object(params) {
+        .Ok(o) => o
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let entity = match try require_entity_field(obj, "entity") {
+        .Ok(e) => e
+        .Err(err) => return VrpResult.err(move err)
+    }
+    let comp_val = match obj.get_view("components") {
+        .Some(v) => v.to_owned()
+        .None => return VrpResult.err(VrpError.invalid_params("Missing required field `components`"))
+    }
+    let components = match try parse_str_array(comp_val, "components") {
+        .Ok(c) => c
+        .Err(e) => return VrpResult.err(move e)
+    }
+    if !bridge.world.contains_entity(entity) {
+        return VrpResult.err(VrpError.entity_not_found(entity))
+    }
+
+    let sub_id = bridge.watches.subscribe_get_components(entity, move components)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("subscription", sub_id)
+    w.end_object()
+    VrpResult.ok(parse_json_unchecked(w.finish()))
+}
+
+/// `world.list_components+watch`: Registers a streaming watch for component addition/removal deltas.
+pub fn handle_list_components_watch(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let obj = match try require_params_object(params) {
+        .Ok(o) => o
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let entity = match try require_entity_field(obj, "entity") {
+        .Ok(e) => e
+        .Err(err) => return VrpResult.err(move err)
+    }
+    if !bridge.world.contains_entity(entity) {
+        return VrpResult.err(VrpError.entity_not_found(entity))
+    }
+
+    let sub_id = bridge.watches.subscribe_list_components(entity)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("subscription", sub_id)
+    w.end_object()
+    VrpResult.ok(parse_json_unchecked(w.finish()))
+}
+
+/// `world.get_resources`: Retrieves the serialized value of a resource.
+pub fn handle_get_resources(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let obj = match try require_params_object(params) {
+        .Ok(o) => o
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let resource = match try require_str_field(obj, "resource") {
+        .Ok(s) => s
+        .Err(e) => return VrpResult.err(move e)
+    }
+    if bridge.resource_id(resource).is_none() {
+        return VrpResult.err(VrpError.resource_error("Resource type `$resource` is not registered"))
+    }
+    let .Some(rv) = bridge.get_resource(resource) else {
+        return VrpResult.err(VrpError.resource_not_present(resource))
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("value")
+    write_raw_json(mut w, vogelleiche_reflect.reflect_to_json(rv))
+    w.end_object()
+    VrpResult.ok(parse_json_unchecked(w.finish()))
+}
+
+/// `world.insert_resources`: Inserts or replaces a resource in the world.
+pub fn handle_insert_resources(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let obj = match try require_params_object(params) {
+        .Ok(o) => o
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let resource = match try require_str_field(obj, "resource") {
+        .Ok(s) => s
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let val = match obj.get_view("value") {
+        .Some(v) => v.to_owned()
+        .None => return VrpResult.err(VrpError.invalid_params("Missing required field `value`"))
+    }
+    if bridge.resource_id(resource).is_none() {
+        return VrpResult.err(VrpError.resource_error("Resource type `$resource` is not registered"))
+    }
+    let rv = match try decode_value_for_type(bridge, resource, val) {
+        .Ok(v) => v
+        .Err(e) => return VrpResult.err(VrpError.resource_error(e.message))
+    }
+    match try bridge.insert_resource(resource, move rv) {
+        .Ok(_) => VrpResult.ok_null()
+        .Err(e) => VrpResult.err(move e)
+    }
+}
+
+/// `world.remove_resources`: Removes a resource from the world.
+pub fn handle_remove_resources(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let obj = match try require_params_object(params) {
+        .Ok(o) => o
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let resource = match try require_str_field(obj, "resource") {
+        .Ok(s) => s
+        .Err(e) => return VrpResult.err(move e)
+    }
+    match try bridge.remove_resource(resource) {
+        .Ok(_) => VrpResult.ok_null()
+        .Err(e) => VrpResult.err(move e)
+    }
+}
+
+/// `world.mutate_resources`: Mutates a nested field path inside a resource.
+pub fn handle_mutate_resources(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let obj = match try require_params_object(params) {
+        .Ok(o) => o
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let resource = match try require_str_field(obj, "resource") {
+        .Ok(s) => s
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let path = match try require_str_field(obj, "path") {
+        .Ok(s) => s
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let val = match obj.get_view("value") {
+        .Some(v) => v.to_owned()
+        .None => return VrpResult.err(VrpError.invalid_params("Missing required field `value`"))
+    }
+
+    let .Some(existing) = bridge.get_resource(resource) else {
+        return VrpResult.err(VrpError.resource_not_present(resource))
+    }
+    let new_field_val = match try json_value_to_reflect(val, .None) {
+        .Ok(rv) => rv
+        .Err(e) => return VrpResult.err(VrpError.resource_error(e.message))
+    }
+    let updated = existing
+    if path.is_empty() {
+        updated = move new_field_val
+    } else {
+        let ok: Option<()> = try updated.set_path(path, move new_field_val)
+        if ok.is_none() {
+            return VrpResult.err(
+                VrpError.resource_error("Failed to mutate path `$path` on `$resource`"),
+            )
+        }
+    }
+    match try bridge.insert_resource(resource, move updated) {
+        .Ok(_) => VrpResult.ok_null()
+        .Err(e) => VrpResult.err(move e)
+    }
+}
+
+/// `world.list_resources`: Returns a sorted array of all registered resource type paths.
+pub fn handle_list_resources(
+    _params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let names = bridge.registered_resource_names()
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..names.len() {
+        w.str(names[i])
+    }
+    w.end_array()
+    VrpResult.ok(parse_json_unchecked(w.finish()))
+}
+
+/// `world.trigger_event`: Triggers a reflected event and records it on `bridge.triggered_events`.
+pub fn handle_trigger_event(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let obj = match try require_params_object(params) {
+        .Ok(o) => o
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let event_name = match try require_str_field(obj, "event") {
+        .Ok(s) => s
+        .Err(e) => return VrpResult.err(move e)
+    }
+    let .Some(reg) = bridge.type_registry.get_with_type_path(event_name) else {
+        return VrpResult.err(VrpError.component_error("Event type `$event_name` is not registered"))
+    }
+    if !reg.contains_data(TAG_REFLECT_EVENT) {
+        return VrpResult.err(
+            VrpError.component_error("Type `$event_name` is not registered as an Event"),
+        )
+    }
+
+    let payload: Option<vogelleiche_reflect.ReflectValue> = match obj.get_view("value") {
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                match try json_value_to_reflect(v.to_owned(), .Some(reg.type_info())) {
+                    .Ok(rv) => .Some(move rv)
+                    .Err(e) => return VrpResult.err(move e)
+                }
+            }
+        }
+        .None => .None
+    }
+
+    bridge.triggered_events.push(TriggeredEvent {
+        event: event_name,
+        value: move payload,
+    })
+    VrpResult.ok_null()
+}
+
+/// `registry.schema`: Exports JSON Schema objects for registered types matching optional filters.
+pub fn handle_registry_schema(
+    params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let filter = RegistrySchemaFilter.empty()
+    if params is .Some(p) {
+        if !p.is_null() {
+            if !p.is_object() {
+                return VrpResult.err(VrpError.invalid_params("`params` must be a JSON object"))
+            }
+            filter.with_crates = match try opt_str_array_field(p, "with_crates") {
+                .Ok(v) => v
+                .Err(e) => return VrpResult.err(move e)
+            }
+            filter.without_crates = match try opt_str_array_field(p, "without_crates") {
+                .Ok(v) => v
+                .Err(e) => return VrpResult.err(move e)
+            }
+            if p.get_view("type_limit") is .Some(tl) {
+                if !tl.is_null() {
+                    if !tl.is_object() {
+                        return VrpResult.err(
+                            VrpError.invalid_params("`type_limit` must be a JSON object"),
+                        )
+                    }
+                    let tl_obj = tl.to_owned()
+                    filter.with_types = match try opt_str_array_field(tl_obj, "with") {
+                        .Ok(v) => v
+                        .Err(e) => return VrpResult.err(move e)
+                    }
+                    filter.without_types = match try opt_str_array_field(tl_obj, "without") {
+                        .Ok(v) => v
+                        .Err(e) => return VrpResult.err(move e)
+                    }
+                }
+            }
+        }
+    }
+
+    let schemas = export_registry_schemas(bridge.type_registry, bridge.schema_metadata, filter)
+    let keys = schemas.keys()
+    keys.sort()
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if schemas.lookup(k) is .Some(s) {
+            w.key(k)
+            write_json_schema_vrp(mut w, s)
+        }
+    }
+    w.end_object()
+    VrpResult.ok(parse_json_unchecked(w.finish()))
+}
+
+/// `rpc.discover`: Returns an OpenRPC 1.3.2 service discovery document.
+pub fn handle_rpc_discover(
+    _params: Option<std.json.Value>,
+    mut bridge: RemoteWorldBridge,
+) -> VrpResult {
+    let servers: Option<Vec<OpenRpcServer>> = match bridge.server_url {
+        .Some(url) => .Some([OpenRpcServer.new("Vogelleiche Remote HTTP", url)])
+        .None => .None
+    }
+    let doc = OpenRpcDocument.new(
+        OpenRpcInfo.default(),
+        bridge.discover_methods.clone(),
+        move servers,
+    )
+    VrpResult.ok(doc.to_json_value())
+}

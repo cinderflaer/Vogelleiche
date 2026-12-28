@@ -1,0 +1,379 @@
+namespace vogelleiche_remote
+
+/// Default HTTP bind address for VRP.
+pub const DEFAULT_HOST: str = "127.0.0.1"
+
+/// Default HTTP port for the main app VRP transport.
+pub const DEFAULT_PORT: u16 = 15702
+
+/// Default HTTP port for the render sub-app VRP transport.
+pub const DEFAULT_RENDER_PORT: u16 = 15703
+
+/// Case-insensitive HTTP header map.
+pub struct HttpHeaders {
+    priv entries: Vec<(str, str)>
+}
+
+pub fn HttpHeaders.new() -> HttpHeaders {
+    HttpHeaders { entries: [] }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Inserts or replaces a header (matching names case-insensitively).
+pub fn HttpHeaders.insert(mut h: HttpHeaders, name: str, value: str) {
+    let needle = ascii_lower(name)
+    for i in 0..h.entries.len() {
+        let (k, _) = h.entries[i]
+        if ascii_lower(k) == needle {
+            h.entries[i] = (name.clone(), value.clone())
+            return
+        }
+    }
+    h.entries.push((name.clone(), value.clone()))
+}
+
+/// Looks up a header value case-insensitively.
+pub fn HttpHeaders.get(h: HttpHeaders, name: str) -> Option<str> {
+    let needle = ascii_lower(name)
+    for i in 0..h.entries.len() {
+        let (k, v) = h.entries[i]
+        if ascii_lower(k) == needle {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the number of stored headers.
+pub fn HttpHeaders.len(h: HttpHeaders) -> u64 {
+    h.entries.len()
+}
+
+/// Returns all `(name, value)` header pairs in insertion order.
+pub fn HttpHeaders.entries(h: HttpHeaders) -> Vec<(str, str)> {
+    h.entries.clone()
+}
+
+/// Configuration for the VRP HTTP/1.1 transport.
+pub struct RemoteHttpConfig {
+    pub host: str
+    pub port: u16
+    pub render_port: u16
+    pub headers: HttpHeaders
+}
+
+pub fn RemoteHttpConfig.default() -> RemoteHttpConfig {
+    RemoteHttpConfig {
+        host: DEFAULT_HOST,
+        port: DEFAULT_PORT,
+        render_port: DEFAULT_RENDER_PORT,
+        headers: HttpHeaders.new(),
+    }
+}
+
+impl std.Default for RemoteHttpConfig {
+    fn default() -> RemoteHttpConfig {
+        RemoteHttpConfig.default()
+    }
+}
+
+pub fn RemoteHttpConfig.with_host(move cfg: RemoteHttpConfig, host: str) -> RemoteHttpConfig {
+    let next = cfg
+    next.host = host.clone()
+    next
+}
+
+pub fn RemoteHttpConfig.with_port(move cfg: RemoteHttpConfig, port: u16) -> RemoteHttpConfig {
+    let next = cfg
+    next.port = port
+    next
+}
+
+pub fn RemoteHttpConfig.with_render_port(
+    move cfg: RemoteHttpConfig,
+    render_port: u16,
+) -> RemoteHttpConfig {
+    let next = cfg
+    next.render_port = render_port
+    next
+}
+
+pub fn RemoteHttpConfig.with_header(
+    move cfg: RemoteHttpConfig,
+    name: str,
+    value: str,
+) -> RemoteHttpConfig {
+    let next = cfg
+    next.headers.insert(name, value)
+    next
+}
+
+/// Returns the base HTTP URL `"http://<host>:<port>/"`.
+pub fn RemoteHttpConfig.url(cfg: RemoteHttpConfig) -> str {
+    "http://${cfg.host}:${cfg.port}/"
+}
+
+/// Errors returned while parsing HTTP/1.1 frames.
+@derive(Eq, Copy)
+pub enum HttpParseError {
+    MissingHeaderSeparator
+    EmptyStartLine
+    MalformedStartLine
+    MalformedHeaderLine
+    InvalidStatusCode
+    InvalidContentLength
+    TruncatedBody
+}
+
+impl std.Show for HttpParseError {
+    fn show(err: HttpParseError, mut s: str) {
+        let msg = match err {
+            .MissingHeaderSeparator => "Missing CRLF header/body separator"
+            .EmptyStartLine => "Empty HTTP start line"
+            .MalformedStartLine => "Malformed HTTP start line"
+            .MalformedHeaderLine => "Malformed HTTP header line"
+            .InvalidStatusCode => "Invalid HTTP status code"
+            .InvalidContentLength => "Invalid Content-Length header"
+            .TruncatedBody => "HTTP body shorter than Content-Length"
+        }
+        s.push(msg)
+    }
+}
+
+/// Parsed HTTP/1.1 request frame.
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub version: str
+    pub headers: HttpHeaders
+    pub body: str
+}
+
+/// Parsed HTTP/1.1 response frame.
+pub struct HttpResponse {
+    pub status_code: u16
+    pub reason: str
+    pub headers: HttpHeaders
+    pub body: str
+}
+
+/// Parses a raw HTTP/1.1 request string (`<start-line>\r\n<headers>\r\n\r\n<body>`).
+pub fn parse_http_request(raw: str) -> HttpRequest fails { HttpParseError } {
+    let sep = match try raw.find("\r\n\r\n") {
+        .Ok(pos) => pos
+        .Err(_) => fail .MissingHeaderSeparator
+    }
+    let head = raw[0..sep].clone()
+    let body_raw = raw[sep + 4..raw.len()].clone()
+
+    let lines = head.split("\r\n")
+    if lines.is_empty() || lines[0].is_empty() {
+        fail .EmptyStartLine
+    }
+    let start_parts = lines[0].split(" ")
+    if start_parts.len() != 3 {
+        fail .MalformedStartLine
+    }
+    let method = start_parts[0].clone()
+    let path = start_parts[1].clone()
+    let version = start_parts[2].clone()
+
+    let headers = HttpHeaders.new()
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = match try line.find(":") {
+            .Ok(pos) => pos
+            .Err(_) => fail .MalformedHeaderLine
+        }
+        let name = line[0..colon].trim()
+        let value = line[colon + 1..line.len()].trim()
+        headers.insert(name, value)
+    }
+
+    let body = match headers.get("Content-Length") {
+        .Some(len_str) => {
+            let expected_opt: Option<u64> = try std.num.parse_u64(len_str)
+            let .Some(expected) = expected_opt else {
+                fail .InvalidContentLength
+            }
+            if body_raw.len() < expected {
+                fail .TruncatedBody
+            }
+            body_raw[0..expected].clone()
+        }
+        .None => body_raw.clone()
+    }
+
+    HttpRequest { method, path, version, headers, body }
+}
+
+/// Serializes an `HttpRequest` into an HTTP/1.1 wire frame.
+pub fn format_http_request(req: HttpRequest) -> str {
+    let out = "${req.method} ${req.path} ${req.version}\r\n"
+    let has_cl = req.headers.get("Content-Length").is_some()
+    let entries = req.headers.entries()
+    for i in 0..entries.len() {
+        let (k, v) = entries[i]
+        out.push("$k: $v\r\n")
+    }
+    if !has_cl {
+        out.push("Content-Length: ${req.body.len()}\r\n")
+    }
+    out.push("\r\n")
+    out.push(req.body)
+    out
+}
+
+/// Parses a raw HTTP/1.1 response string (`HTTP/1.1 <code> <reason>\r\n<headers>\r\n\r\n<body>`).
+pub fn parse_http_response(raw: str) -> HttpResponse fails { HttpParseError } {
+    let sep = match try raw.find("\r\n\r\n") {
+        .Ok(pos) => pos
+        .Err(_) => fail .MissingHeaderSeparator
+    }
+    let head = raw[0..sep].clone()
+    let body_raw = raw[sep + 4..raw.len()].clone()
+
+    let lines = head.split("\r\n")
+    if lines.is_empty() || lines[0].is_empty() {
+        fail .EmptyStartLine
+    }
+    let first_sp = match try lines[0].find(" ") {
+        .Ok(pos) => pos
+        .Err(_) => fail .MalformedStartLine
+    }
+    let rest = lines[0][first_sp + 1..lines[0].len()]
+    let second_sp = match try rest.find(" ") {
+        .Ok(pos) => pos
+        .Err(_) => fail .MalformedStartLine
+    }
+    let code_str = rest[0..second_sp]
+    let reason = rest[second_sp + 1..rest.len()].clone()
+    let code_opt: Option<u64> = try std.num.parse_u64(code_str)
+    let .Some(code_u64) = code_opt else {
+        fail .InvalidStatusCode
+    }
+    if code_u64 > 999 {
+        fail .InvalidStatusCode
+    }
+
+    let headers = HttpHeaders.new()
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = match try line.find(":") {
+            .Ok(pos) => pos
+            .Err(_) => fail .MalformedHeaderLine
+        }
+        let name = line[0..colon].trim()
+        let value = line[colon + 1..line.len()].trim()
+        headers.insert(name, value)
+    }
+
+    let body = match headers.get("Content-Length") {
+        .Some(len_str) => {
+            let expected_opt: Option<u64> = try std.num.parse_u64(len_str)
+            let .Some(expected) = expected_opt else {
+                fail .InvalidContentLength
+            }
+            if body_raw.len() < expected {
+                fail .TruncatedBody
+            }
+            body_raw[0..expected].clone()
+        }
+        .None => body_raw.clone()
+    }
+
+    HttpResponse {
+        status_code: code_u64.to_u16(),
+        reason,
+        headers,
+        body,
+    }
+}
+
+/// Serializes an `HttpResponse` into an HTTP/1.1 wire frame.
+pub fn format_http_response(resp: HttpResponse) -> str {
+    let out = "HTTP/1.1 ${resp.status_code} ${resp.reason}\r\n"
+    let has_cl = resp.headers.get("Content-Length").is_some()
+    let entries = resp.headers.entries()
+    for i in 0..entries.len() {
+        let (k, v) = entries[i]
+        out.push("$k: $v\r\n")
+    }
+    if !has_cl {
+        out.push("Content-Length: ${resp.body.len()}\r\n")
+    }
+    out.push("\r\n")
+    out.push(resp.body)
+    out
+}
+
+/// Processes a raw HTTP/1.1 JSON-RPC 2.0 request frame against `methods` and `bridge`,
+/// returning a framed `HttpResponse` with configured custom headers.
+pub fn handle_http_rpc(
+    raw_request: str,
+    methods: RemoteMethods,
+    config: RemoteHttpConfig,
+    mut bridge: RemoteWorldBridge,
+) -> HttpResponse {
+    let headers = HttpHeaders.new()
+    headers.insert("Content-Type", "application/json")
+    let cfg_headers = config.headers.entries()
+    for i in 0..cfg_headers.len() {
+        let (k, v) = cfg_headers[i]
+        headers.insert(k, v)
+    }
+
+    let req = match try parse_http_request(raw_request) {
+        .Ok(r) => r
+        .Err(err) => {
+            let body = VrpResponse.err(
+                .None,
+                VrpError.parse_error("Malformed HTTP request: ${std.text.show(err)}"),
+            ).to_json()
+            headers.insert("Content-Length", "${body.len()}")
+            return HttpResponse {
+                status_code: 400,
+                reason: "Bad Request",
+                headers,
+                body,
+            }
+        }
+    }
+
+    if req.method != "POST" {
+        let body = VrpResponse.err(
+            .None,
+            VrpError.invalid_request("HTTP method `${req.method}` not allowed; use POST"),
+        ).to_json()
+        headers.insert("Allow", "POST")
+        headers.insert("Content-Length", "${body.len()}")
+        return HttpResponse {
+            status_code: 405,
+            reason: "Method Not Allowed",
+            headers,
+            body,
+        }
+    }
+
+    bridge.server_url = .Some(config.url())
+    let body = methods.dispatch_json(req.body, mut bridge)
+    headers.insert("Content-Length", "${body.len()}")
+    HttpResponse {
+        status_code: 200,
+        reason: "OK",
+        headers,
+        body,
+    }
+}
