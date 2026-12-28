@@ -1,0 +1,239 @@
+namespace vogelleiche_transform
+
+/// Dirty-tree marker component tracking whether an entity or any of its descendants
+/// needs transform propagation.
+@derive(Copy, Eq, Hash)
+pub struct TransformTreeChanged {
+    pub dirty: bool
+}
+
+/// Creates a clean `TransformTreeChanged` marker.
+pub fn TransformTreeChanged.clean() -> TransformTreeChanged {
+    TransformTreeChanged { dirty: false }
+}
+
+/// Creates a dirty `TransformTreeChanged` marker.
+pub fn TransformTreeChanged.dirty() -> TransformTreeChanged {
+    TransformTreeChanged { dirty: true }
+}
+
+/// Encodes `TransformTreeChanged` as a 1-byte buffer for ECS storage.
+pub fn TransformTreeChanged.to_bytes(c: TransformTreeChanged) -> Vec<u8> {
+    let b: u8 = if c.dirty { 1 } else { 0 }
+    [b]
+}
+
+/// Decodes `TransformTreeChanged` from a 1-byte slice.
+pub fn TransformTreeChanged.from_bytes(bytes: [u8]) -> Option<TransformTreeChanged> {
+    if bytes.len() != 1 {
+        return .None
+    }
+    .Some(TransformTreeChanged { dirty: bytes[0] != 0 })
+}
+
+/// Registered ECS `ComponentId`s for transform propagation alongside `HierarchyComponents`.
+@derive(Copy, Eq)
+pub struct TransformComponents {
+    pub transform_id: vogelleiche_ecs.component.ComponentId
+    pub global_transform_id: vogelleiche_ecs.component.ComponentId
+    pub tree_changed_id: vogelleiche_ecs.component.ComponentId
+    pub hierarchy: vogelleiche_ecs.hierarchy.HierarchyComponents
+}
+
+/// Registers `Transform`, `GlobalTransform`, and `TransformTreeChanged` in `world`,
+/// wiring `GlobalTransform` and `TransformTreeChanged` as required components of `Transform`.
+pub fn register_transform_components(
+    mut world: vogelleiche_ecs.world.World,
+    hierarchy: vogelleiche_ecs.hierarchy.HierarchyComponents,
+) -> TransformComponents fails { vogelleiche_ecs.component.ComponentError } {
+    let transform_id = world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new(
+            "vogelleiche_transform.Transform",
+            .Table,
+            TRANSFORM_BYTES,
+            4,
+        ),
+    )
+    let global_transform_id = world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new(
+            "vogelleiche_transform.GlobalTransform",
+            .Table,
+            GLOBAL_TRANSFORM_BYTES,
+            4,
+        ),
+    )
+    let tree_changed_id = world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new(
+            "vogelleiche_transform.TransformTreeChanged",
+            .Table,
+            1,
+            1,
+        ),
+    )
+    world.register_required_component(
+        transform_id,
+        global_transform_id,
+        GlobalTransform.identity().to_bytes(),
+    )?
+    world.register_required_component(
+        transform_id,
+        tree_changed_id,
+        TransformTreeChanged.dirty().to_bytes(),
+    )?
+
+    TransformComponents {
+        transform_id
+        global_transform_id
+        tree_changed_id
+        hierarchy
+    }
+}
+
+/// Inserts or updates an entity's local `Transform` (automatically inserting required
+/// `GlobalTransform` and `TransformTreeChanged` if absent) and marks `TransformTreeChanged` dirty.
+pub fn set_transform(
+    mut world: vogelleiche_ecs.world.World,
+    tc: TransformComponents,
+    entity: vogelleiche_ecs.entity.Entity,
+    transform: Transform,
+) fails { vogelleiche_ecs.world.WorldError } {
+    let bytes = transform.to_bytes()
+    world.insert_component(entity, tc.transform_id, bytes.view_of())?
+    let dirty_bytes = TransformTreeChanged.dirty().to_bytes()
+    world.insert_component(entity, tc.tree_changed_id, dirty_bytes.view_of())?
+}
+
+/// Reads an entity's local `Transform`, if present.
+pub fn get_transform(
+    world: vogelleiche_ecs.world.World,
+    tc: TransformComponents,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Option<Transform> {
+    let bytes = match world.get_component(entity, tc.transform_id) {
+        .Some(b) => b
+        .None => return .None
+    }
+    Transform.from_bytes(bytes.view_of())
+}
+
+/// Reads an entity's `GlobalTransform`, if present.
+pub fn get_global_transform(
+    world: vogelleiche_ecs.world.World,
+    tc: TransformComponents,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Option<GlobalTransform> {
+    let bytes = match world.get_component(entity, tc.global_transform_id) {
+        .Some(b) => b
+        .None => return .None
+    }
+    GlobalTransform.from_bytes(bytes.view_of())
+}
+
+/// Writes an entity's `GlobalTransform`.
+pub fn set_global_transform(
+    mut world: vogelleiche_ecs.world.World,
+    tc: TransformComponents,
+    entity: vogelleiche_ecs.entity.Entity,
+    global: GlobalTransform,
+) fails { vogelleiche_ecs.world.WorldError } {
+    let bytes = global.to_bytes()
+    world.insert_component(entity, tc.global_transform_id, bytes.view_of())?
+}
+
+/// Returns `true` if `entity` currently has a `TransformTreeChanged` component marked dirty.
+pub fn is_tree_dirty(
+    world: vogelleiche_ecs.world.World,
+    tc: TransformComponents,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> bool {
+    let bytes = match world.get_component(entity, tc.tree_changed_id) {
+        .Some(b) => b
+        .None => return false
+    }
+    match TransformTreeChanged.from_bytes(bytes.view_of()) {
+        .Some(flag) => flag.dirty
+        .None => false
+    }
+}
+
+/// Marks `TransformTreeChanged` dirty on every ancestor of any entity whose `TransformTreeChanged` is dirty.
+pub fn mark_dirty_trees(
+    mut world: vogelleiche_ecs.world.World,
+    tc: TransformComponents,
+) fails { vogelleiche_ecs.world.WorldError } {
+    let entities = world.query_entities(vogelleiche_ecs.world.QueryFilter.with(tc.tree_changed_id))
+    let dirty_bytes = TransformTreeChanged.dirty().to_bytes()
+    for i in 0..entities.len() {
+        let e = entities[i]
+        if is_tree_dirty(world, tc, e) {
+            let anc = vogelleiche_ecs.hierarchy.ancestors(world, tc.hierarchy, e)
+            for j in 0..anc.len() {
+                let p = anc[j]
+                if world.has_component(p, tc.tree_changed_id) {
+                    world.insert_component(p, tc.tree_changed_id, dirty_bytes.view_of())?
+                }
+            }
+        }
+    }
+}
+
+/// Walks the ECS hierarchy from transform roots down to all descendants (BFS, cycle-safe)
+/// and computes each entity's `GlobalTransform` from its local `Transform` and parent's `GlobalTransform`.
+pub fn propagate_transforms(
+    mut world: vogelleiche_ecs.world.World,
+    tc: TransformComponents,
+) fails { vogelleiche_ecs.world.WorldError } {
+    let entities = world.query_entities(vogelleiche_ecs.world.QueryFilter.with(tc.transform_id))
+    let visited = vogelleiche_ecs.entity.EntityHashSet.new()
+    let clean_bytes = TransformTreeChanged.clean().to_bytes()
+
+    // Identify transform roots: entities with `Transform` whose parent is absent or lacks `Transform`.
+    let queue_entities: Vec<vogelleiche_ecs.entity.Entity> = []
+    let queue_globals: Vec<GlobalTransform> = []
+
+    for i in 0..entities.len() {
+        let e = entities[i]
+        let has_transform_parent = match vogelleiche_ecs.hierarchy.parent_of(world, tc.hierarchy, e) {
+            .Some(p) => world.contains_entity(p) && world.has_component(p, tc.transform_id)
+            .None => false
+        }
+        if !has_transform_parent {
+            if get_transform(world, tc, e) is .Some(local_t) {
+                let global = GlobalTransform.from_transform(local_t)
+                set_global_transform(mut world, tc, e, global)?
+                if world.has_component(e, tc.tree_changed_id) {
+                    world.insert_component(e, tc.tree_changed_id, clean_bytes.view_of())?
+                }
+                let _ = visited.insert(e)
+                queue_entities.push(e)
+                queue_globals.push(global)
+            }
+        }
+    }
+
+    // Breadth-first propagation down parent -> child -> grandchild chains.
+    let head: u64 = 0
+    while head < queue_entities.len() {
+        let parent_ent = queue_entities[head]
+        let parent_global = queue_globals[head]
+        head += 1
+
+        let kids = vogelleiche_ecs.hierarchy.children_of(world, tc.hierarchy, parent_ent)
+        for i in 0..kids.len() {
+            let child = kids[i]
+            if visited.contains(child) {
+                continue
+            }
+            if get_transform(world, tc, child) is .Some(child_local) {
+                let child_global = parent_global.mul_transform(child_local)
+                set_global_transform(mut world, tc, child, child_global)?
+                if world.has_component(child, tc.tree_changed_id) {
+                    world.insert_component(child, tc.tree_changed_id, clean_bytes.view_of())?
+                }
+                let _ = visited.insert(child)
+                queue_entities.push(child)
+                queue_globals.push(child_global)
+            }
+        }
+    }
+}

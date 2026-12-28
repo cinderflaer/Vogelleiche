@@ -1,0 +1,253 @@
+namespace vogelleiche_time
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "time core advance_by advance_to and wrapping" {
+    let t = TimeCore.with_wrap_period(vogelleiche_platform.time.Duration.from_secs(10))
+    assert(t.delta() == vogelleiche_platform.time.DURATION_ZERO)
+    assert(t.elapsed() == vogelleiche_platform.time.DURATION_ZERO)
+    assert(t.wrap_period() == vogelleiche_platform.time.Duration.from_secs(10))
+
+    t.advance_by(vogelleiche_platform.time.Duration.from_millis(2500))
+    assert(t.delta() == vogelleiche_platform.time.Duration.from_millis(2500))
+    assert(approx_f32(t.delta_secs(), 2.5, 1e-5))
+    assert(approx_f64(t.delta_secs_f64(), 2.5, 1e-9))
+    assert(t.elapsed() == vogelleiche_platform.time.Duration.from_millis(2500))
+    assert(t.elapsed_wrapped() == vogelleiche_platform.time.Duration.from_millis(2500))
+
+    t.advance_to(vogelleiche_platform.time.Duration.from_secs(13))
+    assert(t.delta() == vogelleiche_platform.time.Duration.from_millis(10500))
+    assert(t.elapsed() == vogelleiche_platform.time.Duration.from_secs(13))
+    assert(t.elapsed_wrapped() == vogelleiche_platform.time.Duration.from_secs(3))
+    assert(approx_f32(t.elapsed_secs_wrapped(), 3.0, 1e-5))
+    assert(approx_f64(t.elapsed_secs_wrapped_f64(), 3.0, 1e-9))
+
+    t.set_wrap_period(vogelleiche_platform.time.Duration.from_secs(4))
+    assert(t.elapsed_wrapped() == vogelleiche_platform.time.Duration.from_secs(1))
+
+    let g = Time.from_core(t)
+    assert(g.elapsed() == vogelleiche_platform.time.Duration.from_secs(13))
+    assert(g.elapsed_wrapped() == vogelleiche_platform.time.Duration.from_secs(1))
+}
+
+test "real time startup first_update and manual stepping" {
+    let start = vogelleiche_platform.time.Instant.from_nanos(1_000_000_000)
+    let real = RealTime.new(start)
+    assert(real.startup() == start)
+    assert(real.first_update() is .None)
+    assert(real.last_update() is .None)
+    assert(real.delta() == vogelleiche_platform.time.DURATION_ZERO)
+    assert(real.elapsed() == vogelleiche_platform.time.DURATION_ZERO)
+
+    // First update anchors first_update & last_update with zero delta.
+    let t1 = vogelleiche_platform.time.Instant.from_nanos(2_000_000_000)
+    real.update_with_instant(t1)
+    assert(real.first_update() == .Some(t1))
+    assert(real.last_update() == .Some(t1))
+    assert(real.delta() == vogelleiche_platform.time.DURATION_ZERO)
+    assert(real.elapsed() == vogelleiche_platform.time.DURATION_ZERO)
+
+    // Second update advances delta and elapsed.
+    let t2 = vogelleiche_platform.time.Instant.from_nanos(2_500_000_000)
+    real.update_with_instant(t2)
+    assert(real.first_update() == .Some(t1))
+    assert(real.last_update() == .Some(t2))
+    assert(real.delta() == vogelleiche_platform.time.Duration.from_millis(500))
+    assert(real.elapsed() == vogelleiche_platform.time.Duration.from_millis(500))
+
+    // Manual duration update advances from last_update.
+    real.update_with_duration(vogelleiche_platform.time.Duration.from_millis(250))
+    assert(real.delta() == vogelleiche_platform.time.Duration.from_millis(250))
+    assert(real.elapsed() == vogelleiche_platform.time.Duration.from_millis(750))
+}
+
+test "virtual time speed scaling pause and max_delta clamping" {
+    let virt = VirtualTime.new()
+    assert(!virt.is_paused())
+    assert(approx_f32(virt.relative_speed(), 1.0, 1e-6))
+    assert(virt.max_delta() == DEFAULT_MAX_DELTA)
+
+    // Normal 1x step
+    virt.advance_with_raw_delta(vogelleiche_platform.time.Duration.from_millis(100))
+    assert(virt.delta() == vogelleiche_platform.time.Duration.from_millis(100))
+    assert(virt.elapsed() == vogelleiche_platform.time.Duration.from_millis(100))
+    assert(approx_f32(virt.effective_speed(), 1.0, 1e-6))
+
+    // 2x speed
+    virt.set_relative_speed(2.0)
+    virt.advance_with_raw_delta(vogelleiche_platform.time.Duration.from_millis(100))
+    assert(virt.delta() == vogelleiche_platform.time.Duration.from_millis(200))
+    assert(virt.elapsed() == vogelleiche_platform.time.Duration.from_millis(300))
+    assert(approx_f32(virt.effective_speed(), 2.0, 1e-5))
+
+    // Clamping by max_delta (250ms): 200ms * 2.0 = 400ms -> clamped to 250ms, effective_speed = 250/200 = 1.25
+    virt.advance_with_raw_delta(vogelleiche_platform.time.Duration.from_millis(200))
+    assert(virt.delta() == vogelleiche_platform.time.Duration.from_millis(250))
+    assert(virt.elapsed() == vogelleiche_platform.time.Duration.from_millis(550))
+    assert(approx_f64(virt.effective_speed_f64(), 1.25, 1e-6))
+
+    // Pause stops advancement and sets effective_speed to 0
+    virt.pause()
+    assert(virt.is_paused())
+    virt.advance_with_raw_delta(vogelleiche_platform.time.Duration.from_millis(100))
+    assert(virt.delta() == vogelleiche_platform.time.DURATION_ZERO)
+    assert(virt.elapsed() == vogelleiche_platform.time.Duration.from_millis(550))
+    assert(virt.was_paused())
+    assert(approx_f32(virt.effective_speed(), 0.0, 1e-6))
+
+    // Toggle resumes
+    virt.toggle()
+    assert(!virt.is_paused())
+    virt.set_relative_speed(0.5)
+    virt.advance_with_raw_delta(vogelleiche_platform.time.Duration.from_millis(100))
+    assert(virt.delta() == vogelleiche_platform.time.Duration.from_millis(50))
+    assert(approx_f32(virt.effective_speed(), 0.5, 1e-5))
+    assert(!virt.was_paused())
+}
+
+test "fixed time accumulation overstep_fraction and expend loop" {
+    let fixed = FixedTime.from_hz(50.0)
+    assert(fixed.timestep() == vogelleiche_platform.time.Duration.from_millis(20))
+    assert(fixed.overstep() == vogelleiche_platform.time.DURATION_ZERO)
+
+    // Accumulate 55 ms -> should expend 2 steps (40 ms) and leave 15 ms overstep (0.75 fraction)
+    fixed.accumulate(vogelleiche_platform.time.Duration.from_millis(55))
+    let steps: u32 = 0
+    while fixed.expend() {
+        steps += 1
+        assert(fixed.delta() == vogelleiche_platform.time.Duration.from_millis(20))
+    }
+    assert(steps == 2)
+    assert(fixed.elapsed() == vogelleiche_platform.time.Duration.from_millis(40))
+    assert(fixed.overstep() == vogelleiche_platform.time.Duration.from_millis(15))
+    assert(approx_f32(fixed.overstep_fraction(), 0.75, 1e-5))
+    assert(approx_f64(fixed.overstep_fraction_f64(), 0.75, 1e-9))
+
+    // Discard 5 ms -> 10 ms left (0.5 fraction)
+    fixed.discard_overstep(vogelleiche_platform.time.Duration.from_millis(5))
+    assert(fixed.overstep() == vogelleiche_platform.time.Duration.from_millis(10))
+    assert(approx_f32(fixed.overstep_fraction(), 0.5, 1e-5))
+
+    // Default 64 Hz timestep check
+    let def_fixed = FixedTime.new()
+    assert(def_fixed.timestep() == vogelleiche_platform.time.Duration.from_micros(15_625))
+    let sec_fixed = FixedTime.from_seconds(0.25)
+    assert(sec_fixed.timestep() == vogelleiche_platform.time.Duration.from_millis(250))
+}
+
+test "time update strategy integrates real virtual and fixed clocks" {
+    let start = vogelleiche_platform.time.Instant.from_nanos(0)
+    let real = RealTime.new(start)
+    let virt = VirtualTime.new()
+    let fixed = FixedTime.from_hz(50.0)
+
+    // First manual update anchors real clock
+    let _ = update_time_with_strategy(.ManualDuration(vogelleiche_platform.time.Duration.from_millis(10)), mut real, mut virt, fixed)
+    assert(virt.delta() == vogelleiche_platform.time.DURATION_ZERO)
+
+    // ManualFixed(3) -> 3 * 20ms = 60ms
+    let generic = update_time_with_strategy(.ManualFixed(3), mut real, mut virt, fixed)
+    assert(real.delta() == vogelleiche_platform.time.Duration.from_millis(60))
+    assert(virt.delta() == vogelleiche_platform.time.Duration.from_millis(60))
+    assert(generic.delta() == vogelleiche_platform.time.Duration.from_millis(60))
+}
+
+test "stopwatch ticking pause reset and set_elapsed" {
+    let sw = Stopwatch.new()
+    assert(sw.elapsed() == vogelleiche_platform.time.DURATION_ZERO)
+    assert(!sw.is_paused())
+
+    sw.tick(vogelleiche_platform.time.Duration.from_millis(1500))
+    assert(approx_f32(sw.elapsed_secs(), 1.5, 1e-5))
+    assert(approx_f64(sw.elapsed_secs_f64(), 1.5, 1e-9))
+
+    sw.pause()
+    assert(sw.is_paused())
+    sw.tick(vogelleiche_platform.time.Duration.from_secs(2))
+    assert(approx_f32(sw.elapsed_secs(), 1.5, 1e-5))
+
+    sw.reset()
+    assert(sw.is_paused())
+    assert(sw.elapsed() == vogelleiche_platform.time.DURATION_ZERO)
+
+    sw.unpause()
+    sw.set_elapsed(vogelleiche_platform.time.Duration.from_secs(3))
+    sw.tick(vogelleiche_platform.time.Duration.from_secs(1))
+    assert(sw.elapsed() == vogelleiche_platform.time.Duration.from_secs(4))
+}
+
+test "timer once mode lifecycle" {
+    let t = Timer.from_seconds(2.0, .Once)
+    assert(!t.is_finished())
+    assert(!t.just_finished())
+    assert(t.times_finished_this_tick() == 0)
+    assert(approx_f32(t.fraction(), 0.0, 1e-5))
+    assert(approx_f32(t.fraction_remaining(), 1.0, 1e-5))
+
+    t.tick(vogelleiche_platform.time.Duration.from_millis(500))
+    assert(!t.is_finished())
+    assert(!t.just_finished())
+    assert(approx_f32(t.fraction(), 0.25, 1e-5))
+    assert(approx_f32(t.fraction_remaining(), 0.75, 1e-5))
+    assert(t.remaining() == vogelleiche_platform.time.Duration.from_millis(1500))
+
+    // Pause prevents progress
+    t.pause()
+    t.tick(vogelleiche_platform.time.Duration.from_secs(5))
+    assert(!t.is_finished())
+    assert(t.elapsed() == vogelleiche_platform.time.Duration.from_millis(500))
+    t.unpause()
+
+    // Overshooting clamps to duration and sets finished & just_finished
+    t.tick(vogelleiche_platform.time.Duration.from_secs(3))
+    assert(t.is_finished())
+    assert(t.just_finished())
+    assert(t.times_finished_this_tick() == 1)
+    assert(t.elapsed() == vogelleiche_platform.time.Duration.from_secs(2))
+    assert(t.remaining() == vogelleiche_platform.time.DURATION_ZERO)
+
+    // Next tick remains finished, but just_finished is false
+    t.tick(vogelleiche_platform.time.Duration.from_secs(1))
+    assert(t.is_finished())
+    assert(!t.just_finished())
+    assert(t.times_finished_this_tick() == 0)
+
+    // Reset clears finished and elapsed
+    t.reset()
+    assert(!t.is_finished())
+    assert(!t.just_finished())
+    assert(t.elapsed() == vogelleiche_platform.time.DURATION_ZERO)
+}
+
+test "timer repeating mode multi-wrap and set_duration" {
+    let t = Timer.new(vogelleiche_platform.time.Duration.from_secs(1), .Repeating)
+
+    // Tick 3.25 seconds -> finishes 3 times, elapsed wraps to 0.25s
+    t.tick(vogelleiche_platform.time.Duration.from_millis(3250))
+    assert(t.is_finished())
+    assert(t.just_finished())
+    assert(t.times_finished_this_tick() == 3)
+    assert(t.elapsed() == vogelleiche_platform.time.Duration.from_millis(250))
+    assert(approx_f32(t.fraction(), 0.25, 1e-5))
+
+    // Tick 0.25s -> not finished on this tick
+    t.tick(vogelleiche_platform.time.Duration.from_millis(250))
+    assert(!t.is_finished())
+    assert(!t.just_finished())
+    assert(t.times_finished_this_tick() == 0)
+    assert(t.elapsed() == vogelleiche_platform.time.Duration.from_millis(500))
+
+    // Shortening duration below elapsed leaves remaining at zero until next tick
+    t.set_duration(vogelleiche_platform.time.Duration.from_millis(400))
+    assert(t.remaining() == vogelleiche_platform.time.DURATION_ZERO)
+    t.tick(vogelleiche_platform.time.DURATION_ZERO)
+    assert(t.just_finished())
+    assert(t.times_finished_this_tick() == 1)
+    assert(t.elapsed() == vogelleiche_platform.time.Duration.from_millis(100))
+}
