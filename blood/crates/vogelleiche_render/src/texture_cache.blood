@@ -1,0 +1,173 @@
+namespace vogelleiche_render
+
+/// A pooled transient render-target texture managed by `TextureCache`.
+pub struct CachedTexture {
+    /// Unique identifier for the allocated texture.
+    pub id: u64
+    /// Descriptor defining size, format, mip count, sample count, and usages.
+    pub descriptor: vogelleiche_image.TextureDescriptor
+    /// Whether this texture has already been handed out during the current frame.
+    pub in_use: bool
+    /// Number of consecutive frames since this texture was last used.
+    pub frames_since_last_use: u32
+}
+
+priv fn clone_texture_descriptor(d: vogelleiche_image.TextureDescriptor) -> vogelleiche_image.TextureDescriptor {
+    let lbl: Option<str> = match d.label {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    vogelleiche_image.TextureDescriptor {
+        label: move lbl
+        size: d.size
+        mip_level_count: d.mip_level_count
+        sample_count: d.sample_count
+        dimension: d.dimension
+        format: d.format
+        usage: d.usage
+    }
+}
+
+priv fn descriptors_compatible(
+    a: vogelleiche_image.TextureDescriptor,
+    b: vogelleiche_image.TextureDescriptor,
+) -> bool {
+    a.size == b.size
+        && a.mip_level_count == b.mip_level_count
+        && a.sample_count == b.sample_count
+        && a.dimension == b.dimension
+        && a.format == b.format
+        && a.usage == b.usage
+}
+
+/// Frame-generation pooled cache for transient GPU render-target textures.
+///
+/// Textures requested via `get` are reused across frames when descriptors match,
+/// and automatically evicted after remaining unused for `evict_after_frames` frames.
+pub struct TextureCache {
+    priv entries: Vec<CachedTexture>
+    priv next_id: u64
+    pub evict_after_frames: u32
+    priv evicted_count: u64
+}
+
+/// Default number of unused frames before a pooled texture is evicted.
+pub const DEFAULT_TEXTURE_EVICT_FRAMES: u32 = 3
+
+/// Creates a new `TextureCache` with the default eviction threshold (`3` frames).
+pub fn TextureCache.new() -> TextureCache {
+    TextureCache {
+        entries: []
+        next_id: 1
+        evict_after_frames: DEFAULT_TEXTURE_EVICT_FRAMES
+        evicted_count: 0
+    }
+}
+
+/// Creates a new `TextureCache` with an explicit `evict_after_frames` threshold (minimum `1`).
+pub fn TextureCache.with_evict_after_frames(frames: u32) -> TextureCache {
+    let threshold = if frames == 0 { 1 } else { frames }
+    TextureCache {
+        entries: []
+        next_id: 1
+        evict_after_frames: threshold
+        evicted_count: 0
+    }
+}
+
+/// Acquires a texture matching `desc`, reusing an idle pooled texture if available
+/// or allocating a new texture entry otherwise.
+pub fn TextureCache.get(
+    mut cache: TextureCache,
+    desc: vogelleiche_image.TextureDescriptor,
+) -> CachedTexture {
+    for i in 0..cache.entries.len() {
+        if !cache.entries[i].in_use && descriptors_compatible(cache.entries[i].descriptor, desc) {
+            cache.entries[i].in_use = true
+            cache.entries[i].frames_since_last_use = 0
+            return CachedTexture {
+                id: cache.entries[i].id
+                descriptor: clone_texture_descriptor(cache.entries[i].descriptor)
+                in_use: true
+                frames_since_last_use: 0
+            }
+        }
+    }
+    let id = cache.next_id
+    cache.next_id += 1
+    cache.entries.push(CachedTexture {
+        id
+        descriptor: clone_texture_descriptor(desc)
+        in_use: true
+        frames_since_last_use: 0
+    })
+    CachedTexture {
+        id
+        descriptor: clone_texture_descriptor(desc)
+        in_use: true
+        frames_since_last_use: 0
+    }
+}
+
+/// Advances the cache by one frame: resets `in_use` flags, increments `frames_since_last_use`
+/// on textures not acquired during this frame, and evicts entries unused for at least
+/// `evict_after_frames` frames. Returns the number of textures evicted this frame.
+pub fn TextureCache.update(mut cache: TextureCache) -> u64 {
+    let kept: Vec<CachedTexture> = Vec.with_capacity(cache.entries.len())
+    let evicted_now: u64 = 0
+    let old = std.mem.take(mut cache.entries)
+    let rev: Vec<CachedTexture> = Vec.with_capacity(old.len())
+    while !old.is_empty() {
+        let item = try { old.pop()? } catch { NotFound => break }
+        rev.push(move item)
+    }
+    while !rev.is_empty() {
+        let entry = try { rev.pop()? } catch { NotFound => break }
+        if entry.in_use {
+            entry.in_use = false
+            entry.frames_since_last_use = 0
+            kept.push(move entry)
+        } else {
+            entry.frames_since_last_use += 1
+            if entry.frames_since_last_use >= cache.evict_after_frames {
+                evicted_now += 1
+                cache.evicted_count += 1
+            } else {
+                kept.push(move entry)
+            }
+        }
+    }
+    cache.entries = move kept
+    evicted_now
+}
+
+/// Returns the total number of textures currently held in the pool.
+pub fn TextureCache.len(cache: TextureCache) -> u64 {
+    cache.entries.len()
+}
+
+/// Returns `true` if no textures are currently pooled.
+pub fn TextureCache.is_empty(cache: TextureCache) -> bool {
+    cache.entries.is_empty()
+}
+
+/// Returns the number of textures currently marked `in_use` in this frame.
+pub fn TextureCache.active_count(cache: TextureCache) -> u64 {
+    let n: u64 = 0
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].in_use {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Returns the cumulative number of textures evicted since the cache was created.
+pub fn TextureCache.evicted_total(cache: TextureCache) -> u64 {
+    cache.evicted_count
+}
+
+/// Removes all pooled textures immediately.
+pub fn TextureCache.clear(mut cache: TextureCache) {
+    cache.entries.clear()
+}

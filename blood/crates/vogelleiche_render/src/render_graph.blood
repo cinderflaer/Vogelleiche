@@ -1,0 +1,555 @@
+namespace vogelleiche_render
+
+/// Strongly typed label identifying a node or sub-graph inside a `RenderGraph`.
+@derive(Eq, Hash)
+pub struct RenderLabel {
+    pub name: str
+}
+
+/// Creates a new `RenderLabel`.
+pub fn RenderLabel.new(name: str) -> RenderLabel {
+    RenderLabel { name: name.clone() }
+}
+
+/// Returns the string name of `label`.
+pub fn RenderLabel.as_str(label: RenderLabel) -> str {
+    label.name.clone()
+}
+
+/// Identifies a node input or output slot by index or name.
+@derive(Eq, Hash)
+pub enum SlotLabel {
+    Index(u64)
+    Name(str)
+}
+
+/// Creates an index-based `SlotLabel`.
+pub fn SlotLabel.index(idx: u64) -> SlotLabel {
+    .Index(idx)
+}
+
+/// Creates a name-based `SlotLabel`.
+pub fn SlotLabel.name(n: str) -> SlotLabel {
+    .Name(n.clone())
+}
+
+/// Resource kind carried across a render graph slot edge.
+@derive(Copy, Eq, Hash)
+pub enum SlotType {
+    Buffer
+    TextureView
+    Sampler
+    Entity
+}
+
+/// Concrete resource handle passed through a render graph slot at runtime.
+@derive(Copy, Eq, Hash)
+pub enum SlotValue {
+    Buffer(u64)
+    TextureView(u64)
+    Sampler(u64)
+    Entity(vogelleiche_ecs.entity.Entity)
+}
+
+/// Returns the `SlotType` corresponding to `v`.
+pub fn SlotValue.slot_type(v: SlotValue) -> SlotType {
+    match v {
+        .Buffer(_) => .Buffer
+        .TextureView(_) => .TextureView
+        .Sampler(_) => .Sampler
+        .Entity(_) => .Entity
+    }
+}
+
+/// Metadata describing a named, typed input or output slot on a `RenderGraphNode`.
+@derive(Eq, Hash)
+pub struct SlotInfo {
+    pub name: str
+    pub slot_type: SlotType
+}
+
+/// Creates a new `SlotInfo`.
+pub fn SlotInfo.new(name: str, slot_type: SlotType) -> SlotInfo {
+    SlotInfo { name: name.clone(), slot_type }
+}
+
+/// Directed dependency edge between two nodes in a `RenderGraph`.
+@derive(Eq, Hash)
+pub enum Edge {
+    /// Connects `output_node[output_index]` to `input_node[input_index]`.
+    SlotEdge {
+        output_node: str
+        output_index: u64
+        input_node: str
+        input_index: u64
+    }
+    /// Ordering-only dependency requiring `output_node` to execute before `input_node`.
+    NodeEdge {
+        output_node: str
+        input_node: str
+    }
+}
+
+/// Errors produced when constructing, validating, or executing a `RenderGraph`.
+@derive(Eq)
+pub enum RenderGraphError {
+    InvalidNode(str)
+    DuplicateNode(str)
+    InvalidInputSlot(str, u64)
+    InvalidOutputSlot(str, u64)
+    InvalidSlotName(str, str)
+    MismatchedSlotType {
+        output_node: str
+        output_slot: u64
+        expected: SlotType
+        input_node: str
+        input_slot: u64
+        actual: SlotType
+    }
+    DuplicateEdge
+    CycleDetected(Vec<str>)
+    InvalidSubGraph(str)
+    MissingInputValue(str, u64)
+    NodeExecutionFailed(str, str)
+}
+
+/// Runtime context passed to each `RenderGraphNode` during `RenderGraph.run`.
+pub struct RenderGraphContext {
+    pub node_name: str
+    priv inputs: Vec<Option<SlotValue>>
+    priv outputs: Vec<Option<SlotValue>>
+    priv view_entity: Option<vogelleiche_ecs.entity.Entity>
+    priv sub_graph_runs: Vec<str>
+    priv error: Option<RenderGraphError>
+}
+
+/// Returns the input `SlotValue` at `index`, or fails with `InvalidInputSlot` / `MissingInputValue`.
+pub fn RenderGraphContext.get_input(
+    ctx: RenderGraphContext,
+    index: u64,
+) -> SlotValue fails { RenderGraphError } {
+    if index >= ctx.inputs.len() {
+        fail .InvalidInputSlot(ctx.node_name.clone(), index)
+    }
+    match ctx.inputs[index] {
+        .Some(v) => v
+        .None => fail .MissingInputValue(ctx.node_name.clone(), index)
+    }
+}
+
+/// Writes `value` into output slot `index`, or fails if out of bounds.
+pub fn RenderGraphContext.set_output(
+    mut ctx: RenderGraphContext,
+    index: u64,
+    value: SlotValue,
+) fails { RenderGraphError } {
+    if index >= ctx.outputs.len() {
+        fail .InvalidOutputSlot(ctx.node_name.clone(), index)
+    }
+    ctx.outputs[index] = .Some(value)
+}
+
+/// Schedules a named sub-graph to run immediately after this node finishes.
+pub fn RenderGraphContext.run_sub_graph(mut ctx: RenderGraphContext, name: str) {
+    ctx.sub_graph_runs.push(name.clone())
+}
+
+/// Records an execution error from inside a node callback.
+pub fn RenderGraphContext.fail_node(mut ctx: RenderGraphContext, message: str) {
+    ctx.error = .Some(.NodeExecutionFailed(ctx.node_name.clone(), message.clone()))
+}
+
+/// Returns the active view entity associated with this graph run, if any.
+pub fn RenderGraphContext.view_entity(ctx: RenderGraphContext) -> Option<vogelleiche_ecs.entity.Entity> {
+    ctx.view_entity
+}
+
+/// A single executable node inside a `RenderGraph`.
+pub struct RenderGraphNode {
+    pub name: str
+    pub inputs: Vec<SlotInfo>
+    pub outputs: Vec<SlotInfo>
+    pub run_fn: fn(mut RenderGraphContext, mut vogelleiche_ecs.world.World) -> ()
+}
+
+/// Creates a `RenderGraphNode` with no slots and the given execution callback.
+pub fn RenderGraphNode.new(
+    name: str,
+    run_fn: fn(mut RenderGraphContext, mut vogelleiche_ecs.world.World) -> (),
+) -> RenderGraphNode {
+    RenderGraphNode {
+        name: name.clone()
+        inputs: []
+        outputs: []
+        run_fn
+    }
+}
+
+/// Attaches typed input slots to a `RenderGraphNode`.
+pub fn RenderGraphNode.with_inputs(
+    move node: RenderGraphNode,
+    move inputs: Vec<SlotInfo>,
+) -> RenderGraphNode {
+    node.inputs = move inputs
+    node
+}
+
+/// Attaches typed output slots to a `RenderGraphNode`.
+pub fn RenderGraphNode.with_outputs(
+    move node: RenderGraphNode,
+    move outputs: Vec<SlotInfo>,
+) -> RenderGraphNode {
+    node.outputs = move outputs
+    node
+}
+
+/// Directed acyclic graph of render nodes, typed resource slots, and nested sub-graphs.
+pub struct RenderGraph {
+    priv nodes: Map<str, RenderGraphNode>
+    priv node_order: Vec<str>
+    priv edges: Vec<Edge>
+    priv sub_graphs: Map<str, RenderGraph>
+    priv sub_graph_order: Vec<str>
+}
+
+/// Creates a new empty `RenderGraph`.
+pub fn RenderGraph.new() -> RenderGraph {
+    RenderGraph {
+        nodes: Map.new()
+        node_order: []
+        edges: []
+        sub_graphs: Map.new()
+        sub_graph_order: []
+    }
+}
+
+/// Adds `node` to `graph`, failing with `DuplicateNode` if a node with the same name already exists.
+pub fn RenderGraph.add_node(
+    mut graph: RenderGraph,
+    move node: RenderGraphNode,
+) fails { RenderGraphError } {
+    if graph.nodes.contains(node.name) {
+        fail .DuplicateNode(node.name.clone())
+    }
+    let key = node.name.clone()
+    graph.node_order.push(key.clone())
+    graph.nodes.insert(move key, move node)
+}
+
+/// Returns `true` if `graph` contains a node with `name`.
+pub fn RenderGraph.has_node(graph: RenderGraph, name: str) -> bool {
+    graph.nodes.contains(name)
+}
+
+/// Returns the number of nodes in `graph`.
+pub fn RenderGraph.node_count(graph: RenderGraph) -> u64 {
+    graph.node_order.len()
+}
+
+/// Returns the number of edges in `graph`.
+pub fn RenderGraph.edge_count(graph: RenderGraph) -> u64 {
+    graph.edges.len()
+}
+
+/// Adds an ordering-only edge requiring `output_node` to execute before `input_node`.
+pub fn RenderGraph.add_node_edge(
+    mut graph: RenderGraph,
+    output_node: str,
+    input_node: str,
+) fails { RenderGraphError } {
+    if !graph.nodes.contains(output_node) {
+        fail .InvalidNode(output_node.clone())
+    }
+    if !graph.nodes.contains(input_node) {
+        fail .InvalidNode(input_node.clone())
+    }
+    let edge = Edge.NodeEdge {
+        output_node: output_node.clone()
+        input_node: input_node.clone()
+    }
+    for i in 0..graph.edges.len() {
+        if graph.edges[i] == edge {
+            fail .DuplicateEdge
+        }
+    }
+    graph.edges.push(move edge)
+}
+
+priv fn resolve_slot_index(
+    node_name: str,
+    slots: [SlotInfo],
+    label: SlotLabel,
+    is_output: bool,
+) -> u64 fails { RenderGraphError } {
+    match label {
+        .Index(idx) => {
+            if idx >= slots.len() {
+                if is_output {
+                    fail .InvalidOutputSlot(node_name.clone(), idx)
+                } else {
+                    fail .InvalidInputSlot(node_name.clone(), idx)
+                }
+            }
+            idx
+        }
+        .Name(target) => {
+            for i in 0..slots.len() {
+                if slots[i].name == target {
+                    return i
+                }
+            }
+            fail .InvalidSlotName(node_name.clone(), target.clone())
+        }
+    }
+}
+
+/// Adds a typed slot edge from `output_node[output_slot]` to `input_node[input_slot]`,
+/// validating that both nodes exist, both slots exist, and their `SlotType`s match.
+pub fn RenderGraph.add_slot_edge(
+    mut graph: RenderGraph,
+    output_node: str,
+    output_slot: SlotLabel,
+    input_node: str,
+    input_slot: SlotLabel,
+) fails { RenderGraphError } {
+    let out_idx: u64 = 0
+    let out_type: SlotType = .Buffer
+    match graph.nodes.get_view(output_node) {
+        .Some(n) => {
+            out_idx = resolve_slot_index(output_node, n.outputs.view_of(), output_slot, true)?
+            out_type = n.outputs[out_idx].slot_type
+        }
+        .None => fail .InvalidNode(output_node.clone())
+    }
+
+    let in_idx: u64 = 0
+    let in_type: SlotType = .Buffer
+    match graph.nodes.get_view(input_node) {
+        .Some(n) => {
+            in_idx = resolve_slot_index(input_node, n.inputs.view_of(), input_slot, false)?
+            in_type = n.inputs[in_idx].slot_type
+        }
+        .None => fail .InvalidNode(input_node.clone())
+    }
+
+    if out_type != in_type {
+        fail .MismatchedSlotType {
+            output_node: output_node.clone()
+            output_slot: out_idx
+            expected: out_type
+            input_node: input_node.clone()
+            input_slot: in_idx
+            actual: in_type
+        }
+    }
+
+    let edge = Edge.SlotEdge {
+        output_node: output_node.clone()
+        output_index: out_idx
+        input_node: input_node.clone()
+        input_index: in_idx
+    }
+    for i in 0..graph.edges.len() {
+        if graph.edges[i] == edge {
+            fail .DuplicateEdge
+        }
+    }
+    graph.edges.push(move edge)
+}
+
+/// Registers a nested `RenderGraph` under `name`.
+pub fn RenderGraph.add_sub_graph(
+    mut graph: RenderGraph,
+    name: str,
+    move sub_graph: RenderGraph,
+) fails { RenderGraphError } {
+    if graph.sub_graphs.contains(name) {
+        fail .DuplicateNode(name.clone())
+    }
+    let key = name.clone()
+    graph.sub_graph_order.push(key.clone())
+    graph.sub_graphs.insert(move key, move sub_graph)
+}
+
+/// Returns the number of registered sub-graphs.
+pub fn RenderGraph.sub_graph_count(graph: RenderGraph) -> u64 {
+    graph.sub_graph_order.len()
+}
+
+/// Computes a deterministic topological execution order using Kahn's algorithm.
+/// Fails with `CycleDetected` listing the participating nodes if a cycle exists.
+pub fn RenderGraph.execution_order(graph: RenderGraph) -> Vec<str> fails { RenderGraphError } {
+    let n = graph.node_order.len()
+    let name_to_idx: Map<str, u64> = Map.new()
+    for i in 0..n {
+        name_to_idx.insert(graph.node_order[i].clone(), i)
+    }
+
+    let in_degree: Vec<u64> = Vec.filled(n, 0)
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        adj.push([])
+    }
+
+    for i in 0..graph.edges.len() {
+        let (src_name, dst_name) = match graph.edges[i] {
+            .NodeEdge { output_node, input_node } => (output_node.clone(), input_node.clone())
+            .SlotEdge { output_node, output_index: _, input_node, input_index: _ } => (output_node.clone(), input_node.clone())
+        }
+        let u = match name_to_idx.lookup(src_name) {
+            .Some(idx) => idx
+            .None => fail .InvalidNode(move src_name)
+        }
+        let v = match name_to_idx.lookup(dst_name) {
+            .Some(idx) => idx
+            .None => fail .InvalidNode(move dst_name)
+        }
+        adj[u].push(v)
+        in_degree[v] += 1
+    }
+
+    let queue: Vec<u64> = []
+    for i in 0..n {
+        if in_degree[i] == 0 {
+            queue.push(i)
+        }
+    }
+
+    let order: Vec<str> = Vec.with_capacity(n)
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let u = queue[qi]
+        qi += 1
+        order.push(graph.node_order[u].clone())
+        for j in 0..adj[u].len() {
+            let v = adj[u][j]
+            in_degree[v] -= 1
+            if in_degree[v] == 0 {
+                queue.push(v)
+            }
+        }
+    }
+
+    if order.len() != n {
+        let cycle_nodes: Vec<str> = []
+        for i in 0..n {
+            if in_degree[i] > 0 {
+                cycle_nodes.push(graph.node_order[i].clone())
+            }
+        }
+        fail .CycleDetected(move cycle_nodes)
+    }
+
+    order
+}
+
+/// Validates that `graph` and all registered sub-graphs are acyclic and well-typed.
+pub fn RenderGraph.validate(graph: RenderGraph) fails { RenderGraphError } {
+    let _ = graph.execution_order()?
+    for i in 0..graph.sub_graph_order.len() {
+        let sub_name = graph.sub_graph_order[i]
+        if graph.sub_graphs.get_view(sub_name) is .Some(sub) {
+            sub.validate()?
+        }
+    }
+}
+
+/// Executes `graph` in topological order against `world`, routing `SlotEdge` outputs into
+/// downstream inputs and running any triggered sub-graphs recursively.
+/// Returns the ordered trace of executed node names (`"sub::node"` for sub-graph nodes).
+pub fn RenderGraph.run(
+    graph: RenderGraph,
+    mut world: vogelleiche_ecs.world.World,
+) -> Vec<str> fails { RenderGraphError } {
+    run_graph_with_prefix(graph, mut world, .None, "")?
+}
+
+/// Executes `graph` with an associated active `view_entity`.
+pub fn RenderGraph.run_for_view(
+    graph: RenderGraph,
+    mut world: vogelleiche_ecs.world.World,
+    view_entity: vogelleiche_ecs.entity.Entity,
+) -> Vec<str> fails { RenderGraphError } {
+    run_graph_with_prefix(graph, mut world, .Some(view_entity), "")?
+}
+
+priv fn run_graph_with_prefix(
+    graph: RenderGraph,
+    mut world: vogelleiche_ecs.world.World,
+    view_entity: Option<vogelleiche_ecs.entity.Entity>,
+    prefix: str,
+) -> Vec<str> fails { RenderGraphError } {
+    let order = graph.execution_order()?
+    let trace: Vec<str> = []
+    let node_outputs: Map<str, Vec<Option<SlotValue>>> = Map.new()
+
+    for step in 0..order.len() {
+        let node_name = order[step]
+        let in_count: u64 = 0
+        let out_count: u64 = 0
+        let run_fn: Option<fn(mut RenderGraphContext, mut vogelleiche_ecs.world.World) -> ()> = .None
+        match graph.nodes.get_view(node_name) {
+            .Some(node) => {
+                in_count = node.inputs.len()
+                out_count = node.outputs.len()
+                run_fn = .Some(node.run_fn)
+            }
+            .None => fail .InvalidNode(node_name.clone())
+        }
+
+        let inputs: Vec<Option<SlotValue>> = Vec.filled(in_count, .None)
+        for e_idx in 0..graph.edges.len() {
+            if graph.edges[e_idx] is .SlotEdge { output_node, output_index, input_node, input_index } {
+                if input_node == node_name && input_index < in_count {
+                    if node_outputs.get_view(output_node) is .Some(prev_outs) {
+                        if output_index < prev_outs.len() {
+                            inputs[input_index] = prev_outs[output_index]
+                        }
+                    }
+                }
+            }
+        }
+
+        let outputs: Vec<Option<SlotValue>> = Vec.filled(out_count, .None)
+        let ctx = RenderGraphContext {
+            node_name: node_name.clone()
+            inputs: move inputs
+            outputs: move outputs
+            view_entity
+            sub_graph_runs: []
+            error: .None
+        }
+
+        if run_fn is .Some(f) {
+            f(mut ctx, mut world)
+        }
+
+        if ctx.error is .Some(err) {
+            fail err
+        }
+
+        if prefix.is_empty() {
+            trace.push(node_name.clone())
+        } else {
+            trace.push("$prefix::$node_name")
+        }
+
+        node_outputs.insert(node_name.clone(), move ctx.outputs)
+
+        for s_idx in 0..ctx.sub_graph_runs.len() {
+            let sub_name = ctx.sub_graph_runs[s_idx]
+            let sub_prefix = if prefix.is_empty() { sub_name.clone() } else { "$prefix::$sub_name" }
+            match graph.sub_graphs.get_view(sub_name) {
+                .Some(sub) => {
+                    let sub_trace = run_graph_with_prefix(sub, mut world, view_entity, sub_prefix)?
+                    for t_idx in 0..sub_trace.len() {
+                        trace.push(sub_trace[t_idx].clone())
+                    }
+                }
+                .None => fail .InvalidSubGraph(sub_name.clone())
+            }
+        }
+    }
+
+    trace
+}

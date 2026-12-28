@@ -1,0 +1,349 @@
+namespace vogelleiche_render
+
+/// Per-tonal-range color grading parameters (shadows, midtones, or highlights).
+@derive(Copy, Eq)
+pub struct ColorGradingSection {
+    pub saturation: f32
+    pub contrast: f32
+    pub gamma: f32
+    pub gain: f32
+    pub lift: f32
+}
+
+/// Returns neutral identity `ColorGradingSection` parameters.
+pub fn ColorGradingSection.default() -> ColorGradingSection {
+    ColorGradingSection {
+        saturation: 1.0
+        contrast: 1.0
+        gamma: 1.0
+        gain: 1.0
+        lift: 0.0
+    }
+}
+
+/// Global color grading parameters applied across the entire tonal range.
+@derive(Copy, Eq)
+pub struct ColorGradingGlobal {
+    pub exposure: f32
+    pub temperature: f32
+    pub tint: f32
+    pub hue: f32
+    pub post_saturation: f32
+    pub midtones_range_min: f32
+    pub midtones_range_max: f32
+}
+
+/// Returns neutral identity `ColorGradingGlobal` parameters.
+pub fn ColorGradingGlobal.default() -> ColorGradingGlobal {
+    ColorGradingGlobal {
+        exposure: 0.0
+        temperature: 0.0
+        tint: 0.0
+        hue: 0.0
+        post_saturation: 1.0
+        midtones_range_min: 0.2
+        midtones_range_max: 0.7
+    }
+}
+
+/// Complete view color grading configuration (global + shadows/midtones/highlights).
+@derive(Eq)
+pub struct ColorGrading {
+    pub global: ColorGradingGlobal
+    pub shadows: ColorGradingSection
+    pub midtones: ColorGradingSection
+    pub highlights: ColorGradingSection
+}
+
+/// Returns neutral identity `ColorGrading`.
+pub fn ColorGrading.default() -> ColorGrading {
+    ColorGrading {
+        global: ColorGradingGlobal.default()
+        shadows: ColorGradingSection.default()
+        midtones: ColorGradingSection.default()
+        highlights: ColorGradingSection.default()
+    }
+}
+
+/// Returns a copy of `cg` with `global.exposure` updated.
+pub fn ColorGrading.with_exposure(cg: ColorGrading, exposure: f32) -> ColorGrading {
+    let g = cg.global
+    g.exposure = exposure
+    ColorGrading {
+        global: g
+        shadows: cg.shadows
+        midtones: cg.midtones
+        highlights: cg.highlights
+    }
+}
+
+/// Camera/view state extracted into the render world for a single frame.
+@derive(Eq)
+pub struct ExtractedView {
+    pub entity: vogelleiche_ecs.entity.Entity
+    pub clip_from_view: vogelleiche_math.Mat4
+    pub world_from_view: vogelleiche_transform.GlobalTransform
+    pub viewport: vogelleiche_camera.Viewport
+    pub hdr: bool
+    pub color_grading: ColorGrading
+    pub msaa: Msaa
+}
+
+/// Creates a new `ExtractedView` with neutral color grading and default MSAA.
+pub fn ExtractedView.new(
+    entity: vogelleiche_ecs.entity.Entity,
+    clip_from_view: vogelleiche_math.Mat4,
+    world_from_view: vogelleiche_transform.GlobalTransform,
+    viewport: vogelleiche_camera.Viewport,
+    hdr: bool,
+) -> ExtractedView {
+    ExtractedView {
+        entity
+        clip_from_view
+        world_from_view
+        viewport
+        hdr
+        color_grading: ColorGrading.default()
+        msaa: Msaa.default()
+    }
+}
+
+/// Source and destination texture IDs returned by `ViewTarget.post_process_write`.
+@derive(Copy, Eq, Hash)
+pub struct PostProcessWrite {
+    pub source: u64
+    pub destination: u64
+}
+
+/// Double-buffered main render target supporting A/B ping-pong post-processing swaps.
+@derive(Copy, Eq)
+pub struct ViewTarget {
+    pub main_texture_a: u64
+    pub main_texture_b: u64
+    pub main_texture_format: vogelleiche_image.TextureFormat
+    priv is_a_main: bool
+    pub out_texture: u64
+    pub out_texture_format: vogelleiche_image.TextureFormat
+}
+
+/// Creates a new `ViewTarget` with A/B main textures initially active on texture A.
+pub fn ViewTarget.new(
+    main_texture_a: u64,
+    main_texture_b: u64,
+    main_texture_format: vogelleiche_image.TextureFormat,
+    out_texture: u64,
+    out_texture_format: vogelleiche_image.TextureFormat,
+) -> ViewTarget {
+    ViewTarget {
+        main_texture_a
+        main_texture_b
+        main_texture_format
+        is_a_main: true
+        out_texture
+        out_texture_format
+    }
+}
+
+/// Returns the currently active main color texture ID.
+pub fn ViewTarget.main_texture(target: ViewTarget) -> u64 {
+    if target.is_a_main {
+        target.main_texture_a
+    } else {
+        target.main_texture_b
+    }
+}
+
+/// Returns the inactive ping-pong main color texture ID.
+pub fn ViewTarget.main_texture_other(target: ViewTarget) -> u64 {
+    if target.is_a_main {
+        target.main_texture_b
+    } else {
+        target.main_texture_a
+    }
+}
+
+/// Returns the final swapchain/output texture ID.
+pub fn ViewTarget.out_texture(target: ViewTarget) -> u64 {
+    target.out_texture
+}
+
+/// Begins a post-processing pass by returning `{ source: main_texture, destination: main_texture_other }`
+/// and swapping the active A/B main texture so subsequent passes read from `destination`.
+pub fn ViewTarget.post_process_write(mut target: ViewTarget) -> PostProcessWrite {
+    let src = target.main_texture()
+    let dst = target.main_texture_other()
+    target.is_a_main = !target.is_a_main
+    PostProcessWrite { source: src, destination: dst }
+}
+
+/// Window surface state extracted into the render world for presentation.
+@derive(Copy, Eq)
+pub struct ExtractedWindow {
+    pub entity: vogelleiche_ecs.entity.Entity
+    pub physical_width: u32
+    pub physical_height: u32
+    pub scale_factor: f32
+    pub present_mode: vogelleiche_window.PresentMode
+    pub alpha_mode: vogelleiche_window.CompositeAlphaMode
+    pub swap_chain_texture_id: Option<u64>
+    pub swap_chain_texture_format: Option<vogelleiche_image.TextureFormat>
+    pub size_changed: bool
+    pub present_mode_changed: bool
+}
+
+/// Creates a new `ExtractedWindow` with default presentation settings.
+pub fn ExtractedWindow.new(
+    entity: vogelleiche_ecs.entity.Entity,
+    physical_width: u32,
+    physical_height: u32,
+    scale_factor: f32,
+) -> ExtractedWindow {
+    ExtractedWindow {
+        entity
+        physical_width
+        physical_height
+        scale_factor
+        present_mode: vogelleiche_window.PresentMode.default()
+        alpha_mode: .Auto
+        swap_chain_texture_id: .None
+        swap_chain_texture_format: .None
+        size_changed: false
+        present_mode_changed: false
+    }
+}
+
+/// Collection of all windows extracted for the current frame, keyed by window entity bits.
+pub struct ExtractedWindows {
+    pub primary: Option<vogelleiche_ecs.entity.Entity>
+    priv windows: Map<u64, ExtractedWindow>
+}
+
+/// Creates an empty `ExtractedWindows` registry.
+pub fn ExtractedWindows.new() -> ExtractedWindows {
+    ExtractedWindows {
+        primary: .None
+        windows: Map.new()
+    }
+}
+
+/// Inserts or updates `window`, setting `primary` if `is_primary` is `true`.
+pub fn ExtractedWindows.insert(
+    mut ws: ExtractedWindows,
+    window: ExtractedWindow,
+    is_primary: bool,
+) {
+    if is_primary {
+        ws.primary = .Some(window.entity)
+    }
+    ws.windows.insert(window.entity.to_bits(), window)
+}
+
+/// Looks up an extracted window by its entity.
+pub fn ExtractedWindows.get(
+    ws: ExtractedWindows,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Option<ExtractedWindow> {
+    ws.windows.lookup(entity.to_bits())
+}
+
+/// Returns the primary extracted window, if one is registered.
+pub fn ExtractedWindows.primary_window(ws: ExtractedWindows) -> Option<ExtractedWindow> {
+    match ws.primary {
+        .Some(ent) => ws.get(ent)
+        .None => .None
+    }
+}
+
+/// Removes a window from the registry.
+pub fn ExtractedWindows.remove(
+    mut ws: ExtractedWindows,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Option<ExtractedWindow> {
+    if ws.primary is .Some(p) {
+        if p == entity {
+            ws.primary = .None
+        }
+    }
+    ws.windows.remove(entity.to_bits())
+}
+
+/// Returns the number of extracted windows.
+pub fn ExtractedWindows.len(ws: ExtractedWindows) -> u64 {
+    ws.windows.len()
+}
+
+/// Returns `true` if no windows are registered.
+pub fn ExtractedWindows.is_empty(ws: ExtractedWindows) -> bool {
+    ws.windows.is_empty()
+}
+
+/// Clears all extracted windows.
+pub fn ExtractedWindows.clear(mut ws: ExtractedWindows) {
+    ws.primary = .None
+    ws.windows = Map.new()
+}
+
+/// Error returned when running a full `RenderApp` frame.
+@derive(Eq)
+pub enum RenderAppError {
+    Extract(vogelleiche_extract.ExtractError)
+    Graph(RenderGraphError)
+}
+
+/// Self-contained render sub-application wiring a `vogelleiche_app.SubApp`,
+/// `vogelleiche_extract.ExtractPipeline`, `RenderGraph`, `PipelineCache`, and `TextureCache`.
+pub struct RenderApp {
+    pub sub_app: vogelleiche_app.SubApp
+    pub extract_pipeline: vogelleiche_extract.ExtractPipeline
+    pub render_graph: RenderGraph
+    pub pipeline_cache: PipelineCache
+    pub texture_cache: TextureCache
+    pub settings: RenderSettings
+}
+
+/// Builds a `RenderApp` with a `SubApp` named `"RenderApp"`, initialized `"Render"` and
+/// `"ExtractSchedule"` schedules, and an attached `ExtractPipeline`.
+pub fn RenderApp.new(settings: RenderSettings) -> RenderApp {
+    let sub = vogelleiche_app.SubApp.new("RenderApp")
+    let render_lbl = render_schedule_label()
+    sub.init_schedule(vogelleiche_ecs.schedule.ScheduleLabel.new(render_lbl.as_str()))
+    sub.init_schedule(extract_schedule_label())
+    sub.update_schedule = .Some(move render_lbl)
+    RenderApp {
+        sub_app: move sub
+        extract_pipeline: vogelleiche_extract.ExtractPipeline.new()
+        render_graph: RenderGraph.new()
+        pipeline_cache: PipelineCache.new()
+        texture_cache: TextureCache.new()
+        settings
+    }
+}
+
+/// Runs the frame-boundary extraction pass from `main_world` into `ra.sub_app.world`.
+pub fn RenderApp.extract(
+    mut ra: RenderApp,
+    main_world: vogelleiche_ecs.world.World,
+) -> vogelleiche_extract.ExtractStats fails { vogelleiche_extract.ExtractError } {
+    ra.extract_pipeline.run_extract(main_world, mut ra.sub_app.world)?
+}
+
+/// Executes one complete render frame:
+/// 1. Extracts state from `main_world` into `sub_app.world`.
+/// 2. Compiles any queued pipelines in `pipeline_cache`.
+/// 3. Executes `render_graph` against `sub_app.world`.
+/// 4. Advances `texture_cache` frame eviction and despawns temporary render entities.
+pub fn RenderApp.run_frame(
+    mut ra: RenderApp,
+    main_world: vogelleiche_ecs.world.World,
+) -> Vec<str> fails { RenderAppError } {
+    let _ = ra.extract_pipeline.run_extract(main_world, mut ra.sub_app.world) catch {
+        e => fail .Extract(e)
+    }
+    let _ = ra.pipeline_cache.process_queue()
+    let trace = ra.render_graph.run(mut ra.sub_app.world) catch {
+        e => fail .Graph(e)
+    }
+    let _ = ra.texture_cache.update()
+    let _ = ra.extract_pipeline.despawn_temporary_entities(mut ra.sub_app.world)
+    trace
+}
