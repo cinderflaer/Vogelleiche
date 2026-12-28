@@ -1,0 +1,430 @@
+namespace vogelleiche_terrain
+
+/// Parameters controlling procedural fBm or ridged-multifractal heightmap generation.
+@derive(Copy, Eq)
+pub struct NoiseGenParams {
+    pub seed: u64
+    pub frequency: f32
+    pub amplitude: f32
+    pub octaves: u32
+    pub lacunarity: f32
+    pub persistence: f32
+    pub ridged: bool
+    pub base_height: f32
+}
+
+pub fn NoiseGenParams.default() -> NoiseGenParams {
+    NoiseGenParams {
+        seed: 42
+        frequency: 0.08
+        amplitude: 6.0
+        octaves: 4
+        lacunarity: 2.0
+        persistence: 0.5
+        ridged: false
+        base_height: 0.0
+    }
+}
+
+/// Radial falloff curve for procedural terrain brush stamps.
+@derive(Copy, Eq, Hash)
+pub enum BrushFalloff {
+    Constant
+    Linear
+    Smooth
+}
+
+@overflow(wrap)
+priv fn hash_2d(seed: u64, ix: i64, iz: i64) -> f32 {
+    let x = ix.to_u64()
+    let z = iz.to_u64()
+    let h = seed ^ (x * 0x9E3779B97F4A7C15) ^ (z * 0xBF58476D1CE4E5B9)
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EB
+    h = h ^ (h >> 31)
+    let mantissa = (h >> 40).to_f32()
+    mantissa / 16777216.0
+}
+
+priv fn smoothstep(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Deterministic 2D value noise in `[0.0, 1.0]`.
+pub fn value_noise_2d(seed: u64, x: f32, z: f32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fz = std.f32.floor(z)
+    let ix = fx.to_i64()
+    let iz = fz.to_i64()
+    let tx = smoothstep(x - fx)
+    let tz = smoothstep(z - fz)
+
+    let v00 = hash_2d(seed, ix, iz)
+    let v10 = hash_2d(seed, ix + 1, iz)
+    let v01 = hash_2d(seed, ix, iz + 1)
+    let v11 = hash_2d(seed, ix + 1, iz + 1)
+
+    let a = v00 + (v10 - v00) * tx
+    let b = v01 + (v11 - v01) * tx
+    a + (b - a) * tz
+}
+
+/// Deterministic fractional Brownian motion (fBm) noise in approximately `[-1.0, 1.0]`.
+pub fn fbm_noise_2d(
+    seed: u64,
+    x: f32,
+    z: f32,
+    octaves: u32,
+    lacunarity: f32,
+    persistence: f32,
+) -> f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 1.0
+    let freq: f32 = 1.0
+    let norm: f32 = 0.0
+    let oct_count = if octaves == 0 { 1 } else { octaves }
+    for o in 0..oct_count {
+        let n = value_noise_2d(seed + o.to_u64() * 1013, x * freq, z * freq) * 2.0 - 1.0
+        sum += n * amp
+        norm += amp
+        amp *= persistence
+        freq *= lacunarity
+    }
+    if norm > 1e-6 { sum / norm } else { 0.0 }
+}
+
+/// Deterministic ridged-multifractal noise in `[0.0, 1.0]`.
+pub fn ridged_multifractal_2d(
+    seed: u64,
+    x: f32,
+    z: f32,
+    octaves: u32,
+    lacunarity: f32,
+    persistence: f32,
+) -> f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 1.0
+    let freq: f32 = 1.0
+    let norm: f32 = 0.0
+    let oct_count = if octaves == 0 { 1 } else { octaves }
+    for o in 0..oct_count {
+        let raw = value_noise_2d(seed + o.to_u64() * 1013, x * freq, z * freq) * 2.0 - 1.0
+        let ridge = 1.0 - std.f32.abs(raw)
+        let sharp = ridge * ridge
+        sum += sharp * amp
+        norm += amp
+        amp *= persistence
+        freq *= lacunarity
+    }
+    if norm > 1e-6 { sum / norm } else { 0.0 }
+}
+
+/// Fills `chunk.heights` deterministically using fBm or ridged-multifractal noise.
+pub fn generate_chunk_heights(mut chunk: TerrainChunk, params: NoiseGenParams) {
+    for iz in 0..chunk.length {
+        let wz = chunk.origin.z + iz.to_f32() * chunk.cell_size
+        for ix in 0..chunk.width {
+            let wx = chunk.origin.x + ix.to_f32() * chunk.cell_size
+            let n = if params.ridged {
+                ridged_multifractal_2d(
+                    params.seed,
+                    wx * params.frequency,
+                    wz * params.frequency,
+                    params.octaves,
+                    params.lacunarity,
+                    params.persistence,
+                )
+            } else {
+                fbm_noise_2d(
+                    params.seed,
+                    wx * params.frequency,
+                    wz * params.frequency,
+                    params.octaves,
+                    params.lacunarity,
+                    params.persistence,
+                )
+            }
+            chunk.set_height(ix, iz, params.base_height + n * params.amplitude)
+        }
+    }
+}
+
+/// Mass-conserving thermal erosion pass: moves material from slopes exceeding `talus_height`
+/// to lower 4-connected neighbors. Total sum of `chunk.heights` is preserved.
+pub fn thermal_erosion_pass(
+    mut chunk: TerrainChunk,
+    talus_height: f32,
+    rate: f32,
+    iterations: u32,
+) {
+    let talus = std.f32.max(0.0, talus_height)
+    let r = vogelleiche_math.clamp_f32(rate, 0.0, 0.5)
+    let n = chunk.heights.len()
+    for _iter in 0..iterations {
+        let delta: Vec<f32> = Vec.with_capacity(n)
+        for _i in 0..n {
+            delta.push(0.0)
+        }
+        for iz in 0..chunk.length {
+            for ix in 0..chunk.width {
+                let idx = iz * chunk.width + ix
+                let h = chunk.heights[idx]
+                let d_total: f32 = 0.0
+                let d_max: f32 = 0.0
+
+                let dl: f32 = if ix > 0 { h - chunk.heights[iz * chunk.width + (ix - 1)] } else { 0.0 }
+                let dr: f32 = if ix + 1 < chunk.width { h - chunk.heights[iz * chunk.width + (ix + 1)] } else { 0.0 }
+                let dd: f32 = if iz > 0 { h - chunk.heights[(iz - 1) * chunk.width + ix] } else { 0.0 }
+                let du: f32 = if iz + 1 < chunk.length { h - chunk.heights[(iz + 1) * chunk.width + ix] } else { 0.0 }
+
+                if dl > talus { d_total += dl; if dl > d_max { d_max = dl } }
+                if dr > talus { d_total += dr; if dr > d_max { d_max = dr } }
+                if dd > talus { d_total += dd; if dd > d_max { d_max = dd } }
+                if du > talus { d_total += du; if du > d_max { d_max = du } }
+
+                if d_total > 1e-7 && d_max > talus {
+                    let transfer = r * (d_max - talus)
+                    delta[idx] = delta[idx] - transfer
+                    if dl > talus {
+                        let ni = iz * chunk.width + (ix - 1)
+                        delta[ni] = delta[ni] + transfer * (dl / d_total)
+                    }
+                    if dr > talus {
+                        let ni = iz * chunk.width + (ix + 1)
+                        delta[ni] = delta[ni] + transfer * (dr / d_total)
+                    }
+                    if dd > talus {
+                        let ni = (iz - 1) * chunk.width + ix
+                        delta[ni] = delta[ni] + transfer * (dd / d_total)
+                    }
+                    if du > talus {
+                        let ni = (iz + 1) * chunk.width + ix
+                        delta[ni] = delta[ni] + transfer * (du / d_total)
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            chunk.heights[i] = chunk.heights[i] + delta[i]
+        }
+    }
+}
+
+/// Simple deterministic droplet hydraulic erosion pass.
+pub fn hydraulic_erosion_pass(
+    mut chunk: TerrainChunk,
+    seed: u64,
+    droplets: u32,
+    erosion_rate: f32,
+    deposition_rate: f32,
+) {
+    let er = vogelleiche_math.clamp_f32(erosion_rate, 0.0, 0.5)
+    let dr = vogelleiche_math.clamp_f32(deposition_rate, 0.0, 0.5)
+    for d in 0..droplets {
+        let rx = hash_2d(seed, d.to_i64(), 17)
+        let rz = hash_2d(seed, d.to_i64(), 53)
+        let cx = (rx * (chunk.width - 1).to_f32()).to_u64()
+        let cz = (rz * (chunk.length - 1).to_f32()).to_u64()
+        let sediment: f32 = 0.0
+        for _step in 0..24 {
+            let cur_idx = cz * chunk.width + cx
+            let cur_h = chunk.heights[cur_idx]
+            let best_x = cx
+            let best_z = cz
+            let best_h = cur_h
+            if cx > 0 && chunk.heights[cz * chunk.width + (cx - 1)] < best_h {
+                best_h = chunk.heights[cz * chunk.width + (cx - 1)]
+                best_x = cx - 1
+                best_z = cz
+            }
+            if cx + 1 < chunk.width && chunk.heights[cz * chunk.width + (cx + 1)] < best_h {
+                best_h = chunk.heights[cz * chunk.width + (cx + 1)]
+                best_x = cx + 1
+                best_z = cz
+            }
+            if cz > 0 && chunk.heights[(cz - 1) * chunk.width + cx] < best_h {
+                best_h = chunk.heights[(cz - 1) * chunk.width + cx]
+                best_x = cx
+                best_z = cz - 1
+            }
+            if cz + 1 < chunk.length && chunk.heights[(cz + 1) * chunk.width + cx] < best_h {
+                best_h = chunk.heights[(cz + 1) * chunk.width + cx]
+                best_x = cx
+                best_z = cz + 1
+            }
+            if best_x == cx && best_z == cz {
+                // Local minimum: deposit remaining sediment.
+                chunk.heights[cur_idx] = cur_h + sediment
+                break
+            }
+            let diff = cur_h - best_h
+            let erode = diff * er
+            chunk.heights[cur_idx] = cur_h - erode
+            sediment += erode
+            let deposit = sediment * dr
+            chunk.heights[best_z * chunk.width + best_x] = best_h + deposit
+            sediment -= deposit
+            cx = best_x
+            cz = best_z
+        }
+    }
+}
+
+priv fn brush_weight(dist: f32, radius: f32, falloff: BrushFalloff) -> f32 {
+    if radius <= 1e-6 || dist >= radius {
+        return 0.0
+    }
+    let t = 1.0 - dist / radius
+    match falloff {
+        .Constant => 1.0
+        .Linear => t
+        .Smooth => smoothstep(t)
+    }
+}
+
+/// Raises terrain heights within `radius` of `(center_x, center_z)`.
+pub fn brush_raise(
+    mut chunk: TerrainChunk,
+    center_x: f32,
+    center_z: f32,
+    radius: f32,
+    strength: f32,
+    falloff: BrushFalloff,
+) {
+    for iz in 0..chunk.length {
+        let wz = chunk.origin.z + iz.to_f32() * chunk.cell_size
+        for ix in 0..chunk.width {
+            let wx = chunk.origin.x + ix.to_f32() * chunk.cell_size
+            let dist = std.f32.sqrt((wx - center_x) * (wx - center_x) + (wz - center_z) * (wz - center_z))
+            let w = brush_weight(dist, radius, falloff)
+            if w > 0.0 {
+                let idx = iz * chunk.width + ix
+                chunk.heights[idx] = chunk.heights[idx] + strength * w
+            }
+        }
+    }
+}
+
+/// Lowers terrain heights within `radius` of `(center_x, center_z)`.
+pub fn brush_lower(
+    mut chunk: TerrainChunk,
+    center_x: f32,
+    center_z: f32,
+    radius: f32,
+    strength: f32,
+    falloff: BrushFalloff,
+) {
+    brush_raise(mut chunk, center_x, center_z, radius, -strength, falloff)
+}
+
+/// Flattens terrain heights toward `target_height` within `radius` of `(center_x, center_z)`.
+pub fn brush_flatten(
+    mut chunk: TerrainChunk,
+    center_x: f32,
+    center_z: f32,
+    radius: f32,
+    target_height: f32,
+    strength: f32,
+    falloff: BrushFalloff,
+) {
+    let s = vogelleiche_math.clamp_f32(strength, 0.0, 1.0)
+    for iz in 0..chunk.length {
+        let wz = chunk.origin.z + iz.to_f32() * chunk.cell_size
+        for ix in 0..chunk.width {
+            let wx = chunk.origin.x + ix.to_f32() * chunk.cell_size
+            let dist = std.f32.sqrt((wx - center_x) * (wx - center_x) + (wz - center_z) * (wz - center_z))
+            let w = brush_weight(dist, radius, falloff) * s
+            if w > 0.0 {
+                let idx = iz * chunk.width + ix
+                let cur = chunk.heights[idx]
+                chunk.heights[idx] = cur + (target_height - cur) * w
+            }
+        }
+    }
+}
+
+/// Smooths terrain heights within `radius` using a 3x3 box filter.
+pub fn brush_smooth(
+    mut chunk: TerrainChunk,
+    center_x: f32,
+    center_z: f32,
+    radius: f32,
+    strength: f32,
+    iterations: u32,
+) {
+    let s = vogelleiche_math.clamp_f32(strength, 0.0, 1.0)
+    for _iter in 0..iterations {
+        let copy = chunk.heights.clone()
+        for iz in 0..chunk.length {
+            let wz = chunk.origin.z + iz.to_f32() * chunk.cell_size
+            for ix in 0..chunk.width {
+                let wx = chunk.origin.x + ix.to_f32() * chunk.cell_size
+                let dist = std.f32.sqrt((wx - center_x) * (wx - center_x) + (wz - center_z) * (wz - center_z))
+                let w = brush_weight(dist, radius, .Smooth) * s
+                if w > 0.0 {
+                    let sum: f32 = 0.0
+                    let count: f32 = 0.0
+                    let z0 = if iz > 0 { iz - 1 } else { 0 }
+                    let z1 = if iz + 1 < chunk.length { iz + 1 } else { chunk.length - 1 }
+                    let x0 = if ix > 0 { ix - 1 } else { 0 }
+                    let x1 = if ix + 1 < chunk.width { ix + 1 } else { chunk.width - 1 }
+                    for nz in z0..=z1 {
+                        for nx in x0..=x1 {
+                            sum += copy[nz * chunk.width + nx]
+                            count += 1.0
+                        }
+                    }
+                    let avg = sum / count
+                    let idx = iz * chunk.width + ix
+                    chunk.heights[idx] = copy[idx] + (avg - copy[idx]) * w
+                }
+            }
+        }
+    }
+}
+
+/// Paints splat weight `layer` (`0..8`) within `radius`, keeping weights normalized to 1.0.
+pub fn brush_paint_splat(
+    mut chunk: TerrainChunk,
+    center_x: f32,
+    center_z: f32,
+    radius: f32,
+    layer: u64,
+    strength: f32,
+    falloff: BrushFalloff,
+) {
+    let s = vogelleiche_math.clamp_f32(strength, 0.0, 1.0)
+    for iz in 0..chunk.length {
+        let wz = chunk.origin.z + iz.to_f32() * chunk.cell_size
+        for ix in 0..chunk.width {
+            let wx = chunk.origin.x + ix.to_f32() * chunk.cell_size
+            let dist = std.f32.sqrt((wx - center_x) * (wx - center_x) + (wz - center_z) * (wz - center_z))
+            let w = brush_weight(dist, radius, falloff) * s
+            if w > 0.0 {
+                let idx = iz * chunk.width + ix
+                chunk.splats[idx] = chunk.splats[idx].paint(layer, w)
+            }
+        }
+    }
+}
+
+/// Carves or restores terrain hole cells whose centers lie within `radius` of `(center_x, center_z)`.
+pub fn brush_carve_hole(
+    mut chunk: TerrainChunk,
+    center_x: f32,
+    center_z: f32,
+    radius: f32,
+    carved: bool,
+) {
+    let r_sq = radius * radius
+    for cz in 0..(chunk.length - 1) {
+        let wz = chunk.origin.z + (cz.to_f32() + 0.5) * chunk.cell_size
+        for cx in 0..(chunk.width - 1) {
+            let wx = chunk.origin.x + (cx.to_f32() + 0.5) * chunk.cell_size
+            let d_sq = (wx - center_x) * (wx - center_x) + (wz - center_z) * (wz - center_z)
+            if d_sq <= r_sq {
+                chunk.set_hole(cx, cz, carved)
+            }
+        }
+    }
+}

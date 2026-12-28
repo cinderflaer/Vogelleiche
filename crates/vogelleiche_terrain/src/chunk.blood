@@ -1,0 +1,313 @@
+namespace vogelleiche_terrain
+
+/// Normalized 8-layer terrain texture splat weights (sum = 1.0).
+@derive(Copy, Eq)
+pub struct SplatWeights {
+    pub w0: f32
+    pub w1: f32
+    pub w2: f32
+    pub w3: f32
+    pub w4: f32
+    pub w5: f32
+    pub w6: f32
+    pub w7: f32
+}
+
+pub fn SplatWeights.default() -> SplatWeights {
+    SplatWeights {
+        w0: 1.0
+        w1: 0.0
+        w2: 0.0
+        w3: 0.0
+        w4: 0.0
+        w5: 0.0
+        w6: 0.0
+        w7: 0.0
+    }
+}
+
+pub fn SplatWeights.single(layer: u64) -> SplatWeights {
+    let sw = SplatWeights { w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0, w4: 0.0, w5: 0.0, w6: 0.0, w7: 0.0 }
+    sw.set_raw(layer, 1.0)
+    sw.normalize()
+}
+
+pub fn SplatWeights.get(sw: SplatWeights, layer: u64) -> f32 {
+    if layer == 0 {
+        sw.w0
+    } else if layer == 1 {
+        sw.w1
+    } else if layer == 2 {
+        sw.w2
+    } else if layer == 3 {
+        sw.w3
+    } else if layer == 4 {
+        sw.w4
+    } else if layer == 5 {
+        sw.w5
+    } else if layer == 6 {
+        sw.w6
+    } else if layer == 7 {
+        sw.w7
+    } else {
+        0.0
+    }
+}
+
+pub fn SplatWeights.set_raw(mut sw: SplatWeights, layer: u64, value: f32) {
+    let v = std.f32.max(0.0, if std.f32.is_finite(value) { value } else { 0.0 })
+    if layer == 0 {
+        sw.w0 = v
+    } else if layer == 1 {
+        sw.w1 = v
+    } else if layer == 2 {
+        sw.w2 = v
+    } else if layer == 3 {
+        sw.w3 = v
+    } else if layer == 4 {
+        sw.w4 = v
+    } else if layer == 5 {
+        sw.w5 = v
+    } else if layer == 6 {
+        sw.w6 = v
+    } else if layer == 7 {
+        sw.w7 = v
+    }
+}
+
+pub fn SplatWeights.sum(sw: SplatWeights) -> f32 {
+    sw.w0 + sw.w1 + sw.w2 + sw.w3 + sw.w4 + sw.w5 + sw.w6 + sw.w7
+}
+
+/// Normalizes all 8 non-negative layer weights to sum to 1.0 (defaults to layer 0 if all zero).
+pub fn SplatWeights.normalize(sw: SplatWeights) -> SplatWeights {
+    let c0 = std.f32.max(0.0, sw.w0)
+    let c1 = std.f32.max(0.0, sw.w1)
+    let c2 = std.f32.max(0.0, sw.w2)
+    let c3 = std.f32.max(0.0, sw.w3)
+    let c4 = std.f32.max(0.0, sw.w4)
+    let c5 = std.f32.max(0.0, sw.w5)
+    let c6 = std.f32.max(0.0, sw.w6)
+    let c7 = std.f32.max(0.0, sw.w7)
+    let total = c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7
+    if total <= 1e-8 || !std.f32.is_finite(total) {
+        return SplatWeights.default()
+    }
+    let inv = 1.0 / total
+    SplatWeights {
+        w0: c0 * inv
+        w1: c1 * inv
+        w2: c2 * inv
+        w3: c3 * inv
+        w4: c4 * inv
+        w5: c5 * inv
+        w6: c6 * inv
+        w7: c7 * inv
+    }
+}
+
+/// Blends `layer` weight upward by `strength` in `[0, 1]` and renormalizes to sum 1.0.
+pub fn SplatWeights.paint(sw: SplatWeights, layer: u64, strength: f32) -> SplatWeights {
+    if layer >= 8 {
+        return sw.normalize()
+    }
+    let s = vogelleiche_math.clamp_f32(strength, 0.0, 1.0)
+    let keep = 1.0 - s
+    let out = SplatWeights {
+        w0: sw.w0 * keep
+        w1: sw.w1 * keep
+        w2: sw.w2 * keep
+        w3: sw.w3 * keep
+        w4: sw.w4 * keep
+        w5: sw.w5 * keep
+        w6: sw.w6 * keep
+        w7: sw.w7 * keep
+    }
+    out.set_raw(layer, out.get(layer) + s)
+    out.normalize()
+}
+
+/// A single heightmap terrain chunk with per-vertex heights, 8-layer splat weights, and per-cell hole bitmask.
+pub struct TerrainChunk {
+    pub grid_x: u64
+    pub grid_z: u64
+    /// Number of vertices along local X (`>= 2`).
+    pub width: u64
+    /// Number of vertices along local Z (`>= 2`).
+    pub length: u64
+    /// World-space distance between adjacent grid vertices.
+    pub cell_size: f32
+    /// World-space origin `(min_x, base_y, min_z)` of vertex `(0, 0)`.
+    pub origin: vogelleiche_math.Vec3
+    /// Row-major height values (`z * width + x`).
+    pub heights: Vec<f32>
+    /// Packed 64-bit hole bitmask for `(width - 1) * (length - 1)` cells.
+    pub hole_bits: Vec<u64>
+    /// Per-vertex normalized 8-layer splat weights (`z * width + x`).
+    pub splats: Vec<SplatWeights>
+}
+
+/// Creates a flat `TerrainChunk` of `(width, length)` vertices with default layer-0 splat weights and no holes.
+pub fn TerrainChunk.new(
+    grid_x: u64,
+    grid_z: u64,
+    width: u64,
+    length: u64,
+    cell_size: f32,
+    origin: vogelleiche_math.Vec3,
+) -> TerrainChunk {
+    let w = if width < 2 { 2 } else { width }
+    let l = if length < 2 { 2 } else { length }
+    let cs = if cell_size > 1e-6 && std.f32.is_finite(cell_size) { cell_size } else { 1.0 }
+    let vert_count = w * l
+    let cell_count = (w - 1) * (l - 1)
+    let word_count = (cell_count + 63) / 64
+
+    let heights: Vec<f32> = Vec.with_capacity(vert_count)
+    let splats: Vec<SplatWeights> = Vec.with_capacity(vert_count)
+    for _i in 0..vert_count {
+        heights.push(0.0)
+        splats.push(SplatWeights.default())
+    }
+    let hole_bits: Vec<u64> = Vec.with_capacity(word_count)
+    for _i in 0..word_count {
+        hole_bits.push(0)
+    }
+    TerrainChunk {
+        grid_x
+        grid_z
+        width: w
+        length: l
+        cell_size: cs
+        origin
+        heights: move heights
+        hole_bits: move hole_bits
+        splats: move splats
+    }
+}
+
+pub fn TerrainChunk.world_width(c: TerrainChunk) -> f32 {
+    (c.width - 1).to_f32() * c.cell_size
+}
+
+pub fn TerrainChunk.world_length(c: TerrainChunk) -> f32 {
+    (c.length - 1).to_f32() * c.cell_size
+}
+
+pub fn TerrainChunk.get_height(c: TerrainChunk, ix: u64, iz: u64) -> f32 {
+    let cx = if ix >= c.width { c.width - 1 } else { ix }
+    let cz = if iz >= c.length { c.length - 1 } else { iz }
+    c.heights[cz * c.width + cx]
+}
+
+pub fn TerrainChunk.set_height(mut c: TerrainChunk, ix: u64, iz: u64, h: f32) {
+    if ix < c.width && iz < c.length && std.f32.is_finite(h) {
+        c.heights[iz * c.width + ix] = h
+    }
+}
+
+pub fn TerrainChunk.get_splat(c: TerrainChunk, ix: u64, iz: u64) -> SplatWeights {
+    let cx = if ix >= c.width { c.width - 1 } else { ix }
+    let cz = if iz >= c.length { c.length - 1 } else { iz }
+    c.splats[cz * c.width + cx]
+}
+
+pub fn TerrainChunk.set_splat(mut c: TerrainChunk, ix: u64, iz: u64, sw: SplatWeights) {
+    if ix < c.width && iz < c.length {
+        c.splats[iz * c.width + ix] = sw.normalize()
+    }
+}
+
+pub fn TerrainChunk.is_hole(c: TerrainChunk, cell_x: u64, cell_z: u64) -> bool {
+    let cells_x = c.width - 1
+    let cells_z = c.length - 1
+    if cell_x >= cells_x || cell_z >= cells_z {
+        return false
+    }
+    let idx = cell_z * cells_x + cell_x
+    let word = idx / 64
+    let bit = idx % 64
+    if word >= c.hole_bits.len() {
+        return false
+    }
+    ((c.hole_bits[word] >> bit) & 1) != 0
+}
+
+pub fn TerrainChunk.set_hole(mut c: TerrainChunk, cell_x: u64, cell_z: u64, carved: bool) {
+    let cells_x = c.width - 1
+    let cells_z = c.length - 1
+    if cell_x >= cells_x || cell_z >= cells_z {
+        return
+    }
+    let idx = cell_z * cells_x + cell_x
+    let word = idx / 64
+    let bit = idx % 64
+    if word >= c.hole_bits.len() {
+        return
+    }
+    let mask: u64 = 1 << bit
+    if carved {
+        c.hole_bits[word] = c.hole_bits[word] | mask
+    } else {
+        c.hole_bits[word] = c.hole_bits[word] & (0xFFFFFFFFFFFFFFFF ^ mask)
+    }
+}
+
+/// Bilinearly samples world-space terrain height at `(world_x, world_z)` (clamped to chunk bounds).
+pub fn TerrainChunk.sample_height(c: TerrainChunk, world_x: f32, world_z: f32) -> f32 {
+    let fx = vogelleiche_math.clamp_f32((world_x - c.origin.x) / c.cell_size, 0.0, (c.width - 1).to_f32())
+    let fz = vogelleiche_math.clamp_f32((world_z - c.origin.z) / c.cell_size, 0.0, (c.length - 1).to_f32())
+    let x0 = std.f32.floor(fx).to_u64()
+    let z0 = std.f32.floor(fz).to_u64()
+    let x1 = if x0 + 1 < c.width { x0 + 1 } else { c.width - 1 }
+    let z1 = if z0 + 1 < c.length { z0 + 1 } else { c.length - 1 }
+    let tx = fx - x0.to_f32()
+    let tz = fz - z0.to_f32()
+
+    let h00 = c.get_height(x0, z0)
+    let h10 = c.get_height(x1, z0)
+    let h01 = c.get_height(x0, z1)
+    let h11 = c.get_height(x1, z1)
+
+    let hx0 = h00 + (h10 - h00) * tx
+    let hx1 = h01 + (h11 - h01) * tx
+    c.origin.y + hx0 + (hx1 - hx0) * tz
+}
+
+/// Samples the unit surface normal at `(world_x, world_z)` via central finite differences.
+pub fn TerrainChunk.sample_normal(c: TerrainChunk, world_x: f32, world_z: f32) -> vogelleiche_math.Vec3 {
+    let eps = c.cell_size * 0.5
+    let min_x = c.origin.x
+    let max_x = c.origin.x + c.world_width()
+    let min_z = c.origin.z
+    let max_z = c.origin.z + c.world_length()
+
+    let xl = vogelleiche_math.clamp_f32(world_x - eps, min_x, max_x)
+    let xr = vogelleiche_math.clamp_f32(world_x + eps, min_x, max_x)
+    let zd = vogelleiche_math.clamp_f32(world_z - eps, min_z, max_z)
+    let zu = vogelleiche_math.clamp_f32(world_z + eps, min_z, max_z)
+
+    let dx = xr - xl
+    let dz = zu - zd
+    let dh_dx = if dx > 1e-6 { (c.sample_height(xr, world_z) - c.sample_height(xl, world_z)) / dx } else { 0.0 }
+    let dh_dz = if dz > 1e-6 { (c.sample_height(world_x, zu) - c.sample_height(world_x, zd)) / dz } else { 0.0 }
+    vogelleiche_math.Vec3.new(-dh_dx, 1.0, -dh_dz).normalize()
+}
+
+/// Computes the world-space `Aabb3d` enclosing all vertices of `c`.
+pub fn TerrainChunk.aabb(c: TerrainChunk) -> vogelleiche_shape.Aabb3d {
+    let min_h = c.heights[0]
+    let max_h = c.heights[0]
+    for i in 1..c.heights.len() {
+        min_h = std.f32.min(min_h, c.heights[i])
+        max_h = std.f32.max(max_h, c.heights[i])
+    }
+    vogelleiche_shape.Aabb3d.from_min_max(
+        vogelleiche_math.Vec3.new(c.origin.x, c.origin.y + min_h, c.origin.z),
+        vogelleiche_math.Vec3.new(
+            c.origin.x + c.world_width()
+            c.origin.y + max_h
+            c.origin.z + c.world_length()
+        ),
+    )
+}

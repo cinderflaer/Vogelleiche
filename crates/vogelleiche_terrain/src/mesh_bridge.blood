@@ -1,0 +1,142 @@
+namespace vogelleiche_terrain
+
+/// Walkable triangle soup extracted from a `TerrainChunk` for `vogelleiche_ai.NavMesh` construction.
+pub struct WalkableGeometry {
+    pub vertices: Vec<vogelleiche_math.Vec3>
+    pub indices: Vec<u32>
+}
+
+pub fn WalkableGeometry.triangle_count(g: WalkableGeometry) -> u64 {
+    g.indices.len() / 3
+}
+
+/// Builds a `vogelleiche_mesh.Mesh` for `chunk` at `lod` with border stitching against cardinal neighbors.
+/// Emits `ATTRIBUTE_POSITION`, `ATTRIBUTE_NORMAL`, `ATTRIBUTE_UV_0`, and `Indices.U32` (skipping holes).
+pub fn build_stitched_chunk_mesh(
+    chunk: TerrainChunk,
+    lod: u32,
+    north_lod: u32,
+    south_lod: u32,
+    east_lod: u32,
+    west_lod: u32,
+) -> vogelleiche_mesh.Mesh {
+    let vert_count = chunk.width * chunk.length
+    let positions: Vec<vogelleiche_math.Vec3> = Vec.with_capacity(vert_count)
+    let normals: Vec<vogelleiche_math.Vec3> = Vec.with_capacity(vert_count)
+    let uvs: Vec<vogelleiche_math.Vec2> = Vec.with_capacity(vert_count)
+
+    let inv_w = if chunk.width > 1 { 1.0 / (chunk.width - 1).to_f32() } else { 1.0 }
+    let inv_l = if chunk.length > 1 { 1.0 / (chunk.length - 1).to_f32() } else { 1.0 }
+
+    for iz in 0..chunk.length {
+        let wz = chunk.origin.z + iz.to_f32() * chunk.cell_size
+        let v = iz.to_f32() * inv_l
+        for ix in 0..chunk.width {
+            let wx = chunk.origin.x + ix.to_f32() * chunk.cell_size
+            let wy = chunk.origin.y + chunk.get_height(ix, iz)
+            let u = ix.to_f32() * inv_w
+            positions.push(vogelleiche_math.Vec3.new(wx, wy, wz))
+            normals.push(chunk.sample_normal(wx, wz))
+            uvs.push(vogelleiche_math.Vec2.new(u, v))
+        }
+    }
+
+    let indices = build_stitched_indices(chunk, lod, north_lod, south_lod, east_lod, west_lod)
+    let mesh = vogelleiche_mesh.Mesh.new(.TriangleList)
+    mesh.insert_attribute(vogelleiche_mesh.ATTRIBUTE_POSITION, .Float32x3(move positions))
+    mesh.insert_attribute(vogelleiche_mesh.ATTRIBUTE_NORMAL, .Float32x3(move normals))
+    mesh.insert_attribute(vogelleiche_mesh.ATTRIBUTE_UV_0, .Float32x2(move uvs))
+    mesh.insert_indices(.U32(move indices))
+    mesh
+}
+
+/// Builds a `vogelleiche_mesh.Mesh` for `chunk` at uniform `lod` (no border stitching).
+pub fn build_chunk_mesh(chunk: TerrainChunk, lod: u32) -> vogelleiche_mesh.Mesh {
+    build_stitched_chunk_mesh(chunk, lod, lod, lod, lod, lod)
+}
+
+/// Converts `chunk` into a `vogelleiche_physics.Collider3d` backed by `ColliderShape3d.Heightfield3d`.
+/// The collider's `local_offset` centers the heightfield over `chunk.origin..chunk.origin + size`.
+pub fn to_heightfield_collider(
+    chunk: TerrainChunk,
+    body_id: vogelleiche_physics.BodyId,
+) -> vogelleiche_physics.Collider3d {
+    let heights = chunk.heights.clone()
+    let world_w = chunk.world_width()
+    let world_l = chunk.world_length()
+    let col = vogelleiche_physics.Collider3d.new(
+        body_id,
+        .Heightfield3d {
+            rows: chunk.length
+            cols: chunk.width
+            heights: move heights
+            scale: vogelleiche_math.Vec3.new(world_w, 1.0, world_l)
+        },
+    )
+    col.local_offset = vogelleiche_math.Vec3.new(
+        chunk.origin.x + 0.5 * world_w
+        chunk.origin.y
+        chunk.origin.z + 0.5 * world_l
+    )
+    col
+}
+
+/// Extracts walkable terrain triangles whose slope angle relative to `+Y` is `<= max_slope_rad`,
+/// omitting carved hole cells. Output is ready for `vogelleiche_ai.NavMesh`.
+pub fn extract_walkable_triangles(chunk: TerrainChunk, max_slope_rad: f32) -> WalkableGeometry {
+    let min_ny = std.f32.cos(vogelleiche_math.clamp_f32(max_slope_rad, 0.0, 1.5707963))
+    let vert_count = chunk.width * chunk.length
+    let vertices: Vec<vogelleiche_math.Vec3> = Vec.with_capacity(vert_count)
+    for iz in 0..chunk.length {
+        let wz = chunk.origin.z + iz.to_f32() * chunk.cell_size
+        for ix in 0..chunk.width {
+            let wx = chunk.origin.x + ix.to_f32() * chunk.cell_size
+            let wy = chunk.origin.y + chunk.get_height(ix, iz)
+            vertices.push(vogelleiche_math.Vec3.new(wx, wy, wz))
+        }
+    }
+
+    let indices: Vec<u32> = []
+    for cz in 0..(chunk.length - 1) {
+        for cx in 0..(chunk.width - 1) {
+            if chunk.is_hole(cx, cz) {
+                continue
+            }
+            let i00 = cz * chunk.width + cx
+            let i10 = cz * chunk.width + (cx + 1)
+            let i01 = (cz + 1) * chunk.width + cx
+            let i11 = (cz + 1) * chunk.width + (cx + 1)
+
+            let v00 = vertices[i00]
+            let v10 = vertices[i10]
+            let v01 = vertices[i01]
+            let v11 = vertices[i11]
+
+            // Triangle 1: (v00, v01, v10)
+            let n1_raw = v01.sub(v00).cross(v10.sub(v00))
+            let n1_len = n1_raw.length()
+            if n1_len > 1e-7 {
+                let ny = std.f32.abs(n1_raw.y) / n1_len
+                if ny >= min_ny {
+                    indices.push(i00.to_u32())
+                    indices.push(i01.to_u32())
+                    indices.push(i10.to_u32())
+                }
+            }
+
+            // Triangle 2: (v10, v01, v11)
+            let n2_raw = v01.sub(v10).cross(v11.sub(v10))
+            let n2_len = n2_raw.length()
+            if n2_len > 1e-7 {
+                let ny = std.f32.abs(n2_raw.y) / n2_len
+                if ny >= min_ny {
+                    indices.push(i10.to_u32())
+                    indices.push(i01.to_u32())
+                    indices.push(i11.to_u32())
+                }
+            }
+        }
+    }
+
+    WalkableGeometry { vertices: move vertices, indices: move indices }
+}
