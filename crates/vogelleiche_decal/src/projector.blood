@@ -1,0 +1,168 @@
+namespace vogelleiche_decal
+
+/// Result of projecting a world-space surface point into a decal's OBB volume.
+@derive(Copy, Eq)
+pub struct DecalSample {
+    /// Projected texture coordinates in `[0.0, 1.0]^2`.
+    pub uv: vogelleiche_math.Vec2
+    /// Effective opacity combining base alpha, lifetime fade, and angle fade.
+    pub alpha: f32
+}
+
+/// Stateless OBB decal projection, bounds computation, and frustum/layer culling utilities.
+@derive(Copy, Eq)
+pub struct DecalProjector {}
+
+priv fn effective_half_extents(
+    transform: vogelleiche_transform.Transform,
+    decal: Decal,
+) -> vogelleiche_math.Vec3 {
+    vogelleiche_math.Vec3.new(
+        std.f32.abs(transform.scale.x * decal.half_extents.x)
+        std.f32.abs(transform.scale.y * decal.half_extents.y)
+        std.f32.abs(transform.scale.z * decal.half_extents.z)
+    )
+}
+
+/// Builds the world-from-local OBB matrix mapping `[-1, 1]^3` to the world-space decal volume.
+pub fn DecalProjector.model_matrix(
+    transform: vogelleiche_transform.Transform,
+    decal: Decal,
+) -> vogelleiche_math.Mat4 {
+    let scaled = vogelleiche_math.Vec3.new(
+        transform.scale.x * decal.half_extents.x
+        transform.scale.y * decal.half_extents.y
+        transform.scale.z * decal.half_extents.z
+    )
+    vogelleiche_math.Mat4.from_scale_rotation_translation(
+        scaled,
+        transform.rotation,
+        transform.translation,
+    )
+}
+
+/// Builds the local-from-world inverse matrix mapping world positions into normalized `[-1, 1]^3` box space.
+pub fn DecalProjector.inv_model_matrix(
+    transform: vogelleiche_transform.Transform,
+    decal: Decal,
+) -> Option<vogelleiche_math.Mat4> {
+    let sx = transform.scale.x * decal.half_extents.x
+    let sy = transform.scale.y * decal.half_extents.y
+    let sz = transform.scale.z * decal.half_extents.z
+    if std.f32.abs(sx) < 1e-6 || std.f32.abs(sy) < 1e-6 || std.f32.abs(sz) < 1e-6 {
+        return .None
+    }
+    let inv_s = vogelleiche_math.Mat4.from_scale(vogelleiche_math.Vec3.new(1.0 / sx, 1.0 / sy, 1.0 / sz))
+    let inv_r = vogelleiche_math.Mat4.from_quat(transform.rotation.inverse())
+    let inv_t = vogelleiche_math.Mat4.from_translation(transform.translation.neg())
+    .Some(inv_s.mul_mat4(inv_r).mul_mat4(inv_t))
+}
+
+/// Computes the tight world-space `Aabb3d` enclosing the decal's oriented bounding box.
+pub fn DecalProjector.world_aabb(
+    transform: vogelleiche_transform.Transform,
+    decal: Decal,
+) -> vogelleiche_shape.Aabb3d {
+    let he = effective_half_extents(transform, decal)
+    let ax = transform.rotation.mul_vec3(vogelleiche_math.Vec3.new(he.x, 0.0, 0.0))
+    let ay = transform.rotation.mul_vec3(vogelleiche_math.Vec3.new(0.0, he.y, 0.0))
+    let az = transform.rotation.mul_vec3(vogelleiche_math.Vec3.new(0.0, 0.0, he.z))
+    let world_half = vogelleiche_math.Vec3.new(
+        std.f32.abs(ax.x) + std.f32.abs(ay.x) + std.f32.abs(az.x)
+        std.f32.abs(ax.y) + std.f32.abs(ay.y) + std.f32.abs(az.y)
+        std.f32.abs(ax.z) + std.f32.abs(ay.z) + std.f32.abs(az.z)
+    )
+    vogelleiche_shape.Aabb3d.new(transform.translation, world_half)
+}
+
+/// Projects a world-space surface point and normal onto `decal`.
+///
+/// Returns `.None` if the decal is disabled, expired, degenerate, the point lies outside the OBB,
+/// or the surface normal is backfacing / shallower than `decal.angle_fade_cos`.
+pub fn DecalProjector.project_point(
+    decal_transform: vogelleiche_transform.Transform,
+    decal: Decal,
+    world_pos: vogelleiche_math.Vec3,
+    world_normal: vogelleiche_math.Vec3,
+) -> Option<DecalSample> {
+    if !decal.enabled || decal.is_expired() {
+        return .None
+    }
+    let sx = decal_transform.scale.x * decal.half_extents.x
+    let sy = decal_transform.scale.y * decal.half_extents.y
+    let sz = decal_transform.scale.z * decal.half_extents.z
+    if std.f32.abs(sx) < 1e-6 || std.f32.abs(sy) < 1e-6 || std.f32.abs(sz) < 1e-6 {
+        return .None
+    }
+
+    let rel = world_pos.sub(decal_transform.translation)
+    let unrot = decal_transform.rotation.inverse().mul_vec3(rel)
+    let lx = unrot.x / sx
+    let ly = unrot.y / sy
+    let lz = unrot.z / sz
+
+    if std.f32.abs(lx) > 1.0 || std.f32.abs(ly) > 1.0 || std.f32.abs(lz) > 1.0 {
+        return .None
+    }
+
+    // Decal projects along local -Z, so surfaces facing local +Z receive the projection.
+    let decal_normal = decal_transform.rotation.mul_vec3(vogelleiche_math.Vec3.z_axis()).normalize_or_zero()
+    let surf_normal = world_normal.normalize_or_zero()
+    if surf_normal.length_squared() < 1e-6 {
+        return .None
+    }
+    let cos_angle = surf_normal.dot(decal_normal)
+    if cos_angle <= decal.angle_fade_cos {
+        return .None
+    }
+
+    let denom = std.f32.max(1e-4, 1.0 - decal.angle_fade_cos)
+    let angle_alpha = std.f32.clamp((cos_angle - decal.angle_fade_cos) / denom, 0.0, 1.0)
+    let base_alpha = decal.color.to_linear().alpha
+    let alpha = std.f32.clamp(base_alpha * decal.lifetime_alpha() * angle_alpha, 0.0, 1.0)
+
+    let uv = vogelleiche_math.Vec2.new(lx * 0.5 + 0.5, 0.5 - ly * 0.5)
+    .Some(DecalSample { uv, alpha })
+}
+
+priv fn obb_intersects_half_space(
+    center: vogelleiche_math.Vec3,
+    ax: vogelleiche_math.Vec3,
+    ay: vogelleiche_math.Vec3,
+    az: vogelleiche_math.Vec3,
+    hs: vogelleiche_shape.HalfSpace,
+) -> bool {
+    let n = hs.normal()
+    let d = hs.d()
+    if std.f32.is_infinite(d) && d > 0.0 {
+        return true
+    }
+    let radius = std.f32.abs(n.dot(ax)) + std.f32.abs(n.dot(ay)) + std.f32.abs(n.dot(az))
+    let dist = n.dot(center) + d
+    dist + radius >= 0.0
+}
+
+/// Exact OBB-vs-frustum culling test against all 6 half-spaces of `frustum`.
+pub fn DecalProjector.intersects_frustum(
+    transform: vogelleiche_transform.Transform,
+    decal: Decal,
+    frustum: vogelleiche_shape.ViewFrustum,
+) -> bool {
+    let he = effective_half_extents(transform, decal)
+    let ax = transform.rotation.mul_vec3(vogelleiche_math.Vec3.new(he.x, 0.0, 0.0))
+    let ay = transform.rotation.mul_vec3(vogelleiche_math.Vec3.new(0.0, he.y, 0.0))
+    let az = transform.rotation.mul_vec3(vogelleiche_math.Vec3.new(0.0, 0.0, he.z))
+    let c = transform.translation
+
+    obb_intersects_half_space(c, ax, ay, az, frustum.left)
+        && obb_intersects_half_space(c, ax, ay, az, frustum.right)
+        && obb_intersects_half_space(c, ax, ay, az, frustum.top)
+        && obb_intersects_half_space(c, ax, ay, az, frustum.bottom)
+        && obb_intersects_half_space(c, ax, ay, az, frustum.near)
+        && obb_intersects_half_space(c, ax, ay, az, frustum.far)
+}
+
+/// Returns `true` if `decal.layer_mask` overlaps `query_mask`.
+pub fn DecalProjector.matches_layer(decal: Decal, query_mask: u32) -> bool {
+    (decal.layer_mask & query_mask) != 0
+}

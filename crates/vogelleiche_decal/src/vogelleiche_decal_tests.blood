@@ -1,0 +1,162 @@
+namespace vogelleiche_decal
+
+test "OBB projection inside/outside UVs and inv_model roundtrip" {
+    let decal = Decal.new(vogelleiche_math.Vec3.new(2.0, 1.0, 0.5), 42)
+    let xform = vogelleiche_transform.Transform.from_xyz(10.0, 0.0, 0.0)
+    let normal = vogelleiche_math.Vec3.z_axis()
+
+    // Center point maps to UV (0.5, 0.5) with full alpha.
+    let .Some(s_center) = DecalProjector.project_point(
+        xform,
+        decal,
+        vogelleiche_math.Vec3.new(10.0, 0.0, 0.0),
+        normal,
+    ) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(s_center.uv.x, 0.5, 1e-5))
+    assert(vogelleiche_math.approx_eq(s_center.uv.y, 0.5, 1e-5))
+    assert(vogelleiche_math.approx_eq(s_center.alpha, 1.0, 1e-5))
+
+    // Top-right corner (+2, +1, 0) maps to UV (1.0, 0.0).
+    let .Some(s_tr) = DecalProjector.project_point(
+        xform,
+        decal,
+        vogelleiche_math.Vec3.new(12.0, 1.0, 0.0),
+        normal,
+    ) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(s_tr.uv.x, 1.0, 1e-5))
+    assert(vogelleiche_math.approx_eq(s_tr.uv.y, 0.0, 1e-5))
+
+    // Outside X, Y, or Z returns None.
+    assert(DecalProjector.project_point(xform, decal, vogelleiche_math.Vec3.new(12.1, 0.0, 0.0), normal).is_none())
+    assert(DecalProjector.project_point(xform, decal, vogelleiche_math.Vec3.new(10.0, 1.1, 0.0), normal).is_none())
+    assert(DecalProjector.project_point(xform, decal, vogelleiche_math.Vec3.new(10.0, 0.0, 0.6), normal).is_none())
+
+    // inv_model * model == identity.
+    let m = DecalProjector.model_matrix(xform, decal)
+    let .Some(inv_m) = DecalProjector.inv_model_matrix(xform, decal) else {
+        assert(false)
+        return
+    }
+    let prod = inv_m.mul_mat4(m)
+    let pt = prod.transform_point3(vogelleiche_math.Vec3.new(0.25, -0.5, 0.75))
+    assert(pt.abs_diff_eq(vogelleiche_math.Vec3.new(0.25, -0.5, 0.75), 1e-4))
+}
+
+test "backface and angle-fade cutoff" {
+    let decal = Decal.new(vogelleiche_math.Vec3.splat(1.0), 1).with_angle_fade_cos(0.5)
+    let id = vogelleiche_transform.Transform.identity()
+    let origin = vogelleiche_math.Vec3.zero()
+
+    // Backfacing (-Z) and perpendicular (+X) are rejected.
+    assert(DecalProjector.project_point(id, decal, origin, vogelleiche_math.Vec3.neg_z()).is_none())
+    assert(DecalProjector.project_point(id, decal, origin, vogelleiche_math.Vec3.x_axis()).is_none())
+
+    // Grazing angle with cos = 0.75 yields alpha = (0.75 - 0.5) / (1.0 - 0.5) = 0.5.
+    let grazing = vogelleiche_math.Vec3.new(std.f32.sqrt(1.0 - 0.75 * 0.75), 0.0, 0.75)
+    let .Some(s) = DecalProjector.project_point(id, decal, origin, grazing) else {
+        assert(false)
+        return
+    }
+    assert(vogelleiche_math.approx_eq(s.alpha, 0.5, 1e-4))
+}
+
+test "lifetime fade curve and auto-expiry" {
+    let d = Decal.default().with_lifetime(4.0, 1.0)
+    assert(!d.is_expired())
+    assert(vogelleiche_math.approx_eq(d.lifetime_alpha(), 1.0, 1e-5))
+
+    d.tick(2.5)
+    assert(vogelleiche_math.approx_eq(d.lifetime_alpha(), 1.0, 1e-5))
+
+    // At elapsed = 3.5 (midpoint of [3.0, 4.0] fade window), alpha = 0.5.
+    d.tick(1.0)
+    assert(!d.is_expired())
+    assert(vogelleiche_math.approx_eq(d.lifetime_alpha(), 0.5, 1e-5))
+
+    // At elapsed = 4.0, expired and alpha = 0.0.
+    d.tick(0.5)
+    assert(d.is_expired())
+    assert(vogelleiche_math.approx_eq(d.lifetime_alpha(), 0.0, 1e-5))
+    assert(DecalProjector.project_point(
+        vogelleiche_transform.Transform.identity(),
+        d,
+        vogelleiche_math.Vec3.zero(),
+        vogelleiche_math.Vec3.z_axis(),
+    ).is_none())
+}
+
+test "DecalPool ring-buffer eviction cap and expiry" {
+    let pool = DecalPool.new(4)
+    let id_xform = vogelleiche_transform.Transform.identity()
+    for i in 0..7 {
+        let d = Decal.new(vogelleiche_math.Vec3.splat(0.5), i).with_lifetime(2.0, 0.5)
+        let _ = pool.spawn(id_xform, d)
+    }
+    assert(pool.len() == 4)
+    // Oldest 3 (IDs 1, 2, 3) were evicted; IDs 4, 5, 6, 7 remain in order.
+    let .Some(first) = pool.get(0) else {
+        assert(false)
+        return
+    }
+    let .Some(last) = pool.get(3) else {
+        assert(false)
+        return
+    }
+    assert(first.id == 4)
+    assert(last.id == 7)
+
+    let removed = pool.tick(2.5)
+    assert(removed == 4)
+    assert(pool.is_empty())
+}
+
+test "frustum culling, layer filtering, and DecalExtractBuffer" {
+    // Axis-aligned frustum box: x in [-5, 5], y in [-5, 5], z in [0, 10].
+    let frustum = vogelleiche_shape.ViewFrustum {
+        left: vogelleiche_shape.HalfSpace.new(vogelleiche_math.Vec4.new(1.0, 0.0, 0.0, 5.0))
+        right: vogelleiche_shape.HalfSpace.new(vogelleiche_math.Vec4.new(-1.0, 0.0, 0.0, 5.0))
+        top: vogelleiche_shape.HalfSpace.new(vogelleiche_math.Vec4.new(0.0, -1.0, 0.0, 5.0))
+        bottom: vogelleiche_shape.HalfSpace.new(vogelleiche_math.Vec4.new(0.0, 1.0, 0.0, 5.0))
+        near: vogelleiche_shape.HalfSpace.new(vogelleiche_math.Vec4.new(0.0, 0.0, 1.0, 0.0))
+        far: vogelleiche_shape.HalfSpace.new(vogelleiche_math.Vec4.new(0.0, 0.0, -1.0, 10.0))
+    }
+
+    let pool = DecalPool.new(16)
+    // 1. Inside frustum, layer 1.
+    let _ = pool.spawn(
+        vogelleiche_transform.Transform.from_xyz(0.0, 0.0, 5.0),
+        Decal.new(vogelleiche_math.Vec3.splat(1.0), 101).with_layer_mask(1),
+    )
+    // 2. Inside frustum, layer 2 (filtered out by mask 1).
+    let _ = pool.spawn(
+        vogelleiche_transform.Transform.from_xyz(1.0, 0.0, 5.0),
+        Decal.new(vogelleiche_math.Vec3.splat(1.0), 102).with_layer_mask(2),
+    )
+    // 3. Outside frustum (x = 20), layer 1.
+    let _ = pool.spawn(
+        vogelleiche_transform.Transform.from_xyz(20.0, 0.0, 5.0),
+        Decal.new(vogelleiche_math.Vec3.splat(1.0), 103).with_layer_mask(1),
+    )
+
+    let buf = DecalExtractBuffer.new()
+    buf.extract_from_pool(pool, .Some(frustum), 1)
+    assert(buf.len() == 1)
+    assert(buf.decals[0].texture_id == 101)
+}
+
+test "decal plugin registers on app" {
+    let app = vogelleiche_app.App.new()
+    let res = try app.add_plugin(DecalPlugin.entry())
+    assert(res.is_ok())
+
+    let store = Decals.new()
+    let e = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let _ = store.insert(e, Decal.default(), vogelleiche_ecs.change_detection.Tick.new(1))
+    assert(store.len() == 1)
+}

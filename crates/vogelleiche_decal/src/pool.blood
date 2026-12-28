@@ -1,0 +1,114 @@
+namespace vogelleiche_decal
+
+/// A single active decal stored inside a `DecalPool`.
+@derive(Eq)
+pub struct PooledDecal {
+    pub id: u64
+    pub transform: vogelleiche_transform.Transform
+    pub decal: Decal
+}
+
+/// Bounded ring-buffer pool for transient world decals (bullet holes, footprints, splatters)
+/// with automatic oldest-eviction when full and automatic lifetime expiration.
+pub struct DecalPool {
+    priv entries: Vec<PooledDecal>
+    priv max_capacity: u64
+    priv next_id: u64
+}
+
+/// Creates a `DecalPool` with a maximum capacity of `max_capacity` decals.
+pub fn DecalPool.new(max_capacity: u64) -> DecalPool {
+    let cap = if max_capacity == 0 { 1 } else { max_capacity }
+    DecalPool {
+        entries: Vec.with_capacity(cap)
+        max_capacity: cap
+        next_id: 1
+    }
+}
+
+/// Creates a `DecalPool` with default capacity `256`.
+pub fn DecalPool.default() -> DecalPool {
+    DecalPool.new(256)
+}
+
+/// Returns the maximum capacity of `pool`.
+pub fn DecalPool.capacity(pool: DecalPool) -> u64 {
+    pool.max_capacity
+}
+
+/// Returns the number of active decals in `pool`.
+pub fn DecalPool.len(pool: DecalPool) -> u64 {
+    pool.entries.len()
+}
+
+/// Returns `true` if `pool` contains no decals.
+pub fn DecalPool.is_empty(pool: DecalPool) -> bool {
+    pool.entries.is_empty()
+}
+
+/// Clears all decals from `pool`.
+pub fn DecalPool.clear(mut pool: DecalPool) {
+    pool.entries.clear()
+}
+
+/// Spawns a decal into `pool`, evicting the oldest entry if at capacity.
+/// Returns the monotonically increasing handle ID assigned to the new decal.
+pub fn DecalPool.spawn(
+    mut pool: DecalPool,
+    transform: vogelleiche_transform.Transform,
+    move decal: Decal,
+) -> u64 {
+    let id = pool.next_id
+    pool.next_id = pool.next_id + 1
+
+    if pool.entries.len() >= pool.max_capacity {
+        // Evict oldest entry (index 0) preserving chronological order.
+        let n = pool.entries.len()
+        for i in 1..n {
+            pool.entries[i - 1] = pool.entries[i].clone()
+        }
+        match try pool.entries.pop() {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+
+    pool.entries.push(PooledDecal { id, transform, decal: move decal })
+    id
+}
+
+/// Advances elapsed time on all pooled decals by `dt` and removes expired ones.
+/// Returns the number of decals expired and removed.
+pub fn DecalPool.tick(mut pool: DecalPool, dt: f32) -> u64 {
+    if dt <= 0.0 || std.f32.is_nan(dt) {
+        return 0
+    }
+    let write_idx: u64 = 0
+    let removed: u64 = 0
+    for read_idx in 0..pool.entries.len() {
+        pool.entries[read_idx].decal.tick(dt)
+        if pool.entries[read_idx].decal.is_expired() {
+            removed = removed + 1
+        } else {
+            if write_idx != read_idx {
+                pool.entries[write_idx] = pool.entries[read_idx].clone()
+            }
+            write_idx = write_idx + 1
+        }
+    }
+    while pool.entries.len() > write_idx {
+        match try pool.entries.pop() {
+            .Ok(_) => {}
+            .Err(_) => break
+        }
+    }
+    removed
+}
+
+/// Returns a clone of the pooled decal at `index`, if present.
+pub fn DecalPool.get(pool: DecalPool, index: u64) -> Option<PooledDecal> {
+    if index >= pool.entries.len() {
+        return .None
+    }
+    .Some(pool.entries[index].clone())
+}
