@@ -1,0 +1,303 @@
+namespace vogelleiche_app
+
+/// Lifecycle state of plugins registered on an `App`.
+@derive(Copy, Eq, Hash)
+pub enum PluginsState {
+    /// Plugins are still being added or waiting for `ready` to succeed.
+    Adding
+    /// All plugins are ready for `finish` to run.
+    Ready
+    /// `finish` has been executed on all plugins.
+    Finished
+    /// `cleanup` has been executed on all plugins.
+    Cleaned
+}
+
+/// Errors produced during plugin registration or `PluginGroupBuilder` configuration.
+@derive(Eq)
+pub enum PluginError {
+    /// A unique plugin with the same name was already added to the `App`.
+    DuplicatePlugin(str)
+    /// A target plugin name referenced by `add_before` / `add_after` was not found.
+    PluginNotFound(str)
+}
+
+/// A plugin registration entry with optional `ready`, `finish`, and `cleanup` hooks.
+pub struct PluginEntry {
+    pub name: str
+    pub is_unique: bool
+    pub build_fn: fn(mut App) -> ()
+    pub ready_fn: Option<fn(App) -> bool>
+    pub finish_fn: Option<fn(mut App) -> ()>
+    pub cleanup_fn: Option<fn(mut App) -> ()>
+}
+
+/// Creates a unique `PluginEntry` with the given `name` and `build_fn`.
+pub fn PluginEntry.new(name: str, build_fn: fn(mut App) -> ()) -> PluginEntry {
+    PluginEntry {
+        name: name.clone()
+        is_unique: true
+        build_fn
+        ready_fn: .None
+        finish_fn: .None
+        cleanup_fn: .None
+    }
+}
+
+/// Marks this plugin as non-unique so it may be added multiple times to the same `App`.
+pub fn PluginEntry.non_unique(move entry: PluginEntry) -> PluginEntry {
+    PluginEntry {
+        name: move entry.name
+        is_unique: false
+        build_fn: entry.build_fn
+        ready_fn: entry.ready_fn
+        finish_fn: entry.finish_fn
+        cleanup_fn: entry.cleanup_fn
+    }
+}
+
+/// Attaches a `ready` check hook to this plugin.
+pub fn PluginEntry.with_ready(move entry: PluginEntry, ready_fn: fn(App) -> bool) -> PluginEntry {
+    PluginEntry {
+        name: move entry.name
+        is_unique: entry.is_unique
+        build_fn: entry.build_fn
+        ready_fn: .Some(ready_fn)
+        finish_fn: entry.finish_fn
+        cleanup_fn: entry.cleanup_fn
+    }
+}
+
+/// Attaches a `finish` lifecycle hook to this plugin.
+pub fn PluginEntry.with_finish(move entry: PluginEntry, finish_fn: fn(mut App) -> ()) -> PluginEntry {
+    PluginEntry {
+        name: move entry.name
+        is_unique: entry.is_unique
+        build_fn: entry.build_fn
+        ready_fn: entry.ready_fn
+        finish_fn: .Some(finish_fn)
+        cleanup_fn: entry.cleanup_fn
+    }
+}
+
+/// Attaches a `cleanup` lifecycle hook to this plugin.
+pub fn PluginEntry.with_cleanup(move entry: PluginEntry, cleanup_fn: fn(mut App) -> ()) -> PluginEntry {
+    PluginEntry {
+        name: move entry.name
+        is_unique: entry.is_unique
+        build_fn: entry.build_fn
+        ready_fn: entry.ready_fn
+        finish_fn: entry.finish_fn
+        cleanup_fn: .Some(cleanup_fn)
+    }
+}
+
+priv struct GroupPluginSlot {
+    pub plugin: PluginEntry
+    pub enabled: bool
+}
+
+/// Ordered builder for a `PluginGroup`, supporting insertion, relative ordering,
+/// and per-plugin enable/disable overrides before building into an `App`.
+pub struct PluginGroupBuilder {
+    pub group_name: str
+    priv entries: Vec<GroupPluginSlot>
+}
+
+/// Starts an empty `PluginGroupBuilder` with the given `group_name`.
+pub fn PluginGroupBuilder.start(group_name: str) -> PluginGroupBuilder {
+    PluginGroupBuilder {
+        group_name: group_name.clone()
+        entries: []
+    }
+}
+
+priv fn find_slot_index(entries: [GroupPluginSlot], name: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].plugin.name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn clone_entry(e: PluginEntry) -> PluginEntry {
+    PluginEntry {
+        name: e.name.clone()
+        is_unique: e.is_unique
+        build_fn: e.build_fn
+        ready_fn: e.ready_fn
+        finish_fn: e.finish_fn
+        cleanup_fn: e.cleanup_fn
+    }
+}
+
+priv fn insert_slot_at(
+    mut entries: Vec<GroupPluginSlot>,
+    index: u64,
+    move slot: GroupPluginSlot,
+) {
+    let out: Vec<GroupPluginSlot> = Vec.with_capacity(entries.len() + 1)
+    for i in 0..index {
+        out.push(GroupPluginSlot {
+            plugin: clone_entry(entries[i].plugin)
+            enabled: entries[i].enabled
+        })
+    }
+    out.push(move slot)
+    for i in index..entries.len() {
+        out.push(GroupPluginSlot {
+            plugin: clone_entry(entries[i].plugin)
+            enabled: entries[i].enabled
+        })
+    }
+    entries = move out
+}
+
+priv fn remove_slot_at(mut entries: Vec<GroupPluginSlot>, index: u64) {
+    let out: Vec<GroupPluginSlot> = Vec.with_capacity(entries.len() - 1)
+    for i in 0..entries.len() {
+        if i != index {
+            out.push(GroupPluginSlot {
+                plugin: clone_entry(entries[i].plugin)
+                enabled: entries[i].enabled
+            })
+        }
+    }
+    entries = move out
+}
+
+/// Adds `plugin` to the end of the group, or replaces an existing entry with the same name.
+pub fn PluginGroupBuilder.add(
+    move builder: PluginGroupBuilder,
+    move plugin: PluginEntry,
+) -> PluginGroupBuilder {
+    let b = builder
+    match find_slot_index(b.entries.view_of(), plugin.name) {
+        .Some(idx) => {
+            b.entries[idx] = GroupPluginSlot {
+                plugin: move plugin
+                enabled: true
+            }
+        }
+        .None => {
+            b.entries.push(GroupPluginSlot {
+                plugin: move plugin
+                enabled: true
+            })
+        }
+    }
+    b
+}
+
+/// Inserts `plugin` immediately before `target_name`.
+/// Fails with `PluginError.PluginNotFound` if `target_name` is not in the group.
+pub fn PluginGroupBuilder.add_before(
+    move builder: PluginGroupBuilder,
+    target_name: str,
+    move plugin: PluginEntry,
+) -> PluginGroupBuilder fails { PluginError } {
+    let b = builder
+    if find_slot_index(b.entries.view_of(), plugin.name) is .Some(existing) {
+        remove_slot_at(mut b.entries, existing)
+    }
+    match find_slot_index(b.entries.view_of(), target_name) {
+        .Some(idx) => {
+            insert_slot_at(mut b.entries, idx, GroupPluginSlot {
+                plugin: move plugin
+                enabled: true
+            })
+            b
+        }
+        .None => fail .PluginNotFound(target_name.clone())
+    }
+}
+
+/// Inserts `plugin` immediately after `target_name`.
+/// Fails with `PluginError.PluginNotFound` if `target_name` is not in the group.
+pub fn PluginGroupBuilder.add_after(
+    move builder: PluginGroupBuilder,
+    target_name: str,
+    move plugin: PluginEntry,
+) -> PluginGroupBuilder fails { PluginError } {
+    let b = builder
+    if find_slot_index(b.entries.view_of(), plugin.name) is .Some(existing) {
+        remove_slot_at(mut b.entries, existing)
+    }
+    match find_slot_index(b.entries.view_of(), target_name) {
+        .Some(idx) => {
+            insert_slot_at(mut b.entries, idx + 1, GroupPluginSlot {
+                plugin: move plugin
+                enabled: true
+            })
+            b
+        }
+        .None => fail .PluginNotFound(target_name.clone())
+    }
+}
+
+/// Disables the plugin named `plugin_name` so it will not be added when `build` runs.
+pub fn PluginGroupBuilder.disable(
+    move builder: PluginGroupBuilder,
+    plugin_name: str,
+) -> PluginGroupBuilder {
+    let b = builder
+    if find_slot_index(b.entries.view_of(), plugin_name) is .Some(idx) {
+        b.entries[idx].enabled = false
+    }
+    b
+}
+
+/// Re-enables a previously disabled plugin named `plugin_name`.
+pub fn PluginGroupBuilder.enable(
+    move builder: PluginGroupBuilder,
+    plugin_name: str,
+) -> PluginGroupBuilder {
+    let b = builder
+    if find_slot_index(b.entries.view_of(), plugin_name) is .Some(idx) {
+        b.entries[idx].enabled = true
+    }
+    b
+}
+
+/// Returns `true` if a plugin named `plugin_name` is present in this group (enabled or disabled).
+pub fn PluginGroupBuilder.contains(builder: PluginGroupBuilder, plugin_name: str) -> bool {
+    find_slot_index(builder.entries.view_of(), plugin_name).is_some()
+}
+
+/// Returns `true` if `plugin_name` is present and currently enabled.
+pub fn PluginGroupBuilder.is_enabled(builder: PluginGroupBuilder, plugin_name: str) -> bool {
+    match find_slot_index(builder.entries.view_of(), plugin_name) {
+        .Some(idx) => builder.entries[idx].enabled
+        .None => false
+    }
+}
+
+/// Returns the total number of plugin entries in this group (enabled and disabled).
+pub fn PluginGroupBuilder.len(builder: PluginGroupBuilder) -> u64 {
+    builder.entries.len()
+}
+
+/// Returns the names of all currently enabled plugins in execution order.
+pub fn PluginGroupBuilder.enabled_names(builder: PluginGroupBuilder) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..builder.entries.len() {
+        if builder.entries[i].enabled {
+            out.push(builder.entries[i].plugin.name.clone())
+        }
+    }
+    out
+}
+
+/// Builds all enabled plugins in order into `app`.
+pub fn PluginGroupBuilder.build(
+    move builder: PluginGroupBuilder,
+    mut app: App,
+) fails { PluginError } {
+    for i in 0..builder.entries.len() {
+        if builder.entries[i].enabled {
+            let entry = clone_entry(builder.entries[i].plugin)
+            app.add_plugin(move entry)?
+        }
+    }
+}

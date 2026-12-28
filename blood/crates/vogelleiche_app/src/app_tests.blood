@@ -1,0 +1,374 @@
+namespace vogelleiche_app
+
+// Helper: append a single byte tag to a fixed-capacity log resource ("TraceLog": 64 bytes:
+// byte 0 = count, bytes 1..64 = recorded tags).
+priv const TRACE_LOG_NAME: str = "vogelleiche_app_tests::TraceLog"
+
+priv fn init_trace_log(mut world: vogelleiche_ecs.world.World) {
+    let cid = world.register_resource(
+        vogelleiche_ecs.component.ComponentDescriptor.new_resource(TRACE_LOG_NAME, 64, 1),
+    )
+    let buf: Vec<u8> = Vec.filled(64, 0)
+    let _ = try world.insert_resource(cid, buf.view_of())
+}
+
+priv fn push_trace(mut world: vogelleiche_ecs.world.World, tag: u8) {
+    let tid = vogelleiche_platform.collections.TypeId.of_name(TRACE_LOG_NAME)
+    let cid = match world.components.resource_id(tid) {
+        .Some(id) => id
+        .None => return
+    }
+    let bytes = match world.get_resource(cid) {
+        .Some(b) => b
+        .None => return
+    }
+    let count = bytes[0].to_u64()
+    if count + 1 < 64 {
+        bytes[count + 1] = tag
+        bytes[0] = (count + 1).to_u8()
+    }
+    let _ = try world.insert_resource(cid, bytes.view_of())
+}
+
+priv fn read_trace(world: vogelleiche_ecs.world.World) -> Vec<u8> {
+    let tid = vogelleiche_platform.collections.TypeId.of_name(TRACE_LOG_NAME)
+    let cid = match world.components.resource_id(tid) {
+        .Some(id) => id
+        .None => return []
+    }
+    let bytes = match world.get_resource(cid) {
+        .Some(b) => b
+        .None => return []
+    }
+    let count = bytes[0].to_u64()
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(bytes[i + 1])
+    }
+    out
+}
+
+priv fn sys_pre_startup(mut w: vogelleiche_ecs.world.World) { push_trace(mut w, 1) }
+priv fn sys_startup(mut w: vogelleiche_ecs.world.World) { push_trace(mut w, 2) }
+priv fn sys_post_startup(mut w: vogelleiche_ecs.world.World) { push_trace(mut w, 3) }
+priv fn sys_first(mut w: vogelleiche_ecs.world.World) { push_trace(mut w, 10) }
+priv fn sys_pre_update(mut w: vogelleiche_ecs.world.World) { push_trace(mut w, 11) }
+priv fn sys_state_transition(mut w: vogelleiche_ecs.world.World) { push_trace(mut w, 12) }
+priv fn sys_fixed_first(mut w: vogelleiche_ecs.world.World) { push_trace(mut w, 13) }
+priv fn sys_fixed_update(mut w: vogelleiche_ecs.world.World) { push_trace(mut w, 14) }
+priv fn sys_fixed_last(mut w: vogelleiche_ecs.world.World) { push_trace(mut w, 15) }
+priv fn sys_update(mut w: vogelleiche_ecs.world.World) { push_trace(mut w, 16) }
+priv fn sys_post_update(mut w: vogelleiche_ecs.world.World) { push_trace(mut w, 17) }
+priv fn sys_last(mut w: vogelleiche_ecs.world.World) { push_trace(mut w, 18) }
+
+test "app exit semantics and error precedence" {
+    assert(AppExit.Success.is_success())
+    assert(!AppExit.Success.is_error())
+    assert(AppExit.Success.exit_code() == 0)
+
+    let e0 = AppExit.from_code(0)
+    assert(e0 == .Success)
+
+    let e7 = AppExit.from_code(7)
+    assert(e7.is_error())
+    assert(!e7.is_success())
+    assert(e7.exit_code() == 7)
+
+    let app = App.new()
+    assert(app.should_exit().is_none())
+
+    app.send_exit(.Success)
+    assert(app.should_exit() == .Some(.Success))
+
+    // Error exit takes precedence over Success.
+    app.send_exit(.Error(42))
+    assert(app.should_exit() == .Some(.Error(42)))
+
+    // Subsequent Success must not clobber an existing Error.
+    write_app_exit(mut app.main.world, .Success)
+    assert(read_app_exit(app.main.world) == .Some(.Error(42)))
+}
+
+test "main schedule order insert_before and insert_after" {
+    let order = MainScheduleOrder.default()
+    let custom_a = vogelleiche_ecs.schedule.ScheduleLabel.new("CustomBeforeUpdate")
+    let custom_b = vogelleiche_ecs.schedule.ScheduleLabel.new("CustomAfterUpdate")
+    let custom_s = vogelleiche_ecs.schedule.ScheduleLabel.new("BeforePreStartup")
+
+    assert(order.insert_before(Update.label(), custom_a))
+    assert(order.insert_after(Update.label(), custom_b))
+    assert(order.insert_startup_before(PreStartup.label(), custom_s))
+    assert(!order.insert_after(
+        vogelleiche_ecs.schedule.ScheduleLabel.new("DoesNotExist"),
+        vogelleiche_ecs.schedule.ScheduleLabel.new("X"),
+    ))
+
+    assert(order.startup_labels[0] == vogelleiche_ecs.schedule.ScheduleLabel.new("BeforePreStartup"))
+    assert(order.startup_labels[1] == PreStartup.label())
+
+    // Verify CustomBeforeUpdate immediately precedes Update, and CustomAfterUpdate follows it.
+    let update_idx: u64 = 0
+    for i in 0..order.labels.len() {
+        if order.labels[i] == Update.label() {
+            update_idx = i
+        }
+    }
+    assert(update_idx > 0)
+    assert(order.labels[update_idx - 1] == vogelleiche_ecs.schedule.ScheduleLabel.new("CustomBeforeUpdate"))
+    assert(order.labels[update_idx + 1] == vogelleiche_ecs.schedule.ScheduleLabel.new("CustomAfterUpdate"))
+}
+
+test "app startup runs once and multi-frame update preserves schedule order" {
+    let app = App.new()
+    init_trace_log(mut app.main.world)
+
+    let _ = app.add_system(PreStartup.label(), "pre_startup", sys_pre_startup)
+    let _ = app.add_system(Startup.label(), "startup", sys_startup)
+    let _ = app.add_system(PostStartup.label(), "post_startup", sys_post_startup)
+    let _ = app.add_system(First.label(), "first", sys_first)
+    let _ = app.add_system(PreUpdate.label(), "pre_update", sys_pre_update)
+    let _ = app.add_system(StateTransition.label(), "state_transition", sys_state_transition)
+    let _ = app.add_system(FixedFirst.label(), "fixed_first", sys_fixed_first)
+    let _ = app.add_system(FixedUpdate.label(), "fixed_update", sys_fixed_update)
+    let _ = app.add_system(FixedLast.label(), "fixed_last", sys_fixed_last)
+    let _ = app.add_system(Update.label(), "update", sys_update)
+    let _ = app.add_system(PostUpdate.label(), "post_update", sys_post_update)
+    let _ = app.add_system(Last.label(), "last", sys_last)
+
+    try { app.update()? } catch { _ => return assert(false) }
+    try { app.update()? } catch { _ => return assert(false) }
+
+    let log = read_trace(app.main.world)
+    // Frame 1: 3 startup + 9 main = 12 entries.
+    // Frame 2: 0 startup + 9 main = 9 entries. Total = 21.
+    assert(log.len() == 21)
+    assert(log[0] == 1)
+    assert(log[1] == 2)
+    assert(log[2] == 3)
+    // Frame 1 main
+    assert(log[3] == 10)
+    assert(log[4] == 11)
+    assert(log[5] == 12)
+    assert(log[6] == 13)
+    assert(log[7] == 14)
+    assert(log[8] == 15)
+    assert(log[9] == 16)
+    assert(log[10] == 17)
+    assert(log[11] == 18)
+    // Frame 2 main (no startup repeat)
+    assert(log[12] == 10)
+    assert(log[13] == 11)
+    assert(log[14] == 12)
+    assert(log[15] == 13)
+    assert(log[16] == 14)
+    assert(log[17] == 15)
+    assert(log[18] == 16)
+    assert(log[19] == 17)
+    assert(log[20] == 18)
+}
+
+// SubApp extraction helpers
+priv const FRAME_VAL_NAME: str = "vogelleiche_app_tests::FrameVal"
+
+priv fn read_u32_res(world: vogelleiche_ecs.world.World, name: str) -> u32 {
+    let tid = vogelleiche_platform.collections.TypeId.of_name(name)
+    let cid = match world.components.resource_id(tid) {
+        .Some(id) => id
+        .None => return 0
+    }
+    match world.get_resource(cid) {
+        .Some(b) => std.bytes.load_u32_le(b.view_of(), 0)
+        .None => 0
+    }
+}
+
+priv fn write_u32_res(mut world: vogelleiche_ecs.world.World, name: str, val: u32) {
+    let tid = vogelleiche_platform.collections.TypeId.of_name(name)
+    let cid = match world.components.resource_id(tid) {
+        .Some(id) => id
+        .None => world.register_resource(
+            vogelleiche_ecs.component.ComponentDescriptor.new_resource(name, 4, 4),
+        )
+    }
+    let buf = std.bytes.Bytes.with_capacity(4)
+    buf.push_u32_le(val)
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    let _ = try world.insert_resource(cid, raw.view_of())
+}
+
+priv fn sys_inc_frame(mut w: vogelleiche_ecs.world.World) {
+    let cur = read_u32_res(w, FRAME_VAL_NAME)
+    write_u32_res(mut w, FRAME_VAL_NAME, cur + 10)
+}
+
+priv fn extract_frame_to_render(
+    mut main_w: vogelleiche_ecs.world.World,
+    mut render_w: vogelleiche_ecs.world.World,
+) {
+    let v = read_u32_res(main_w, FRAME_VAL_NAME)
+    write_u32_res(mut render_w, FRAME_VAL_NAME, v)
+}
+
+priv fn sys_render_double(mut w: vogelleiche_ecs.world.World) {
+    let v = read_u32_res(w, FRAME_VAL_NAME)
+    write_u32_res(mut w, FRAME_VAL_NAME, v * 2)
+}
+
+test "sub_app extraction and update pipeline" {
+    let app = App.new()
+    write_u32_res(mut app.main.world, FRAME_VAL_NAME, 0)
+    let _ = app.add_system(Update.label(), "inc_frame", sys_inc_frame)
+
+    let render = SubApp.new("Render")
+    let render_sched = vogelleiche_ecs.schedule.ScheduleLabel.new("RenderSchedule")
+    render.update_schedule = .Some(vogelleiche_ecs.schedule.ScheduleLabel.new("RenderSchedule"))
+    let _ = render.add_system(render_sched, "render_double", sys_render_double)
+    render.set_extract(extract_frame_to_render)
+
+    app.insert_sub_app("Render", move render)
+    assert(app.has_sub_app("Render"))
+
+    try { app.update()? } catch { _ => return assert(false) }
+    try { app.update()? } catch { _ => return assert(false) }
+
+    // Main ran twice: 0 -> 10 -> 20. Render extracted 20 and doubled to 40.
+    assert(read_u32_res(app.main.world, FRAME_VAL_NAME) == 20)
+    let render_val: u32 = 0
+    let found = app.with_sub_app("Render") { mut sub =>
+        render_val = read_u32_res(sub.world, FRAME_VAL_NAME)
+    }
+    assert(found)
+    assert(render_val == 40)
+}
+
+// Plugin & PluginGroupBuilder helpers
+priv fn plugin_a_build(mut app: App) { push_trace(mut app.main.world, 1) }
+priv fn plugin_b_build(mut app: App) { push_trace(mut app.main.world, 2) }
+priv fn plugin_c_build(mut app: App) { push_trace(mut app.main.world, 3) }
+priv fn plugin_d_build(mut app: App) { push_trace(mut app.main.world, 4) }
+priv fn plugin_finish(mut app: App) { push_trace(mut app.main.world, 90) }
+priv fn plugin_cleanup(mut app: App) { push_trace(mut app.main.world, 91) }
+priv fn plugin_always_ready(app: App) -> bool {
+    let _ = app
+    true
+}
+
+test "plugin lifecycle, duplicate detection, and plugin group builder ordering" {
+    let app = App.new()
+    init_trace_log(mut app.main.world)
+
+    let group = PluginGroupBuilder.start("CorePlugins")
+        .add(PluginEntry.new("B", plugin_b_build))
+        .add(PluginEntry.new("C", plugin_c_build))
+    let group2 = try {
+        group.add_before("B", PluginEntry.new("A", plugin_a_build))?
+    } catch { _ => return assert(false) }
+    let group3 = try {
+        group2.add_after("C", PluginEntry.new("D", plugin_d_build)
+            .with_ready(plugin_always_ready)
+            .with_finish(plugin_finish)
+            .with_cleanup(plugin_cleanup))?
+    } catch { _ => return assert(false) }
+    let group4 = group3.disable("C").enable("D")
+
+    assert(group4.len() == 4)
+    assert(group4.contains("C"))
+    assert(!group4.is_enabled("C"))
+    assert(group4.is_enabled("A"))
+    let enabled = group4.enabled_names()
+    assert(enabled.len() == 3)
+    assert(enabled[0] == "A")
+    assert(enabled[1] == "B")
+    assert(enabled[2] == "D")
+
+    try { app.add_plugin_group(move group4)? } catch { _ => return assert(false) }
+    assert(app.is_plugin_added("A"))
+    assert(app.is_plugin_added("B"))
+    assert(!app.is_plugin_added("C"))
+    assert(app.is_plugin_added("D"))
+
+    // Duplicate unique plugin must fail.
+    let got_dup = false
+    try {
+        app.add_plugin(PluginEntry.new("A", plugin_a_build))?
+    } catch {
+        PluginError.DuplicatePlugin(name) => {
+            assert(name == "A")
+            got_dup = true
+        }
+        _ => assert(false)
+    }
+    assert(got_dup)
+
+    // Non-unique plugin may be added again.
+    try {
+        app.add_plugin(PluginEntry.new("Multi", plugin_a_build).non_unique())?
+        app.add_plugin(PluginEntry.new("Multi", plugin_a_build).non_unique())?
+    } catch { _ => return assert(false) }
+
+    assert(app.plugins_state() == .Ready)
+    app.finish()
+    assert(app.plugins_state() == .Finished)
+    app.cleanup()
+    assert(app.plugins_state() == .Cleaned)
+
+    let log = read_trace(app.main.world)
+    // Order: A(1), B(2), D(4), Multi(1), Multi(1), finish(90), cleanup(91)
+    assert(log.len() == 7)
+    assert(log[0] == 1)
+    assert(log[1] == 2)
+    assert(log[2] == 4)
+    assert(log[5] == 90)
+    assert(log[6] == 91)
+}
+
+// ScheduleRunnerPlugin loop termination test
+priv const TICK_COUNT_NAME: str = "vogelleiche_app_tests::TickCount"
+
+priv fn sys_exit_after_three_ticks(mut w: vogelleiche_ecs.world.World) {
+    let n = read_u32_res(w, TICK_COUNT_NAME) + 1
+    write_u32_res(mut w, TICK_COUNT_NAME, n)
+    if n >= 3 {
+        write_app_exit(mut w, .Error(9))
+    }
+}
+
+test "schedule runner loop terminates cleanly on AppExit from system" {
+    let app = App.new()
+    write_u32_res(mut app.main.world, TICK_COUNT_NAME, 0)
+    let _ = app.add_system(Update.label(), "exit_after_3", sys_exit_after_three_ticks)
+    ScheduleRunnerPlugin.run_loop(.None).build(mut app)
+
+    let exit = app.run()
+    assert(exit == .Error(9))
+}
+
+test "schedule runner once mode runs single tick and returns Success" {
+    let app = App.new()
+    write_u32_res(mut app.main.world, TICK_COUNT_NAME, 0)
+    let _ = app.add_system(Update.label(), "tick", sys_exit_after_three_ticks)
+    try {
+        app.add_plugin(ScheduleRunnerPlugin.plugin_once())?
+    } catch { _ => return assert(false) }
+
+    let exit = app.run()
+    assert(exit == .Success)
+}
+
+test "task pool plugin wires TaskPoolOptions into App and World" {
+    let app = App.new()
+    TaskPoolPlugin.with_num_threads(8).build_with_cores(mut app, 8)
+
+    assert(app.task_pool_options.is_some())
+    assert(app.task_pools.is_some())
+
+    match read_task_pool_counts(app.main.world) {
+        .Some(counts) => {
+            assert(counts.total_threads == 8)
+            assert(counts.io_threads == 2)
+            assert(counts.async_compute_threads == 2)
+            assert(counts.compute_threads == 4)
+        }
+        .None => assert(false)
+    }
+}

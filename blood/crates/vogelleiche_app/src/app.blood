@@ -1,0 +1,406 @@
+namespace vogelleiche_app
+
+/// Default runner: runs one `App.update()`, returning `.Error(1)` if schedule build fails,
+/// or any recorded `AppExit` (defaulting to `.Success`).
+pub fn run_once(move app: App) -> AppExit {
+    let a = app
+    match try a.update() {
+        .Ok(_) => {}
+        .Err(_) => return .Error(1)
+    }
+    a.should_exit() ?? .Success
+}
+
+/// Primary application container coordinating the main `SubApp`, additional named `SubApp`s,
+/// plugin lifecycle, schedule ordering, task pools, and the pluggable runner.
+pub struct App {
+    pub main: SubApp
+    pub sub_apps: Map<str, SubApp>
+    pub main_schedule_order: MainScheduleOrder
+    pub startup_ran: bool
+    pub fixed_steps_per_update: u64
+    pub exit_events: vogelleiche_ecs.event.Events<AppExit>
+    pub plugins_state: PluginsState
+    pub run_mode: RunMode
+    pub task_pool_options: Option<vogelleiche_tasks.TaskPoolOptions>
+    pub task_pools: Option<vogelleiche_tasks.DefaultTaskPools>
+    priv plugins: Vec<PluginEntry>
+    priv plugin_names: Set<str>
+    priv runner: fn(move App) -> AppExit
+}
+
+/// Creates a minimal empty `App` with no pre-configured schedules or plugins.
+pub fn App.empty() -> App {
+    App {
+        main: SubApp.new("Main")
+        sub_apps: Map.new()
+        main_schedule_order: MainScheduleOrder.empty()
+        startup_ran: false
+        fixed_steps_per_update: 1
+        exit_events: vogelleiche_ecs.event.Events.new()
+        plugins_state: .Adding
+        run_mode: .Once
+        task_pool_options: .None
+        task_pools: .None
+        plugins: []
+        plugin_names: Set.new()
+        runner: run_once
+    }
+}
+
+/// Creates a standard `App` with the default `MainScheduleOrder`, initialized standard schedules,
+/// and `AppExit` resource registration.
+pub fn App.new() -> App {
+    let app = App.empty()
+    app.main.update_schedule = .Some(Main.label())
+    app.main_schedule_order = MainScheduleOrder.default()
+
+    let _ = ensure_app_exit_resource(mut app.main.world)
+
+    // Pre-initialize all standard schedules.
+    for i in 0..app.main_schedule_order.startup_labels.len() {
+        let lbl = vogelleiche_ecs.schedule.ScheduleLabel.new(
+            app.main_schedule_order.startup_labels[i].as_str(),
+        )
+        app.main.init_schedule(lbl)
+    }
+    for i in 0..app.main_schedule_order.labels.len() {
+        let lbl = vogelleiche_ecs.schedule.ScheduleLabel.new(
+            app.main_schedule_order.labels[i].as_str(),
+        )
+        app.main.init_schedule(lbl)
+    }
+    for i in 0..app.main_schedule_order.fixed_labels.len() {
+        let lbl = vogelleiche_ecs.schedule.ScheduleLabel.new(
+            app.main_schedule_order.fixed_labels[i].as_str(),
+        )
+        app.main.init_schedule(lbl)
+    }
+    app
+}
+
+impl std.Default for App {
+    fn default() -> App {
+        App.new()
+    }
+}
+
+/// Registers a single `PluginEntry`, enforcing uniqueness and running its `build_fn`.
+pub fn App.add_plugin(mut app: App, move plugin: PluginEntry) fails { PluginError } {
+    if plugin.is_unique && app.plugin_names.contains(plugin.name) {
+        fail .DuplicatePlugin(plugin.name.clone())
+    }
+    let name_copy = plugin.name.clone()
+    let build_fn = plugin.build_fn
+    let _ = app.plugin_names.insert(move name_copy)
+    app.plugins.push(move plugin)
+    build_fn(mut app)
+}
+
+/// Registers a list of `PluginEntry` items in order.
+pub fn App.add_plugins(mut app: App, move plugins: Vec<PluginEntry>) fails { PluginError } {
+    let rev: Vec<PluginEntry> = Vec.with_capacity(plugins.len())
+    while !plugins.is_empty() {
+        let p = try { plugins.pop()? } catch { NotFound => break }
+        rev.push(move p)
+    }
+    while !rev.is_empty() {
+        let p = try { rev.pop()? } catch { NotFound => break }
+        app.add_plugin(move p)?
+    }
+}
+
+/// Builds a `PluginGroupBuilder` into `app`.
+pub fn App.add_plugin_group(mut app: App, move group: PluginGroupBuilder) fails { PluginError } {
+    group.build(mut app)?
+}
+
+/// Returns `true` if a plugin with `name` has been added to `app`.
+pub fn App.is_plugin_added(app: App, name: str) -> bool {
+    app.plugin_names.contains(name)
+}
+
+/// Returns the current `PluginsState` (advancing `Adding` -> `Ready` when all `ready_fn`s pass).
+pub fn App.plugins_state(app: App) -> PluginsState {
+    match app.plugins_state {
+        .Adding => {
+            for i in 0..app.plugins.len() {
+                if app.plugins[i].ready_fn is .Some(check_ready) {
+                    if !check_ready(app) {
+                        return .Adding
+                    }
+                }
+            }
+            .Ready
+        }
+        other => other
+    }
+}
+
+/// Executes `finish_fn` on all registered plugins and transitions state to `PluginsState.Finished`.
+pub fn App.finish(mut app: App) {
+    if app.plugins_state == .Finished || app.plugins_state == .Cleaned {
+        return
+    }
+    let finish_fns: Vec<fn(mut App) -> ()> = []
+    for i in 0..app.plugins.len() {
+        if app.plugins[i].finish_fn is .Some(f) {
+            finish_fns.push(f)
+        }
+    }
+    for i in 0..finish_fns.len() {
+        let f = finish_fns[i]
+        f(mut app)
+    }
+    app.plugins_state = .Finished
+}
+
+/// Executes `cleanup_fn` on all registered plugins and transitions state to `PluginsState.Cleaned`.
+pub fn App.cleanup(mut app: App) {
+    if app.plugins_state == .Cleaned {
+        return
+    }
+    let cleanup_fns: Vec<fn(mut App) -> ()> = []
+    for i in 0..app.plugins.len() {
+        if app.plugins[i].cleanup_fn is .Some(f) {
+            cleanup_fns.push(f)
+        }
+    }
+    for i in 0..cleanup_fns.len() {
+        let f = cleanup_fns[i]
+        f(mut app)
+    }
+    app.plugins_state = .Cleaned
+}
+
+/// Ensures `label` exists in the main `SubApp`.
+pub fn App.init_schedule(mut app: App, label: vogelleiche_ecs.schedule.ScheduleLabel) {
+    app.main.init_schedule(label)
+}
+
+/// Adds a system function to `label` on the main `SubApp`.
+pub fn App.add_system(
+    mut app: App,
+    label: vogelleiche_ecs.schedule.ScheduleLabel,
+    name: str,
+    func: fn(mut vogelleiche_ecs.world.World) -> (),
+) -> vogelleiche_ecs.schedule.SystemId {
+    app.main.add_system(label, name, func)
+}
+
+/// Adds a batch of `SystemNode`s to `label` on the main `SubApp`.
+pub fn App.add_systems(
+    mut app: App,
+    label: vogelleiche_ecs.schedule.ScheduleLabel,
+    move nodes: Vec<vogelleiche_ecs.schedule.SystemNode>,
+) -> Vec<vogelleiche_ecs.schedule.SystemId> {
+    app.main.add_systems(label, move nodes)
+}
+
+/// Constrains `system_name` to run before `target_name` inside `label`.
+pub fn App.configure_before(
+    mut app: App,
+    label: vogelleiche_ecs.schedule.ScheduleLabel,
+    system_name: str,
+    target_name: str,
+) {
+    app.main.configure_before(label, system_name, target_name)
+}
+
+/// Constrains `system_name` to run after `target_name` inside `label`.
+pub fn App.configure_after(
+    mut app: App,
+    label: vogelleiche_ecs.schedule.ScheduleLabel,
+    system_name: str,
+    target_name: str,
+) {
+    app.main.configure_after(label, system_name, target_name)
+}
+
+/// Adds `system_name` to `set` inside `label`.
+pub fn App.add_system_to_set(
+    mut app: App,
+    label: vogelleiche_ecs.schedule.ScheduleLabel,
+    system_name: str,
+    move set: vogelleiche_ecs.schedule.SystemSet,
+) {
+    app.main.add_system_to_set(label, system_name, move set)
+}
+
+/// Configures `before_set` to execute before `after_set` inside `label`.
+pub fn App.configure_sets(
+    mut app: App,
+    label: vogelleiche_ecs.schedule.ScheduleLabel,
+    before_set: vogelleiche_ecs.schedule.SystemSet,
+    after_set: vogelleiche_ecs.schedule.SystemSet,
+) {
+    app.main.configure_sets(label, before_set, after_set)
+}
+
+/// Attaches a `run_if` condition to `system_name` inside `label`.
+pub fn App.set_run_condition(
+    mut app: App,
+    label: vogelleiche_ecs.schedule.ScheduleLabel,
+    system_name: str,
+    cond: fn(vogelleiche_ecs.world.World) -> bool,
+) {
+    app.main.set_run_condition(label, system_name, cond)
+}
+
+/// Registers a resource descriptor in `app.main.world`.
+pub fn App.register_resource(
+    mut app: App,
+    move desc: vogelleiche_ecs.component.ComponentDescriptor,
+) -> vogelleiche_ecs.component.ComponentId {
+    app.main.register_resource(move desc)
+}
+
+/// Inserts serialized resource bytes into `app.main.world`.
+pub fn App.insert_resource(
+    mut app: App,
+    id: vogelleiche_ecs.component.ComponentId,
+    bytes: [u8],
+) fails { vogelleiche_ecs.world.WorldError } {
+    app.main.insert_resource(id, bytes)?
+}
+
+/// Runs a specific schedule by `label` on `app.main`.
+pub fn App.run_schedule(
+    mut app: App,
+    label: vogelleiche_ecs.schedule.ScheduleLabel,
+) -> bool fails { vogelleiche_ecs.schedule.ScheduleBuildError } {
+    app.main.run_schedule(label)?
+}
+
+/// Inserts a named `SubApp` into `app.sub_apps`.
+pub fn App.insert_sub_app(mut app: App, name: str, move sub_app: SubApp) {
+    app.sub_apps.insert(name.clone(), move sub_app)
+}
+
+/// Removes and returns a named `SubApp`, if present.
+pub fn App.remove_sub_app(mut app: App, name: str) -> Option<SubApp> {
+    app.sub_apps.remove(name)
+}
+
+/// Returns `true` if a named `SubApp` is registered under `name`.
+pub fn App.has_sub_app(app: App, name: str) -> bool {
+    app.sub_apps.contains(name)
+}
+
+/// Mutably accesses a named `SubApp` via `f`. Returns `true` if the `SubApp` existed.
+pub fn App.with_sub_app(mut app: App, name: str, f: (mut SubApp) -> ()) -> bool {
+    match app.sub_apps.remove(name) {
+        .Some(sub) => {
+            f(mut sub)
+            app.sub_apps.insert(name.clone(), move sub)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Sends an `AppExit` signal to both `app.exit_events` and `app.main.world`.
+pub fn App.send_exit(mut app: App, exit: AppExit) {
+    let _ = app.exit_events.send(exit)
+    write_app_exit(mut app.main.world, exit)
+}
+
+/// Checks whether the application should exit.
+///
+/// Inspects both `app.exit_events` and the `AppExit` resource in `app.main.world`.
+/// If any `.Error(code)` is present, that error takes precedence over `.Success`.
+pub fn App.should_exit(app: App) -> Option<AppExit> {
+    let found: Option<AppExit> = read_app_exit(app.main.world)
+    if !app.exit_events.is_empty() {
+        let cursor = app.exit_events.get_cursor()
+        let evs = cursor.read(app.exit_events)
+        for i in 0..evs.len() {
+            let ev = evs[i]
+            if ev.is_error() {
+                return .Some(ev)
+            }
+            if found.is_none() {
+                found = .Some(ev)
+            }
+        }
+    }
+    found
+}
+
+/// Replaces the runner function called by `App.run()`.
+pub fn App.set_runner(mut app: App, runner: fn(move App) -> AppExit) {
+    app.runner = runner
+}
+
+/// Executes one full frame update:
+/// 1. On the first call only, runs all `startup_labels` in order.
+/// 2. Runs all `labels` in order (running `fixed_labels` during `RunFixedMainLoop`).
+/// 3. For each registered `SubApp`, runs `extract(mut main.world)` followed by `sub_app.update()`.
+pub fn App.update(mut app: App) fails { vogelleiche_ecs.schedule.ScheduleBuildError } {
+    // 1. Startup schedules (run once).
+    if !app.startup_ran {
+        let startup_names: Vec<str> = Vec.with_capacity(app.main_schedule_order.startup_labels.len())
+        for i in 0..app.main_schedule_order.startup_labels.len() {
+            startup_names.push(app.main_schedule_order.startup_labels[i].as_str())
+        }
+        for i in 0..startup_names.len() {
+            let lbl = vogelleiche_ecs.schedule.ScheduleLabel.new(startup_names[i])
+            let _ = app.main.run_schedule(lbl)?
+        }
+        app.startup_ran = true
+    }
+
+    // 2. Main schedules (run every frame).
+    let main_names: Vec<str> = Vec.with_capacity(app.main_schedule_order.labels.len())
+    for i in 0..app.main_schedule_order.labels.len() {
+        main_names.push(app.main_schedule_order.labels[i].as_str())
+    }
+    let fixed_names: Vec<str> = Vec.with_capacity(app.main_schedule_order.fixed_labels.len())
+    for i in 0..app.main_schedule_order.fixed_labels.len() {
+        fixed_names.push(app.main_schedule_order.fixed_labels[i].as_str())
+    }
+    let run_fixed_name = RunFixedMainLoop.label().as_str()
+
+    for i in 0..main_names.len() {
+        let lbl = vogelleiche_ecs.schedule.ScheduleLabel.new(main_names[i])
+        let _ = app.main.run_schedule(lbl)?
+        if main_names[i] == run_fixed_name {
+            for _ in 0..app.fixed_steps_per_update {
+                for f in 0..fixed_names.len() {
+                    let flbl = vogelleiche_ecs.schedule.ScheduleLabel.new(fixed_names[f])
+                    let _ = app.main.run_schedule(flbl)?
+                }
+            }
+        }
+    }
+
+    // 3. Extract and update each registered SubApp.
+    let sub_keys: Vec<str> = []
+    let keys_view = app.sub_apps.keys_view()
+    for i in 0..keys_view.len() {
+        sub_keys.push(keys_view[i].clone())
+    }
+    for i in 0..sub_keys.len() {
+        let key = sub_keys[i].clone()
+        if app.sub_apps.remove(key) is .Some(sub) {
+            sub.extract(mut app.main.world)
+            let res = try sub.update()
+            app.sub_apps.insert(move key, move sub)
+            match res {
+                .Ok(_) => {}
+                .Err(e) => fail e
+            }
+        }
+    }
+}
+
+/// Finalizes plugins (`finish` + `cleanup`) and invokes the configured runner.
+pub fn App.run(move app: App) -> AppExit {
+    let a = app
+    if a.plugins_state != .Cleaned {
+        a.finish()
+        a.cleanup()
+    }
+    let runner_fn = a.runner
+    runner_fn(move a)
+}

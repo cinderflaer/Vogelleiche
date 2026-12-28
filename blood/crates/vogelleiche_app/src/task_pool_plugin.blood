@@ -1,0 +1,115 @@
+namespace vogelleiche_app
+
+/// Resource name storing computed `TaskPoolThreadCounts` (4 × u64 = 32 bytes LE) in `World`.
+pub const TASK_POOL_COUNTS_RESOURCE_NAME: str = "vogelleiche_app::TaskPoolThreadCounts"
+
+/// Plugin that configures and initializes `vogelleiche_tasks.DefaultTaskPools` on an `App`.
+@derive(Eq)
+pub struct TaskPoolPlugin {
+    pub task_pool_options: vogelleiche_tasks.TaskPoolOptions
+}
+
+/// Creates a `TaskPoolPlugin` with default `TaskPoolOptions`.
+pub fn TaskPoolPlugin.default() -> TaskPoolPlugin {
+    TaskPoolPlugin {
+        task_pool_options: vogelleiche_tasks.TaskPoolOptions.default()
+    }
+}
+
+/// Creates a `TaskPoolPlugin` with custom `TaskPoolOptions`.
+pub fn TaskPoolPlugin.with_options(move opts: vogelleiche_tasks.TaskPoolOptions) -> TaskPoolPlugin {
+    TaskPoolPlugin {
+        task_pool_options: move opts
+    }
+}
+
+/// Creates a `TaskPoolPlugin` configured for an exact total thread count.
+pub fn TaskPoolPlugin.with_num_threads(thread_count: u64) -> TaskPoolPlugin {
+    TaskPoolPlugin {
+        task_pool_options: vogelleiche_tasks.TaskPoolOptions.with_num_threads(thread_count)
+    }
+}
+
+impl std.Default for TaskPoolPlugin {
+    fn default() -> TaskPoolPlugin {
+        TaskPoolPlugin.default()
+    }
+}
+
+/// Applies `TaskPoolPlugin` to `app` using `available_cores` to size the pools and
+/// records the resulting `TaskPoolThreadCounts` resource in `app.main.world`.
+pub fn TaskPoolPlugin.build_with_cores(
+    plugin: TaskPoolPlugin,
+    mut app: App,
+    available_cores: u64,
+) {
+    let counts = plugin.task_pool_options.compute_thread_counts(available_cores)
+    let pools = plugin.task_pool_options.create_default_pools(available_cores)
+    app.task_pool_options = .Some(vogelleiche_tasks.TaskPoolOptions {
+        min_total_threads: plugin.task_pool_options.min_total_threads
+        max_total_threads: plugin.task_pool_options.max_total_threads
+        io: plugin.task_pool_options.io
+        async_compute: plugin.task_pool_options.async_compute
+        compute: plugin.task_pool_options.compute
+    })
+    app.task_pools = .Some(move pools)
+
+    let tid = vogelleiche_platform.collections.TypeId.of_name(TASK_POOL_COUNTS_RESOURCE_NAME)
+    let cid = match app.main.world.components.resource_id(tid) {
+        .Some(id) => id
+        .None => app.main.register_resource(
+            vogelleiche_ecs.component.ComponentDescriptor.new_resource(
+                TASK_POOL_COUNTS_RESOURCE_NAME,
+                32,
+                8,
+            ),
+        )
+    }
+    let buf = std.bytes.Bytes.with_capacity(32)
+    buf.push_u64_le(counts.total_threads)
+    buf.push_u64_le(counts.io_threads)
+    buf.push_u64_le(counts.async_compute_threads)
+    buf.push_u64_le(counts.compute_threads)
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    let res = try app.main.insert_resource(cid, raw.view_of())
+    assert(res.is_ok())
+}
+
+/// Applies `TaskPoolPlugin` to `app` using `vogelleiche_tasks.available_parallelism()`.
+pub fn TaskPoolPlugin.build(plugin: TaskPoolPlugin, mut app: App) {
+    plugin.build_with_cores(mut app, vogelleiche_tasks.available_parallelism())
+}
+
+/// Reads the `TaskPoolThreadCounts` stored in `world` by `TaskPoolPlugin`, if present.
+pub fn read_task_pool_counts(
+    world: vogelleiche_ecs.world.World,
+) -> Option<vogelleiche_tasks.TaskPoolThreadCounts> {
+    let tid = vogelleiche_platform.collections.TypeId.of_name(TASK_POOL_COUNTS_RESOURCE_NAME)
+    let cid = match world.components.resource_id(tid) {
+        .Some(id) => id
+        .None => return .None
+    }
+    match world.get_resource(cid) {
+        .Some(bytes) => {
+            if bytes.len() < 32 {
+                return .None
+            }
+            .Some(vogelleiche_tasks.TaskPoolThreadCounts {
+                total_threads: std.bytes.load_u64_le(bytes.view_of(), 0)
+                io_threads: std.bytes.load_u64_le(bytes.view_of(), 8)
+                async_compute_threads: std.bytes.load_u64_le(bytes.view_of(), 16)
+                compute_threads: std.bytes.load_u64_le(bytes.view_of(), 24)
+            })
+        }
+        .None => .None
+    }
+}
+
+priv fn build_default_task_pool_plugin(mut app: App) {
+    TaskPoolPlugin.default().build(mut app)
+}
+
+/// Returns a `PluginEntry` that wires default `TaskPoolOptions` into an `App`.
+pub fn TaskPoolPlugin.plugin() -> PluginEntry {
+    PluginEntry.new("vogelleiche_app::TaskPoolPlugin", build_default_task_pool_plugin)
+}
