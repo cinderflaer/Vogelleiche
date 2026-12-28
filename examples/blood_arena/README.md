@@ -1,6 +1,6 @@
 # Blood Arena — Retro First-Person Boomer-Shooter (Pure Blood)
 
-A complete multi-system retro first-person boomer-shooter built in 100% Pure Blood (`v0.0.25`) on **Vogelleiche**, featuring fast Quake/Ultrakill-style movement, 5 weird jump mechanics, a 256×144 DDA raycaster with true 3D elevation & pitch, Z-buffered billboard enemies, retro launcher viewmodel, speed-lines, mini-radar, Flexbox HUD, stereo 44.1kHz WAV SFX synthesis, RON savegames, and a live VRP JSON-RPC 2.0 TCP server.
+A complete multi-system retro first-person boomer-shooter built in 100% Pure Blood (`v0.0.25`) on **Vogelleiche**, featuring fast Quake/Ultrakill-style movement, 5 weird jump mechanics, a 256×144 DDA raycaster with true 3D elevation & pitch, Z-buffered billboard enemies with `vogelleiche_ai` (`NavMesh` + `BehaviorTree` + `Blackboard`) tactical navigation, `vogelleiche_particles` (`ColorGradient` rocket/muzzle bursts), `vogelleiche_decal` (`DecalPool` lifetime-fading scorch/impact marks), retro launcher viewmodel, speed-lines, mini-radar, Flexbox HUD, `vogelleiche_audio` (`AudioBusGraph` + `Freeverb` hall ambience + `BiquadFilter` weapon EQ) 44.1kHz WAV SFX synthesis, RON savegames, and a live VRP JSON-RPC 2.0 TCP server.
 
 ## Movement & Weird Jump Mechanics
 

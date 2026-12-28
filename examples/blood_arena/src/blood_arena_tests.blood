@@ -59,3 +59,92 @@ test "blood_arena_ron_save_png_wav_and_vrp_bridge" {
     assert(bridge.world.entity_count() >= 1)
     assert(bridge.get_resource("blood_arena::ArenaScore").is_some())
 }
+
+test "blood_arena_fyrox_ai_navmesh_particles_decals_and_reverb_bus" {
+    let arena = BloodArena.new()
+    assert(arena.navmesh.triangle_count() > 100)
+
+    // 1. Verify BehaviorTree + NavMesh tactical transitions (Patrol -> Chase -> Attack -> Retreat).
+    let bt = build_enemy_behavior_tree()
+    let bb = vogelleiche_ai.Blackboard.new()
+    let bot_pos = vogelleiche_math.Vec3.new(6.0, 0.0, 6.0)
+
+    let (_, mode_patrol) = step_bot_tactics(
+        arena.navmesh,
+        mut bt,
+        mut bb,
+        bot_pos,
+        vogelleiche_math.Vec3.new(30.0, 0.0, 30.0),
+        1.0,
+        FIXED_DT,
+    )
+    assert(mode_patrol == "patrol")
+
+    let (dir_chase, mode_chase) = step_bot_tactics(
+        arena.navmesh,
+        mut bt,
+        mut bb,
+        bot_pos,
+        vogelleiche_math.Vec3.new(20.0, 0.0, 6.0),
+        1.0,
+        FIXED_DT,
+    )
+    assert(mode_chase == "chase")
+    assert(dir_chase.length() > 0.5)
+
+    let (_, mode_attack) = step_bot_tactics(
+        arena.navmesh,
+        mut bt,
+        mut bb,
+        bot_pos,
+        vogelleiche_math.Vec3.new(10.0, 0.0, 6.0),
+        1.0,
+        FIXED_DT,
+    )
+    assert(mode_attack == "attack")
+
+    let (_, mode_retreat) = step_bot_tactics(
+        arena.navmesh,
+        mut bt,
+        mut bb,
+        bot_pos,
+        vogelleiche_math.Vec3.new(10.0, 0.0, 6.0),
+        0.15,
+        FIXED_DT,
+    )
+    assert(mode_retreat == "retreat")
+
+    // 2. Step live arena and verify bot pathing, particle bursts, and decal pool tracking.
+    for _ in 0..90 {
+        arena.step(FIXED_DT)
+    }
+    assert(arena.nav_paths_computed > 0)
+    assert(arena.particle_bursts_triggered > 0)
+    assert(arena.decals_spawned > 0)
+    assert(arena.decal_pool.len() > 0)
+
+    // Verify explosion particle burst emits live particles immediately.
+    let exp_sys = build_explosion_particle_system(42)
+    trigger_rocket_explosion_burst(mut exp_sys, vogelleiche_math.Vec3.new(12.0, 0.5, 12.0))
+    assert(exp_sys.alive_count() == 18)
+
+    // Verify decal pool lifetime fade and expiration.
+    let pool = vogelleiche_decal.DecalPool.new(8)
+    let _ = spawn_scorch_decal(mut pool, vogelleiche_math.Vec3.new(12.0, 0.0, 12.0), false)
+    assert(pool.len() == 1)
+    let expired = pool.tick(10.0)
+    assert(expired == 1 && pool.is_empty())
+
+    // 3. Verify AudioBusGraph + Freeverb + Biquad stereo mixing produces non-silent finite PCM.
+    let pcm = mix_arena_audio_bus_graph(arena.sfx_events.view_of(), 90.0, 22050, 0.5)
+    assert(pcm.len() == 22050)
+    let peak: f32 = 0.0
+    for i in 0..pcm.len() {
+        assert(std.f32.is_finite(pcm[i]))
+        let a = std.f32.abs(pcm[i])
+        if a > peak {
+            peak = a
+        }
+    }
+    assert(peak > 0.01)
+}

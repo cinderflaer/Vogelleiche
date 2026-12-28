@@ -452,6 +452,15 @@ pub struct BloodArena {
     pub parallel_waves_total: u64
     pub parallel_max_width: u64
     pub sfx_events: Vec<SfxEvent>
+    pub navmesh: vogelleiche_ai.NavMesh
+    pub enemy_bt: vogelleiche_ai.BehaviorTree
+    pub enemy_bb: vogelleiche_ai.Blackboard
+    pub explosion_particles: vogelleiche_particles.ParticleSystem
+    pub muzzle_particles: vogelleiche_particles.ParticleSystem
+    pub decal_pool: vogelleiche_decal.DecalPool
+    pub nav_paths_computed: u64
+    pub particle_bursts_triggered: u64
+    pub decals_spawned: u64
     priv enemy_tag_cid: vogelleiche_ecs.component.ComponentId
     priv observer_counter_cid: vogelleiche_ecs.component.ComponentId
     priv hook_counter_cid: vogelleiche_ecs.component.ComponentId
@@ -634,6 +643,9 @@ pub fn BloodArena.new() -> BloodArena {
     let init_state_ok = (try state_machine.apply_transition(mut state_app)).is_ok()
     assert(init_state_ok)
 
+    let map_grid = build_arena_map()
+    let navmesh = build_arena_navmesh(map_grid.view_of())
+
     BloodArena {
         tw: move tw
         positions: move positions
@@ -652,7 +664,7 @@ pub fn BloodArena.new() -> BloodArena {
         hud_tree: move hud_tree
         hud_colors: move hud_colors
         hud_hp_fill_idx
-        map_grid: build_arena_map()
+        map_grid: move map_grid
         player
         ctrl: PlayerController.new()
         wave_clear_timer: 0.0
@@ -661,6 +673,15 @@ pub fn BloodArena.new() -> BloodArena {
         parallel_waves_total: 0
         parallel_max_width: 0
         sfx_events: []
+        navmesh: move navmesh
+        enemy_bt: build_enemy_behavior_tree()
+        enemy_bb: vogelleiche_ai.Blackboard.new()
+        explosion_particles: build_explosion_particle_system(0xE491_0510_2026)
+        muzzle_particles: build_muzzle_flash_system(0xA022_1EF1_2026)
+        decal_pool: vogelleiche_decal.DecalPool.new(64)
+        nav_paths_computed: 0
+        particle_bursts_triggered: 0
+        decals_spawned: 0
         enemy_tag_cid
         observer_counter_cid
         hook_counter_cid
@@ -697,6 +718,25 @@ priv fn BloodArena.record_sfx(mut arena: BloodArena, kind: SfxKind, world_pos: v
             frame: arena.frame
             pan
         })
+    }
+    match kind {
+        .RocketBoom => {
+            trigger_rocket_explosion_burst(mut arena.explosion_particles, world_pos)
+            arena.particle_bursts_triggered += 1
+            let _ = spawn_scorch_decal(mut arena.decal_pool, world_pos, true)
+            arena.decals_spawned += 1
+        }
+        .EnemyGib => {
+            trigger_rocket_explosion_burst(mut arena.explosion_particles, world_pos)
+            arena.particle_bursts_triggered += 1
+            let _ = spawn_scorch_decal(mut arena.decal_pool, world_pos, true)
+            arena.decals_spawned += 1
+        }
+        .RailCrack => {
+            let _ = spawn_scorch_decal(mut arena.decal_pool, world_pos, false)
+            arena.decals_spawned += 1
+        }
+        _ => {}
     }
 }
 
@@ -926,6 +966,9 @@ pub fn BloodArena.step(mut arena: BloodArena, dt_secs: f32) {
         arena.step_combat_collisions(dt)
         arena.step_pickups(dt)
         arena.step_particles(dt)
+        arena.explosion_particles.step(dt, vogelleiche_transform.Transform.identity())
+        arena.muzzle_particles.step(dt, vogelleiche_transform.Transform.identity())
+        let _ = arena.decal_pool.tick(dt)
 
         if active_state == "Playing" {
             let live_enemies = vogelleiche_ecs.typed.query2(
@@ -1403,6 +1446,8 @@ priv fn BloodArena.step_player_pilot_and_physics(mut arena: BloodArena, dt: f32)
         let spd: f32 = if is_rocket { 26.0 } else { 42.0 }
         let dmg: i32 = if is_rocket { 24 } else { 15 }
         arena.spawn_projectile(muzzle, aim_dir, spd, true, is_rocket, dmg)
+        trigger_muzzle_flash_burst(mut arena.muzzle_particles, muzzle)
+        arena.particle_bursts_triggered += 1
         arena.score_res.modify(tick) { mut sc =>
             sc.shots_fired += 1
         }
@@ -1421,18 +1466,29 @@ priv fn BloodArena.step_enemy_ai(mut arena: BloodArena, dt: f32) {
         let ent = enemy_items[i].entity
         let epos = enemy_items[i].a.pos
         let ai = enemy_items[i].b
-        let dx = p_pos.x - epos.x
-        let dz = p_pos.z - epos.z
-        let dist = horiz_len(dx, dz)
-        let dir_x = if dist > 0.05 { dx / dist } else { 1.0 }
-        let dir_z = if dist > 0.05 { dz / dist } else { 0.0 }
+        let hp_ratio = match arena.healths.get(ent) {
+            .Some(h) => if h.max_hp > 0 { h.hp.to_f32() / h.max_hp.to_f32() } else { 1.0 }
+            .None => 1.0
+        }
+        let (nav_dir, ai_mode) = step_bot_tactics(
+            arena.navmesh,
+            mut arena.enemy_bt,
+            mut arena.enemy_bb,
+            epos,
+            p_pos,
+            hp_ratio,
+            dt,
+        )
+        arena.nav_paths_computed += 1
+        let dir_x = nav_dir.x
+        let dir_z = nav_dir.z
 
         let next_phase = ai.phase + dt
         let next_cd = ai.cooldown - dt
 
         match ai.kind {
             .Imp => {
-                let spd: f32 = 4.2
+                let spd: f32 = if ai_mode == "retreat" { 3.4 } else { 4.2 }
                 let _ = arena.velocities.insert(
                     ent,
                     Velocity3d { vel: vogelleiche_math.Vec3.new(dir_x * spd, 0.0, dir_z * spd) },
@@ -2217,81 +2273,11 @@ priv fn BloodArena.render_frame(mut arena: BloodArena) {
 
 // Stereo 44.1kHz Audio Synthesis & Mixing (vogelleiche_audio)
 
-/// Mixes all recorded combat & movement-tech `SfxEvent`s into a stereo 44.1kHz PCM buffer.
+/// Mixes all recorded combat & movement-tech `SfxEvent`s into a stereo 44.1kHz PCM buffer
+/// via `vogelleiche_audio.AudioBusGraph` (Biquad weapon EQ + Freeverb hall ambience).
 pub fn BloodArena.mix_stereo_sfx_pcm(arena: BloodArena) -> Vec<f32> {
-    let total_secs: f32 = 3.5
-    let total_frames: u64 = (AUDIO_SAMPLE_RATE.to_f32() * total_secs).to_u64()
-    let buf = Vec.filled<f32>(total_frames * 2, 0.0)
-    let noise_rng = Rng.new(0x5F8_B00AE4_2026)
-
     let max_frame = if arena.frame > 0 { arena.frame.to_f32() } else { 1.0 }
-    let listener = vogelleiche_audio.SpatialListener.new(2.0)
-    let listener_tf = vogelleiche_transform.GlobalTransform.identity()
-    let scale = vogelleiche_audio.SpatialScale.new(1.0)
-
-    for ei in 0..arena.sfx_events.len() {
-        let ev = arena.sfx_events[ei]
-        let norm_t = clamp_f32(ev.frame.to_f32() / max_frame, 0.0, 0.90)
-        let start_frame = (norm_t * total_frames.to_f32()).to_u64()
-
-        let emitter_x = (ev.pan - 0.5) * 4.0
-        let emitter_tf = vogelleiche_transform.GlobalTransform.from_xyz(emitter_x, 0.0, 1.5)
-        let gains = vogelleiche_audio.SpatialSettings.new(
-            listener,
-            listener_tf,
-            emitter_tf,
-            scale,
-        ).compute_gains()
-
-        let dur_frames: u64 = match ev.kind {
-            .RocketBoom => 6400
-            .RailCrack => 3200
-            .SlamShockwave => 5200
-            .BhopChime => 2800
-            .EnemyGib => 4800
-        }
-
-        for s in 0..dur_frames {
-            let f_idx = start_frame + s
-            if f_idx >= total_frames {
-                break
-            }
-            let frac = s.to_f32() / dur_frames.to_f32()
-            let t = s.to_f32() / AUDIO_SAMPLE_RATE.to_f32()
-            let sample: f32 = match ev.kind {
-                .RocketBoom => {
-                    let noise = noise_rng.next_f32() * 2.0 - 1.0
-                    let (sub, _c) = vogelleiche_math.sin_cos(vogelleiche_math.TAU * (92.0 - 52.0 * frac) * t)
-                    let env = (1.0 - frac) * (1.0 - frac)
-                    (noise * 0.48 + sub * 0.52) * env * 0.34
-                }
-                .RailCrack => {
-                    let freq = 1420.0 - 980.0 * frac
-                    let (sv, _cv) = vogelleiche_math.sin_cos(vogelleiche_math.TAU * freq * t)
-                    sv * (1.0 - frac) * 0.24
-                }
-                .SlamShockwave => {
-                    let freq = 140.0 - 95.0 * frac
-                    let (sv, _cv) = vogelleiche_math.sin_cos(vogelleiche_math.TAU * freq * t)
-                    sv * (1.0 - frac) * 0.36
-                }
-                .BhopChime => {
-                    let freq = if frac < 0.45 { 540.0 } else { 880.0 }
-                    let (sv, _cv) = vogelleiche_math.sin_cos(vogelleiche_math.TAU * freq * t)
-                    sv * (1.0 - frac * 0.7) * 0.22
-                }
-                .EnemyGib => {
-                    let noise = noise_rng.next_f32() * 2.0 - 1.0
-                    let (low, _c) = vogelleiche_math.sin_cos(vogelleiche_math.TAU * (180.0 - 110.0 * frac) * t)
-                    (noise * 0.60 + low * 0.40) * (1.0 - frac) * 0.28
-                }
-            }
-            let out_idx = f_idx * 2
-            buf[out_idx] = clamp_f32(buf[out_idx] + sample * gains.left, -0.95, 0.95)
-            buf[out_idx + 1] = clamp_f32(buf[out_idx + 1] + sample * gains.right, -0.95, 0.95)
-        }
-    }
-    buf
+    mix_arena_audio_bus_graph(arena.sfx_events.view_of(), max_frame, AUDIO_SAMPLE_RATE, 3.5)
 }
 
 // Save State Snapshot & VRP RemoteWorldBridge Sync
