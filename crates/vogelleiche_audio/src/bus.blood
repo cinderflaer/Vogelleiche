@@ -1,0 +1,324 @@
+namespace vogelleiche_audio
+
+/// Unique identifier for an audio bus in an `AudioBusGraph`.
+@derive(Copy, Eq, Hash, Ord)
+pub struct AudioBusId {
+    pub id: u64
+}
+
+/// Identifier of the root Master bus in every `AudioBusGraph`.
+pub const MASTER_BUS_ID: AudioBusId = AudioBusId { id: 0 }
+
+/// Errors returned when mutating or feeding an `AudioBusGraph`.
+@derive(Copy, Eq, Hash)
+pub enum BusGraphError {
+    BusNotFound(AudioBusId)
+    CycleDetected
+    CannotReparentMaster
+}
+
+/// A single mixing bus with gain, mute, parent routing, and an ordered DSP effect chain.
+pub struct AudioBus {
+    pub id: AudioBusId
+    pub name: str
+    pub gain: f32
+    pub muted: bool
+    pub parent: Option<AudioBusId>
+    pub filters: Vec<BiquadFilter>
+    pub reverb: Option<Freeverb>
+    priv input_buffer: Vec<f32>
+}
+
+/// Creates a new `AudioBus` with unity gain and no attached effects.
+pub fn AudioBus.new(id: AudioBusId, name: str, parent: Option<AudioBusId>) -> AudioBus {
+    AudioBus {
+        id
+        name: name.clone()
+        gain: 1.0
+        muted: false
+        parent
+        filters: []
+        reverb: .None
+        input_buffer: []
+    }
+}
+
+/// Hierarchical audio bus routing graph supporting arbitrary sub-buses (Music, SFX, Voice, etc.),
+/// cycle-safe parent reassignment, per-bus Biquad/Reverb chains, and topological mixing to Master.
+pub struct AudioBusGraph {
+    pub sample_rate: u32
+    priv buses: Vec<AudioBus>
+}
+
+/// Creates a new `AudioBusGraph` containing only the root `Master` bus (`MASTER_BUS_ID`).
+pub fn AudioBusGraph.new(sample_rate: u32) -> AudioBusGraph {
+    let sr = if sample_rate == 0 { 44100 } else { sample_rate }
+    let buses: Vec<AudioBus> = []
+    buses.push(AudioBus.new(MASTER_BUS_ID, "Master", .None))
+    AudioBusGraph {
+        sample_rate: sr
+        buses: move buses
+    }
+}
+
+/// Returns the number of buses in the graph (including Master).
+pub fn AudioBusGraph.bus_count(g: AudioBusGraph) -> u64 {
+    g.buses.len()
+}
+
+priv fn find_bus_index(g: AudioBusGraph, id: AudioBusId) -> Option<u64> {
+    if id.id < g.buses.len() && g.buses[id.id].id == id {
+        return .Some(id.id)
+    }
+    for i in 0..g.buses.len() {
+        if g.buses[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Adds a new sub-bus routed into `parent` and returns its `AudioBusId`.
+pub fn AudioBusGraph.add_bus(
+    mut g: AudioBusGraph,
+    name: str,
+    parent: AudioBusId,
+) -> AudioBusId fails { BusGraphError } {
+    if find_bus_index(g, parent).is_none() {
+        fail .BusNotFound(parent)
+    }
+    let id = AudioBusId { id: g.buses.len() }
+    g.buses.push(AudioBus.new(id, name, .Some(parent)))
+    id
+}
+
+/// Re-parents `bus` to route into `new_parent`, rejecting cycles and Master reparenting.
+pub fn AudioBusGraph.set_parent(
+    mut g: AudioBusGraph,
+    bus: AudioBusId,
+    new_parent: AudioBusId,
+) fails { BusGraphError } {
+    if bus == MASTER_BUS_ID {
+        fail .CannotReparentMaster
+    }
+    let .Some(bus_idx) = find_bus_index(g, bus) else {
+        fail .BusNotFound(bus)
+    }
+    if find_bus_index(g, new_parent).is_none() {
+        fail .BusNotFound(new_parent)
+    }
+    if bus == new_parent {
+        fail .CycleDetected
+    }
+
+    // Walk up from `new_parent` toward Master; if we reach `bus`, reparenting would create a cycle.
+    let cursor: Option<AudioBusId> = .Some(new_parent)
+    let steps: u64 = 0
+    let max_steps = g.buses.len() + 1
+    while steps < max_steps {
+        let .Some(cur_id) = cursor else {
+            break
+        }
+        if cur_id == bus {
+            fail .CycleDetected
+        }
+        let .Some(cur_idx) = find_bus_index(g, cur_id) else {
+            break
+        }
+        cursor = g.buses[cur_idx].parent
+        steps += 1
+    }
+
+    g.buses[bus_idx].parent = .Some(new_parent)
+}
+
+/// Sets linear gain on `bus` (clamped to `>= 0.0`).
+pub fn AudioBusGraph.set_gain(
+    mut g: AudioBusGraph,
+    bus: AudioBusId,
+    gain: f32,
+) fails { BusGraphError } {
+    let .Some(idx) = find_bus_index(g, bus) else {
+        fail .BusNotFound(bus)
+    }
+    let safe_gain = if std.f32.is_finite(gain) { std.f32.max(gain, 0.0) } else { 0.0 }
+    g.buses[idx].gain = safe_gain
+}
+
+/// Sets mute state on `bus`.
+pub fn AudioBusGraph.set_muted(
+    mut g: AudioBusGraph,
+    bus: AudioBusId,
+    muted: bool,
+) fails { BusGraphError } {
+    let .Some(idx) = find_bus_index(g, bus) else {
+        fail .BusNotFound(bus)
+    }
+    g.buses[idx].muted = muted
+}
+
+/// Appends a `BiquadFilter` to `bus`'s DSP chain.
+pub fn AudioBusGraph.add_filter(
+    mut g: AudioBusGraph,
+    bus: AudioBusId,
+    filter: BiquadFilter,
+) fails { BusGraphError } {
+    let .Some(idx) = find_bus_index(g, bus) else {
+        fail .BusNotFound(bus)
+    }
+    g.buses[idx].filters.push(filter)
+}
+
+/// Clears all biquad filters on `bus`.
+pub fn AudioBusGraph.clear_filters(
+    mut g: AudioBusGraph,
+    bus: AudioBusId,
+) fails { BusGraphError } {
+    let .Some(idx) = find_bus_index(g, bus) else {
+        fail .BusNotFound(bus)
+    }
+    g.buses[idx].filters = []
+}
+
+/// Attaches or replaces the `Freeverb` effect on `bus`.
+pub fn AudioBusGraph.set_reverb(
+    mut g: AudioBusGraph,
+    bus: AudioBusId,
+    config: ReverbConfig,
+) fails { BusGraphError } {
+    let .Some(idx) = find_bus_index(g, bus) else {
+        fail .BusNotFound(bus)
+    }
+    g.buses[idx].reverb = .Some(Freeverb.new(g.sample_rate, config))
+}
+
+/// Removes any reverb effect attached to `bus`.
+pub fn AudioBusGraph.clear_reverb(
+    mut g: AudioBusGraph,
+    bus: AudioBusId,
+) fails { BusGraphError } {
+    let .Some(idx) = find_bus_index(g, bus) else {
+        fail .BusNotFound(bus)
+    }
+    g.buses[idx].reverb = .None
+}
+
+/// Accumulates interleaved stereo samples `[L0, R0, ...]` into `bus`'s pending input buffer.
+pub fn AudioBusGraph.feed_bus(
+    mut g: AudioBusGraph,
+    bus: AudioBusId,
+    stereo_samples: [f32],
+) fails { BusGraphError } {
+    let .Some(idx) = find_bus_index(g, bus) else {
+        fail .BusNotFound(bus)
+    }
+    let needed = stereo_samples.len()
+    while g.buses[idx].input_buffer.len() < needed {
+        g.buses[idx].input_buffer.push(0.0)
+    }
+    for i in 0..needed {
+        g.buses[idx].input_buffer[i] = g.buses[idx].input_buffer[i] + stereo_samples[i]
+    }
+}
+
+priv fn compute_depth(g: AudioBusGraph, idx: u64) -> u64 {
+    let depth: u64 = 0
+    let cursor = g.buses[idx].parent
+    let max_steps = g.buses.len()
+    while depth < max_steps {
+        let .Some(pid) = cursor else {
+            break
+        }
+        let .Some(pidx) = find_bus_index(g, pid) else {
+            break
+        }
+        cursor = g.buses[pidx].parent
+        depth += 1
+    }
+    depth
+}
+
+/// Processes all buses in topological bottom-up order (deepest leaves first, Master last),
+/// applying each bus's biquad filter chain, reverb, gain, and mute state, and returns the
+/// final Master stereo output (`frame_count * 2` interleaved `f32` samples).
+pub fn AudioBusGraph.process(mut g: AudioBusGraph, frame_count: u64) -> Vec<f32> {
+    let total_samples = frame_count * 2
+    if frame_count == 0 {
+        for i in 0..g.buses.len() {
+            g.buses[i].input_buffer = []
+        }
+        return []
+    }
+
+    let n = g.buses.len()
+    // Build processing order sorted by descending depth (leaves before parents, Master last).
+    let depths: Vec<u64> = Vec.with_capacity(n)
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        depths.push(compute_depth(g, i))
+        order.push(i)
+    }
+    // Insertion sort by descending depth (stable, tiny N).
+    for i in 1..n {
+        let key_idx = order[i]
+        let key_depth = depths[key_idx]
+        let j = i
+        while j > 0 && depths[order[j - 1]] < key_depth {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key_idx
+    }
+
+    let master_out = Vec.filled<f32>(total_samples, 0.0)
+
+    for step in 0..n {
+        let idx = order[step]
+        let work = Vec.filled<f32>(total_samples, 0.0)
+        let copy_len = if g.buses[idx].input_buffer.len() < total_samples {
+            g.buses[idx].input_buffer.len()
+        } else {
+            total_samples
+        }
+        for s in 0..copy_len {
+            work[s] = g.buses[idx].input_buffer[s]
+        }
+        // Clear pending buffer for the next block.
+        g.buses[idx].input_buffer = []
+
+        // Run Biquad chain in order.
+        let filter_count = g.buses[idx].filters.len()
+        for f_idx in 0..filter_count {
+            g.buses[idx].filters[f_idx].process_block(mut work)
+        }
+
+        // Run optional Reverb.
+        let taken_reverb = std.mem.replace(mut g.buses[idx].reverb, .None)
+        if taken_reverb is .Some(rev) {
+            rev.process_block(mut work)
+            g.buses[idx].reverb = .Some(move rev)
+        }
+
+        // Apply bus gain and mute.
+        let effective_gain = if g.buses[idx].muted { 0.0 } else { g.buses[idx].gain }
+        for s in 0..total_samples {
+            work[s] = work[s] * effective_gain
+        }
+
+        // Route into parent bus or capture as Master output.
+        if g.buses[idx].parent is .Some(pid) {
+            if find_bus_index(g, pid) is .Some(pidx) {
+                while g.buses[pidx].input_buffer.len() < total_samples {
+                    g.buses[pidx].input_buffer.push(0.0)
+                }
+                for s in 0..total_samples {
+                    g.buses[pidx].input_buffer[s] = g.buses[pidx].input_buffer[s] + work[s]
+                }
+            }
+        } else if g.buses[idx].id == MASTER_BUS_ID {
+            master_out = move work
+        }
+    }
+
+    master_out
+}

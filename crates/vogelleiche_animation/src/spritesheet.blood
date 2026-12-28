@@ -1,0 +1,275 @@
+namespace vogelleiche_animation
+
+/// Normalized `[0.0, 1.0]` texture UV rectangle for a single sprite sheet cell.
+@derive(Copy, Eq)
+pub struct UvRect {
+    pub u_min: f32
+    pub v_min: f32
+    pub u_max: f32
+    pub v_max: f32
+}
+
+/// Grid layout and inclusive frame range `[start_frame, end_frame]` for a 2D sprite sheet.
+@derive(Copy, Eq)
+pub struct SpriteSheetFrames {
+    pub cols: u32
+    pub rows: u32
+    pub start_frame: u32
+    pub end_frame: u32
+}
+
+/// Creates a `SpriteSheetFrames` descriptor covering `[start_frame, end_frame]` on a `cols x rows` grid.
+pub fn SpriteSheetFrames.new(
+    cols: u32,
+    rows: u32,
+    start_frame: u32,
+    end_frame: u32,
+) -> SpriteSheetFrames {
+    let safe_cols = if cols == 0 { 1 } else { cols }
+    let safe_rows = if rows == 0 { 1 } else { rows }
+    let total = safe_cols * safe_rows
+    let s = if start_frame >= total { total - 1 } else { start_frame }
+    let e = if end_frame >= total { total - 1 } else { end_frame }
+    let lo = if s <= e { s } else { e }
+    let hi = if s <= e { e } else { s }
+    SpriteSheetFrames {
+        cols: safe_cols
+        rows: safe_rows
+        start_frame: lo
+        end_frame: hi
+    }
+}
+
+/// Returns the number of frames in the active range `[start_frame, end_frame]`.
+pub fn SpriteSheetFrames.frame_count(f: SpriteSheetFrames) -> u32 {
+    if f.end_frame < f.start_frame {
+        1
+    } else {
+        (f.end_frame - f.start_frame) + 1
+    }
+}
+
+/// Computes the normalized UV rectangle for `frame_index` (clamped to `[start_frame, end_frame]`).
+pub fn SpriteSheetFrames.uv_rect(f: SpriteSheetFrames, frame_index: u32) -> UvRect {
+    let safe_cols = if f.cols == 0 { 1 } else { f.cols }
+    let safe_rows = if f.rows == 0 { 1 } else { f.rows }
+    let clamped = if frame_index < f.start_frame {
+        f.start_frame
+    } else if frame_index > f.end_frame {
+        f.end_frame
+    } else {
+        frame_index
+    }
+    let col = clamped % safe_cols
+    let row = clamped / safe_cols
+    let du = 1.0 / safe_cols.to_f32()
+    let dv = 1.0 / safe_rows.to_f32()
+    UvRect {
+        u_min: col.to_f32() * du
+        v_min: row.to_f32() * dv
+        u_max: (col + 1).to_f32() * du
+        v_max: (row + 1).to_f32() * dv
+    }
+}
+
+/// Playback looping behavior for `SpriteSheetAnimation`.
+@derive(Copy, Eq, Hash)
+pub enum SpriteSheetMode {
+    Once
+    Loop
+    PingPong
+}
+
+priv struct FrameSignalEntry {
+    frame: u32
+    id: u64
+    name: str
+}
+
+/// Stateful 2D sprite sheet animator supporting `Once`, `Loop`, and `PingPong` modes,
+/// FPS timing, play/pause/rewind controls, and per-frame signal emission.
+pub struct SpriteSheetAnimation {
+    pub frames: SpriteSheetFrames
+    pub mode: SpriteSheetMode
+    pub fps: f32
+    priv playing: bool
+    priv finished: bool
+    priv current_frame: u32
+    priv direction: i32
+    priv accumulator: f32
+    priv frame_signals: Vec<FrameSignalEntry>
+}
+
+/// Creates a new `SpriteSheetAnimation` positioned at `frames.start_frame` and playing.
+pub fn SpriteSheetAnimation.new(
+    frames: SpriteSheetFrames,
+    mode: SpriteSheetMode,
+    fps: f32,
+) -> SpriteSheetAnimation {
+    let safe_fps = if std.f32.is_finite(fps) && fps > 0.0 { fps } else { 1.0 }
+    SpriteSheetAnimation {
+        frames
+        mode
+        fps: safe_fps
+        playing: true
+        finished: false
+        current_frame: frames.start_frame
+        direction: 1
+        accumulator: 0.0
+        frame_signals: []
+    }
+}
+
+/// Registers a named signal to emit whenever playback enters `frame`.
+pub fn SpriteSheetAnimation.add_frame_signal(
+    mut anim: SpriteSheetAnimation,
+    frame: u32,
+    signal_id: u64,
+    name: str,
+) {
+    anim.frame_signals.push(FrameSignalEntry {
+        frame
+        id: signal_id
+        name: name.clone()
+    })
+}
+
+/// Starts or resumes playback.
+pub fn SpriteSheetAnimation.play(mut anim: SpriteSheetAnimation) {
+    anim.playing = true
+    if anim.finished {
+        anim.finished = false
+    }
+}
+
+/// Pauses playback without changing the current frame.
+pub fn SpriteSheetAnimation.pause(mut anim: SpriteSheetAnimation) {
+    anim.playing = false
+}
+
+/// Resets playback to `frames.start_frame`, forward direction, and zero accumulator.
+pub fn SpriteSheetAnimation.rewind(mut anim: SpriteSheetAnimation) {
+    anim.current_frame = anim.frames.start_frame
+    anim.direction = 1
+    anim.accumulator = 0.0
+    anim.finished = false
+}
+
+/// Returns the active frame index.
+pub fn SpriteSheetAnimation.current_frame(anim: SpriteSheetAnimation) -> u32 {
+    anim.current_frame
+}
+
+/// Returns the normalized UV rectangle for the current frame.
+pub fn SpriteSheetAnimation.current_uv(anim: SpriteSheetAnimation) -> UvRect {
+    anim.frames.uv_rect(anim.current_frame)
+}
+
+/// Returns `true` if the animation is currently playing.
+pub fn SpriteSheetAnimation.is_playing(anim: SpriteSheetAnimation) -> bool {
+    anim.playing
+}
+
+/// Returns `true` if a `Once` animation has reached its final frame.
+pub fn SpriteSheetAnimation.is_finished(anim: SpriteSheetAnimation) -> bool {
+    anim.finished
+}
+
+priv fn emit_frame_signals(
+    anim: SpriteSheetAnimation,
+    frame: u32,
+    mut out: Vec<SignalEvent>,
+) {
+    let frame_time = (frame - anim.frames.start_frame).to_f32() / anim.fps
+    for i in 0..anim.frame_signals.len() {
+        if anim.frame_signals[i].frame == frame {
+            out.push(SignalEvent {
+                signal_id: anim.frame_signals[i].id
+                name: anim.frame_signals[i].name.clone()
+                clip_time: frame_time
+            })
+        }
+    }
+}
+
+/// Advances the sprite sheet animation by `dt` seconds and returns any per-frame `SignalEvent`s triggered.
+pub fn SpriteSheetAnimation.update(mut anim: SpriteSheetAnimation, dt: f32) -> Vec<SignalEvent> {
+    let events: Vec<SignalEvent> = []
+    if !anim.playing || anim.finished || !std.f32.is_finite(dt) || dt <= 0.0 || anim.fps <= 0.0 {
+        return events
+    }
+
+    let frame_dur = 1.0 / anim.fps
+    anim.accumulator = anim.accumulator + dt
+
+    let start = anim.frames.start_frame
+    let end = anim.frames.end_frame
+
+    while anim.accumulator >= frame_dur {
+        anim.accumulator = anim.accumulator - frame_dur
+        if start == end {
+            match anim.mode {
+                .Once => {
+                    anim.finished = true
+                    anim.playing = false
+                    break
+                }
+                _ => {
+                    emit_frame_signals(anim, start, mut events)
+                    continue
+                }
+            }
+        }
+
+        let prev = anim.current_frame
+        match anim.mode {
+            .Once => {
+                if anim.current_frame < end {
+                    anim.current_frame += 1
+                    emit_frame_signals(anim, anim.current_frame, mut events)
+                    if anim.current_frame == end {
+                        anim.finished = true
+                        anim.playing = false
+                        break
+                    }
+                } else {
+                    anim.finished = true
+                    anim.playing = false
+                    break
+                }
+            }
+            .Loop => {
+                if anim.current_frame < end {
+                    anim.current_frame += 1
+                } else {
+                    anim.current_frame = start
+                }
+                if anim.current_frame != prev {
+                    emit_frame_signals(anim, anim.current_frame, mut events)
+                }
+            }
+            .PingPong => {
+                if anim.direction > 0 {
+                    if anim.current_frame < end {
+                        anim.current_frame += 1
+                    } else {
+                        anim.direction = -1
+                        anim.current_frame -= 1
+                    }
+                } else {
+                    if anim.current_frame > start {
+                        anim.current_frame -= 1
+                    } else {
+                        anim.direction = 1
+                        anim.current_frame += 1
+                    }
+                }
+                if anim.current_frame != prev {
+                    emit_frame_signals(anim, anim.current_frame, mut events)
+                }
+            }
+        }
+    }
+
+    events
+}

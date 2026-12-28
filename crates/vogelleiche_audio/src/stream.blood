@@ -1,0 +1,796 @@
+namespace vogelleiche_audio
+
+/// Standard WAV format tag for IMA/DVI ADPCM (4:1 compressed audio).
+pub const WAV_FORMAT_IMA_ADPCM: u16 = 0x0011
+
+/// Errors returned by compressed audio streaming decoders and OGG container parsing.
+@derive(Copy, Eq, Hash)
+pub enum StreamError {
+    InvalidHeader
+    UnsupportedFormat(u16)
+    UnsupportedChannels(u16)
+    TruncatedData
+    InvalidBlockAlign
+    InvalidOggCapture
+    OggCrcMismatch
+    SeekOutOfRange
+}
+
+priv const IMA_INDEX_TABLE: [i32; 16] = [
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8,
+]
+
+priv const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+    19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+    5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]
+
+/// Per-channel predictor state for IMA-ADPCM encoding and decoding.
+@derive(Copy, Eq)
+pub struct ImaAdpcmState {
+    pub predictor: i32
+    pub step_index: i32
+}
+
+/// Creates a new `ImaAdpcmState` with clamped step index.
+pub fn ImaAdpcmState.new(predictor: i32, step_index: i32) -> ImaAdpcmState {
+    ImaAdpcmState {
+        predictor: clamp_i32(predictor, -32768, 32767)
+        step_index: clamp_i32(step_index, 0, 88)
+    }
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Decodes one 4-bit IMA-ADPCM nibble and returns the reconstructed 16-bit PCM sample.
+pub fn ImaAdpcmState.decode_nibble(mut st: ImaAdpcmState, nibble: u8) -> i16 {
+    let code = (nibble & 0x0f).to_i32()
+    let step = IMA_STEP_TABLE[st.step_index.to_u64()]
+    let diff = step >> 3
+    if (code & 4) != 0 { diff += step }
+    if (code & 2) != 0 { diff += step >> 1 }
+    if (code & 1) != 0 { diff += step >> 2 }
+
+    if (code & 8) != 0 {
+        st.predictor = clamp_i32(st.predictor - diff, -32768, 32767)
+    } else {
+        st.predictor = clamp_i32(st.predictor + diff, -32768, 32767)
+    }
+    st.step_index = clamp_i32(st.step_index + IMA_INDEX_TABLE[code.to_u64()], 0, 88)
+    st.predictor.to_i16()
+}
+
+/// Encodes one 16-bit PCM sample into a 4-bit IMA-ADPCM nibble and updates predictor state.
+pub fn ImaAdpcmState.encode_sample(mut st: ImaAdpcmState, sample: i16) -> u8 {
+    let diff = sample.to_i32() - st.predictor
+    let sign: i32 = if diff < 0 { 8 } else { 0 }
+    let mag = if diff < 0 { -diff } else { diff }
+    let step = IMA_STEP_TABLE[st.step_index.to_u64()]
+
+    let delta: i32 = 0
+    let vpdiff = step >> 3
+    if mag >= step {
+        delta |= 4
+        mag -= step
+        vpdiff += step
+    }
+    let step2 = step >> 1
+    if mag >= step2 {
+        delta |= 2
+        mag -= step2
+        vpdiff += step2
+    }
+    let step4 = step >> 2
+    if mag >= step4 {
+        delta |= 1
+        vpdiff += step4
+    }
+
+    let code = delta | sign
+    if sign != 0 {
+        st.predictor = clamp_i32(st.predictor - vpdiff, -32768, 32767)
+    } else {
+        st.predictor = clamp_i32(st.predictor + vpdiff, -32768, 32767)
+    }
+    st.step_index = clamp_i32(st.step_index + IMA_INDEX_TABLE[code.to_u64()], 0, 88)
+    code.to_u8()
+}
+
+priv fn f32_to_i16(s: f32) -> i16 {
+    let clamped = std.f32.clamp(if std.f32.is_finite(s) { s } else { 0.0 }, -1.0, 1.0)
+    let scaled = if clamped >= 0.0 { clamped * 32767.0 } else { clamped * 32768.0 }
+    std.f32.round(scaled).to_i16()
+}
+
+/// Encodes interleaved normalized `f32` PCM samples into a RIFF/WAVE IMA-ADPCM (`0x0011`) buffer.
+///
+/// `block_align` must be a multiple of `4 * channels` and at least `8 * channels` (e.g. `256` mono, `512` stereo).
+pub fn encode_ima_adpcm_wav(
+    samples: [f32],
+    sample_rate: u32,
+    channels: u16,
+    block_align: u16,
+) -> Vec<u8> fails { StreamError } {
+    if channels != 1 && channels != 2 {
+        fail .UnsupportedChannels(channels)
+    }
+    if sample_rate == 0 {
+        fail .InvalidHeader
+    }
+    let ch = channels.to_u64()
+    let ba = block_align.to_u64()
+    if ba < ch * 8 || (ba % (ch * 4)) != 0 {
+        fail .InvalidBlockAlign
+    }
+
+    // Each block holds 1 header sample per channel + 2 samples per remaining byte per channel.
+    let data_bytes_per_block = ba - ch * 4
+    let nibbles_per_ch = (data_bytes_per_block / ch) * 2
+    let samples_per_block = 1 + nibbles_per_ch
+    let total_frames = samples.len() / ch
+    let num_blocks = if total_frames == 0 {
+        0
+    } else {
+        (total_frames + samples_per_block - 1) / samples_per_block
+    }
+
+    let data_size = num_blocks * ba
+    let byte_rate = ((sample_rate.to_u64() * ba) / samples_per_block).to_u32()
+    // fmt chunk is 20 bytes (16 base + 2 cbSize + 2 samples_per_block), riff = 4 + 28 + 8 + data_size
+    let riff_size = (40 + data_size).to_u32()
+
+    let out = std.bytes.Bytes.with_capacity(48 + data_size)
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size)
+    out.push_str("WAVE")
+
+    out.push_str("fmt ")
+    out.push_u32_le(20)
+    out.push_u16_le(WAV_FORMAT_IMA_ADPCM)
+    out.push_u16_le(channels)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(block_align)
+    out.push_u16_le(4)
+    out.push_u16_le(2)
+    out.push_u16_le(samples_per_block.to_u16())
+
+    out.push_str("data")
+    out.push_u32_le(data_size.to_u32())
+
+    let step_idx_l: i32 = 0
+    let step_idx_r: i32 = 0
+
+    for blk in 0..num_blocks {
+        let base_frame = blk * samples_per_block
+        if ch == 1 {
+            let s0 = if base_frame < total_frames { f32_to_i16(samples[base_frame]) } else { 0 }
+            let st = ImaAdpcmState.new(s0.to_i32(), step_idx_l)
+            out.push_u16_le(s0.to_u16())
+            out.push_byte(st.step_index.to_u8())
+            out.push_byte(0)
+
+            let frame_off: u64 = 1
+            while frame_off < samples_per_block {
+                let f0 = base_frame + frame_off
+                let f1 = base_frame + frame_off + 1
+                let v0 = if f0 < total_frames { f32_to_i16(samples[f0]) } else { 0 }
+                let v1 = if f1 < total_frames { f32_to_i16(samples[f1]) } else { 0 }
+                let n0 = st.encode_sample(v0)
+                let n1 = st.encode_sample(v1)
+                out.push_byte((n0 & 0x0f) | ((n1 & 0x0f) << 4))
+                frame_off += 2
+            }
+            step_idx_l = st.step_index
+        } else {
+            let l0 = if base_frame < total_frames { f32_to_i16(samples[base_frame * 2]) } else { 0 }
+            let r0 = if base_frame < total_frames { f32_to_i16(samples[base_frame * 2 + 1]) } else { 0 }
+            let st_l = ImaAdpcmState.new(l0.to_i32(), step_idx_l)
+            let st_r = ImaAdpcmState.new(r0.to_i32(), step_idx_r)
+
+            out.push_u16_le(l0.to_u16())
+            out.push_byte(st_l.step_index.to_u8())
+            out.push_byte(0)
+            out.push_u16_le(r0.to_u16())
+            out.push_byte(st_r.step_index.to_u8())
+            out.push_byte(0)
+
+            // Standard WAV IMA-ADPCM stereo interleaves 4 bytes (8 samples) of L then 4 bytes of R.
+            let frame_off: u64 = 1
+            while frame_off < samples_per_block {
+                for b in 0..4 {
+                    let f0 = base_frame + frame_off + b * 2
+                    let f1 = f0 + 1
+                    let v0 = if f0 < total_frames { f32_to_i16(samples[f0 * 2]) } else { 0 }
+                    let v1 = if f1 < total_frames { f32_to_i16(samples[f1 * 2]) } else { 0 }
+                    let n0 = st_l.encode_sample(v0)
+                    let n1 = st_l.encode_sample(v1)
+                    out.push_byte((n0 & 0x0f) | ((n1 & 0x0f) << 4))
+                }
+                for b in 0..4 {
+                    let f0 = base_frame + frame_off + b * 2
+                    let f1 = f0 + 1
+                    let v0 = if f0 < total_frames { f32_to_i16(samples[f0 * 2 + 1]) } else { 0 }
+                    let v1 = if f1 < total_frames { f32_to_i16(samples[f1 * 2 + 1]) } else { 0 }
+                    let n0 = st_r.encode_sample(v0)
+                    let n1 = st_r.encode_sample(v1)
+                    out.push_byte((n0 & 0x0f) | ((n1 & 0x0f) << 4))
+                }
+                frame_off += 8
+            }
+            step_idx_l = st_l.step_index
+            step_idx_r = st_r.step_index
+        }
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_ima_block(
+    bytes: [u8],
+    offset: u64,
+    block_align: u64,
+    channels: u16,
+    mut out: Vec<f32>,
+) fails { StreamError } {
+    let ch = channels.to_u64()
+    if offset + block_align > bytes.len() {
+        fail .TruncatedData
+    }
+    if ch == 1 {
+        let pred = std.bytes.load_i16_le(bytes, offset).to_i32()
+        let idx = bytes[offset + 2].to_i32()
+        let st = ImaAdpcmState.new(pred, idx)
+        out.push(st.predictor.to_f32() / 32768.0)
+        for p in 4..block_align {
+            let byte = bytes[offset + p]
+            let s0 = st.decode_nibble(byte & 0x0f)
+            let s1 = st.decode_nibble((byte >> 4) & 0x0f)
+            out.push(s0.to_f32() / 32768.0)
+            out.push(s1.to_f32() / 32768.0)
+        }
+    } else {
+        let pred_l = std.bytes.load_i16_le(bytes, offset).to_i32()
+        let idx_l = bytes[offset + 2].to_i32()
+        let pred_r = std.bytes.load_i16_le(bytes, offset + 4).to_i32()
+        let idx_r = bytes[offset + 6].to_i32()
+        let st_l = ImaAdpcmState.new(pred_l, idx_l)
+        let st_r = ImaAdpcmState.new(pred_r, idx_r)
+        out.push(st_l.predictor.to_f32() / 32768.0)
+        out.push(st_r.predictor.to_f32() / 32768.0)
+
+        let p: u64 = 8
+        while p + 8 <= block_align {
+            let chunk_l: [f32; 8] = [0.0; 8]
+            let chunk_r: [f32; 8] = [0.0; 8]
+            for b in 0..4 {
+                let bl = bytes[offset + p + b]
+                chunk_l[b * 2] = st_l.decode_nibble(bl & 0x0f).to_f32() / 32768.0
+                chunk_l[b * 2 + 1] = st_l.decode_nibble((bl >> 4) & 0x0f).to_f32() / 32768.0
+            }
+            for b in 0..4 {
+                let br = bytes[offset + p + 4 + b]
+                chunk_r[b * 2] = st_r.decode_nibble(br & 0x0f).to_f32() / 32768.0
+                chunk_r[b * 2 + 1] = st_r.decode_nibble((br >> 4) & 0x0f).to_f32() / 32768.0
+            }
+            for k in 0..8 {
+                out.push(chunk_l[k])
+                out.push(chunk_r[k])
+            }
+            p += 8
+        }
+    }
+}
+
+/// Decodes a complete RIFF/WAVE IMA-ADPCM (`0x0011`) buffer into normalized interleaved `f32` PCM.
+pub fn decode_ima_adpcm_wav(bytes: [u8]) -> DecodedAudio fails { StreamError } {
+    let copy = Vec.with_capacity<u8>(bytes.len())
+    for i in 0..bytes.len() {
+        copy.push(bytes[i])
+    }
+    let decoder = AudioStreamDecoder.from_wav_bytes(move copy)?
+    let total = decoder.total_frames()
+    let samples = decoder.decode_next_frame(total)
+    DecodedAudio {
+        samples: move samples
+        sample_rate: decoder.sample_rate
+        channels: decoder.channels
+    }
+}
+
+// --- OGG Page Container Parser & Framer (RFC 3533) ---
+
+/// OGG page header flag: packet continues from previous page.
+pub const OGG_FLAG_CONTINUED: u8 = 0x01
+/// OGG page header flag: beginning of logical bitstream (BOS).
+pub const OGG_FLAG_BOS: u8 = 0x02
+/// OGG page header flag: end of logical bitstream (EOS).
+pub const OGG_FLAG_EOS: u8 = 0x04
+
+/// Computes the standard RFC 3533 OGG CRC-32 (polynomial `0x04C11DB7`, MSB-first, init `0`).
+@overflow(wrap)
+pub fn ogg_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0
+    for i in 0..data.len() {
+        crc = crc ^ (data[i].to_u32() << 24)
+        for _ in 0..8 {
+            if (crc & 0x80000000) != 0 {
+                crc = (crc << 1) ^ 0x04c11db7
+            } else {
+                crc = crc << 1
+            }
+        }
+    }
+    crc
+}
+
+/// A parsed or serializable RFC 3533 OGG container page (`OggS`).
+@derive(Eq)
+pub struct OggPage {
+    pub version: u8
+    pub header_type: u8
+    pub granule_position: u64
+    pub serial_number: u32
+    pub page_sequence: u32
+    pub checksum: u32
+    pub segment_table: Vec<u8>
+    pub payload: Vec<u8>
+}
+
+/// Builds an `OggPage` from one or more logical packets, computing the lacing segment table automatically.
+pub fn OggPage.from_packets(
+    header_type: u8,
+    granule_position: u64,
+    serial_number: u32,
+    page_sequence: u32,
+    packets: [Vec<u8>],
+) -> OggPage {
+    let segs: Vec<u8> = []
+    let payload: Vec<u8> = []
+    for p in 0..packets.len() {
+        let len = packets[p].len()
+        for b in 0..len {
+            payload.push(packets[p][b])
+        }
+        let rem = len
+        while rem >= 255 {
+            segs.push(255)
+            rem -= 255
+        }
+        segs.push(rem.to_u8())
+    }
+    OggPage {
+        version: 0
+        header_type
+        granule_position
+        serial_number
+        page_sequence
+        checksum: 0
+        segment_table: move segs
+        payload: move payload
+    }
+}
+
+/// Serializes `page` into raw OGG bytes with a freshly computed RFC 3533 CRC-32 checksum.
+pub fn OggPage.encode(page: OggPage) -> Vec<u8> {
+    let total = 27 + page.segment_table.len() + page.payload.len()
+    let buf = std.bytes.Bytes.with_capacity(total)
+    buf.push_str("OggS")
+    buf.push_byte(page.version)
+    buf.push_byte(page.header_type)
+    buf.push_u64_le(page.granule_position)
+    buf.push_u32_le(page.serial_number)
+    buf.push_u32_le(page.page_sequence)
+    // Checksum placeholder at bytes [22..26]
+    buf.push_u32_le(0)
+    buf.push_byte(page.segment_table.len().to_u8())
+    for i in 0..page.segment_table.len() {
+        buf.push_byte(page.segment_table[i])
+    }
+    for i in 0..page.payload.len() {
+        buf.push_byte(page.payload[i])
+    }
+
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    let crc = ogg_crc32(raw)
+    raw[22] = (crc & 0xff).to_u8()
+    raw[23] = ((crc >> 8) & 0xff).to_u8()
+    raw[24] = ((crc >> 16) & 0xff).to_u8()
+    raw[25] = ((crc >> 24) & 0xff).to_u8()
+    raw
+}
+
+/// Parses one `OggPage` starting at `offset`, verifying `OggS` capture and CRC-32 checksum.
+/// Returns `(page, next_offset)`.
+pub fn OggPage.parse(bytes: [u8], offset: u64) -> (OggPage, u64) fails { StreamError } {
+    if offset + 27 > bytes.len() {
+        fail .TruncatedData
+    }
+    if bytes[offset] != 'O'
+        || bytes[offset + 1] != 'g'
+        || bytes[offset + 2] != 'g'
+        || bytes[offset + 3] != 'S'
+    {
+        fail .InvalidOggCapture
+    }
+    let version = bytes[offset + 4]
+    let header_type = bytes[offset + 5]
+    let granule_position = std.bytes.load_u64_le(bytes, offset + 6)
+    let serial_number = std.bytes.load_u32_le(bytes, offset + 14)
+    let page_sequence = std.bytes.load_u32_le(bytes, offset + 18)
+    let expected_crc = std.bytes.load_u32_le(bytes, offset + 22)
+    let seg_count = bytes[offset + 26].to_u64()
+
+    let seg_start = offset + 27
+    let payload_start = seg_start + seg_count
+    if payload_start > bytes.len() {
+        fail .TruncatedData
+    }
+
+    let payload_len: u64 = 0
+    let segment_table = Vec.with_capacity<u8>(seg_count)
+    for i in 0..seg_count {
+        let seg = bytes[seg_start + i]
+        segment_table.push(seg)
+        payload_len += seg.to_u64()
+    }
+
+    let page_end = payload_start + payload_len
+    if page_end > bytes.len() {
+        fail .TruncatedData
+    }
+
+    // Verify CRC-32 with checksum field zeroed.
+    let page_len = page_end - offset
+    let check_buf = Vec.with_capacity<u8>(page_len)
+    for i in 0..page_len {
+        if i >= 22 && i < 26 {
+            check_buf.push(0)
+        } else {
+            check_buf.push(bytes[offset + i])
+        }
+    }
+    let actual_crc = ogg_crc32(check_buf)
+    if actual_crc != expected_crc {
+        fail .OggCrcMismatch
+    }
+
+    let payload = Vec.with_capacity<u8>(payload_len)
+    for i in 0..payload_len {
+        payload.push(bytes[payload_start + i])
+    }
+
+    let page = OggPage {
+        version
+        header_type
+        granule_position
+        serial_number
+        page_sequence
+        checksum: expected_crc
+        segment_table: move segment_table
+        payload: move payload
+    }
+    (move page, page_end)
+}
+
+/// Stateful OGG page demuxer that reassembles logical packets across lacing segments and pages.
+pub struct OggDemuxer {
+    priv pending_packet: Vec<u8>
+    priv has_pending: bool
+}
+
+/// Creates a new empty `OggDemuxer`.
+pub fn OggDemuxer.new() -> OggDemuxer {
+    OggDemuxer {
+        pending_packet: []
+        has_pending: false
+    }
+}
+
+/// Feeds a parsed `OggPage` and returns all logical packets completed on this page.
+pub fn OggDemuxer.push_page(mut d: OggDemuxer, page: OggPage) -> Vec<Vec<u8>> {
+    let completed: Vec<Vec<u8>> = []
+    if (page.header_type & OGG_FLAG_CONTINUED) == 0 {
+        d.pending_packet = []
+        d.has_pending = false
+    }
+
+    let cursor: u64 = 0
+    for i in 0..page.segment_table.len() {
+        let seg_len = page.segment_table[i].to_u64()
+        for b in 0..seg_len {
+            if cursor + b < page.payload.len() {
+                d.pending_packet.push(page.payload[cursor + b])
+            }
+        }
+        cursor += seg_len
+        d.has_pending = true
+        if seg_len < 255 {
+            let pkt = move d.pending_packet
+            d.pending_packet = []
+            d.has_pending = false
+            completed.push(move pkt)
+        }
+    }
+
+    completed
+}
+
+// --- Chunked AudioStreamDecoder ---
+
+/// Underlying audio encoding handled by `AudioStreamDecoder`.
+@derive(Copy, Eq, Hash)
+pub enum StreamFormat {
+    WavPcm8
+    WavPcm16
+    WavImaAdpcm
+}
+
+/// Chunked, seekable Pure-Blood audio stream decoder supporting RIFF/WAVE PCM (8/16-bit)
+/// and RIFF/WAVE IMA-ADPCM (`0x0011`, 4:1 compression).
+pub struct AudioStreamDecoder {
+    pub format: StreamFormat
+    pub sample_rate: u32
+    pub channels: u16
+    priv bytes: Vec<u8>
+    priv data_start: u64
+    priv data_size: u64
+    priv block_align: u64
+    priv samples_per_block: u64
+    priv total_frame_count: u64
+    priv cursor_frame: u64
+    priv cached_block_idx: Option<u64>
+    priv cached_block_samples: Vec<f32>
+}
+
+priv fn stream_tag_eq(bytes: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    at + 4 <= bytes.len()
+        && bytes[at] == a
+        && bytes[at + 1] == b
+        && bytes[at + 2] == c
+        && bytes[at + 3] == d
+}
+
+/// Creates a chunked `AudioStreamDecoder` from a RIFF/WAVE PCM or IMA-ADPCM buffer.
+pub fn AudioStreamDecoder.from_wav_bytes(move bytes: Vec<u8>) -> AudioStreamDecoder fails { StreamError } {
+    let n = bytes.len()
+    if n < 12 || !stream_tag_eq(bytes, 0, 'R', 'I', 'F', 'F') || !stream_tag_eq(bytes, 8, 'W', 'A', 'V', 'E') {
+        fail .InvalidHeader
+    }
+
+    let has_fmt = false
+    let has_data = false
+    let audio_format: u16 = 0
+    let channels: u16 = 0
+    let sample_rate: u32 = 0
+    let block_align: u16 = 0
+    let bits_per_sample: u16 = 0
+    let samples_per_block: u16 = 0
+    let data_start: u64 = 0
+    let data_size: u64 = 0
+
+    let pos: u64 = 12
+    while pos + 8 <= n {
+        let chunk_size = std.bytes.load_u32_le(bytes, pos + 4).to_u64()
+        let body = pos + 8
+        if body + chunk_size > n {
+            fail .TruncatedData
+        }
+        if stream_tag_eq(bytes, pos, 'f', 'm', 't', ' ') {
+            if chunk_size < 16 {
+                fail .TruncatedData
+            }
+            audio_format = std.bytes.load_u16_le(bytes, body)
+            channels = std.bytes.load_u16_le(bytes, body + 2)
+            sample_rate = std.bytes.load_u32_le(bytes, body + 4)
+            block_align = std.bytes.load_u16_le(bytes, body + 12)
+            bits_per_sample = std.bytes.load_u16_le(bytes, body + 14)
+            if chunk_size >= 20 {
+                samples_per_block = std.bytes.load_u16_le(bytes, body + 18)
+            }
+            has_fmt = true
+        } else if stream_tag_eq(bytes, pos, 'd', 'a', 't', 'a') {
+            data_start = body
+            data_size = chunk_size
+            has_data = true
+        }
+        pos = body + chunk_size + (chunk_size & 1)
+    }
+
+    if !has_fmt || !has_data || sample_rate == 0 {
+        fail .InvalidHeader
+    }
+    if channels != 1 && channels != 2 {
+        fail .UnsupportedChannels(channels)
+    }
+
+    let ch = channels.to_u64()
+    if audio_format == 1 {
+        if bits_per_sample == 8 {
+            let total_frames = data_size / ch
+            AudioStreamDecoder {
+                format: .WavPcm8
+                sample_rate
+                channels
+                bytes: move bytes
+                data_start
+                data_size
+                block_align: ch
+                samples_per_block: 1
+                total_frame_count: total_frames
+                cursor_frame: 0
+                cached_block_idx: .None
+                cached_block_samples: []
+            }
+        } else if bits_per_sample == 16 {
+            let total_frames = data_size / (ch * 2)
+            AudioStreamDecoder {
+                format: .WavPcm16
+                sample_rate
+                channels
+                bytes: move bytes
+                data_start
+                data_size
+                block_align: ch * 2
+                samples_per_block: 1
+                total_frame_count: total_frames
+                cursor_frame: 0
+                cached_block_idx: .None
+                cached_block_samples: []
+            }
+        } else {
+            fail .UnsupportedFormat(audio_format)
+        }
+    } else if audio_format == WAV_FORMAT_IMA_ADPCM {
+        let ba = block_align.to_u64()
+        if ba < ch * 8 || (ba % (ch * 4)) != 0 {
+            fail .InvalidBlockAlign
+        }
+        let spb = if samples_per_block > 0 {
+            samples_per_block.to_u64()
+        } else {
+            1 + ((ba - ch * 4) / ch) * 2
+        }
+        let num_blocks = data_size / ba
+        let total_frames = num_blocks * spb
+        AudioStreamDecoder {
+            format: .WavImaAdpcm
+            sample_rate
+            channels
+            bytes: move bytes
+            data_start
+            data_size
+            block_align: ba
+            samples_per_block: spb
+            total_frame_count: total_frames
+            cursor_frame: 0
+            cached_block_idx: .None
+            cached_block_samples: []
+        }
+    } else {
+        fail .UnsupportedFormat(audio_format)
+    }
+}
+
+/// Returns total number of multi-channel frames in the stream.
+pub fn AudioStreamDecoder.total_frames(d: AudioStreamDecoder) -> u64 {
+    d.total_frame_count
+}
+
+/// Returns the current frame cursor position.
+pub fn AudioStreamDecoder.position_frames(d: AudioStreamDecoder) -> u64 {
+    d.cursor_frame
+}
+
+/// Returns `true` if the decoder has reached the end of the stream.
+pub fn AudioStreamDecoder.is_eof(d: AudioStreamDecoder) -> bool {
+    d.cursor_frame >= d.total_frame_count
+}
+
+/// Seeks the stream cursor to `frame` (fails with `SeekOutOfRange` if `frame > total_frames`).
+pub fn AudioStreamDecoder.seek(mut d: AudioStreamDecoder, frame: u64) fails { StreamError } {
+    if frame > d.total_frame_count {
+        fail .SeekOutOfRange
+    }
+    d.cursor_frame = frame
+}
+
+/// Resets the decoder cursor to frame `0` and clears cached block state.
+pub fn AudioStreamDecoder.reset(mut d: AudioStreamDecoder) {
+    d.cursor_frame = 0
+    d.cached_block_idx = .None
+    d.cached_block_samples = []
+}
+
+/// Decodes up to `max_frames` multi-channel frames into interleaved normalized `f32` samples.
+/// Returns an empty `Vec` at EOF.
+pub fn AudioStreamDecoder.decode_next_frame(mut d: AudioStreamDecoder, max_frames: u64) -> Vec<f32> {
+    if max_frames == 0 || d.cursor_frame >= d.total_frame_count {
+        return []
+    }
+    let avail = d.total_frame_count - d.cursor_frame
+    let count = if max_frames < avail { max_frames } else { avail }
+    let ch = d.channels.to_u64()
+    let out = Vec.with_capacity<f32>(count * ch)
+
+    match d.format {
+        .WavPcm8 => {
+            for f in 0..count {
+                let frame_off = d.data_start + (d.cursor_frame + f) * ch
+                for c in 0..ch {
+                    let u = d.bytes[frame_off + c].to_f32()
+                    out.push((u - 128.0) / 128.0)
+                }
+            }
+            d.cursor_frame += count
+        }
+        .WavPcm16 => {
+            for f in 0..count {
+                let frame_off = d.data_start + (d.cursor_frame + f) * ch * 2
+                for c in 0..ch {
+                    let s = std.bytes.load_i16_le(d.bytes, frame_off + c * 2)
+                    out.push(s.to_f32() / 32768.0)
+                }
+            }
+            d.cursor_frame += count
+        }
+        .WavImaAdpcm => {
+            let remaining = count
+            while remaining > 0 {
+                let blk_idx = d.cursor_frame / d.samples_per_block
+                let in_blk = d.cursor_frame % d.samples_per_block
+
+                let need_decode = match d.cached_block_idx {
+                    .Some(prev) => prev != blk_idx
+                    .None => true
+                }
+                if need_decode {
+                    let blk_buf = Vec.with_capacity<f32>(d.samples_per_block * ch)
+                    let blk_off = d.data_start + blk_idx * d.block_align
+                    match try decode_ima_block(d.bytes, blk_off, d.block_align, d.channels, mut blk_buf) {
+                        .Ok(()) => {}
+                        .Err(_) => {
+                            // Truncated trailing block: fall back to silence block.
+                            blk_buf = Vec.filled<f32>(d.samples_per_block * ch, 0.0)
+                        }
+                    }
+                    d.cached_block_samples = move blk_buf
+                    d.cached_block_idx = .Some(blk_idx)
+                }
+
+                let blk_avail = d.samples_per_block - in_blk
+                let take = if remaining < blk_avail { remaining } else { blk_avail }
+                for f in 0..take {
+                    let sample_base = (in_blk + f) * ch
+                    for c in 0..ch {
+                        if sample_base + c < d.cached_block_samples.len() {
+                            out.push(d.cached_block_samples[sample_base + c])
+                        } else {
+                            out.push(0.0)
+                        }
+                    }
+                }
+                d.cursor_frame += take
+                remaining -= take
+            }
+        }
+    }
+
+    out
+}

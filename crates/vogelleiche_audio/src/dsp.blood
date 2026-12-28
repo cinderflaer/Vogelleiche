@@ -1,0 +1,331 @@
+namespace vogelleiche_audio
+
+priv const TWO_PI: f32 = 6.28318530717958647692
+priv const DENORMAL_EPS: f32 = 1.0e-24
+
+/// Filter topology for a second-order IIR biquad filter (RBJ Audio EQ Cookbook).
+@derive(Copy, Eq, Hash)
+pub enum BiquadKind {
+    LowPass
+    HighPass
+    BandPass
+    AllPass
+    LowShelf
+    HighShelf
+}
+
+/// Normalized Direct Form II Transposed biquad coefficients.
+@derive(Copy, Eq)
+pub struct BiquadCoeffs {
+    pub b0: f32
+    pub b1: f32
+    pub b2: f32
+    pub a1: f32
+    pub a2: f32
+}
+
+/// Returns unity passthrough biquad coefficients.
+pub fn BiquadCoeffs.identity() -> BiquadCoeffs {
+    BiquadCoeffs {
+        b0: 1.0
+        b1: 0.0
+        b2: 0.0
+        a1: 0.0
+        a2: 0.0
+    }
+}
+
+priv fn sanitize_sample(x: f32) -> f32 {
+    if !std.f32.is_finite(x) || std.f32.abs(x) < DENORMAL_EPS {
+        0.0
+    } else {
+        x
+    }
+}
+
+/// Computes RBJ Audio EQ Cookbook biquad coefficients for `kind`.
+///
+/// `cutoff_hz` is clamped to `[1.0, sample_rate * 0.499]` and `q` is clamped to `[0.05, 100.0]`.
+/// `gain_db` is used for `LowShelf` and `HighShelf` and clamped to `[-48.0, 48.0]`.
+pub fn compute_biquad_coeffs(
+    kind: BiquadKind,
+    sample_rate: f32,
+    cutoff_hz: f32,
+    q: f32,
+    gain_db: f32,
+) -> BiquadCoeffs {
+    if !std.f32.is_finite(sample_rate) || sample_rate <= 2.0 {
+        return BiquadCoeffs.identity()
+    }
+    let fc_raw = if std.f32.is_finite(cutoff_hz) { cutoff_hz } else { 1000.0 }
+    let q_raw = if std.f32.is_finite(q) { q } else { 0.70710678 }
+    let g_raw = if std.f32.is_finite(gain_db) { gain_db } else { 0.0 }
+
+    let max_freq = std.f32.max(sample_rate * 0.499, 1.0)
+    let fc = std.f32.clamp(fc_raw, 1.0, max_freq)
+    let q_clamped = std.f32.clamp(q_raw, 0.05, 100.0)
+    let g_clamped = std.f32.clamp(g_raw, -48.0, 48.0)
+
+    let w0 = TWO_PI * fc / sample_rate
+    let (sin_w0, cos_w0) = std.f32.sin_cos(w0)
+    let alpha = sin_w0 / (2.0 * q_clamped)
+
+    let b0: f32 = 1.0
+    let b1: f32 = 0.0
+    let b2: f32 = 0.0
+    let a0: f32 = 1.0
+    let a1: f32 = 0.0
+    let a2: f32 = 0.0
+
+    match kind {
+        .LowPass => {
+            let one_minus_cos = 1.0 - cos_w0
+            b0 = one_minus_cos * 0.5
+            b1 = one_minus_cos
+            b2 = one_minus_cos * 0.5
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cos_w0
+            a2 = 1.0 - alpha
+        }
+        .HighPass => {
+            let one_plus_cos = 1.0 + cos_w0
+            b0 = one_plus_cos * 0.5
+            b1 = -one_plus_cos
+            b2 = one_plus_cos * 0.5
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cos_w0
+            a2 = 1.0 - alpha
+        }
+        .BandPass => {
+            b0 = alpha
+            b1 = 0.0
+            b2 = -alpha
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cos_w0
+            a2 = 1.0 - alpha
+        }
+        .AllPass => {
+            b0 = 1.0 - alpha
+            b1 = -2.0 * cos_w0
+            b2 = 1.0 + alpha
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cos_w0
+            a2 = 1.0 - alpha
+        }
+        .LowShelf => {
+            let a_amp = std.f32.pow(10.0, g_clamped / 40.0)
+            let sqrt_a = std.f32.sqrt(a_amp)
+            let two_sqrt_a_alpha = 2.0 * sqrt_a * alpha
+            let a_plus = a_amp + 1.0
+            let a_minus = a_amp - 1.0
+            b0 = a_amp * (a_plus - a_minus * cos_w0 + two_sqrt_a_alpha)
+            b1 = 2.0 * a_amp * (a_minus - a_plus * cos_w0)
+            b2 = a_amp * (a_plus - a_minus * cos_w0 - two_sqrt_a_alpha)
+            a0 = a_plus + a_minus * cos_w0 + two_sqrt_a_alpha
+            a1 = -2.0 * (a_minus + a_plus * cos_w0)
+            a2 = a_plus + a_minus * cos_w0 - two_sqrt_a_alpha
+        }
+        .HighShelf => {
+            let a_amp = std.f32.pow(10.0, g_clamped / 40.0)
+            let sqrt_a = std.f32.sqrt(a_amp)
+            let two_sqrt_a_alpha = 2.0 * sqrt_a * alpha
+            let a_plus = a_amp + 1.0
+            let a_minus = a_amp - 1.0
+            b0 = a_amp * (a_plus + a_minus * cos_w0 + two_sqrt_a_alpha)
+            b1 = -2.0 * a_amp * (a_minus + a_plus * cos_w0)
+            b2 = a_amp * (a_plus + a_minus * cos_w0 - two_sqrt_a_alpha)
+            a0 = a_plus - a_minus * cos_w0 + two_sqrt_a_alpha
+            a1 = 2.0 * (a_minus - a_plus * cos_w0)
+            a2 = a_plus - a_minus * cos_w0 - two_sqrt_a_alpha
+        }
+    }
+
+    if !std.f32.is_finite(a0) || std.f32.abs(a0) < 1.0e-12 {
+        return BiquadCoeffs.identity()
+    }
+    let inv_a0 = 1.0 / a0
+    BiquadCoeffs {
+        b0: b0 * inv_a0
+        b1: b1 * inv_a0
+        b2: b2 * inv_a0
+        a1: a1 * inv_a0
+        a2: a2 * inv_a0
+    }
+}
+
+/// Computes RBJ notch (band-stop) biquad coefficients for pinna / resonant filtering.
+pub fn compute_notch_coeffs(sample_rate: f32, center_hz: f32, q: f32) -> BiquadCoeffs {
+    if !std.f32.is_finite(sample_rate) || sample_rate <= 2.0 {
+        return BiquadCoeffs.identity()
+    }
+    let fc = std.f32.clamp(
+        if std.f32.is_finite(center_hz) { center_hz } else { 1000.0 },
+        1.0,
+        std.f32.max(sample_rate * 0.499, 1.0),
+    )
+    let q_clamped = std.f32.clamp(if std.f32.is_finite(q) { q } else { 2.0 }, 0.05, 100.0)
+    let w0 = TWO_PI * fc / sample_rate
+    let (sin_w0, cos_w0) = std.f32.sin_cos(w0)
+    let alpha = sin_w0 / (2.0 * q_clamped)
+    let a0 = 1.0 + alpha
+    if std.f32.abs(a0) < 1.0e-12 {
+        return BiquadCoeffs.identity()
+    }
+    let inv_a0 = 1.0 / a0
+    BiquadCoeffs {
+        b0: inv_a0
+        b1: (-2.0 * cos_w0) * inv_a0
+        b2: inv_a0
+        a1: (-2.0 * cos_w0) * inv_a0
+        a2: (1.0 - alpha) * inv_a0
+    }
+}
+
+/// Stateful stereo Direct Form II Transposed biquad filter with NaN and denormal guards.
+@derive(Copy, Eq)
+pub struct BiquadFilter {
+    pub kind: BiquadKind
+    pub sample_rate: f32
+    pub cutoff_hz: f32
+    pub q: f32
+    pub gain_db: f32
+    pub coeffs: BiquadCoeffs
+    priv z1_l: f32
+    priv z2_l: f32
+    priv z1_r: f32
+    priv z2_r: f32
+}
+
+/// Creates a new stereo `BiquadFilter` with the given topology and parameters.
+pub fn BiquadFilter.new(
+    kind: BiquadKind,
+    sample_rate: f32,
+    cutoff_hz: f32,
+    q: f32,
+    gain_db: f32,
+) -> BiquadFilter {
+    let coeffs = compute_biquad_coeffs(kind, sample_rate, cutoff_hz, q, gain_db)
+    BiquadFilter {
+        kind
+        sample_rate
+        cutoff_hz
+        q
+        gain_db
+        coeffs
+        z1_l: 0.0
+        z2_l: 0.0
+        z1_r: 0.0
+        z2_r: 0.0
+    }
+}
+
+/// Creates a `BiquadFilter` directly from precomputed `BiquadCoeffs`.
+pub fn BiquadFilter.from_coeffs(coeffs: BiquadCoeffs, sample_rate: f32) -> BiquadFilter {
+    BiquadFilter {
+        kind: .LowPass
+        sample_rate
+        cutoff_hz: 1000.0
+        q: 0.70710678
+        gain_db: 0.0
+        coeffs
+        z1_l: 0.0
+        z2_l: 0.0
+        z1_r: 0.0
+        z2_r: 0.0
+    }
+}
+
+/// Convenience constructor for a LowPass biquad filter.
+pub fn BiquadFilter.low_pass(sample_rate: f32, cutoff_hz: f32, q: f32) -> BiquadFilter {
+    BiquadFilter.new(.LowPass, sample_rate, cutoff_hz, q, 0.0)
+}
+
+/// Convenience constructor for a HighPass biquad filter.
+pub fn BiquadFilter.high_pass(sample_rate: f32, cutoff_hz: f32, q: f32) -> BiquadFilter {
+    BiquadFilter.new(.HighPass, sample_rate, cutoff_hz, q, 0.0)
+}
+
+/// Convenience constructor for a BandPass biquad filter.
+pub fn BiquadFilter.band_pass(sample_rate: f32, center_hz: f32, q: f32) -> BiquadFilter {
+    BiquadFilter.new(.BandPass, sample_rate, center_hz, q, 0.0)
+}
+
+/// Convenience constructor for an AllPass biquad filter.
+pub fn BiquadFilter.all_pass(sample_rate: f32, center_hz: f32, q: f32) -> BiquadFilter {
+    BiquadFilter.new(.AllPass, sample_rate, center_hz, q, 0.0)
+}
+
+/// Convenience constructor for a LowShelf biquad filter.
+pub fn BiquadFilter.low_shelf(sample_rate: f32, cutoff_hz: f32, q: f32, gain_db: f32) -> BiquadFilter {
+    BiquadFilter.new(.LowShelf, sample_rate, cutoff_hz, q, gain_db)
+}
+
+/// Convenience constructor for a HighShelf biquad filter.
+pub fn BiquadFilter.high_shelf(sample_rate: f32, cutoff_hz: f32, q: f32, gain_db: f32) -> BiquadFilter {
+    BiquadFilter.new(.HighShelf, sample_rate, cutoff_hz, q, gain_db)
+}
+
+/// Updates filter parameters and recomputes coefficients while preserving delay state.
+pub fn BiquadFilter.set_params(
+    mut f: BiquadFilter,
+    kind: BiquadKind,
+    cutoff_hz: f32,
+    q: f32,
+    gain_db: f32,
+) {
+    f.kind = kind
+    f.cutoff_hz = cutoff_hz
+    f.q = q
+    f.gain_db = gain_db
+    f.coeffs = compute_biquad_coeffs(kind, f.sample_rate, cutoff_hz, q, gain_db)
+}
+
+/// Replaces the filter's coefficients directly while preserving delay state.
+pub fn BiquadFilter.set_coeffs(mut f: BiquadFilter, coeffs: BiquadCoeffs) {
+    f.coeffs = coeffs
+}
+
+/// Clears internal delay registers to zero.
+pub fn BiquadFilter.reset(mut f: BiquadFilter) {
+    f.z1_l = 0.0
+    f.z2_l = 0.0
+    f.z1_r = 0.0
+    f.z2_r = 0.0
+}
+
+/// Processes a single mono sample through the left filter channel.
+pub fn BiquadFilter.process_mono_sample(mut f: BiquadFilter, input: f32) -> f32 {
+    let x = sanitize_sample(input)
+    let c = f.coeffs
+    let y = sanitize_sample(c.b0 * x + f.z1_l)
+    f.z1_l = sanitize_sample(c.b1 * x - c.a1 * y + f.z2_l)
+    f.z2_l = sanitize_sample(c.b2 * x - c.a2 * y)
+    y
+}
+
+/// Processes one stereo sample pair `(left, right)` in place.
+pub fn BiquadFilter.process_sample(mut f: BiquadFilter, left: f32, right: f32) -> (f32, f32) {
+    let xl = sanitize_sample(left)
+    let xr = sanitize_sample(right)
+    let c = f.coeffs
+
+    let yl = sanitize_sample(c.b0 * xl + f.z1_l)
+    f.z1_l = sanitize_sample(c.b1 * xl - c.a1 * yl + f.z2_l)
+    f.z2_l = sanitize_sample(c.b2 * xl - c.a2 * yl)
+
+    let yr = sanitize_sample(c.b0 * xr + f.z1_r)
+    f.z1_r = sanitize_sample(c.b1 * xr - c.a1 * yr + f.z2_r)
+    f.z2_r = sanitize_sample(c.b2 * xr - c.a2 * yr)
+
+    (yl, yr)
+}
+
+/// Processes an interleaved stereo buffer `[L0, R0, L1, R1, ...]` in place.
+pub fn BiquadFilter.process_block(mut f: BiquadFilter, mut interleaved: Vec<f32>) {
+    let frames = interleaved.len() / 2
+    for i in 0..frames {
+        let (yl, yr) = f.process_sample(interleaved[i * 2], interleaved[i * 2 + 1])
+        interleaved[i * 2] = yl
+        interleaved[i * 2 + 1] = yr
+    }
+}

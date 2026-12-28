@@ -25,7 +25,13 @@ Skeletal and property animation engine with keyframe tracks, timed clip events, 
 | `src/player.blood` | `RepeatAnimation` (`Never`, `Count`, `Forever`), `ActiveAnimation` (forward/reverse looping, pause, completion counting), `AnimationPlayer` (`play`, `start`, `stop`, `stop_all`, `pause_all`, `resume_all`, `adjust_speeds`, `advance`) |
 | `src/transition.blood` | `AnimationTransition`, `AnimationTransitions` (greedy-layer cross-fade weight ramp-in/ramp-out, automatic clip stop vs interior node silencing on expiry) |
 | `src/evaluator.blood` | `EvaluatedTarget`, `AnimationEvaluation`, `AnimationEvaluator` (normalized weighted blend + shortest-arc quaternion slerp + additive layer composition + bone mask filtering) |
+| `src/absm.blood` | `AnimParam` (`Float`, `Bool`, auto-consumed `Rule`), `TransitionCondition`, `AnimState`, `AnimTransition`, `AbmsLayer`, multi-layer `AnimationMachine` |
+| `src/blendspace.blood` | `BlendWeight`, `BlendSpace1d` (sorted linear interval blending), `BlendSpace2d` (Bowyer-Watson Delaunay triangulation, barycentric weights, boundary clamping) |
+| `src/signal.blood` | `AnimationSignal`, `SignalEvent`, `AnimationSignalTrack` (wrap-safe signal crossing detection without double-firing) |
+| `src/root_motion.blood` | `RootMotionSettings`, `RootTransform`, `RootMotionDelta`, `extract_root_motion` & `extract_root_motion_wrapped` (normal step + loop wrap-around with axis/rotation masks) |
+| `src/spritesheet.blood` | `UvRect`, `SpriteSheetFrames`, `SpriteSheetMode` (`Once`, `Loop`, `PingPong`), `SpriteSheetAnimation` (FPS playback + per-frame signal emission) |
 | `src/vogelleiche_animation_tests.blood` | Unit tests covering target hashing, keyframe interpolation, clip events, graph weight/mask propagation, player looping/reverse/pause, transitions, and full pose evaluation |
+| `src/absm_blendspace_tests.blood` | Unit tests covering ABSM parameter/rule transitions & layer masking, 1D/2D BlendSpaces, wrap-safe AnimationSignals, RootMotion extraction, and SpriteSheet animations |
 
 ## Verify
 
