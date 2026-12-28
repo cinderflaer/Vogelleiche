@@ -1,0 +1,188 @@
+namespace vogelleiche_solari
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    vogelleiche_math.abs(a - b) <= eps
+}
+
+priv fn f32_bits(x: f32) -> u32 {
+    x.to_bits()
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    let b0 = bytes[offset].to_u32()
+    let b1 = bytes[offset + 1].to_u32()
+    let b2 = bytes[offset + 2].to_u32()
+    let b3 = bytes[offset + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+test "deterministic reservoir sampling and weighted merge" {
+    let rng1 = SolariRng.from_seed(42)
+    let rng2 = SolariRng.from_seed(42)
+
+    let b1 = ReservoirBuilder.new()
+    let b2 = ReservoirBuilder.new()
+
+    // Feed identical candidates to two builders with the same seed -> identical reservoirs
+    for i in 0..8 {
+        let pos = vogelleiche_math.Vec3.new(i.to_f64().to_f32(), 1.0, 0.0)
+        let norm = vogelleiche_math.Vec2.new(0.0, 1.0)
+        let rad = vogelleiche_math.Vec3.new(1.0 + i.to_f64().to_f32() * 0.5, 0.8, 0.4)
+        let target_pdf = 0.25 + i.to_f64().to_f32() * 0.2
+        let source_pdf: f32 = 0.125
+        let _ = b1.update(pos, norm, rad, i.to_u32(), 100 + i.to_u32(), target_pdf, source_pdf, rng1.next_f32())
+        let _ = b2.update(pos, norm, rad, i.to_u32(), 100 + i.to_u32(), target_pdf, source_pdf, rng2.next_f32())
+    }
+
+    let r1 = b1.finalize()
+    let r2 = b2.finalize()
+    assert(r1 == r2)
+    assert(r1.is_valid())
+    assert(approx_eq(r1.confidence_weight, 8.0, 0.0001))
+    assert(r1.unbiased_contribution_weight > 0.0)
+
+    // Verify 48-byte GPU packing
+    let bytes = r1.to_gpu_bytes()
+    assert(bytes.len() == RESERVOIR_SIZE)
+    assert(read_u32_le(bytes.view_of(), 12) == r1.unbiased_contribution_weight.to_bits())
+    assert(read_u32_le(bytes.view_of(), 28) == r1.confidence_weight.to_bits())
+    assert(read_u32_le(bytes.view_of(), 40) == r1.light_id)
+
+    // Verify ReSTIR merge with confidence capping
+    let temporal = Reservoir {
+        confidence_weight: 28.0
+        unbiased_contribution_weight: 1.5
+        ..r1
+    }
+    let merged = merge_reservoirs(r1, temporal, 1.0, 1.2, 32.0, 0.3)
+    assert(merged.is_valid())
+    assert(approx_eq(merged.confidence_weight, 32.0, 0.0001))
+    assert(merged.unbiased_contribution_weight > 0.0)
+}
+
+test "presample light sample packing" {
+    let empty = PresampleLightSample.empty()
+    assert(!empty.is_valid())
+
+    let sample = PresampleLightSample {
+        light_id: 7
+        seed: 12345
+        inverse_pdf: 4.0
+        radiance_luminance: 2.5
+    }
+    assert(sample.is_valid())
+    let bytes = sample.to_gpu_bytes()
+    assert(bytes.len() == PRESAMPLE_LIGHT_SAMPLE_SIZE)
+    assert(read_u32_le(bytes.view_of(), 0) == 7)
+    assert(read_u32_le(bytes.view_of(), 4) == 12345)
+    assert(read_u32_le(bytes.view_of(), 8) == f32_bits(4.0))
+    assert(read_u32_le(bytes.view_of(), 12) == f32_bits(2.5))
+}
+
+test "world cache hashing, quantization, ema update, and decay" {
+    let p_a = vogelleiche_math.Vec3.new(1.02, 2.04, 3.01)
+    let p_b = vogelleiche_math.Vec3.new(1.09, 2.08, 3.05)
+    let p_far = vogelleiche_math.Vec3.new(10.0, 2.0, 3.0)
+    let normal = vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+
+    // Points within the same 0.25m cell produce identical WorldCacheKey
+    let k_a = WorldCacheKey.from_world_point(p_a, normal, 0.25, 1024)
+    let k_b = WorldCacheKey.from_world_point(p_b, normal, 0.25, 1024)
+    let k_far = WorldCacheKey.from_world_point(p_far, normal, 0.25, 1024)
+    assert(k_a == k_b)
+    assert(k_a.checksum != WORLD_CACHE_EMPTY_CELL)
+    assert(k_a.slot_index < 1024)
+    assert(k_a != k_far)
+
+    // LOD cell size increases with distance from camera
+    let near_size = compute_world_cache_cell_size(
+        vogelleiche_math.Vec3.new(0.0, 0.0, 1.0),
+        vogelleiche_math.Vec3.new(0.0, 0.0, 0.0),
+        0.25,
+        15.0,
+    )
+    let far_size = compute_world_cache_cell_size(
+        vogelleiche_math.Vec3.new(0.0, 0.0, 60.0),
+        vogelleiche_math.Vec3.new(0.0, 0.0, 0.0),
+        0.25,
+        15.0,
+    )
+    assert(far_size > near_size)
+
+    // Table insert, hit, EMA radiance update, and lifetime decay
+    let table = WorldCacheTable.new(1024)
+    let slot = table.query_or_insert(k_a, p_a, normal, 2)
+    assert(slot != WORLD_CACHE_CELL_NOT_FOUND)
+    assert(table.active_count() == 1)
+
+    // Second query for same cell returns same slot without allocating a second entry
+    let slot2 = table.query_or_insert(k_b, p_b, normal, 2)
+    assert(slot2 == slot)
+    assert(table.active_count() == 1)
+
+    table.update_radiance(slot, vogelleiche_math.Vec3.new(2.0, 4.0, 6.0), 30.0)
+    assert(approx_eq(table.entries[slot.to_u64()].radiance.x, 2.0, 0.0001))
+    table.update_radiance(slot, vogelleiche_math.Vec3.new(4.0, 6.0, 8.0), 30.0)
+    assert(approx_eq(table.entries[slot.to_u64()].radiance.x, 3.0, 0.0001))
+
+    // Decay 2 frames -> evicted
+    assert(table.tick_decay() == 1)
+    assert(table.tick_decay() == 0)
+    assert(table.active_count() == 0)
+}
+
+test "blas, tlas, and solari scene bindings" {
+    let bindings = SolariSceneBindings.new()
+    let mesh_handle = vogelleiche_asset.handle.Handle.weak_from_id(
+        vogelleiche_asset.id.AssetId.from_index(vogelleiche_asset.id.AssetIndex.new(42, 0))
+    )
+    let rt_mesh = RaytracingMesh3d.new(mesh_handle)
+
+    let blas = bindings.register_blas(rt_mesh.mesh, 24, 36, BLAS_FLAG_PREFER_FAST_TRACE | BLAS_FLAG_ALLOW_COMPACTION)
+    assert(blas.triangle_count() == 12)
+    assert(bindings.total_blas_triangles() == 12)
+
+    let inst = TlasInstance.from_affine(
+        blas.id,
+        vogelleiche_math.Affine3A.from_translation(vogelleiche_math.Vec3.new(1.0, 2.0, 3.0)),
+        7,
+        0xFF,
+        3,
+    )
+    bindings.add_tlas_instance(move inst)
+    let tlas_bytes = bindings.pack_tlas_buffer()
+    assert(tlas_bytes.len() == TLAS_INSTANCE_SIZE)
+    assert(read_u32_le(tlas_bytes.view_of(), 12) == f32_bits(1.0))
+    assert(read_u32_le(tlas_bytes.view_of(), 52) == 3)
+}
+
+test "solari lighting uniform, pathtracer, plugin group, and shader manifest" {
+    let lighting = SolariLighting.default()
+    let bytes = lighting.to_uniform_bytes(98765, true)
+    assert(bytes.len() == SOLARI_LIGHTING_UNIFORM_SIZE)
+    assert(read_u32_le(bytes.view_of(), 0) == f32_bits(32.0))
+    assert(read_u32_le(bytes.view_of(), 40) == 98765)
+    assert(read_u32_le(bytes.view_of(), 44) == 1)
+
+    let pt = Pathtracer.default()
+    pt.advance_sample()
+    pt.advance_sample()
+    assert(pt.samples_accumulated == 2)
+    pt.request_reset()
+    assert(pt.reset)
+    assert(pt.samples_accumulated == 0)
+    pt.advance_sample()
+    assert(!pt.reset && pt.samples_accumulated == 1)
+
+    let app = vogelleiche_app.App.empty()
+    let plugins = SolariPlugins { enable_pathtracer: true }
+    plugins.register(mut app) catch { _ => assert(false) }
+    assert(app.is_plugin_added(RAYTRACING_SCENE_PLUGIN_NAME))
+    assert(app.is_plugin_added(SOLARI_LIGHTING_PLUGIN_NAME))
+    assert(app.is_plugin_added(PATHTRACING_PLUGIN_NAME))
+    assert(SolariPlugins.required_features() != 0)
+
+    let paths = solari_shader_paths()
+    assert(paths.len() == SOLARI_SHADER_COUNT)
+    assert(SOLARI_SHADER_COUNT == 19)
+}

@@ -1,0 +1,346 @@
+namespace vogelleiche_sprite_render
+
+/// Pipeline specialization bitflags for instanced 2D sprite rendering.
+@derive(Copy, Eq, Hash)
+pub struct SpritePipelineKey {
+    pub bits: u32
+}
+
+pub const SPRITE_PIPELINE_KEY_NONE: SpritePipelineKey = SpritePipelineKey { bits: 0 }
+pub const SPRITE_PIPELINE_KEY_TONEMAP_IN_SHADER: SpritePipelineKey = SpritePipelineKey { bits: 1 << 0 }
+pub const SPRITE_PIPELINE_KEY_DEBAND_DITHER: SpritePipelineKey = SpritePipelineKey { bits: 1 << 1 }
+pub const SPRITE_PIPELINE_KEY_SRGB_COMPOSITING: SpritePipelineKey = SpritePipelineKey { bits: 1 << 2 }
+pub const SPRITE_PIPELINE_KEY_OKLAB_COMPOSITING: SpritePipelineKey = SpritePipelineKey { bits: 1 << 3 }
+
+priv const SPRITE_MSAA_MASK_BITS: u32 = 0x7
+priv const SPRITE_MSAA_SHIFT_BITS: u32 = 29
+
+/// Returns an empty `SpritePipelineKey`.
+pub fn SpritePipelineKey.empty() -> SpritePipelineKey {
+    SPRITE_PIPELINE_KEY_NONE
+}
+
+/// Returns `true` if all bits in `other` are set in `k`.
+pub fn SpritePipelineKey.contains(k: SpritePipelineKey, other: SpritePipelineKey) -> bool {
+    (k.bits & other.bits) == other.bits
+}
+
+/// Returns the bitwise union of `a` and `b`.
+pub fn SpritePipelineKey.union(a: SpritePipelineKey, b: SpritePipelineKey) -> SpritePipelineKey {
+    SpritePipelineKey { bits: a.bits | b.bits }
+}
+
+/// Encodes a power-of-two MSAA sample count (1, 2, 4, 8, ...) into a `SpritePipelineKey`.
+pub fn SpritePipelineKey.from_msaa_samples(msaa_samples: u32) -> SpritePipelineKey {
+    let log2_samples: u32 = if msaa_samples <= 1 {
+        0
+    } else if msaa_samples <= 2 {
+        1
+    } else if msaa_samples <= 4 {
+        2
+    } else if msaa_samples <= 8 {
+        3
+    } else if msaa_samples <= 16 {
+        4
+    } else {
+        5
+    }
+    SpritePipelineKey {
+        bits: (log2_samples & SPRITE_MSAA_MASK_BITS) << SPRITE_MSAA_SHIFT_BITS
+    }
+}
+
+/// Decodes the MSAA sample count from `k`.
+pub fn SpritePipelineKey.msaa_samples(k: SpritePipelineKey) -> u32 {
+    let shift = (k.bits >> SPRITE_MSAA_SHIFT_BITS) & SPRITE_MSAA_MASK_BITS
+    1 << shift
+}
+
+/// Converts `k` into compile-time `ShaderDefVal` preprocessor definitions.
+pub fn SpritePipelineKey.to_shader_defs(k: SpritePipelineKey) -> Vec<vogelleiche_shader.ShaderDefVal> {
+    let defs: Vec<vogelleiche_shader.ShaderDefVal> = []
+    if k.contains(SPRITE_PIPELINE_KEY_TONEMAP_IN_SHADER) {
+        defs.push(.Bool("TONEMAP_IN_SHADER", true))
+        defs.push(.UInt("TONEMAPPING_LUT_TEXTURE_BINDING_INDEX", 1))
+        defs.push(.UInt("TONEMAPPING_LUT_SAMPLER_BINDING_INDEX", 2))
+        if k.contains(SPRITE_PIPELINE_KEY_DEBAND_DITHER) {
+            defs.push(.Bool("DEBAND_DITHER", true))
+        }
+    }
+    if k.contains(SPRITE_PIPELINE_KEY_SRGB_COMPOSITING) {
+        defs.push(.Bool("SRGB_OUTPUT", true))
+    }
+    if k.contains(SPRITE_PIPELINE_KEY_OKLAB_COMPOSITING) {
+        defs.push(.Bool("OKLAB_OUTPUT", true))
+    }
+    defs
+}
+
+/// A 2D sprite extracted from the main world into the render world for sorting and batching.
+@derive(Eq)
+pub struct ExtractedSprite {
+    pub main_entity: vogelleiche_ecs.entity.Entity
+    pub transform: vogelleiche_math.Affine3A
+    pub color: vogelleiche_color.LinearRgba
+    pub rect: Option<vogelleiche_math.Rect>
+    pub custom_size: Option<vogelleiche_math.Vec2>
+    pub flip_x: bool
+    pub flip_y: bool
+    pub anchor: vogelleiche_math.Vec2
+    pub image_handle: vogelleiche_asset.handle.Handle
+    pub z_depth: f32
+}
+
+/// Extracts an `ExtractedSprite` from a `Sprite`, `Anchor`, and `GlobalTransform`.
+pub fn ExtractedSprite.from_sprite(
+    main_entity: vogelleiche_ecs.entity.Entity,
+    sprite: vogelleiche_sprite.Sprite,
+    anchor: vogelleiche_sprite.Anchor,
+    global_transform: vogelleiche_transform.GlobalTransform,
+) -> ExtractedSprite {
+    let affine = global_transform.affine()
+    ExtractedSprite {
+        main_entity
+        transform: affine
+        color: sprite.color.to_linear()
+        rect: sprite.rect
+        custom_size: sprite.custom_size
+        flip_x: sprite.flip_x
+        flip_y: sprite.flip_y
+        anchor: anchor.as_vec()
+        image_handle: sprite.image
+        z_depth: affine.translation.z
+    }
+}
+
+/// Packed GPU byte size of one `SpriteInstance` (80 bytes: 5 x `vec4<f32>`).
+pub const SPRITE_INSTANCE_SIZE: u64 = 80
+
+/// Per-instance GPU vertex buffer payload for instanced 2D sprite rendering.
+@derive(Eq)
+pub struct SpriteInstance {
+    pub i_model_transpose_col0: vogelleiche_math.Vec4
+    pub i_model_transpose_col1: vogelleiche_math.Vec4
+    pub i_model_transpose_col2: vogelleiche_math.Vec4
+    pub i_color: vogelleiche_math.Vec4
+    pub i_uv_offset_scale: vogelleiche_math.Vec4
+}
+
+/// Builds a `SpriteInstance` from an `ExtractedSprite` and its source texture size in pixels.
+pub fn SpriteInstance.from_extracted(
+    extracted: ExtractedSprite,
+    texture_size: vogelleiche_math.Vec2,
+) -> SpriteInstance {
+    let safe_w = if texture_size.x > 0.0 { texture_size.x } else { 1.0 }
+    let safe_h = if texture_size.y > 0.0 { texture_size.y } else { 1.0 }
+
+    let uv_rect = match extracted.rect {
+        .Some(r) => r
+        .None => vogelleiche_math.Rect.new(0.0, 0.0, safe_w, safe_h)
+    }
+
+    let quad_size = match extracted.custom_size {
+        .Some(sz) => sz
+        .None => uv_rect.size()
+    }
+
+    let sx = if extracted.flip_x { -quad_size.x } else { quad_size.x }
+    let sy = if extracted.flip_y { -quad_size.y } else { quad_size.y }
+    let anchor_offset = vogelleiche_math.Vec3.new(
+        -extracted.anchor.x * quad_size.x,
+        -extracted.anchor.y * quad_size.y,
+        0.0,
+    )
+
+    let local_scale = vogelleiche_math.Affine3A.from_scale(vogelleiche_math.Vec3.new(sx, sy, 1.0))
+    let local_shift = vogelleiche_math.Affine3A.from_translation(anchor_offset)
+    let model = extracted.transform.mul_affine3a(local_shift.mul_affine3a(local_scale))
+    let m = model.matrix3
+    let t = model.translation
+
+    let uv_offset_x = uv_rect.min.x / safe_w
+    let uv_offset_y = uv_rect.min.y / safe_h
+    let uv_scale_x = (uv_rect.max.x - uv_rect.min.x) / safe_w
+    let uv_scale_y = (uv_rect.max.y - uv_rect.min.y) / safe_h
+
+    SpriteInstance {
+        i_model_transpose_col0: vogelleiche_math.Vec4.new(m.x_axis.x, m.y_axis.x, m.z_axis.x, t.x)
+        i_model_transpose_col1: vogelleiche_math.Vec4.new(m.x_axis.y, m.y_axis.y, m.z_axis.y, t.y)
+        i_model_transpose_col2: vogelleiche_math.Vec4.new(m.x_axis.z, m.y_axis.z, m.z_axis.z, t.z)
+        i_color: vogelleiche_math.Vec4.new(
+            extracted.color.red,
+            extracted.color.green,
+            extracted.color.blue,
+            extracted.color.alpha,
+        )
+        i_uv_offset_scale: vogelleiche_math.Vec4.new(uv_offset_x, uv_offset_y, uv_scale_x, uv_scale_y)
+    }
+}
+
+priv fn push_sprite_vec4(mut buf: std.bytes.Bytes, v: vogelleiche_math.Vec4) {
+    buf.push_u32_le(v.x.to_bits())
+    buf.push_u32_le(v.y.to_bits())
+    buf.push_u32_le(v.z.to_bits())
+    buf.push_u32_le(v.w.to_bits())
+}
+
+/// Packs `inst` into 80 bytes of little-endian GPU instance data.
+pub fn SpriteInstance.to_gpu_bytes(inst: SpriteInstance) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(SPRITE_INSTANCE_SIZE)
+    push_sprite_vec4(mut buf, inst.i_model_transpose_col0)
+    push_sprite_vec4(mut buf, inst.i_model_transpose_col1)
+    push_sprite_vec4(mut buf, inst.i_model_transpose_col2)
+    push_sprite_vec4(mut buf, inst.i_color)
+    push_sprite_vec4(mut buf, inst.i_uv_offset_scale)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// A contiguous instanced draw batch of sprites sharing the same texture handle.
+@derive(Copy, Eq)
+pub struct SpriteBatch {
+    pub image_handle: vogelleiche_asset.handle.Handle
+    pub range_start: u64
+    pub range_end: u64
+    pub z_min: f32
+    pub z_max: f32
+}
+
+/// Number of sprite instances covered by `batch`.
+pub fn SpriteBatch.len(batch: SpriteBatch) -> u64 {
+    if batch.range_end >= batch.range_start {
+        batch.range_end - batch.range_start
+    } else {
+        0
+    }
+}
+
+/// Returns `true` if `batch` contains zero sprite instances.
+pub fn SpriteBatch.is_empty(batch: SpriteBatch) -> bool {
+    batch.len() == 0
+}
+
+/// Collects extracted 2D sprites, sorts them back-to-front by z-depth, and merges contiguous
+/// runs sharing the same texture handle into `SpriteBatch` draw ranges.
+pub struct SpriteBatcher {
+    pub sprites: Vec<ExtractedSprite>
+    pub instances: Vec<SpriteInstance>
+    pub batches: Vec<SpriteBatch>
+}
+
+/// Creates an empty `SpriteBatcher`.
+pub fn SpriteBatcher.new() -> SpriteBatcher {
+    SpriteBatcher {
+        sprites: []
+        instances: []
+        batches: []
+    }
+}
+
+/// Clears all extracted sprites, packed instances, and draw batches.
+pub fn SpriteBatcher.clear(mut batcher: SpriteBatcher) {
+    batcher.sprites.clear()
+    batcher.instances.clear()
+    batcher.batches.clear()
+}
+
+/// Appends an `ExtractedSprite` for the current frame.
+pub fn SpriteBatcher.push_extracted(mut batcher: SpriteBatcher, move sprite: ExtractedSprite) {
+    batcher.sprites.push(move sprite)
+}
+
+/// Extracts a `Sprite` component with its `Anchor` and `GlobalTransform` into `batcher`.
+pub fn SpriteBatcher.extract_sprite(
+    mut batcher: SpriteBatcher,
+    main_entity: vogelleiche_ecs.entity.Entity,
+    sprite: vogelleiche_sprite.Sprite,
+    anchor: vogelleiche_sprite.Anchor,
+    global_transform: vogelleiche_transform.GlobalTransform,
+) {
+    batcher.sprites.push(ExtractedSprite.from_sprite(main_entity, sprite, anchor, global_transform))
+}
+
+/// Sorts extracted sprites back-to-front by `z_depth` (with deterministic entity-index tie-break),
+/// builds `SpriteInstance` payloads using `default_texture_size`, and merges adjacent sprites
+/// sharing the same `image_handle` into `SpriteBatch` ranges.
+pub fn SpriteBatcher.sort_and_batch(
+    mut batcher: SpriteBatcher,
+    default_texture_size: vogelleiche_math.Vec2,
+) {
+    batcher.instances.clear()
+    batcher.batches.clear()
+
+    if batcher.sprites.is_empty() {
+        return
+    }
+
+    batcher.sprites.sort_by { a, b =>
+        if a.z_depth < b.z_depth {
+            .Less
+        } else if a.z_depth > b.z_depth {
+            .Greater
+        } else if a.main_entity.bits < b.main_entity.bits {
+            .Less
+        } else if a.main_entity.bits > b.main_entity.bits {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let n = batcher.sprites.len()
+    let current_start: u64 = 0
+    let current_handle = batcher.sprites[0].image_handle
+    let current_z_min = batcher.sprites[0].z_depth
+    let current_z_max = batcher.sprites[0].z_depth
+
+    for i in 0..n {
+        let s_handle = batcher.sprites[i].image_handle
+        let s_z = batcher.sprites[i].z_depth
+        batcher.instances.push(SpriteInstance.from_extracted(batcher.sprites[i], default_texture_size))
+
+        if i > 0 {
+            if s_handle == current_handle {
+                if s_z < current_z_min {
+                    current_z_min = s_z
+                }
+                if s_z > current_z_max {
+                    current_z_max = s_z
+                }
+            } else {
+                batcher.batches.push(SpriteBatch {
+                    image_handle: current_handle
+                    range_start: current_start
+                    range_end: i
+                    z_min: current_z_min
+                    z_max: current_z_max
+                })
+                current_start = i
+                current_handle = s_handle
+                current_z_min = s_z
+                current_z_max = s_z
+            }
+        }
+    }
+
+    batcher.batches.push(SpriteBatch {
+        image_handle: current_handle
+        range_start: current_start
+        range_end: n
+        z_min: current_z_min
+        z_max: current_z_max
+    })
+}
+
+/// Packs all batched `SpriteInstance`s into a contiguous little-endian GPU instance buffer.
+pub fn SpriteBatcher.pack_instance_buffer(batcher: SpriteBatcher) -> Vec<u8> {
+    let total_bytes = batcher.instances.len() * SPRITE_INSTANCE_SIZE
+    let buf = std.bytes.Bytes.with_capacity(total_bytes)
+    for inst in batcher.instances {
+        push_sprite_vec4(mut buf, inst.i_model_transpose_col0)
+        push_sprite_vec4(mut buf, inst.i_model_transpose_col1)
+        push_sprite_vec4(mut buf, inst.i_model_transpose_col2)
+        push_sprite_vec4(mut buf, inst.i_color)
+        push_sprite_vec4(mut buf, inst.i_uv_offset_scale)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}

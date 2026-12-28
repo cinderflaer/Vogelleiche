@@ -1,0 +1,359 @@
+namespace vogelleiche_gizmos_render
+
+/// Render dimensionality for a gizmo pipeline specialization.
+@derive(Copy, Eq, Hash)
+pub enum GizmoDimension {
+    D2
+    D3
+}
+
+/// Pipeline specialization key for 2D and 3D line gizmo rendering.
+@derive(Copy, Eq)
+pub struct LineGizmoPipelineKey {
+    pub dimension: GizmoDimension
+    pub perspective: bool
+    pub strip: bool
+    pub line_style: vogelleiche_gizmos.GizmoLineStyle
+    pub joints: GizmoLineJoint
+    pub msaa_samples: u32
+    pub hdr: bool
+}
+
+/// Returns the default 2D `LineGizmoPipelineKey`.
+pub fn LineGizmoPipelineKey.default_2d() -> LineGizmoPipelineKey {
+    LineGizmoPipelineKey {
+        dimension: .D2
+        perspective: false
+        strip: false
+        line_style: .Solid
+        joints: .None
+        msaa_samples: 1
+        hdr: false
+    }
+}
+
+/// Returns the default 3D `LineGizmoPipelineKey`.
+pub fn LineGizmoPipelineKey.default_3d() -> LineGizmoPipelineKey {
+    LineGizmoPipelineKey {
+        dimension: .D3
+        perspective: false
+        strip: false
+        line_style: .Solid
+        joints: .None
+        msaa_samples: 1
+        hdr: true
+    }
+}
+
+/// Converts `key` into compile-time `ShaderDefVal` preprocessor definitions matching `lines.wesl` / `line_joints.wesl`.
+pub fn LineGizmoPipelineKey.to_shader_defs(key: LineGizmoPipelineKey) -> Vec<vogelleiche_shader.ShaderDefVal> {
+    let defs: Vec<vogelleiche_shader.ShaderDefVal> = []
+    match key.dimension {
+        .D2 => defs.push(.Bool("GIZMO_2D", true))
+        .D3 => defs.push(.Bool("GIZMO_3D", true))
+    }
+    if key.perspective {
+        defs.push(.Bool("PERSPECTIVE", true))
+    }
+    if key.strip {
+        defs.push(.Bool("LINE_STRIP", true))
+    }
+    if key.msaa_samples > 1 {
+        defs.push(.Bool("MULTISAMPLED", true))
+    }
+    if key.hdr {
+        defs.push(.Bool("HDR", true))
+    }
+    match key.line_style {
+        .Solid => defs.push(.Bool("LINE_STYLE_SOLID", true))
+        .Dotted => defs.push(.Bool("LINE_STYLE_DOTTED", true))
+        .Dashed { .. } => defs.push(.Bool("LINE_STYLE_DASHED", true))
+    }
+    match key.joints {
+        .None => {}
+        .Miter => defs.push(.Bool("JOINT_MITER", true))
+        .Bevel => defs.push(.Bool("JOINT_BEVEL", true))
+        .Round(_) => defs.push(.Bool("JOINT_ROUND", true))
+    }
+    defs
+}
+
+priv fn is_nan_f32(x: f32) -> bool {
+    x != x
+}
+
+priv fn is_nan_vec3(v: vogelleiche_math.Vec3) -> bool {
+    is_nan_f32(v.x) || is_nan_f32(v.y) || is_nan_f32(v.z)
+}
+
+priv fn vec3_sub(a: vogelleiche_math.Vec3, b: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    vogelleiche_math.Vec3.new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+priv fn vec3_add(a: vogelleiche_math.Vec3, b: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    vogelleiche_math.Vec3.new(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+priv fn vec3_scale(v: vogelleiche_math.Vec3, s: f32) -> vogelleiche_math.Vec3 {
+    vogelleiche_math.Vec3.new(v.x * s, v.y * s, v.z * s)
+}
+
+priv fn vec3_len(v: vogelleiche_math.Vec3) -> f32 {
+    vogelleiche_math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+}
+
+priv fn vec3_normalize_or_zero(v: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    let l = vec3_len(v)
+    if l > 0.000001 {
+        vec3_scale(v, 1.0 / l)
+    } else {
+        vogelleiche_math.Vec3.new(0.0, 0.0, 0.0)
+    }
+}
+
+priv fn vec3_dot(a: vogelleiche_math.Vec3, b: vogelleiche_math.Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn vec3_cross(a: vogelleiche_math.Vec3, b: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    vogelleiche_math.Vec3.new(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+}
+
+/// Tessellates corner joint triangles (`Miter`, `Bevel`, or `Round(resolution)`) for all interior
+/// vertices of connected line strips (splitting runs on `NaN` break sentinels).
+pub fn tessellate_strip_joints(
+    strip_positions: [vogelleiche_math.Vec3],
+    strip_colors: [vogelleiche_color.LinearRgba],
+    line_width: f32,
+    joints: GizmoLineJoint,
+) -> Vec<LineGizmoVertex> {
+    let out: Vec<LineGizmoVertex> = []
+    if joints == .None {
+        return out
+    }
+    let n = strip_positions.len()
+    if n < 3 || strip_colors.len() < n {
+        return out
+    }
+
+    let half_w = vogelleiche_math.max_f32(line_width * 0.5, 0.0001)
+    let miter_limit = half_w * 4.0
+
+    for i in 1..(n - 1) {
+        let p_prev = strip_positions[i - 1]
+        let p_curr = strip_positions[i]
+        let p_next = strip_positions[i + 1]
+        if is_nan_vec3(p_prev) || is_nan_vec3(p_curr) || is_nan_vec3(p_next) {
+            continue
+        }
+
+        let d_in = vec3_normalize_or_zero(vec3_sub(p_curr, p_prev))
+        let d_out = vec3_normalize_or_zero(vec3_sub(p_next, p_curr))
+        if vec3_len(d_in) < 0.5 || vec3_len(d_out) < 0.5 {
+            continue
+        }
+
+        // Plane normal for the corner (fallback to +Z for nearly collinear 2D segments)
+        let plane_n_raw = vec3_cross(d_in, d_out)
+        let plane_n = if vec3_len(plane_n_raw) > 0.0001 {
+            vec3_normalize_or_zero(plane_n_raw)
+        } else {
+            vogelleiche_math.Vec3.new(0.0, 0.0, 1.0)
+        }
+
+        // Outward perpendiculars on the exterior side of the bend
+        let n_in = vec3_normalize_or_zero(vec3_cross(d_in, plane_n))
+        let n_out = vec3_normalize_or_zero(vec3_cross(d_out, plane_n))
+        let e1 = vec3_add(p_curr, vec3_scale(n_in, half_w))
+        let e2 = vec3_add(p_curr, vec3_scale(n_out, half_w))
+        let col = strip_colors[i]
+
+        match joints {
+            .None => {}
+            .Bevel => {
+                // Single triangle bridging p_curr -> e1 -> e2
+                out.push(LineGizmoVertex.new(p_curr, col))
+                out.push(LineGizmoVertex.new(e1, col))
+                out.push(LineGizmoVertex.new(e2, col))
+            }
+            .Miter => {
+                let bisector = vec3_normalize_or_zero(vec3_add(n_in, n_out))
+                let cos_half = vogelleiche_math.max_f32(vec3_dot(bisector, n_in), 0.25)
+                let miter_len = vogelleiche_math.min_f32(half_w / cos_half, miter_limit)
+                let tip = vec3_add(p_curr, vec3_scale(bisector, miter_len))
+                // Two triangles forming the sharp miter quad (p_curr, e1, tip) + (p_curr, tip, e2)
+                out.push(LineGizmoVertex.new(p_curr, col))
+                out.push(LineGizmoVertex.new(e1, col))
+                out.push(LineGizmoVertex.new(tip, col))
+                out.push(LineGizmoVertex.new(p_curr, col))
+                out.push(LineGizmoVertex.new(tip, col))
+                out.push(LineGizmoVertex.new(e2, col))
+            }
+            .Round(resolution) => {
+                let steps: u32 = if resolution == 0 { 1 } else { resolution }
+                let cos_theta = vogelleiche_math.clamp_f32(vec3_dot(n_in, n_out), -1.0, 1.0)
+                let theta = vogelleiche_math.acos(cos_theta)
+                // Tangent in the corner plane orthogonal to n_in toward n_out
+                let tangent_raw = vec3_sub(n_out, vec3_scale(n_in, cos_theta))
+                let tangent = if vec3_len(tangent_raw) > 0.0001 {
+                    vec3_normalize_or_zero(tangent_raw)
+                } else {
+                    d_in
+                }
+                let prev_pt = e1
+                for s in 1..=steps {
+                    let frac = s.to_f64().to_f32() / steps.to_f64().to_f32()
+                    let angle = theta * frac
+                    let dir = vec3_add(
+                        vec3_scale(n_in, vogelleiche_math.cos(angle)),
+                        vec3_scale(tangent, vogelleiche_math.sin(angle)),
+                    )
+                    let next_pt = vec3_add(p_curr, vec3_scale(dir, half_w))
+                    out.push(LineGizmoVertex.new(p_curr, col))
+                    out.push(LineGizmoVertex.new(prev_pt, col))
+                    out.push(LineGizmoVertex.new(next_pt, col))
+                    prev_pt = next_pt
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Extracted GPU-ready render batch for a single gizmo group (line lists, line strips, and joints).
+pub struct GizmoRenderBatch {
+    pub group_name: str
+    pub uniform: LineGizmoUniform
+    pub pipeline_key: LineGizmoPipelineKey
+    pub list_vertices: Vec<LineGizmoVertex>
+    pub strip_vertices: Vec<LineGizmoVertex>
+    pub joint_vertices: Vec<LineGizmoVertex>
+}
+
+/// Number of disconnected line segments in `batch.list_vertices`.
+pub fn GizmoRenderBatch.list_segment_count(batch: GizmoRenderBatch) -> u64 {
+    batch.list_vertices.len() / 2
+}
+
+/// Number of connected strip segments in `batch.strip_vertices` (excluding NaN break sentinels).
+pub fn GizmoRenderBatch.strip_segment_count(batch: GizmoRenderBatch) -> u64 {
+    let n = batch.strip_vertices.len()
+    if n < 2 {
+        return 0
+    }
+    let count: u64 = 0
+    for i in 0..(n - 1) {
+        if !is_nan_vec3(batch.strip_vertices[i].position)
+            && !is_nan_vec3(batch.strip_vertices[i + 1].position)
+        {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Number of tessellated joint triangles in `batch.joint_vertices`.
+pub fn GizmoRenderBatch.joint_triangle_count(batch: GizmoRenderBatch) -> u64 {
+    batch.joint_vertices.len() / 3
+}
+
+priv fn pack_vertex_slice(verts: [LineGizmoVertex]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(verts.len() * LINE_GIZMO_VERTEX_SIZE)
+    for v in verts {
+        buf.push_u32_le(v.position.x.to_bits())
+        buf.push_u32_le(v.position.y.to_bits())
+        buf.push_u32_le(v.position.z.to_bits())
+        buf.push_u32_le(0)
+        buf.push_u32_le(v.color.red.to_bits())
+        buf.push_u32_le(v.color.green.to_bits())
+        buf.push_u32_le(v.color.blue.to_bits())
+        buf.push_u32_le(v.color.alpha.to_bits())
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Packs `batch.list_vertices` into contiguous 32-byte GPU vertex buffer bytes.
+pub fn GizmoRenderBatch.pack_list_vertex_bytes(batch: GizmoRenderBatch) -> Vec<u8> {
+    pack_vertex_slice(batch.list_vertices.view_of())
+}
+
+/// Packs `batch.strip_vertices` into contiguous 32-byte GPU vertex buffer bytes.
+pub fn GizmoRenderBatch.pack_strip_vertex_bytes(batch: GizmoRenderBatch) -> Vec<u8> {
+    pack_vertex_slice(batch.strip_vertices.view_of())
+}
+
+/// Packs `batch.joint_vertices` into contiguous 32-byte GPU vertex buffer bytes.
+pub fn GizmoRenderBatch.pack_joint_vertex_bytes(batch: GizmoRenderBatch) -> Vec<u8> {
+    pack_vertex_slice(batch.joint_vertices.view_of())
+}
+
+/// Extracts a `GizmoBuffer` and its `GizmoConfig` into a GPU-ready `GizmoRenderBatch`,
+/// including uniform packing and corner joint tessellation.
+pub fn extract_gizmo_batch(
+    move group_name: str,
+    buf: vogelleiche_gizmos.GizmoBuffer,
+    config: vogelleiche_gizmos.GizmoConfig,
+    world_from_local: vogelleiche_math.Affine3A,
+    dimension: GizmoDimension,
+    msaa_samples: u32,
+    hdr: bool,
+) -> GizmoRenderBatch {
+    let uniform = LineGizmoUniform.from_config(config, world_from_local, 0.0)
+    let has_strips = !buf.strip_positions.is_empty()
+    let joints = GizmoLineJoint.from_gizmos(config.line.joints)
+    let pipeline_key = LineGizmoPipelineKey {
+        dimension
+        perspective: config.line.perspective
+        strip: has_strips
+        line_style: config.line.style
+        joints
+        msaa_samples
+        hdr
+    }
+
+    let list_vertices: Vec<LineGizmoVertex> = []
+    let strip_vertices: Vec<LineGizmoVertex> = []
+    let joint_vertices: Vec<LineGizmoVertex> = []
+
+    if !config.enabled {
+        return GizmoRenderBatch {
+            group_name
+            uniform
+            pipeline_key
+            list_vertices
+            strip_vertices
+            joint_vertices
+        }
+    }
+
+    let list_n = std.num.min(buf.list_positions.len(), buf.list_colors.len())
+    for i in 0..list_n {
+        list_vertices.push(LineGizmoVertex.new(buf.list_positions[i], buf.list_colors[i]))
+    }
+
+    let strip_n = std.num.min(buf.strip_positions.len(), buf.strip_colors.len())
+    for i in 0..strip_n {
+        strip_vertices.push(LineGizmoVertex.new(buf.strip_positions[i], buf.strip_colors[i]))
+    }
+
+    joint_vertices = tessellate_strip_joints(
+        buf.strip_positions.view_of(),
+        buf.strip_colors.view_of(),
+        config.line.width,
+        joints,
+    )
+
+    GizmoRenderBatch {
+        group_name
+        uniform
+        pipeline_key
+        list_vertices
+        strip_vertices
+        joint_vertices
+    }
+}

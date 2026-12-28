@@ -1,0 +1,201 @@
+namespace vogelleiche_solari
+
+/// Component opting a 3D mesh entity into the Solari raytracing acceleration structure (BLAS/TLAS).
+@derive(Copy, Eq, Hash)
+pub struct RaytracingMesh3d {
+    pub mesh: vogelleiche_asset.handle.Handle
+}
+
+/// Constructs a `RaytracingMesh3d` wrapping `mesh`.
+pub fn RaytracingMesh3d.new(mesh: vogelleiche_asset.handle.Handle) -> RaytracingMesh3d {
+    RaytracingMesh3d { mesh }
+}
+
+/// Component binding a material asset handle for Solari raytracing scene shading.
+@derive(Copy, Eq, Hash)
+pub struct RaytracingMaterial3d {
+    pub material: vogelleiche_asset.handle.Handle
+}
+
+/// Constructs a `RaytracingMaterial3d` wrapping `material`.
+pub fn RaytracingMaterial3d.new(material: vogelleiche_asset.handle.Handle) -> RaytracingMaterial3d {
+    RaytracingMaterial3d { material }
+}
+
+/// Build flags for bottom-level acceleration structures (BLAS).
+pub const BLAS_FLAG_NONE: u32 = 0
+pub const BLAS_FLAG_PREFER_FAST_TRACE: u32 = 1 << 0
+pub const BLAS_FLAG_PREFER_FAST_BUILD: u32 = 1 << 1
+pub const BLAS_FLAG_ALLOW_COMPACTION: u32 = 1 << 2
+pub const BLAS_FLAG_ALLOW_UPDATE: u32 = 1 << 3
+
+/// Descriptor handle for a GPU bottom-level acceleration structure (BLAS) built from a mesh.
+@derive(Copy, Eq, Hash)
+pub struct BlasHandle {
+    pub id: u64
+    pub mesh: vogelleiche_asset.handle.Handle
+    pub vertex_count: u32
+    pub index_count: u32
+    pub build_flags: u32
+    pub compacted: bool
+}
+
+/// Creates a `BlasHandle` descriptor for `mesh`.
+pub fn BlasHandle.new(
+    id: u64,
+    mesh: vogelleiche_asset.handle.Handle,
+    vertex_count: u32,
+    index_count: u32,
+    build_flags: u32,
+) -> BlasHandle {
+    BlasHandle {
+        id
+        mesh
+        vertex_count
+        index_count
+        build_flags
+        compacted: false
+    }
+}
+
+/// Returns the number of triangles represented by `blas`.
+pub fn BlasHandle.triangle_count(blas: BlasHandle) -> u32 {
+    if blas.index_count > 0 {
+        blas.index_count / 3
+    } else {
+        blas.vertex_count / 3
+    }
+}
+
+/// Packed GPU byte size of one `TlasInstance` descriptor (64 bytes, 16-byte aligned).
+pub const TLAS_INSTANCE_SIZE: u64 = 64
+
+/// Top-level acceleration structure (TLAS) instance entry referencing a `BlasHandle`.
+@derive(Eq)
+pub struct TlasInstance {
+    pub blas_id: u64
+    pub transform: [vogelleiche_math.Vec4; 3]
+    pub custom_data: u32
+    pub mask: u8
+    pub material_id: u32
+    pub visible: bool
+}
+
+/// Constructs a `TlasInstance` from an `Affine3A` world transform.
+pub fn TlasInstance.from_affine(
+    blas_id: u64,
+    world_from_local: vogelleiche_math.Affine3A,
+    custom_data: u32,
+    mask: u8,
+    material_id: u32,
+) -> TlasInstance {
+    let m = world_from_local.matrix3
+    let t = world_from_local.translation
+    TlasInstance {
+        blas_id
+        transform: [
+            vogelleiche_math.Vec4.new(m.x_axis.x, m.y_axis.x, m.z_axis.x, t.x),
+            vogelleiche_math.Vec4.new(m.x_axis.y, m.y_axis.y, m.z_axis.y, t.y),
+            vogelleiche_math.Vec4.new(m.x_axis.z, m.y_axis.z, m.z_axis.z, t.z),
+        ]
+        custom_data
+        mask
+        material_id
+        visible: true
+    }
+}
+
+priv fn push_solari_vec4(mut buf: std.bytes.Bytes, v: vogelleiche_math.Vec4) {
+    buf.push_u32_le(v.x.to_bits())
+    buf.push_u32_le(v.y.to_bits())
+    buf.push_u32_le(v.z.to_bits())
+    buf.push_u32_le(v.w.to_bits())
+}
+
+/// Packs `inst` into 64 bytes of little-endian GPU TLAS instance data.
+pub fn TlasInstance.to_gpu_bytes(inst: TlasInstance) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(TLAS_INSTANCE_SIZE)
+    // 0..48: 3x4 row-major affine transform
+    push_solari_vec4(mut buf, inst.transform[0])
+    push_solari_vec4(mut buf, inst.transform[1])
+    push_solari_vec4(mut buf, inst.transform[2])
+    // 48..52: custom_data (24-bit) | mask (8-bit)
+    let packed_id_mask = (inst.custom_data & 0x00FFFFFF) | (inst.mask.to_u32() << 24)
+    buf.push_u32_le(packed_id_mask)
+    // 52..56: material_id
+    buf.push_u32_le(inst.material_id)
+    // 56..64: blas_id (u64)
+    buf.push_u64_le(inst.blas_id)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Raytracing scene binding registry tracking BLAS handles, TLAS instances, and light counts.
+pub struct SolariSceneBindings {
+    pub blas_handles: Vec<BlasHandle>
+    pub tlas_instances: Vec<TlasInstance>
+    pub light_count: u32
+    pub needs_previous_frame_data: bool
+    pub frame_index: u32
+    priv next_blas_id: u64
+}
+
+/// Creates an empty `SolariSceneBindings` registry.
+pub fn SolariSceneBindings.new() -> SolariSceneBindings {
+    SolariSceneBindings {
+        blas_handles: []
+        tlas_instances: []
+        light_count: 0
+        needs_previous_frame_data: false
+        frame_index: 0
+        next_blas_id: 1
+    }
+}
+
+/// Registers a mesh BLAS and returns its assigned `BlasHandle`.
+pub fn SolariSceneBindings.register_blas(
+    mut bindings: SolariSceneBindings,
+    mesh: vogelleiche_asset.handle.Handle,
+    vertex_count: u32,
+    index_count: u32,
+    build_flags: u32,
+) -> BlasHandle {
+    let id = bindings.next_blas_id
+    bindings.next_blas_id += 1
+    let handle = BlasHandle.new(id, mesh, vertex_count, index_count, build_flags)
+    bindings.blas_handles.push(handle)
+    handle
+}
+
+/// Appends a visible `TlasInstance` to `bindings`.
+pub fn SolariSceneBindings.add_tlas_instance(
+    mut bindings: SolariSceneBindings,
+    move instance: TlasInstance,
+) {
+    if instance.visible {
+        bindings.tlas_instances.push(move instance)
+    }
+}
+
+/// Clears per-frame TLAS instances while preserving registered BLAS handles.
+pub fn SolariSceneBindings.clear_instances(mut bindings: SolariSceneBindings) {
+    bindings.tlas_instances.clear()
+}
+
+/// Computes the total triangle count across all registered BLAS handles.
+pub fn SolariSceneBindings.total_blas_triangles(bindings: SolariSceneBindings) -> u64 {
+    let total: u64 = 0
+    for b in bindings.blas_handles {
+        total += b.triangle_count().to_u64()
+    }
+    total
+}
+
+/// Packs all active `TlasInstance`s into a contiguous little-endian GPU buffer.
+pub fn SolariSceneBindings.pack_tlas_buffer(bindings: SolariSceneBindings) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(bindings.tlas_instances.len() * TLAS_INSTANCE_SIZE)
+    for inst in bindings.tlas_instances {
+        let bytes = inst.to_gpu_bytes()
+        buf.push_bytes(bytes.view_of())
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
