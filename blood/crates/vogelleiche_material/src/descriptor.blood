@@ -1,0 +1,198 @@
+namespace vogelleiche_material
+
+/// Face culling mode applied during rasterization.
+@derive(Copy, Eq, Hash)
+pub enum CullMode {
+    None
+    Front
+    Back
+}
+
+/// Output of material pipeline specialization produced from a `MaterialDescriptor`
+/// and a `MaterialPipelineKey`.
+pub struct SpecializedMaterialPipeline {
+    pub key: MaterialPipelineKey
+    pub phase: MaterialRenderPhase
+    pub cull_mode: CullMode
+    pub depth_bias: f32
+    pub shader_defs: Vec<vogelleiche_shader.ShaderDefVal>
+    pub vertex_shader: Option<vogelleiche_asset.handle.Handle>
+    pub fragment_shader: Option<vogelleiche_asset.handle.Handle>
+}
+
+/// Complete material configuration describing shaders, transparency, culling,
+/// shader defs, bind group layout, and an optional specialization hook.
+pub struct MaterialDescriptor {
+    pub label: str
+    pub vertex_shader: Option<vogelleiche_asset.handle.Handle>
+    pub fragment_shader: Option<vogelleiche_asset.handle.Handle>
+    pub prepass_vertex_shader: Option<vogelleiche_asset.handle.Handle>
+    pub prepass_fragment_shader: Option<vogelleiche_asset.handle.Handle>
+    pub deferred_vertex_shader: Option<vogelleiche_asset.handle.Handle>
+    pub deferred_fragment_shader: Option<vogelleiche_asset.handle.Handle>
+    pub alpha_mode: AlphaMode
+    pub opaque_render_method: OpaqueRendererMethod
+    pub depth_bias: f32
+    pub cull_mode: CullMode
+    pub double_sided: bool
+    pub unlit: bool
+    pub reads_view_transmission_texture: bool
+    pub shadows_enabled: bool
+    pub prepass_enabled: bool
+    pub shader_defs: Vec<vogelleiche_shader.ShaderDefVal>
+    pub bind_group_layout: MaterialBindGroupLayout
+    pub specialize: Option<fn(MaterialPipelineKey, mut SpecializedMaterialPipeline)>
+}
+
+/// Creates a `MaterialDescriptor` with sensible defaults (opaque, forward, back-face culled, lit).
+pub fn MaterialDescriptor.new(move label: str) -> MaterialDescriptor {
+    let layout_label = "${label}_layout"
+    MaterialDescriptor {
+        label
+        vertex_shader: .None
+        fragment_shader: .None
+        prepass_vertex_shader: .None
+        prepass_fragment_shader: .None
+        deferred_vertex_shader: .None
+        deferred_fragment_shader: .None
+        alpha_mode: .Opaque
+        opaque_render_method: .Auto
+        depth_bias: 0.0
+        cull_mode: .Back
+        double_sided: false
+        unlit: false
+        reads_view_transmission_texture: false
+        shadows_enabled: true
+        prepass_enabled: true
+        shader_defs: []
+        bind_group_layout: MaterialBindGroupLayout.new(move layout_label, 2)
+        specialize: .None
+    }
+}
+
+/// Returns the effective face culling mode (`CullMode.None` when `double_sided` is true).
+pub fn MaterialDescriptor.effective_cull_mode(desc: MaterialDescriptor) -> CullMode {
+    if desc.double_sided {
+        .None
+    } else {
+        desc.cull_mode
+    }
+}
+
+/// Computes the `RenderPhaseType` for `desc` given the engine's `default_opaque_method`.
+pub fn MaterialDescriptor.render_phase_type(
+    desc: MaterialDescriptor,
+    default_opaque_method: OpaqueRendererMethod,
+) -> RenderPhaseType {
+    classify_render_phase(
+        desc.alpha_mode,
+        desc.opaque_render_method,
+        default_opaque_method,
+        desc.reads_view_transmission_texture,
+    )
+}
+
+/// Appends or replaces a `ShaderDefVal` by name in `defs`.
+priv fn upsert_shader_def(
+    mut defs: Vec<vogelleiche_shader.ShaderDefVal>,
+    move def: vogelleiche_shader.ShaderDefVal,
+) {
+    let target_name = def.name()
+    for i in 0..defs.len() {
+        if defs[i].name() == target_name {
+            defs[i] = move def
+            return
+        }
+    }
+    defs.push(move def)
+}
+
+/// Builds the merged list of `ShaderDefVal` entries for `desc`, combining built-in
+/// material flags, `desc.shader_defs`, and `extra_defs` (later definitions override earlier ones).
+pub fn MaterialDescriptor.build_shader_defs(
+    desc: MaterialDescriptor,
+    default_opaque_method: OpaqueRendererMethod,
+    extra_defs: [vogelleiche_shader.ShaderDefVal],
+) -> Vec<vogelleiche_shader.ShaderDefVal> {
+    let defs: Vec<vogelleiche_shader.ShaderDefVal> = []
+    let phase = desc.render_phase_type(default_opaque_method)
+
+    if desc.unlit {
+        upsert_shader_def(mut defs, .Bool("UNLIT", true))
+    }
+    if desc.double_sided {
+        upsert_shader_def(mut defs, .Bool("DOUBLE_SIDED", true))
+    }
+    if desc.prepass_enabled {
+        upsert_shader_def(mut defs, .Bool("PREPASS_ENABLED", true))
+    }
+    if desc.shadows_enabled {
+        upsert_shader_def(mut defs, .Bool("SHADOWS_ENABLED", true))
+    }
+    if phase is .Deferred {
+        upsert_shader_def(mut defs, .Bool("DEFERRED_RENDERING", true))
+    }
+    if desc.reads_view_transmission_texture {
+        upsert_shader_def(mut defs, .Bool("VIEW_TRANSMISSION_TEXTURE", true))
+    }
+    match desc.alpha_mode {
+        .Mask(_) => upsert_shader_def(mut defs, .Bool("ALPHA_MASK", true))
+        .AlphaToCoverage => upsert_shader_def(mut defs, .Bool("ALPHA_TO_COVERAGE", true))
+        .Premultiplied => upsert_shader_def(mut defs, .Bool("ALPHA_PREMULTIPLIED", true))
+        .Blend => upsert_shader_def(mut defs, .Bool("ALPHA_BLEND", true))
+        .Add => upsert_shader_def(mut defs, .Bool("ALPHA_ADD", true))
+        .Multiply => upsert_shader_def(mut defs, .Bool("ALPHA_MULTIPLY", true))
+        .Opaque => {}
+    }
+
+    for d in desc.shader_defs {
+        upsert_shader_def(mut defs, d.clone_def())
+    }
+    for d in extra_defs {
+        upsert_shader_def(mut defs, d.clone_def())
+    }
+    defs
+}
+
+/// Builds a `SpecializedMaterialPipeline` from `desc` and `key`, invoking `desc.specialize` if present.
+pub fn MaterialDescriptor.specialize_pipeline(
+    desc: MaterialDescriptor,
+    key: MaterialPipelineKey,
+    draw_function: DrawFunctionId,
+    default_opaque_method: OpaqueRendererMethod,
+) -> SpecializedMaterialPipeline {
+    let phase = MaterialRenderPhase.from_material(
+        desc.alpha_mode,
+        desc.opaque_render_method,
+        default_opaque_method,
+        desc.reads_view_transmission_texture,
+        draw_function,
+    )
+    let merged_defs = desc.build_shader_defs(default_opaque_method, key.shader_defs.view_of())
+    let vs = if phase.phase_type is .Deferred && desc.deferred_vertex_shader.is_some() {
+        desc.deferred_vertex_shader
+    } else {
+        desc.vertex_shader
+    }
+    let fs = if phase.phase_type is .Deferred && desc.deferred_fragment_shader.is_some() {
+        desc.deferred_fragment_shader
+    } else {
+        desc.fragment_shader
+    }
+
+    let specialized = SpecializedMaterialPipeline {
+        key: key.clone_key()
+        phase
+        cull_mode: desc.effective_cull_mode()
+        depth_bias: desc.depth_bias
+        shader_defs: merged_defs
+        vertex_shader: vs
+        fragment_shader: fs
+    }
+
+    if desc.specialize is .Some(hook) {
+        hook(key, mut specialized)
+    }
+
+    specialized
+}

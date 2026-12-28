@@ -1,0 +1,255 @@
+namespace vogelleiche_material
+
+/// Central registry storing `MaterialDescriptor` entries keyed by `AssetId`,
+/// computing render phases, building specialized shader definitions, and tracking
+/// dirty materials for render-world extraction.
+pub struct MaterialRegistry {
+    priv descriptors: Map<vogelleiche_asset.id.AssetId, MaterialDescriptor>
+    priv dirty: Vec<vogelleiche_asset.id.AssetId>
+    priv default_opaque_method: OpaqueRendererMethod
+    priv draw_functions: Map<RenderPhaseType, DrawFunctionId>
+}
+
+priv fn push_unique_asset_id(
+    mut list: Vec<vogelleiche_asset.id.AssetId>,
+    id: vogelleiche_asset.id.AssetId,
+) {
+    for existing in list {
+        if existing == id {
+            return
+        }
+    }
+    list.push(id)
+}
+
+priv fn remove_asset_id(
+    mut list: Vec<vogelleiche_asset.id.AssetId>,
+    id: vogelleiche_asset.id.AssetId,
+) {
+    let kept: Vec<vogelleiche_asset.id.AssetId> = []
+    for existing in list {
+        if existing != id {
+            kept.push(existing)
+        }
+    }
+    list = kept
+}
+
+/// Creates an empty `MaterialRegistry` defaulting opaque materials to `Forward`.
+pub fn MaterialRegistry.new() -> MaterialRegistry {
+    MaterialRegistry.with_default_opaque_method(.Forward)
+}
+
+/// Creates an empty `MaterialRegistry` with an explicit default `OpaqueRendererMethod`.
+pub fn MaterialRegistry.with_default_opaque_method(
+    method: OpaqueRendererMethod,
+) -> MaterialRegistry {
+    let resolved = method.resolve(.Forward)
+    MaterialRegistry {
+        descriptors: Map.new()
+        dirty: []
+        default_opaque_method: resolved
+        draw_functions: Map.new()
+    }
+}
+
+/// Returns the default `OpaqueRendererMethod` used when a material specifies `Auto`.
+pub fn MaterialRegistry.default_opaque_method(reg: MaterialRegistry) -> OpaqueRendererMethod {
+    reg.default_opaque_method
+}
+
+/// Updates the default `OpaqueRendererMethod`. If the effective method changes,
+/// all registered materials are marked dirty for re-extraction.
+pub fn MaterialRegistry.set_default_opaque_method(
+    mut reg: MaterialRegistry,
+    method: OpaqueRendererMethod,
+) {
+    let resolved = method.resolve(.Forward)
+    if reg.default_opaque_method == resolved {
+        return
+    }
+    reg.default_opaque_method = resolved
+    let ids: Vec<vogelleiche_asset.id.AssetId> = []
+    for id in reg.descriptors.keys_view() {
+        ids.push(id)
+    }
+    for id in ids {
+        push_unique_asset_id(mut reg.dirty, id)
+    }
+}
+
+/// Associates a `DrawFunctionId` with a `RenderPhaseType`.
+pub fn MaterialRegistry.set_draw_function(
+    mut reg: MaterialRegistry,
+    phase: RenderPhaseType,
+    draw_function: DrawFunctionId,
+) {
+    reg.draw_functions.insert(phase, draw_function)
+}
+
+/// Returns the `DrawFunctionId` registered for `phase`, or `DrawFunctionId.invalid()` if unset.
+pub fn MaterialRegistry.draw_function_for(
+    reg: MaterialRegistry,
+    phase: RenderPhaseType,
+) -> DrawFunctionId {
+    reg.draw_functions.lookup(phase) ?? DrawFunctionId.invalid()
+}
+
+/// Registers (or replaces) a `MaterialDescriptor` for `id` and marks `id` dirty.
+pub fn MaterialRegistry.register(
+    mut reg: MaterialRegistry,
+    id: vogelleiche_asset.id.AssetId,
+    move desc: MaterialDescriptor,
+) {
+    reg.descriptors.insert(id, move desc)
+    push_unique_asset_id(mut reg.dirty, id)
+}
+
+/// Replaces an existing descriptor for `id` and marks it dirty. Returns `false` if `id` is not registered.
+pub fn MaterialRegistry.update(
+    mut reg: MaterialRegistry,
+    id: vogelleiche_asset.id.AssetId,
+    move desc: MaterialDescriptor,
+) -> bool {
+    if !reg.descriptors.contains(id) {
+        return false
+    }
+    reg.descriptors.insert(id, move desc)
+    push_unique_asset_id(mut reg.dirty, id)
+    true
+}
+
+/// Removes a material descriptor by `id` and clears any pending dirty mark for it.
+pub fn MaterialRegistry.remove(
+    mut reg: MaterialRegistry,
+    id: vogelleiche_asset.id.AssetId,
+) -> Option<MaterialDescriptor> {
+    remove_asset_id(mut reg.dirty, id)
+    reg.descriptors.remove(id)
+}
+
+/// Returns a read-only view of the `MaterialDescriptor` for `id`, if registered.
+pub fn MaterialRegistry.get_view(
+    reg: MaterialRegistry,
+    id: vogelleiche_asset.id.AssetId,
+) -> Option<view MaterialDescriptor> {
+    reg.descriptors.get_view(id)
+}
+
+/// Returns `true` if `id` is registered in `reg`.
+pub fn MaterialRegistry.contains(
+    reg: MaterialRegistry,
+    id: vogelleiche_asset.id.AssetId,
+) -> bool {
+    reg.descriptors.contains(id)
+}
+
+/// Returns the number of registered materials.
+pub fn MaterialRegistry.len(reg: MaterialRegistry) -> u64 {
+    reg.descriptors.len()
+}
+
+/// Returns `true` if no materials are registered.
+pub fn MaterialRegistry.is_empty(reg: MaterialRegistry) -> bool {
+    reg.descriptors.len() == 0
+}
+
+/// Computes the `RenderPhaseType` for the registered material `id`.
+pub fn MaterialRegistry.render_phase_for(
+    reg: MaterialRegistry,
+    id: vogelleiche_asset.id.AssetId,
+) -> Option<RenderPhaseType> {
+    if reg.descriptors.get_view(id) is .Some(desc) {
+        .Some(desc.render_phase_type(reg.default_opaque_method))
+    } else {
+        .None
+    }
+}
+
+/// Computes the full `MaterialRenderPhase` (including draw function) for `id`.
+pub fn MaterialRegistry.material_render_phase_for(
+    reg: MaterialRegistry,
+    id: vogelleiche_asset.id.AssetId,
+) -> Option<MaterialRenderPhase> {
+    if reg.descriptors.get_view(id) is .Some(desc) {
+        let phase_type = desc.render_phase_type(reg.default_opaque_method)
+        let draw_fn = reg.draw_function_for(phase_type)
+        let resolved = desc.opaque_render_method.resolve(reg.default_opaque_method)
+        .Some(MaterialRenderPhase.new(phase_type, draw_fn, resolved))
+    } else {
+        .None
+    }
+}
+
+/// Builds the specialized `ShaderDefVal` list for `id`, merging `extra_defs`.
+pub fn MaterialRegistry.shader_defs_for(
+    reg: MaterialRegistry,
+    id: vogelleiche_asset.id.AssetId,
+    extra_defs: [vogelleiche_shader.ShaderDefVal],
+) -> Option<Vec<vogelleiche_shader.ShaderDefVal>> {
+    if reg.descriptors.get_view(id) is .Some(desc) {
+        .Some(desc.build_shader_defs(reg.default_opaque_method, extra_defs))
+    } else {
+        .None
+    }
+}
+
+/// Runs pipeline specialization for `id` with `key`, invoking the descriptor's `specialize` hook if set.
+pub fn MaterialRegistry.specialize_for(
+    reg: MaterialRegistry,
+    id: vogelleiche_asset.id.AssetId,
+    key: MaterialPipelineKey,
+) -> Option<SpecializedMaterialPipeline> {
+    if reg.descriptors.get_view(id) is .Some(desc) {
+        let phase_type = desc.render_phase_type(reg.default_opaque_method)
+        let draw_fn = reg.draw_function_for(phase_type)
+        .Some(desc.specialize_pipeline(key, draw_fn, reg.default_opaque_method))
+    } else {
+        .None
+    }
+}
+
+/// Manually marks a registered material `id` as dirty for render extraction.
+pub fn MaterialRegistry.mark_dirty(
+    mut reg: MaterialRegistry,
+    id: vogelleiche_asset.id.AssetId,
+) {
+    if reg.descriptors.contains(id) {
+        push_unique_asset_id(mut reg.dirty, id)
+    }
+}
+
+/// Returns `true` if `id` is currently in the dirty list.
+pub fn MaterialRegistry.is_dirty(
+    reg: MaterialRegistry,
+    id: vogelleiche_asset.id.AssetId,
+) -> bool {
+    for dirty_id in reg.dirty {
+        if dirty_id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the number of dirty materials awaiting extraction.
+pub fn MaterialRegistry.dirty_count(reg: MaterialRegistry) -> u64 {
+    reg.dirty.len()
+}
+
+/// Drains and returns all dirty material `AssetId`s for render extraction.
+pub fn MaterialRegistry.take_dirty(
+    mut reg: MaterialRegistry,
+) -> Vec<vogelleiche_asset.id.AssetId> {
+    let out: Vec<vogelleiche_asset.id.AssetId> = []
+    for id in reg.dirty {
+        out.push(id)
+    }
+    reg.dirty.clear()
+    out
+}
+
+/// Clears all dirty flags without returning them.
+pub fn MaterialRegistry.clear_dirty(mut reg: MaterialRegistry) {
+    reg.dirty.clear()
+}
