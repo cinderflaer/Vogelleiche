@@ -1,0 +1,300 @@
+namespace vogelleiche_audio
+
+priv const HALF_PI: f32 = 1.57079632679489661923
+
+/// Configuration parameters for the Pure-Blood analytical KEMAR-modeled binaural HRTF spatializer.
+@derive(Copy, Eq)
+pub struct HrtfConfig {
+    pub sample_rate: u32
+    /// Effective spherical head radius in meters (KEMAR average `0.0875` m).
+    pub head_radius: f32
+    /// Speed of sound in air in m/s (`343.0` m/s).
+    pub speed_of_sound: f32
+    /// Minimum distance clamp for inverse-distance attenuation.
+    pub min_distance: f32
+    /// Maximum distance clamp for air absorption and attenuation.
+    pub max_distance: f32
+    /// High-frequency air absorption factor per meter.
+    pub air_absorption: f32
+}
+
+/// Returns default KEMAR-modeled HRTF settings at `sample_rate` Hz.
+pub fn HrtfConfig.default(sample_rate: u32) -> HrtfConfig {
+    HrtfConfig {
+        sample_rate: if sample_rate == 0 { 44100 } else { sample_rate }
+        head_radius: 0.0875
+        speed_of_sound: 343.0
+        min_distance: 0.5
+        max_distance: 100.0
+        air_absorption: 0.02
+    }
+}
+
+/// Spherical listener-relative coordinates for binaural HRTF rendering.
+///
+/// Convention: right-handed listener frame where `-Z` is forward, `+X` is right, `+Y` is up.
+/// - `azimuth`: `0` = straight ahead (`-Z`), `+PI/2` = right (`+X`), `-PI/2` = left (`-X`).
+/// - `elevation`: `0` = horizontal plane, `+PI/2` = directly above (`+Y`), `-PI/2` = below (`-Y`).
+@derive(Copy, Eq)
+pub struct HrtfCoords {
+    pub azimuth: f32
+    pub elevation: f32
+    pub distance: f32
+}
+
+/// Computes `HrtfCoords` from a vector already in listener-local space (`+X` right, `+Y` up, `-Z` forward).
+pub fn HrtfCoords.from_relative_pos(rel_pos: vogelleiche_math.Vec3) -> HrtfCoords {
+    let dist = rel_pos.length()
+    if !std.f32.is_finite(dist) || dist < 1.0e-6 {
+        return HrtfCoords {
+            azimuth: 0.0
+            elevation: 0.0
+            distance: 0.0
+        }
+    }
+    let nx = rel_pos.x / dist
+    let ny = std.f32.clamp(rel_pos.y / dist, -1.0, 1.0)
+    let nz = rel_pos.z / dist
+    // Forward is -Z, right is +X.
+    let azimuth = std.f32.atan2(nx, -nz)
+    let elevation = std.f32.asin(ny)
+    HrtfCoords {
+        azimuth
+        elevation
+        distance: dist
+    }
+}
+
+/// Computes `HrtfCoords` from a world-space listener `GlobalTransform` and emitter position.
+pub fn HrtfCoords.from_transforms(
+    listener: vogelleiche_transform.GlobalTransform,
+    emitter_pos: vogelleiche_math.Vec3,
+) -> HrtfCoords {
+    let delta = emitter_pos.sub(listener.translation())
+    let (_, rot, _) = listener.to_scale_rotation_translation()
+    let local_pos = rot.inverse().mul_vec3(delta)
+    HrtfCoords.from_relative_pos(local_pos)
+}
+
+priv struct FractionalDelayLine {
+    buffer: Vec<f32>
+    write_idx: u64
+}
+
+priv fn FractionalDelayLine.new(max_samples: u64) -> FractionalDelayLine {
+    let size = if max_samples < 4 { 4 } else { max_samples + 2 }
+    FractionalDelayLine {
+        buffer: Vec.filled<f32>(size, 0.0)
+        write_idx: 0
+    }
+}
+
+priv fn FractionalDelayLine.reset(mut d: FractionalDelayLine) {
+    for i in 0..d.buffer.len() {
+        d.buffer[i] = 0.0
+    }
+    d.write_idx = 0
+}
+
+priv fn FractionalDelayLine.push_and_read(mut d: FractionalDelayLine, input: f32, delay_samples: f32) -> f32 {
+    let n = d.buffer.len()
+    d.buffer[d.write_idx] = if std.f32.is_finite(input) { input } else { 0.0 }
+
+    let max_d = (n - 2).to_f32()
+    let clamped_d = std.f32.clamp(if std.f32.is_finite(delay_samples) { delay_samples } else { 0.0 }, 0.0, max_d)
+    let d_floor = std.f32.floor(clamped_d).to_u64()
+    let frac = clamped_d - d_floor.to_f32()
+
+    let idx0 = (d.write_idx + n - (d_floor % n)) % n
+    let idx1 = (idx0 + n - 1) % n
+    let s0 = d.buffer[idx0]
+    let s1 = d.buffer[idx1]
+
+    d.write_idx = (d.write_idx + 1) % n
+    s0 + (s1 - s0) * frac
+}
+
+/// Pure-Blood analytical KEMAR-modeled binaural HRTF spatializer.
+///
+/// Models:
+/// - Woodworth-Schlosberg Interaural Time Difference (ITD) via fractional delay lines.
+/// - Brown-Duda spherical head-shadow low-pass filter & Interaural Level Difference (ILD).
+/// - Elevation-dependent pinna notch cue (`~6..10 kHz`).
+/// - Inverse-distance attenuation and high-frequency air absorption.
+pub struct HrtfSpatializer {
+    pub config: HrtfConfig
+    pub coords: HrtfCoords
+    priv delay_l: FractionalDelayLine
+    priv delay_r: FractionalDelayLine
+    priv shadow_l: BiquadFilter
+    priv shadow_r: BiquadFilter
+    priv pinna_l: BiquadFilter
+    priv pinna_r: BiquadFilter
+    priv air_lpf: BiquadFilter
+    priv itd_l_samples: f32
+    priv itd_r_samples: f32
+    priv gain_l: f32
+    priv gain_r: f32
+}
+
+/// Creates a new `HrtfSpatializer` initialized to straight ahead at `min_distance`.
+pub fn HrtfSpatializer.new(config: HrtfConfig) -> HrtfSpatializer {
+    let sr = if config.sample_rate == 0 { 44100 } else { config.sample_rate }
+    let cfg = HrtfConfig { sample_rate: sr, ..config }
+    let sr_f = sr.to_f32()
+    // Max ITD is roughly (r / c) * (1 + pi/2) ~= 0.66 ms (~32 samples at 48 kHz); allocate 128 samples safely.
+    let max_delay = std.f32.ceil(sr_f * 0.005).to_u64() + 16
+    let h = HrtfSpatializer {
+        config: cfg
+        coords: HrtfCoords { azimuth: 0.0, elevation: 0.0, distance: cfg.min_distance }
+        delay_l: FractionalDelayLine.new(max_delay)
+        delay_r: FractionalDelayLine.new(max_delay)
+        shadow_l: BiquadFilter.low_pass(sr_f, sr_f * 0.45, 0.70710678)
+        shadow_r: BiquadFilter.low_pass(sr_f, sr_f * 0.45, 0.70710678)
+        pinna_l: BiquadFilter.from_coeffs(compute_notch_coeffs(sr_f, 7500.0, 3.0), sr_f)
+        pinna_r: BiquadFilter.from_coeffs(compute_notch_coeffs(sr_f, 7500.0, 3.0), sr_f)
+        air_lpf: BiquadFilter.low_pass(sr_f, sr_f * 0.45, 0.70710678)
+        itd_l_samples: 0.0
+        itd_r_samples: 0.0
+        gain_l: 1.0
+        gain_r: 1.0
+    }
+    let init_coords = h.coords
+    h.set_coords(init_coords)
+    h
+}
+
+/// Updates the spatializer's ITD, head-shadow ILD, pinna elevation notch, and distance cues.
+pub fn HrtfSpatializer.set_coords(mut h: HrtfSpatializer, coords: HrtfCoords) {
+    h.coords = coords
+    let sr_f = h.config.sample_rate.to_f32()
+
+    // Interaural lateral angle: sin(theta) = sin(azimuth) * cos(elevation).
+    // Positive lateral means emitter is toward the right ear (+X).
+    let lateral = std.f32.clamp(
+        std.f32.sin(coords.azimuth) * std.f32.cos(coords.elevation),
+        -1.0,
+        1.0,
+    )
+    let theta = std.f32.asin(std.f32.abs(lateral))
+
+    // Woodworth-Schlosberg ITD formula: (r / c) * (sin(theta) + theta).
+    let speed = std.f32.max(h.config.speed_of_sound, 1.0)
+    let itd_secs = (h.config.head_radius / speed) * (std.f32.sin(theta) + theta)
+    let itd_samples = itd_secs * sr_f
+
+    if lateral >= 0.0 {
+        // Source is on the right: left ear is delayed, right ear is immediate.
+        h.itd_l_samples = itd_samples
+        h.itd_r_samples = 0.0
+    } else {
+        // Source is on the left: right ear is delayed, left ear is immediate.
+        h.itd_l_samples = 0.0
+        h.itd_r_samples = itd_samples
+    }
+
+    // Distance attenuation (inverse distance with min_distance clamp).
+    let min_d = std.f32.max(h.config.min_distance, 0.01)
+    let clamped_d = std.f32.clamp(
+        if std.f32.is_finite(coords.distance) { coords.distance } else { min_d },
+        min_d,
+        std.f32.max(h.config.max_distance, min_d),
+    )
+    let dist_atten = min_d / clamped_d
+
+    // Spherical head-shadow ILD gain + cutoff frequency.
+    // Near ear receives slight pinna/baffle boost (~+1.5 dB -> 1.18), far ear is attenuated (~0.45 at 90 deg).
+    let shadow_amount = std.f32.abs(lateral)
+    let near_gain = 1.0 + 0.15 * shadow_amount
+    let far_gain = 1.0 - 0.55 * shadow_amount
+
+    let open_cutoff = std.f32.min(sr_f * 0.45, 18000.0)
+    let shadowed_cutoff = std.f32.max(1400.0, open_cutoff * (1.0 - 0.88 * shadow_amount))
+
+    if lateral >= 0.0 {
+        h.gain_r = dist_atten * near_gain
+        h.gain_l = dist_atten * far_gain
+        h.shadow_r.set_params(.LowPass, open_cutoff, 0.70710678, 0.0)
+        h.shadow_l.set_params(.LowPass, shadowed_cutoff, 0.70710678, 0.0)
+    } else {
+        h.gain_l = dist_atten * near_gain
+        h.gain_r = dist_atten * far_gain
+        h.shadow_l.set_params(.LowPass, open_cutoff, 0.70710678, 0.0)
+        h.shadow_r.set_params(.LowPass, shadowed_cutoff, 0.70710678, 0.0)
+    }
+
+    // Elevation-dependent pinna notch (KEMAR cue: rises from ~5.5 kHz below ear level to ~10.5 kHz above).
+    let el_norm = std.f32.clamp(coords.elevation / HALF_PI, -1.0, 1.0)
+    let notch_hz = std.f32.clamp(7500.0 + 3000.0 * el_norm, 2500.0, sr_f * 0.45)
+    let notch_q = 2.5 + 1.5 * std.f32.abs(el_norm)
+    let notch_coeffs = compute_notch_coeffs(sr_f, notch_hz, notch_q)
+    h.pinna_l.set_coeffs(notch_coeffs)
+    h.pinna_r.set_coeffs(notch_coeffs)
+
+    // Distance-dependent air absorption low-pass filter.
+    let excess_dist = std.f32.max(clamped_d - min_d, 0.0)
+    let air_cutoff = std.f32.clamp(
+        open_cutoff * std.f32.exp(-h.config.air_absorption * excess_dist),
+        1200.0,
+        open_cutoff,
+    )
+    h.air_lpf.set_params(.LowPass, air_cutoff, 0.70710678, 0.0)
+}
+
+/// Updates HRTF coordinates directly from listener transform and world emitter position.
+pub fn HrtfSpatializer.set_positions(
+    mut h: HrtfSpatializer,
+    listener: vogelleiche_transform.GlobalTransform,
+    emitter_pos: vogelleiche_math.Vec3,
+) {
+    h.set_coords(HrtfCoords.from_transforms(listener, emitter_pos))
+}
+
+/// Returns the signed Interaural Time Difference in samples (`left_delay - right_delay`).
+///
+/// Positive when the source is to the right (left ear delayed); negative when to the left.
+pub fn HrtfSpatializer.current_itd_samples(h: HrtfSpatializer) -> f32 {
+    h.itd_l_samples - h.itd_r_samples
+}
+
+/// Returns the current `(left, right)` broad-band ILD + distance gains.
+pub fn HrtfSpatializer.current_ear_gains(h: HrtfSpatializer) -> (f32, f32) {
+    (h.gain_l, h.gain_r)
+}
+
+/// Clears all internal delay lines and filter states.
+pub fn HrtfSpatializer.reset(mut h: HrtfSpatializer) {
+    h.delay_l.reset()
+    h.delay_r.reset()
+    h.shadow_l.reset()
+    h.shadow_r.reset()
+    h.pinna_l.reset()
+    h.pinna_r.reset()
+    h.air_lpf.reset()
+}
+
+/// Processes one mono input sample into a binaural stereo `(left, right)` pair.
+pub fn HrtfSpatializer.process_sample(mut h: HrtfSpatializer, mono: f32) -> (f32, f32) {
+    let air_filtered = h.air_lpf.process_mono_sample(mono)
+    let dl = h.delay_l.push_and_read(air_filtered, h.itd_l_samples)
+    let dr = h.delay_r.push_and_read(air_filtered, h.itd_r_samples)
+
+    let sl = h.shadow_l.process_mono_sample(dl)
+    let sr = h.shadow_r.process_mono_sample(dr)
+
+    let pl = h.pinna_l.process_mono_sample(sl)
+    let pr = h.pinna_r.process_mono_sample(sr)
+
+    (pl * h.gain_l, pr * h.gain_r)
+}
+
+/// Processes a slice of mono samples into interleaved stereo `[L0, R0, L1, R1, ...]`.
+pub fn HrtfSpatializer.process_block(mut h: HrtfSpatializer, mono_in: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(mono_in.len() * 2)
+    for i in 0..mono_in.len() {
+        let (l, r) = h.process_sample(mono_in[i])
+        out.push(l)
+        out.push(r)
+    }
+    out
+}

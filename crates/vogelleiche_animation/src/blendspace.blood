@@ -1,0 +1,403 @@
+namespace vogelleiche_animation
+
+/// Resulting blend contribution for a single clip ID from a 1D or 2D blend space.
+@derive(Copy, Eq)
+pub struct BlendWeight {
+    pub clip_id: u64
+    pub weight: f32
+}
+
+/// A sample point in a 1D blend space.
+@derive(Copy, Eq)
+pub struct BlendPoint1d {
+    pub x: f32
+    pub clip_id: u64
+}
+
+/// 1D parameter blend space interpolating linearly across sorted `(x, clip_id)` points.
+pub struct BlendSpace1d {
+    pub points: Vec<BlendPoint1d>
+}
+
+/// Creates an empty `BlendSpace1d`.
+pub fn BlendSpace1d.new() -> BlendSpace1d {
+    BlendSpace1d { points: [] }
+}
+
+/// Inserts `(x, clip_id)` keeping points sorted in ascending `x` order.
+pub fn BlendSpace1d.add_point(mut bs: BlendSpace1d, x: f32, clip_id: u64) {
+    let safe_x = if std.f32.is_finite(x) { x } else { 0.0 }
+    let pt = BlendPoint1d { x: safe_x, clip_id }
+    bs.points.push(pt)
+    let i = bs.points.len() - 1
+    while i > 0 && bs.points[i - 1].x > bs.points[i].x {
+        let tmp = bs.points[i - 1]
+        bs.points[i - 1] = bs.points[i]
+        bs.points[i] = tmp
+        i -= 1
+    }
+}
+
+/// Evaluates clip weights at parameter `x`. Non-negative weights always sum to `1.0` when non-empty.
+pub fn BlendSpace1d.evaluate(bs: BlendSpace1d, x: f32) -> Vec<BlendWeight> {
+    let n = bs.points.len()
+    if n == 0 {
+        return []
+    }
+    let q = if std.f32.is_finite(x) { x } else { bs.points[0].x }
+    if n == 1 || q <= bs.points[0].x {
+        return [BlendWeight { clip_id: bs.points[0].clip_id, weight: 1.0 }]
+    }
+    if q >= bs.points[n - 1].x {
+        return [BlendWeight { clip_id: bs.points[n - 1].clip_id, weight: 1.0 }]
+    }
+
+    for i in 0..(n - 1) {
+        let a = bs.points[i]
+        let b = bs.points[i + 1]
+        if q >= a.x && q <= b.x {
+            let span = b.x - a.x
+            if span <= 1.0e-7 {
+                return [BlendWeight { clip_id: a.clip_id, weight: 1.0 }]
+            }
+            let t = std.f32.clamp((q - a.x) / span, 0.0, 1.0)
+            if t <= 1.0e-6 {
+                return [BlendWeight { clip_id: a.clip_id, weight: 1.0 }]
+            }
+            if t >= 1.0 - 1.0e-6 {
+                return [BlendWeight { clip_id: b.clip_id, weight: 1.0 }]
+            }
+            return [
+                BlendWeight { clip_id: a.clip_id, weight: 1.0 - t },
+                BlendWeight { clip_id: b.clip_id, weight: t },
+            ]
+        }
+    }
+
+    [BlendWeight { clip_id: bs.points[n - 1].clip_id, weight: 1.0 }]
+}
+
+// --- 2D BlendSpace with Bowyer-Watson Delaunay Triangulation ---
+
+/// A 2D parameter sample point bound to `clip_id`.
+@derive(Copy, Eq)
+pub struct BlendPoint2d {
+    pub pos: vogelleiche_math.Vec2
+    pub clip_id: u64
+}
+
+/// Index triangle into `BlendSpace2d.points`.
+@derive(Copy, Eq)
+pub struct BlendTriangle {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+}
+
+@derive(Copy, Eq)
+priv struct Edge2d {
+    u: u64
+    v: u64
+}
+
+priv fn edge_eq(e1: Edge2d, e2: Edge2d) -> bool {
+    (e1.u == e2.u && e1.v == e2.v) || (e1.u == e2.v && e1.v == e2.u)
+}
+
+/// Returns `true` if `p` lies strictly inside the circumcircle of triangle `(a, b, c)`.
+priv fn in_circumcircle(
+    p: vogelleiche_math.Vec2,
+    a: vogelleiche_math.Vec2,
+    b: vogelleiche_math.Vec2,
+    c: vogelleiche_math.Vec2,
+) -> bool {
+    let ax = a.x.to_f64() - p.x.to_f64()
+    let ay = a.y.to_f64() - p.y.to_f64()
+    let bx = b.x.to_f64() - p.x.to_f64()
+    let by = b.y.to_f64() - p.y.to_f64()
+    let cx = c.x.to_f64() - p.x.to_f64()
+    let cy = c.y.to_f64() - p.y.to_f64()
+
+    let orient = (b.x.to_f64() - a.x.to_f64()) * (c.y.to_f64() - a.y.to_f64())
+        - (b.y.to_f64() - a.y.to_f64()) * (c.x.to_f64() - a.x.to_f64())
+
+    let det = (ax * ax + ay * ay) * (bx * cy - cx * by)
+        - (bx * bx + by * by) * (ax * cy - cx * ay)
+        + (cx * cx + cy * cy) * (ax * by - bx * ay)
+
+    if orient >= 0.0 {
+        det > 1.0e-9
+    } else {
+        det < -1.0e-9
+    }
+}
+
+priv fn barycentric_coords(
+    p: vogelleiche_math.Vec2,
+    a: vogelleiche_math.Vec2,
+    b: vogelleiche_math.Vec2,
+    c: vogelleiche_math.Vec2,
+) -> Option<(f32, f32, f32)> {
+    let v0 = b.sub(a)
+    let v1 = c.sub(a)
+    let v2 = p.sub(a)
+
+    let d00 = v0.dot(v0)
+    let d01 = v0.dot(v1)
+    let d11 = v1.dot(v1)
+    let d20 = v2.dot(v0)
+    let d21 = v2.dot(v1)
+
+    let denom = d00 * d11 - d01 * d01
+    if std.f32.abs(denom) < 1.0e-10 {
+        return .None
+    }
+    let inv = 1.0 / denom
+    let v = (d11 * d20 - d01 * d21) * inv
+    let w = (d00 * d21 - d01 * d20) * inv
+    let u = 1.0 - v - w
+    .Some((u, v, w))
+}
+
+priv fn closest_point_on_segment(
+    p: vogelleiche_math.Vec2,
+    a: vogelleiche_math.Vec2,
+    b: vogelleiche_math.Vec2,
+) -> (f32, f32) {
+    let ab = b.sub(a)
+    let len_sq = ab.length_squared()
+    if len_sq < 1.0e-10 {
+        let d = p.sub(a).length_squared()
+        return (0.0, d)
+    }
+    let t = std.f32.clamp(p.sub(a).dot(ab) / len_sq, 0.0, 1.0)
+    let proj = a.add(ab.mul_scalar(t))
+    (t, p.sub(proj).length_squared())
+}
+
+/// 2D parameter blend space using Delaunay triangulation and barycentric interpolation
+/// with clamped boundary projection outside the convex hull.
+pub struct BlendSpace2d {
+    pub points: Vec<BlendPoint2d>
+    pub triangles: Vec<BlendTriangle>
+}
+
+/// Creates an empty `BlendSpace2d`.
+pub fn BlendSpace2d.new() -> BlendSpace2d {
+    BlendSpace2d {
+        points: []
+        triangles: []
+    }
+}
+
+/// Adds a 2D sample point `(pos, clip_id)` and rebuilds the Delaunay triangulation.
+pub fn BlendSpace2d.add_point(mut bs: BlendSpace2d, pos: vogelleiche_math.Vec2, clip_id: u64) {
+    let sx = if std.f32.is_finite(pos.x) { pos.x } else { 0.0 }
+    let sy = if std.f32.is_finite(pos.y) { pos.y } else { 0.0 }
+    bs.points.push(BlendPoint2d {
+        pos: vogelleiche_math.Vec2.new(sx, sy)
+        clip_id
+    })
+    bs.rebuild_triangulation()
+}
+
+/// Rebuilds the 2D Bowyer-Watson Delaunay triangulation over `bs.points`.
+pub fn BlendSpace2d.rebuild_triangulation(mut bs: BlendSpace2d) {
+    let n = bs.points.len()
+    bs.triangles = []
+    if n < 3 {
+        return
+    }
+
+    // Compute bounding box for super-triangle.
+    let min_x = bs.points[0].pos.x
+    let max_x = bs.points[0].pos.x
+    let min_y = bs.points[0].pos.y
+    let max_y = bs.points[0].pos.y
+    for i in 1..n {
+        let p = bs.points[i].pos
+        min_x = std.f32.min(min_x, p.x)
+        max_x = std.f32.max(max_x, p.x)
+        min_y = std.f32.min(min_y, p.y)
+        max_y = std.f32.max(max_y, p.y)
+    }
+
+    let dx = max_x - min_x
+    let dy = max_y - min_y
+    let dmax = std.f32.max(std.f32.max(dx, dy), 1.0)
+    let mid_x = (min_x + max_x) * 0.5
+    let mid_y = (min_y + max_y) * 0.5
+
+    // Working vertex list: original points [0..n] + 3 super-triangle vertices [n, n+1, n+2].
+    let verts: Vec<vogelleiche_math.Vec2> = Vec.with_capacity(n + 3)
+    for i in 0..n {
+        verts.push(bs.points[i].pos)
+    }
+    verts.push(vogelleiche_math.Vec2.new(mid_x - 20.0 * dmax, mid_y - dmax))
+    verts.push(vogelleiche_math.Vec2.new(mid_x, mid_y + 20.0 * dmax))
+    verts.push(vogelleiche_math.Vec2.new(mid_x + 20.0 * dmax, mid_y - dmax))
+
+    let tris: Vec<BlendTriangle> = [BlendTriangle { a: n, b: n + 1, c: n + 2 }]
+
+    for i in 0..n {
+        let p = verts[i]
+        let bad_flags = Vec.filled<bool>(tris.len(), false)
+        let poly_edges: Vec<Edge2d> = []
+
+        for t_idx in 0..tris.len() {
+            let t = tris[t_idx]
+            if in_circumcircle(p, verts[t.a], verts[t.b], verts[t.c]) {
+                bad_flags[t_idx] = true
+                poly_edges.push(Edge2d { u: t.a, v: t.b })
+                poly_edges.push(Edge2d { u: t.b, v: t.c })
+                poly_edges.push(Edge2d { u: t.c, v: t.a })
+            }
+        }
+
+        let next_tris: Vec<BlendTriangle> = []
+        for t_idx in 0..tris.len() {
+            if !bad_flags[t_idx] {
+                next_tris.push(tris[t_idx])
+            }
+        }
+
+        // Keep only boundary edges (edges appearing once among bad triangles).
+        for e_idx in 0..poly_edges.len() {
+            let shared = for other in 0..poly_edges.len() {
+                if e_idx != other && edge_eq(poly_edges[e_idx], poly_edges[other]) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !shared {
+                next_tris.push(BlendTriangle {
+                    a: poly_edges[e_idx].u
+                    b: poly_edges[e_idx].v
+                    c: i
+                })
+            }
+        }
+        tris = move next_tris
+    }
+
+    // Remove triangles referencing super-triangle vertices or degenerate zero-area triangles.
+    let final_tris: Vec<BlendTriangle> = []
+    for t_idx in 0..tris.len() {
+        let t = tris[t_idx]
+        if t.a < n && t.b < n && t.c < n {
+            let pa = verts[t.a]
+            let pb = verts[t.b]
+            let pc = verts[t.c]
+            let area2 = std.f32.abs((pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x))
+            if area2 > 1.0e-7 {
+                final_tris.push(t)
+            }
+        }
+    }
+    bs.triangles = move final_tris
+}
+
+/// Evaluates clip weights for a 2D `query` position.
+///
+/// Weights are always non-negative and sum to `1.0` whenever `bs.points` is non-empty.
+/// Queries outside the convex hull are projected onto the nearest boundary edge/vertex.
+pub fn BlendSpace2d.evaluate(bs: BlendSpace2d, query: vogelleiche_math.Vec2) -> Vec<BlendWeight> {
+    let n = bs.points.len()
+    if n == 0 {
+        return []
+    }
+    let q = vogelleiche_math.Vec2.new(
+        if std.f32.is_finite(query.x) { query.x } else { 0.0 },
+        if std.f32.is_finite(query.y) { query.y } else { 0.0 },
+    )
+    if n == 1 {
+        return [BlendWeight { clip_id: bs.points[0].clip_id, weight: 1.0 }]
+    }
+
+    // 1. Exact vertex hit check.
+    for i in 0..n {
+        if q.distance_squared(bs.points[i].pos) <= 1.0e-10 {
+            return [BlendWeight { clip_id: bs.points[i].clip_id, weight: 1.0 }]
+        }
+    }
+
+    // 2. Search triangulated interior using barycentric coordinates.
+    let eps: f32 = 1.0e-5
+    for t_idx in 0..bs.triangles.len() {
+        let t = bs.triangles[t_idx]
+        let pa = bs.points[t.a].pos
+        let pb = bs.points[t.b].pos
+        let pc = bs.points[t.c].pos
+        if barycentric_coords(q, pa, pb, pc) is .Some((u, v, w)) {
+            if u >= -eps && v >= -eps && w >= -eps {
+                let cu = std.f32.max(u, 0.0)
+                let cv = std.f32.max(v, 0.0)
+                let cw = std.f32.max(w, 0.0)
+                let sum = cu + cv + cw
+                if sum > 1.0e-7 {
+                    let nu = cu / sum
+                    let nv = cv / sum
+                    let nw = cw / sum
+                    let out: Vec<BlendWeight> = []
+                    if nu > 1.0e-6 {
+                        out.push(BlendWeight { clip_id: bs.points[t.a].clip_id, weight: nu })
+                    }
+                    if nv > 1.0e-6 {
+                        out.push(BlendWeight { clip_id: bs.points[t.b].clip_id, weight: nv })
+                    }
+                    if nw > 1.0e-6 {
+                        out.push(BlendWeight { clip_id: bs.points[t.c].clip_id, weight: nw })
+                    }
+                    return out
+                }
+            }
+        }
+    }
+
+    // 3. Outside convex hull (or collinear / 2 points): project onto nearest edge.
+    let best_dist = std.f32.INFINITY
+    let best_u: u64 = 0
+    let best_v: u64 = 1
+    let best_t: f32 = 0.0
+
+    if bs.triangles.len() > 0 {
+        for t_idx in 0..bs.triangles.len() {
+            let tri = bs.triangles[t_idx]
+            let pairs: [(u64, u64); 3] = [(tri.a, tri.b), (tri.b, tri.c), (tri.c, tri.a)]
+            for k in 0..3 {
+                let (ea, eb) = pairs[k]
+                let (t_val, dist_sq) = closest_point_on_segment(q, bs.points[ea].pos, bs.points[eb].pos)
+                if dist_sq < best_dist {
+                    best_dist = dist_sq
+                    best_u = ea
+                    best_v = eb
+                    best_t = t_val
+                }
+            }
+        }
+    } else {
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let (t_val, dist_sq) = closest_point_on_segment(q, bs.points[i].pos, bs.points[j].pos)
+                if dist_sq < best_dist {
+                    best_dist = dist_sq
+                    best_u = i
+                    best_v = j
+                    best_t = t_val
+                }
+            }
+        }
+    }
+
+    if best_t <= 1.0e-6 {
+        [BlendWeight { clip_id: bs.points[best_u].clip_id, weight: 1.0 }]
+    } else if best_t >= 1.0 - 1.0e-6 {
+        [BlendWeight { clip_id: bs.points[best_v].clip_id, weight: 1.0 }]
+    } else {
+        [
+            BlendWeight { clip_id: bs.points[best_u].clip_id, weight: 1.0 - best_t },
+            BlendWeight { clip_id: bs.points[best_v].clip_id, weight: best_t },
+        ]
+    }
+}

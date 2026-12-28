@@ -24,7 +24,13 @@ Volume & decibel math, playback settings, 3D spatial stereo panning, pure-Blood 
 | `src/audio_source.blood` | `AudioSource`, `DecodedAudio`, `WavError`, RIFF/WAVE 8/16-bit mono/stereo PCM `decode_wav` & 16-bit `encode_wav` |
 | `src/sink.blood` | `AudioSink` (`volume`, `speed`, `is_paused`, `is_muted`, `empty`, `position_secs`, `play`, `pause`, `toggle_playback`, `mute`, `unmute`, `stop`, `set_volume`, `set_speed`, `set_spatial`), `AudioMixer` (stereo software mixer with speed resampling, looping, and spatial panning) |
 | `src/os_output.blood` | `AudioCodecError`, `save_wav_file` / `load_wav_file` (`std.sys.Fs`), `AudioOutputBackend` (`PipeWire`, `Alsa`, `Null`), `audio_play_command` (`pw-play`/`aplay`), and `play_wav_file` (`std.sys.Process`) |
+| `src/dsp.blood` | `BiquadKind` (`LowPass`, `HighPass`, `BandPass`, `AllPass`, `LowShelf`, `HighShelf`), RBJ Cookbook `BiquadCoeffs`, stateful stereo `BiquadFilter` with NaN/denormal guards |
+| `src/reverb.blood` | `ReverbConfig`, stereo `Freeverb` / Schroeder reverberator (8 parallel damped comb filters + 4 series allpass diffusers per channel) |
+| `src/bus.blood` | `AudioBusId`, `MASTER_BUS_ID`, `AudioBus`, `AudioBusGraph` (hierarchical sub-bus routing, cycle rejection, per-bus Biquad + Freeverb chains, topological mixing) |
+| `src/hrtf.blood` | `HrtfConfig`, `HrtfCoords`, `HrtfSpatializer` (Pure-Blood KEMAR-modeled binaural ITD fractional delay, head-shadow ILD low-pass, pinna elevation notch, air absorption) |
+| `src/stream.blood` | `ImaAdpcmState`, 4:1 RIFF/WAVE IMA-ADPCM (`0x0011`) encoder/decoder, RFC 3533 `OggPage` + `ogg_crc32` + `OggDemuxer`, chunked seekable `AudioStreamDecoder` |
 | `src/vogelleiche_audio_tests.blood` | Linear↔dB conversions, playback builders, mono/stereo/8-bit WAV round-trips, spatial panning, and multi-sink software mixing tests |
+| `src/dsp_hrtf_stream_tests.blood` | Biquad frequency response, Freeverb tail decay & dry passthrough, BusGraph routing & cycle rejection, HRTF ITD/ILD/elevation, IMA-ADPCM SNR & streaming seek, and OGG CRC-32 tests |
 | `src/os_output_tests.blood` | `MemFs` WAV file save/load round-trip tests and PipeWire/ALSA/Null command builder & playback tests |
 
 ## Verify

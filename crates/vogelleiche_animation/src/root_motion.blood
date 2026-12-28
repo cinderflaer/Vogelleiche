@@ -1,0 +1,139 @@
+namespace vogelleiche_animation
+
+/// Axis and rotation masking options for root motion extraction.
+@derive(Copy, Eq)
+pub struct RootMotionSettings {
+    pub ignore_x: bool
+    pub ignore_y: bool
+    pub ignore_z: bool
+    pub ignore_rotations: bool
+}
+
+/// Returns default `RootMotionSettings` with all translation axes and rotation enabled.
+pub fn RootMotionSettings.default() -> RootMotionSettings {
+    RootMotionSettings {
+        ignore_x: false
+        ignore_y: false
+        ignore_z: false
+        ignore_rotations: false
+    }
+}
+
+/// Returns `RootMotionSettings` that ignores vertical (`Y`) motion (common for grounded locomotion).
+pub fn RootMotionSettings.planar_xz() -> RootMotionSettings {
+    RootMotionSettings {
+        ignore_x: false
+        ignore_y: true
+        ignore_z: false
+        ignore_rotations: false
+    }
+}
+
+/// Sampled root bone pose (position and orientation).
+@derive(Copy, Eq)
+pub struct RootTransform {
+    pub position: vogelleiche_math.Vec3
+    pub rotation: vogelleiche_math.Quat
+}
+
+/// Creates a `RootTransform` from `position` and `rotation`.
+pub fn RootTransform.new(
+    position: vogelleiche_math.Vec3,
+    rotation: vogelleiche_math.Quat,
+) -> RootTransform {
+    RootTransform { position, rotation }
+}
+
+/// Returns an identity `RootTransform` at the origin with identity rotation.
+pub fn RootTransform.identity() -> RootTransform {
+    RootTransform {
+        position: vogelleiche_math.Vec3.zero()
+        rotation: vogelleiche_math.Quat.identity()
+    }
+}
+
+/// Incremental root bone displacement extracted over a single animation step.
+@derive(Copy, Eq)
+pub struct RootMotionDelta {
+    pub delta_pos: vogelleiche_math.Vec3
+    pub delta_rot: vogelleiche_math.Quat
+}
+
+/// Returns a zero `RootMotionDelta`.
+pub fn RootMotionDelta.zero() -> RootMotionDelta {
+    RootMotionDelta {
+        delta_pos: vogelleiche_math.Vec3.zero()
+        delta_rot: vogelleiche_math.Quat.identity()
+    }
+}
+
+priv fn mask_position(v: vogelleiche_math.Vec3, s: RootMotionSettings) -> vogelleiche_math.Vec3 {
+    vogelleiche_math.Vec3.new(
+        if s.ignore_x { 0.0 } else { v.x },
+        if s.ignore_y { 0.0 } else { v.y },
+        if s.ignore_z { 0.0 } else { v.z },
+    )
+}
+
+priv fn relative_rotation(prev: vogelleiche_math.Quat, curr: vogelleiche_math.Quat) -> vogelleiche_math.Quat {
+    let p = prev.normalize()
+    let c = curr.normalize()
+    let rel = p.inverse().mul_quat(c).normalize()
+    // Keep shortest-arc hemisphere (w >= 0).
+    if rel.w < 0.0 {
+        rel.neg()
+    } else {
+        rel
+    }
+}
+
+/// Extracts root motion delta between `prev` and `curr` root bone poses with `settings` masking.
+pub fn extract_root_motion(
+    prev: RootTransform,
+    curr: RootTransform,
+    settings: RootMotionSettings,
+) -> RootMotionDelta {
+    let raw_pos = curr.position.sub(prev.position)
+    let delta_pos = mask_position(raw_pos, settings)
+    let delta_rot = if settings.ignore_rotations {
+        vogelleiche_math.Quat.identity()
+    } else {
+        relative_rotation(prev.rotation, curr.rotation)
+    }
+    RootMotionDelta { delta_pos, delta_rot }
+}
+
+/// Extracts root motion delta across either a normal step (`!looped`) or a clip loop wrap-around (`looped`).
+///
+/// When `looped` is `true`, computes `(clip_end - prev) + (curr - clip_start)` for translation
+/// and composes the pre-wrap and post-wrap rotation deltas so looping clips never jump backward.
+pub fn extract_root_motion_wrapped(
+    prev: RootTransform,
+    curr: RootTransform,
+    clip_start: RootTransform,
+    clip_end: RootTransform,
+    looped: bool,
+    settings: RootMotionSettings,
+) -> RootMotionDelta {
+    if !looped {
+        return extract_root_motion(prev, curr, settings)
+    }
+    let tail_pos = clip_end.position.sub(prev.position)
+    let head_pos = curr.position.sub(clip_start.position)
+    let delta_pos = mask_position(tail_pos.add(head_pos), settings)
+
+    let delta_rot = if settings.ignore_rotations {
+        vogelleiche_math.Quat.identity()
+    } else {
+        let rot_tail = relative_rotation(prev.rotation, clip_end.rotation)
+        let rot_head = relative_rotation(clip_start.rotation, curr.rotation)
+        let combined = rot_tail.mul_quat(rot_head).normalize()
+        if combined.w < 0.0 {
+            combined.neg()
+        } else {
+            combined
+        }
+    }
+
+    RootMotionDelta { delta_pos, delta_rot }
+}

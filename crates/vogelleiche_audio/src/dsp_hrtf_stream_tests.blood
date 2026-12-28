@@ -1,0 +1,354 @@
+namespace vogelleiche_audio
+
+priv const TEST_TWO_PI: f32 = 6.28318530717958647692
+
+priv fn rms_sine_through_biquad(
+    mut filter: BiquadFilter,
+    freq_hz: f32,
+    sample_rate: f32,
+    total_samples: u64,
+    settle_samples: u64,
+) -> f32 {
+    let energy: f64 = 0.0
+    let count: u64 = 0
+    for i in 0..total_samples {
+        let t = i.to_f32() / sample_rate
+        let x = std.f32.sin(TEST_TWO_PI * freq_hz * t)
+        let (y, _) = filter.process_sample(x, x)
+        if i >= settle_samples {
+            let yd = y.to_f64()
+            energy = energy + yd * yd
+            count += 1
+        }
+    }
+    if count == 0 {
+        return 0.0
+    }
+    std.f64.sqrt(energy / count.to_f64()).to_f32()
+}
+
+test "biquad lowpass highpass bandpass frequency response and nan guard" {
+    let sr: f32 = 48000.0
+
+    // LowPass at 1000 Hz: passes 150 Hz strongly, attenuates 8000 Hz heavily.
+    let lp_lo = BiquadFilter.low_pass(sr, 1000.0, 0.70710678)
+    let lp_hi = BiquadFilter.low_pass(sr, 1000.0, 0.70710678)
+    let rms_lp_150 = rms_sine_through_biquad(mut lp_lo, 150.0, sr, 2400, 400)
+    let rms_lp_8000 = rms_sine_through_biquad(mut lp_hi, 8000.0, sr, 2400, 400)
+    assert(rms_lp_150 > 0.65)
+    assert(rms_lp_8000 < 0.05)
+
+    // HighPass at 2000 Hz: attenuates 150 Hz, passes 8000 Hz strongly.
+    let hp_lo = BiquadFilter.high_pass(sr, 2000.0, 0.70710678)
+    let hp_hi = BiquadFilter.high_pass(sr, 2000.0, 0.70710678)
+    let rms_hp_150 = rms_sine_through_biquad(mut hp_lo, 150.0, sr, 2400, 400)
+    let rms_hp_8000 = rms_sine_through_biquad(mut hp_hi, 8000.0, sr, 2400, 400)
+    assert(rms_hp_150 < 0.05)
+    assert(rms_hp_8000 > 0.65)
+
+    // BandPass centered at 1000 Hz: passes 1000 Hz much stronger than 100 Hz or 8000 Hz.
+    let bp_lo = BiquadFilter.band_pass(sr, 1000.0, 2.0)
+    let bp_mid = BiquadFilter.band_pass(sr, 1000.0, 2.0)
+    let bp_hi = BiquadFilter.band_pass(sr, 1000.0, 2.0)
+    let rms_bp_100 = rms_sine_through_biquad(mut bp_lo, 100.0, sr, 2400, 400)
+    let rms_bp_1000 = rms_sine_through_biquad(mut bp_mid, 1000.0, sr, 2400, 400)
+    let rms_bp_8000 = rms_sine_through_biquad(mut bp_hi, 8000.0, sr, 2400, 400)
+    assert(rms_bp_1000 > 0.60)
+    assert(rms_bp_100 < 0.15)
+    assert(rms_bp_8000 < 0.15)
+
+    // LowShelf boost at 500 Hz boosts 120 Hz above unity sine RMS (0.707).
+    let ls = BiquadFilter.low_shelf(sr, 500.0, 0.70710678, 6.0)
+    let rms_ls = rms_sine_through_biquad(mut ls, 120.0, sr, 2400, 400)
+    assert(rms_ls > 1.1)
+
+    // HighShelf cut at 2000 Hz attenuates 8000 Hz below unity sine RMS.
+    let hs = BiquadFilter.high_shelf(sr, 2000.0, 0.70710678, -12.0)
+    let rms_hs = rms_sine_through_biquad(mut hs, 8000.0, sr, 2400, 400)
+    assert(rms_hs < 0.30)
+
+    // AllPass preserves magnitude across frequency (~0.707 RMS).
+    let ap = BiquadFilter.all_pass(sr, 1500.0, 0.70710678)
+    let rms_ap = rms_sine_through_biquad(mut ap, 1500.0, sr, 2400, 400)
+    assert(std.f32.abs(rms_ap - 0.7071) < 0.05)
+
+    // NaN & extreme parameter guard never produces NaN/Inf.
+    let guard = BiquadFilter.low_pass(sr, std.f32.NAN, -5.0)
+    let (yl, yr) = guard.process_sample(std.f32.NAN, std.f32.INFINITY)
+    assert(std.f32.is_finite(yl) && std.f32.is_finite(yr))
+}
+
+test "freeverb wet zero passthrough tail decay and reset" {
+    // wet=0, dry=1 must be exact passthrough.
+    let dry_cfg = ReverbConfig.default().with_wet(0.0).with_dry(1.0)
+    let rev_dry = Freeverb.new(44100, dry_cfg)
+    let (dl, dr) = rev_dry.process_sample(0.42, -0.73)
+    assert(std.f32.abs(dl - 0.42) < 0.0001)
+    assert(std.f32.abs(dr - (-0.73)) < 0.0001)
+
+    // Impulse response with wet>0 produces a decaying reverb tail.
+    let wet_cfg = ReverbConfig.default().with_room_size(0.75).with_damping(0.4).with_wet(0.6).with_dry(0.0)
+    let rev = Freeverb.new(44100, wet_cfg)
+    let _ = rev.process_sample(1.0, 1.0)
+
+    let early_energy: f64 = 0.0
+    let late_energy: f64 = 0.0
+    for i in 0..16000 {
+        let (l, r) = rev.process_sample(0.0, 0.0)
+        assert(std.f32.is_finite(l) && std.f32.is_finite(r))
+        let e = l.to_f64() * l.to_f64() + r.to_f64() * r.to_f64()
+        if i >= 1000 && i < 6000 {
+            early_energy = early_energy + e
+        } else if i >= 11000 && i < 16000 {
+            late_energy = late_energy + e
+        }
+    }
+    assert(early_energy > 1.0e-5)
+    assert(late_energy < early_energy)
+
+    // Reset clears all delay state to exact silence.
+    rev.reset()
+    let (zl, zr) = rev.process_sample(0.0, 0.0)
+    assert(zl == 0.0 && zr == 0.0)
+}
+
+test "audio bus graph routing gain mute effects and cycle rejection" {
+    let g = AudioBusGraph.new(48000)
+    let .Ok(sfx) = try g.add_bus("SFX", MASTER_BUS_ID) else {
+        assert(false)
+        return
+    }
+    let .Ok(music) = try g.add_bus("Music", MASTER_BUS_ID) else {
+        assert(false)
+        return
+    }
+    let .Ok(explosions) = try g.add_bus("Explosions", sfx) else {
+        assert(false)
+        return
+    }
+    assert(g.bus_count() == 4)
+
+    // Cycle rejection: self-parent, ancestor->descendant, and Master reparenting.
+    assert((try g.set_parent(sfx, sfx)) == .Err(.CycleDetected))
+    assert((try g.set_parent(sfx, explosions)) == .Err(.CycleDetected))
+    assert((try g.set_parent(MASTER_BUS_ID, sfx)) == .Err(.CannotReparentMaster))
+
+    // Valid reparenting succeeds.
+    assert((try g.set_parent(explosions, music)) == .Ok(()))
+    assert((try g.set_parent(explosions, sfx)) == .Ok(()))
+
+    // Set gains: Master=0.5, SFX=0.5, Explosions=0.8 -> net factor 0.2; Music muted.
+    let _ = try g.set_gain(MASTER_BUS_ID, 0.5)
+    let _ = try g.set_gain(sfx, 0.5)
+    let _ = try g.set_gain(explosions, 0.8)
+    let _ = try g.set_muted(music, true)
+
+    let exp_in: Vec<f32> = [1.0, -1.0, 1.0, -1.0]
+    let mus_in: Vec<f32> = [0.9, 0.9, 0.9, 0.9]
+    let _ = try g.feed_bus(explosions, exp_in)
+    let _ = try g.feed_bus(music, mus_in)
+
+    let out = g.process(2)
+    assert(out.len() == 4)
+    assert(std.f32.abs(out[0] - 0.2) < 0.0001)
+    assert(std.f32.abs(out[1] - (-0.2)) < 0.0001)
+    assert(std.f32.abs(out[2] - 0.2) < 0.0001)
+    assert(std.f32.abs(out[3] - (-0.2)) < 0.0001)
+
+    // Unmute music and verify both sum into Master.
+    let _ = try g.set_muted(music, false)
+    let _ = try g.set_gain(music, 1.0)
+    let _ = try g.feed_bus(explosions, exp_in)
+    let _ = try g.feed_bus(music, mus_in)
+    let out2 = g.process(2)
+    // Explosions contributes 0.2, Music contributes 0.9 * 0.5 = 0.45 -> L = 0.65, R = 0.25
+    assert(std.f32.abs(out2[0] - 0.65) < 0.0001)
+    assert(std.f32.abs(out2[1] - 0.25) < 0.0001)
+}
+
+test "hrtf binaural azimuth itd ild symmetry elevation and distance" {
+    let sr: u32 = 48000
+    let cfg = HrtfConfig.default(sr)
+
+    // Source directly to the right (+X = 2.0): positive ITD (left ear delayed), right ear louder.
+    let h_right = HrtfSpatializer.new(cfg)
+    h_right.set_coords(HrtfCoords.from_relative_pos(vogelleiche_math.Vec3.new(2.0, 0.0, 0.0)))
+    assert(h_right.current_itd_samples() > 15.0)
+    let (gl_r, gr_r) = h_right.current_ear_gains()
+    assert(gr_r > gl_r * 1.8)
+
+    // Source directly to the left (-X = -2.0): negative ITD (right ear delayed), left ear louder.
+    let h_left = HrtfSpatializer.new(cfg)
+    h_left.set_coords(HrtfCoords.from_relative_pos(vogelleiche_math.Vec3.new(-2.0, 0.0, 0.0)))
+    assert(h_left.current_itd_samples() < -15.0)
+    let (gl_l, gr_l) = h_left.current_ear_gains()
+    assert(gl_l > gr_l * 1.8)
+    assert(std.f32.abs(gl_l - gr_r) < 0.0001)
+
+    // Center source (-Z = -2.0): zero ITD and identical L/R outputs.
+    let h_center = HrtfSpatializer.new(cfg)
+    h_center.set_coords(HrtfCoords.from_relative_pos(vogelleiche_math.Vec3.new(0.0, 0.0, -2.0)))
+    assert(std.f32.abs(h_center.current_itd_samples()) < 0.001)
+    let mono_test = Vec.with_capacity<f32>(512)
+    for i in 0..512 {
+        mono_test.push(std.f32.sin(TEST_TWO_PI * 7500.0 * i.to_f32() / sr.to_f32()))
+    }
+    let out_center = h_center.process_block(mono_test)
+    assert(out_center.len() == 1024)
+    for i in 0..512 {
+        assert(std.f32.abs(out_center[i * 2] - out_center[i * 2 + 1]) < 0.0001)
+    }
+
+    // Elevation cue: 7500 Hz sine is notched at elevation 0 vs passed more strongly at elevation +PI/2.
+    let h_above = HrtfSpatializer.new(cfg)
+    h_above.set_coords(HrtfCoords.from_relative_pos(vogelleiche_math.Vec3.new(0.0, 2.0, 0.0)))
+    let out_above = h_above.process_block(mono_test)
+
+    let e_level: f64 = 0.0
+    let e_above: f64 = 0.0
+    for i in 128..512 {
+        let s0 = out_center[i * 2].to_f64()
+        let s1 = out_above[i * 2].to_f64()
+        e_level = e_level + s0 * s0
+        e_above = e_above + s1 * s1
+    }
+    assert(e_above > e_level * 4.0)
+}
+
+test "ima adpcm wav encode decode snr and chunked stream seek" {
+    let sr: u32 = 22050
+    let frames: u64 = 1024
+    let mono = Vec.with_capacity<f32>(frames)
+    for i in 0..frames {
+        let t = i.to_f32() / sr.to_f32()
+        mono.push(0.6 * std.f32.sin(TEST_TWO_PI * 440.0 * t))
+    }
+
+    let .Ok(encoded) = try encode_ima_adpcm_wav(mono, sr, 1, 256) else {
+        assert(false)
+        return
+    }
+    // 4:1 compression check vs raw 16-bit PCM (~2048 bytes vs ~560 bytes).
+    assert(encoded.len() < frames)
+
+    let .Ok(decoded) = try decode_ima_adpcm_wav(encoded) else {
+        assert(false)
+        return
+    }
+    assert(decoded.sample_rate == sr)
+    assert(decoded.channels == 1)
+    assert(decoded.samples.len() >= frames)
+
+    // Measure SNR over original frames: 4-bit IMA-ADPCM on a 440 Hz sine exceeds 20 dB SNR.
+    let sig_pow: f64 = 0.0
+    let err_pow: f64 = 0.0
+    for i in 0..frames {
+        let s = mono[i].to_f64()
+        let e = s - decoded.samples[i].to_f64()
+        sig_pow = sig_pow + s * s
+        err_pow = err_pow + e * e
+    }
+    let snr_db = 10.0 * std.f64.log10(sig_pow / std.f64.max(err_pow, 1.0e-12))
+    assert(snr_db > 20.0)
+
+    // Chunked streaming + seek + reset equivalence.
+    let .Ok(dec) = try AudioStreamDecoder.from_wav_bytes(move encoded) else {
+        assert(false)
+        return
+    }
+    let chunk1 = dec.decode_next_frame(100)
+    let chunk2 = dec.decode_next_frame(100)
+    assert(chunk1.len() == 100 && chunk2.len() == 100)
+    assert(dec.position_frames() == 200)
+    for i in 0..100 {
+        assert(std.f32.abs(chunk2[i] - decoded.samples[100 + i]) < 0.0001)
+    }
+
+    // Seek back to frame 100 and verify identical samples.
+    assert((try dec.seek(100)) == .Ok(()))
+    let chunk2_again = dec.decode_next_frame(100)
+    for i in 0..100 {
+        assert(std.f32.abs(chunk2_again[i] - chunk2[i]) < 0.0001)
+    }
+    assert((try dec.seek(dec.total_frames() + 1)) == .Err(.SeekOutOfRange))
+    dec.reset()
+    assert(dec.position_frames() == 0 && !dec.is_eof())
+}
+
+test "ogg page crc32 roundtrip corruption detection and packet reassembly" {
+    let p1: Vec<u8> = [1, 2, 3, 4, 5]
+    // Multi-segment packet (>255 bytes) to exercise 255-byte lacing.
+    let p2 = Vec.with_capacity<u8>(300)
+    for i in 0..300 {
+        p2.push((i % 251).to_u8())
+    }
+    let pkts: Vec<Vec<u8>> = []
+    pkts.push(move p1)
+    pkts.push(move p2)
+
+    let page = OggPage.from_packets(OGG_FLAG_BOS | OGG_FLAG_EOS, 4096, 0x12345678, 0, pkts)
+    let raw = page.encode()
+
+    let .Ok((parsed, next_off)) = try OggPage.parse(raw, 0) else {
+        assert(false)
+        return
+    }
+    assert(next_off == raw.len())
+    assert(parsed.granule_position == 4096)
+    assert(parsed.serial_number == 0x12345678)
+    assert(parsed.header_type == (OGG_FLAG_BOS | OGG_FLAG_EOS))
+
+    // Demux packets and verify exact byte equality.
+    let demux = OggDemuxer.new()
+    let out_pkts = demux.push_page(parsed)
+    assert(out_pkts.len() == 2)
+    assert(out_pkts[0].len() == 5 && out_pkts[0][4] == 5)
+    assert(out_pkts[1].len() == 300 && out_pkts[1][299] == 48)
+
+    // Corrupt a payload byte and verify CRC-32 mismatch is rejected.
+    let corrupt = Vec.with_capacity<u8>(raw.len())
+    for i in 0..raw.len() {
+        corrupt.push(raw[i])
+    }
+    corrupt[corrupt.len() - 1] = corrupt[corrupt.len() - 1] ^ 0x01
+    assert((try OggPage.parse(corrupt, 0)) == .Err(.OggCrcMismatch))
+}
+
+test "stereo ima adpcm roundtrip and bus graph dsp effect chain" {
+    // Stereo IMA-ADPCM encode/decode round-trip (L = 330 Hz, R = 660 Hz).
+    let sr: u32 = 22050
+    let frames: u64 = 512
+    let stereo = Vec.with_capacity<f32>(frames * 2)
+    for i in 0..frames {
+        let t = i.to_f32() / sr.to_f32()
+        stereo.push(0.5 * std.f32.sin(TEST_TWO_PI * 330.0 * t))
+        stereo.push(0.5 * std.f32.sin(TEST_TWO_PI * 660.0 * t))
+    }
+    let .Ok(enc) = try encode_ima_adpcm_wav(stereo, sr, 2, 512) else {
+        assert(false)
+        return
+    }
+    let .Ok(dec) = try decode_ima_adpcm_wav(enc) else {
+        assert(false)
+        return
+    }
+    assert(dec.channels == 2 && dec.sample_rate == sr && dec.frame_count() >= frames)
+
+    // AudioBusGraph with attached BiquadFilter + Freeverb on sub-bus.
+    let g = AudioBusGraph.new(44100)
+    let .Ok(fx) = try g.add_bus("FX", MASTER_BUS_ID) else {
+        assert(false)
+        return
+    }
+    let _ = try g.add_filter(fx, BiquadFilter.low_pass(44100.0, 4000.0, 0.70710678))
+    let _ = try g.set_reverb(fx, ReverbConfig.default().with_wet(0.5).with_dry(0.5))
+    let impulse = Vec.filled<f32>(128, 0.0)
+    impulse[0] = 1.0
+    impulse[1] = 1.0
+    let _ = try g.feed_bus(fx, impulse)
+    let out = g.process(64)
+    assert(out.len() == 128)
+    for i in 0..out.len() {
+        assert(std.f32.is_finite(out[i]))
+    }
+}

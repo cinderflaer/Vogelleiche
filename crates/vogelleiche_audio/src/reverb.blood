@@ -1,0 +1,286 @@
+namespace vogelleiche_audio
+
+priv const FREEVERB_FIXED_GAIN: f32 = 0.015
+priv const FREEVERB_SCALE_WET: f32 = 3.0
+priv const FREEVERB_SCALE_DAMP: f32 = 0.4
+priv const FREEVERB_SCALE_ROOM: f32 = 0.28
+priv const FREEVERB_OFFSET_ROOM: f32 = 0.7
+priv const FREEVERB_STEREO_SPREAD: u64 = 23
+priv const REVERB_DENORMAL_EPS: f32 = 1.0e-24
+
+/// Configuration parameters for the stereo Schroeder / Freeverb reverberator.
+@derive(Copy, Eq)
+pub struct ReverbConfig {
+    /// Room size in `[0.0, 1.0]` controlling comb feedback decay.
+    pub room_size: f32
+    /// High-frequency damping in `[0.0, 1.0]`.
+    pub damping: f32
+    /// Wet reverb mix level in `[0.0, 1.0]`.
+    pub wet: f32
+    /// Dry passthrough level in `[0.0, 1.0]`.
+    pub dry: f32
+    /// Stereo spread width in `[0.0, 1.0]`.
+    pub width: f32
+}
+
+/// Returns balanced default Freeverb parameters.
+pub fn ReverbConfig.default() -> ReverbConfig {
+    ReverbConfig {
+        room_size: 0.5
+        damping: 0.5
+        wet: 0.33
+        dry: 0.67
+        width: 1.0
+    }
+}
+
+/// Returns a copy with custom `room_size` clamped to `[0.0, 1.0]`.
+pub fn ReverbConfig.with_room_size(c: ReverbConfig, room_size: f32) -> ReverbConfig {
+    ReverbConfig { room_size: std.f32.clamp(room_size, 0.0, 1.0), ..c }
+}
+
+/// Returns a copy with custom `damping` clamped to `[0.0, 1.0]`.
+pub fn ReverbConfig.with_damping(c: ReverbConfig, damping: f32) -> ReverbConfig {
+    ReverbConfig { damping: std.f32.clamp(damping, 0.0, 1.0), ..c }
+}
+
+/// Returns a copy with custom `wet` mix clamped to `[0.0, 1.0]`.
+pub fn ReverbConfig.with_wet(c: ReverbConfig, wet: f32) -> ReverbConfig {
+    ReverbConfig { wet: std.f32.clamp(wet, 0.0, 1.0), ..c }
+}
+
+/// Returns a copy with custom `dry` mix clamped to `[0.0, 1.0]`.
+pub fn ReverbConfig.with_dry(c: ReverbConfig, dry: f32) -> ReverbConfig {
+    ReverbConfig { dry: std.f32.clamp(dry, 0.0, 1.0), ..c }
+}
+
+/// Returns a copy with custom stereo `width` clamped to `[0.0, 1.0]`.
+pub fn ReverbConfig.with_width(c: ReverbConfig, width: f32) -> ReverbConfig {
+    ReverbConfig { width: std.f32.clamp(width, 0.0, 1.0), ..c }
+}
+
+priv fn flush_reverb(x: f32) -> f32 {
+    if !std.f32.is_finite(x) || std.f32.abs(x) < REVERB_DENORMAL_EPS {
+        0.0
+    } else {
+        x
+    }
+}
+
+priv struct CombFilter {
+    buffer: Vec<f32>
+    index: u64
+    filter_store: f32
+    feedback: f32
+    damp1: f32
+    damp2: f32
+}
+
+priv fn CombFilter.new(length: u64, feedback: f32, damp: f32) -> CombFilter {
+    let len = if length == 0 { 1 } else { length }
+    CombFilter {
+        buffer: Vec.filled<f32>(len, 0.0)
+        index: 0
+        filter_store: 0.0
+        feedback
+        damp1: damp
+        damp2: 1.0 - damp
+    }
+}
+
+priv fn CombFilter.set_params(mut c: CombFilter, feedback: f32, damp: f32) {
+    c.feedback = feedback
+    c.damp1 = damp
+    c.damp2 = 1.0 - damp
+}
+
+priv fn CombFilter.reset(mut c: CombFilter) {
+    for i in 0..c.buffer.len() {
+        c.buffer[i] = 0.0
+    }
+    c.index = 0
+    c.filter_store = 0.0
+}
+
+priv fn CombFilter.process(mut c: CombFilter, input: f32) -> f32 {
+    let output = c.buffer[c.index]
+    c.filter_store = flush_reverb(output * c.damp2 + c.filter_store * c.damp1)
+    c.buffer[c.index] = flush_reverb(input + c.filter_store * c.feedback)
+    c.index += 1
+    if c.index >= c.buffer.len() {
+        c.index = 0
+    }
+    output
+}
+
+priv struct AllpassFilter {
+    buffer: Vec<f32>
+    index: u64
+    feedback: f32
+}
+
+priv fn AllpassFilter.new(length: u64) -> AllpassFilter {
+    let len = if length == 0 { 1 } else { length }
+    AllpassFilter {
+        buffer: Vec.filled<f32>(len, 0.0)
+        index: 0
+        feedback: 0.5
+    }
+}
+
+priv fn AllpassFilter.reset(mut a: AllpassFilter) {
+    for i in 0..a.buffer.len() {
+        a.buffer[i] = 0.0
+    }
+    a.index = 0
+}
+
+priv fn AllpassFilter.process(mut a: AllpassFilter, input: f32) -> f32 {
+    let bufout = a.buffer[a.index]
+    let output = flush_reverb(-input + bufout)
+    a.buffer[a.index] = flush_reverb(input + bufout * a.feedback)
+    a.index += 1
+    if a.index >= a.buffer.len() {
+        a.index = 0
+    }
+    output
+}
+
+priv fn scale_delay_len(base_44100: u64, sample_rate: u32) -> u64 {
+    let sr = if sample_rate == 0 { 44100 } else { sample_rate }
+    let scaled = std.f64.round(base_44100.to_f64() * sr.to_f64() / 44100.0).to_u64()
+    if scaled < 1 { 1 } else { scaled }
+}
+
+/// Stereo Freeverb / Schroeder reverberator with 8 parallel damped comb filters
+/// and 4 series allpass diffusers per channel.
+pub struct Freeverb {
+    pub sample_rate: u32
+    pub config: ReverbConfig
+    priv combs_l: Vec<CombFilter>
+    priv combs_r: Vec<CombFilter>
+    priv allpasses_l: Vec<AllpassFilter>
+    priv allpasses_r: Vec<AllpassFilter>
+    priv wet1: f32
+    priv wet2: f32
+    priv dry: f32
+}
+
+/// Creates a new stereo `Freeverb` reverberator tuned for `sample_rate` Hz.
+pub fn Freeverb.new(sample_rate: u32, config: ReverbConfig) -> Freeverb {
+    let sr = if sample_rate == 0 { 44100 } else { sample_rate }
+    let comb_tunings: [u64; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
+    let allpass_tunings: [u64; 4] = [556, 441, 341, 225]
+
+    let clamped = ReverbConfig {
+        room_size: std.f32.clamp(config.room_size, 0.0, 1.0)
+        damping: std.f32.clamp(config.damping, 0.0, 1.0)
+        wet: std.f32.clamp(config.wet, 0.0, 1.0)
+        dry: std.f32.clamp(config.dry, 0.0, 1.0)
+        width: std.f32.clamp(config.width, 0.0, 1.0)
+    }
+
+    let feedback = clamped.room_size * FREEVERB_SCALE_ROOM + FREEVERB_OFFSET_ROOM
+    let damp = clamped.damping * FREEVERB_SCALE_DAMP
+
+    let combs_l: Vec<CombFilter> = Vec.with_capacity(8)
+    let combs_r: Vec<CombFilter> = Vec.with_capacity(8)
+    for i in 0..8 {
+        let len_l = scale_delay_len(comb_tunings[i], sr)
+        let len_r = scale_delay_len(comb_tunings[i] + FREEVERB_STEREO_SPREAD, sr)
+        combs_l.push(CombFilter.new(len_l, feedback, damp))
+        combs_r.push(CombFilter.new(len_r, feedback, damp))
+    }
+
+    let allpasses_l: Vec<AllpassFilter> = Vec.with_capacity(4)
+    let allpasses_r: Vec<AllpassFilter> = Vec.with_capacity(4)
+    for i in 0..4 {
+        let len_l = scale_delay_len(allpass_tunings[i], sr)
+        let len_r = scale_delay_len(allpass_tunings[i] + FREEVERB_STEREO_SPREAD, sr)
+        allpasses_l.push(AllpassFilter.new(len_l))
+        allpasses_r.push(AllpassFilter.new(len_r))
+    }
+
+    let wet_scaled = clamped.wet * FREEVERB_SCALE_WET
+    let wet1 = wet_scaled * (clamped.width * 0.5 + 0.5)
+    let wet2 = wet_scaled * ((1.0 - clamped.width) * 0.5)
+
+    Freeverb {
+        sample_rate: sr
+        config: clamped
+        combs_l: move combs_l
+        combs_r: move combs_r
+        allpasses_l: move allpasses_l
+        allpasses_r: move allpasses_r
+        wet1
+        wet2
+        dry: clamped.dry
+    }
+}
+
+/// Updates reverb parameters without clearing active delay lines.
+pub fn Freeverb.set_config(mut r: Freeverb, config: ReverbConfig) {
+    let clamped = ReverbConfig {
+        room_size: std.f32.clamp(config.room_size, 0.0, 1.0)
+        damping: std.f32.clamp(config.damping, 0.0, 1.0)
+        wet: std.f32.clamp(config.wet, 0.0, 1.0)
+        dry: std.f32.clamp(config.dry, 0.0, 1.0)
+        width: std.f32.clamp(config.width, 0.0, 1.0)
+    }
+    r.config = clamped
+    let feedback = clamped.room_size * FREEVERB_SCALE_ROOM + FREEVERB_OFFSET_ROOM
+    let damp = clamped.damping * FREEVERB_SCALE_DAMP
+    for i in 0..r.combs_l.len() {
+        r.combs_l[i].set_params(feedback, damp)
+        r.combs_r[i].set_params(feedback, damp)
+    }
+    let wet_scaled = clamped.wet * FREEVERB_SCALE_WET
+    r.wet1 = wet_scaled * (clamped.width * 0.5 + 0.5)
+    r.wet2 = wet_scaled * ((1.0 - clamped.width) * 0.5)
+    r.dry = clamped.dry
+}
+
+/// Clears all internal comb and allpass delay buffers to silence.
+pub fn Freeverb.reset(mut r: Freeverb) {
+    for i in 0..r.combs_l.len() {
+        r.combs_l[i].reset()
+        r.combs_r[i].reset()
+    }
+    for i in 0..r.allpasses_l.len() {
+        r.allpasses_l[i].reset()
+        r.allpasses_r[i].reset()
+    }
+}
+
+/// Processes one stereo sample pair `(left, right)` through the reverberator.
+pub fn Freeverb.process_sample(mut r: Freeverb, left: f32, right: f32) -> (f32, f32) {
+    let in_l = flush_reverb(left)
+    let in_r = flush_reverb(right)
+    let mono_in = (in_l + in_r) * FREEVERB_FIXED_GAIN
+
+    let out_l: f32 = 0.0
+    let out_r: f32 = 0.0
+    for i in 0..r.combs_l.len() {
+        out_l = out_l + r.combs_l[i].process(mono_in)
+        out_r = out_r + r.combs_r[i].process(mono_in)
+    }
+
+    for i in 0..r.allpasses_l.len() {
+        out_l = r.allpasses_l[i].process(out_l)
+        out_r = r.allpasses_r[i].process(out_r)
+    }
+
+    let final_l = out_l * r.wet1 + out_r * r.wet2 + in_l * r.dry
+    let final_r = out_r * r.wet1 + out_l * r.wet2 + in_r * r.dry
+    (final_l, final_r)
+}
+
+/// Processes an interleaved stereo buffer `[L0, R0, L1, R1, ...]` in place.
+pub fn Freeverb.process_block(mut r: Freeverb, mut interleaved: Vec<f32>) {
+    let frames = interleaved.len() / 2
+    for i in 0..frames {
+        let (yl, yr) = r.process_sample(interleaved[i * 2], interleaved[i * 2 + 1])
+        interleaved[i * 2] = yl
+        interleaved[i * 2 + 1] = yr
+    }
+}

@@ -1,0 +1,447 @@
+namespace vogelleiche_animation
+
+/// Typed parameter stored in an `AnimationMachine`.
+@derive(Copy, Eq)
+pub enum AnimParam {
+    Float(f32)
+    Bool(bool)
+    /// One-shot trigger parameter automatically reset to `false` at the end of `AnimationMachine.update`.
+    Rule(bool)
+}
+
+/// Boolean condition tree evaluated against an `AnimationMachine`'s parameter store.
+pub enum TransitionCondition {
+    FloatGt(str, f32)
+    FloatLt(str, f32)
+    FloatGe(str, f32)
+    FloatLe(str, f32)
+    BoolEq(str, bool)
+    RuleActive(str)
+    And(Vec<TransitionCondition>)
+    Or(Vec<TransitionCondition>)
+    Not(Vec<TransitionCondition>)
+}
+
+/// Builds a logical `And` of two `TransitionCondition`s.
+pub fn TransitionCondition.and(move a: TransitionCondition, move b: TransitionCondition) -> TransitionCondition {
+    let items: Vec<TransitionCondition> = []
+    items.push(move a)
+    items.push(move b)
+    .And(move items)
+}
+
+/// Builds a logical `Or` of two `TransitionCondition`s.
+pub fn TransitionCondition.or(move a: TransitionCondition, move b: TransitionCondition) -> TransitionCondition {
+    let items: Vec<TransitionCondition> = []
+    items.push(move a)
+    items.push(move b)
+    .Or(move items)
+}
+
+/// Builds a logical `Not` wrapping `inner`.
+pub fn TransitionCondition.not(move inner: TransitionCondition) -> TransitionCondition {
+    let items: Vec<TransitionCondition> = []
+    items.push(move inner)
+    .Not(move items)
+}
+
+/// A state node in an `AbmsLayer` bound to a clip identifier.
+pub struct AnimState {
+    pub id: u64
+    pub name: str
+    pub clip_id: u64
+    pub speed: f32
+    pub looping: bool
+}
+
+/// Creates a new `AnimState` with speed `1.0` and looping enabled.
+pub fn AnimState.new(id: u64, name: str, clip_id: u64) -> AnimState {
+    AnimState {
+        id
+        name: name.clone()
+        clip_id
+        speed: 1.0
+        looping: true
+    }
+}
+
+/// Directed cross-fade transition between two `AnimState`s governed by a `TransitionCondition`.
+pub struct AnimTransition {
+    pub id: u64
+    pub name: str
+    pub from: u64
+    pub to: u64
+    pub duration: f32
+    pub condition: TransitionCondition
+    pub invert_rule: bool
+}
+
+/// Creates a new `AnimTransition` between `from` and `to` with crossfade `duration` seconds.
+pub fn AnimTransition.new(
+    id: u64,
+    name: str,
+    from: u64,
+    to: u64,
+    duration: f32,
+    move condition: TransitionCondition,
+) -> AnimTransition {
+    AnimTransition {
+        id
+        name: name.clone()
+        from
+        to
+        duration: if duration < 0.0 { 0.0 } else { duration }
+        condition: move condition
+        invert_rule: false
+    }
+}
+
+/// Active cross-fade transition state inside an `AbmsLayer`.
+@derive(Copy, Eq)
+pub struct ActiveAbmsTransition {
+    pub transition_id: u64
+    pub from_state: u64
+    pub to_state: u64
+    pub elapsed: f32
+    pub duration: f32
+}
+
+/// Blended clip weight emitted by `AnimationMachine.update`.
+@derive(Copy, Eq)
+pub struct AbmsClipWeight {
+    pub layer_index: u64
+    pub clip_id: u64
+    pub weight: f32
+    pub mask: AnimationMask
+}
+
+/// Transition lifecycle event emitted by `AnimationMachine.update`.
+@derive(Copy, Eq)
+pub struct AbmsTransitionEvent {
+    pub layer_index: u64
+    pub transition_id: u64
+    pub from_state: u64
+    pub to_state: u64
+    pub completed: bool
+}
+
+/// Combined output of a single deterministic `AnimationMachine.update(dt)` tick.
+pub struct AbmsUpdateOutput {
+    pub clip_weights: Vec<AbmsClipWeight>
+    pub events: Vec<AbmsTransitionEvent>
+}
+
+/// A single state-machine layer with its own bone/target `AnimationMask` and blend weight.
+pub struct AbmsLayer {
+    pub name: str
+    pub mask: AnimationMask
+    pub weight: f32
+    pub states: Vec<AnimState>
+    pub transitions: Vec<AnimTransition>
+    pub active_state: Option<u64>
+    pub active_transition: Option<ActiveAbmsTransition>
+}
+
+/// Creates a new `AbmsLayer` with an empty mask (all groups active) and weight `1.0`.
+pub fn AbmsLayer.new(name: str) -> AbmsLayer {
+    AbmsLayer {
+        name: name.clone()
+        mask: AnimationMask.empty()
+        weight: 1.0
+        states: []
+        transitions: []
+        active_state: .None
+        active_transition: .None
+    }
+}
+
+/// Adds a state to `layer`; the first added state becomes the initial active state.
+pub fn AbmsLayer.add_state(mut layer: AbmsLayer, move state: AnimState) -> u64 {
+    let id = state.id
+    if layer.active_state.is_none() {
+        layer.active_state = .Some(id)
+    }
+    layer.states.push(move state)
+    id
+}
+
+/// Adds a transition to `layer`.
+pub fn AbmsLayer.add_transition(mut layer: AbmsLayer, move transition: AnimTransition) {
+    layer.transitions.push(move transition)
+}
+
+/// Sets the layer's bone/target mask.
+pub fn AbmsLayer.set_mask(mut layer: AbmsLayer, mask: AnimationMask) {
+    layer.mask = mask
+}
+
+/// Sets the layer's blend weight clamped to `[0.0, 1.0]`.
+pub fn AbmsLayer.set_weight(mut layer: AbmsLayer, weight: f32) {
+    layer.weight = std.f32.clamp(if std.f32.is_finite(weight) { weight } else { 0.0 }, 0.0, 1.0)
+}
+
+priv fn find_state_clip(layer: AbmsLayer, state_id: u64) -> Option<u64> {
+    for i in 0..layer.states.len() {
+        if layer.states[i].id == state_id {
+            return .Some(layer.states[i].clip_id)
+        }
+    }
+    .None
+}
+
+priv fn eval_condition(params: Map<str, AnimParam>, cond: TransitionCondition) -> bool {
+    match cond {
+        .FloatGt(name, threshold) => match try params.get(name) {
+            .Ok(.Float(v)) => v > threshold
+            _ => false
+        }
+        .FloatLt(name, threshold) => match try params.get(name) {
+            .Ok(.Float(v)) => v < threshold
+            _ => false
+        }
+        .FloatGe(name, threshold) => match try params.get(name) {
+            .Ok(.Float(v)) => v >= threshold
+            _ => false
+        }
+        .FloatLe(name, threshold) => match try params.get(name) {
+            .Ok(.Float(v)) => v <= threshold
+            _ => false
+        }
+        .BoolEq(name, expected) => match try params.get(name) {
+            .Ok(.Bool(v)) => v == expected
+            _ => false
+        }
+        .RuleActive(name) => match try params.get(name) {
+            .Ok(.Rule(active)) => active
+            _ => false
+        }
+        .And(items) => {
+            for i in 0..items.len() {
+                if !eval_condition(params, items[i]) {
+                    return false
+                }
+            }
+            items.len() > 0
+        }
+        .Or(items) => {
+            for i in 0..items.len() {
+                if eval_condition(params, items[i]) {
+                    return true
+                }
+            }
+            false
+        }
+        .Not(items) => {
+            if items.len() == 0 {
+                true
+            } else {
+                !eval_condition(params, items[0])
+            }
+        }
+    }
+}
+
+/// Multi-layer Animation Blending State Machine (ABSM) with typed parameters,
+/// auto-consumed `Rule` triggers, cross-fade transitions, and per-layer bone masking.
+pub struct AnimationMachine {
+    priv params: Map<str, AnimParam>
+    priv rule_names: Vec<str>
+    pub layers: Vec<AbmsLayer>
+}
+
+/// Creates an empty `AnimationMachine`.
+pub fn AnimationMachine.new() -> AnimationMachine {
+    AnimationMachine {
+        params: Map.new()
+        rule_names: []
+        layers: []
+    }
+}
+
+/// Sets a `Float` parameter by name.
+pub fn AnimationMachine.set_float(mut m: AnimationMachine, name: str, value: f32) {
+    let _ = m.params.insert(name.clone(), .Float(value))
+}
+
+/// Sets a `Bool` parameter by name.
+pub fn AnimationMachine.set_bool(mut m: AnimationMachine, name: str, value: bool) {
+    let _ = m.params.insert(name.clone(), .Bool(value))
+}
+
+/// Triggers a `Rule` parameter (set to `true`; auto-consumed at the end of `update`).
+pub fn AnimationMachine.trigger_rule(mut m: AnimationMachine, name: str) {
+    let already_tracked = for i in 0..m.rule_names.len() {
+        if m.rule_names[i] == name {
+            break true
+        }
+    } else {
+        false
+    }
+    if !already_tracked {
+        m.rule_names.push(name.clone())
+    }
+    let _ = m.params.insert(name.clone(), .Rule(true))
+}
+
+/// Reads the current value of parameter `name`, if defined.
+pub fn AnimationMachine.get_param(m: AnimationMachine, name: str) -> Option<AnimParam> {
+    match try m.params.get(name) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+/// Adds an `AbmsLayer` and returns its layer index.
+pub fn AnimationMachine.add_layer(mut m: AnimationMachine, move layer: AbmsLayer) -> u64 {
+    m.layers.push(move layer)
+    m.layers.len() - 1
+}
+
+/// Returns the active state ID of `layer_index`, if valid.
+pub fn AnimationMachine.active_state(m: AnimationMachine, layer_index: u64) -> Option<u64> {
+    if layer_index >= m.layers.len() {
+        return .None
+    }
+    m.layers[layer_index].active_state
+}
+
+/// Deterministically advances all ABSM layers by `dt` seconds, evaluating transitions,
+/// updating cross-fade weights, consuming active `Rule` triggers, and returning blended clip weights.
+pub fn AnimationMachine.update(mut m: AnimationMachine, dt: f32) -> AbmsUpdateOutput {
+    let step = if std.f32.is_finite(dt) && dt > 0.0 { dt } else { 0.0 }
+    let clip_weights: Vec<AbmsClipWeight> = []
+    let events: Vec<AbmsTransitionEvent> = []
+
+    for l_idx in 0..m.layers.len() {
+        // 1. If not currently transitioning, check outgoing transitions from active_state.
+        if m.layers[l_idx].active_transition.is_none() {
+            if m.layers[l_idx].active_state is .Some(cur_id) {
+                for t_idx in 0..m.layers[l_idx].transitions.len() {
+                    if m.layers[l_idx].transitions[t_idx].from != cur_id {
+                        continue
+                    }
+                    let cond_ok = eval_condition(m.params, m.layers[l_idx].transitions[t_idx].condition)
+                    let triggered = if m.layers[l_idx].transitions[t_idx].invert_rule {
+                        !cond_ok
+                    } else {
+                        cond_ok
+                    }
+                    if triggered {
+                        let tr_id = m.layers[l_idx].transitions[t_idx].id
+                        let to_id = m.layers[l_idx].transitions[t_idx].to
+                        let dur = m.layers[l_idx].transitions[t_idx].duration
+                        if dur <= 0.0 {
+                            m.layers[l_idx].active_state = .Some(to_id)
+                            events.push(AbmsTransitionEvent {
+                                layer_index: l_idx
+                                transition_id: tr_id
+                                from_state: cur_id
+                                to_state: to_id
+                                completed: true
+                            })
+                        } else {
+                            m.layers[l_idx].active_transition = .Some(ActiveAbmsTransition {
+                                transition_id: tr_id
+                                from_state: cur_id
+                                to_state: to_id
+                                elapsed: 0.0
+                                duration: dur
+                            })
+                            events.push(AbmsTransitionEvent {
+                                layer_index: l_idx
+                                transition_id: tr_id
+                                from_state: cur_id
+                                to_state: to_id
+                                completed: false
+                            })
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
+        // 2. Advance active cross-fade transition if any.
+        let layer_weight = m.layers[l_idx].weight
+        let layer_mask = m.layers[l_idx].mask
+
+        if m.layers[l_idx].active_transition is .Some(tr) {
+            let next_elapsed = tr.elapsed + step
+            if next_elapsed >= tr.duration {
+                m.layers[l_idx].active_state = .Some(tr.to_state)
+                m.layers[l_idx].active_transition = .None
+                events.push(AbmsTransitionEvent {
+                    layer_index: l_idx
+                    transition_id: tr.transition_id
+                    from_state: tr.from_state
+                    to_state: tr.to_state
+                    completed: true
+                })
+                if find_state_clip(m.layers[l_idx], tr.to_state) is .Some(cid) {
+                    if layer_weight > 0.0 {
+                        clip_weights.push(AbmsClipWeight {
+                            layer_index: l_idx
+                            clip_id: cid
+                            weight: layer_weight
+                            mask: layer_mask
+                        })
+                    }
+                }
+            } else {
+                let alpha = std.f32.clamp(next_elapsed / tr.duration, 0.0, 1.0)
+                m.layers[l_idx].active_transition = .Some(ActiveAbmsTransition {
+                    elapsed: next_elapsed
+                    ..tr
+                })
+                if layer_weight > 0.0 {
+                    let w_from = (1.0 - alpha) * layer_weight
+                    let w_to = alpha * layer_weight
+                    if w_from > 0.0 {
+                        if find_state_clip(m.layers[l_idx], tr.from_state) is .Some(cid_from) {
+                            clip_weights.push(AbmsClipWeight {
+                                layer_index: l_idx
+                                clip_id: cid_from
+                                weight: w_from
+                                mask: layer_mask
+                            })
+                        }
+                    }
+                    if w_to > 0.0 {
+                        if find_state_clip(m.layers[l_idx], tr.to_state) is .Some(cid_to) {
+                            clip_weights.push(AbmsClipWeight {
+                                layer_index: l_idx
+                                clip_id: cid_to
+                                weight: w_to
+                                mask: layer_mask
+                            })
+                        }
+                    }
+                }
+            }
+        } else if m.layers[l_idx].active_state is .Some(cur_id) {
+            if layer_weight > 0.0 {
+                if find_state_clip(m.layers[l_idx], cur_id) is .Some(cid) {
+                    clip_weights.push(AbmsClipWeight {
+                        layer_index: l_idx
+                        clip_id: cid
+                        weight: layer_weight
+                        mask: layer_mask
+                    })
+                }
+            }
+        }
+    }
+
+    // 3. Auto-consume all Rule parameters after evaluating all layers.
+    for r in 0..m.rule_names.len() {
+        let rname = m.rule_names[r]
+        if (try m.params.get(rname)) is .Ok(.Rule(true)) {
+            let _ = m.params.insert(rname.clone(), .Rule(false))
+        }
+    }
+
+    AbmsUpdateOutput {
+        clip_weights: move clip_weights
+        events: move events
+    }
+}
