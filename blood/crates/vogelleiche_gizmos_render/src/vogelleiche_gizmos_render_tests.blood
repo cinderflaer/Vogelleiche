@@ -1,0 +1,164 @@
+namespace vogelleiche_gizmos_render
+
+priv fn f32_bits(x: f32) -> u32 {
+    x.to_bits()
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    let b0 = bytes[offset].to_u32()
+    let b1 = bytes[offset + 1].to_u32()
+    let b2 = bytes[offset + 2].to_u32()
+    let b3 = bytes[offset + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn has_shader_def(defs: [vogelleiche_shader.ShaderDefVal], name: str) -> bool {
+    for d in defs {
+        if d.name() == name && d.is_truthy() {
+            return true
+        }
+    }
+    false
+}
+
+test "line gizmo uniform 80-byte std140 packing" {
+    let base_cfg = vogelleiche_gizmos.GizmoConfig.default()
+    let line_cfg = base_cfg.line
+        .with_width(4.5)
+        .with_style(vogelleiche_gizmos.GizmoLineStyle.dashed(1.5, 3.0))
+        .with_joints(.Round(6))
+    let cfg = vogelleiche_gizmos.GizmoConfig {
+        line: line_cfg
+        depth_bias: vogelleiche_gizmos.GizmoDepthBias.new(-0.25)
+        ..base_cfg
+    }
+    let tf = vogelleiche_math.Affine3A.from_translation(vogelleiche_math.Vec3.new(1.0, 2.0, 3.0))
+    let uni = LineGizmoUniform.from_config(cfg, tf, 0.75)
+    let bytes = uni.to_gpu_bytes()
+    assert(bytes.len() == LINE_GIZMO_UNIFORM_SIZE)
+    assert(bytes.len() % 16 == 0)
+    // Translation x at offset 12, line_width at 48, depth_bias at 52, joints_resolution at 56
+    assert(read_u32_le(bytes.view_of(), 12) == f32_bits(1.0))
+    assert(read_u32_le(bytes.view_of(), 48) == f32_bits(4.5))
+    assert(read_u32_le(bytes.view_of(), 52) == f32_bits(-0.25))
+    assert(read_u32_le(bytes.view_of(), 56) == 6)
+    assert(read_u32_le(bytes.view_of(), 60) == f32_bits(1.5))
+    assert(read_u32_le(bytes.view_of(), 64) == f32_bits(3.0))
+    assert(read_u32_le(bytes.view_of(), 68) == f32_bits(0.75))
+}
+
+test "line gizmo pipeline key 2d and 3d shader defs" {
+    let key2d = LineGizmoPipelineKey {
+        dimension: .D2
+        perspective: false
+        strip: true
+        line_style: .Dotted
+        joints: .Bevel
+        msaa_samples: 4
+        hdr: false
+    }
+    let defs2d = key2d.to_shader_defs()
+    assert(has_shader_def(defs2d.view_of(), "GIZMO_2D"))
+    assert(!has_shader_def(defs2d.view_of(), "GIZMO_3D"))
+    assert(has_shader_def(defs2d.view_of(), "LINE_STRIP"))
+    assert(has_shader_def(defs2d.view_of(), "LINE_STYLE_DOTTED"))
+    assert(has_shader_def(defs2d.view_of(), "JOINT_BEVEL"))
+    assert(has_shader_def(defs2d.view_of(), "MULTISAMPLED"))
+
+    let key3d = LineGizmoPipelineKey {
+        dimension: .D3
+        perspective: true
+        strip: false
+        line_style: vogelleiche_gizmos.GizmoLineStyle.dashed(1.0, 2.0)
+        joints: .Miter
+        msaa_samples: 1
+        hdr: true
+    }
+    let defs3d = key3d.to_shader_defs()
+    assert(has_shader_def(defs3d.view_of(), "GIZMO_3D"))
+    assert(has_shader_def(defs3d.view_of(), "PERSPECTIVE"))
+    assert(has_shader_def(defs3d.view_of(), "LINE_STYLE_DASHED"))
+    assert(has_shader_def(defs3d.view_of(), "JOINT_MITER"))
+    assert(has_shader_def(defs3d.view_of(), "HDR"))
+}
+
+test "gizmo extraction and miter, bevel, round joint tessellation" {
+    let buf = vogelleiche_gizmos.GizmoBuffer.new()
+    buf.line_2d(
+        vogelleiche_math.Vec2.new(0.0, 0.0),
+        vogelleiche_math.Vec2.new(10.0, 0.0),
+        vogelleiche_color.COLOR_WHITE,
+    )
+    // Right-angle 3-point strip: 1 interior corner -> bevel=1 tri, miter=2 tris, round(4)=4 tris
+    let pts: Vec<vogelleiche_math.Vec3> = [
+        vogelleiche_math.Vec3.new(0.0, 0.0, 0.0),
+        vogelleiche_math.Vec3.new(5.0, 0.0, 0.0),
+        vogelleiche_math.Vec3.new(5.0, 5.0, 0.0),
+    ]
+    buf.linestrip(pts.view_of(), vogelleiche_color.Color.linear_rgba(1.0, 0.5, 0.0, 1.0))
+
+    let base_cfg = vogelleiche_gizmos.GizmoConfig.default()
+
+    // Bevel joint
+    let bevel_cfg = vogelleiche_gizmos.GizmoConfig {
+        line: base_cfg.line.with_joints(.Bevel)
+        ..base_cfg
+    }
+    let bevel_batch = extract_gizmo_batch(
+        "bevel",
+        buf,
+        bevel_cfg,
+        vogelleiche_math.Affine3A.identity(),
+        .D2,
+        1,
+        false,
+    )
+    assert(bevel_batch.list_segment_count() == 1)
+    assert(bevel_batch.strip_segment_count() == 2)
+    assert(bevel_batch.joint_triangle_count() == 1)
+    assert(bevel_batch.pack_list_vertex_bytes().len() == 2 * LINE_GIZMO_VERTEX_SIZE)
+    assert(bevel_batch.pack_joint_vertex_bytes().len() == 3 * LINE_GIZMO_VERTEX_SIZE)
+
+    // Miter joint
+    let miter_cfg = vogelleiche_gizmos.GizmoConfig {
+        line: base_cfg.line.with_joints(.Miter)
+        ..base_cfg
+    }
+    let miter_batch = extract_gizmo_batch(
+        "miter",
+        buf,
+        miter_cfg,
+        vogelleiche_math.Affine3A.identity(),
+        .D3,
+        1,
+        true,
+    )
+    assert(miter_batch.joint_triangle_count() == 2)
+
+    // Round(4) joint
+    let round_cfg = vogelleiche_gizmos.GizmoConfig {
+        line: base_cfg.line.with_joints(.Round(4))
+        ..base_cfg
+    }
+    let round_batch = extract_gizmo_batch(
+        "round",
+        buf,
+        round_cfg,
+        vogelleiche_math.Affine3A.identity(),
+        .D3,
+        4,
+        true,
+    )
+    assert(round_batch.joint_triangle_count() == 4)
+}
+
+test "gizmo render plugin registration and shader manifest" {
+    let app = vogelleiche_app.App.empty()
+    let plugin = GizmoRenderPlugin.default()
+    plugin.register(mut app) catch { _ => assert(false) }
+    assert(app.is_plugin_added(GIZMO_RENDER_PLUGIN_NAME))
+
+    let paths = gizmos_render_shader_paths()
+    assert(paths.len() == GIZMOS_RENDER_SHADER_COUNT)
+    assert(GIZMOS_RENDER_SHADER_COUNT == 2)
+}

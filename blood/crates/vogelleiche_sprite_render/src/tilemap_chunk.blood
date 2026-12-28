@@ -1,0 +1,183 @@
+namespace vogelleiche_sprite_render
+
+/// Orientation flags for an individual tile inside a `TilemapChunkRender`.
+@derive(Copy, Eq, Hash)
+pub enum TileOrientation {
+    Normal
+    Rotate90
+    Rotate180
+    Rotate270
+    FlipX
+    FlipY
+}
+
+/// Encodes `orient` into its 3-bit packed flag value.
+pub fn TileOrientation.to_bits(orient: TileOrientation) -> u16 {
+    match orient {
+        .Normal => 0
+        .Rotate90 => 1
+        .Rotate180 => 2
+        .Rotate270 => 3
+        .FlipX => 4
+        .FlipY => 5
+    }
+}
+
+/// Decodes a 3-bit packed flag value into a `TileOrientation`.
+pub fn TileOrientation.from_bits(bits: u16) -> TileOrientation {
+    match bits & 0x7 {
+        1 => .Rotate90
+        2 => .Rotate180
+        3 => .Rotate270
+        4 => .FlipX
+        5 => .FlipY
+        _ => .Normal
+    }
+}
+
+/// Per-tile descriptor in a tilemap chunk.
+@derive(Copy, Eq)
+pub struct TileData {
+    pub tileset_index: u16
+    pub color: vogelleiche_color.Color
+    pub visible: bool
+    pub orientation: TileOrientation
+}
+
+/// Constructs a visible white `TileData` referencing `tileset_index`.
+pub fn TileData.from_tileset_index(tileset_index: u16) -> TileData {
+    TileData {
+        tileset_index
+        color: vogelleiche_color.COLOR_WHITE
+        visible: true
+        orientation: .Normal
+    }
+}
+
+/// Packed GPU byte size of one `PackedTileData` texel (`Rgba16Uint` = 8 bytes).
+pub const PACKED_TILE_DATA_SIZE: u64 = 8
+
+/// Packed per-tile texel for the `Rgba16Uint` tile data texture in `tilemap_chunk_material.wesl`.
+@derive(Copy, Eq)
+pub struct PackedTileData {
+    pub tileset_index: u16
+    pub color: [u8; 4]
+    pub flags: u16
+}
+
+/// Returns an empty invisible tile sentinel (`tileset_index = u16.MAX`).
+pub fn PackedTileData.empty() -> PackedTileData {
+    PackedTileData {
+        tileset_index: std.u16.MAX
+        color: [0, 0, 0, 0]
+        flags: 0
+    }
+}
+
+/// Packs a `TileData` into its 8-byte GPU `PackedTileData` representation.
+pub fn PackedTileData.from_tile_data(tile: TileData) -> PackedTileData {
+    let vis_bit: u16 = if tile.visible { 1 } else { 0 }
+    let flags = vis_bit | (tile.orientation.to_bits() << 1)
+    PackedTileData {
+        tileset_index: tile.tileset_index
+        color: tile.color.to_srgba().to_u8_array()
+        flags
+    }
+}
+
+/// Serializes `packed` into 8 little-endian bytes matching `Rgba16Uint`.
+pub fn PackedTileData.to_gpu_bytes(packed: PackedTileData) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(PACKED_TILE_DATA_SIZE)
+    buf.push_u16_le(packed.tileset_index)
+    buf.push_byte(packed.color[0])
+    buf.push_byte(packed.color[1])
+    buf.push_byte(packed.color[2])
+    buf.push_byte(packed.color[3])
+    buf.push_u16_le(packed.flags)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Renderable tilemap chunk packing a grid of tiles into a single `Rgba16Uint` texture draw call.
+pub struct TilemapChunkRender {
+    pub chunk_size: vogelleiche_math.UVec2
+    pub tile_display_size: vogelleiche_math.UVec2
+    pub alpha_mode: AlphaMode2d
+    pub tileset: vogelleiche_asset.handle.Handle
+    pub tiles: Vec<Option<TileData>>
+}
+
+/// Creates a new `TilemapChunkRender` filled with empty tiles (`.None`).
+pub fn TilemapChunkRender.new(
+    chunk_size: vogelleiche_math.UVec2,
+    tile_display_size: vogelleiche_math.UVec2,
+    tileset: vogelleiche_asset.handle.Handle,
+) -> TilemapChunkRender {
+    let count = chunk_size.x.to_u64() * chunk_size.y.to_u64()
+    let tiles: Vec<Option<TileData>> = Vec.with_capacity(count)
+    for _ in 0..count {
+        tiles.push(.None)
+    }
+    TilemapChunkRender {
+        chunk_size
+        tile_display_size
+        alpha_mode: .Blend
+        tileset
+        tiles
+    }
+}
+
+/// Sets the tile at grid coordinate `(x, y)`. Returns `false` if out of bounds.
+pub fn TilemapChunkRender.set_tile(
+    mut chunk: TilemapChunkRender,
+    x: u32,
+    y: u32,
+    tile: Option<TileData>,
+) -> bool {
+    if x >= chunk.chunk_size.x || y >= chunk.chunk_size.y {
+        return false
+    }
+    let idx = y.to_u64() * chunk.chunk_size.x.to_u64() + x.to_u64()
+    chunk.tiles[idx] = tile
+    true
+}
+
+/// Reads the tile at grid coordinate `(x, y)`, or `.None` if out of bounds or empty.
+pub fn TilemapChunkRender.get_tile(chunk: TilemapChunkRender, x: u32, y: u32) -> Option<TileData> {
+    if x >= chunk.chunk_size.x || y >= chunk.chunk_size.y {
+        return .None
+    }
+    let idx = y.to_u64() * chunk.chunk_size.x.to_u64() + x.to_u64()
+    chunk.tiles[idx]
+}
+
+/// Counts the number of populated, visible tiles in `chunk`.
+pub fn TilemapChunkRender.visible_tile_count(chunk: TilemapChunkRender) -> u64 {
+    let count: u64 = 0
+    for cell in chunk.tiles {
+        if cell is .Some(t) {
+            if t.visible {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+/// Packs all tiles in `chunk` into a contiguous `Rgba16Uint` GPU texture byte buffer.
+pub fn TilemapChunkRender.pack_tile_data_bytes(chunk: TilemapChunkRender) -> Vec<u8> {
+    let total = chunk.tiles.len() * PACKED_TILE_DATA_SIZE
+    let buf = std.bytes.Bytes.with_capacity(total)
+    for cell in chunk.tiles {
+        let packed = match cell {
+            .Some(t) => PackedTileData.from_tile_data(t)
+            .None => PackedTileData.empty()
+        }
+        buf.push_u16_le(packed.tileset_index)
+        buf.push_byte(packed.color[0])
+        buf.push_byte(packed.color[1])
+        buf.push_byte(packed.color[2])
+        buf.push_byte(packed.color[3])
+        buf.push_u16_le(packed.flags)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}

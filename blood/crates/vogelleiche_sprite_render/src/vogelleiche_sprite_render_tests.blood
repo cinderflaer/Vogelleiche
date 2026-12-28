@@ -1,0 +1,211 @@
+namespace vogelleiche_sprite_render
+
+priv fn f32_bits(x: f32) -> u32 {
+    x.to_bits()
+}
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    vogelleiche_math.abs(a - b) <= eps
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    let b0 = bytes[offset].to_u32()
+    let b1 = bytes[offset + 1].to_u32()
+    let b2 = bytes[offset + 2].to_u32()
+    let b3 = bytes[offset + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn has_shader_def(defs: [vogelleiche_shader.ShaderDefVal], name: str) -> bool {
+    for d in defs {
+        if d.name() == name && d.is_truthy() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn test_handle(n: u32) -> vogelleiche_asset.handle.Handle {
+    vogelleiche_asset.handle.Handle.weak_from_id(
+        vogelleiche_asset.id.AssetId.from_index(vogelleiche_asset.id.AssetIndex.new(n, 0))
+    )
+}
+
+test "sprite extraction, z-sorting, and texture batch merging" {
+    let batcher = SpriteBatcher.new()
+    let tex_a = test_handle(10)
+    let tex_b = test_handle(20)
+
+    let s1 = vogelleiche_sprite.Sprite.from_image(tex_a)
+    let s2 = vogelleiche_sprite.Sprite.from_image(tex_a)
+    let s3 = vogelleiche_sprite.Sprite.from_image(tex_b)
+
+    let e1 = vogelleiche_ecs.entity.Entity.from_raw(1)
+    let e2 = vogelleiche_ecs.entity.Entity.from_raw(2)
+    let e3 = vogelleiche_ecs.entity.Entity.from_raw(3)
+
+    // Push out of z-order: z=5.0 (A), z=1.0 (A), z=3.0 (B) -> sorted: z=1.0 (A), z=3.0 (B), z=5.0 (A) => 3 batches
+    batcher.extract_sprite(
+        e1,
+        s1,
+        vogelleiche_sprite.Anchor.center(),
+        vogelleiche_transform.GlobalTransform.from_translation(vogelleiche_math.Vec3.new(0.0, 0.0, 5.0)),
+    )
+    batcher.extract_sprite(
+        e2,
+        s2,
+        vogelleiche_sprite.Anchor.center(),
+        vogelleiche_transform.GlobalTransform.from_translation(vogelleiche_math.Vec3.new(10.0, 0.0, 1.0)),
+    )
+    batcher.extract_sprite(
+        e3,
+        s3,
+        vogelleiche_sprite.Anchor.center(),
+        vogelleiche_transform.GlobalTransform.from_translation(vogelleiche_math.Vec3.new(20.0, 0.0, 3.0)),
+    )
+
+    batcher.sort_and_batch(vogelleiche_math.Vec2.new(64.0, 64.0))
+    assert(batcher.instances.len() == 3)
+    assert(batcher.batches.len() == 3)
+    assert(approx_eq(batcher.sprites[0].z_depth, 1.0, 0.0001))
+    assert(approx_eq(batcher.sprites[1].z_depth, 3.0, 0.0001))
+    assert(approx_eq(batcher.sprites[2].z_depth, 5.0, 0.0001))
+
+    // Adjacent sprites sharing tex_a merge into one batch
+    batcher.clear()
+    batcher.extract_sprite(
+        e1,
+        s1,
+        vogelleiche_sprite.Anchor.center(),
+        vogelleiche_transform.GlobalTransform.from_translation(vogelleiche_math.Vec3.new(0.0, 0.0, 1.0)),
+    )
+    batcher.extract_sprite(
+        e2,
+        s2,
+        vogelleiche_sprite.Anchor.center(),
+        vogelleiche_transform.GlobalTransform.from_translation(vogelleiche_math.Vec3.new(5.0, 0.0, 2.0)),
+    )
+    batcher.extract_sprite(
+        e3,
+        s3,
+        vogelleiche_sprite.Anchor.center(),
+        vogelleiche_transform.GlobalTransform.from_translation(vogelleiche_math.Vec3.new(9.0, 0.0, 3.0)),
+    )
+    batcher.sort_and_batch(vogelleiche_math.Vec2.new(32.0, 32.0))
+    assert(batcher.batches.len() == 2)
+    assert(batcher.batches[0].len() == 2)
+    assert(batcher.batches[0].range_start == 0)
+    assert(batcher.batches[0].range_end == 2)
+    assert(batcher.batches[1].len() == 1)
+
+    let packed = batcher.pack_instance_buffer()
+    assert(packed.len() == 3 * SPRITE_INSTANCE_SIZE)
+}
+
+test "sprite instance 80-byte gpu packing and uv rect" {
+    let tex = test_handle(1)
+    let base = vogelleiche_sprite.Sprite.from_image(tex)
+    let sprite = vogelleiche_sprite.Sprite {
+        color: vogelleiche_color.Color.linear_rgba(0.25, 0.5, 0.75, 1.0)
+        rect: .Some(vogelleiche_math.Rect.new(16.0, 32.0, 48.0, 64.0))
+        custom_size: .Some(vogelleiche_math.Vec2.new(100.0, 50.0))
+        ..base
+    }
+    let ext = ExtractedSprite.from_sprite(
+        vogelleiche_ecs.entity.Entity.from_raw(7),
+        sprite,
+        vogelleiche_sprite.Anchor.center(),
+        vogelleiche_transform.GlobalTransform.from_translation(vogelleiche_math.Vec3.new(4.0, 8.0, 2.0)),
+    )
+    let inst = SpriteInstance.from_extracted(ext, vogelleiche_math.Vec2.new(64.0, 128.0))
+    assert(approx_eq(inst.i_uv_offset_scale.x, 0.25, 0.0001))
+    assert(approx_eq(inst.i_uv_offset_scale.y, 0.25, 0.0001))
+    assert(approx_eq(inst.i_uv_offset_scale.z, 0.5, 0.0001))
+    assert(approx_eq(inst.i_uv_offset_scale.w, 0.25, 0.0001))
+
+    let bytes = inst.to_gpu_bytes()
+    assert(bytes.len() == SPRITE_INSTANCE_SIZE)
+    assert(read_u32_le(bytes.view_of(), 48) == f32_bits(0.25))
+    assert(read_u32_le(bytes.view_of(), 64) == f32_bits(0.25))
+}
+
+test "mesh2d pipeline key, uniform, and color material 2d packing" {
+    let key = Mesh2dPipelineKey.from_msaa_samples(4)
+        .union(MESH2D_PIPELINE_KEY_HDR)
+        .union(MESH2D_PIPELINE_KEY_TONEMAP_IN_SHADER)
+        .union(MESH2D_PIPELINE_KEY_DEBAND_DITHER)
+    assert(key.msaa_samples() == 4)
+    let defs = key.to_shader_defs()
+    assert(has_shader_def(defs.view_of(), "MULTISAMPLED"))
+    assert(has_shader_def(defs.view_of(), "HDR"))
+    assert(has_shader_def(defs.view_of(), "TONEMAP_IN_SHADER"))
+    assert(has_shader_def(defs.view_of(), "DEBAND_DITHER"))
+
+    let u = Mesh2dUniform.from_affine(
+        vogelleiche_math.Affine3A.from_translation(vogelleiche_math.Vec3.new(3.0, 4.0, 5.0)),
+        MESH2D_FLAGS_NONE,
+        99,
+        2,
+    )
+    let u_bytes = u.to_gpu_bytes()
+    assert(u_bytes.len() == MESH2D_UNIFORM_SIZE)
+    assert(read_u32_le(u_bytes.view_of(), 12) == f32_bits(3.0))
+    assert(read_u32_le(u_bytes.view_of(), 52) == 99)
+
+    let mat_pipe = Material2dPipeline.new("color_mat_2d", "shaders/mesh2d/color_material.wesl")
+    let mat_key = Material2dKey.new(key, 0, .Mask(0.5))
+    let mat_defs = mat_pipe.specialize(mat_key)
+    assert(has_shader_def(mat_defs.view_of(), "MAY_DISCARD"))
+    assert(has_shader_def(mat_defs.view_of(), "ALPHA_MODE_MASK"))
+
+    let tex = test_handle(5)
+    let cmat = ColorMaterial2d {
+        color: vogelleiche_color.Color.linear_rgba(0.5, 0.25, 0.75, 1.0)
+        alpha_mode: .Mask(0.4)
+        uv_transform: vogelleiche_math.Affine2.identity()
+        texture: .Some(tex)
+    }
+    let cuni = cmat.to_uniform()
+    let cbytes = cuni.to_gpu_bytes()
+    assert(cbytes.len() == COLOR_MATERIAL_2D_UNIFORM_SIZE)
+    assert((cuni.flags & COLOR_MATERIAL_FLAG_TEXTURE) != 0)
+    assert(read_u32_le(cbytes.view_of(), 0) == f32_bits(0.5))
+    assert(read_u32_le(cbytes.view_of(), 68) == f32_bits(0.4))
+}
+
+test "tilemap chunk render packing" {
+    let tileset = test_handle(3)
+    let chunk = TilemapChunkRender.new(
+        vogelleiche_math.UVec2.new(2, 2),
+        vogelleiche_math.UVec2.new(16, 16),
+        tileset,
+    )
+    assert(chunk.visible_tile_count() == 0)
+    assert(chunk.set_tile(0, 0, .Some(TileData.from_tileset_index(4))))
+    assert(chunk.set_tile(1, 1, .Some(TileData {
+        tileset_index: 9
+        color: vogelleiche_color.COLOR_WHITE
+        visible: true
+        orientation: .Rotate90
+    })))
+    assert(!chunk.set_tile(5, 0, .None))
+    assert(chunk.visible_tile_count() == 2)
+
+    let bytes = chunk.pack_tile_data_bytes()
+    assert(bytes.len() == 4 * PACKED_TILE_DATA_SIZE)
+    // Tile (0,0) tileset_index == 4
+    assert(bytes[0] == 4 && bytes[1] == 0)
+    // Tile (1,0) is empty -> u16.MAX (0xFF, 0xFF)
+    assert(bytes[8] == 255 && bytes[9] == 255)
+}
+
+test "sprite render plugin registration and shader manifest" {
+    let app = vogelleiche_app.App.empty()
+    let plugin = SpriteRenderPlugin.default()
+    plugin.register(mut app) catch { _ => assert(false) }
+    assert(app.is_plugin_added(SPRITE_RENDER_PLUGIN_NAME))
+
+    let paths = sprite_render_shader_paths()
+    assert(paths.len() == SPRITE_RENDER_SHADER_COUNT)
+    assert(SPRITE_RENDER_SHADER_COUNT == 16)
+}

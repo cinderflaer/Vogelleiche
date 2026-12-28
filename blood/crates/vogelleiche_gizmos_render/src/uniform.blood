@@ -1,0 +1,152 @@
+namespace vogelleiche_gizmos_render
+
+/// Corner joint geometry mode between consecutive segments in a gizmo line strip.
+@derive(Copy, Eq)
+pub enum GizmoLineJoint {
+    None
+    Miter
+    Round(u32)
+    Bevel
+}
+
+/// Converts a `vogelleiche_gizmos.GizmoLineJoint` into a `GizmoLineJoint`.
+pub fn GizmoLineJoint.from_gizmos(j: vogelleiche_gizmos.GizmoLineJoint) -> GizmoLineJoint {
+    match j {
+        .None => .None
+        .Miter => .Miter
+        .Round(r) => .Round(r)
+        .Bevel => .Bevel
+    }
+}
+
+/// Converts `j` into a `vogelleiche_gizmos.GizmoLineJoint`.
+pub fn GizmoLineJoint.to_gizmos(j: GizmoLineJoint) -> vogelleiche_gizmos.GizmoLineJoint {
+    match j {
+        .None => .None
+        .Miter => .Miter
+        .Round(r) => .Round(r)
+        .Bevel => .Bevel
+    }
+}
+
+/// Packed std140 byte size of `LineGizmoUniform` (80 bytes, 16-byte aligned).
+pub const LINE_GIZMO_UNIFORM_SIZE: u64 = 80
+
+/// Per-gizmo-group GPU uniform matching `shaders/lines.wesl` and `shaders/line_joints.wesl`.
+@derive(Eq)
+pub struct LineGizmoUniform {
+    pub world_from_local: [vogelleiche_math.Vec4; 3]
+    pub line_width: f32
+    pub depth_bias: f32
+    pub joints_resolution: u32
+    pub gap_scale: f32
+    pub line_scale: f32
+    pub animation_offset: f32
+}
+
+priv fn affine_to_3x4(a: vogelleiche_math.Affine3A) -> [vogelleiche_math.Vec4; 3] {
+    let m = a.matrix3
+    let t = a.translation
+    [
+        vogelleiche_math.Vec4.new(m.x_axis.x, m.y_axis.x, m.z_axis.x, t.x),
+        vogelleiche_math.Vec4.new(m.x_axis.y, m.y_axis.y, m.z_axis.y, t.y),
+        vogelleiche_math.Vec4.new(m.x_axis.z, m.y_axis.z, m.z_axis.z, t.z),
+    ]
+}
+
+/// Returns the default `LineGizmoUniform` (identity transform, 2px line width, solid style).
+pub fn LineGizmoUniform.default() -> LineGizmoUniform {
+    LineGizmoUniform {
+        world_from_local: affine_to_3x4(vogelleiche_math.Affine3A.identity())
+        line_width: vogelleiche_gizmos.DEFAULT_GIZMO_LINE_WIDTH
+        depth_bias: 0.0
+        joints_resolution: 0
+        gap_scale: 1.0
+        line_scale: 1.0
+        animation_offset: 0.0
+    }
+}
+
+/// Constructs a `LineGizmoUniform` from a `GizmoConfig`, `Affine3A` transform, and `animation_offset`.
+pub fn LineGizmoUniform.from_config(
+    config: vogelleiche_gizmos.GizmoConfig,
+    world_from_local: vogelleiche_math.Affine3A,
+    animation_offset: f32,
+) -> LineGizmoUniform {
+    let joints_resolution: u32 = match config.line.joints {
+        .Round(res) => res
+        _ => 0
+    }
+    let (gap_scale, line_scale): (f32, f32) = match config.line.style {
+        .Dashed { gap_scale, line_scale } => (gap_scale, line_scale)
+        _ => (1.0, 1.0)
+    }
+    LineGizmoUniform {
+        world_from_local: affine_to_3x4(world_from_local)
+        line_width: config.line.width
+        depth_bias: config.depth_bias.value
+        joints_resolution
+        gap_scale
+        line_scale
+        animation_offset
+    }
+}
+
+priv fn push_gizmo_vec4(mut buf: std.bytes.Bytes, v: vogelleiche_math.Vec4) {
+    buf.push_u32_le(v.x.to_bits())
+    buf.push_u32_le(v.y.to_bits())
+    buf.push_u32_le(v.z.to_bits())
+    buf.push_u32_le(v.w.to_bits())
+}
+
+/// Packs `u` into 80 bytes of std140-aligned little-endian GPU uniform data.
+pub fn LineGizmoUniform.to_gpu_bytes(u: LineGizmoUniform) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(LINE_GIZMO_UNIFORM_SIZE)
+    // 0..48: world_from_local (3 x vec4)
+    push_gizmo_vec4(mut buf, u.world_from_local[0])
+    push_gizmo_vec4(mut buf, u.world_from_local[1])
+    push_gizmo_vec4(mut buf, u.world_from_local[2])
+    // 48..72: 6 x 4B scalars
+    buf.push_u32_le(u.line_width.to_bits())
+    buf.push_u32_le(u.depth_bias.to_bits())
+    buf.push_u32_le(u.joints_resolution)
+    buf.push_u32_le(u.gap_scale.to_bits())
+    buf.push_u32_le(u.line_scale.to_bits())
+    buf.push_u32_le(u.animation_offset.to_bits())
+    // 72..80: 8B alignment pad to 80B
+    buf.push_u32_le(0)
+    buf.push_u32_le(0)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Packed GPU byte size of one `LineGizmoVertex` (32 bytes: `vec3` pos + 4B pad + `vec4` linear RGBA).
+pub const LINE_GIZMO_VERTEX_SIZE: u64 = 32
+
+/// Interleaved GPU vertex for line gizmos and tessellated line joints.
+@derive(Copy, Eq)
+pub struct LineGizmoVertex {
+    pub position: vogelleiche_math.Vec3
+    pub color: vogelleiche_color.LinearRgba
+}
+
+/// Constructs a `LineGizmoVertex`.
+pub fn LineGizmoVertex.new(
+    position: vogelleiche_math.Vec3,
+    color: vogelleiche_color.LinearRgba,
+) -> LineGizmoVertex {
+    LineGizmoVertex { position, color }
+}
+
+/// Packs `v` into 32 bytes of little-endian GPU vertex data.
+pub fn LineGizmoVertex.to_gpu_bytes(v: LineGizmoVertex) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(LINE_GIZMO_VERTEX_SIZE)
+    buf.push_u32_le(v.position.x.to_bits())
+    buf.push_u32_le(v.position.y.to_bits())
+    buf.push_u32_le(v.position.z.to_bits())
+    buf.push_u32_le(0)
+    buf.push_u32_le(v.color.red.to_bits())
+    buf.push_u32_le(v.color.green.to_bits())
+    buf.push_u32_le(v.color.blue.to_bits())
+    buf.push_u32_le(v.color.alpha.to_bits())
+    std.bytes.Bytes.into_vec(move buf)
+}

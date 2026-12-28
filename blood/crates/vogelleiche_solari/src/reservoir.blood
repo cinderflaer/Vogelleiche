@@ -1,0 +1,232 @@
+namespace vogelleiche_solari
+
+/// Sentinel light identifier indicating an empty / unpopulated reservoir or sky sample.
+pub const NULL_LIGHT_ID: u32 = 0xFFFFFFFF
+
+/// Deterministic PCG-based PRNG matching the Solari shader RNG.
+@derive(Copy, Eq)
+pub struct SolariRng {
+    pub state: u32
+}
+
+/// Initializes a `SolariRng` from `seed`.
+pub fn SolariRng.from_seed(seed: u32) -> SolariRng {
+    SolariRng { state: seed }
+}
+
+/// Advances `rng` and returns a pseudo-random `u32`.
+@overflow(wrap)
+pub fn SolariRng.next_u32(mut rng: SolariRng) -> u32 {
+    rng.state = rng.state * 747796405 + 2891336453
+    let shift = (rng.state >> 28) + 4
+    let word = ((rng.state >> shift) ^ rng.state) * 277803737
+    (word >> 22) ^ word
+}
+
+/// Advances `rng` and returns a uniform float in `[0.0, 1.0)`.
+pub fn SolariRng.next_f32(mut rng: SolariRng) -> f32 {
+    let bits = rng.next_u32() >> 8
+    bits.to_f64().to_f32() / 16777216.0
+}
+
+/// Packed GPU byte size of one `PresampleLightSample` (16 bytes).
+pub const PRESAMPLE_LIGHT_SAMPLE_SIZE: u64 = 16
+
+/// A presampled light tile candidate used by ReSTIR DI initial sampling.
+@derive(Copy, Eq)
+pub struct PresampleLightSample {
+    pub light_id: u32
+    pub seed: u32
+    pub inverse_pdf: f32
+    pub radiance_luminance: f32
+}
+
+/// Returns an empty `PresampleLightSample` with `NULL_LIGHT_ID`.
+pub fn PresampleLightSample.empty() -> PresampleLightSample {
+    PresampleLightSample {
+        light_id: NULL_LIGHT_ID
+        seed: 0
+        inverse_pdf: 0.0
+        radiance_luminance: 0.0
+    }
+}
+
+/// Returns `true` if `sample` references a valid scene light.
+pub fn PresampleLightSample.is_valid(sample: PresampleLightSample) -> bool {
+    sample.light_id != NULL_LIGHT_ID && sample.inverse_pdf > 0.0
+}
+
+/// Packs `sample` into 16 little-endian GPU bytes.
+pub fn PresampleLightSample.to_gpu_bytes(sample: PresampleLightSample) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(PRESAMPLE_LIGHT_SAMPLE_SIZE)
+    buf.push_u32_le(sample.light_id)
+    buf.push_u32_le(sample.seed)
+    buf.push_u32_le(sample.inverse_pdf.to_bits())
+    buf.push_u32_le(sample.radiance_luminance.to_bits())
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Packed GPU byte size of one `Reservoir` (48 bytes, matching `shaders/realtime/bindings.wesl`).
+pub const RESERVOIR_SIZE: u64 = 48
+
+/// ReSTIR DI / GI reservoir storing a weighted path or light sample for spatiotemporal reuse.
+@derive(Copy, Eq)
+pub struct Reservoir {
+    pub sample_point_world_position: vogelleiche_math.Vec3
+    pub unbiased_contribution_weight: f32
+    pub radiance: vogelleiche_math.Vec3
+    pub confidence_weight: f32
+    pub sample_point_world_normal: vogelleiche_math.Vec2
+    pub light_id: u32
+    pub light_seed: u32
+}
+
+/// Returns an empty zero-weight `Reservoir`.
+pub fn Reservoir.empty() -> Reservoir {
+    Reservoir {
+        sample_point_world_position: vogelleiche_math.Vec3.new(0.0, 0.0, 0.0)
+        unbiased_contribution_weight: 0.0
+        radiance: vogelleiche_math.Vec3.new(0.0, 0.0, 0.0)
+        confidence_weight: 0.0
+        sample_point_world_normal: vogelleiche_math.Vec2.new(0.0, 0.0)
+        light_id: NULL_LIGHT_ID
+        light_seed: 0
+    }
+}
+
+/// Returns `true` if `r` holds a valid positive-weight sample.
+pub fn Reservoir.is_valid(r: Reservoir) -> bool {
+    r.confidence_weight > 0.0 && r.unbiased_contribution_weight > 0.0
+}
+
+/// Packs `r` into 48 little-endian bytes matching the WGSL `Reservoir` layout.
+pub fn Reservoir.to_gpu_bytes(r: Reservoir) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(RESERVOIR_SIZE)
+    // 0..16: sample_point_world_position (vec3) + unbiased_contribution_weight (f32)
+    buf.push_u32_le(r.sample_point_world_position.x.to_bits())
+    buf.push_u32_le(r.sample_point_world_position.y.to_bits())
+    buf.push_u32_le(r.sample_point_world_position.z.to_bits())
+    buf.push_u32_le(r.unbiased_contribution_weight.to_bits())
+    // 16..32: radiance (vec3) + confidence_weight (f32)
+    buf.push_u32_le(r.radiance.x.to_bits())
+    buf.push_u32_le(r.radiance.y.to_bits())
+    buf.push_u32_le(r.radiance.z.to_bits())
+    buf.push_u32_le(r.confidence_weight.to_bits())
+    // 32..48: sample_point_world_normal (vec2) + light_id (u32) + light_seed (u32)
+    buf.push_u32_le(r.sample_point_world_normal.x.to_bits())
+    buf.push_u32_le(r.sample_point_world_normal.y.to_bits())
+    buf.push_u32_le(r.light_id)
+    buf.push_u32_le(r.light_seed)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Streaming Resampled Importance Sampling (RIS) builder producing a `Reservoir`.
+@derive(Copy, Eq)
+pub struct ReservoirBuilder {
+    pub reservoir: Reservoir
+    pub weight_sum: f32
+    pub selected_target_pdf: f32
+    pub sample_count: u32
+}
+
+/// Creates a fresh `ReservoirBuilder`.
+pub fn ReservoirBuilder.new() -> ReservoirBuilder {
+    ReservoirBuilder {
+        reservoir: Reservoir.empty()
+        weight_sum: 0.0
+        selected_target_pdf: 0.0
+        sample_count: 0
+    }
+}
+
+/// Streams a candidate sample into `builder` using weighted reservoir sampling.
+///
+/// `resampling_weight = target_pdf / source_pdf`. Returns `true` if this candidate was selected.
+pub fn ReservoirBuilder.update(
+    mut builder: ReservoirBuilder,
+    sample_position: vogelleiche_math.Vec3,
+    sample_normal_oct: vogelleiche_math.Vec2,
+    radiance: vogelleiche_math.Vec3,
+    light_id: u32,
+    light_seed: u32,
+    target_pdf: f32,
+    source_pdf: f32,
+    random_u01: f32,
+) -> bool {
+    builder.sample_count += 1
+    if target_pdf <= 0.0 || source_pdf <= 0.0 {
+        return false
+    }
+    let w = target_pdf / source_pdf
+    builder.weight_sum = builder.weight_sum + w
+    if random_u01 * builder.weight_sum < w {
+        builder.reservoir.sample_point_world_position = sample_position
+        builder.reservoir.sample_point_world_normal = sample_normal_oct
+        builder.reservoir.radiance = radiance
+        builder.reservoir.light_id = light_id
+        builder.reservoir.light_seed = light_seed
+        builder.selected_target_pdf = target_pdf
+        return true
+    }
+    false
+}
+
+/// Finalizes `builder` into a normalized `Reservoir` with `unbiased_contribution_weight = weight_sum / (M * p_hat)`.
+pub fn ReservoirBuilder.finalize(builder: ReservoirBuilder) -> Reservoir {
+    let out = builder.reservoir
+    out.confidence_weight = builder.sample_count.to_f64().to_f32()
+    if builder.selected_target_pdf > 0.0 && builder.sample_count > 0 {
+        let denom = builder.selected_target_pdf * out.confidence_weight
+        out.unbiased_contribution_weight = builder.weight_sum / denom
+    } else {
+        out.unbiased_contribution_weight = 0.0
+    }
+    out
+}
+
+/// Merges two ReSTIR reservoirs (`a` and `b`) using confidence-weighted MIS and caps the
+/// resulting `confidence_weight` at `confidence_cap`.
+pub fn merge_reservoirs(
+    a: Reservoir,
+    b: Reservoir,
+    target_pdf_a: f32,
+    target_pdf_b: f32,
+    confidence_cap: f32,
+    random_u01: f32,
+) -> Reservoir {
+    let ca = vogelleiche_math.min_f32(a.confidence_weight, confidence_cap)
+    let cb = vogelleiche_math.min_f32(b.confidence_weight, confidence_cap)
+    let total_c = ca + cb
+    if total_c <= 0.0 {
+        return Reservoir.empty()
+    }
+
+    let wa = if target_pdf_a > 0.0 && a.unbiased_contribution_weight > 0.0 {
+        ca * target_pdf_a * a.unbiased_contribution_weight
+    } else {
+        0.0
+    }
+    let wb = if target_pdf_b > 0.0 && b.unbiased_contribution_weight > 0.0 {
+        cb * target_pdf_b * b.unbiased_contribution_weight
+    } else {
+        0.0
+    }
+
+    let w_sum = wa + wb
+    if w_sum <= 0.0 {
+        return Reservoir.empty()
+    }
+
+    let pick_b = random_u01 * w_sum >= wa
+    let chosen = if pick_b { b } else { a }
+    let chosen_pdf = if pick_b { target_pdf_b } else { target_pdf_a }
+
+    let out = chosen
+    out.confidence_weight = vogelleiche_math.min_f32(total_c, confidence_cap)
+    if chosen_pdf > 0.0 {
+        out.unbiased_contribution_weight = w_sum / (total_c * chosen_pdf)
+    } else {
+        out.unbiased_contribution_weight = 0.0
+    }
+    out
+}
