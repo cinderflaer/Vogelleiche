@@ -1,0 +1,537 @@
+namespace vogelleiche_input_focus
+
+/// Configuration for 2D geometric automatic directional navigation.
+@derive(Copy, Eq)
+pub struct AutoNavigationConfig {
+    /// Minimum perpendicular overlap ratio (`0.0..=1.0`) for cardinal directions.
+    pub min_alignment_factor: f32
+    /// Minimum directional alignment cosine (`dot(dir, normalize(to_candidate))`, `0.0..=1.0`).
+    pub min_alignment_cosine: f32
+    /// Optional maximum edge-to-edge search distance in logical pixels.
+    pub max_search_distance: Option<f32>
+    /// When `true`, strongly prefers candidates closely aligned with the requested direction.
+    pub prefer_aligned: bool
+}
+
+pub fn AutoNavigationConfig.default() -> AutoNavigationConfig {
+    AutoNavigationConfig {
+        min_alignment_factor: 0.0
+        min_alignment_cosine: 0.0
+        max_search_distance: .None
+        prefer_aligned: true
+    }
+}
+
+pub fn AutoNavigationConfig.new(
+    min_alignment_cosine: f32,
+    max_search_distance: Option<f32>,
+    prefer_aligned: bool,
+) -> AutoNavigationConfig {
+    AutoNavigationConfig {
+        min_alignment_factor: 0.0
+        min_alignment_cosine
+        max_search_distance
+        prefer_aligned
+    }
+}
+
+/// 2D bounding area of a focusable UI entity (center `position` and full `size` in UI coords where +Y is down).
+@derive(Copy, Eq)
+pub struct FocusableArea {
+    pub entity: vogelleiche_ecs.entity.Entity
+    pub position: vogelleiche_math.Vec2
+    pub size: vogelleiche_math.Vec2
+}
+
+pub fn FocusableArea.new(
+    entity: vogelleiche_ecs.entity.Entity,
+    position: vogelleiche_math.Vec2,
+    size: vogelleiche_math.Vec2,
+) -> FocusableArea {
+    FocusableArea { entity, position, size }
+}
+
+pub fn FocusableArea.rect(a: FocusableArea) -> vogelleiche_math.Rect {
+    vogelleiche_math.Rect.from_center_size(a.position, a.size)
+}
+
+/// Explicit neighbor state in one `CompassOctant` direction.
+@derive(Copy, Eq)
+pub enum NavNeighbor {
+    /// No manual override; automatic geometric search may be used.
+    Auto
+    /// Navigation in this direction is explicitly blocked.
+    Blocked
+    /// Navigation in this direction goes to the specified `Entity`.
+    Set(vogelleiche_ecs.entity.Entity)
+}
+
+pub fn NavNeighbor.get(n: NavNeighbor) -> Option<vogelleiche_ecs.entity.Entity> {
+    match n {
+        .Set(ent) => .Some(ent)
+        _ => .None
+    }
+}
+
+/// Up to 8 directional neighbors of a single focusable entity, one per `CompassOctant`.
+@derive(Eq)
+pub struct NavNeighbors {
+    pub north: NavNeighbor
+    pub north_east: NavNeighbor
+    pub east: NavNeighbor
+    pub south_east: NavNeighbor
+    pub south: NavNeighbor
+    pub south_west: NavNeighbor
+    pub west: NavNeighbor
+    pub north_west: NavNeighbor
+}
+
+pub fn NavNeighbors.empty() -> NavNeighbors {
+    NavNeighbors {
+        north: .Auto
+        north_east: .Auto
+        east: .Auto
+        south_east: .Auto
+        south: .Auto
+        south_west: .Auto
+        west: .Auto
+        north_west: .Auto
+    }
+}
+
+pub fn NavNeighbors.get(n: NavNeighbors, octant: vogelleiche_math.CompassOctant) -> NavNeighbor {
+    match octant {
+        .North => n.north
+        .NorthEast => n.north_east
+        .East => n.east
+        .SouthEast => n.south_east
+        .South => n.south
+        .SouthWest => n.south_west
+        .West => n.west
+        .NorthWest => n.north_west
+    }
+}
+
+pub fn NavNeighbors.set(
+    mut n: NavNeighbors,
+    octant: vogelleiche_math.CompassOctant,
+    entity: vogelleiche_ecs.entity.Entity,
+) {
+    match octant {
+        .North => { n.north = .Set(entity) }
+        .NorthEast => { n.north_east = .Set(entity) }
+        .East => { n.east = .Set(entity) }
+        .SouthEast => { n.south_east = .Set(entity) }
+        .South => { n.south = .Set(entity) }
+        .SouthWest => { n.south_west = .Set(entity) }
+        .West => { n.west = .Set(entity) }
+        .NorthWest => { n.north_west = .Set(entity) }
+    }
+}
+
+pub fn NavNeighbors.block(mut n: NavNeighbors, octant: vogelleiche_math.CompassOctant) {
+    match octant {
+        .North => { n.north = .Blocked }
+        .NorthEast => { n.north_east = .Blocked }
+        .East => { n.east = .Blocked }
+        .SouthEast => { n.south_east = .Blocked }
+        .South => { n.south = .Blocked }
+        .SouthWest => { n.south_west = .Blocked }
+        .West => { n.west = .Blocked }
+        .NorthWest => { n.north_west = .Blocked }
+    }
+}
+
+priv fn clear_matching_entity(slot: NavNeighbor, target: vogelleiche_ecs.entity.Entity) -> NavNeighbor {
+    match slot {
+        .Set(e) if e == target => .Auto
+        _ => slot
+    }
+}
+
+priv fn NavNeighbors.clear_references_to(
+    n: NavNeighbors,
+    target: vogelleiche_ecs.entity.Entity,
+) -> NavNeighbors {
+    NavNeighbors {
+        north: clear_matching_entity(n.north, target)
+        north_east: clear_matching_entity(n.north_east, target)
+        east: clear_matching_entity(n.east, target)
+        south_east: clear_matching_entity(n.south_east, target)
+        south: clear_matching_entity(n.south, target)
+        south_west: clear_matching_entity(n.south_west, target)
+        west: clear_matching_entity(n.west, target)
+        north_west: clear_matching_entity(n.north_west, target)
+    }
+}
+
+/// Errors returned by `DirectionalNavigation`.
+@derive(Copy, Eq)
+pub enum DirectionalNavigationError {
+    /// No entity currently holds input focus.
+    NoFocus
+    /// No reachable neighbor exists in the requested `CompassOctant`.
+    NoNeighborInDirection(vogelleiche_ecs.entity.Entity, vogelleiche_math.CompassOctant)
+}
+
+/// Directed graph of explicit directional navigation edges between focusable entities.
+pub struct DirectionalNavigationMap {
+    pub neighbors: Map<vogelleiche_ecs.entity.Entity, NavNeighbors>
+}
+
+pub fn DirectionalNavigationMap.new() -> DirectionalNavigationMap {
+    DirectionalNavigationMap { neighbors: Map.new() }
+}
+
+pub fn DirectionalNavigationMap.len(m: DirectionalNavigationMap) -> u64 {
+    m.neighbors.len()
+}
+
+pub fn DirectionalNavigationMap.is_empty(m: DirectionalNavigationMap) -> bool {
+    m.neighbors.is_empty()
+}
+
+pub fn DirectionalNavigationMap.clear(mut m: DirectionalNavigationMap) {
+    m.neighbors.clear()
+}
+
+/// Adds a one-way edge from `a` to `b` in `octant`.
+pub fn DirectionalNavigationMap.add_edge(
+    mut m: DirectionalNavigationMap,
+    a: vogelleiche_ecs.entity.Entity,
+    b: vogelleiche_ecs.entity.Entity,
+    octant: vogelleiche_math.CompassOctant,
+) {
+    let entry = m.neighbors.remove(a) ?? NavNeighbors.empty()
+    entry.set(octant, b)
+    m.neighbors.insert(a, move entry)
+}
+
+/// Adds a symmetrical pair of edges (`a -> b` in `octant`, `b -> a` in `octant.opposite()`).
+pub fn DirectionalNavigationMap.add_symmetrical_edge(
+    mut m: DirectionalNavigationMap,
+    a: vogelleiche_ecs.entity.Entity,
+    b: vogelleiche_ecs.entity.Entity,
+    octant: vogelleiche_math.CompassOctant,
+) {
+    m.add_edge(a, b, octant)
+    m.add_edge(b, a, octant.opposite())
+}
+
+/// Connects a linear slice of entities symmetrically along `octant`.
+pub fn DirectionalNavigationMap.add_edges(
+    mut m: DirectionalNavigationMap,
+    entities: [vogelleiche_ecs.entity.Entity],
+    octant: vogelleiche_math.CompassOctant,
+) {
+    if entities.len() < 2 {
+        return
+    }
+    for i in 0..(entities.len() - 1) {
+        m.add_symmetrical_edge(entities[i], entities[i + 1], octant)
+    }
+}
+
+/// Connects a slice of entities in a closed symmetrical loop along `octant`.
+pub fn DirectionalNavigationMap.add_looping_edges(
+    mut m: DirectionalNavigationMap,
+    entities: [vogelleiche_ecs.entity.Entity],
+    octant: vogelleiche_math.CompassOctant,
+) {
+    if entities.len() < 2 {
+        return
+    }
+    m.add_edges(entities, octant)
+    m.add_symmetrical_edge(entities[entities.len() - 1], entities[0], octant)
+}
+
+/// Explicitly blocks navigation from `entity` in `octant` (prevents auto-navigation fallback).
+pub fn DirectionalNavigationMap.block_edge(
+    mut m: DirectionalNavigationMap,
+    entity: vogelleiche_ecs.entity.Entity,
+    octant: vogelleiche_math.CompassOctant,
+) {
+    let entry = m.neighbors.remove(entity) ?? NavNeighbors.empty()
+    entry.block(octant)
+    m.neighbors.insert(entity, move entry)
+}
+
+/// Removes `entity` and clears all incoming edges pointing to it.
+pub fn DirectionalNavigationMap.remove(
+    mut m: DirectionalNavigationMap,
+    entity: vogelleiche_ecs.entity.Entity,
+) {
+    let _ = m.neighbors.remove(entity)
+    let ks = m.neighbors.keys_view()
+    let keys: Vec<vogelleiche_ecs.entity.Entity> = Vec.with_capacity(ks.len())
+    for i in 0..ks.len() {
+        keys.push(ks[i])
+    }
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if m.neighbors.remove(k) is .Some(existing) {
+            let cleaned = existing.clear_references_to(entity)
+            m.neighbors.insert(k, move cleaned)
+        }
+    }
+}
+
+/// Returns the explicit `NavNeighbor` slot for `entity` in `octant`.
+pub fn DirectionalNavigationMap.get_nav_neighbor(
+    m: DirectionalNavigationMap,
+    entity: vogelleiche_ecs.entity.Entity,
+    octant: vogelleiche_math.CompassOctant,
+) -> NavNeighbor {
+    match m.neighbors.get_view(entity) {
+        .Some(n) => n.get(octant)
+        .None => .Auto
+    }
+}
+
+/// Returns the explicitly mapped neighbor `Entity` for `entity` in `octant`, if set.
+pub fn DirectionalNavigationMap.get_neighbor(
+    m: DirectionalNavigationMap,
+    entity: vogelleiche_ecs.entity.Entity,
+    octant: vogelleiche_math.CompassOctant,
+) -> Option<vogelleiche_ecs.entity.Entity> {
+    m.get_nav_neighbor(entity, octant).get()
+}
+
+/// Calculates 1D overlap ratio in `[0.0, 1.0]` between two centered intervals.
+pub fn calculate_1d_overlap(
+    origin_pos: f32,
+    origin_size: f32,
+    candidate_pos: f32,
+    candidate_size: f32,
+) -> f32 {
+    let origin_min = origin_pos - origin_size * 0.5
+    let origin_max = origin_pos + origin_size * 0.5
+    let cand_min = candidate_pos - candidate_size * 0.5
+    let cand_max = candidate_pos + candidate_size * 0.5
+
+    let overlap = std.f32.max(std.f32.min(origin_max, cand_max) - std.f32.max(origin_min, cand_min), 0.0)
+    let max_overlap = std.f32.min(origin_size, candidate_size)
+    if max_overlap > 0.0 {
+        overlap / max_overlap
+    } else {
+        0.0
+    }
+}
+
+/// Calculates perpendicular overlap factor in `[0.0, 1.0]` for cardinal octants; returns `1.0` for diagonals.
+pub fn calculate_overlap(
+    origin_pos: vogelleiche_math.Vec2,
+    origin_size: vogelleiche_math.Vec2,
+    candidate_pos: vogelleiche_math.Vec2,
+    candidate_size: vogelleiche_math.Vec2,
+    octant: vogelleiche_math.CompassOctant,
+) -> f32 {
+    match octant {
+        .North | .South => calculate_1d_overlap(origin_pos.x, origin_size.x, candidate_pos.x, candidate_size.x)
+        .East | .West => calculate_1d_overlap(origin_pos.y, origin_size.y, candidate_pos.y, candidate_size.y)
+        _ => 1.0
+    }
+}
+
+/// Scores a candidate `FocusableArea` from `origin` toward `octant` in UI coordinates (+Y down).
+/// Lower score is better; returns `std.f32.INFINITY` if unreachable.
+pub fn score_candidate(
+    origin: FocusableArea,
+    candidate: FocusableArea,
+    octant: vogelleiche_math.CompassOctant,
+    config: AutoNavigationConfig,
+) -> f32 {
+    // Convert mathematical direction (+Y up) to UI coordinates (+Y down) by flipping Y.
+    let math_dir = octant.to_dir2().as_vec2()
+    let dir = vogelleiche_math.Vec2.new(math_dir.x, -math_dir.y)
+    let to_candidate = candidate.position.sub(origin.position)
+
+    // Direction half-space check in mathematical coordinates (+Y up).
+    let origin_math = vogelleiche_math.Vec2.new(origin.position.x, -origin.position.y)
+    let candidate_math = vogelleiche_math.Vec2.new(candidate.position.x, -candidate.position.y)
+    if !octant.is_in_direction(origin_math, candidate_math) {
+        return std.f32.INFINITY
+    }
+
+    // Perpendicular overlap check for cardinal directions.
+    let overlap_factor = calculate_overlap(
+        origin.position,
+        origin.size,
+        candidate.position,
+        candidate.size,
+        octant,
+    )
+    if overlap_factor < config.min_alignment_factor {
+        return std.f32.INFINITY
+    }
+
+    // Edge-to-edge Euclidean distance between bounding rects.
+    let origin_rect = origin.rect()
+    let cand_rect = candidate.rect()
+    let dx = std.f32.max(
+        std.f32.max(cand_rect.min.x - origin_rect.max.x, origin_rect.min.x - cand_rect.max.x),
+        0.0,
+    )
+    let dy = std.f32.max(
+        std.f32.max(cand_rect.min.y - origin_rect.max.y, origin_rect.min.y - cand_rect.max.y),
+        0.0,
+    )
+    let distance = std.f32.sqrt(dx * dx + dy * dy)
+
+    if config.max_search_distance is .Some(max_dist) {
+        if distance > max_dist {
+            return std.f32.INFINITY
+        }
+    }
+
+    // Center-to-center cosine alignment with the requested direction.
+    let center_dist = to_candidate.length()
+    let alignment = if center_dist > 0.0 {
+        std.f32.max(to_candidate.div_scalar(center_dist).dot(dir), 0.0)
+    } else {
+        1.0
+    }
+
+    if alignment < config.min_alignment_cosine {
+        return std.f32.INFINITY
+    }
+
+    let alignment_penalty = if config.prefer_aligned {
+        (1.0 - alignment) * distance * 2.0
+    } else {
+        0.0
+    }
+
+    distance + alignment_penalty
+}
+
+/// Finds the best candidate entity to navigate to from `origin` in `direction`.
+pub fn find_best_candidate(
+    origin: FocusableArea,
+    direction: vogelleiche_math.CompassOctant,
+    candidates: [FocusableArea],
+    config: AutoNavigationConfig,
+) -> Option<vogelleiche_ecs.entity.Entity> {
+    let best: Option<vogelleiche_ecs.entity.Entity> = .None
+    let best_score = std.f32.INFINITY
+
+    for i in 0..candidates.len() {
+        let cand = candidates[i]
+        if cand.entity == origin.entity {
+            continue
+        }
+        let score = score_candidate(origin, cand, direction, config)
+        if score < best_score {
+            best_score = score
+            best = .Some(cand.entity)
+        }
+    }
+
+    best
+}
+
+/// Auto-generates missing `.Auto` navigation edges across all 8 `CompassOctant` directions.
+/// Existing `.Set` and `.Blocked` manual overrides are preserved.
+pub fn auto_generate_navigation_edges(
+    mut nav_map: DirectionalNavigationMap,
+    nodes: [FocusableArea],
+    config: AutoNavigationConfig,
+) {
+    for i in 0..nodes.len() {
+        let origin = nodes[i]
+        for dir_idx in 0..8 {
+            if vogelleiche_math.CompassOctant.from_index(dir_idx) is .Some(octant) {
+                if nav_map.get_nav_neighbor(origin.entity, octant) == .Auto {
+                    if find_best_candidate(origin, octant, nodes, config) is .Some(target) {
+                        nav_map.add_edge(origin.entity, target, octant)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// High-level directional navigator combining explicit `DirectionalNavigationMap` edges
+/// with automatic 2D geometric fallback (`find_best_candidate`).
+pub struct DirectionalNavigation {
+    pub map: DirectionalNavigationMap
+    pub config: AutoNavigationConfig
+}
+
+pub fn DirectionalNavigation.new() -> DirectionalNavigation {
+    DirectionalNavigation {
+        map: DirectionalNavigationMap.new()
+        config: AutoNavigationConfig.default()
+    }
+}
+
+pub fn DirectionalNavigation.with_config(config: AutoNavigationConfig) -> DirectionalNavigation {
+    DirectionalNavigation {
+        map: DirectionalNavigationMap.new()
+        config
+    }
+}
+
+/// Navigates using only explicit edges stored in `nav.map`.
+pub fn DirectionalNavigation.navigate(
+    nav: DirectionalNavigation,
+    mut focus: InputFocus,
+    direction: vogelleiche_math.CompassOctant,
+) -> vogelleiche_ecs.entity.Entity fails { DirectionalNavigationError } {
+    let current = match focus.get() {
+        .Some(ent) => ent
+        .None => fail .NoFocus
+    }
+    match nav.map.get_neighbor(current, direction) {
+        .Some(target) => {
+            focus.set_with_cause(target, .Navigated)
+            target
+        }
+        .None => fail .NoNeighborInDirection(current, direction)
+    }
+}
+
+/// Navigates using explicit map overrides first (`.Set` / `.Blocked`), falling back
+/// to 2D geometric `find_best_candidate` over `areas` when the direction is `.Auto`.
+pub fn DirectionalNavigation.navigate_with_areas(
+    nav: DirectionalNavigation,
+    mut focus: InputFocus,
+    direction: vogelleiche_math.CompassOctant,
+    areas: [FocusableArea],
+) -> vogelleiche_ecs.entity.Entity fails { DirectionalNavigationError } {
+    let current = match focus.get() {
+        .Some(ent) => ent
+        .None => fail .NoFocus
+    }
+
+    match nav.map.get_nav_neighbor(current, direction) {
+        .Set(target) => {
+            focus.set_with_cause(target, .Navigated)
+            return target
+        }
+        .Blocked => fail .NoNeighborInDirection(current, direction)
+        .Auto => {}
+    }
+
+    // Locate the FocusableArea for `current`.
+    let origin_opt: Option<FocusableArea> = .None
+    for i in 0..areas.len() {
+        if areas[i].entity == current {
+            origin_opt = .Some(areas[i])
+            break
+        }
+    }
+
+    let origin = match origin_opt {
+        .Some(a) => a
+        .None => fail .NoNeighborInDirection(current, direction)
+    }
+
+    match find_best_candidate(origin, direction, areas, nav.config) {
+        .Some(target) => {
+            focus.set_with_cause(target, .Navigated)
+            target
+        }
+        .None => fail .NoNeighborInDirection(current, direction)
+    }
+}

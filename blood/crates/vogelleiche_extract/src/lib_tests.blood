@@ -1,0 +1,233 @@
+namespace vogelleiche_extract
+
+priv fn encode_u32(v: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_le(v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_u32(bytes: [u8]) -> u32 {
+    std.bytes.load_u32_le(bytes, 0)
+}
+
+priv fn custom_tag_extractor(
+    main_world: vogelleiche_ecs.world.World,
+    mut render_world: vogelleiche_ecs.world.World,
+    sync_state: WorldSyncState,
+) {
+    let mains = sync_state.synced_main_entities()
+    if mains.is_empty() {
+        return
+    }
+    let desc = vogelleiche_ecs.component.ComponentDescriptor.new_resource(
+        "test.CustomCount",
+        4,
+        4,
+    )
+    let rid = render_world.register_resource(move desc)
+    let count_bytes = encode_u32(mains.len().to_u32() + main_world.entity_count().to_u32() * 0)
+    let _ = try render_world.insert_resource(rid, count_bytes.view_of())
+}
+
+test "main and render entity wrappers roundtrip bytes and hashmap" {
+    let raw = vogelleiche_ecs.entity.Entity.from_raw_and_generation(42, 7)
+    let main_e = MainEntity.new(raw)
+    let render_e = RenderEntity.new(raw)
+
+    let main_bytes = main_e.to_bytes()
+    assert(main_bytes.len() == 8)
+    let decoded_main = MainEntity.from_bytes(main_bytes.view_of())
+    assert(decoded_main == .Some(main_e))
+
+    let render_bytes = render_e.to_bytes()
+    assert(render_bytes.len() == 8)
+    let decoded_render = RenderEntity.from_bytes(render_bytes.view_of())
+    assert(decoded_render == .Some(render_e))
+    assert(MainEntity.from_bytes([1, 2, 3]) == .None)
+
+    let map: MainEntityHashMap<u64> = MainEntityHashMap.new()
+    assert(map.is_empty())
+    map.insert(main_e, 999)
+    assert(map.len() == 1)
+    assert(map.contains(main_e))
+    assert(map.get_view(main_e) is .Some(v) && v == 999)
+    assert(map.remove(main_e) == .Some(999))
+    assert(map.is_empty())
+}
+
+test "world sync state handles spawn sync despawn and generation reuse" {
+    let main_world = vogelleiche_ecs.world.World.new()
+    let render_world = vogelleiche_ecs.world.World.new()
+    let sync = WorldSyncState.new()
+    let pending = PendingSyncEntity.new()
+
+    let m0 = main_world.spawn_empty()
+    let m1 = main_world.spawn_empty()
+    pending.push_added(m0)
+    pending.push_added(m1)
+
+    let counts1 = sync.apply_pending(main_world, mut render_world, mut pending)
+    assert(counts1.spawned == 2)
+    assert(counts1.despawned == 0)
+    assert(sync.len() == 2)
+    assert(render_world.entity_count() == 2)
+
+    let r0 = match sync.get_render_entity(m0) {
+        .Some(r) => r
+        .None => {
+            assert(false)
+            RenderEntity.new(vogelleiche_ecs.entity.PLACEHOLDER)
+        }
+    }
+    assert(sync.get_main_entity(r0.id()) == .Some(MainEntity.new(m0)))
+
+    // Despawn m0 in main_world and immediately recycle its slot with a new generation!
+    assert(main_world.despawn(m0))
+    let m0_reused = main_world.spawn_empty()
+    assert(m0_reused.index() == m0.index())
+    assert(m0_reused.generation() == m0.generation() + 1)
+
+    // Enqueue only Added(m0_reused) without explicit Removed(m0) to test generation-mismatch cleanup.
+    pending.push_added(m0_reused)
+    let counts2 = sync.apply_pending(main_world, mut render_world, mut pending)
+    assert(counts2.spawned == 1)
+    assert(counts2.despawned == 1)
+    assert(!sync.is_synced(m0))
+    assert(sync.is_synced(m0_reused))
+    assert(!render_world.contains_entity(r0.id()))
+    assert(render_world.entity_count() == 2)
+
+    let r0_new = match sync.get_render_entity(m0_reused) {
+        .Some(r) => r
+        .None => {
+            assert(false)
+            RenderEntity.new(vogelleiche_ecs.entity.PLACEHOLDER)
+        }
+    }
+    assert(r0_new != r0)
+    assert(sync.get_main_entity(r0_new.id()) == .Some(MainEntity.new(m0_reused)))
+
+    // Explicit removal of m1 cleans up render_world and bidirectional maps.
+    pending.push_removed(m1)
+    let counts3 = sync.apply_pending(main_world, mut render_world, mut pending)
+    assert(counts3.despawned == 1)
+    assert(sync.len() == 1)
+    assert(render_world.entity_count() == 1)
+}
+
+test "extract pipeline copies components and resources from main world to render world" {
+    let main_world = vogelleiche_ecs.world.World.new()
+    let render_world = vogelleiche_ecs.world.World.new()
+    let pipeline = ExtractPipeline.new()
+
+    let sync_marker = pipeline.register_sync_marker(mut main_world)
+    let temp_marker = pipeline.register_temporary_marker(mut render_world)
+
+    let main_pos = main_world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("test.Pos", .Table, 4, 4),
+    )
+    let render_pos = render_world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("test.Pos", .Table, 4, 4),
+    )
+    let main_time = main_world.register_resource(
+        vogelleiche_ecs.component.ComponentDescriptor.new_resource("test.Time", 4, 4),
+    )
+    let render_time = render_world.register_resource(
+        vogelleiche_ecs.component.ComponentDescriptor.new_resource("test.Time", 4, 4),
+    )
+
+    pipeline.extract_component_bytes("Pos", main_pos, render_pos, true)
+    pipeline.extract_resource_bytes("Time", main_time, render_time, true)
+    pipeline.add_custom_extractor("CustomCount", custom_tag_extractor)
+
+    let e1 = main_world.spawn_empty()
+    let e2 = main_world.spawn_empty()
+    let empty_bytes: Vec<u8> = []
+    main_world.insert_component(e1, sync_marker, empty_bytes.view_of()) catch { _ => assert(false) }
+    main_world.insert_component(e1, main_pos, encode_u32(101).view_of()) catch { _ => assert(false) }
+    // e2 is NOT marked with SyncToRenderWorld, so it must not be mirrored.
+    main_world.insert_component(e2, main_pos, encode_u32(202).view_of()) catch { _ => assert(false) }
+    main_world.insert_resource(main_time, encode_u32(77).view_of()) catch { _ => assert(false) }
+
+    // Frame 1 extract
+    let stats1 = pipeline.run_extract(main_world, mut render_world) catch {
+        _ => {
+            assert(false)
+            ExtractStats {
+                entities_spawned: 0
+                entities_despawned: 0
+                components_extracted: 0
+                components_removed: 0
+                resources_extracted: 0
+                resources_removed: 0
+                custom_extractors_run: 0
+            }
+        }
+    }
+    assert(stats1.entities_spawned == 1)
+    assert(stats1.components_extracted == 1)
+    assert(stats1.resources_extracted == 1)
+    assert(stats1.custom_extractors_run == 1)
+    assert(render_world.entity_count() == 1)
+
+    let r1 = match pipeline.sync_state.get_render_entity(e1) {
+        .Some(rk) => rk.id()
+        .None => {
+            assert(false)
+            vogelleiche_ecs.entity.PLACEHOLDER
+        }
+    }
+    let r1_pos = match render_world.get_component(r1, render_pos) {
+        .Some(b) => decode_u32(b.view_of())
+        .None => 0
+    }
+    assert(r1_pos == 101)
+
+    let r_time = match render_world.get_resource(render_time) {
+        .Some(b) => decode_u32(b.view_of())
+        .None => 0
+    }
+    assert(r_time == 77)
+
+    // Frame 2: advance tick with no changes -> only_changed rules should skip re-copying.
+    let _ = main_world.increment_change_tick()
+    let stats2 = pipeline.run_extract(main_world, mut render_world) catch {
+        _ => {
+            assert(false)
+            stats1
+        }
+    }
+    assert(stats2.entities_spawned == 0)
+    assert(stats2.components_extracted == 0)
+    assert(stats2.resources_extracted == 0)
+
+    // Frame 3: mutate component & remove resource -> update propagates cleanly.
+    let _ = main_world.increment_change_tick()
+    main_world.insert_component(e1, main_pos, encode_u32(555).view_of()) catch { _ => assert(false) }
+    let _ = main_world.remove_resource(main_time)
+
+    let stats3 = pipeline.run_extract(main_world, mut render_world) catch {
+        _ => {
+            assert(false)
+            stats1
+        }
+    }
+    assert(stats3.components_extracted == 1)
+    assert(stats3.resources_removed == 1)
+    let updated_pos = match render_world.get_component(r1, render_pos) {
+        .Some(b) => decode_u32(b.view_of())
+        .None => 0
+    }
+    assert(updated_pos == 555)
+    assert(!render_world.contains_resource(render_time))
+
+    // Spawn temporary render entities (both tracked and marker-based) and verify cleanup.
+    let _ = pipeline.sync_state.spawn_temporary(mut render_world)
+    let tmp2 = render_world.spawn_empty()
+    render_world.insert_component(tmp2, temp_marker, empty_bytes.view_of()) catch { _ => assert(false) }
+    assert(render_world.entity_count() == 3)
+
+    let despawned_temps = pipeline.despawn_temporary_entities(mut render_world)
+    assert(despawned_temps == 2)
+    assert(render_world.entity_count() == 1)
+}

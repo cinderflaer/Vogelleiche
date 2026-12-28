@@ -1,0 +1,400 @@
+namespace vogelleiche_input_focus
+
+/// Sequential tab navigation index for a focusable entity.
+///
+/// - `index >= 0`: reachable via sequential Tab navigation (lower indices first).
+/// - `index < 0`: focusable programmatically/directly, skipped by sequential Tab navigation.
+@derive(Copy, Eq, Ord, Hash)
+pub struct TabIndex {
+    pub index: i32
+}
+
+pub fn TabIndex.new(index: i32) -> TabIndex {
+    TabIndex { index }
+}
+
+pub fn TabIndex.default() -> TabIndex {
+    TabIndex { index: 0 }
+}
+
+pub fn TabIndex.is_tabbable(t: TabIndex) -> bool {
+    t.index >= 0
+}
+
+/// Component marking an ancestor container as a tab navigation group.
+@derive(Copy, Eq)
+pub struct TabGroup {
+    /// Relative ordering among non-modal tab groups (lower values come first).
+    pub order: i32
+    /// When `true`, tabbing while focused inside this group wraps strictly within this group.
+    pub modal: bool
+}
+
+pub fn TabGroup.new(order: i32) -> TabGroup {
+    TabGroup { order, modal: false }
+}
+
+pub fn TabGroup.default() -> TabGroup {
+    TabGroup { order: 0, modal: false }
+}
+
+pub fn TabGroup.modal() -> TabGroup {
+    TabGroup { order: 0, modal: true }
+}
+
+pub fn TabGroup.modal_with_order(order: i32) -> TabGroup {
+    TabGroup { order, modal: true }
+}
+
+/// Cyclic sequential navigation action consumed by `TabNavigation`.
+@derive(Copy, Eq, Hash)
+pub enum NavAction {
+    Next
+    Previous
+    First
+    Last
+}
+
+/// Maps a keyboard key (plus shift modifier) to a standard `NavAction`.
+pub fn NavAction.from_key(
+    key: vogelleiche_input.KeyCode,
+    shift_pressed: bool,
+) -> Option<NavAction> {
+    match key {
+        .Tab => if shift_pressed { .Some(.Previous) } else { .Some(.Next) }
+        .Home => .Some(.First)
+        .End => .Some(.Last)
+        _ => .None
+    }
+}
+
+/// Errors returned by `TabNavigation`.
+@derive(Copy, Eq)
+pub enum TabNavigationError {
+    /// No tab groups have been registered.
+    NoTabGroups
+    /// No visible, tabbable (`TabIndex >= 0`) entities exist in the active scope.
+    NoFocusableEntities
+    /// Currently focused entity does not belong to any registered `TabGroup`.
+    /// Carries `(previous_focus, suggested_new_focus)` for recovery.
+    NoTabGroupForCurrentFocus(vogelleiche_ecs.entity.Entity, vogelleiche_ecs.entity.Entity)
+}
+
+/// Single focusable entry registered inside a `TabGroup`.
+@derive(Copy, Eq)
+pub struct TabEntityEntry {
+    pub entity: vogelleiche_ecs.entity.Entity
+    pub group: vogelleiche_ecs.entity.Entity
+    pub tab_index: TabIndex
+    pub visible: bool
+}
+
+/// Linear tab-order navigator supporting ordered `TabGroup`s, modal isolation,
+/// `(tab_index, entity)` sorting within each group, and wrap-around navigation.
+pub struct TabNavigation {
+    priv groups: Map<vogelleiche_ecs.entity.Entity, TabGroup>
+    priv entries: Vec<TabEntityEntry>
+}
+
+pub fn TabNavigation.new() -> TabNavigation {
+    TabNavigation {
+        groups: Map.new()
+        entries: []
+    }
+}
+
+pub fn TabNavigation.group_count(nav: TabNavigation) -> u64 {
+    nav.groups.len()
+}
+
+pub fn TabNavigation.entry_count(nav: TabNavigation) -> u64 {
+    nav.entries.len()
+}
+
+pub fn TabNavigation.clear(mut nav: TabNavigation) {
+    nav.groups.clear()
+    nav.entries.clear()
+}
+
+/// Registers or updates a `TabGroup` container entity.
+pub fn TabNavigation.add_group(
+    mut nav: TabNavigation,
+    group_entity: vogelleiche_ecs.entity.Entity,
+    group: TabGroup,
+) {
+    nav.groups.insert(group_entity, group)
+}
+
+/// Removes a `TabGroup` and all entries belonging to it.
+pub fn TabNavigation.remove_group(
+    mut nav: TabNavigation,
+    group_entity: vogelleiche_ecs.entity.Entity,
+) {
+    let _ = nav.groups.remove(group_entity)
+    let kept: Vec<TabEntityEntry> = []
+    for i in 0..nav.entries.len() {
+        if nav.entries[i].group != group_entity {
+            kept.push(nav.entries[i])
+        }
+    }
+    nav.entries = move kept
+}
+
+/// Registers a visible focusable entity under `group_entity` with `tab_index`.
+pub fn TabNavigation.add_entity(
+    mut nav: TabNavigation,
+    entity: vogelleiche_ecs.entity.Entity,
+    group_entity: vogelleiche_ecs.entity.Entity,
+    tab_index: TabIndex,
+) {
+    nav.add_entity_with_visibility(entity, group_entity, tab_index, true)
+}
+
+/// Registers or updates a focusable entity under `group_entity` with explicit visibility.
+pub fn TabNavigation.add_entity_with_visibility(
+    mut nav: TabNavigation,
+    entity: vogelleiche_ecs.entity.Entity,
+    group_entity: vogelleiche_ecs.entity.Entity,
+    tab_index: TabIndex,
+    visible: bool,
+) {
+    for i in 0..nav.entries.len() {
+        if nav.entries[i].entity == entity {
+            nav.entries[i] = TabEntityEntry {
+                entity
+                group: group_entity
+                tab_index
+                visible
+            }
+            return
+        }
+    }
+    nav.entries.push(TabEntityEntry {
+        entity
+        group: group_entity
+        tab_index
+        visible
+    })
+}
+
+/// Removes a focusable entity from tab navigation.
+pub fn TabNavigation.remove_entity(
+    mut nav: TabNavigation,
+    entity: vogelleiche_ecs.entity.Entity,
+) {
+    let kept: Vec<TabEntityEntry> = []
+    for i in 0..nav.entries.len() {
+        if nav.entries[i].entity != entity {
+            kept.push(nav.entries[i])
+        }
+    }
+    nav.entries = move kept
+}
+
+/// Looks up the registered `(group_entity, TabGroup)` for `entity`, if any.
+priv fn TabNavigation.find_group_for_entity(
+    nav: TabNavigation,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> Option<(vogelleiche_ecs.entity.Entity, TabGroup)> {
+    for i in 0..nav.entries.len() {
+        if nav.entries[i].entity == entity {
+            let gid = nav.entries[i].group
+            if nav.groups.lookup(gid) is .Some(tg) {
+                return .Some((gid, tg))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv struct SortedTabItem {
+    pub group_order: i32
+    pub group_entity: vogelleiche_ecs.entity.Entity
+    pub tab_index: i32
+    pub entity: vogelleiche_ecs.entity.Entity
+}
+
+priv fn compare_i32(a: i32, b: i32) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn compare_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn compare_tab_items(a: SortedTabItem, b: SortedTabItem) -> Ordering {
+    let g_ord = compare_i32(a.group_order, b.group_order)
+    if g_ord != .Equal {
+        return g_ord
+    }
+    let ge_ord = compare_u64(a.group_entity.to_bits(), b.group_entity.to_bits())
+    if ge_ord != .Equal {
+        return ge_ord
+    }
+    let t_ord = compare_i32(a.tab_index, b.tab_index)
+    if t_ord != .Equal {
+        return t_ord
+    }
+    compare_u64(a.entity.to_bits(), b.entity.to_bits())
+}
+
+/// Collects and sorts the eligible tabbable entities for the given active group scope.
+priv fn TabNavigation.collect_ordered(
+    nav: TabNavigation,
+    active_group: Option<(vogelleiche_ecs.entity.Entity, TabGroup)>,
+) -> Vec<vogelleiche_ecs.entity.Entity> {
+    let items: Vec<SortedTabItem> = []
+
+    match active_group {
+        .Some((modal_gid, tg)) if tg.modal => {
+            for i in 0..nav.entries.len() {
+                let entry = nav.entries[i]
+                if entry.group == modal_gid && entry.visible && entry.tab_index.is_tabbable() {
+                    items.push(SortedTabItem {
+                        group_order: tg.order
+                        group_entity: modal_gid
+                        tab_index: entry.tab_index.index
+                        entity: entry.entity
+                    })
+                }
+            }
+        }
+        _ => {
+            for i in 0..nav.entries.len() {
+                let entry = nav.entries[i]
+                if !entry.visible || !entry.tab_index.is_tabbable() {
+                    continue
+                }
+                if nav.groups.lookup(entry.group) is .Some(tg) {
+                    if !tg.modal {
+                        items.push(SortedTabItem {
+                            group_order: tg.order
+                            group_entity: entry.group
+                            tab_index: entry.tab_index.index
+                            entity: entry.entity
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    items.sort_by { a, b => compare_tab_items(a, b) }
+
+    let out: Vec<vogelleiche_ecs.entity.Entity> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(items[i].entity)
+    }
+    out
+}
+
+/// Resolves the target entity for `action` given an ordered candidate list and optional current focus.
+priv fn select_target(
+    ordered: [vogelleiche_ecs.entity.Entity],
+    current: Option<vogelleiche_ecs.entity.Entity>,
+    action: NavAction,
+) -> vogelleiche_ecs.entity.Entity fails { TabNavigationError } {
+    if ordered.is_empty() {
+        fail .NoFocusableEntities
+    }
+    let count = ordered.len()
+    match action {
+        .First => ordered[0]
+        .Last => ordered[count - 1]
+        .Next => {
+            match current {
+                .Some(cur) => {
+                    for i in 0..count {
+                        if ordered[i] == cur {
+                            return ordered[(i + 1) % count]
+                        }
+                    }
+                    ordered[0]
+                }
+                .None => ordered[0]
+            }
+        }
+        .Previous => {
+            match current {
+                .Some(cur) => {
+                    for i in 0..count {
+                        if ordered[i] == cur {
+                            return ordered[(i + count - 1) % count]
+                        }
+                    }
+                    ordered[count - 1]
+                }
+                .None => ordered[count - 1]
+            }
+        }
+    }
+}
+
+/// Computes the next focusable entity according to `focus` and `action`.
+pub fn TabNavigation.navigate(
+    nav: TabNavigation,
+    focus: InputFocus,
+    action: NavAction,
+) -> vogelleiche_ecs.entity.Entity fails { TabNavigationError } {
+    if nav.groups.is_empty() {
+        fail .NoTabGroups
+    }
+
+    let current = focus.get()
+    let active_group: Option<(vogelleiche_ecs.entity.Entity, TabGroup)> = match current {
+        .Some(ent) => nav.find_group_for_entity(ent)
+        .None => .None
+    }
+
+    let ordered = nav.collect_ordered(active_group)
+    let target = select_target(ordered.view_of(), current, action)?
+
+    if current is .Some(prev) {
+        if active_group.is_none() {
+            fail .NoTabGroupForCurrentFocus(prev, target)
+        }
+    }
+    target
+}
+
+/// Initializes focus inside a specific `TabGroup` (including modal groups).
+pub fn TabNavigation.initialize(
+    nav: TabNavigation,
+    group_entity: vogelleiche_ecs.entity.Entity,
+    action: NavAction,
+) -> vogelleiche_ecs.entity.Entity fails { TabNavigationError } {
+    if nav.groups.is_empty() {
+        fail .NoTabGroups
+    }
+    let tg = match nav.groups.lookup(group_entity) {
+        .Some(g) => g
+        .None => fail .NoTabGroups
+    }
+    let ordered = nav.collect_ordered(.Some((group_entity, tg)))
+    select_target(ordered.view_of(), .None, action)?
+}
+
+/// Navigates and updates `focus` with `.Navigated` cause in one call.
+pub fn TabNavigation.navigate_and_focus(
+    nav: TabNavigation,
+    mut focus: InputFocus,
+    action: NavAction,
+) -> vogelleiche_ecs.entity.Entity fails { TabNavigationError } {
+    let target = nav.navigate(focus, action)?
+    focus.set_with_cause(target, .Navigated)
+    target
+}
