@@ -20,9 +20,9 @@
     0: [
       ["WASD + MOUSE", "Move, air-strafe & look (Q/E or Arrows turn)"],
       ["SPACE", "Bunny-hop chain & airborne Wall-Kick"],
-      ["SHIFT / C + SPACE", "Slam-Storage dive -> super-jump launch"],
-      ["LMB / F", "Rocket launcher (look down or near wall = Rocket Jump)"],
-      ["RMB / G", "Gravity-Flip low-G air-glide + dash (+ emerald jump-pads)"],
+      ["SHIFT / C", "Ground Dash (on floor) / Slam-Storage dive (midair + SPACE)"],
+      ["LMB / F", "Rocket launcher (aim straight down at feet = Rocket Jump)"],
+      ["RMB / G", "Low-G air-glide hover (+ emerald jump-pads)"],
       ["F11 / TAB / R / M", "Fullscreen / AI Auto-Pilot / Restart / Audio"],
     ],
     1: [
