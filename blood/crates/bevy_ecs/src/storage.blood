@@ -1,0 +1,1100 @@
+namespace bevy_ecs.storage
+
+/// Errors returned by ECS storage operations.
+@derive(Copy, Eq)
+pub enum StorageError {
+    /// Row or element index is out of bounds.
+    OutOfBounds
+    /// Provided byte slice length does not match the column's `item_size`.
+    SizeMismatch
+    /// Alignment is zero or not a power of two.
+    InvalidAlignment
+    /// Requested component column does not exist in the table.
+    ColumnNotFound
+    /// Requested table ID does not exist.
+    TableNotFound
+    /// Requested resource does not exist.
+    ResourceNotFound
+    /// Underlying `bevy_ptr` error.
+    Ptr(bevy_ptr.PtrError)
+}
+
+/// Type-erased, alignment-aware byte column storage built on `bevy_ptr`.
+///
+/// Supports both regular sized types (`item_size > 0`) and zero-sized types (`item_size == 0`).
+pub struct BlobVec {
+    priv item_size: u64
+    priv item_align: u64
+    priv stride: u64
+    priv len: u64
+    priv capacity: u64
+    priv data: Vec<u8>
+}
+
+/// Creates a new empty `BlobVec` for elements of `item_size` bytes and `item_align` alignment.
+pub fn BlobVec.new(item_size: u64, item_align: u64) -> BlobVec fails { StorageError } {
+    BlobVec.with_capacity(item_size, item_align, 0)?
+}
+
+/// Creates a new `BlobVec` with pre-allocated capacity for `cap` elements.
+pub fn BlobVec.with_capacity(item_size: u64, item_align: u64, cap: u64) -> BlobVec fails { StorageError } {
+    if !bevy_ptr.is_power_of_two(item_align) {
+        fail .InvalidAlignment
+    }
+    let stride: u64 = if item_size == 0 {
+        0
+    } else {
+        bevy_ptr.align_up(item_size, item_align) catch { e => fail .Ptr(e) }
+    }
+    let byte_cap = if stride == 0 { 0 } else { stride * cap }
+    BlobVec {
+        item_size
+        item_align
+        stride
+        len: 0
+        capacity: if stride == 0 { std.u64.MAX } else { cap }
+        data: Vec.with_capacity(byte_cap)
+    }
+}
+
+pub fn BlobVec.item_size(b: BlobVec) -> u64 {
+    b.item_size
+}
+
+pub fn BlobVec.item_align(b: BlobVec) -> u64 {
+    b.item_align
+}
+
+pub fn BlobVec.stride(b: BlobVec) -> u64 {
+    b.stride
+}
+
+pub fn BlobVec.len(b: BlobVec) -> u64 {
+    b.len
+}
+
+pub fn BlobVec.capacity(b: BlobVec) -> u64 {
+    b.capacity
+}
+
+pub fn BlobVec.is_empty(b: BlobVec) -> bool {
+    b.len == 0
+}
+
+pub fn BlobVec.is_zst(b: BlobVec) -> bool {
+    b.item_size == 0
+}
+
+/// Ensures the `BlobVec` can hold at least `additional` more elements without reallocating.
+pub fn BlobVec.reserve(mut b: BlobVec, additional: u64) {
+    if b.stride == 0 {
+        return
+    }
+    let needed = b.len + additional
+    if needed > b.capacity {
+        b.data.reserve((needed - b.capacity) * b.stride)
+        b.capacity = needed
+    }
+}
+
+/// Appends one element's raw bytes (`bytes.len() == item_size`), returning its row index.
+pub fn BlobVec.push_bytes(mut b: BlobVec, bytes: [u8]) -> u64 fails { StorageError } {
+    if bytes.len() != b.item_size {
+        fail .SizeMismatch
+    }
+    let row = b.len
+    if b.stride > 0 {
+        for i in 0..bytes.len() {
+            b.data.push(bytes[i])
+        }
+        // Pad up to aligned stride so every element offset is aligned to `item_align`.
+        let pad = b.stride - b.item_size
+        for _ in 0..pad {
+            b.data.push(0)
+        }
+        if b.len + 1 > b.capacity {
+            b.capacity = b.len + 1
+        }
+    }
+    b.len += 1
+    row
+}
+
+/// Returns a read-only aligned `bevy_ptr.Ptr` to element `index`.
+pub fn BlobVec.get_ptr(b: BlobVec, index: u64) -> bevy_ptr.Ptr fails { StorageError } {
+    if index >= b.len {
+        fail .OutOfBounds
+    }
+    let offset = index * b.stride
+    bevy_ptr.Ptr.new_aligned(offset, b.item_align) catch { e => fail .Ptr(e) }
+}
+
+/// Returns a mutable aligned `bevy_ptr.PtrMut` to element `index`.
+pub fn BlobVec.get_mut_ptr(mut b: BlobVec, index: u64) -> bevy_ptr.PtrMut fails { StorageError } {
+    if index >= b.len {
+        fail .OutOfBounds
+    }
+    let offset = index * b.stride
+    bevy_ptr.PtrMut.new_aligned(offset, b.item_align) catch { e => fail .Ptr(e) }
+}
+
+/// Copies out the `item_size` bytes of element `index`.
+pub fn BlobVec.get_bytes(b: BlobVec, index: u64) -> Vec<u8> fails { StorageError } {
+    let ptr = b.get_ptr(index)?
+    if b.item_size == 0 {
+        return []
+    }
+    ptr.read_bytes(b.data.view_of(), b.item_size) catch { e => fail .Ptr(e) }
+}
+
+/// Overwrites element `index` with `bytes` (`bytes.len() == item_size`).
+pub fn BlobVec.set_bytes(mut b: BlobVec, index: u64, bytes: [u8]) fails { StorageError } {
+    if bytes.len() != b.item_size {
+        fail .SizeMismatch
+    }
+    let ptr = b.get_mut_ptr(index)?
+    if b.item_size == 0 {
+        return
+    }
+    ptr.write_bytes(mut b.data, bytes) catch { e => fail .Ptr(e) }
+}
+
+/// Returns a read-only view of the underlying byte buffer.
+pub fn BlobVec.as_bytes(b: BlobVec) -> [u8] {
+    b.data.view_of()
+}
+
+/// Removes element `index` in O(1) by swapping the last element into its slot.
+///
+/// Returns the removed element's bytes.
+pub fn BlobVec.swap_remove_and_drop(mut b: BlobVec, index: u64) -> Vec<u8> fails { StorageError } {
+    if index >= b.len {
+        fail .OutOfBounds
+    }
+    let removed = b.get_bytes(index)?
+    let last = b.len - 1
+    if b.stride > 0 {
+        if index != last {
+            let src = bevy_ptr.Ptr.new_aligned(last * b.stride, b.item_align) catch { e => fail .Ptr(e) }
+            let dst = bevy_ptr.PtrMut.new_aligned(index * b.stride, b.item_align) catch { e => fail .Ptr(e) }
+            bevy_ptr.copy_within(mut b.data, src, dst, b.stride) catch { e => fail .Ptr(e) }
+        }
+        // Shrink backing buffer by one stride.
+        for _ in 0..b.stride {
+            let _ = try { b.data.pop()? } catch { NotFound => 0 }
+        }
+    }
+    b.len -= 1
+    removed
+}
+
+/// Clears all elements from the `BlobVec`, retaining allocated capacity.
+pub fn BlobVec.clear(mut b: BlobVec) {
+    b.data.clear()
+    b.len = 0
+}
+
+/// Trait for integer-like keys that can index into `SparseArray` and `SparseSet`.
+pub trait SparseSetIndex {
+    fn sparse_set_index(key: Self) -> u64
+    fn from_sparse_set_index(index: u64) -> Self
+}
+
+impl SparseSetIndex for u32 {
+    fn sparse_set_index(key: u32) -> u64 {
+        key.to_u64()
+    }
+    fn from_sparse_set_index(index: u64) -> u32 {
+        index.to_u32()
+    }
+}
+
+impl SparseSetIndex for u64 {
+    fn sparse_set_index(key: u64) -> u64 {
+        key
+    }
+    fn from_sparse_set_index(index: u64) -> u64 {
+        index
+    }
+}
+
+impl SparseSetIndex for bevy_ecs.entity.Entity {
+    fn sparse_set_index(key: bevy_ecs.entity.Entity) -> u64 {
+        key.index().to_u64()
+    }
+    fn from_sparse_set_index(index: u64) -> bevy_ecs.entity.Entity {
+        bevy_ecs.entity.Entity.from_raw(index.to_u32())
+    }
+}
+
+impl SparseSetIndex for bevy_ecs.component.ComponentId {
+    fn sparse_set_index(key: bevy_ecs.component.ComponentId) -> u64 {
+        key.index()
+    }
+    fn from_sparse_set_index(index: u64) -> bevy_ecs.component.ComponentId {
+        bevy_ecs.component.ComponentId.new(index.to_u32())
+    }
+}
+
+/// Sparse index-addressable array mapping `I` -> `Option<V>`.
+pub struct SparseArray<I, V> {
+    priv values: Vec<Option<V>>
+}
+
+pub fn SparseArray.new<I, V>() -> SparseArray<I, V> {
+    SparseArray { values: [] }
+}
+
+pub fn SparseArray.insert<I: SparseSetIndex, V>(mut s: SparseArray<I, V>, index: I, move value: V) {
+    let idx = index.sparse_set_index()
+    if s.values.len() <= idx {
+        s.values.reserve(idx + 1 - s.values.len())
+        while s.values.len() <= idx {
+            s.values.push(.None)
+        }
+    }
+    s.values[idx] = .Some(value)
+}
+
+pub fn SparseArray.contains<I: SparseSetIndex, V>(s: SparseArray<I, V>, index: I) -> bool {
+    let idx = index.sparse_set_index()
+    if idx >= s.values.len() {
+        return false
+    }
+    s.values[idx].is_some()
+}
+
+pub fn SparseArray.get<I: SparseSetIndex, V: std.Clone>(s: SparseArray<I, V>, index: I) -> Option<V> {
+    let idx = index.sparse_set_index()
+    if idx >= s.values.len() {
+        return .None
+    }
+    match s.values[idx] {
+        .Some(v) => .Some(v.clone())
+        .None => .None
+    }
+}
+
+pub fn SparseArray.get_view<I: SparseSetIndex, V>(s: SparseArray<I, V>, index: I) -> Option<view V> {
+    let idx = index.sparse_set_index()
+    if idx >= s.values.len() {
+        return .None
+    }
+    match s.values[idx] {
+        .Some(v) => .Some(v)
+        .None => .None
+    }
+}
+
+pub fn SparseArray.remove<I: SparseSetIndex, V: std.Storable>(mut s: SparseArray<I, V>, index: I) -> Option<V> {
+    let idx = index.sparse_set_index()
+    if idx >= s.values.len() {
+        return .None
+    }
+    std.mem.replace(mut s.values[idx], .None)
+}
+
+pub fn SparseArray.clear<I, V>(mut s: SparseArray<I, V>) {
+    s.values.clear()
+}
+
+/// O(1) sparse-set mapping `I` -> `V` with densely packed `values` and `indices` arrays.
+pub struct SparseSet<I, V> {
+    priv dense: Vec<V>
+    priv indices: Vec<I>
+    priv sparse: SparseArray<I, u64>
+}
+
+pub fn SparseSet.new<I, V>() -> SparseSet<I, V> {
+    SparseSet {
+        dense: []
+        indices: []
+        sparse: SparseArray.new()
+    }
+}
+
+pub fn SparseSet.len<I, V>(s: SparseSet<I, V>) -> u64 {
+    s.dense.len()
+}
+
+pub fn SparseSet.is_empty<I, V>(s: SparseSet<I, V>) -> bool {
+    s.dense.is_empty()
+}
+
+pub fn SparseSet.contains<I: SparseSetIndex, V>(s: SparseSet<I, V>, index: I) -> bool {
+    s.sparse.contains(index)
+}
+
+/// Inserts `(index, value)` in O(1), returning the previous value if `index` was already present.
+pub fn SparseSet.insert<I: SparseSetIndex + std.Clone, V: std.Storable>(
+    mut s: SparseSet<I, V>,
+    move index: I,
+    move value: V,
+) -> Option<V> {
+    match s.sparse.get(index) {
+        .Some(dense_idx) => {
+            let prev = std.mem.replace(mut s.dense[dense_idx], move value)
+            s.indices[dense_idx] = move index
+            .Some(prev)
+        }
+        .None => {
+            let dense_idx = s.dense.len()
+            s.sparse.insert(index, dense_idx)
+            s.indices.push(move index)
+            s.dense.push(move value)
+            .None
+        }
+    }
+}
+
+pub fn SparseSet.get<I: SparseSetIndex, V: std.Clone>(s: SparseSet<I, V>, index: I) -> Option<V> {
+    match s.sparse.get(index) {
+        .Some(dense_idx) => s.dense.get_cloned(dense_idx)
+        .None => .None
+    }
+}
+
+pub fn SparseSet.get_view<I: SparseSetIndex, V>(s: SparseSet<I, V>, index: I) -> Option<view V> {
+    match s.sparse.get(index) {
+        .Some(dense_idx) => s.dense.get_view(dense_idx)
+        .None => .None
+    }
+}
+
+/// Mutates the value stored at `index` in-place via `f`, returning `true` if found.
+pub fn SparseSet.modify<I: SparseSetIndex, V>(
+    mut s: SparseSet<I, V>,
+    index: I,
+    f: (mut V) -> () fails E,
+) -> bool fails E {
+    match s.sparse.get(index) {
+        .Some(dense_idx) => {
+            f(mut s.dense[dense_idx])?
+            true
+        }
+        .None => false
+    }
+}
+
+/// Removes `index` in O(1) using swap-remove on the dense arrays.
+pub fn SparseSet.remove<I: SparseSetIndex + std.Clone, V: std.Storable>(mut s: SparseSet<I, V>, index: I) -> Option<V> {
+    let dense_idx = match s.sparse.remove(index) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let last_idx = s.dense.len() - 1
+    if dense_idx == last_idx {
+        let _ = try { s.indices.pop()? } catch { NotFound => return .None }
+        try { .Some(s.dense.pop()?) } catch { NotFound => .None }
+    } else {
+        let moved_key = try { s.indices.pop()? } catch { NotFound => return .None }
+        let moved_val = try { s.dense.pop()? } catch { NotFound => return .None }
+        let removed = std.mem.replace(mut s.dense[dense_idx], move moved_val)
+        s.sparse.insert(moved_key, dense_idx)
+        s.indices[dense_idx] = move moved_key
+        .Some(removed)
+    }
+}
+
+pub fn SparseSet.clear<I, V>(mut s: SparseSet<I, V>) {
+    s.dense.clear()
+    s.indices.clear()
+    s.sparse.clear()
+}
+
+pub fn SparseSet.indices_view<I, V>(s: SparseSet<I, V>) -> [I] {
+    s.indices.view_of()
+}
+
+pub fn SparseSet.values_view<I, V>(s: SparseSet<I, V>) -> [V] {
+    s.dense.view_of()
+}
+
+/// Type-erased sparse-set storage for a single `StorageType.SparseSet` component.
+pub struct ComponentSparseSet {
+    priv dense: BlobVec
+    priv entities: Vec<bevy_ecs.entity.Entity>
+    priv ticks: Vec<bevy_ecs.change_detection.ComponentTicks>
+    priv sparse: SparseArray<u32, u64>
+}
+
+pub fn ComponentSparseSet.new(item_size: u64, item_align: u64) -> ComponentSparseSet fails { StorageError } {
+    ComponentSparseSet {
+        dense: BlobVec.new(item_size, item_align)?
+        entities: []
+        ticks: []
+        sparse: SparseArray.new()
+    }
+}
+
+pub fn ComponentSparseSet.len(cs: ComponentSparseSet) -> u64 {
+    cs.dense.len()
+}
+
+pub fn ComponentSparseSet.is_empty(cs: ComponentSparseSet) -> bool {
+    cs.dense.is_empty()
+}
+
+pub fn ComponentSparseSet.contains(cs: ComponentSparseSet, entity: bevy_ecs.entity.Entity) -> bool {
+    match cs.sparse.get(entity.index()) {
+        .Some(dense_idx) => cs.entities[dense_idx] == entity
+        .None => false
+    }
+}
+
+/// Inserts or updates component bytes for `entity`, recording `added`/`changed` ticks.
+pub fn ComponentSparseSet.insert(
+    mut cs: ComponentSparseSet,
+    entity: bevy_ecs.entity.Entity,
+    bytes: [u8],
+    change_tick: bevy_ecs.change_detection.Tick,
+) fails { StorageError } {
+    if cs.sparse.get(entity.index()) is .Some(dense_idx) {
+        if cs.entities[dense_idx] == entity {
+            cs.dense.set_bytes(dense_idx, bytes)?
+            cs.ticks[dense_idx].set_changed(change_tick)
+            return
+        }
+    }
+    let dense_idx = cs.dense.push_bytes(bytes)?
+    cs.entities.push(entity)
+    cs.ticks.push(bevy_ecs.change_detection.ComponentTicks.new(change_tick))
+    cs.sparse.insert(entity.index(), dense_idx)
+}
+
+pub fn ComponentSparseSet.get_bytes(
+    cs: ComponentSparseSet,
+    entity: bevy_ecs.entity.Entity,
+) -> Option<Vec<u8>> {
+    let dense_idx = match cs.sparse.get(entity.index()) {
+        .Some(i) => i
+        .None => return .None
+    }
+    if cs.entities[dense_idx] != entity {
+        return .None
+    }
+    let r = try cs.dense.get_bytes(dense_idx)
+    r.ok()
+}
+
+pub fn ComponentSparseSet.get_ticks(
+    cs: ComponentSparseSet,
+    entity: bevy_ecs.entity.Entity,
+) -> Option<bevy_ecs.change_detection.ComponentTicks> {
+    let dense_idx = match cs.sparse.get(entity.index()) {
+        .Some(i) => i
+        .None => return .None
+    }
+    if cs.entities[dense_idx] != entity {
+        return .None
+    }
+    .Some(cs.ticks[dense_idx])
+}
+
+/// Removes `entity`'s component data in O(1), returning the removed bytes if present.
+pub fn ComponentSparseSet.remove(
+    mut cs: ComponentSparseSet,
+    entity: bevy_ecs.entity.Entity,
+) -> Option<Vec<u8>> {
+    let dense_idx = match cs.sparse.get(entity.index()) {
+        .Some(i) => i
+        .None => return .None
+    }
+    if cs.entities[dense_idx] != entity {
+        return .None
+    }
+    let _ = cs.sparse.remove(entity.index())
+    let rem_res = try cs.dense.swap_remove_and_drop(dense_idx)
+    let .Some(removed) = rem_res.ok() else {
+        return .None
+    }
+    let last_idx = cs.entities.len() - 1
+    if dense_idx == last_idx {
+        let _ = try { cs.entities.pop()? } catch { NotFound => bevy_ecs.entity.PLACEHOLDER }
+        let _ = try { cs.ticks.pop()? } catch { NotFound => bevy_ecs.change_detection.ComponentTicks.new(bevy_ecs.change_detection.Tick.new(0)) }
+    } else {
+        let moved_entity = try { cs.entities.pop()? } catch { NotFound => bevy_ecs.entity.PLACEHOLDER }
+        let moved_ticks = try { cs.ticks.pop()? } catch { NotFound => bevy_ecs.change_detection.ComponentTicks.new(bevy_ecs.change_detection.Tick.new(0)) }
+        cs.entities[dense_idx] = moved_entity
+        cs.ticks[dense_idx] = moved_ticks
+        cs.sparse.insert(moved_entity.index(), dense_idx)
+    }
+    .Some(removed)
+}
+
+pub fn ComponentSparseSet.check_change_ticks(
+    mut cs: ComponentSparseSet,
+    check: bevy_ecs.change_detection.CheckChangeTicks,
+) {
+    for i in 0..cs.ticks.len() {
+        cs.ticks[i].check_ticks(check.get())
+    }
+}
+
+pub fn ComponentSparseSet.clear(mut cs: ComponentSparseSet) {
+    cs.dense.clear()
+    cs.entities.clear()
+    cs.ticks.clear()
+    cs.sparse.clear()
+}
+
+/// Collection of `ComponentSparseSet`s keyed by `ComponentId`.
+pub struct SparseSets {
+    priv sets: Map<bevy_ecs.component.ComponentId, ComponentSparseSet>
+}
+
+pub fn SparseSets.new() -> SparseSets {
+    SparseSets { sets: Map.new() }
+}
+
+pub fn SparseSets.len(s: SparseSets) -> u64 {
+    s.sets.len()
+}
+
+pub fn SparseSets.is_empty(s: SparseSets) -> bool {
+    s.sets.is_empty()
+}
+
+pub fn SparseSets.contains(s: SparseSets, id: bevy_ecs.component.ComponentId) -> bool {
+    s.sets.contains(id)
+}
+
+pub fn SparseSets.get_view(s: SparseSets, id: bevy_ecs.component.ComponentId) -> Option<view ComponentSparseSet> {
+    s.sets.get_view(id)
+}
+
+/// Ensures a `ComponentSparseSet` exists for `id` and inserts `entity`'s component bytes.
+pub fn SparseSets.insert(
+    mut s: SparseSets,
+    id: bevy_ecs.component.ComponentId,
+    item_size: u64,
+    item_align: u64,
+    entity: bevy_ecs.entity.Entity,
+    bytes: [u8],
+    change_tick: bevy_ecs.change_detection.Tick,
+) fails { StorageError } {
+    if !s.sets.contains(id) {
+        s.sets.insert(id, ComponentSparseSet.new(item_size, item_align)?)
+    }
+    let _ = s.sets.modify(id) { mut cs =>
+        cs.insert(entity, bytes, change_tick)?
+    }?
+}
+
+/// Removes a component for `entity` from sparse set `id`.
+pub fn SparseSets.remove(
+    mut s: SparseSets,
+    id: bevy_ecs.component.ComponentId,
+    entity: bevy_ecs.entity.Entity,
+) -> Option<Vec<u8>> {
+    let out: Option<Vec<u8>> = .None
+    let _ = s.sets.modify(id) { mut cs =>
+        out = cs.remove(entity)
+    }
+    out
+}
+
+pub fn SparseSets.check_change_ticks(
+    mut s: SparseSets,
+    check: bevy_ecs.change_detection.CheckChangeTicks,
+) {
+    let keys = s.sets.keys()
+    for i in 0..keys.len() {
+        let _ = s.sets.modify(keys[i]) { mut cs =>
+            cs.check_change_ticks(check)
+        }
+    }
+}
+
+pub fn SparseSets.clear(mut s: SparseSets) {
+    s.sets.clear()
+}
+
+/// Identifier for a `Table` inside `Tables`.
+@derive(Copy, Eq, Hash)
+pub struct TableId {
+    pub id: u32
+}
+
+pub const EMPTY_TABLE_ID: TableId = TableId { id: 0 }
+pub const INVALID_TABLE_ID: TableId = TableId { id: 0xFFFF_FFFF }
+
+pub fn TableId.new(id: u32) -> TableId {
+    TableId { id }
+}
+
+pub fn TableId.empty() -> TableId {
+    EMPTY_TABLE_ID
+}
+
+pub fn TableId.index(t: TableId) -> u64 {
+    t.id.to_u64()
+}
+
+/// Row index inside a `Table`.
+@derive(Copy, Eq, Hash)
+pub struct TableRow {
+    pub row: u32
+}
+
+pub const INVALID_TABLE_ROW: TableRow = TableRow { row: 0xFFFF_FFFF }
+
+pub fn TableRow.new(row: u32) -> TableRow {
+    TableRow { row }
+}
+
+pub fn TableRow.index(r: TableRow) -> u64 {
+    r.row.to_u64()
+}
+
+/// Dense table column combining a `BlobVec` with parallel `added` and `changed` ticks.
+pub struct Column {
+    pub data: BlobVec
+    pub added_ticks: Vec<bevy_ecs.change_detection.Tick>
+    pub changed_ticks: Vec<bevy_ecs.change_detection.Tick>
+}
+
+pub fn Column.new(item_size: u64, item_align: u64) -> Column fails { StorageError } {
+    Column {
+        data: BlobVec.new(item_size, item_align)?
+        added_ticks: []
+        changed_ticks: []
+    }
+}
+
+pub fn Column.len(col: Column) -> u64 {
+    col.data.len()
+}
+
+pub fn Column.is_empty(col: Column) -> bool {
+    col.data.is_empty()
+}
+
+pub fn Column.push(
+    mut col: Column,
+    bytes: [u8],
+    ticks: bevy_ecs.change_detection.ComponentTicks,
+) -> u64 fails { StorageError } {
+    let row = col.data.push_bytes(bytes)?
+    col.added_ticks.push(ticks.added)
+    col.changed_ticks.push(ticks.changed)
+    row
+}
+
+pub fn Column.get_bytes(col: Column, row: TableRow) -> Vec<u8> fails { StorageError } {
+    col.data.get_bytes(row.index())?
+}
+
+pub fn Column.set_bytes(
+    mut col: Column,
+    row: TableRow,
+    bytes: [u8],
+    change_tick: bevy_ecs.change_detection.Tick,
+) fails { StorageError } {
+    col.data.set_bytes(row.index(), bytes)?
+    col.changed_ticks[row.index()] = change_tick
+}
+
+pub fn Column.get_ticks(col: Column, row: TableRow) -> bevy_ecs.change_detection.ComponentTicks fails { StorageError } {
+    let idx = row.index()
+    if idx >= col.added_ticks.len() {
+        fail .OutOfBounds
+    }
+    bevy_ecs.change_detection.ComponentTicks {
+        added: col.added_ticks[idx]
+        changed: col.changed_ticks[idx]
+    }
+}
+
+pub fn Column.swap_remove(mut col: Column, row: TableRow) -> Vec<u8> fails { StorageError } {
+    let idx = row.index()
+    let removed = col.data.swap_remove_and_drop(idx)?
+    let last = col.added_ticks.len() - 1
+    if idx == last {
+        let _ = try { col.added_ticks.pop()? } catch { NotFound => bevy_ecs.change_detection.Tick.new(0) }
+        let _ = try { col.changed_ticks.pop()? } catch { NotFound => bevy_ecs.change_detection.Tick.new(0) }
+    } else {
+        let moved_added = try { col.added_ticks.pop()? } catch { NotFound => bevy_ecs.change_detection.Tick.new(0) }
+        let moved_changed = try { col.changed_ticks.pop()? } catch { NotFound => bevy_ecs.change_detection.Tick.new(0) }
+        col.added_ticks[idx] = moved_added
+        col.changed_ticks[idx] = moved_changed
+    }
+    removed
+}
+
+pub fn Column.check_change_ticks(mut col: Column, check: bevy_ecs.change_detection.CheckChangeTicks) {
+    let cur = check.get()
+    for i in 0..col.added_ticks.len() {
+        let _ = col.added_ticks[i].check_tick(cur)
+        let _ = col.changed_ticks[i].check_tick(cur)
+    }
+}
+
+pub fn Column.clear(mut col: Column) {
+    col.data.clear()
+    col.added_ticks.clear()
+    col.changed_ticks.clear()
+}
+
+/// Columnar storage table holding entities that share the same set of `Table` components.
+pub struct Table {
+    pub id: TableId
+    priv columns: Map<bevy_ecs.component.ComponentId, Column>
+    priv column_ids: Vec<bevy_ecs.component.ComponentId>
+    priv entities: Vec<bevy_ecs.entity.Entity>
+}
+
+/// Creates a new `Table` with columns described by `column_specs` `(ComponentId, item_size, item_align)`.
+pub fn Table.new(
+    id: TableId,
+    column_specs: [(bevy_ecs.component.ComponentId, u64, u64)],
+) -> Table fails { StorageError } {
+    let cols: Map<bevy_ecs.component.ComponentId, Column> = Map.new()
+    let ids: Vec<bevy_ecs.component.ComponentId> = []
+    for i in 0..column_specs.len() {
+        let (cid, size, align) = column_specs[i]
+        cols.insert(cid, Column.new(size, align)?)
+        ids.push(cid)
+    }
+    ids.sort()
+    Table {
+        id
+        columns: move cols
+        column_ids: move ids
+        entities: []
+    }
+}
+
+pub fn Table.len(t: Table) -> u64 {
+    t.entities.len()
+}
+
+pub fn Table.is_empty(t: Table) -> bool {
+    t.entities.is_empty()
+}
+
+pub fn Table.column_count(t: Table) -> u64 {
+    t.column_ids.len()
+}
+
+pub fn Table.column_ids(t: Table) -> [bevy_ecs.component.ComponentId] {
+    t.column_ids.view_of()
+}
+
+pub fn Table.entities(t: Table) -> [bevy_ecs.entity.Entity] {
+    t.entities.view_of()
+}
+
+pub fn Table.has_column(t: Table, id: bevy_ecs.component.ComponentId) -> bool {
+    t.columns.contains(id)
+}
+
+pub fn Table.get_column(t: Table, id: bevy_ecs.component.ComponentId) -> Option<view Column> {
+    t.columns.get_view(id)
+}
+
+/// Allocates a new row for `entity` in this table.
+///
+/// Caller must push one entry into every column of this table to keep column lengths aligned.
+pub fn Table.allocate(mut t: Table, entity: bevy_ecs.entity.Entity) -> TableRow {
+    let row = TableRow.new(t.entities.len().to_u32())
+    t.entities.push(entity)
+    row
+}
+
+/// Pushes a component value + ticks into column `id` (used immediately after `allocate`).
+pub fn Table.push_column_value(
+    mut t: Table,
+    id: bevy_ecs.component.ComponentId,
+    bytes: [u8],
+    ticks: bevy_ecs.change_detection.ComponentTicks,
+) fails { StorageError } {
+    if !t.columns.contains(id) {
+        fail .ColumnNotFound
+    }
+    let _ = t.columns.modify(id) { mut col =>
+        let _ = col.push(bytes, ticks)?
+    }?
+}
+
+/// Reads the bytes of component `id` at `row`.
+pub fn Table.get_component_bytes(
+    t: Table,
+    id: bevy_ecs.component.ComponentId,
+    row: TableRow,
+) -> Vec<u8> fails { StorageError } {
+    match t.columns.get_view(id) {
+        .Some(col) => col.get_bytes(row)?
+        .None => fail .ColumnNotFound
+    }
+}
+
+/// Overwrites the bytes of component `id` at `row` and updates its `changed` tick.
+pub fn Table.set_component_bytes(
+    mut t: Table,
+    id: bevy_ecs.component.ComponentId,
+    row: TableRow,
+    bytes: [u8],
+    change_tick: bevy_ecs.change_detection.Tick,
+) fails { StorageError } {
+    if !t.columns.contains(id) {
+        fail .ColumnNotFound
+    }
+    let _ = t.columns.modify(id) { mut col =>
+        col.set_bytes(row, bytes, change_tick)?
+    }?
+}
+
+/// Reads the `ComponentTicks` of component `id` at `row`.
+pub fn Table.get_component_ticks(
+    t: Table,
+    id: bevy_ecs.component.ComponentId,
+    row: TableRow,
+) -> bevy_ecs.change_detection.ComponentTicks fails { StorageError } {
+    match t.columns.get_view(id) {
+        .Some(col) => col.get_ticks(row)?
+        .None => fail .ColumnNotFound
+    }
+}
+
+/// Swap-removes `row` from all columns and the entity list.
+///
+/// Returns `.Some(moved_entity)` if another entity was moved from the last row into `row`,
+/// or `.None` if `row` was already the last row.
+pub fn Table.swap_remove(mut t: Table, row: TableRow) -> Option<bevy_ecs.entity.Entity> fails { StorageError } {
+    let idx = row.index()
+    if idx >= t.entities.len() {
+        fail .OutOfBounds
+    }
+    for i in 0..t.column_ids.len() {
+        let cid = t.column_ids[i]
+        let _ = t.columns.modify(cid) { mut col =>
+            let _ = col.swap_remove(row)?
+        }?
+    }
+    let last = t.entities.len() - 1
+    if idx == last {
+        let _ = try { t.entities.pop()? } catch { NotFound => bevy_ecs.entity.PLACEHOLDER }
+        .None
+    } else {
+        let moved = try { t.entities.pop()? } catch { NotFound => bevy_ecs.entity.PLACEHOLDER }
+        t.entities[idx] = moved
+        .Some(moved)
+    }
+}
+
+pub fn Table.check_change_ticks(mut t: Table, check: bevy_ecs.change_detection.CheckChangeTicks) {
+    for i in 0..t.column_ids.len() {
+        let cid = t.column_ids[i]
+        let _ = t.columns.modify(cid) { mut col =>
+            col.check_change_ticks(check)
+        }
+    }
+}
+
+pub fn Table.clear(mut t: Table) {
+    for i in 0..t.column_ids.len() {
+        let cid = t.column_ids[i]
+        let _ = t.columns.modify(cid) { mut col =>
+            col.clear()
+        }
+    }
+    t.entities.clear()
+}
+
+/// Canonical collision-free key string from a sorted list of `ComponentId`s.
+pub fn component_ids_key(ids: [bevy_ecs.component.ComponentId]) -> str {
+    let key = ""
+    for i in 0..ids.len() {
+        if i > 0 {
+            key.push(",")
+        }
+        std.text.push_u64(mut key, ids[i].index())
+    }
+    key
+}
+
+/// Collection of all `Table`s in a `World`. Table `0` is always the empty table.
+pub struct Tables {
+    priv tables: Vec<Table>
+    priv by_columns: Map<str, TableId>
+}
+
+pub fn Tables.new() -> Tables {
+    let empty_table = Table {
+        id: EMPTY_TABLE_ID
+        columns: Map.new()
+        column_ids: []
+        entities: []
+    }
+    let by_cols: Map<str, TableId> = Map.new()
+    by_cols.insert("", EMPTY_TABLE_ID)
+    Tables {
+        tables: [move empty_table]
+        by_columns: move by_cols
+    }
+}
+
+pub fn Tables.len(ts: Tables) -> u64 {
+    ts.tables.len()
+}
+
+pub fn Tables.is_empty(ts: Tables) -> bool {
+    ts.tables.is_empty()
+}
+
+pub fn Tables.get(ts: Tables, id: TableId) -> Option<view Table> {
+    ts.tables.get_view(id.index())
+}
+
+/// Returns the `TableId` matching the sorted `column_ids`, creating a new table if needed.
+pub fn Tables.get_id_or_insert(
+    mut ts: Tables,
+    sorted_column_ids: [bevy_ecs.component.ComponentId],
+    column_specs: [(bevy_ecs.component.ComponentId, u64, u64)],
+) -> TableId fails { StorageError } {
+    let key = component_ids_key(sorted_column_ids)
+    if ts.by_columns.lookup(key) is .Some(existing) {
+        return existing
+    }
+    let id = TableId.new(ts.tables.len().to_u32())
+    let table = Table.new(id, column_specs)?
+    ts.tables.push(move table)
+    ts.by_columns.insert(move key, id)
+    id
+}
+
+/// Mutates table `id` in-place via `f`.
+pub fn Tables.modify(
+    mut ts: Tables,
+    id: TableId,
+    f: (mut Table) -> () fails E,
+) -> bool fails E {
+    let idx = id.index()
+    if idx >= ts.tables.len() {
+        return false
+    }
+    f(mut ts.tables[idx])?
+    true
+}
+
+pub fn Tables.check_change_ticks(mut ts: Tables, check: bevy_ecs.change_detection.CheckChangeTicks) {
+    for i in 0..ts.tables.len() {
+        ts.tables[i].check_change_ticks(check)
+    }
+}
+
+pub fn Tables.clear_entities(mut ts: Tables) {
+    for i in 0..ts.tables.len() {
+        ts.tables[i].clear()
+    }
+}
+
+/// Type-erased resource storage slot with change-detection ticks.
+pub struct ResourceData {
+    pub data: Vec<u8>
+    pub ticks: bevy_ecs.change_detection.ComponentTicks
+    pub item_size: u64
+    pub item_align: u64
+}
+
+/// Collection of `World` resources keyed by `ComponentId`.
+pub struct Resources {
+    priv items: Map<bevy_ecs.component.ComponentId, ResourceData>
+}
+
+pub fn Resources.new() -> Resources {
+    Resources { items: Map.new() }
+}
+
+pub fn Resources.len(r: Resources) -> u64 {
+    r.items.len()
+}
+
+pub fn Resources.is_empty(r: Resources) -> bool {
+    r.items.is_empty()
+}
+
+pub fn Resources.contains(r: Resources, id: bevy_ecs.component.ComponentId) -> bool {
+    r.items.contains(id)
+}
+
+/// Inserts or updates a resource's serialized bytes and updates its change ticks.
+pub fn Resources.insert(
+    mut r: Resources,
+    id: bevy_ecs.component.ComponentId,
+    bytes: [u8],
+    item_size: u64,
+    item_align: u64,
+    change_tick: bevy_ecs.change_detection.Tick,
+) fails { StorageError } {
+    if bytes.len() != item_size {
+        fail .SizeMismatch
+    }
+    if r.items.contains(id) {
+        let _ = r.items.modify(id) { mut rd =>
+            rd.data.clear()
+            for i in 0..bytes.len() {
+                rd.data.push(bytes[i])
+            }
+            rd.ticks.set_changed(change_tick)
+        }
+    } else {
+        let copied: Vec<u8> = Vec.with_capacity(bytes.len())
+        for i in 0..bytes.len() {
+            copied.push(bytes[i])
+        }
+        r.items.insert(id, ResourceData {
+            data: move copied
+            ticks: bevy_ecs.change_detection.ComponentTicks.new(change_tick)
+            item_size
+            item_align
+        })
+    }
+}
+
+pub fn Resources.get_bytes(r: Resources, id: bevy_ecs.component.ComponentId) -> Option<Vec<u8>> {
+    match r.items.get_view(id) {
+        .Some(rd) => {
+            let out: Vec<u8> = Vec.with_capacity(rd.data.len())
+            for i in 0..rd.data.len() {
+                out.push(rd.data[i])
+            }
+            .Some(out)
+        }
+        .None => .None
+    }
+}
+
+pub fn Resources.get_ticks(
+    r: Resources,
+    id: bevy_ecs.component.ComponentId,
+) -> Option<bevy_ecs.change_detection.ComponentTicks> {
+    match r.items.get_view(id) {
+        .Some(rd) => .Some(rd.ticks)
+        .None => .None
+    }
+}
+
+pub fn Resources.remove(mut r: Resources, id: bevy_ecs.component.ComponentId) -> Option<Vec<u8>> {
+    match r.items.remove(id) {
+        .Some(rd) => .Some(move rd.data)
+        .None => .None
+    }
+}
+
+pub fn Resources.check_change_ticks(
+    mut r: Resources,
+    check: bevy_ecs.change_detection.CheckChangeTicks,
+) {
+    let keys = r.items.keys()
+    for i in 0..keys.len() {
+        let _ = r.items.modify(keys[i]) { mut rd =>
+            rd.ticks.check_ticks(check.get())
+        }
+    }
+}
+
+pub fn Resources.clear(mut r: Resources) {
+    r.items.clear()
+}
