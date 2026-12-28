@@ -1,0 +1,116 @@
+namespace vogelleiche_gilrs
+
+/// Motor-level force-feedback command sent to a haptic backend.
+@derive(Copy, Eq, Hash)
+pub enum RumbleMotorCommand {
+    Strong { magnitude: u16 }
+    Weak { magnitude: u16 }
+}
+
+/// A currently active haptic rumble effect tracked until its `deadline`.
+@derive(Copy, Eq)
+pub struct ActiveRumble {
+    pub gamepad_id: u64
+    pub deadline: vogelleiche_platform.time.Duration
+    pub strong_magnitude: u16
+    pub weak_magnitude: u16
+}
+
+/// Converts a normalized `[0.0, 1.0]` motor intensity to a `u16` backend magnitude (`0..=65535`).
+pub fn to_gilrs_magnitude(ratio: f32) -> u16 {
+    let clamped = std.num.clamp(ratio, 0.0, 1.0)
+    (clamped * 65535.0).to_u16()
+}
+
+/// Builds per-motor rumble commands for non-zero motors in `intensity`.
+pub fn build_rumble_commands(
+    intensity: vogelleiche_input.GamepadRumbleIntensity,
+) -> Vec<RumbleMotorCommand> {
+    let cmds: Vec<RumbleMotorCommand> = []
+    if intensity.strong_motor > 0.0 {
+        cmds.push(.Strong { magnitude: to_gilrs_magnitude(intensity.strong_motor) })
+    }
+    if intensity.weak_motor > 0.0 {
+        cmds.push(.Weak { magnitude: to_gilrs_magnitude(intensity.weak_motor) })
+    }
+    cmds
+}
+
+/// Queue tracking active and newly dispatched haptic rumble effects across gamepads.
+pub struct RumbleQueue {
+    priv active: Vec<ActiveRumble>
+    priv dispatched: Vec<ActiveRumble>
+}
+
+pub fn RumbleQueue.new() -> RumbleQueue {
+    RumbleQueue {
+        active: []
+        dispatched: []
+    }
+}
+
+/// Adds a new rumble effect for `gamepad_id` expiring at `current_time + duration`.
+pub fn RumbleQueue.enqueue(
+    mut q: RumbleQueue,
+    gamepad_id: u64,
+    intensity: vogelleiche_input.GamepadRumbleIntensity,
+    duration: vogelleiche_platform.time.Duration,
+    current_time: vogelleiche_platform.time.Duration,
+) {
+    let entry = ActiveRumble {
+        gamepad_id
+        deadline: current_time.saturating_add(duration)
+        strong_magnitude: to_gilrs_magnitude(intensity.strong_motor)
+        weak_magnitude: to_gilrs_magnitude(intensity.weak_motor)
+    }
+    q.active.push(entry)
+    q.dispatched.push(entry)
+}
+
+/// Stops and removes all active rumble effects for `gamepad_id`.
+pub fn RumbleQueue.stop(mut q: RumbleQueue, gamepad_id: u64) {
+    let kept: Vec<ActiveRumble> = []
+    for i in 0..q.active.len() {
+        let item = q.active[i]
+        if item.gamepad_id != gamepad_id {
+            kept.push(item)
+        }
+    }
+    q.active = move kept
+}
+
+/// Removes all active rumble effects whose deadline is strictly earlier than `current_time`.
+pub fn RumbleQueue.expire_before(
+    mut q: RumbleQueue,
+    current_time: vogelleiche_platform.time.Duration,
+) {
+    let kept: Vec<ActiveRumble> = []
+    for i in 0..q.active.len() {
+        let item = q.active[i]
+        if item.deadline.as_nanos() >= current_time.as_nanos() {
+            kept.push(item)
+        }
+    }
+    q.active = move kept
+}
+
+/// Returns the number of currently active rumble effects for `gamepad_id`.
+pub fn RumbleQueue.active_count_for(q: RumbleQueue, gamepad_id: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..q.active.len() {
+        if q.active[i].gamepad_id == gamepad_id {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Returns the total number of active rumble effects across all gamepads.
+pub fn RumbleQueue.active_len(q: RumbleQueue) -> u64 {
+    q.active.len()
+}
+
+/// Drains all newly dispatched rumble commands since the last drain.
+pub fn RumbleQueue.drain_dispatched(mut q: RumbleQueue) -> Vec<ActiveRumble> {
+    std.mem.replace(mut q.dispatched, [])
+}

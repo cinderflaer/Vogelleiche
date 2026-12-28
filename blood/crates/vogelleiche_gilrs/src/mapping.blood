@@ -1,0 +1,163 @@
+namespace vogelleiche_gilrs
+
+/// Translates raw backend button/axis codes into `vogelleiche_input` gamepad controls
+/// with configurable overrides, axis deadzone normalization, and Y-axis inversion.
+pub struct GamepadMapping {
+    pub button_overrides: Map<u8, vogelleiche_input.GamepadButton>
+    pub axis_overrides: Map<u8, vogelleiche_input.GamepadAxis>
+    pub axis_deadzone: f32
+    pub invert_left_y: bool
+    pub invert_right_y: bool
+}
+
+/// Creates the standard controller mapping with a `0.05` inner deadzone.
+pub fn GamepadMapping.standard() -> GamepadMapping {
+    GamepadMapping {
+        button_overrides: Map.new()
+        axis_overrides: Map.new()
+        axis_deadzone: 0.05
+        invert_left_y: false
+        invert_right_y: false
+    }
+}
+
+/// Registers a custom mapping for an `Unknown(code)` hardware button.
+pub fn GamepadMapping.override_button(
+    mut m: GamepadMapping,
+    code: u8,
+    button: vogelleiche_input.GamepadButton,
+) {
+    m.button_overrides.insert(code, button)
+}
+
+/// Registers a custom mapping for an `Unknown(code)` hardware axis.
+pub fn GamepadMapping.override_axis(
+    mut m: GamepadMapping,
+    code: u8,
+    axis: vogelleiche_input.GamepadAxis,
+) {
+    m.axis_overrides.insert(code, axis)
+}
+
+/// Translates a `RawButtonCode` into a `vogelleiche_input.GamepadButton`.
+pub fn GamepadMapping.map_button(
+    m: GamepadMapping,
+    code: RawButtonCode,
+) -> vogelleiche_input.GamepadButton {
+    match code {
+        .South => .South
+        .East => .East
+        .North => .North
+        .West => .West
+        .C => .C
+        .Z => .Z
+        .LeftTrigger => .LeftTrigger
+        .LeftTrigger2 => .LeftTrigger2
+        .RightTrigger => .RightTrigger
+        .RightTrigger2 => .RightTrigger2
+        .Select => .Select
+        .Start => .Start
+        .Mode => .Mode
+        .LeftThumb => .LeftThumb
+        .RightThumb => .RightThumb
+        .DPadUp => .DPadUp
+        .DPadDown => .DPadDown
+        .DPadLeft => .DPadLeft
+        .DPadRight => .DPadRight
+        .Unknown(raw) => m.button_overrides.lookup(raw) ?? .Other(raw)
+    }
+}
+
+/// Translates a `RawAxisCode` into a `vogelleiche_input.GamepadAxis`.
+///
+/// `DPadX` and `DPadY` return `.None` because D-pad axes are converted into digital
+/// `DPadLeft`/`DPadRight`/`DPadUp`/`DPadDown` button states.
+pub fn GamepadMapping.map_axis(
+    m: GamepadMapping,
+    code: RawAxisCode,
+) -> Option<vogelleiche_input.GamepadAxis> {
+    match code {
+        .LeftStickX => .Some(.LeftStickX)
+        .LeftStickY => .Some(.LeftStickY)
+        .LeftZ => .Some(.LeftZ)
+        .RightStickX => .Some(.RightStickX)
+        .RightStickY => .Some(.RightStickY)
+        .RightZ => .Some(.RightZ)
+        .DPadX => .None
+        .DPadY => .None
+        .Unknown(raw) => .Some(m.axis_overrides.lookup(raw) ?? .Other(raw))
+    }
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+/// Clamps and normalizes an analog axis value in `[-1.0, 1.0]`, applying the mapping deadzone
+/// and optional Y-axis inversion.
+pub fn GamepadMapping.normalize_axis(
+    m: GamepadMapping,
+    axis: vogelleiche_input.GamepadAxis,
+    raw_value: f32,
+) -> f32 {
+    let clamped = std.num.clamp(raw_value, -1.0, 1.0)
+    let inverted = match axis {
+        .LeftStickY => if m.invert_left_y { -clamped } else { clamped }
+        .RightStickY => if m.invert_right_y { -clamped } else { clamped }
+        _ => clamped
+    }
+    let dz = std.num.clamp(m.axis_deadzone, 0.0, 0.99)
+    let mag = abs_f32(inverted)
+    if mag <= dz {
+        return 0.0
+    }
+    let rescaled = (mag - dz) / (1.0 - dz)
+    if inverted < 0.0 { -rescaled } else { rescaled }
+}
+
+/// Applies a single `RawGamepadEvent` directly to a `vogelleiche_input.Gamepad` instance.
+pub fn GamepadMapping.apply_event(
+    m: GamepadMapping,
+    mut gamepad: vogelleiche_input.Gamepad,
+    ev: RawGamepadEvent,
+) -> bool {
+    match ev {
+        .Connected(info) => {
+            gamepad.name = info.name.clone()
+            gamepad.connected = true
+            true
+        }
+        .Disconnected(_) => {
+            gamepad.connected = false
+            true
+        }
+        .ButtonChanged { id: _, button, value } => {
+            let mapped = m.map_button(button)
+            let clamped = std.num.clamp(value, 0.0, 1.0)
+            gamepad.apply_button_value(mapped, clamped)
+            true
+        }
+        .AxisChanged { id: _, axis, value } => {
+            match axis {
+                .DPadX => {
+                    gamepad.apply_button_value(.DPadRight, if value > 0.5 { 1.0 } else { 0.0 })
+                    gamepad.apply_button_value(.DPadLeft, if value < -0.5 { 1.0 } else { 0.0 })
+                    true
+                }
+                .DPadY => {
+                    gamepad.apply_button_value(.DPadUp, if value > 0.5 { 1.0 } else { 0.0 })
+                    gamepad.apply_button_value(.DPadDown, if value < -0.5 { 1.0 } else { 0.0 })
+                    true
+                }
+                _ => match m.map_axis(axis) {
+                    .Some(mapped_axis) => {
+                        let norm = m.normalize_axis(mapped_axis, value)
+                        gamepad.apply_axis_value(mapped_axis, norm)
+                    }
+                    .None => false
+                }
+            }
+        }
+        .Dropped(_) => false
+    }
+}
