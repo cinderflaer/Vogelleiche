@@ -1,0 +1,718 @@
+namespace vogelleiche_ecs.parallel_executor
+
+/// Declares the component and resource read/write accesses of a system for conflict analysis.
+pub struct SystemAccess {
+    pub read_components: Vec<vogelleiche_ecs.component.ComponentId>
+    pub write_components: Vec<vogelleiche_ecs.component.ComponentId>
+    pub read_resources: Vec<str>
+    pub write_resources: Vec<str>
+    pub exclusive: bool
+}
+
+/// Creates an empty non-exclusive `SystemAccess`.
+pub fn SystemAccess.new() -> SystemAccess {
+    SystemAccess {
+        read_components: []
+        write_components: []
+        read_resources: []
+        write_resources: []
+        exclusive: false
+    }
+}
+
+/// Creates an exclusive `SystemAccess` that conflicts with every other system.
+pub fn SystemAccess.exclusive() -> SystemAccess {
+    SystemAccess {
+        read_components: []
+        write_components: []
+        read_resources: []
+        write_resources: []
+        exclusive: true
+    }
+}
+
+/// Adds a component read access (builder style).
+pub fn SystemAccess.with_read_component(
+    move a: SystemAccess,
+    cid: vogelleiche_ecs.component.ComponentId,
+) -> SystemAccess {
+    let out = a
+    if !out.read_components.contains(cid) {
+        out.read_components.push(cid)
+    }
+    out
+}
+
+/// Adds a component write access (builder style).
+pub fn SystemAccess.with_write_component(
+    move a: SystemAccess,
+    cid: vogelleiche_ecs.component.ComponentId,
+) -> SystemAccess {
+    let out = a
+    if !out.write_components.contains(cid) {
+        out.write_components.push(cid)
+    }
+    out
+}
+
+/// Adds a resource read access by name (builder style).
+pub fn SystemAccess.with_read_resource(move a: SystemAccess, name: str) -> SystemAccess {
+    let out = a
+    if !out.read_resources.contains(name) {
+        out.read_resources.push(name.clone())
+    }
+    out
+}
+
+/// Adds a resource write access by name (builder style).
+pub fn SystemAccess.with_write_resource(move a: SystemAccess, name: str) -> SystemAccess {
+    let out = a
+    if !out.write_resources.contains(name) {
+        out.write_resources.push(name.clone())
+    }
+    out
+}
+
+/// Marks whether this system requires exclusive world access (builder style).
+pub fn SystemAccess.with_exclusive(move a: SystemAccess, exclusive: bool) -> SystemAccess {
+    let out = a
+    out.exclusive = exclusive
+    out
+}
+
+/// Classifies the specific reason two `SystemAccess` sets conflict.
+@derive(Eq)
+pub enum AccessConflictKind {
+    /// At least one system requires exclusive `World` access.
+    Exclusive
+    /// Both systems write to the same `ComponentId`.
+    ComponentWriteWrite(vogelleiche_ecs.component.ComponentId)
+    /// One system writes and the other reads the same `ComponentId`.
+    ComponentReadWrite(vogelleiche_ecs.component.ComponentId)
+    /// Both systems write to the same named resource.
+    ResourceWriteWrite(str)
+    /// One system writes and the other reads the same named resource.
+    ResourceReadWrite(str)
+}
+
+/// Recorded access conflict between two systems in a schedule.
+@derive(Eq)
+pub struct AccessConflict {
+    pub system_a: str
+    pub system_b: str
+    pub kind: AccessConflictKind
+}
+
+/// Returns `true` if `a` and `b` have a write-write overlap, read-write overlap, or if either
+/// system is `exclusive`. Read-read overlaps do NOT conflict.
+pub fn conflicts_with(a: SystemAccess, b: SystemAccess) -> bool {
+    if a.exclusive || b.exclusive {
+        return true
+    }
+    for i in 0..a.write_components.len() {
+        let cid = a.write_components[i]
+        if b.write_components.contains(cid) || b.read_components.contains(cid) {
+            return true
+        }
+    }
+    for i in 0..b.write_components.len() {
+        let cid = b.write_components[i]
+        if a.read_components.contains(cid) {
+            return true
+        }
+    }
+    for i in 0..a.write_resources.len() {
+        let res = a.write_resources[i]
+        if b.write_resources.contains(res) || b.read_resources.contains(res) {
+            return true
+        }
+    }
+    for i in 0..b.write_resources.len() {
+        let res = b.write_resources[i]
+        if a.read_resources.contains(res) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `a` and `b` conflict (convenience method on `AccessConflict`).
+pub fn AccessConflict.conflicts_with(a: SystemAccess, b: SystemAccess) -> bool {
+    conflicts_with(a, b)
+}
+
+/// Inspects `a` and `b` and returns a concrete `AccessConflict` if they conflict, or `.None`.
+pub fn AccessConflict.detect(
+    name_a: str,
+    a: SystemAccess,
+    name_b: str,
+    b: SystemAccess,
+) -> Option<AccessConflict> {
+    if a.exclusive || b.exclusive {
+        return .Some(AccessConflict {
+            system_a: name_a.clone()
+            system_b: name_b.clone()
+            kind: .Exclusive
+        })
+    }
+    for i in 0..a.write_components.len() {
+        let cid = a.write_components[i]
+        if b.write_components.contains(cid) {
+            return .Some(AccessConflict {
+                system_a: name_a.clone()
+                system_b: name_b.clone()
+                kind: .ComponentWriteWrite(cid)
+            })
+        }
+        if b.read_components.contains(cid) {
+            return .Some(AccessConflict {
+                system_a: name_a.clone()
+                system_b: name_b.clone()
+                kind: .ComponentReadWrite(cid)
+            })
+        }
+    }
+    for i in 0..b.write_components.len() {
+        let cid = b.write_components[i]
+        if a.read_components.contains(cid) {
+            return .Some(AccessConflict {
+                system_a: name_a.clone()
+                system_b: name_b.clone()
+                kind: .ComponentReadWrite(cid)
+            })
+        }
+    }
+    for i in 0..a.write_resources.len() {
+        let res = a.write_resources[i]
+        if b.write_resources.contains(res) {
+            return .Some(AccessConflict {
+                system_a: name_a.clone()
+                system_b: name_b.clone()
+                kind: .ResourceWriteWrite(res.clone())
+            })
+        }
+        if b.read_resources.contains(res) {
+            return .Some(AccessConflict {
+                system_a: name_a.clone()
+                system_b: name_b.clone()
+                kind: .ResourceReadWrite(res.clone())
+            })
+        }
+    }
+    for i in 0..b.write_resources.len() {
+        let res = b.write_resources[i]
+        if a.read_resources.contains(res) {
+            return .Some(AccessConflict {
+                system_a: name_a.clone()
+                system_b: name_b.clone()
+                kind: .ResourceReadWrite(res.clone())
+            })
+        }
+    }
+    .None
+}
+
+/// A single scheduled system with declared `SystemAccess`, dependency edges, and run condition.
+pub struct ParallelSystemNode {
+    pub id: vogelleiche_ecs.schedule.SystemId
+    pub name: str
+    pub access: SystemAccess
+    pub sets: Vec<vogelleiche_ecs.schedule.SystemSet>
+    pub before: Vec<str>
+    pub after: Vec<str>
+    pub run_if: Option<fn(vogelleiche_ecs.world.World) -> bool>
+    pub func: fn(mut vogelleiche_ecs.world.World) -> ()
+}
+
+/// Creates a `ParallelSystemNode`.
+pub fn ParallelSystemNode.new(
+    id: vogelleiche_ecs.schedule.SystemId,
+    name: str,
+    move access: SystemAccess,
+    func: fn(mut vogelleiche_ecs.world.World) -> (),
+) -> ParallelSystemNode {
+    ParallelSystemNode {
+        id
+        name: name.clone()
+        access: move access
+        sets: []
+        before: []
+        after: []
+        run_if: .None
+        func
+    }
+}
+
+/// A wave of mutually conflict-free systems whose predecessors have all completed in earlier waves.
+pub struct ExecutionWave {
+    pub wave_index: u64
+    pub system_indices: Vec<u64>
+    pub system_names: Vec<str>
+}
+
+pub fn ExecutionWave.len(w: ExecutionWave) -> u64 {
+    w.system_indices.len()
+}
+
+pub fn ExecutionWave.is_empty(w: ExecutionWave) -> bool {
+    w.system_indices.is_empty()
+}
+
+/// Precomputed conflict-free parallel execution plan partitioned into minimal waves.
+pub struct ParallelExecutionPlan {
+    pub waves: Vec<ExecutionWave>
+    pub total_systems: u64
+    pub max_parallelism: u64
+    pub conflict_edges: u64
+    pub conflicts: Vec<AccessConflict>
+}
+
+pub fn ParallelExecutionPlan.wave_count(p: ParallelExecutionPlan) -> u64 {
+    p.waves.len()
+}
+
+/// Execution telemetry recorded by `ParallelScheduleExecutor.run`.
+@derive(Copy, Eq)
+pub struct ParallelRunStats {
+    pub wave_count: u64
+    pub max_parallelism: u64
+    pub systems_executed: u64
+    pub systems_skipped: u64
+    pub conflict_edges: u64
+    pub worker_threads: u64
+}
+
+priv struct ParallelSetEdge {
+    pub before_set: str
+    pub after_set: str
+}
+
+/// Conflict-free parallel wave scheduler built over `vogelleiche_ecs.schedule` and
+/// `vogelleiche_tasks`.
+pub struct ParallelScheduleExecutor {
+    pub label: vogelleiche_ecs.schedule.ScheduleLabel
+    priv nodes: Vec<ParallelSystemNode>
+    priv set_edges: Vec<ParallelSetEdge>
+    priv plan: Option<ParallelExecutionPlan>
+    priv dirty: bool
+    priv pool: vogelleiche_tasks.TaskPool
+}
+
+/// Creates a `ParallelScheduleExecutor` with the default `vogelleiche_tasks.TaskPool`.
+pub fn ParallelScheduleExecutor.new(
+    move label: vogelleiche_ecs.schedule.ScheduleLabel,
+) -> ParallelScheduleExecutor {
+    ParallelScheduleExecutor.with_pool(move label, vogelleiche_tasks.TaskPool.new())
+}
+
+/// Creates a `ParallelScheduleExecutor` backed by an explicit `vogelleiche_tasks.TaskPool`.
+pub fn ParallelScheduleExecutor.with_pool(
+    move label: vogelleiche_ecs.schedule.ScheduleLabel,
+    move pool: vogelleiche_tasks.TaskPool,
+) -> ParallelScheduleExecutor {
+    ParallelScheduleExecutor {
+        label: move label
+        nodes: []
+        set_edges: []
+        plan: .None
+        dirty: true
+        pool: move pool
+    }
+}
+
+/// Returns the number of registered systems.
+pub fn ParallelScheduleExecutor.system_count(ex: ParallelScheduleExecutor) -> u64 {
+    ex.nodes.len()
+}
+
+/// Returns the configured worker thread count of the underlying `TaskPool`.
+pub fn ParallelScheduleExecutor.thread_count(ex: ParallelScheduleExecutor) -> u64 {
+    ex.pool.thread_num()
+}
+
+/// Adds a system with explicit `SystemAccess`.
+pub fn ParallelScheduleExecutor.add_system(
+    mut ex: ParallelScheduleExecutor,
+    name: str,
+    move access: SystemAccess,
+    func: fn(mut vogelleiche_ecs.world.World) -> (),
+) -> vogelleiche_ecs.schedule.SystemId {
+    let id = vogelleiche_ecs.schedule.SystemId.new(ex.nodes.len().to_u32())
+    ex.nodes.push(ParallelSystemNode.new(id, name, move access, func))
+    ex.dirty = true
+    id
+}
+
+/// Adds an exclusive system that runs alone in its wave.
+pub fn ParallelScheduleExecutor.add_exclusive_system(
+    mut ex: ParallelScheduleExecutor,
+    name: str,
+    func: fn(mut vogelleiche_ecs.world.World) -> (),
+) -> vogelleiche_ecs.schedule.SystemId {
+    ex.add_system(name, SystemAccess.exclusive(), func)
+}
+
+/// Adds a pre-configured `ParallelSystemNode`.
+pub fn ParallelScheduleExecutor.add_system_node(
+    mut ex: ParallelScheduleExecutor,
+    move node: ParallelSystemNode,
+) -> vogelleiche_ecs.schedule.SystemId {
+    let id = vogelleiche_ecs.schedule.SystemId.new(ex.nodes.len().to_u32())
+    let n = ParallelSystemNode {
+        id
+        name: move node.name
+        access: move node.access
+        sets: move node.sets
+        before: move node.before
+        after: move node.after
+        run_if: node.run_if
+        func: node.func
+    }
+    ex.nodes.push(move n)
+    ex.dirty = true
+    id
+}
+
+/// Constrains `system_name` to run before `target_name` (another system or `SystemSet`).
+pub fn ParallelScheduleExecutor.configure_before(
+    mut ex: ParallelScheduleExecutor,
+    system_name: str,
+    target_name: str,
+) {
+    for i in 0..ex.nodes.len() {
+        if ex.nodes[i].name == system_name {
+            ex.nodes[i].before.push(target_name.clone())
+            ex.dirty = true
+            return
+        }
+    }
+}
+
+/// Constrains `system_name` to run after `target_name` (another system or `SystemSet`).
+pub fn ParallelScheduleExecutor.configure_after(
+    mut ex: ParallelScheduleExecutor,
+    system_name: str,
+    target_name: str,
+) {
+    for i in 0..ex.nodes.len() {
+        if ex.nodes[i].name == system_name {
+            ex.nodes[i].after.push(target_name.clone())
+            ex.dirty = true
+            return
+        }
+    }
+}
+
+/// Adds `system_name` to `set`.
+pub fn ParallelScheduleExecutor.add_system_to_set(
+    mut ex: ParallelScheduleExecutor,
+    system_name: str,
+    move set: vogelleiche_ecs.schedule.SystemSet,
+) {
+    for i in 0..ex.nodes.len() {
+        if ex.nodes[i].name == system_name {
+            ex.nodes[i].sets.push(move set)
+            ex.dirty = true
+            return
+        }
+    }
+}
+
+/// Constrains every system in `before_set` to run before every system in `after_set`.
+pub fn ParallelScheduleExecutor.configure_set_before(
+    mut ex: ParallelScheduleExecutor,
+    before_set: vogelleiche_ecs.schedule.SystemSet,
+    after_set: vogelleiche_ecs.schedule.SystemSet,
+) {
+    ex.set_edges.push(ParallelSetEdge {
+        before_set: before_set.as_str()
+        after_set: after_set.as_str()
+    })
+    ex.dirty = true
+}
+
+/// Attaches a `run_if` predicate to `system_name`.
+pub fn ParallelScheduleExecutor.set_run_condition(
+    mut ex: ParallelScheduleExecutor,
+    system_name: str,
+    cond: fn(vogelleiche_ecs.world.World) -> bool,
+) {
+    for i in 0..ex.nodes.len() {
+        if ex.nodes[i].name == system_name {
+            ex.nodes[i].run_if = .Some(cond)
+            return
+        }
+    }
+}
+
+priv fn add_dep_edge(mut adj: Vec<Vec<u64>>, mut in_degree: Vec<u64>, u: u64, v: u64) {
+    if adj[u].contains(v) {
+        return
+    }
+    adj[u].push(v)
+    in_degree[v] += 1
+}
+
+priv fn find_parallel_node_index(nodes: [ParallelSystemNode], name: str) -> Option<u64> {
+    for i in 0..nodes.len() {
+        if nodes[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_parallel_set_members(nodes: [ParallelSystemNode], set_name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..nodes.len() {
+        for j in 0..nodes[i].sets.len() {
+            if nodes[i].sets[j].name == set_name {
+                out.push(i)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Validates the dependency graph (rejecting duplicates, unknown targets, and cycles) and
+/// partitions systems into minimal conflict-free `ExecutionWave`s using Kahn topological
+/// layering combined with greedy conflict partitioning.
+pub fn ParallelScheduleExecutor.build_plan(
+    mut ex: ParallelScheduleExecutor,
+) -> ParallelExecutionPlan fails { vogelleiche_ecs.schedule.ScheduleBuildError } {
+    let n = ex.nodes.len()
+    let seen_names: Set<str> = Set.new()
+    for i in 0..n {
+        let nm = ex.nodes[i].name.clone()
+        if !seen_names.insert(nm.clone()) {
+            fail .DuplicateSystem(move nm)
+        }
+    }
+
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let in_degree: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        adj.push([])
+        in_degree.push(0)
+    }
+
+    // Build explicit `before` / `after` dependency edges.
+    for i in 0..n {
+        let before_count = ex.nodes[i].before.len()
+        for j in 0..before_count {
+            let target = ex.nodes[i].before[j].clone()
+            if find_parallel_node_index(ex.nodes.view_of(), target) is .Some(idx) {
+                add_dep_edge(mut adj, mut in_degree, i, idx)
+            } else {
+                let members = find_parallel_set_members(ex.nodes.view_of(), target)
+                if members.is_empty() {
+                    fail .UnknownTarget(move target)
+                }
+                for k in 0..members.len() {
+                    add_dep_edge(mut adj, mut in_degree, i, members[k])
+                }
+            }
+        }
+        let after_count = ex.nodes[i].after.len()
+        for j in 0..after_count {
+            let target = ex.nodes[i].after[j].clone()
+            if find_parallel_node_index(ex.nodes.view_of(), target) is .Some(idx) {
+                add_dep_edge(mut adj, mut in_degree, idx, i)
+            } else {
+                let members = find_parallel_set_members(ex.nodes.view_of(), target)
+                if members.is_empty() {
+                    fail .UnknownTarget(move target)
+                }
+                for k in 0..members.len() {
+                    add_dep_edge(mut adj, mut in_degree, members[k], i)
+                }
+            }
+        }
+    }
+
+    // Build set-to-set dependency edges.
+    for i in 0..ex.set_edges.len() {
+        let from_nodes = find_parallel_set_members(ex.nodes.view_of(), ex.set_edges[i].before_set)
+        let to_nodes = find_parallel_set_members(ex.nodes.view_of(), ex.set_edges[i].after_set)
+        for a in 0..from_nodes.len() {
+            for b in 0..to_nodes.len() {
+                add_dep_edge(mut adj, mut in_degree, from_nodes[a], to_nodes[b])
+            }
+        }
+    }
+
+    // Compute pairwise access conflicts for telemetry and diagnostics.
+    let conflicts: Vec<AccessConflict> = []
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if AccessConflict.detect(
+                ex.nodes[i].name,
+                ex.nodes[i].access,
+                ex.nodes[j].name,
+                ex.nodes[j].access,
+            ) is .Some(c) {
+                conflicts.push(move c)
+            }
+        }
+    }
+
+    // Kahn topological layering + greedy conflict-free wave partitioning.
+    let done: Vec<bool> = Vec.filled(n, false)
+    let remaining = n
+    let waves: Vec<ExecutionWave> = []
+    let max_parallelism: u64 = 0
+
+    while remaining > 0 {
+        let ready: Vec<u64> = []
+        for i in 0..n {
+            if !done[i] && in_degree[i] == 0 {
+                ready.push(i)
+            }
+        }
+        if ready.is_empty() {
+            let cycle_names: Vec<str> = []
+            for i in 0..n {
+                if !done[i] {
+                    cycle_names.push(ex.nodes[i].name.clone())
+                }
+            }
+            fail .CycleDetected(move cycle_names)
+        }
+
+        let wave_indices: Vec<u64> = []
+        let wave_names: Vec<str> = []
+        for r in 0..ready.len() {
+            let candidate = ready[r]
+            let has_conflict = for w in 0..wave_indices.len() {
+                let existing = wave_indices[w]
+                if conflicts_with(ex.nodes[candidate].access, ex.nodes[existing].access) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !has_conflict {
+                wave_indices.push(candidate)
+                wave_names.push(ex.nodes[candidate].name.clone())
+            }
+        }
+
+        if wave_indices.len() > max_parallelism {
+            max_parallelism = wave_indices.len()
+        }
+
+        for w in 0..wave_indices.len() {
+            let u = wave_indices[w]
+            done[u] = true
+            remaining -= 1
+            for k in 0..adj[u].len() {
+                let v = adj[u][k]
+                in_degree[v] -= 1
+            }
+        }
+
+        let wave_idx = waves.len()
+        waves.push(ExecutionWave {
+            wave_index: wave_idx
+            system_indices: move wave_indices
+            system_names: move wave_names
+        })
+    }
+
+    let plan = ParallelExecutionPlan {
+        waves: move waves
+        total_systems: n
+        max_parallelism
+        conflict_edges: conflicts.len()
+        conflicts: move conflicts
+    }
+    let out = plan.clone()
+    ex.plan = .Some(move plan)
+    ex.dirty = false
+    out
+}
+
+priv fn empty_u64_vec() -> Vec<u64> {
+    []
+}
+
+/// Builds the execution plan if dirty, executes all waves deterministically with
+/// `vogelleiche_tasks.TaskPool` and `vogelleiche_tasks.task_scope` instrumentation,
+/// advances `world`'s change tick, and returns `ParallelRunStats`.
+pub fn ParallelScheduleExecutor.run(
+    mut ex: ParallelScheduleExecutor,
+    mut world: vogelleiche_ecs.world.World,
+) -> ParallelRunStats fails { vogelleiche_ecs.schedule.ScheduleBuildError } {
+    if ex.dirty || ex.plan.is_none() {
+        let _ = ex.build_plan()?
+    }
+    let plan = match ex.plan {
+        .Some(p) => p.clone()
+        .None => ex.build_plan()?
+    }
+
+    let systems_executed: u64 = 0
+    let systems_skipped: u64 = 0
+    let worker_threads = ex.pool.thread_num()
+
+    for w_idx in 0..plan.waves.len() {
+        let wave = plan.waves[w_idx]
+
+        let wave_conds: Vec<Option<fn(vogelleiche_ecs.world.World) -> bool>> = Vec.with_capacity(wave.system_indices.len())
+        for i in 0..wave.system_indices.len() {
+            wave_conds.push(ex.nodes[wave.system_indices[i]].run_if)
+        }
+
+        // Evaluate `run_if` predicates across the wave via `TaskPool.scope`.
+        let eligibility = ex.pool.scope<bool> { mut scope =>
+            for i in 0..wave_conds.len() {
+                let cond_opt = wave_conds[i]
+                scope.spawn() {
+                    let ok = match cond_opt {
+                        .Some(cond) => cond(world)
+                        .None => true
+                    }
+                    ok
+                }
+            }
+        }
+
+        // Batch eligible system indices through `vogelleiche_tasks.task_scope` for deterministic dispatch.
+        let eligible_indices: Vec<u64> = []
+        for i in 0..wave.system_indices.len() {
+            if eligibility[i] {
+                eligible_indices.push(wave.system_indices[i])
+            } else {
+                systems_skipped += 1
+            }
+        }
+
+        let ordered_batch = vogelleiche_tasks.task_scope<u64, Vec<u64>>(
+            move eligible_indices,
+            worker_threads,
+            empty_u64_vec,
+            { move idx, mut scope =>
+                scope.local.push(idx)
+            },
+        )
+
+        for i in 0..ordered_batch.len() {
+            let sys_idx = ordered_batch[i]
+            let f = ex.nodes[sys_idx].func
+            f(mut world)
+            systems_executed += 1
+        }
+    }
+
+    let _ = world.increment_change_tick()
+
+    ParallelRunStats {
+        wave_count: plan.waves.len()
+        max_parallelism: plan.max_parallelism
+        systems_executed
+        systems_skipped
+        conflict_edges: plan.conflict_edges
+        worker_threads
+    }
+}

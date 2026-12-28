@@ -1,0 +1,264 @@
+namespace vogelleiche_ecs.parallel_executor
+
+priv fn read_u32_res(w: vogelleiche_ecs.world.World, name: str) -> u32 {
+    let tid = vogelleiche_platform.collections.TypeId.of_name(name)
+    let cid = match w.components.resource_id(tid) {
+        .Some(id) => id
+        .None => return 0
+    }
+    match w.get_resource(cid) {
+        .Some(bytes) => std.bytes.load_u32_le(bytes.view_of(), 0)
+        .None => 0
+    }
+}
+
+priv fn write_u32_res(mut w: vogelleiche_ecs.world.World, name: str, val: u32) {
+    let tid = vogelleiche_platform.collections.TypeId.of_name(name)
+    let cid = match w.components.resource_id(tid) {
+        .Some(id) => id
+        .None => return
+    }
+    let buf = std.bytes.Bytes.with_capacity(4)
+    buf.push_u32_le(val)
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    let res = try w.insert_resource(cid, raw.view_of())
+    assert(res.is_ok())
+}
+
+priv fn sys_init_a(mut w: vogelleiche_ecs.world.World) {
+    write_u32_res(mut w, "ResA", 10)
+}
+
+priv fn sys_init_b(mut w: vogelleiche_ecs.world.World) {
+    write_u32_res(mut w, "ResB", 20)
+}
+
+priv fn sys_init_c(mut w: vogelleiche_ecs.world.World) {
+    write_u32_res(mut w, "ResC", 30)
+}
+
+priv fn sys_double_a(mut w: vogelleiche_ecs.world.World) {
+    let a = read_u32_res(w, "ResA")
+    write_u32_res(mut w, "ResA", a * 2)
+}
+
+priv fn sys_combine_to_c(mut w: vogelleiche_ecs.world.World) {
+    let a = read_u32_res(w, "ResA")
+    let b = read_u32_res(w, "ResB")
+    let c = read_u32_res(w, "ResC")
+    write_u32_res(mut w, "ResC", a + b + c)
+}
+
+priv fn sys_skipped_reset(mut w: vogelleiche_ecs.world.World) {
+    write_u32_res(mut w, "ResC", 9999)
+}
+
+priv fn cond_false(w: vogelleiche_ecs.world.World) -> bool {
+    let _ = w
+    false
+}
+
+priv fn sys_noop_par(mut w: vogelleiche_ecs.world.World) {
+    let _ = w
+}
+
+test "access conflict detection covers read-read read-write write-write and exclusive" {
+    let c0 = vogelleiche_ecs.component.ComponentId.new(0)
+    let c1 = vogelleiche_ecs.component.ComponentId.new(1)
+
+    let r0 = SystemAccess.new().with_read_component(c0).with_read_resource("Time")
+    let r0_b = SystemAccess.new().with_read_component(c0).with_read_resource("Time")
+    let w0 = SystemAccess.new().with_write_component(c0)
+    let w1 = SystemAccess.new().with_write_component(c1)
+    let w_time = SystemAccess.new().with_write_resource("Time")
+    let excl = SystemAccess.exclusive()
+
+    // Read-read does NOT conflict; disjoint writes do NOT conflict.
+    assert(!conflicts_with(r0, r0_b))
+    assert(!conflicts_with(w0, w1))
+    assert(AccessConflict.detect("r0", r0, "r0_b", r0_b).is_none())
+
+    // Read-write and write-write conflict on components and resources.
+    assert(conflicts_with(r0, w0))
+    assert(conflicts_with(w0, r0))
+    assert(conflicts_with(w0, w0))
+    assert(conflicts_with(r0, w_time))
+    assert(conflicts_with(w_time, w_time))
+
+    // Exclusive conflicts with everything (even empty access).
+    assert(conflicts_with(excl, SystemAccess.new()))
+    assert(conflicts_with(SystemAccess.new(), excl))
+
+    let detected = AccessConflict.detect("r0", r0, "w_time", w_time)
+    assert(detected is .Some(_))
+}
+
+test "parallel executor batches conflict-free systems and splits conflicting systems into waves" {
+    let c_pos = vogelleiche_ecs.component.ComponentId.new(0)
+    let c_vel = vogelleiche_ecs.component.ComponentId.new(1)
+    let c_hp = vogelleiche_ecs.component.ComponentId.new(2)
+
+    let pool = vogelleiche_tasks.TaskPoolBuilder.new().num_threads(4).build()
+    let ex = ParallelScheduleExecutor.with_pool(
+        vogelleiche_ecs.schedule.ScheduleLabel.new("ParallelWaves"),
+        move pool,
+    )
+    assert(ex.thread_count() == 4)
+
+    // Three mutually conflict-free systems: all read/write disjoint components (and share read on c_vel).
+    let _ = ex.add_system(
+        "move_pos",
+        SystemAccess.new().with_write_component(c_pos).with_read_component(c_vel),
+        sys_noop_par,
+    )
+    let _ = ex.add_system(
+        "regen_hp",
+        SystemAccess.new().with_write_component(c_hp).with_read_component(c_vel),
+        sys_noop_par,
+    )
+    let _ = ex.add_system(
+        "read_vel",
+        SystemAccess.new().with_read_component(c_vel),
+        sys_noop_par,
+    )
+    // Conflicting system: writes c_pos (conflicts with move_pos) and writes c_vel (conflicts with all 3).
+    let _ = ex.add_system(
+        "mutate_vel",
+        SystemAccess.new().with_write_component(c_vel),
+        sys_noop_par,
+    )
+
+    let plan = try { ex.build_plan()? } catch { _ => return assert(false) }
+    assert(plan.total_systems == 4)
+    assert(plan.wave_count() == 2)
+    assert(plan.max_parallelism == 3)
+    assert(plan.conflict_edges == 3)
+    assert(plan.waves[0].len() == 3)
+    assert(plan.waves[1].len() == 1)
+    assert(plan.waves[1].system_names[0] == "mutate_vel")
+}
+
+test "parallel executor respects dependency edges and matches sequential Schedule results identically" {
+    // 1. Setup two identical Worlds with ResA, ResB, ResC.
+    let w_seq = vogelleiche_ecs.world.World.new()
+    let _ = w_seq.register_resource(vogelleiche_ecs.component.ComponentDescriptor.new_resource("ResA", 4, 4))
+    let _ = w_seq.register_resource(vogelleiche_ecs.component.ComponentDescriptor.new_resource("ResB", 4, 4))
+    let _ = w_seq.register_resource(vogelleiche_ecs.component.ComponentDescriptor.new_resource("ResC", 4, 4))
+
+    let w_par = vogelleiche_ecs.world.World.new()
+    let _ = w_par.register_resource(vogelleiche_ecs.component.ComponentDescriptor.new_resource("ResA", 4, 4))
+    let _ = w_par.register_resource(vogelleiche_ecs.component.ComponentDescriptor.new_resource("ResB", 4, 4))
+    let _ = w_par.register_resource(vogelleiche_ecs.component.ComponentDescriptor.new_resource("ResC", 4, 4))
+
+    // 2. Build sequential Schedule.
+    let seq = vogelleiche_ecs.schedule.Schedule.new(vogelleiche_ecs.schedule.ScheduleLabel.new("Update"))
+    let _ = seq.add_system("combine", sys_combine_to_c)
+    let _ = seq.add_system("double_a", sys_double_a)
+    let _ = seq.add_system("init_a", sys_init_a)
+    let _ = seq.add_system("init_b", sys_init_b)
+    let _ = seq.add_system("init_c", sys_init_c)
+    let _ = seq.add_system("skipped", sys_skipped_reset)
+
+    seq.configure_before("init_a", "double_a")
+    seq.configure_after("combine", "double_a")
+    seq.configure_after("combine", "init_b")
+    seq.configure_after("combine", "init_c")
+    seq.set_run_condition("skipped", cond_false)
+
+    // 3. Build equivalent ParallelScheduleExecutor.
+    let pool = vogelleiche_tasks.TaskPoolBuilder.new().num_threads(4).build()
+    let par = ParallelScheduleExecutor.with_pool(
+        vogelleiche_ecs.schedule.ScheduleLabel.new("Update"),
+        move pool,
+    )
+    let _ = par.add_system(
+        "combine",
+        SystemAccess.new()
+            .with_read_resource("ResA")
+            .with_read_resource("ResB")
+            .with_write_resource("ResC"),
+        sys_combine_to_c,
+    )
+    let _ = par.add_system(
+        "double_a",
+        SystemAccess.new().with_write_resource("ResA"),
+        sys_double_a,
+    )
+    let _ = par.add_system(
+        "init_a",
+        SystemAccess.new().with_write_resource("ResA"),
+        sys_init_a,
+    )
+    let _ = par.add_system(
+        "init_b",
+        SystemAccess.new().with_write_resource("ResB"),
+        sys_init_b,
+    )
+    let _ = par.add_system(
+        "init_c",
+        SystemAccess.new().with_write_resource("ResC"),
+        sys_init_c,
+    )
+    let _ = par.add_exclusive_system("skipped", sys_skipped_reset)
+
+    par.configure_before("init_a", "double_a")
+    par.configure_after("combine", "double_a")
+    par.configure_after("combine", "init_b")
+    par.configure_after("combine", "init_c")
+    par.set_run_condition("skipped", cond_false)
+
+    // 4. Run both and assert identical state + valid parallel stats.
+    try { seq.run(mut w_seq)? } catch { _ => return assert(false) }
+    let stats = try { par.run(mut w_par)? } catch { _ => return assert(false) }
+
+    // ResA = 10 * 2 = 20, ResB = 20, ResC = 20 + 20 + 30 = 70.
+    assert(read_u32_res(w_seq, "ResA") == 20)
+    assert(read_u32_res(w_seq, "ResB") == 20)
+    assert(read_u32_res(w_seq, "ResC") == 70)
+
+    assert(read_u32_res(w_par, "ResA") == read_u32_res(w_seq, "ResA"))
+    assert(read_u32_res(w_par, "ResB") == read_u32_res(w_seq, "ResB"))
+    assert(read_u32_res(w_par, "ResC") == read_u32_res(w_seq, "ResC"))
+    assert(w_par.change_tick() == w_seq.change_tick())
+
+    assert(stats.systems_executed == 5)
+    assert(stats.systems_skipped == 1)
+    assert(stats.max_parallelism >= 3)
+    assert(stats.wave_count >= 3)
+    assert(stats.worker_threads == 4)
+}
+
+test "parallel executor rejects cycles and duplicate names" {
+    let cyclic = ParallelScheduleExecutor.new(vogelleiche_ecs.schedule.ScheduleLabel.new("Cyclic"))
+    let _ = cyclic.add_system("a", SystemAccess.new(), sys_noop_par)
+    let _ = cyclic.add_system("b", SystemAccess.new(), sys_noop_par)
+    cyclic.configure_before("a", "b")
+    cyclic.configure_before("b", "a")
+
+    let got_cycle = false
+    try {
+        let _ = cyclic.build_plan()?
+    } catch {
+        vogelleiche_ecs.schedule.ScheduleBuildError.CycleDetected(names) => {
+            assert(names.len() == 2)
+            got_cycle = true
+        }
+        _ => assert(false)
+    }
+    assert(got_cycle)
+
+    let dup = ParallelScheduleExecutor.new(vogelleiche_ecs.schedule.ScheduleLabel.new("Dup"))
+    let _ = dup.add_system("same", SystemAccess.new(), sys_noop_par)
+    let _ = dup.add_system("same", SystemAccess.new(), sys_noop_par)
+    let got_dup = false
+    try {
+        let _ = dup.build_plan()?
+    } catch {
+        vogelleiche_ecs.schedule.ScheduleBuildError.DuplicateSystem(nm) => {
+            assert(nm == "same")
+            got_dup = true
+        }
+        _ => assert(false)
+    }
+    assert(got_dup)
+}

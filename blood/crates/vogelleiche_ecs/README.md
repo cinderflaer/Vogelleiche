@@ -2,16 +2,16 @@
 
 <p>
   <img src="https://img.shields.io/badge/Pure%20Blood-v0.0.25-e51e3b?style=flat-square" alt="Pure Blood v0.0.25">
-  <img src="https://img.shields.io/badge/LOC-5,025-b8142c?style=flat-square" alt="5,025 lines">
-  <img src="https://img.shields.io/badge/Tests-25%2F25-2f855a?style=flat-square" alt="25/25 tests">
+  <img src="https://img.shields.io/badge/LOC-7,343-b8142c?style=flat-square" alt="7,343 lines">
+  <img src="https://img.shields.io/badge/Tests-35%2F35-2f855a?style=flat-square" alt="35/35 tests">
   <img src="https://img.shields.io/badge/caps-%5B%5D%20%C2%B7%200%20Unsafe-2f855a?style=flat-square" alt="caps empty zero unsafe">
 </p>
 
-Zero-unsafe Entity Component System kernel: generational entities, change ticks, byte-backed columnar storage, archetypes, world, queries, events, schedules, and hierarchy.
+Zero-unsafe Entity Component System kernel: generational entities, change ticks, byte-backed columnar storage, archetypes, world, queries, events, schedules, hierarchy, reactive observers, component lifecycle hooks, and conflict-free parallel wave execution.
 
 - **Workspace:** [`/blood/workspace.blood`](../../workspace.blood) · **Index:** [`/blood/README.md`](../../README.md)
 - **Manifest:** [`package.blood`](package.blood) (`version: "0.20.0"`, `caps: []`)
-- **Stats:** `19` `.blood` files · `5,025` lines · `25/25` passing tests · `0` `std.Unsafe`
+- **Stats:** `25` `.blood` files · `7,343` lines · `35/35` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_ptr`](../vogelleiche_ptr/README.md), [`vogelleiche_platform`](../vogelleiche_platform/README.md), [`vogelleiche_utils`](../vogelleiche_utils/README.md), [`vogelleiche_tasks`](../vogelleiche_tasks/README.md)
 
 ## Modules
@@ -27,7 +27,10 @@ Zero-unsafe Entity Component System kernel: generational entities, change ticks,
 | `src/event.blood` | Double-buffered `Events<E>` and `EventCursor<E>` |
 | `src/schedule.blood` | `Schedule`, `SystemSet`, `SystemNode`, Kahn topological sort with cycle detection, `run_if` conditions |
 | `src/hierarchy.blood` | `ChildOf`/`Children` tree helpers (`ancestors`, `descendants_bfs`/`dfs`, `despawn_recursive`) |
-| `src/*_tests.blood` | 25 dedicated unit tests across all 9 ECS subsystems |
+| `src/observer.blood` | Reactive observers (`ObserverId`, `ObserverTriggerKind`, `ObserverTarget`, `TriggerEvent`, `TriggerContext` with `stop_propagation`, `ObserverRegistry`, `trigger_with_hierarchy` bubbling, deferred `TriggerQueue`) |
+| `src/hooks.blood` | Component lifecycle hooks (`LifecyclePhase`, `HookContext`, `ComponentHooks`, `ComponentHookRegistry`, `insert_with_hooks`, `remove_with_hooks`, `despawn_with_hooks`) |
+| `src/parallel_executor.blood` | Conflict-free parallel wave scheduler (`SystemAccess`, `AccessConflict`, `conflicts_with`, `ParallelSystemNode`, `ExecutionWave`, `ParallelExecutionPlan`, `ParallelScheduleExecutor`, `ParallelRunStats` over `vogelleiche_tasks`) |
+| `src/*_tests.blood` | 35 dedicated unit tests across all 12 ECS subsystems |
 
 ## Verify
 
