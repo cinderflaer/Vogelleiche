@@ -1,0 +1,403 @@
+namespace vogelleiche_inspector
+
+/// Metadata and optional reflected field tree for a single `World` resource.
+@derive(Eq)
+pub struct ResourceInspectorEntry {
+    pub component_id: vogelleiche_ecs.component.ComponentId
+    pub name: str
+    pub byte_len: u64
+    pub added_tick: u32
+    pub changed_tick: u32
+    pub reflected: Option<ComponentFieldView>
+}
+
+/// Flattened UI row generated for rendering the inspector panel with `vogelleiche_ui`.
+@derive(Eq)
+pub struct InspectorUiRow {
+    pub id: str
+    pub label: str
+    pub value_text: str
+    pub depth: u64
+    pub is_header: bool
+    pub is_selected: bool
+    pub node: vogelleiche_ui.Node
+    pub background: vogelleiche_ui.BackgroundColor
+}
+
+/// Kind of structural or value change detected between two `WorldInspectorSnapshot`s.
+@derive(Copy, Eq, Hash)
+pub enum SnapshotDiffKind {
+    EntityAdded
+    EntityRemoved
+    EntityComponentsChanged
+    ResourceAdded
+    ResourceRemoved
+    ResourceChanged
+}
+
+/// Single change entry produced by `WorldInspectorSnapshot.diff`.
+@derive(Eq)
+pub struct SnapshotDiffEntry {
+    pub kind: SnapshotDiffKind
+    pub target: str
+    pub detail: str
+}
+
+/// Collection of differences between two consecutive `WorldInspectorSnapshot`s.
+@derive(Eq)
+pub struct SnapshotDiff {
+    pub entries: Vec<SnapshotDiffEntry>
+}
+
+/// Returns `true` when there are no recorded differences.
+pub fn SnapshotDiff.is_empty(diff: SnapshotDiff) -> bool {
+    diff.entries.is_empty()
+}
+
+/// Returns the number of difference entries.
+pub fn SnapshotDiff.len(diff: SnapshotDiff) -> u64 {
+    diff.entries.len()
+}
+
+/// Complete inspectable snapshot of a `World` (entity hierarchy, resources, and UI rows).
+@derive(Eq)
+pub struct WorldInspectorSnapshot {
+    pub world_id: u64
+    pub change_tick: u32
+    pub entity_count: u64
+    pub component_type_count: u64
+    pub hierarchy: Vec<HierarchyTreeNode>
+    pub flat_entities: Vec<EntityInspectorEntry>
+    pub resources: Vec<ResourceInspectorEntry>
+    pub ui_rows: Vec<InspectorUiRow>
+}
+
+priv fn extract_resources(
+    world: vogelleiche_ecs.world.World,
+    reflected_resources: Map<str, vogelleiche_reflect2.Reflect2Value>,
+    max_depth: u64,
+) -> Vec<ResourceInspectorEntry> {
+    let out: Vec<ResourceInspectorEntry> = []
+    let total = world.components.len()
+    for i in 0..total {
+        let cid = vogelleiche_ecs.component.ComponentId.new(i.to_u32())
+        if !world.contains_resource(cid) {
+            continue
+        }
+        let name = match world.components.get_info(cid) {
+            .Some(info) => info.name()
+            .None => "Resource#$i"
+        }
+        let byte_len: u64 = match world.get_resource(cid) {
+            .Some(bytes) => bytes.len()
+            .None => 0
+        }
+        let (added_tick, changed_tick): (u32, u32) = match world.get_resource_ticks(cid) {
+            .Some(t) => (t.added.get(), t.changed.get())
+            .None => (0, 0)
+        }
+        let reflected: Option<ComponentFieldView> = match reflected_resources.get_view(name) {
+            .Some(r2) => .Some(InspectorValueEditor.inspect_reflect2_value(
+                name,
+                "",
+                r2,
+                max_depth,
+            ))
+            .None => .None
+        }
+        out.push(ResourceInspectorEntry {
+            component_id: cid
+            name: move name
+            byte_len
+            added_tick
+            changed_tick
+            reflected: move reflected
+        })
+    }
+    out
+}
+
+priv fn make_ui_row(
+    id: str,
+    label: str,
+    value_text: str,
+    depth: u64,
+    is_header: bool,
+    is_selected: bool,
+    config: InspectorConfig,
+) -> InspectorUiRow {
+    let indent_px = (depth * 14).to_f32()
+    let base_node = vogelleiche_ui.Node.default()
+    let styled_node = vogelleiche_ui.Node {
+        width: .Px(config.panel_width_px)
+        height: .Px(24.0)
+        padding: vogelleiche_ui.UiRect.new(
+            .Px(8.0 + indent_px),
+            .Px(8.0),
+            .Px(2.0),
+            .Px(2.0),
+        )
+        ..base_node
+    }
+    let bg_color = if is_selected {
+        config.accent_color
+    } else {
+        config.background_color
+    }
+    InspectorUiRow {
+        id: id.clone()
+        label: label.clone()
+        value_text: value_text.clone()
+        depth
+        is_header
+        is_selected
+        node: move styled_node
+        background: vogelleiche_ui.BackgroundColor.new(bg_color)
+    }
+}
+
+priv fn append_field_rows(
+    view: ComponentFieldView,
+    prefix_id: str,
+    base_depth: u64,
+    state: InspectorState,
+    mut rows: Vec<InspectorUiRow>,
+) {
+    let row_id = if view.path.is_empty() {
+        prefix_id.clone()
+    } else {
+        "$prefix_id.${view.path}"
+    }
+    rows.push(make_ui_row(
+        row_id,
+        view.label,
+        view.display_value,
+        base_depth + view.depth,
+        !view.children.is_empty(),
+        false,
+        state.config,
+    ))
+    for i in 0..view.children.len() {
+        append_field_rows(view.children[i], prefix_id, base_depth, state, mut rows)
+    }
+}
+
+/// Builds a flat list of `InspectorUiRow` widgets from the entity hierarchy and resources.
+pub fn build_inspector_ui_rows(
+    hierarchy: Vec<HierarchyTreeNode>,
+    resources: Vec<ResourceInspectorEntry>,
+    state: InspectorState,
+) -> Vec<InspectorUiRow> {
+    let rows: Vec<InspectorUiRow> = []
+    rows.push(make_ui_row(
+        "header:entities",
+        "Entities",
+        "",
+        0,
+        true,
+        false,
+        state.config,
+    ))
+    let visible = flatten_visible_tree(hierarchy)
+    for i in 0..visible.len() {
+        let e = visible[i]
+        let bits = e.entity.to_bits()
+        let comp_count = e.component_names.len()
+        let val = "$comp_count components"
+        rows.push(make_ui_row(
+            "entity:$bits",
+            e.name,
+            val,
+            e.depth + 1,
+            !e.children.is_empty(),
+            e.is_selected,
+            state.config,
+        ))
+    }
+
+    rows.push(make_ui_row(
+        "header:resources",
+        "Resources",
+        "",
+        0,
+        true,
+        false,
+        state.config,
+    ))
+    for i in 0..resources.len() {
+        let r = resources[i]
+        let is_sel = state.selected_resource == .Some(r.name.clone())
+        let bytes_label = "${r.byte_len} B"
+        rows.push(make_ui_row(
+            "resource:${r.name}",
+            r.name,
+            bytes_label,
+            1,
+            r.reflected.is_some(),
+            is_sel,
+            state.config,
+        ))
+        if r.reflected is .Some(view) {
+            append_field_rows(view, "resource:${r.name}", 2, state, mut rows)
+        }
+    }
+    rows
+}
+
+/// Captures a complete `WorldInspectorSnapshot` from `world` and optional reflected resources.
+pub fn WorldInspectorSnapshot.capture(
+    world: vogelleiche_ecs.world.World,
+    hierarchy_comps: Option<vogelleiche_ecs.hierarchy.HierarchyComponents>,
+    name_component_id: Option<vogelleiche_ecs.component.ComponentId>,
+    reflected_resources: Map<str, vogelleiche_reflect2.Reflect2Value>,
+    state: InspectorState,
+) -> WorldInspectorSnapshot {
+    let flat_entities = extract_entity_entries(world, hierarchy_comps, name_component_id, state)
+    let hierarchy = build_hierarchy_tree(world, hierarchy_comps, name_component_id, state)
+    let resources = extract_resources(world, reflected_resources, state.config.max_tree_depth)
+    let ui_rows = build_inspector_ui_rows(hierarchy, resources, state)
+    WorldInspectorSnapshot {
+        world_id: world.id.id
+        change_tick: world.change_tick().get()
+        entity_count: world.entity_count()
+        component_type_count: world.components.len()
+        hierarchy: move hierarchy
+        flat_entities: move flat_entities
+        resources: move resources
+        ui_rows: move ui_rows
+    }
+}
+
+priv fn find_entity_entry(
+    entries: Vec<EntityInspectorEntry>,
+    bits: u64,
+) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].entity.to_bits() == bits {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_resource_entry(
+    entries: Vec<ResourceInspectorEntry>,
+    name: str,
+) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Computes structural and value differences between `before` and `after` snapshots.
+pub fn WorldInspectorSnapshot.diff(
+    before: WorldInspectorSnapshot,
+    after: WorldInspectorSnapshot,
+) -> SnapshotDiff {
+    let entries: Vec<SnapshotDiffEntry> = []
+
+    // Detect added or component-changed entities.
+    for i in 0..after.flat_entities.len() {
+        let ae = after.flat_entities[i]
+        let bits = ae.entity.to_bits()
+        match find_entity_entry(before.flat_entities, bits) {
+            .None => {
+                entries.push(SnapshotDiffEntry {
+                    kind: .EntityAdded
+                    target: ae.name.clone()
+                    detail: "spawned"
+                })
+            }
+            .Some(b_idx) => {
+                let be = before.flat_entities[b_idx]
+                if be.component_names != ae.component_names {
+                    let prev_n = be.component_names.len()
+                    let next_n = ae.component_names.len()
+                    entries.push(SnapshotDiffEntry {
+                        kind: .EntityComponentsChanged
+                        target: ae.name.clone()
+                        detail: "components $prev_n -> $next_n"
+                    })
+                }
+            }
+        }
+    }
+
+    // Detect removed entities.
+    for i in 0..before.flat_entities.len() {
+        let be = before.flat_entities[i]
+        let bits = be.entity.to_bits()
+        if find_entity_entry(after.flat_entities, bits).is_none() {
+            entries.push(SnapshotDiffEntry {
+                kind: .EntityRemoved
+                target: be.name.clone()
+                detail: "despawned"
+            })
+        }
+    }
+
+    // Detect added or changed resources.
+    for i in 0..after.resources.len() {
+        let ar = after.resources[i]
+        match find_resource_entry(before.resources, ar.name) {
+            .None => {
+                entries.push(SnapshotDiffEntry {
+                    kind: .ResourceAdded
+                    target: ar.name.clone()
+                    detail: "inserted"
+                })
+            }
+            .Some(b_idx) => {
+                let br = before.resources[b_idx]
+                if br.changed_tick != ar.changed_tick
+                    || br.byte_len != ar.byte_len
+                    || br.reflected != ar.reflected
+                {
+                    entries.push(SnapshotDiffEntry {
+                        kind: .ResourceChanged
+                        target: ar.name.clone()
+                        detail: "tick ${br.changed_tick} -> ${ar.changed_tick}"
+                    })
+                }
+            }
+        }
+    }
+
+    // Detect removed resources.
+    for i in 0..before.resources.len() {
+        let br = before.resources[i]
+        if find_resource_entry(after.resources, br.name).is_none() {
+            entries.push(SnapshotDiffEntry {
+                kind: .ResourceRemoved
+                target: br.name.clone()
+                detail: "removed"
+            })
+        }
+    }
+
+    SnapshotDiff { entries: move entries }
+}
+
+/// Applies a field edit to a reflected resource entry stored in `reflected_resources`,
+/// updating the map in-place and returning the updated `Reflect2Value`.
+pub fn apply_resource_edit(
+    mut reflected_resources: Map<str, vogelleiche_reflect2.Reflect2Value>,
+    resource_name: str,
+    field_path: str,
+    action: FieldEditAction,
+) -> vogelleiche_reflect2.Reflect2Value fails { InspectorEditError } {
+    let .Some(existing) = reflected_resources.get_view(resource_name) else {
+        fail .PathNotFound { path: resource_name.clone() }
+    }
+    let updated = InspectorValueEditor.apply_edit_to_reflect2(existing, field_path, action)?
+    let ret = vogelleiche_reflect2.Reflect2Value.new(
+        updated.type_id,
+        updated.type_path,
+        updated.value.clone(),
+    )
+    reflected_resources.insert(resource_name.clone(), move updated)
+    ret
+}

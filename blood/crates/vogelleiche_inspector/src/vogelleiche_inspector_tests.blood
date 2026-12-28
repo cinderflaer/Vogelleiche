@@ -1,0 +1,239 @@
+namespace vogelleiche_inspector
+
+priv fn str_to_fixed_bytes(s: str, width: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(width, 32)
+    let limit = if s.len() < width { s.len() } else { width }
+    for i in 0..limit {
+        out[i] = s.byte(i)
+    }
+    out
+}
+
+test "inspector config, state, and entity filter matching" {
+    let cfg = InspectorConfig.default()
+        .with_title("Scene Inspector")
+        .with_panel_width(420.0)
+        .with_max_depth(8)
+    assert(cfg.title == "Scene Inspector")
+    assert(cfg.panel_width_px == 420.0)
+    assert(cfg.max_tree_depth == 8)
+
+    let state = InspectorState.new(move cfg)
+    assert(state.is_open)
+    assert(!state.toggle_open())
+    assert(state.toggle_open())
+
+    let e = vogelleiche_ecs.entity.Entity.from_raw(42)
+    state.select_entity(e)
+    assert(state.selected_entity == .Some(e))
+    assert(state.toggle_entity_expanded(e))
+    assert(state.is_entity_expanded(e))
+    assert(!state.toggle_entity_expanded(e))
+
+    let name_filter = EntityFilter.by_name("play")
+    assert(name_filter.matches("PlayerCamera", ["Transform"], 0))
+    assert(!name_filter.matches("EnemyBoss", ["Transform"], 0))
+
+    let comp_filter = EntityFilter.by_component("mesh").with_max_depth(1)
+    assert(comp_filter.matches("Cube", ["Transform", "Mesh3d"], 1))
+    assert(!comp_filter.matches("Cube", ["Transform", "Mesh3d"], 2))
+    assert(!comp_filter.matches("Light", ["Transform", "PointLight"], 0))
+}
+
+test "hierarchy tree extraction, filtering, and expand/collapse visibility" {
+    let world = vogelleiche_ecs.world.World.new()
+    let h = vogelleiche_ecs.hierarchy.register_hierarchy(mut world)
+    let name_cid = world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("Name", .Table, 16, 1),
+    )
+    let mesh_cid = world.register_component(
+        vogelleiche_ecs.component.ComponentDescriptor.new("Mesh3d", .Table, 4, 4),
+    )
+
+    let root = world.spawn_empty()
+    let child = world.spawn_empty()
+    let grandchild = world.spawn_empty()
+
+    assert((try world.insert_component(root, name_cid, str_to_fixed_bytes("SceneRoot", 16).view_of())).is_ok())
+    assert((try world.insert_component(child, name_cid, str_to_fixed_bytes("Hero", 16).view_of())).is_ok())
+    assert((try world.insert_component(
+        grandchild,
+        name_cid,
+        str_to_fixed_bytes("Sword", 16).view_of(),
+    )).is_ok())
+    assert((try world.insert_component(grandchild, mesh_cid, [1, 2, 3, 4])).is_ok())
+    assert((try vogelleiche_ecs.hierarchy.set_parent(mut world, h, child, root)).is_ok())
+    assert((try vogelleiche_ecs.hierarchy.set_parent(mut world, h, grandchild, child)).is_ok())
+
+    let state = InspectorState.default()
+    let tree = build_hierarchy_tree(world, .Some(h), .Some(name_cid), state)
+    assert(tree.len() == 1)
+    assert(count_tree_nodes(tree) == 3)
+    assert(tree[0].entry.name == "SceneRoot")
+    assert(tree[0].visible_descendant_count == 2)
+
+    // Collapsed root hides descendants.
+    let collapsed_rows = flatten_visible_tree(tree)
+    assert(collapsed_rows.len() == 1)
+
+    // Expanding root reveals Hero; expanding Hero reveals Sword.
+    state.set_entity_expanded(root, true)
+    let tree2 = build_hierarchy_tree(world, .Some(h), .Some(name_cid), state)
+    assert(flatten_visible_tree(tree2).len() == 2)
+
+    state.set_entity_expanded(child, true)
+    let tree3 = build_hierarchy_tree(world, .Some(h), .Some(name_cid), state)
+    let full_rows = flatten_visible_tree(tree3)
+    assert(full_rows.len() == 3)
+    assert(full_rows[0].depth == 0)
+    assert(full_rows[1].depth == 1)
+    assert(full_rows[2].depth == 2)
+
+    // Component filter keeps ancestor chain down to matching leaf.
+    state.filter = EntityFilter.by_component("Mesh3d")
+    let filtered_flat = extract_entity_entries(world, .Some(h), .Some(name_cid), state)
+    assert(filtered_flat.len() == 1)
+    assert(filtered_flat[0].name == "Sword")
+    let filtered_tree = build_hierarchy_tree(world, .Some(h), .Some(name_cid), state)
+    assert(count_tree_nodes(filtered_tree) == 3)
+}
+
+test "inspector value editor inspects and mutates ReflectValue and Reflect2Value trees" {
+    let pos = vogelleiche_reflect.DynamicStruct.new().with_type_name("Vec3")
+    pos.insert("x", .F64 { value: 1.5 })
+    pos.insert("y", .F64 { value: -2.0 })
+
+    let tags = vogelleiche_reflect.DynamicList.new()
+    tags.push(.Str { value: "hero" })
+    tags.push(.Str { value: "playable" })
+
+    let stats = vogelleiche_reflect.DynamicMap.new()
+    stats.insert(.Str { value: "hp" }, .I64 { value: 90 })
+
+    let mode = vogelleiche_reflect.DynamicEnum.unit("Idle").with_type_name("AiMode")
+
+    let root_struct = vogelleiche_reflect.DynamicStruct.new().with_type_name("Actor")
+    root_struct.insert("active", .Bool { value: true })
+    root_struct.insert("level", .U64 { value: 3 })
+    root_struct.insert("pos", .Struct { value: move pos })
+    root_struct.insert("tags", .List { value: move tags })
+    root_struct.insert("stats", .Map { value: move stats })
+    root_struct.insert("mode", .Enum { value: move mode })
+
+    let r2 = vogelleiche_reflect2.Reflect2Value.struct_val("game::Actor", move root_struct)
+    let view = InspectorValueEditor.inspect_reflect2_value("Actor", "", r2, 8)
+    assert(view.kind == .Struct)
+    assert(view.type_name == "game::Actor")
+    assert(view.children.len() == 6)
+
+    // Apply edits: bool toggle, numeric step with clamp, nested float step, list string edit,
+    // map int step, and enum variant cycle.
+    let edited = try {
+        let v1 = InspectorValueEditor.apply_edit_to_reflect2(r2, "active", .ToggleBool)?
+        let v2 = InspectorValueEditor.apply_edit_to_reflect2(
+            v1,
+            "level",
+            .StepUint { delta: 10, min: .Some(1), max: .Some(10) },
+        )?
+        let v3 = InspectorValueEditor.apply_edit_to_reflect2(
+            v2,
+            "pos.x",
+            .StepFloat { delta: 2.5, min: .None, max: .Some(3.0) },
+        )?
+        let v4 = InspectorValueEditor.apply_edit_to_reflect2(
+            v3,
+            "tags[1]",
+            .SetStr { value: "leader" },
+        )?
+        let v5 = InspectorValueEditor.apply_edit_to_reflect2(
+            v4,
+            "stats[0]",
+            .StepInt { delta: 25, min: .Some(0), max: .Some(100) },
+        )?
+        InspectorValueEditor.apply_edit_to_reflect2(
+            v5,
+            "mode",
+            .CycleEnumVariant { variants: ["Idle", "Patrol", "Attack"] },
+        )?
+    }
+    let .Ok(final_r2) = edited else {
+        assert(false)
+        return
+    }
+    let st_opt = final_r2.value.as_struct()
+    let .Some(st) = st_opt else {
+        assert(false)
+        return
+    }
+    assert(st.field("active") == .Some(.Bool { value: false }))
+    assert(st.field("level") == .Some(.U64 { value: 10 }))
+
+    let .Some(pos_val) = st.field("pos") else {
+        assert(false)
+        return
+    }
+    let .Some(pos_st) = pos_val.as_struct() else {
+        assert(false)
+        return
+    }
+    assert(pos_st.field("x") == .Some(.F64 { value: 3.0 }))
+
+    let .Some(mode_val) = st.field("mode") else {
+        assert(false)
+        return
+    }
+    let .Some(mode_enum) = mode_val.as_enum() else {
+        assert(false)
+        return
+    }
+    assert(mode_enum.variant_name == "Patrol")
+    assert(mode_enum.variant_index == 1)
+}
+
+test "world inspector snapshot capture, ui rows, diffing, resource edits, and plugin" {
+    let world = vogelleiche_ecs.world.World.new()
+    let h = vogelleiche_ecs.hierarchy.register_hierarchy(mut world)
+    let res_cid = world.register_resource(
+        vogelleiche_ecs.component.ComponentDescriptor.new_resource("Gravity", 4, 4),
+    )
+    let e1 = world.spawn_empty()
+    assert((try world.insert_resource(res_cid, [0, 0, 0, 1])).is_ok())
+
+    let grav_struct = vogelleiche_reflect.DynamicStruct.new().with_type_name("Gravity")
+    grav_struct.insert("y", .F64 { value: -9.8 })
+    let reflected: Map<str, vogelleiche_reflect2.Reflect2Value> = Map.new()
+    reflected.insert(
+        "Gravity",
+        vogelleiche_reflect2.Reflect2Value.struct_val("Gravity", move grav_struct),
+    )
+
+    let state = InspectorState.default()
+    let snap1 = WorldInspectorSnapshot.capture(world, .Some(h), .None, reflected, state)
+    assert(snap1.entity_count == 1)
+    assert(snap1.resources.len() == 1)
+    assert(snap1.resources[0].name == "Gravity")
+    assert(snap1.resources[0].reflected.is_some())
+    assert(!snap1.ui_rows.is_empty())
+
+    // Mutate world + reflected resource and diff snapshots.
+    let _ = world.increment_change_tick()
+    let _e2 = world.spawn_empty()
+    assert((try apply_resource_edit(
+        mut reflected,
+        "Gravity",
+        "y",
+        .SetFloat { value: -3.7, min: .None, max: .None },
+    )).is_ok())
+    assert((try world.insert_resource(res_cid, [0, 0, 0, 2])).is_ok())
+    assert(world.contains_entity(e1))
+
+    let snap2 = WorldInspectorSnapshot.capture(world, .Some(h), .None, reflected, state)
+    let diff = WorldInspectorSnapshot.diff(snap1, snap2)
+    assert(!diff.is_empty())
+    assert(diff.len() >= 2)
+
+    // Verify InspectorPlugin installs cleanly on App.
+    let app = vogelleiche_app.App.new()
+    assert((try InspectorPlugin.default().build(mut app)).is_ok())
+    assert(app.is_plugin_added("vogelleiche_inspector.InspectorPlugin"))
+}

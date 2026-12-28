@@ -1,0 +1,313 @@
+namespace vogelleiche_inspector
+
+/// Default maximum recursion depth when expanding reflected component or entity trees.
+pub const DEFAULT_MAX_TREE_DEPTH: u64 = 16
+
+/// Default inspector side-panel width in logical pixels.
+pub const DEFAULT_PANEL_WIDTH_PX: f32 = 360.0
+
+/// Visual and behavioral configuration for the runtime world inspector.
+@derive(Eq)
+pub struct InspectorConfig {
+    /// Whether the inspector panel is enabled at startup.
+    pub enabled: bool
+    /// Title shown in the inspector header bar.
+    pub title: str
+    /// Logical pixel width of the inspector panel.
+    pub panel_width_px: f32
+    /// Maximum depth when walking entity hierarchies and nested reflected values.
+    pub max_tree_depth: u64
+    /// Whether internal/hidden components are included in entity views.
+    pub show_hidden_components: bool
+    /// Whether ECS change ticks (`added` / `changed`) are surfaced on entries.
+    pub show_change_ticks: bool
+    /// Panel background color.
+    pub background_color: vogelleiche_color.Color
+    /// Highlight color for selected rows and active tabs.
+    pub accent_color: vogelleiche_color.Color
+    /// Default foreground text color.
+    pub text_color: vogelleiche_color.Color
+    /// Default numeric step size for float/int stepper controls.
+    pub numeric_step: f64
+}
+
+/// Returns the default `InspectorConfig`.
+pub fn InspectorConfig.default() -> InspectorConfig {
+    InspectorConfig {
+        enabled: true
+        title: "World Inspector"
+        panel_width_px: DEFAULT_PANEL_WIDTH_PX
+        max_tree_depth: DEFAULT_MAX_TREE_DEPTH
+        show_hidden_components: false
+        show_change_ticks: true
+        background_color: vogelleiche_color.Color.srgba(0.10, 0.11, 0.13, 0.94)
+        accent_color: vogelleiche_color.Color.srgb(0.24, 0.56, 0.92)
+        text_color: vogelleiche_color.Color.srgb(0.92, 0.94, 0.96)
+        numeric_step: 1.0
+    }
+}
+
+impl std.Default for InspectorConfig {
+    fn default() -> InspectorConfig {
+        InspectorConfig.default()
+    }
+}
+
+/// Returns a copy with `title` replaced.
+pub fn InspectorConfig.with_title(move cfg: InspectorConfig, title: str) -> InspectorConfig {
+    InspectorConfig { title: title.clone(), ..cfg }
+}
+
+/// Returns a copy with `panel_width_px` replaced (clamped to `>= 120.0`).
+pub fn InspectorConfig.with_panel_width(
+    move cfg: InspectorConfig,
+    width_px: f32,
+) -> InspectorConfig {
+    let clamped = if width_px < 120.0 { 120.0 } else { width_px }
+    InspectorConfig { panel_width_px: clamped, ..cfg }
+}
+
+/// Returns a copy with `max_tree_depth` replaced (clamped to `>= 1`).
+pub fn InspectorConfig.with_max_depth(
+    move cfg: InspectorConfig,
+    max_depth: u64,
+) -> InspectorConfig {
+    let clamped = if max_depth == 0 { 1 } else { max_depth }
+    InspectorConfig { max_tree_depth: clamped, ..cfg }
+}
+
+/// ASCII lowercase helper for case-insensitive substring matching.
+priv fn ascii_lowercase(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Returns `true` if `haystack` contains `needle` (ASCII case-insensitive).
+pub fn contains_ignore_ascii_case(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    ascii_lowercase(haystack).contains(ascii_lowercase(needle))
+}
+
+/// Filter criteria for narrowing inspected entities by name, component type, or hierarchy depth.
+@derive(Eq)
+pub struct EntityFilter {
+    /// Optional case-insensitive substring matched against entity display name.
+    pub name_substring: Option<str>
+    /// Optional case-insensitive substring matched against any attached component type name.
+    pub component_type_name: Option<str>
+    /// Optional inclusive maximum hierarchy depth (`0` = root entities only).
+    pub max_depth: Option<u64>
+    /// When `true`, matches only root entities (`depth == 0`).
+    pub only_roots: bool
+}
+
+/// Returns an empty `EntityFilter` that matches all entities.
+pub fn EntityFilter.default() -> EntityFilter {
+    EntityFilter {
+        name_substring: .None
+        component_type_name: .None
+        max_depth: .None
+        only_roots: false
+    }
+}
+
+impl std.Default for EntityFilter {
+    fn default() -> EntityFilter {
+        EntityFilter.default()
+    }
+}
+
+/// Creates a filter matching entities whose name contains `substr` (case-insensitive).
+pub fn EntityFilter.by_name(substr: str) -> EntityFilter {
+    EntityFilter {
+        name_substring: .Some(substr.clone())
+        ..EntityFilter.default()
+    }
+}
+
+/// Creates a filter matching entities that have a component matching `comp_name` (case-insensitive).
+pub fn EntityFilter.by_component(comp_name: str) -> EntityFilter {
+    EntityFilter {
+        component_type_name: .Some(comp_name.clone())
+        ..EntityFilter.default()
+    }
+}
+
+/// Returns a copy with `max_depth` set to `Some(depth)`.
+pub fn EntityFilter.with_max_depth(move filter: EntityFilter, depth: u64) -> EntityFilter {
+    EntityFilter { max_depth: .Some(depth), ..filter }
+}
+
+/// Returns `true` if no filter constraints are active.
+pub fn EntityFilter.is_empty(filter: EntityFilter) -> bool {
+    filter.name_substring.is_none()
+        && filter.component_type_name.is_none()
+        && filter.max_depth.is_none()
+        && !filter.only_roots
+}
+
+/// Evaluates whether an entity with `(name, component_names, depth)` satisfies `filter`.
+pub fn EntityFilter.matches(
+    filter: EntityFilter,
+    name: str,
+    component_names: Vec<str>,
+    depth: u64,
+) -> bool {
+    if filter.only_roots && depth > 0 {
+        return false
+    }
+    if filter.max_depth is .Some(limit) {
+        if depth > limit {
+            return false
+        }
+    }
+    if filter.name_substring is .Some(sub) {
+        if !contains_ignore_ascii_case(name, sub) {
+            return false
+        }
+    }
+    if filter.component_type_name is .Some(comp_sub) {
+        let matched = for i in 0..component_names.len() {
+            if contains_ignore_ascii_case(component_names[i], comp_sub) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+/// Active view tab inside the runtime inspector UI.
+@derive(Copy, Eq, Hash)
+pub enum InspectorTab {
+    Entities
+    Resources
+    Summary
+}
+
+/// Mutable runtime state of the world inspector (selection, expansion, active filter, visibility).
+pub struct InspectorState {
+    pub config: InspectorConfig
+    pub filter: EntityFilter
+    pub active_tab: InspectorTab
+    pub selected_entity: Option<vogelleiche_ecs.entity.Entity>
+    pub selected_resource: Option<str>
+    pub expanded_entities: Set<u64>
+    pub expanded_paths: Set<str>
+    pub is_open: bool
+    pub last_snapshot_tick: u32
+}
+
+/// Creates a new `InspectorState` initialized from `config`.
+pub fn InspectorState.new(move config: InspectorConfig) -> InspectorState {
+    let is_open = config.enabled
+    InspectorState {
+        config: move config
+        filter: EntityFilter.default()
+        active_tab: .Entities
+        selected_entity: .None
+        selected_resource: .None
+        expanded_entities: Set.new()
+        expanded_paths: Set.new()
+        is_open
+        last_snapshot_tick: 0
+    }
+}
+
+/// Creates a default `InspectorState`.
+pub fn InspectorState.default() -> InspectorState {
+    InspectorState.new(InspectorConfig.default())
+}
+
+impl std.Default for InspectorState {
+    fn default() -> InspectorState {
+        InspectorState.default()
+    }
+}
+
+/// Toggles panel open/closed state and returns the new `is_open` value.
+pub fn InspectorState.toggle_open(mut state: InspectorState) -> bool {
+    state.is_open = !state.is_open
+    state.is_open
+}
+
+/// Selects `entity` in the inspector.
+pub fn InspectorState.select_entity(
+    mut state: InspectorState,
+    entity: vogelleiche_ecs.entity.Entity,
+) {
+    state.selected_entity = .Some(entity)
+}
+
+/// Clears the current entity and resource selection.
+pub fn InspectorState.clear_selection(mut state: InspectorState) {
+    state.selected_entity = .None
+    state.selected_resource = .None
+}
+
+/// Returns `true` if `entity` is expanded in the hierarchy tree.
+pub fn InspectorState.is_entity_expanded(
+    state: InspectorState,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> bool {
+    state.expanded_entities.contains(entity.to_bits())
+}
+
+/// Sets the expanded state of `entity` in the hierarchy tree.
+pub fn InspectorState.set_entity_expanded(
+    mut state: InspectorState,
+    entity: vogelleiche_ecs.entity.Entity,
+    expanded: bool,
+) {
+    let bits = entity.to_bits()
+    if expanded {
+        let _ = state.expanded_entities.insert(bits)
+    } else {
+        let _ = state.expanded_entities.remove(bits)
+    }
+}
+
+/// Toggles the expanded state of `entity` and returns the new state.
+pub fn InspectorState.toggle_entity_expanded(
+    mut state: InspectorState,
+    entity: vogelleiche_ecs.entity.Entity,
+) -> bool {
+    let bits = entity.to_bits()
+    if state.expanded_entities.contains(bits) {
+        let _ = state.expanded_entities.remove(bits)
+        false
+    } else {
+        let _ = state.expanded_entities.insert(bits)
+        true
+    }
+}
+
+/// Returns `true` if the field path `path` is expanded.
+pub fn InspectorState.is_path_expanded(state: InspectorState, path: str) -> bool {
+    state.expanded_paths.contains(path)
+}
+
+/// Toggles expansion for reflected field path `path` and returns the new state.
+pub fn InspectorState.toggle_path_expanded(mut state: InspectorState, path: str) -> bool {
+    if state.expanded_paths.contains(path) {
+        let _ = state.expanded_paths.remove(path)
+        false
+    } else {
+        let _ = state.expanded_paths.insert(path.clone())
+        true
+    }
+}

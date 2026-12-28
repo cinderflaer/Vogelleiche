@@ -1,0 +1,393 @@
+namespace vogelleiche_dev_tools
+
+/// Global Z-index used to render the FPS overlay above regular UI layers.
+pub const FPS_OVERLAY_ZINDEX: i32 = 2147483615
+
+/// Minimum recommended refresh interval in milliseconds to avoid UI thrashing.
+pub const MIN_SAFE_REFRESH_INTERVAL_MS: u64 = 50
+
+/// Default frame-time ring buffer capacity in samples.
+pub const DEFAULT_FRAME_TIME_HISTORY: u64 = 120
+
+/// Configuration for the frame-time bar graph displayed beneath the FPS readout.
+@derive(Copy, Eq)
+pub struct FrameTimeGraphConfig {
+    /// Whether the frame-time graph is rendered.
+    pub enabled: bool
+    /// Minimum acceptable FPS; frames at or below this rate render in red.
+    pub min_fps: f32
+    /// Target FPS; frames at or above this rate render in green.
+    pub target_fps: f32
+    /// Maximum number of bars displayed in the graph.
+    pub bar_count: u64
+}
+
+/// Returns the default `FrameTimeGraphConfig` (60 FPS target, 20 FPS minimum, 120 bars).
+pub fn FrameTimeGraphConfig.default() -> FrameTimeGraphConfig {
+    FrameTimeGraphConfig {
+        enabled: true
+        min_fps: 20.0
+        target_fps: 60.0
+        bar_count: DEFAULT_FRAME_TIME_HISTORY
+    }
+}
+
+/// Constructs a `FrameTimeGraphConfig` targeting `target_fps`.
+pub fn FrameTimeGraphConfig.target_fps(target_fps: f32) -> FrameTimeGraphConfig {
+    let clamped_target = if target_fps < 1.0 { 1.0 } else { target_fps }
+    let min_fps = clamped_target / 3.0
+    FrameTimeGraphConfig {
+        enabled: true
+        min_fps: if min_fps < 1.0 { 1.0 } else { min_fps }
+        target_fps: clamped_target
+        bar_count: DEFAULT_FRAME_TIME_HISTORY
+    }
+}
+
+impl std.Default for FrameTimeGraphConfig {
+    fn default() -> FrameTimeGraphConfig {
+        FrameTimeGraphConfig.default()
+    }
+}
+
+/// Configuration options for the on-screen FPS overlay.
+@derive(Eq)
+pub struct FpsOverlayConfig {
+    /// Font styling for the FPS counter text.
+    pub text_config: vogelleiche_text.TextFont
+    /// Foreground color of the FPS counter text.
+    pub text_color: vogelleiche_color.Color
+    /// Whether the FPS overlay is visible.
+    pub enabled: bool
+    /// Minimum interval between overlay text refreshes.
+    pub refresh_interval: vogelleiche_platform.time.Duration
+    /// Frame-time graph configuration.
+    pub frame_time_graph_config: FrameTimeGraphConfig
+}
+
+/// Returns the default `FpsOverlayConfig`.
+pub fn FpsOverlayConfig.default() -> FpsOverlayConfig {
+    FpsOverlayConfig {
+        text_config: vogelleiche_text.TextFont.from_font_size(32.0)
+        text_color: vogelleiche_color.COLOR_WHITE
+        enabled: true
+        refresh_interval: vogelleiche_platform.time.Duration.from_millis(100)
+        frame_time_graph_config: FrameTimeGraphConfig.target_fps(60.0)
+    }
+}
+
+/// Returns `true` if `refresh_interval` is at or above `MIN_SAFE_REFRESH_INTERVAL_MS`.
+pub fn FpsOverlayConfig.is_refresh_interval_safe(cfg: FpsOverlayConfig) -> bool {
+    cfg.refresh_interval.as_millis() >= MIN_SAFE_REFRESH_INTERVAL_MS
+}
+
+impl std.Default for FpsOverlayConfig {
+    fn default() -> FpsOverlayConfig {
+        FpsOverlayConfig.default()
+    }
+}
+
+/// Summary statistics computed from the rolling frame-time ring buffer.
+@derive(Copy, Eq)
+pub struct FpsOverlayStats {
+    /// Instantaneous FPS of the most recent recorded frame.
+    pub current_fps: f64
+    /// Exponentially smoothed FPS.
+    pub smoothed_fps: f64
+    /// Shortest frame time in milliseconds in the current window.
+    pub min_frame_ms: f64
+    /// Longest frame time in milliseconds in the current window.
+    pub max_frame_ms: f64
+    /// Mean frame time in milliseconds across the current window.
+    pub avg_frame_ms: f64
+    /// Number of valid samples currently stored in the ring buffer.
+    pub sample_count: u64
+}
+
+/// A single normalized bar in the frame-time graph.
+@derive(Copy, Eq)
+pub struct FrameTimeBar {
+    /// Raw frame duration in milliseconds.
+    pub frame_ms: f64
+    /// Normalized bar height in `[0.0, 1.0]`.
+    pub normalized_height: f32
+    /// Color mapped from frame rate relative to `min_fps` and `target_fps`.
+    pub color: vogelleiche_color.Color
+}
+
+/// Rolling frame-time ring buffer and smoothed FPS tracker for the FPS overlay.
+pub struct FpsOverlayState {
+    priv samples_ms: Vec<f64>
+    priv capacity: u64
+    priv write_index: u64
+    priv filled: u64
+    pub smoothed_fps: f64
+    pub smoothing_factor: f64
+    pub elapsed_since_refresh_ms: f64
+    pub formatted_text: str
+}
+
+/// Creates a new `FpsOverlayState` with ring buffer capacity `capacity` (clamped to `>= 1`).
+pub fn FpsOverlayState.new(capacity: u64) -> FpsOverlayState {
+    let cap = if capacity == 0 { 1 } else { capacity }
+    let samples: Vec<f64> = Vec.filled(cap, 0.0)
+    FpsOverlayState {
+        samples_ms: move samples
+        capacity: cap
+        write_index: 0
+        filled: 0
+        smoothed_fps: 0.0
+        smoothing_factor: 0.1
+        elapsed_since_refresh_ms: 0.0
+        formatted_text: "FPS: --"
+    }
+}
+
+/// Creates a new `FpsOverlayState` sized according to `config.frame_time_graph_config.bar_count`.
+pub fn FpsOverlayState.with_config(config: FpsOverlayConfig) -> FpsOverlayState {
+    FpsOverlayState.new(config.frame_time_graph_config.bar_count)
+}
+
+/// Returns the ring buffer capacity.
+pub fn FpsOverlayState.capacity(state: FpsOverlayState) -> u64 {
+    state.capacity
+}
+
+/// Returns the number of recorded samples currently stored (up to `capacity`).
+pub fn FpsOverlayState.len(state: FpsOverlayState) -> u64 {
+    state.filled
+}
+
+/// Returns `true` when no samples have been recorded yet.
+pub fn FpsOverlayState.is_empty(state: FpsOverlayState) -> bool {
+    state.filled == 0
+}
+
+/// Clears all recorded samples and resets smoothed FPS.
+pub fn FpsOverlayState.clear(mut state: FpsOverlayState) {
+    for i in 0..state.samples_ms.len() {
+        state.samples_ms[i] = 0.0
+    }
+    state.write_index = 0
+    state.filled = 0
+    state.smoothed_fps = 0.0
+    state.elapsed_since_refresh_ms = 0.0
+    state.formatted_text = "FPS: --"
+}
+
+/// Records a frame duration in milliseconds into the ring buffer and updates `smoothed_fps`.
+pub fn FpsOverlayState.record_frame_ms(mut state: FpsOverlayState, delta_ms: f64) {
+    let clamped = if delta_ms < 0.0 { 0.0 } else { delta_ms }
+    state.samples_ms[state.write_index] = clamped
+    state.write_index = (state.write_index + 1) % state.capacity
+    if state.filled < state.capacity {
+        state.filled += 1
+    }
+    if clamped > 0.0 {
+        let inst_fps = 1000.0 / clamped
+        if state.filled == 1 || state.smoothed_fps <= 0.0 {
+            state.smoothed_fps = inst_fps
+        } else {
+            let alpha = std.num.clamp(state.smoothing_factor, 0.01, 1.0)
+            state.smoothed_fps = state.smoothed_fps * (1.0 - alpha) + inst_fps * alpha
+        }
+    }
+}
+
+/// Records a `Duration` frame delta into the ring buffer.
+pub fn FpsOverlayState.record_frame_duration(
+    mut state: FpsOverlayState,
+    delta: vogelleiche_platform.time.Duration,
+) {
+    state.record_frame_ms(delta.as_secs_f64() * 1000.0)
+}
+
+/// Returns the recorded frame times in chronological order (oldest first, newest last).
+pub fn FpsOverlayState.ordered_samples(state: FpsOverlayState) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(state.filled)
+    if state.filled == 0 {
+        return out
+    }
+    let start = if state.filled < state.capacity { 0 } else { state.write_index }
+    for i in 0..state.filled {
+        let idx = (start + i) % state.capacity
+        out.push(state.samples_ms[idx])
+    }
+    out
+}
+
+/// Computes instantaneous FPS, smoothed FPS, and min/max/avg frame times in milliseconds.
+pub fn FpsOverlayState.stats(state: FpsOverlayState) -> FpsOverlayStats {
+    if state.filled == 0 {
+        return FpsOverlayStats {
+            current_fps: 0.0
+            smoothed_fps: 0.0
+            min_frame_ms: 0.0
+            max_frame_ms: 0.0
+            avg_frame_ms: 0.0
+            sample_count: 0
+        }
+    }
+    let ordered = state.ordered_samples()
+    let min_ms = ordered[0]
+    let max_ms = ordered[0]
+    let sum_ms: f64 = 0.0
+    for i in 0..ordered.len() {
+        let v = ordered[i]
+        if v < min_ms {
+            min_ms = v
+        }
+        if v > max_ms {
+            max_ms = v
+        }
+        sum_ms += v
+    }
+    let latest_ms = ordered[ordered.len() - 1]
+    let current_fps = if latest_ms > 0.0 { 1000.0 / latest_ms } else { 0.0 }
+    let avg_frame_ms = sum_ms / ordered.len().to_f64()
+    FpsOverlayStats {
+        current_fps
+        smoothed_fps: state.smoothed_fps
+        min_frame_ms: min_ms
+        max_frame_ms: max_ms
+        avg_frame_ms
+        sample_count: state.filled
+    }
+}
+
+/// Computes normalized bar heights and status colors for the frame-time graph.
+pub fn FpsOverlayState.graph_bars(
+    state: FpsOverlayState,
+    graph_config: FrameTimeGraphConfig,
+) -> Vec<FrameTimeBar> {
+    let ordered = state.ordered_samples()
+    let out: Vec<FrameTimeBar> = Vec.with_capacity(ordered.len())
+    let min_fps = if graph_config.min_fps < 1.0 { 1.0 } else { graph_config.min_fps }
+    let target_fps = if graph_config.target_fps <= min_fps {
+        min_fps + 1.0
+    } else {
+        graph_config.target_fps
+    }
+    // Frame time budget corresponding to min_fps (normalized_height = 1.0).
+    let max_frame_budget_ms = 1000.0 / min_fps.to_f64()
+
+    for i in 0..ordered.len() {
+        let ms = ordered[i]
+        let raw_h = if max_frame_budget_ms > 0.0 {
+            (ms / max_frame_budget_ms).to_f32()
+        } else {
+            0.0
+        }
+        let normalized_height = std.num.clamp(raw_h, 0.0, 1.0)
+        let fps = if ms > 0.0 { (1000.0 / ms).to_f32() } else { target_fps }
+        let color = frame_rate_bar_color(fps, min_fps, target_fps)
+        out.push(FrameTimeBar {
+            frame_ms: ms
+            normalized_height
+            color
+        })
+    }
+    out
+}
+
+priv fn frame_rate_bar_color(fps: f32, min_fps: f32, target_fps: f32) -> vogelleiche_color.Color {
+    if fps >= target_fps {
+        return vogelleiche_color.Color.srgb(0.18, 0.80, 0.44)
+    }
+    if fps <= min_fps {
+        return vogelleiche_color.Color.srgb(0.90, 0.22, 0.21)
+    }
+    let t = std.num.clamp((fps - min_fps) / (target_fps - min_fps), 0.0, 1.0)
+    let r = 0.90 * (1.0 - t) + 0.18 * t
+    let g = 0.22 * (1.0 - t) + 0.80 * t
+    let b = 0.21 * (1.0 - t) + 0.44 * t
+    vogelleiche_color.Color.srgb(r, g, b)
+}
+
+/// Formats the current FPS readout string (integer rounded FPS and average frame ms).
+pub fn FpsOverlayState.format_overlay_text(state: FpsOverlayState) -> str {
+    let st = state.stats()
+    if st.sample_count == 0 {
+        return "FPS: --"
+    }
+    let fps_int = (st.smoothed_fps + 0.5).to_u64()
+    let ms_tenths = (st.avg_frame_ms * 10.0 + 0.5).to_u64()
+    let ms_whole = ms_tenths / 10
+    let ms_frac = ms_tenths % 10
+    "FPS: $fps_int ($ms_whole.$ms_frac ms)"
+}
+
+/// Advances the refresh timer by `delta_ms`; returns `true` and updates `formatted_text`
+/// whenever the configured `refresh_interval` elapses.
+pub fn FpsOverlayState.tick_refresh(
+    mut state: FpsOverlayState,
+    delta_ms: f64,
+    config: FpsOverlayConfig,
+) -> bool {
+    if !config.enabled {
+        return false
+    }
+    state.elapsed_since_refresh_ms += if delta_ms < 0.0 { 0.0 } else { delta_ms }
+    let interval_ms = config.refresh_interval.as_secs_f64() * 1000.0
+    if state.elapsed_since_refresh_ms >= interval_ms {
+        state.elapsed_since_refresh_ms = 0.0
+        state.formatted_text = state.format_overlay_text()
+        return true
+    }
+    false
+}
+
+/// Plugin registering FPS overlay resources and systems in a `vogelleiche_app.App`.
+@derive(Eq)
+pub struct FpsOverlayPlugin {
+    /// Initial configuration of the FPS overlay.
+    pub config: FpsOverlayConfig
+}
+
+/// Creates a default `FpsOverlayPlugin`.
+pub fn FpsOverlayPlugin.default() -> FpsOverlayPlugin {
+    FpsOverlayPlugin { config: FpsOverlayConfig.default() }
+}
+
+/// Creates an `FpsOverlayPlugin` with a custom `FpsOverlayConfig`.
+pub fn FpsOverlayPlugin.with_config(move config: FpsOverlayConfig) -> FpsOverlayPlugin {
+    FpsOverlayPlugin { config }
+}
+
+impl std.Default for FpsOverlayPlugin {
+    fn default() -> FpsOverlayPlugin {
+        FpsOverlayPlugin.default()
+    }
+}
+
+/// Resource name registered by `FpsOverlayPlugin`.
+pub const FPS_OVERLAY_RESOURCE_NAME: str = "vogelleiche_dev_tools.FpsOverlayConfig"
+
+priv fn fps_overlay_noop_system(mut _world: vogelleiche_ecs.world.World) {}
+
+priv fn fps_overlay_build_fn(mut app: vogelleiche_app.App) {
+    let desc = vogelleiche_ecs.component.ComponentDescriptor.new_resource(
+        FPS_OVERLAY_RESOURCE_NAME,
+        0,
+        1,
+    )
+    let _ = app.register_resource(move desc)
+    let _ = app.add_system(
+        vogelleiche_app.Update.label(),
+        "vogelleiche_dev_tools.fps_overlay_update",
+        fps_overlay_noop_system,
+    )
+}
+
+/// Converts this plugin into a `vogelleiche_app.PluginEntry`.
+pub fn FpsOverlayPlugin.plugin_entry(_plugin: FpsOverlayPlugin) -> vogelleiche_app.PluginEntry {
+    vogelleiche_app.PluginEntry.new("vogelleiche_dev_tools.FpsOverlayPlugin", fps_overlay_build_fn)
+}
+
+/// Installs the FPS overlay plugin into `app`.
+pub fn FpsOverlayPlugin.build(
+    plugin: FpsOverlayPlugin,
+    mut app: vogelleiche_app.App,
+) fails { vogelleiche_app.PluginError } {
+    app.add_plugin(plugin.plugin_entry())?
+}

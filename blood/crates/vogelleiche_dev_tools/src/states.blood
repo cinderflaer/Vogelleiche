@@ -1,0 +1,203 @@
+namespace vogelleiche_dev_tools
+
+/// Default ring buffer capacity for `StateTransitionLogger`.
+pub const DEFAULT_STATE_LOG_CAPACITY: u64 = 64
+
+/// A single formatted state transition record captured by `StateTransitionLogger`.
+@derive(Eq)
+pub struct StateTransitionRecord {
+    /// Logical state machine or state type name.
+    pub state_type: str
+    /// Name of the state exited, if any.
+    pub exited: Option<str>
+    /// Name of the state entered, if any.
+    pub entered: Option<str>
+    /// Whether same-state transitions were allowed for this event.
+    pub allow_same_state: bool
+    /// Whether this transition was a disallowed same-state no-op.
+    pub skipped_same_state: bool
+    /// Frame number when the transition was logged.
+    pub frame: u64
+    /// Human-readable log line formatted for diagnostics.
+    pub formatted: str
+}
+
+/// Formats a state transition into a concise diagnostic line.
+pub fn format_state_transition(
+    state_type: str,
+    exited: Option<str>,
+    entered: Option<str>,
+    allow_same_state: bool,
+) -> str {
+    let exited_text = match exited {
+        .Some(v) => v
+        .None => "None"
+    }
+    let entered_text = match entered {
+        .Some(v) => v
+        .None => "None"
+    }
+    let is_same = exited == entered
+    let skip_suffix = if is_same && !allow_same_state {
+        " (disallowing same-state transitions)"
+    } else {
+        ""
+    }
+    "$state_type transition: $exited_text => $entered_text$skip_suffix"
+}
+
+/// Fixed-capacity ring history logger for `vogelleiche_state.StateTransitionEvent` changes.
+pub struct StateTransitionLogger {
+    priv capacity: u64
+    priv records: Vec<StateTransitionRecord>
+    priv write_index: u64
+    priv filled: u64
+    priv total_logged: u64
+}
+
+/// Creates a new `StateTransitionLogger` retaining at most `capacity` recent records (`>= 1`).
+pub fn StateTransitionLogger.new(capacity: u64) -> StateTransitionLogger {
+    let cap = if capacity == 0 { 1 } else { capacity }
+    StateTransitionLogger {
+        capacity: cap
+        records: Vec.with_capacity(cap)
+        write_index: 0
+        filled: 0
+        total_logged: 0
+    }
+}
+
+/// Creates a `StateTransitionLogger` with `DEFAULT_STATE_LOG_CAPACITY`.
+pub fn StateTransitionLogger.default() -> StateTransitionLogger {
+    StateTransitionLogger.new(DEFAULT_STATE_LOG_CAPACITY)
+}
+
+impl std.Default for StateTransitionLogger {
+    fn default() -> StateTransitionLogger {
+        StateTransitionLogger.default()
+    }
+}
+
+/// Logs a typed `vogelleiche_state.StateTransitionEvent<S>` using `std.Show` for state labels.
+pub fn StateTransitionLogger.log_event<S: std.Eq + std.Show>(
+    mut logger: StateTransitionLogger,
+    state_type: str,
+    ev: vogelleiche_state.StateTransitionEvent<S>,
+    frame: u64,
+) -> str {
+    let exited_str: Option<str> = match ev.exited {
+        .Some(v) => .Some(std.text.show(v))
+        .None => .None
+    }
+    let entered_str: Option<str> = match ev.entered {
+        .Some(v) => .Some(std.text.show(v))
+        .None => .None
+    }
+    logger.log_named(
+        state_type,
+        move exited_str,
+        move entered_str,
+        ev.allow_same_state_transitions,
+        frame,
+    )
+}
+
+/// Logs a transition given already-formatted state names and returns the formatted log line.
+pub fn StateTransitionLogger.log_named(
+    mut logger: StateTransitionLogger,
+    state_type: str,
+    move exited: Option<str>,
+    move entered: Option<str>,
+    allow_same_state: bool,
+    frame: u64,
+) -> str {
+    let formatted = format_state_transition(state_type, exited, entered, allow_same_state)
+    let skipped_same_state = exited == entered && !allow_same_state
+    let rec = StateTransitionRecord {
+        state_type: state_type.clone()
+        exited: move exited
+        entered: move entered
+        allow_same_state
+        skipped_same_state
+        frame
+        formatted: formatted.clone()
+    }
+    if logger.records.len() < logger.capacity {
+        logger.records.push(move rec)
+        logger.filled = logger.records.len()
+        logger.write_index = logger.filled % logger.capacity
+    } else {
+        logger.records[logger.write_index] = move rec
+        logger.write_index = (logger.write_index + 1) % logger.capacity
+        logger.filled = logger.capacity
+    }
+    logger.total_logged += 1
+    formatted
+}
+
+/// Returns all retained records in chronological order (oldest first, newest last).
+pub fn StateTransitionLogger.records(logger: StateTransitionLogger) -> Vec<StateTransitionRecord> {
+    let out: Vec<StateTransitionRecord> = Vec.with_capacity(logger.filled)
+    if logger.filled == 0 {
+        return out
+    }
+    let start = if logger.filled < logger.capacity { 0 } else { logger.write_index }
+    for i in 0..logger.filled {
+        let idx = (start + i) % logger.capacity
+        let r = logger.records[idx]
+        out.push(StateTransitionRecord {
+            state_type: r.state_type.clone()
+            exited: r.exited.clone()
+            entered: r.entered.clone()
+            allow_same_state: r.allow_same_state
+            skipped_same_state: r.skipped_same_state
+            frame: r.frame
+            formatted: r.formatted.clone()
+        })
+    }
+    out
+}
+
+/// Returns the most recently logged transition record, if any.
+pub fn StateTransitionLogger.latest(logger: StateTransitionLogger) -> Option<StateTransitionRecord> {
+    if logger.filled == 0 {
+        return .None
+    }
+    let last_idx = if logger.write_index == 0 {
+        logger.filled - 1
+    } else {
+        logger.write_index - 1
+    }
+    let r = logger.records[last_idx]
+    .Some(StateTransitionRecord {
+        state_type: r.state_type.clone()
+        exited: r.exited.clone()
+        entered: r.entered.clone()
+        allow_same_state: r.allow_same_state
+        skipped_same_state: r.skipped_same_state
+        frame: r.frame
+        formatted: r.formatted.clone()
+    })
+}
+
+/// Returns the number of records currently stored in the ring buffer.
+pub fn StateTransitionLogger.len(logger: StateTransitionLogger) -> u64 {
+    logger.filled
+}
+
+/// Returns the total number of transitions logged over the logger's lifetime.
+pub fn StateTransitionLogger.total_logged(logger: StateTransitionLogger) -> u64 {
+    logger.total_logged
+}
+
+/// Returns the ring buffer capacity.
+pub fn StateTransitionLogger.capacity(logger: StateTransitionLogger) -> u64 {
+    logger.capacity
+}
+
+/// Clears all stored transition records.
+pub fn StateTransitionLogger.clear(mut logger: StateTransitionLogger) {
+    logger.records.clear()
+    logger.write_index = 0
+    logger.filled = 0
+}
