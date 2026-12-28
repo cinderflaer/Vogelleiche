@@ -1,0 +1,455 @@
+namespace vogelleiche_spatial
+
+priv fn lcg_next(mut state: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state
+}
+
+priv fn lcg_f32(mut state: u64, lo: f32, hi: f32) -> f32 {
+    let raw = lcg_next(mut state)
+    let unit = ((raw >> 33) & 0xFFFFFF).to_f32() / 16777216.0
+    lo + (hi - lo) * unit
+}
+
+priv fn brute_point_2d(items: Vec<BvhItem2d>, p: vogelleiche_math.Vec2) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..items.len() {
+        if aabb2d_contains_point(items[i].bounds, p) {
+            out.push(items[i].id)
+        }
+    }
+    out.sort()
+    move out
+}
+
+priv fn brute_aabb_2d(items: Vec<BvhItem2d>, q: vogelleiche_shape.Aabb2d) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..items.len() {
+        if items[i].bounds.intersects(q) {
+            out.push(items[i].id)
+        }
+    }
+    out.sort()
+    move out
+}
+
+priv fn brute_ray_2d(items: Vec<BvhItem2d>, ray: vogelleiche_shape.RayCast2d) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..items.len() {
+        if ray.intersects_aabb(items[i].bounds) {
+            out.push(items[i].id)
+        }
+    }
+    out.sort()
+    move out
+}
+
+priv fn brute_point_3d(items: Vec<BvhItem3d>, p: vogelleiche_math.Vec3) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..items.len() {
+        if aabb3d_contains_point(items[i].bounds, p) {
+            out.push(items[i].id)
+        }
+    }
+    out.sort()
+    move out
+}
+
+priv fn brute_aabb_3d(items: Vec<BvhItem3d>, q: vogelleiche_shape.Aabb3d) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..items.len() {
+        if items[i].bounds.intersects(q) {
+            out.push(items[i].id)
+        }
+    }
+    out.sort()
+    move out
+}
+
+priv fn brute_sphere_3d(items: Vec<BvhItem3d>, s: vogelleiche_shape.BoundingSphere) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..items.len() {
+        if items[i].bounds.intersects_sphere(s) {
+            out.push(items[i].id)
+        }
+    }
+    out.sort()
+    move out
+}
+
+priv fn brute_frustum_3d(items: Vec<BvhItem3d>, f: vogelleiche_shape.ViewFrustum) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..items.len() {
+        if aabb3d_intersects_frustum(items[i].bounds, f) {
+            out.push(items[i].id)
+        }
+    }
+    out.sort()
+    move out
+}
+
+priv fn brute_ray_3d(items: Vec<BvhItem3d>, ray: vogelleiche_shape.RayCast3d) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..items.len() {
+        if ray.intersects_aabb(items[i].bounds) {
+            out.push(items[i].id)
+        }
+    }
+    out.sort()
+    move out
+}
+
+priv fn vec_u64_eq(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "quadtree and bvh2d differential equivalence against brute force" {
+    let root = vogelleiche_shape.Aabb2d.from_min_max(
+        vogelleiche_math.Vec2.new(-50.0, -50.0),
+        vogelleiche_math.Vec2.new(50.0, 50.0),
+    )
+    let qt = QuadTree.new(root, 6, 4)
+    let items: Vec<BvhItem2d> = []
+    let seed: u64 = 0xDEADBEEF12345678
+
+    // Adversarial boxes: zero-width, boundary, negative, outside root, overlapping.
+    let fixed: Vec<BvhItem2d> = [
+        BvhItem2d {
+            id: 1
+            bounds: vogelleiche_shape.Aabb2d.from_min_max(
+                vogelleiche_math.Vec2.new(0.0, 0.0),
+                vogelleiche_math.Vec2.new(0.0, 0.0),
+            )
+        },
+        BvhItem2d {
+            id: 2
+            bounds: vogelleiche_shape.Aabb2d.from_min_max(
+                vogelleiche_math.Vec2.new(-80.0, -80.0),
+                vogelleiche_math.Vec2.new(-60.0, -60.0),
+            )
+        },
+        BvhItem2d {
+            id: 3
+            bounds: vogelleiche_shape.Aabb2d.from_min_max(
+                vogelleiche_math.Vec2.new(-10.0, -10.0),
+                vogelleiche_math.Vec2.new(10.0, 10.0),
+            )
+        },
+        BvhItem2d {
+            id: 4
+            bounds: vogelleiche_shape.Aabb2d.from_min_max(
+                vogelleiche_math.Vec2.new(-10.0, -10.0),
+                vogelleiche_math.Vec2.new(10.0, 10.0),
+            )
+        },
+    ]
+    for i in 0..fixed.len() {
+        qt.insert(fixed[i].id, fixed[i].bounds)
+        items.push(fixed[i])
+    }
+
+    for k in 0..64 {
+        let cx = lcg_f32(mut seed, -60.0, 60.0)
+        let cy = lcg_f32(mut seed, -60.0, 60.0)
+        let hx = lcg_f32(mut seed, 0.0, 8.0)
+        let hy = lcg_f32(mut seed, 0.0, 8.0)
+        let id = 100 + k
+        let b = vogelleiche_shape.Aabb2d.new(
+            vogelleiche_math.Vec2.new(cx, cy),
+            vogelleiche_math.Vec2.new(hx, hy),
+        )
+        qt.insert(id, b)
+        items.push(BvhItem2d { id, bounds: b })
+    }
+
+    assert(qt.len() == items.len())
+    let bvh = Bvh2d.build(items.view_of())
+    assert(bvh.len() == items.len())
+
+    // Point queries including exact zero-width box & boundary.
+    let points: Vec<vogelleiche_math.Vec2> = [
+        vogelleiche_math.Vec2.new(0.0, 0.0),
+        vogelleiche_math.Vec2.new(-70.0, -70.0),
+        vogelleiche_math.Vec2.new(10.0, 10.0),
+        vogelleiche_math.Vec2.new(-10.0, 5.0),
+        vogelleiche_math.Vec2.new(25.0, -25.0),
+    ]
+    for i in 0..points.len() {
+        let expected = brute_point_2d(items, points[i])
+        assert(vec_u64_eq(qt.query_point(points[i]), expected))
+        assert(vec_u64_eq(bvh.query_point(points[i]), expected))
+    }
+
+    // AABB queries.
+    for i in 0..16 {
+        let _ = i
+        let cx = lcg_f32(mut seed, -70.0, 70.0)
+        let cy = lcg_f32(mut seed, -70.0, 70.0)
+        let q = vogelleiche_shape.Aabb2d.new(
+            vogelleiche_math.Vec2.new(cx, cy),
+            vogelleiche_math.Vec2.new(12.0, 12.0),
+        )
+        let expected = brute_aabb_2d(items, q)
+        assert(vec_u64_eq(qt.query_aabb(q), expected))
+        assert(vec_u64_eq(bvh.query_aabb(q), expected))
+    }
+
+    // Ray queries + deterministic tie-breaking on identical boxes (id 3 vs id 4).
+    let ray = vogelleiche_shape.RayCast2d.new(
+        vogelleiche_math.Vec2.new(-30.0, 0.0),
+        vogelleiche_math.Dir2.x_axis(),
+        100.0,
+    )
+    let expected_ray = brute_ray_2d(items, ray)
+    assert(vec_u64_eq(qt.query_ray(ray), expected_ray))
+    let all_hits = bvh.query_ray_all(ray)
+    let hit_ids: Vec<u64> = []
+    for i in 0..all_hits.len() {
+        hit_ids.push(all_hits[i].id)
+    }
+    hit_ids.sort()
+    assert(vec_u64_eq(hit_ids, expected_ray))
+
+    // Closest hit check against brute-force minimum distance.
+    let .Some(closest) = bvh.query_ray_closest(ray) else {
+        assert(false)
+        return
+    }
+    assert(all_hits[0] == closest)
+
+    // Update + remove + refit check.
+    let moved_bounds = vogelleiche_shape.Aabb2d.from_min_max(
+        vogelleiche_math.Vec2.new(40.0, 40.0),
+        vogelleiche_math.Vec2.new(45.0, 45.0),
+    )
+    assert(qt.update(1, moved_bounds))
+    assert(bvh.update_bounds(1, moved_bounds))
+    bvh.refit()
+    assert(qt.query_point(vogelleiche_math.Vec2.new(42.0, 42.0)).contains(1))
+    assert(bvh.query_point(vogelleiche_math.Vec2.new(42.0, 42.0)).contains(1))
+    assert(qt.remove(2))
+    assert(!qt.contains(2))
+    qt.clear()
+    assert(qt.is_empty())
+}
+
+test "octree and bvh3d differential equivalence including sphere and frustum" {
+    let root = vogelleiche_shape.Aabb3d.from_min_max(
+        vogelleiche_math.Vec3.new(-40.0, -40.0, -40.0),
+        vogelleiche_math.Vec3.new(40.0, 40.0, 40.0),
+    )
+    let oct = Octree.new(root, 5, 4)
+    let items: Vec<BvhItem3d> = []
+    let seed: u64 = 0xCAFEBABE87654321
+
+    // Adversarial boxes: zero-width at origin, out-of-root, overlapping.
+    let fixed: Vec<BvhItem3d> = [
+        BvhItem3d {
+            id: 10
+            bounds: vogelleiche_shape.Aabb3d.from_min_max(
+                vogelleiche_math.Vec3.zero(),
+                vogelleiche_math.Vec3.zero(),
+            )
+        },
+        BvhItem3d {
+            id: 11
+            bounds: vogelleiche_shape.Aabb3d.from_min_max(
+                vogelleiche_math.Vec3.new(-70.0, -70.0, -70.0),
+                vogelleiche_math.Vec3.new(-55.0, -55.0, -55.0),
+            )
+        },
+        BvhItem3d {
+            id: 12
+            bounds: vogelleiche_shape.Aabb3d.from_min_max(
+                vogelleiche_math.Vec3.new(-2.0, 1.0, -2.0),
+                vogelleiche_math.Vec3.new(2.0, 5.0, 2.0),
+            )
+        },
+    ]
+    for i in 0..fixed.len() {
+        oct.insert(fixed[i].id, fixed[i].bounds)
+        items.push(fixed[i])
+    }
+
+    for k in 0..64 {
+        let cx = lcg_f32(mut seed, -45.0, 45.0)
+        let cy = lcg_f32(mut seed, -45.0, 45.0)
+        let cz = lcg_f32(mut seed, -45.0, 45.0)
+        let hx = lcg_f32(mut seed, 0.0, 6.0)
+        let hy = lcg_f32(mut seed, 0.0, 6.0)
+        let hz = lcg_f32(mut seed, 0.0, 6.0)
+        let id = 200 + k
+        let b = vogelleiche_shape.Aabb3d.new(
+            vogelleiche_math.Vec3.new(cx, cy, cz),
+            vogelleiche_math.Vec3.new(hx, hy, hz),
+        )
+        oct.insert(id, b)
+        items.push(BvhItem3d { id, bounds: b })
+    }
+
+    let bvh = Bvh3d.build(items.view_of())
+    assert(oct.len() == items.len())
+    assert(bvh.len() == items.len())
+
+    // Point query.
+    let pt = vogelleiche_math.Vec3.zero()
+    let exp_pt = brute_point_3d(items, pt)
+    assert(vec_u64_eq(oct.query_point(pt), exp_pt))
+    assert(vec_u64_eq(bvh.query_point(pt), exp_pt))
+
+    // AABB query.
+    let qbox = vogelleiche_shape.Aabb3d.from_min_max(
+        vogelleiche_math.Vec3.new(-15.0, -15.0, -15.0),
+        vogelleiche_math.Vec3.new(15.0, 15.0, 15.0),
+    )
+    let exp_box = brute_aabb_3d(items, qbox)
+    assert(vec_u64_eq(oct.query_aabb(qbox), exp_box))
+    assert(vec_u64_eq(bvh.query_aabb(qbox), exp_box))
+
+    // Sphere query.
+    let sphere = vogelleiche_shape.BoundingSphere.new(vogelleiche_math.Vec3.new(5.0, 5.0, 5.0), 18.0)
+    let exp_sphere = brute_sphere_3d(items, sphere)
+    assert(vec_u64_eq(oct.query_sphere(sphere), exp_sphere))
+    assert(vec_u64_eq(bvh.query_sphere(sphere), exp_sphere))
+
+    // Frustum query.
+    let frustum = vogelleiche_shape.ViewFrustum {
+        left: vogelleiche_shape.HalfSpace.new(vogelleiche_math.Vec4.new(1.0, 0.0, 0.0, 12.0))
+        right: vogelleiche_shape.HalfSpace.new(vogelleiche_math.Vec4.new(-1.0, 0.0, 0.0, 12.0))
+        top: vogelleiche_shape.HalfSpace.new(vogelleiche_math.Vec4.new(0.0, 0.0, -1.0, 12.0))
+        bottom: vogelleiche_shape.HalfSpace.new(vogelleiche_math.Vec4.new(0.0, 0.0, 1.0, 12.0))
+        near: vogelleiche_shape.HalfSpace.new(vogelleiche_math.Vec4.new(0.0, 1.0, 0.0, 0.0))
+        far: vogelleiche_shape.HalfSpace.new(vogelleiche_math.Vec4.new(0.0, -1.0, 0.0, 20.0))
+    }
+    let exp_frustum = brute_frustum_3d(items, frustum)
+    assert(vec_u64_eq(oct.query_frustum(frustum), exp_frustum))
+    assert(vec_u64_eq(bvh.query_frustum(frustum), exp_frustum))
+
+    // Ray query.
+    let ray = vogelleiche_shape.RayCast3d.new(
+        vogelleiche_math.Vec3.new(-35.0, 2.0, 0.0),
+        vogelleiche_math.Dir3.x_axis(),
+        100.0,
+    )
+    let exp_ray = brute_ray_3d(items, ray)
+    assert(vec_u64_eq(oct.query_ray(ray), exp_ray))
+    let hits = bvh.query_ray_all(ray)
+    let hit_ids: Vec<u64> = []
+    for i in 0..hits.len() {
+        hit_ids.push(hits[i].id)
+    }
+    hit_ids.sort()
+    assert(vec_u64_eq(hit_ids, exp_ray))
+    let .Some(closest) = bvh.query_ray_closest(ray) else {
+        assert(false)
+        return
+    }
+    assert(hits[0] == closest)
+
+    // Update + refit.
+    let new_b = vogelleiche_shape.Aabb3d.from_min_max(
+        vogelleiche_math.Vec3.new(30.0, 30.0, 30.0),
+        vogelleiche_math.Vec3.new(32.0, 32.0, 32.0),
+    )
+    assert(oct.update(10, new_b))
+    assert(bvh.update_bounds(10, new_b))
+    bvh.refit()
+    assert(oct.query_point(vogelleiche_math.Vec3.new(31.0, 31.0, 31.0)).contains(10))
+    assert(bvh.query_point(vogelleiche_math.Vec3.new(31.0, 31.0, 31.0)).contains(10))
+}
+
+test "triangulator 2d concave area preservation and winding normalization" {
+    // Concave L-shape: 4x4 square minus 2x2 top-right quadrant => exact area = 12.0
+    let l_shape: Vec<vogelleiche_math.Vec2> = [
+        vogelleiche_math.Vec2.new(0.0, 0.0),
+        vogelleiche_math.Vec2.new(4.0, 0.0),
+        vogelleiche_math.Vec2.new(4.0, 2.0),
+        vogelleiche_math.Vec2.new(2.0, 2.0),
+        vogelleiche_math.Vec2.new(2.0, 4.0),
+        vogelleiche_math.Vec2.new(0.0, 4.0),
+    ]
+    let tris = Triangulator.triangulate_2d(l_shape.view_of())
+    assert(tris.len() == 4)
+    let total_area: f32 = 0.0
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let a = l_shape[t.a]
+        let b = l_shape[t.b]
+        let c = l_shape[t.c]
+        let signed = ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) * 0.5
+        assert(signed > 0.0)
+        total_area = total_area + signed
+    }
+    assert(vogelleiche_math.approx_eq(total_area, 12.0, 1e-4))
+
+    // Clockwise input should normalize to positive CCW triangles with same area.
+    let cw_l: Vec<vogelleiche_math.Vec2> = [
+        vogelleiche_math.Vec2.new(0.0, 4.0),
+        vogelleiche_math.Vec2.new(2.0, 4.0),
+        vogelleiche_math.Vec2.new(2.0, 2.0),
+        vogelleiche_math.Vec2.new(4.0, 2.0),
+        vogelleiche_math.Vec2.new(4.0, 0.0),
+        vogelleiche_math.Vec2.new(0.0, 0.0),
+    ]
+    let cw_tris = Triangulator.triangulate_2d(cw_l.view_of())
+    assert(cw_tris.len() == 4)
+    let cw_area: f32 = 0.0
+    for i in 0..cw_tris.len() {
+        let t = cw_tris[i]
+        let a = cw_l[t.a]
+        let b = cw_l[t.b]
+        let c = cw_l[t.c]
+        let signed = ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) * 0.5
+        assert(signed > 0.0)
+        cw_area = cw_area + signed
+    }
+    assert(vogelleiche_math.approx_eq(cw_area, 12.0, 1e-4))
+}
+
+test "triangulator 3d and degenerate guards" {
+    // 3D tilted concave polygon on plane y = x (45 degrees), scaled by sqrt(2) on that axis.
+    let poly3: Vec<vogelleiche_math.Vec3> = [
+        vogelleiche_math.Vec3.new(0.0, 0.0, 0.0),
+        vogelleiche_math.Vec3.new(4.0, 4.0, 0.0),
+        vogelleiche_math.Vec3.new(4.0, 4.0, 2.0),
+        vogelleiche_math.Vec3.new(2.0, 2.0, 2.0),
+        vogelleiche_math.Vec3.new(2.0, 2.0, 4.0),
+        vogelleiche_math.Vec3.new(0.0, 0.0, 4.0),
+    ]
+    let tris = Triangulator.triangulate_3d(poly3.view_of())
+    assert(tris.len() == 4)
+    let area3: f32 = 0.0
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let e1 = poly3[t.b].sub(poly3[t.a])
+        let e2 = poly3[t.c].sub(poly3[t.a])
+        area3 = area3 + e1.cross(e2).length() * 0.5
+    }
+    assert(vogelleiche_math.approx_eq(area3, 12.0 * vogelleiche_math.SQRT_2, 1e-3))
+
+    // Degenerate inputs: empty, <3 vertices, collinear, NaN.
+    let empty: Vec<vogelleiche_math.Vec2> = []
+    assert(Triangulator.triangulate_2d(empty.view_of()).is_empty())
+    let collinear: Vec<vogelleiche_math.Vec2> = [
+        vogelleiche_math.Vec2.new(0.0, 0.0),
+        vogelleiche_math.Vec2.new(1.0, 0.0),
+        vogelleiche_math.Vec2.new(2.0, 0.0),
+    ]
+    assert(Triangulator.triangulate_2d(collinear.view_of()).is_empty())
+    let with_nan: Vec<vogelleiche_math.Vec2> = [
+        vogelleiche_math.Vec2.new(0.0, 0.0),
+        vogelleiche_math.Vec2.new(std.f32.NAN, 0.0),
+        vogelleiche_math.Vec2.new(0.0, 1.0),
+    ]
+    assert(Triangulator.triangulate_2d(with_nan.view_of()).is_empty())
+}

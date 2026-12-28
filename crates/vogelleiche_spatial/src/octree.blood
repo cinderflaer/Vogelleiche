@@ -1,0 +1,368 @@
+namespace vogelleiche_spatial
+
+/// Entry stored inside an `Octree`.
+@derive(Copy, Eq)
+pub struct OctEntry {
+    pub id: u64
+    pub bounds: vogelleiche_shape.Aabb3d
+}
+
+priv struct OctNode {
+    pub bounds: vogelleiche_shape.Aabb3d
+    pub depth: u64
+    pub has_children: bool
+    pub child_base: u64
+    pub entries: Vec<OctEntry>
+}
+
+/// 3D spatial index partitioning `(id, Aabb3d)` entries into octant nodes.
+///
+/// Entries that span multiple child octants or lie outside the root bounds
+/// are retained in the deepest enclosing node (or the root), so every entry
+/// is stored once and all queries remain exact with respect to brute-force scans.
+pub struct Octree {
+    priv nodes: Vec<OctNode>
+    priv item_node: Map<u64, u64>
+    priv max_depth: u64
+    priv leaf_capacity: u64
+}
+
+/// Returns `true` if `point` lies on or inside `aabb`.
+pub fn aabb3d_contains_point(aabb: vogelleiche_shape.Aabb3d, point: vogelleiche_math.Vec3) -> bool {
+    point.x >= aabb.min.x
+        && point.x <= aabb.max.x
+        && point.y >= aabb.min.y
+        && point.y <= aabb.max.y
+        && point.z >= aabb.min.z
+        && point.z <= aabb.max.z
+}
+
+priv fn aabb3d_intersects_half_space(aabb: vogelleiche_shape.Aabb3d, h: vogelleiche_shape.HalfSpace) -> bool {
+    let d = h.d()
+    if std.f32.is_infinite(d) && d > 0.0 {
+        return true
+    }
+    let n = h.normal()
+    let px = if n.x >= 0.0 { aabb.max.x } else { aabb.min.x }
+    let py = if n.y >= 0.0 { aabb.max.y } else { aabb.min.y }
+    let pz = if n.z >= 0.0 { aabb.max.z } else { aabb.min.z }
+    let p = vogelleiche_math.Vec3.new(px, py, pz)
+    n.dot(p) + d >= 0.0
+}
+
+/// Returns `true` if `aabb` is not completely outside any plane of `frustum`.
+pub fn aabb3d_intersects_frustum(aabb: vogelleiche_shape.Aabb3d, frustum: vogelleiche_shape.ViewFrustum) -> bool {
+    aabb3d_intersects_half_space(aabb, frustum.left)
+        && aabb3d_intersects_half_space(aabb, frustum.right)
+        && aabb3d_intersects_half_space(aabb, frustum.top)
+        && aabb3d_intersects_half_space(aabb, frustum.bottom)
+        && aabb3d_intersects_half_space(aabb, frustum.near)
+        && aabb3d_intersects_half_space(aabb, frustum.far)
+}
+
+/// Constructs an empty `Octree` with the given root `bounds`, `max_depth`, and `leaf_capacity`.
+pub fn Octree.new(bounds: vogelleiche_shape.Aabb3d, max_depth: u64, leaf_capacity: u64) -> Octree {
+    let cap = if leaf_capacity == 0 { 1 } else { leaf_capacity }
+    let root = OctNode {
+        bounds
+        depth: 0
+        has_children: false
+        child_base: 0
+        entries: []
+    }
+    let nodes: Vec<OctNode> = [move root]
+    Octree {
+        nodes: move nodes
+        item_node: Map.new()
+        max_depth
+        leaf_capacity: cap
+    }
+}
+
+/// Constructs an empty `Octree` with default `max_depth = 6` and `leaf_capacity = 8`.
+pub fn Octree.with_defaults(bounds: vogelleiche_shape.Aabb3d) -> Octree {
+    Octree.new(bounds, 6, 8)
+}
+
+/// Returns the number of entries stored in `tree`.
+pub fn Octree.len(tree: Octree) -> u64 {
+    tree.item_node.len()
+}
+
+/// Returns `true` if `tree` contains no entries.
+pub fn Octree.is_empty(tree: Octree) -> bool {
+    tree.item_node.is_empty()
+}
+
+/// Returns `true` if `id` is present in `tree`.
+pub fn Octree.contains(tree: Octree, id: u64) -> bool {
+    tree.item_node.contains(id)
+}
+
+/// Returns the stored `Aabb3d` for `id`, if present.
+pub fn Octree.bounds_of(tree: Octree, id: u64) -> Option<vogelleiche_shape.Aabb3d> {
+    let .Some(node_idx) = tree.item_node.lookup(id) else {
+        return .None
+    }
+    for i in 0..tree.nodes[node_idx].entries.len() {
+        let entry = tree.nodes[node_idx].entries[i]
+        if entry.id == id {
+            return .Some(entry.bounds)
+        }
+    }
+    .None
+}
+
+/// Removes all entries from `tree`, resetting it to a single empty root node.
+pub fn Octree.clear(mut tree: Octree) {
+    let root_bounds = tree.nodes[0].bounds
+    tree.nodes.clear()
+    tree.nodes.push(OctNode {
+        bounds: root_bounds
+        depth: 0
+        has_children: false
+        child_base: 0
+        entries: []
+    })
+    tree.item_node.clear()
+}
+
+priv fn oct_child_bounds(bounds: vogelleiche_shape.Aabb3d, octant: u64) -> vogelleiche_shape.Aabb3d {
+    let c = bounds.center()
+    let min_x = if (octant & 1) == 0 { bounds.min.x } else { c.x }
+    let max_x = if (octant & 1) == 0 { c.x } else { bounds.max.x }
+    let min_y = if (octant & 2) == 0 { bounds.min.y } else { c.y }
+    let max_y = if (octant & 2) == 0 { c.y } else { bounds.max.y }
+    let min_z = if (octant & 4) == 0 { bounds.min.z } else { c.z }
+    let max_z = if (octant & 4) == 0 { c.z } else { bounds.max.z }
+    vogelleiche_shape.Aabb3d.from_min_max(
+        vogelleiche_math.Vec3.new(min_x, min_y, min_z),
+        vogelleiche_math.Vec3.new(max_x, max_y, max_z),
+    )
+}
+
+priv fn find_fitting_oct_child(tree: Octree, node_idx: u64, bounds: vogelleiche_shape.Aabb3d) -> Option<u64> {
+    if !tree.nodes[node_idx].has_children {
+        return .None
+    }
+    let base = tree.nodes[node_idx].child_base
+    for o in 0..8 {
+        let child_idx = base + o
+        if tree.nodes[child_idx].bounds.contains(bounds) {
+            return .Some(child_idx)
+        }
+    }
+    .None
+}
+
+priv fn subdivide_oct_node(mut tree: Octree, node_idx: u64) {
+    let bounds = tree.nodes[node_idx].bounds
+    let next_depth = tree.nodes[node_idx].depth + 1
+    let base = tree.nodes.len()
+    for o in 0..8 {
+        tree.nodes.push(OctNode {
+            bounds: oct_child_bounds(bounds, o)
+            depth: next_depth
+            has_children: false
+            child_base: 0
+            entries: []
+        })
+    }
+    tree.nodes[node_idx].has_children = true
+    tree.nodes[node_idx].child_base = base
+
+    let kept: Vec<OctEntry> = []
+    let count = tree.nodes[node_idx].entries.len()
+    for i in 0..count {
+        let entry = tree.nodes[node_idx].entries[i]
+        match find_fitting_oct_child(tree, node_idx, entry.bounds) {
+            .Some(child_idx) => {
+                tree.nodes[child_idx].entries.push(entry)
+                tree.item_node.insert(entry.id, child_idx)
+            }
+            .None => {
+                kept.push(entry)
+            }
+        }
+    }
+    tree.nodes[node_idx].entries = move kept
+}
+
+/// Inserts `(id, bounds)` into `tree`. If `id` already exists, replaces its bounds.
+pub fn Octree.insert(mut tree: Octree, id: u64, bounds: vogelleiche_shape.Aabb3d) {
+    if tree.item_node.contains(id) {
+        let _ = tree.remove(id)
+    }
+    let curr: u64 = 0
+    while tree.nodes[curr].has_children {
+        match find_fitting_oct_child(tree, curr, bounds) {
+            .Some(child_idx) => {
+                curr = child_idx
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    tree.nodes[curr].entries.push(OctEntry { id, bounds })
+    tree.item_node.insert(id, curr)
+    if !tree.nodes[curr].has_children
+        && tree.nodes[curr].entries.len() > tree.leaf_capacity
+        && tree.nodes[curr].depth < tree.max_depth
+    {
+        subdivide_oct_node(mut tree, curr)
+    }
+}
+
+/// Removes `id` from `tree`. Returns `true` if `id` existed and was removed.
+pub fn Octree.remove(mut tree: Octree, id: u64) -> bool {
+    let .Some(node_idx) = tree.item_node.remove(id) else {
+        return false
+    }
+    let count = tree.nodes[node_idx].entries.len()
+    for i in 0..count {
+        if tree.nodes[node_idx].entries[i].id == id {
+            let last = count - 1
+            if i != last {
+                tree.nodes[node_idx].entries[i] = tree.nodes[node_idx].entries[last]
+            }
+            let _ = (try tree.nodes[node_idx].entries.pop()).ok()
+            return true
+        }
+    }
+    false
+}
+
+/// Updates the bounds of an existing `id` in `tree`. Returns `false` if `id` is not present.
+pub fn Octree.update(mut tree: Octree, id: u64, new_bounds: vogelleiche_shape.Aabb3d) -> bool {
+    if !tree.remove(id) {
+        return false
+    }
+    tree.insert(id, new_bounds)
+    true
+}
+
+/// Returns sorted IDs of all entries whose bounds contain `point`.
+pub fn Octree.query_point(tree: Octree, point: vogelleiche_math.Vec3) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(node_idx) {
+        for i in 0..tree.nodes[node_idx].entries.len() {
+            let entry = tree.nodes[node_idx].entries[i]
+            if aabb3d_contains_point(entry.bounds, point) {
+                out.push(entry.id)
+            }
+        }
+        if tree.nodes[node_idx].has_children {
+            let base = tree.nodes[node_idx].child_base
+            for o in 0..8 {
+                let child_idx = base + o
+                if aabb3d_contains_point(tree.nodes[child_idx].bounds, point) {
+                    stack.push(child_idx)
+                }
+            }
+        }
+    }
+    out.sort()
+    move out
+}
+
+/// Returns sorted IDs of all entries whose bounds intersect `query`.
+pub fn Octree.query_aabb(tree: Octree, query: vogelleiche_shape.Aabb3d) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(node_idx) {
+        for i in 0..tree.nodes[node_idx].entries.len() {
+            let entry = tree.nodes[node_idx].entries[i]
+            if entry.bounds.intersects(query) {
+                out.push(entry.id)
+            }
+        }
+        if tree.nodes[node_idx].has_children {
+            let base = tree.nodes[node_idx].child_base
+            for o in 0..8 {
+                let child_idx = base + o
+                if tree.nodes[child_idx].bounds.intersects(query) {
+                    stack.push(child_idx)
+                }
+            }
+        }
+    }
+    out.sort()
+    move out
+}
+
+/// Returns sorted IDs of all entries whose bounds intersect `sphere`.
+pub fn Octree.query_sphere(tree: Octree, sphere: vogelleiche_shape.BoundingSphere) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(node_idx) {
+        for i in 0..tree.nodes[node_idx].entries.len() {
+            let entry = tree.nodes[node_idx].entries[i]
+            if entry.bounds.intersects_sphere(sphere) {
+                out.push(entry.id)
+            }
+        }
+        if tree.nodes[node_idx].has_children {
+            let base = tree.nodes[node_idx].child_base
+            for o in 0..8 {
+                let child_idx = base + o
+                if tree.nodes[child_idx].bounds.intersects_sphere(sphere) {
+                    stack.push(child_idx)
+                }
+            }
+        }
+    }
+    out.sort()
+    move out
+}
+
+/// Returns sorted IDs of all entries whose bounds intersect `frustum`.
+pub fn Octree.query_frustum(tree: Octree, frustum: vogelleiche_shape.ViewFrustum) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(node_idx) {
+        for i in 0..tree.nodes[node_idx].entries.len() {
+            let entry = tree.nodes[node_idx].entries[i]
+            if aabb3d_intersects_frustum(entry.bounds, frustum) {
+                out.push(entry.id)
+            }
+        }
+        if tree.nodes[node_idx].has_children {
+            let base = tree.nodes[node_idx].child_base
+            for o in 0..8 {
+                let child_idx = base + o
+                if aabb3d_intersects_frustum(tree.nodes[child_idx].bounds, frustum) {
+                    stack.push(child_idx)
+                }
+            }
+        }
+    }
+    out.sort()
+    move out
+}
+
+/// Returns sorted IDs of all entries intersected by `ray`.
+pub fn Octree.query_ray(tree: Octree, ray: vogelleiche_shape.RayCast3d) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(node_idx) {
+        for i in 0..tree.nodes[node_idx].entries.len() {
+            let entry = tree.nodes[node_idx].entries[i]
+            if ray.intersects_aabb(entry.bounds) {
+                out.push(entry.id)
+            }
+        }
+        if tree.nodes[node_idx].has_children {
+            let base = tree.nodes[node_idx].child_base
+            for o in 0..8 {
+                let child_idx = base + o
+                if ray.intersects_aabb(tree.nodes[child_idx].bounds) {
+                    stack.push(child_idx)
+                }
+            }
+        }
+    }
+    out.sort()
+    move out
+}

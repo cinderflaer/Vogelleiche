@@ -1,0 +1,305 @@
+namespace vogelleiche_spatial
+
+/// Entry stored inside a `QuadTree`.
+@derive(Copy, Eq)
+pub struct QuadEntry {
+    pub id: u64
+    pub bounds: vogelleiche_shape.Aabb2d
+}
+
+/// Ray hit returned by 2D spatial queries.
+@derive(Copy, Eq)
+pub struct SpatialRayHit {
+    pub id: u64
+    pub distance: f32
+}
+
+priv struct QuadNode {
+    pub bounds: vogelleiche_shape.Aabb2d
+    pub depth: u64
+    pub has_children: bool
+    pub child_base: u64
+    pub entries: Vec<QuadEntry>
+}
+
+/// 2D spatial index partitioning `(id, Aabb2d)` entries into quadrant nodes.
+///
+/// Entries that span multiple child quadrants or lie outside the root bounds
+/// are retained in the deepest enclosing node (or the root), so every entry
+/// is stored once and all queries remain exact with respect to brute-force scans.
+pub struct QuadTree {
+    priv nodes: Vec<QuadNode>
+    priv item_node: Map<u64, u64>
+    priv max_depth: u64
+    priv leaf_capacity: u64
+}
+
+/// Returns `true` if `point` lies on or inside `aabb`.
+pub fn aabb2d_contains_point(aabb: vogelleiche_shape.Aabb2d, point: vogelleiche_math.Vec2) -> bool {
+    point.x >= aabb.min.x
+        && point.x <= aabb.max.x
+        && point.y >= aabb.min.y
+        && point.y <= aabb.max.y
+}
+
+/// Constructs an empty `QuadTree` with the given root `bounds`, `max_depth`, and `leaf_capacity`.
+pub fn QuadTree.new(bounds: vogelleiche_shape.Aabb2d, max_depth: u64, leaf_capacity: u64) -> QuadTree {
+    let cap = if leaf_capacity == 0 { 1 } else { leaf_capacity }
+    let root = QuadNode {
+        bounds
+        depth: 0
+        has_children: false
+        child_base: 0
+        entries: []
+    }
+    let nodes: Vec<QuadNode> = [move root]
+    QuadTree {
+        nodes: move nodes
+        item_node: Map.new()
+        max_depth
+        leaf_capacity: cap
+    }
+}
+
+/// Constructs an empty `QuadTree` with default `max_depth = 8` and `leaf_capacity = 8`.
+pub fn QuadTree.with_defaults(bounds: vogelleiche_shape.Aabb2d) -> QuadTree {
+    QuadTree.new(bounds, 8, 8)
+}
+
+/// Returns the number of entries stored in `tree`.
+pub fn QuadTree.len(tree: QuadTree) -> u64 {
+    tree.item_node.len()
+}
+
+/// Returns `true` if `tree` contains no entries.
+pub fn QuadTree.is_empty(tree: QuadTree) -> bool {
+    tree.item_node.is_empty()
+}
+
+/// Returns `true` if `id` is present in `tree`.
+pub fn QuadTree.contains(tree: QuadTree, id: u64) -> bool {
+    tree.item_node.contains(id)
+}
+
+/// Returns the stored `Aabb2d` for `id`, if present.
+pub fn QuadTree.bounds_of(tree: QuadTree, id: u64) -> Option<vogelleiche_shape.Aabb2d> {
+    let .Some(node_idx) = tree.item_node.lookup(id) else {
+        return .None
+    }
+    for i in 0..tree.nodes[node_idx].entries.len() {
+        let entry = tree.nodes[node_idx].entries[i]
+        if entry.id == id {
+            return .Some(entry.bounds)
+        }
+    }
+    .None
+}
+
+/// Removes all entries from `tree`, resetting it to a single empty root node.
+pub fn QuadTree.clear(mut tree: QuadTree) {
+    let root_bounds = tree.nodes[0].bounds
+    tree.nodes.clear()
+    tree.nodes.push(QuadNode {
+        bounds: root_bounds
+        depth: 0
+        has_children: false
+        child_base: 0
+        entries: []
+    })
+    tree.item_node.clear()
+}
+
+priv fn quad_child_bounds(bounds: vogelleiche_shape.Aabb2d, quadrant: u64) -> vogelleiche_shape.Aabb2d {
+    let c = bounds.center()
+    if quadrant == 0 {
+        vogelleiche_shape.Aabb2d.from_min_max(bounds.min, c)
+    } else if quadrant == 1 {
+        vogelleiche_shape.Aabb2d.from_min_max(
+            vogelleiche_math.Vec2.new(c.x, bounds.min.y),
+            vogelleiche_math.Vec2.new(bounds.max.x, c.y),
+        )
+    } else if quadrant == 2 {
+        vogelleiche_shape.Aabb2d.from_min_max(
+            vogelleiche_math.Vec2.new(bounds.min.x, c.y),
+            vogelleiche_math.Vec2.new(c.x, bounds.max.y),
+        )
+    } else {
+        vogelleiche_shape.Aabb2d.from_min_max(c, bounds.max)
+    }
+}
+
+priv fn find_fitting_quad_child(tree: QuadTree, node_idx: u64, bounds: vogelleiche_shape.Aabb2d) -> Option<u64> {
+    if !tree.nodes[node_idx].has_children {
+        return .None
+    }
+    let base = tree.nodes[node_idx].child_base
+    for q in 0..4 {
+        let child_idx = base + q
+        if tree.nodes[child_idx].bounds.contains(bounds) {
+            return .Some(child_idx)
+        }
+    }
+    .None
+}
+
+priv fn subdivide_quad_node(mut tree: QuadTree, node_idx: u64) {
+    let bounds = tree.nodes[node_idx].bounds
+    let next_depth = tree.nodes[node_idx].depth + 1
+    let base = tree.nodes.len()
+    for q in 0..4 {
+        tree.nodes.push(QuadNode {
+            bounds: quad_child_bounds(bounds, q)
+            depth: next_depth
+            has_children: false
+            child_base: 0
+            entries: []
+        })
+    }
+    tree.nodes[node_idx].has_children = true
+    tree.nodes[node_idx].child_base = base
+
+    let kept: Vec<QuadEntry> = []
+    let count = tree.nodes[node_idx].entries.len()
+    for i in 0..count {
+        let entry = tree.nodes[node_idx].entries[i]
+        match find_fitting_quad_child(tree, node_idx, entry.bounds) {
+            .Some(child_idx) => {
+                tree.nodes[child_idx].entries.push(entry)
+                tree.item_node.insert(entry.id, child_idx)
+            }
+            .None => {
+                kept.push(entry)
+            }
+        }
+    }
+    tree.nodes[node_idx].entries = move kept
+}
+
+/// Inserts `(id, bounds)` into `tree`. If `id` already exists, replaces its bounds.
+pub fn QuadTree.insert(mut tree: QuadTree, id: u64, bounds: vogelleiche_shape.Aabb2d) {
+    if tree.item_node.contains(id) {
+        let _ = tree.remove(id)
+    }
+    let curr: u64 = 0
+    while tree.nodes[curr].has_children {
+        match find_fitting_quad_child(tree, curr, bounds) {
+            .Some(child_idx) => {
+                curr = child_idx
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    tree.nodes[curr].entries.push(QuadEntry { id, bounds })
+    tree.item_node.insert(id, curr)
+    if !tree.nodes[curr].has_children
+        && tree.nodes[curr].entries.len() > tree.leaf_capacity
+        && tree.nodes[curr].depth < tree.max_depth
+    {
+        subdivide_quad_node(mut tree, curr)
+    }
+}
+
+/// Removes `id` from `tree`. Returns `true` if `id` existed and was removed.
+pub fn QuadTree.remove(mut tree: QuadTree, id: u64) -> bool {
+    let .Some(node_idx) = tree.item_node.remove(id) else {
+        return false
+    }
+    let count = tree.nodes[node_idx].entries.len()
+    for i in 0..count {
+        if tree.nodes[node_idx].entries[i].id == id {
+            let last = count - 1
+            if i != last {
+                tree.nodes[node_idx].entries[i] = tree.nodes[node_idx].entries[last]
+            }
+            let _ = (try tree.nodes[node_idx].entries.pop()).ok()
+            return true
+        }
+    }
+    false
+}
+
+/// Updates the bounds of an existing `id` in `tree`. Returns `false` if `id` is not present.
+pub fn QuadTree.update(mut tree: QuadTree, id: u64, new_bounds: vogelleiche_shape.Aabb2d) -> bool {
+    if !tree.remove(id) {
+        return false
+    }
+    tree.insert(id, new_bounds)
+    true
+}
+
+/// Returns sorted IDs of all entries whose bounds contain `point`.
+pub fn QuadTree.query_point(tree: QuadTree, point: vogelleiche_math.Vec2) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(node_idx) {
+        for i in 0..tree.nodes[node_idx].entries.len() {
+            let entry = tree.nodes[node_idx].entries[i]
+            if aabb2d_contains_point(entry.bounds, point) {
+                out.push(entry.id)
+            }
+        }
+        if tree.nodes[node_idx].has_children {
+            let base = tree.nodes[node_idx].child_base
+            for q in 0..4 {
+                let child_idx = base + q
+                if aabb2d_contains_point(tree.nodes[child_idx].bounds, point) {
+                    stack.push(child_idx)
+                }
+            }
+        }
+    }
+    out.sort()
+    move out
+}
+
+/// Returns sorted IDs of all entries whose bounds intersect `query`.
+pub fn QuadTree.query_aabb(tree: QuadTree, query: vogelleiche_shape.Aabb2d) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(node_idx) {
+        for i in 0..tree.nodes[node_idx].entries.len() {
+            let entry = tree.nodes[node_idx].entries[i]
+            if entry.bounds.intersects(query) {
+                out.push(entry.id)
+            }
+        }
+        if tree.nodes[node_idx].has_children {
+            let base = tree.nodes[node_idx].child_base
+            for q in 0..4 {
+                let child_idx = base + q
+                if tree.nodes[child_idx].bounds.intersects(query) {
+                    stack.push(child_idx)
+                }
+            }
+        }
+    }
+    out.sort()
+    move out
+}
+
+/// Returns sorted IDs of all entries intersected by `ray`.
+pub fn QuadTree.query_ray(tree: QuadTree, ray: vogelleiche_shape.RayCast2d) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(node_idx) {
+        for i in 0..tree.nodes[node_idx].entries.len() {
+            let entry = tree.nodes[node_idx].entries[i]
+            if ray.intersects_aabb(entry.bounds) {
+                out.push(entry.id)
+            }
+        }
+        if tree.nodes[node_idx].has_children {
+            let base = tree.nodes[node_idx].child_base
+            for q in 0..4 {
+                let child_idx = base + q
+                if ray.intersects_aabb(tree.nodes[child_idx].bounds) {
+                    stack.push(child_idx)
+                }
+            }
+        }
+    }
+    out.sort()
+    move out
+}

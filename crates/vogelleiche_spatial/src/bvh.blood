@@ -1,0 +1,849 @@
+namespace vogelleiche_spatial
+
+priv const BVH_LEAF_SIZE: u64 = 4
+priv const BVH_SAH_BINS: u64 = 8
+
+/// Indexed 2D item stored in a `Bvh2d`.
+@derive(Copy, Eq)
+pub struct BvhItem2d {
+    pub id: u64
+    pub bounds: vogelleiche_shape.Aabb2d
+}
+
+/// Indexed 3D item stored in a `Bvh3d`.
+@derive(Copy, Eq)
+pub struct BvhItem3d {
+    pub id: u64
+    pub bounds: vogelleiche_shape.Aabb3d
+}
+
+/// Hit result returned by `Bvh2d` / `Bvh3d` ray queries.
+@derive(Copy, Eq)
+pub struct BvhRayHit {
+    pub id: u64
+    pub distance: f32
+}
+
+@derive(Copy, Eq)
+priv struct BvhNode2d {
+    pub bounds: vogelleiche_shape.Aabb2d
+    pub left: u64
+    pub right: u64
+    pub start: u64
+    pub count: u64
+}
+
+@derive(Copy, Eq)
+priv struct BvhNode3d {
+    pub bounds: vogelleiche_shape.Aabb3d
+    pub left: u64
+    pub right: u64
+    pub start: u64
+    pub count: u64
+}
+
+/// 2D Bounding Volume Hierarchy built with binned SAH / midpoint splitting and bottom-up refit.
+pub struct Bvh2d {
+    priv nodes: Vec<BvhNode2d>
+    priv items: Vec<BvhItem2d>
+    priv id_to_index: Map<u64, u64>
+}
+
+/// 3D Bounding Volume Hierarchy built with binned SAH / midpoint splitting and bottom-up refit.
+pub struct Bvh3d {
+    priv nodes: Vec<BvhNode3d>
+    priv items: Vec<BvhItem3d>
+    priv id_to_index: Map<u64, u64>
+}
+
+priv fn compare_ray_hits(a: BvhRayHit, b: BvhRayHit) -> Ordering {
+    if a.distance < b.distance {
+        Ordering.Less
+    } else if a.distance > b.distance {
+        Ordering.Greater
+    } else if a.id < b.id {
+        Ordering.Less
+    } else if a.id > b.id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn hit_is_closer(candidate: BvhRayHit, best: BvhRayHit) -> bool {
+    if candidate.distance < best.distance {
+        true
+    } else if candidate.distance > best.distance {
+        false
+    } else {
+        candidate.id < best.id
+    }
+}
+
+priv fn aabb2d_perimeter(aabb: vogelleiche_shape.Aabb2d) -> f32 {
+    let ext = aabb.max.sub(aabb.min).max(vogelleiche_math.Vec2.zero())
+    2.0 * (ext.x + ext.y)
+}
+
+priv fn compute_range_bounds_2d(items: Vec<BvhItem2d>, start: u64, count: u64) -> vogelleiche_shape.Aabb2d {
+    let b = items[start].bounds
+    for i in (start + 1)..(start + count) {
+        b = b.merge(items[i].bounds)
+    }
+    b
+}
+
+priv fn centroid_axis_2d(aabb: vogelleiche_shape.Aabb2d, axis: u64) -> f32 {
+    let c = aabb.center()
+    if axis == 0 { c.x } else { c.y }
+}
+
+priv fn partition_items_2d(
+    mut items: Vec<BvhItem2d>,
+    start: u64,
+    count: u64,
+    axis: u64,
+    split_pos: f32,
+) -> u64 {
+    let left = start
+    let right = start + count
+    while left < right {
+        if centroid_axis_2d(items[left].bounds, axis) < split_pos {
+            left = left + 1
+        } else {
+            right = right - 1
+            let tmp = items[left]
+            items[left] = items[right]
+            items[right] = tmp
+        }
+    }
+    left
+}
+
+priv fn choose_split_2d(items: Vec<BvhItem2d>, start: u64, count: u64) -> (u64, f32) {
+    let c_first = items[start].bounds.center()
+    let cmin = c_first
+    let cmax = c_first
+    for i in (start + 1)..(start + count) {
+        let c = items[i].bounds.center()
+        cmin = cmin.min(c)
+        cmax = cmax.max(c)
+    }
+
+    let best_axis: u64 = 0
+    let best_pos: f32 = (cmin.x + cmax.x) * 0.5
+    let best_cost: f32 = std.f32.INFINITY
+
+    for axis in 0..2 {
+        let lo = if axis == 0 { cmin.x } else { cmin.y }
+        let hi = if axis == 0 { cmax.x } else { cmax.y }
+        let span = hi - lo
+        if span <= 1e-6 || !std.f32.is_finite(span) {
+            continue
+        }
+        for b in 1..BVH_SAH_BINS {
+            let split_pos = lo + span * (b.to_f32() / BVH_SAH_BINS.to_f32())
+            let l_count: u64 = 0
+            let r_count: u64 = 0
+            let l_bounds = items[start].bounds
+            let r_bounds = items[start].bounds
+            for i in start..(start + count) {
+                let item = items[i]
+                if centroid_axis_2d(item.bounds, axis) < split_pos {
+                    if l_count == 0 {
+                        l_bounds = item.bounds
+                    } else {
+                        l_bounds = l_bounds.merge(item.bounds)
+                    }
+                    l_count = l_count + 1
+                } else {
+                    if r_count == 0 {
+                        r_bounds = item.bounds
+                    } else {
+                        r_bounds = r_bounds.merge(item.bounds)
+                    }
+                    r_count = r_count + 1
+                }
+            }
+            if l_count > 0 && r_count > 0 {
+                let cost = l_count.to_f32() * aabb2d_perimeter(l_bounds)
+                    + r_count.to_f32() * aabb2d_perimeter(r_bounds)
+                if cost < best_cost {
+                    best_cost = cost
+                    best_axis = axis
+                    best_pos = split_pos
+                }
+            }
+        }
+    }
+
+    if std.f32.is_infinite(best_cost) {
+        let ext = cmax.sub(cmin)
+        if ext.y > ext.x {
+            best_axis = 1
+            best_pos = (cmin.y + cmax.y) * 0.5
+        } else {
+            best_axis = 0
+            best_pos = (cmin.x + cmax.x) * 0.5
+        }
+    }
+    (best_axis, best_pos)
+}
+
+priv fn build_bvh2d_recursive(
+    mut nodes: Vec<BvhNode2d>,
+    mut items: Vec<BvhItem2d>,
+    start: u64,
+    count: u64,
+) -> u64 {
+    let bounds = compute_range_bounds_2d(items, start, count)
+    let node_idx = nodes.len()
+    nodes.push(BvhNode2d {
+        bounds
+        left: 0
+        right: 0
+        start
+        count
+    })
+    if count <= BVH_LEAF_SIZE {
+        return node_idx
+    }
+
+    let (axis, split_pos) = choose_split_2d(items, start, count)
+    let mid = partition_items_2d(mut items, start, count, axis, split_pos)
+    if mid == start || mid == start + count {
+        mid = start + (count / 2)
+    }
+
+    let left_count = mid - start
+    let right_count = (start + count) - mid
+    let left_idx = build_bvh2d_recursive(mut nodes, mut items, start, left_count)
+    let right_idx = build_bvh2d_recursive(mut nodes, mut items, mid, right_count)
+
+    nodes[node_idx].left = left_idx
+    nodes[node_idx].right = right_idx
+    nodes[node_idx].count = 0
+    node_idx
+}
+
+/// Builds a `Bvh2d` over `items` using binned SAH with midpoint/median fallback.
+pub fn Bvh2d.build(items: [BvhItem2d]) -> Bvh2d {
+    let owned: Vec<BvhItem2d> = []
+    owned.reserve(items.len())
+    for i in 0..items.len() {
+        owned.push(items[i])
+    }
+    let nodes: Vec<BvhNode2d> = []
+    if !owned.is_empty() {
+        let _ = build_bvh2d_recursive(mut nodes, mut owned, 0, owned.len())
+    }
+    let id_to_index: Map<u64, u64> = Map.new()
+    for i in 0..owned.len() {
+        id_to_index.insert(owned[i].id, i)
+    }
+    Bvh2d {
+        nodes: move nodes
+        items: move owned
+        id_to_index: move id_to_index
+    }
+}
+
+/// Returns the number of items indexed in `bvh`.
+pub fn Bvh2d.len(bvh: Bvh2d) -> u64 {
+    bvh.items.len()
+}
+
+/// Returns `true` if `bvh` has no items.
+pub fn Bvh2d.is_empty(bvh: Bvh2d) -> bool {
+    bvh.items.is_empty()
+}
+
+/// Updates the stored bounds for `id` without immediately refitting parent nodes.
+/// Call `Bvh2d.refit` after one or more updates to restore tight hierarchy bounds.
+pub fn Bvh2d.update_bounds(mut bvh: Bvh2d, id: u64, new_bounds: vogelleiche_shape.Aabb2d) -> bool {
+    let .Some(idx) = bvh.id_to_index.lookup(id) else {
+        return false
+    }
+    bvh.items[idx].bounds = new_bounds
+    true
+}
+
+/// Recomputes all node AABBs bottom-up after item bounds have been modified.
+pub fn Bvh2d.refit(mut bvh: Bvh2d) {
+    if bvh.nodes.is_empty() {
+        return
+    }
+    let i = bvh.nodes.len()
+    while i > 0 {
+        i = i - 1
+        let count = bvh.nodes[i].count
+        if count > 0 {
+            bvh.nodes[i].bounds = compute_range_bounds_2d(bvh.items, bvh.nodes[i].start, count)
+        } else {
+            let l = bvh.nodes[i].left
+            let r = bvh.nodes[i].right
+            bvh.nodes[i].bounds = bvh.nodes[l].bounds.merge(bvh.nodes[r].bounds)
+        }
+    }
+}
+
+/// Returns sorted IDs of all items whose bounds contain `point`.
+pub fn Bvh2d.query_point(bvh: Bvh2d, point: vogelleiche_math.Vec2) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if bvh.nodes.is_empty() {
+        return move out
+    }
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(idx) {
+        let node = bvh.nodes[idx]
+        if !aabb2d_contains_point(node.bounds, point) {
+            continue
+        }
+        if node.count > 0 {
+            for i in node.start..(node.start + node.count) {
+                let item = bvh.items[i]
+                if aabb2d_contains_point(item.bounds, point) {
+                    out.push(item.id)
+                }
+            }
+        } else {
+            stack.push(node.right)
+            stack.push(node.left)
+        }
+    }
+    out.sort()
+    move out
+}
+
+/// Returns sorted IDs of all items whose bounds intersect `query`.
+pub fn Bvh2d.query_aabb(bvh: Bvh2d, query: vogelleiche_shape.Aabb2d) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if bvh.nodes.is_empty() {
+        return move out
+    }
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(idx) {
+        let node = bvh.nodes[idx]
+        if !node.bounds.intersects(query) {
+            continue
+        }
+        if node.count > 0 {
+            for i in node.start..(node.start + node.count) {
+                let item = bvh.items[i]
+                if item.bounds.intersects(query) {
+                    out.push(item.id)
+                }
+            }
+        } else {
+            stack.push(node.right)
+            stack.push(node.left)
+        }
+    }
+    out.sort()
+    move out
+}
+
+/// Returns all items intersected by `ray`, sorted deterministically by `(distance, id)`.
+pub fn Bvh2d.query_ray_all(bvh: Bvh2d, ray: vogelleiche_shape.RayCast2d) -> Vec<BvhRayHit> {
+    let out: Vec<BvhRayHit> = []
+    if bvh.nodes.is_empty() {
+        return move out
+    }
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(idx) {
+        let node = bvh.nodes[idx]
+        if !ray.intersects_aabb(node.bounds) {
+            continue
+        }
+        if node.count > 0 {
+            for i in node.start..(node.start + node.count) {
+                let item = bvh.items[i]
+                match ray.aabb_intersection_at(item.bounds) {
+                    .Some(dist) => out.push(BvhRayHit { id: item.id, distance: dist })
+                    .None => {}
+                }
+            }
+        } else {
+            stack.push(node.right)
+            stack.push(node.left)
+        }
+    }
+    out.sort_by { a, b => compare_ray_hits(a, b) }
+    move out
+}
+
+/// Returns the closest item intersected by `ray`, breaking ties deterministically by smaller `id`.
+pub fn Bvh2d.query_ray_closest(bvh: Bvh2d, ray: vogelleiche_shape.RayCast2d) -> Option<BvhRayHit> {
+    if bvh.nodes.is_empty() {
+        return .None
+    }
+    let best: Option<BvhRayHit> = .None
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(idx) {
+        let node = bvh.nodes[idx]
+        let .Some(node_dist) = ray.aabb_intersection_at(node.bounds) else {
+            continue
+        }
+        match best {
+            .Some(b) => {
+                if node_dist > b.distance {
+                    continue
+                }
+            }
+            .None => {}
+        }
+        if node.count > 0 {
+            for i in node.start..(node.start + node.count) {
+                let item = bvh.items[i]
+                match ray.aabb_intersection_at(item.bounds) {
+                    .Some(dist) => {
+                        let cand = BvhRayHit { id: item.id, distance: dist }
+                        match best {
+                            .Some(b) => {
+                                if hit_is_closer(cand, b) {
+                                    best = .Some(cand)
+                                }
+                            }
+                            .None => {
+                                best = .Some(cand)
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        } else {
+            let l_hit = ray.aabb_intersection_at(bvh.nodes[node.left].bounds)
+            let r_hit = ray.aabb_intersection_at(bvh.nodes[node.right].bounds)
+            match (l_hit, r_hit) {
+                (.Some(ld), .Some(rd)) => {
+                    if ld <= rd {
+                        stack.push(node.right)
+                        stack.push(node.left)
+                    } else {
+                        stack.push(node.left)
+                        stack.push(node.right)
+                    }
+                }
+                (.Some(_), .None) => stack.push(node.left)
+                (.None, .Some(_)) => stack.push(node.right)
+                (.None, .None) => {}
+            }
+        }
+    }
+    best
+}
+
+priv fn compute_range_bounds_3d(items: Vec<BvhItem3d>, start: u64, count: u64) -> vogelleiche_shape.Aabb3d {
+    let b = items[start].bounds
+    for i in (start + 1)..(start + count) {
+        b = b.merge(items[i].bounds)
+    }
+    b
+}
+
+priv fn centroid_axis_3d(aabb: vogelleiche_shape.Aabb3d, axis: u64) -> f32 {
+    let c = aabb.center()
+    if axis == 0 {
+        c.x
+    } else if axis == 1 {
+        c.y
+    } else {
+        c.z
+    }
+}
+
+priv fn partition_items_3d(
+    mut items: Vec<BvhItem3d>,
+    start: u64,
+    count: u64,
+    axis: u64,
+    split_pos: f32,
+) -> u64 {
+    let left = start
+    let right = start + count
+    while left < right {
+        if centroid_axis_3d(items[left].bounds, axis) < split_pos {
+            left = left + 1
+        } else {
+            right = right - 1
+            let tmp = items[left]
+            items[left] = items[right]
+            items[right] = tmp
+        }
+    }
+    left
+}
+
+priv fn choose_split_3d(items: Vec<BvhItem3d>, start: u64, count: u64) -> (u64, f32) {
+    let c_first = items[start].bounds.center()
+    let cmin = c_first
+    let cmax = c_first
+    for i in (start + 1)..(start + count) {
+        let c = items[i].bounds.center()
+        cmin = cmin.min(c)
+        cmax = cmax.max(c)
+    }
+
+    let best_axis: u64 = 0
+    let best_pos: f32 = (cmin.x + cmax.x) * 0.5
+    let best_cost: f32 = std.f32.INFINITY
+
+    for axis in 0..3 {
+        let lo = if axis == 0 { cmin.x } else if axis == 1 { cmin.y } else { cmin.z }
+        let hi = if axis == 0 { cmax.x } else if axis == 1 { cmax.y } else { cmax.z }
+        let span = hi - lo
+        if span <= 1e-6 || !std.f32.is_finite(span) {
+            continue
+        }
+        for b in 1..BVH_SAH_BINS {
+            let split_pos = lo + span * (b.to_f32() / BVH_SAH_BINS.to_f32())
+            let l_count: u64 = 0
+            let r_count: u64 = 0
+            let l_bounds = items[start].bounds
+            let r_bounds = items[start].bounds
+            for i in start..(start + count) {
+                let item = items[i]
+                if centroid_axis_3d(item.bounds, axis) < split_pos {
+                    if l_count == 0 {
+                        l_bounds = item.bounds
+                    } else {
+                        l_bounds = l_bounds.merge(item.bounds)
+                    }
+                    l_count = l_count + 1
+                } else {
+                    if r_count == 0 {
+                        r_bounds = item.bounds
+                    } else {
+                        r_bounds = r_bounds.merge(item.bounds)
+                    }
+                    r_count = r_count + 1
+                }
+            }
+            if l_count > 0 && r_count > 0 {
+                let cost = l_count.to_f32() * l_bounds.visible_area()
+                    + r_count.to_f32() * r_bounds.visible_area()
+                if cost < best_cost {
+                    best_cost = cost
+                    best_axis = axis
+                    best_pos = split_pos
+                }
+            }
+        }
+    }
+
+    if std.f32.is_infinite(best_cost) {
+        let ext = cmax.sub(cmin)
+        if ext.y >= ext.x && ext.y >= ext.z {
+            best_axis = 1
+            best_pos = (cmin.y + cmax.y) * 0.5
+        } else if ext.z >= ext.x && ext.z >= ext.y {
+            best_axis = 2
+            best_pos = (cmin.z + cmax.z) * 0.5
+        } else {
+            best_axis = 0
+            best_pos = (cmin.x + cmax.x) * 0.5
+        }
+    }
+    (best_axis, best_pos)
+}
+
+priv fn build_bvh3d_recursive(
+    mut nodes: Vec<BvhNode3d>,
+    mut items: Vec<BvhItem3d>,
+    start: u64,
+    count: u64,
+) -> u64 {
+    let bounds = compute_range_bounds_3d(items, start, count)
+    let node_idx = nodes.len()
+    nodes.push(BvhNode3d {
+        bounds
+        left: 0
+        right: 0
+        start
+        count
+    })
+    if count <= BVH_LEAF_SIZE {
+        return node_idx
+    }
+
+    let (axis, split_pos) = choose_split_3d(items, start, count)
+    let mid = partition_items_3d(mut items, start, count, axis, split_pos)
+    if mid == start || mid == start + count {
+        mid = start + (count / 2)
+    }
+
+    let left_count = mid - start
+    let right_count = (start + count) - mid
+    let left_idx = build_bvh3d_recursive(mut nodes, mut items, start, left_count)
+    let right_idx = build_bvh3d_recursive(mut nodes, mut items, mid, right_count)
+
+    nodes[node_idx].left = left_idx
+    nodes[node_idx].right = right_idx
+    nodes[node_idx].count = 0
+    node_idx
+}
+
+/// Builds a `Bvh3d` over `items` using binned SAH with midpoint/median fallback.
+pub fn Bvh3d.build(items: [BvhItem3d]) -> Bvh3d {
+    let owned: Vec<BvhItem3d> = []
+    owned.reserve(items.len())
+    for i in 0..items.len() {
+        owned.push(items[i])
+    }
+    let nodes: Vec<BvhNode3d> = []
+    if !owned.is_empty() {
+        let _ = build_bvh3d_recursive(mut nodes, mut owned, 0, owned.len())
+    }
+    let id_to_index: Map<u64, u64> = Map.new()
+    for i in 0..owned.len() {
+        id_to_index.insert(owned[i].id, i)
+    }
+    Bvh3d {
+        nodes: move nodes
+        items: move owned
+        id_to_index: move id_to_index
+    }
+}
+
+/// Returns the number of items indexed in `bvh`.
+pub fn Bvh3d.len(bvh: Bvh3d) -> u64 {
+    bvh.items.len()
+}
+
+/// Returns `true` if `bvh` has no items.
+pub fn Bvh3d.is_empty(bvh: Bvh3d) -> bool {
+    bvh.items.is_empty()
+}
+
+/// Updates the stored bounds for `id` without immediately refitting parent nodes.
+/// Call `Bvh3d.refit` after one or more updates to restore tight hierarchy bounds.
+pub fn Bvh3d.update_bounds(mut bvh: Bvh3d, id: u64, new_bounds: vogelleiche_shape.Aabb3d) -> bool {
+    let .Some(idx) = bvh.id_to_index.lookup(id) else {
+        return false
+    }
+    bvh.items[idx].bounds = new_bounds
+    true
+}
+
+/// Recomputes all node AABBs bottom-up after item bounds have been modified.
+pub fn Bvh3d.refit(mut bvh: Bvh3d) {
+    if bvh.nodes.is_empty() {
+        return
+    }
+    let i = bvh.nodes.len()
+    while i > 0 {
+        i = i - 1
+        let count = bvh.nodes[i].count
+        if count > 0 {
+            bvh.nodes[i].bounds = compute_range_bounds_3d(bvh.items, bvh.nodes[i].start, count)
+        } else {
+            let l = bvh.nodes[i].left
+            let r = bvh.nodes[i].right
+            bvh.nodes[i].bounds = bvh.nodes[l].bounds.merge(bvh.nodes[r].bounds)
+        }
+    }
+}
+
+/// Returns sorted IDs of all items whose bounds contain `point`.
+pub fn Bvh3d.query_point(bvh: Bvh3d, point: vogelleiche_math.Vec3) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if bvh.nodes.is_empty() {
+        return move out
+    }
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(idx) {
+        let node = bvh.nodes[idx]
+        if !aabb3d_contains_point(node.bounds, point) {
+            continue
+        }
+        if node.count > 0 {
+            for i in node.start..(node.start + node.count) {
+                let item = bvh.items[i]
+                if aabb3d_contains_point(item.bounds, point) {
+                    out.push(item.id)
+                }
+            }
+        } else {
+            stack.push(node.right)
+            stack.push(node.left)
+        }
+    }
+    out.sort()
+    move out
+}
+
+/// Returns sorted IDs of all items whose bounds intersect `query`.
+pub fn Bvh3d.query_aabb(bvh: Bvh3d, query: vogelleiche_shape.Aabb3d) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if bvh.nodes.is_empty() {
+        return move out
+    }
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(idx) {
+        let node = bvh.nodes[idx]
+        if !node.bounds.intersects(query) {
+            continue
+        }
+        if node.count > 0 {
+            for i in node.start..(node.start + node.count) {
+                let item = bvh.items[i]
+                if item.bounds.intersects(query) {
+                    out.push(item.id)
+                }
+            }
+        } else {
+            stack.push(node.right)
+            stack.push(node.left)
+        }
+    }
+    out.sort()
+    move out
+}
+
+/// Returns sorted IDs of all items whose bounds intersect `sphere`.
+pub fn Bvh3d.query_sphere(bvh: Bvh3d, sphere: vogelleiche_shape.BoundingSphere) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if bvh.nodes.is_empty() {
+        return move out
+    }
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(idx) {
+        let node = bvh.nodes[idx]
+        if !node.bounds.intersects_sphere(sphere) {
+            continue
+        }
+        if node.count > 0 {
+            for i in node.start..(node.start + node.count) {
+                let item = bvh.items[i]
+                if item.bounds.intersects_sphere(sphere) {
+                    out.push(item.id)
+                }
+            }
+        } else {
+            stack.push(node.right)
+            stack.push(node.left)
+        }
+    }
+    out.sort()
+    move out
+}
+
+/// Returns sorted IDs of all items whose bounds intersect `frustum`.
+pub fn Bvh3d.query_frustum(bvh: Bvh3d, frustum: vogelleiche_shape.ViewFrustum) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if bvh.nodes.is_empty() {
+        return move out
+    }
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(idx) {
+        let node = bvh.nodes[idx]
+        if !aabb3d_intersects_frustum(node.bounds, frustum) {
+            continue
+        }
+        if node.count > 0 {
+            for i in node.start..(node.start + node.count) {
+                let item = bvh.items[i]
+                if aabb3d_intersects_frustum(item.bounds, frustum) {
+                    out.push(item.id)
+                }
+            }
+        } else {
+            stack.push(node.right)
+            stack.push(node.left)
+        }
+    }
+    out.sort()
+    move out
+}
+
+/// Returns all items intersected by `ray`, sorted deterministically by `(distance, id)`.
+pub fn Bvh3d.query_ray_all(bvh: Bvh3d, ray: vogelleiche_shape.RayCast3d) -> Vec<BvhRayHit> {
+    let out: Vec<BvhRayHit> = []
+    if bvh.nodes.is_empty() {
+        return move out
+    }
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(idx) {
+        let node = bvh.nodes[idx]
+        if !ray.intersects_aabb(node.bounds) {
+            continue
+        }
+        if node.count > 0 {
+            for i in node.start..(node.start + node.count) {
+                let item = bvh.items[i]
+                match ray.aabb_intersection_at(item.bounds) {
+                    .Some(dist) => out.push(BvhRayHit { id: item.id, distance: dist })
+                    .None => {}
+                }
+            }
+        } else {
+            stack.push(node.right)
+            stack.push(node.left)
+        }
+    }
+    out.sort_by { a, b => compare_ray_hits(a, b) }
+    move out
+}
+
+/// Returns the closest item intersected by `ray`, breaking ties deterministically by smaller `id`.
+pub fn Bvh3d.query_ray_closest(bvh: Bvh3d, ray: vogelleiche_shape.RayCast3d) -> Option<BvhRayHit> {
+    if bvh.nodes.is_empty() {
+        return .None
+    }
+    let best: Option<BvhRayHit> = .None
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()).ok() is .Some(idx) {
+        let node = bvh.nodes[idx]
+        let .Some(node_dist) = ray.aabb_intersection_at(node.bounds) else {
+            continue
+        }
+        match best {
+            .Some(b) => {
+                if node_dist > b.distance {
+                    continue
+                }
+            }
+            .None => {}
+        }
+        if node.count > 0 {
+            for i in node.start..(node.start + node.count) {
+                let item = bvh.items[i]
+                match ray.aabb_intersection_at(item.bounds) {
+                    .Some(dist) => {
+                        let cand = BvhRayHit { id: item.id, distance: dist }
+                        match best {
+                            .Some(b) => {
+                                if hit_is_closer(cand, b) {
+                                    best = .Some(cand)
+                                }
+                            }
+                            .None => {
+                                best = .Some(cand)
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        } else {
+            let l_hit = ray.aabb_intersection_at(bvh.nodes[node.left].bounds)
+            let r_hit = ray.aabb_intersection_at(bvh.nodes[node.right].bounds)
+            match (l_hit, r_hit) {
+                (.Some(ld), .Some(rd)) => {
+                    if ld <= rd {
+                        stack.push(node.right)
+                        stack.push(node.left)
+                    } else {
+                        stack.push(node.left)
+                        stack.push(node.right)
+                    }
+                }
+                (.Some(_), .None) => stack.push(node.left)
+                (.None, .Some(_)) => stack.push(node.right)
+                (.None, .None) => {}
+            }
+        }
+    }
+    best
+}
