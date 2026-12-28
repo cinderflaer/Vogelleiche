@@ -1,0 +1,63 @@
+namespace vogelleiche_log
+
+test "level_parse_and_rank" {
+    assert(Level.parse("error") == .Some(.Error))
+    assert(Level.parse("WARN") == .Some(.Warn))
+    assert(Level.parse("Warning") == .Some(.Warn))
+    assert(Level.parse(" info ") == .Some(.Info))
+    assert(Level.parse("debug") == .Some(.Debug))
+    assert(Level.parse("trace") == .Some(.Trace))
+    assert(Level.parse("nope") is .None)
+
+    assert(Level.Error.rank() < Level.Warn.rank())
+    assert(Level.Warn.rank() < Level.Info.rank())
+    assert(Level.Info.rank() < Level.Debug.rank())
+    assert(Level.Debug.rank() < Level.Trace.rank())
+}
+
+test "log_filter_parsing_and_specificity" {
+    let f = LogFilter.parse("warn,vogelleiche_ecs=debug,vogelleiche_ecs::world=trace", .Info)
+    assert(f.default_level == .Warn)
+
+    assert(f.allows("other_crate", .Error))
+    assert(f.allows("other_crate", .Warn))
+    assert(!f.allows("other_crate", .Info))
+
+    assert(f.allows("vogelleiche_ecs", .Debug))
+    assert(!f.allows("vogelleiche_ecs", .Trace))
+    assert(f.allows("vogelleiche_ecs.schedule", .Debug))
+    assert(!f.allows("vogelleiche_ecs.schedule", .Trace))
+
+    assert(f.allows("vogelleiche_ecs.world", .Trace))
+    assert(f.allows("vogelleiche_ecs::world::entity", .Trace))
+    assert(!f.allows("vogelleiche_ecs_extra", .Debug))
+}
+
+test "ring_log_buffer_and_formatting" {
+    let f = LogFilter.parse("info", .Info)
+    let buf = RingLogBuffer.new(2, move f)
+    assert(!buf.log(.Debug, "vogelleiche_ecs", "ignored"))
+    assert(buf.is_empty())
+
+    assert(buf.log(.Info, "vogelleiche_ecs", "first"))
+    assert(buf.log(.Warn, "vogelleiche_ecs", "second"))
+    assert(buf.log(.Error, "vogelleiche_ecs", "third"))
+
+    assert(buf.len() == 2)
+    assert(buf.total_written() == 3)
+    assert(buf.dropped() == 1)
+    assert(buf.format_all() == "[WARN] vogelleiche_ecs: second\n[ERROR] vogelleiche_ecs: third")
+}
+
+test "log_once_fires_only_once" {
+    let flag = vogelleiche_utils.OnceFlag.new()
+    let buf = RingLogBuffer.new(8, LogFilter.new(.Trace))
+    assert(buf.log_once(flag, .Warn, "vogelleiche_log", "only once"))
+    assert(!buf.log_once(flag, .Warn, "vogelleiche_log", "duplicate"))
+    assert(buf.len() == 1)
+
+    let sink_flag = vogelleiche_utils.OnceFlag.new()
+    let sink = LogSink.ring(RingLogBuffer.new(4, LogFilter.new(.Info)))
+    assert(log_once(mut sink, sink_flag, .Info, "app", "boot"))
+    assert(!log_once(mut sink, sink_flag, .Info, "app", "boot again"))
+}

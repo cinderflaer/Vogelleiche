@@ -1,0 +1,384 @@
+namespace vogelleiche_log
+
+/// Default filter string matching Vogelleiche's standard log verbosity.
+pub const DEFAULT_FILTER: str = "wgpu=error,naga=warn"
+
+/// Severity level for a log record.
+@derive(Copy, Eq, Hash)
+pub enum Level {
+    Error
+    Warn
+    Info
+    Debug
+    Trace
+}
+
+/// Numeric verbosity rank (`Error` = 1, `Trace` = 5).
+/// A record is enabled when `record.level.rank() <= max_level.rank()`.
+pub fn Level.rank(level: Level) -> u8 {
+    match level {
+        .Error => 1
+        .Warn => 2
+        .Info => 3
+        .Debug => 4
+        .Trace => 5
+    }
+}
+
+/// Returns the uppercase canonical name of `level`.
+pub fn Level.as_str(level: Level) -> str {
+    match level {
+        .Error => "ERROR"
+        .Warn => "WARN"
+        .Info => "INFO"
+        .Debug => "DEBUG"
+        .Trace => "TRACE"
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+/// Parses a level name (case-insensitive: `"error"`, `"warn"`, `"info"`, `"debug"`, `"trace"`).
+pub fn Level.parse(s: str) -> Option<Level> {
+    let lower = ascii_lower(s.trim())
+    if lower == "error" {
+        return .Some(.Error)
+    }
+    if lower == "warn" || lower == "warning" {
+        return .Some(.Warn)
+    }
+    if lower == "info" {
+        return .Some(.Info)
+    }
+    if lower == "debug" {
+        return .Some(.Debug)
+    }
+    if lower == "trace" {
+        return .Some(.Trace)
+    }
+    .None
+}
+
+/// A single module-prefix filter directive.
+@derive(Eq)
+pub struct FilterDirective {
+    pub target: str
+    pub level: Level
+}
+
+/// Module-prefix + default-level log filter (e.g. `"warn,vogelleiche_ecs=debug"`).
+///
+/// The most specific matching module prefix wins over shorter prefixes and the default level.
+pub struct LogFilter {
+    pub default_level: Level
+    pub directives: Vec<FilterDirective>
+}
+
+pub fn LogFilter.new(default_level: Level) -> LogFilter {
+    LogFilter {
+        default_level
+        directives: []
+    }
+}
+
+priv fn normalize_target(target: str) -> str {
+    target.trim().replace("::", ".")
+}
+
+/// Parses a comma-separated filter string such as `"warn,vogelleiche_ecs=debug"`.
+pub fn LogFilter.parse(spec: str, fallback: Level) -> LogFilter {
+    let filter = LogFilter.new(fallback)
+    let parts = spec.split(",")
+    for raw_part in parts {
+        let part = raw_part.trim()
+        if part.is_empty() {
+            continue
+        }
+        let eq_pos = part.find("=") catch { NotFound => std.u64.MAX }
+        if eq_pos == std.u64.MAX {
+            if Level.parse(part) is .Some(lvl) {
+                filter.default_level = lvl
+            }
+        } else {
+            let target = normalize_target(part[0..eq_pos].clone())
+            let lvl_str = part[(eq_pos + 1)..part.len()].clone()
+            if !target.is_empty() {
+                if Level.parse(lvl_str) is .Some(lvl) {
+                    filter.add_directive(move target, lvl)
+                }
+            }
+        }
+    }
+    filter
+}
+
+/// Adds or replaces a module-prefix directive.
+pub fn LogFilter.add_directive(mut f: LogFilter, move target: str, level: Level) {
+    let norm = normalize_target(target)
+    for i in 0..f.directives.len() {
+        if f.directives[i].target == norm {
+            f.directives[i].level = level
+            return
+        }
+    }
+    f.directives.push(FilterDirective { target: norm, level })
+}
+
+priv fn target_matches_prefix(target: str, prefix: str) -> bool {
+    if target == prefix {
+        return true
+    }
+    if target.starts_with(prefix) && target.len() > prefix.len() {
+        let sep = target.byte(prefix.len())
+        return sep == 46 || sep == 58
+    }
+    false
+}
+
+/// Resolves the effective maximum `Level` for `target`.
+pub fn LogFilter.level_for(f: LogFilter, target: str) -> Level {
+    let norm = normalize_target(target)
+    let best_len: u64 = 0
+    let best_level = f.default_level
+    for d in f.directives {
+        if target_matches_prefix(norm, d.target) && d.target.len() >= best_len {
+            best_len = d.target.len()
+            best_level = d.level
+        }
+    }
+    best_level
+}
+
+/// Returns `true` if a record with `target` and `level` passes this filter.
+pub fn LogFilter.allows(f: LogFilter, target: str, level: Level) -> bool {
+    level.rank() <= f.level_for(target).rank()
+}
+
+/// Configuration for Vogelleiche logging.
+pub struct LogSettings {
+    pub filter: str
+    pub level: Level
+}
+
+pub fn LogSettings.default() -> LogSettings {
+    LogSettings {
+        filter: DEFAULT_FILTER
+        level: .Info
+    }
+}
+
+pub fn LogSettings.build_filter(settings: LogSettings) -> LogFilter {
+    LogFilter.parse(settings.filter, settings.level)
+}
+
+/// A structured log event.
+pub struct LogRecord {
+    pub level: Level
+    pub target: str
+    pub message: str
+    pub timestamp: vogelleiche_platform.time.Instant
+}
+
+pub fn LogRecord.new(level: Level, move target: str, move message: str) -> LogRecord {
+    LogRecord {
+        level
+        target: move target
+        message: move message
+        timestamp: vogelleiche_platform.time.Instant.now()
+    }
+}
+
+pub fn LogRecord.with_timestamp(
+    level: Level,
+    move target: str,
+    move message: str,
+    timestamp: vogelleiche_platform.time.Instant,
+) -> LogRecord {
+    LogRecord {
+        level
+        target: move target
+        message: move message
+        timestamp
+    }
+}
+
+/// Formats a `LogRecord` as `"[LEVEL] target: message"`.
+pub fn LogRecord.format(record: LogRecord) -> str {
+    let lvl = record.level.as_str()
+    "[$lvl] ${record.target}: ${record.message}"
+}
+
+/// Bounded ring-buffer log sink with filtering and drop accounting.
+pub struct RingLogBuffer {
+    priv capacity: u64
+    priv records: Vec<LogRecord>
+    priv total_written: u64
+    priv dropped: u64
+    pub filter: LogFilter
+}
+
+pub fn RingLogBuffer.new(capacity: u64, move filter: LogFilter) -> RingLogBuffer {
+    RingLogBuffer {
+        capacity
+        records: []
+        total_written: 0
+        dropped: 0
+        filter: move filter
+    }
+}
+
+/// Pushes a record into the ring buffer if permitted by `filter`.
+/// Returns `true` if the record was accepted.
+pub fn RingLogBuffer.push(mut buf: RingLogBuffer, move record: LogRecord) -> bool {
+    if !buf.filter.allows(record.target, record.level) {
+        return false
+    }
+    buf.total_written += 1
+    if buf.capacity == 0 {
+        buf.dropped += 1
+        return true
+    }
+    if buf.records.len() >= buf.capacity {
+        let next: Vec<LogRecord> = []
+        for i in 1..buf.records.len() {
+            next.push(buf.records[i].clone())
+        }
+        next.push(move record)
+        buf.records = next
+        buf.dropped += 1
+    } else {
+        buf.records.push(move record)
+    }
+    true
+}
+
+/// Logs a message at `level` for `target` into the buffer.
+pub fn RingLogBuffer.log(
+    mut buf: RingLogBuffer,
+    level: Level,
+    move target: str,
+    move message: str,
+) -> bool {
+    buf.push(LogRecord.new(level, move target, move message))
+}
+
+/// Logs a message at most once per `OnceFlag`.
+pub fn RingLogBuffer.log_once(
+    mut buf: RingLogBuffer,
+    flag: vogelleiche_utils.OnceFlag,
+    level: Level,
+    move target: str,
+    move message: str,
+) -> bool {
+    if !flag.set() {
+        return false
+    }
+    buf.log(level, move target, move message)
+}
+
+pub fn RingLogBuffer.len(buf: RingLogBuffer) -> u64 {
+    buf.records.len()
+}
+
+pub fn RingLogBuffer.is_empty(buf: RingLogBuffer) -> bool {
+    buf.records.is_empty()
+}
+
+pub fn RingLogBuffer.dropped(buf: RingLogBuffer) -> u64 {
+    buf.dropped
+}
+
+pub fn RingLogBuffer.total_written(buf: RingLogBuffer) -> u64 {
+    buf.total_written
+}
+
+pub fn RingLogBuffer.records(buf: RingLogBuffer) -> Vec<LogRecord> {
+    buf.records.clone()
+}
+
+pub fn RingLogBuffer.latest(buf: RingLogBuffer) -> Option<LogRecord> {
+    if buf.records.is_empty() {
+        .None
+    } else {
+        .Some(buf.records[buf.records.len() - 1].clone())
+    }
+}
+
+pub fn RingLogBuffer.clear(mut buf: RingLogBuffer) {
+    buf.records.clear()
+}
+
+/// Formats all buffered records separated by newlines.
+pub fn RingLogBuffer.format_all(buf: RingLogBuffer) -> str {
+    let lines: Vec<str> = []
+    for r in buf.records {
+        lines.push(r.format())
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Pluggable sink destination for log records.
+pub struct LogSink {
+    priv ring: Option<RingLogBuffer>
+    priv callback: Option<fn(LogRecord) -> ()>
+}
+
+pub fn LogSink.ring(move buf: RingLogBuffer) -> LogSink {
+    LogSink { ring: .Some(move buf), callback: .None }
+}
+
+pub fn LogSink.callback(f: fn(LogRecord) -> ()) -> LogSink {
+    LogSink { ring: .None, callback: .Some(f) }
+}
+
+pub fn LogSink.discard() -> LogSink {
+    LogSink { ring: .None, callback: .None }
+}
+
+/// Emits a `LogRecord` to the sink. Returns `true` if accepted/handled.
+pub fn LogSink.emit(mut sink: LogSink, move record: LogRecord) -> bool {
+    let taken_ring = std.mem.replace(mut sink.ring, .None)
+    if taken_ring is .Some(buf) {
+        let accepted = buf.push(move record)
+        sink.ring = .Some(move buf)
+        return accepted
+    }
+    if sink.callback is .Some(f) {
+        f(record)
+        return true
+    }
+    false
+}
+
+/// Returns a read-only view of the underlying `RingLogBuffer`, if this is a ring sink.
+pub fn LogSink.as_ring(sink: LogSink) -> Option<view RingLogBuffer> {
+    match sink.ring {
+        .Some(buf) => .Some(buf)
+        .None => .None
+    }
+}
+
+/// Emits a record to `sink` at most once per `OnceFlag`.
+pub fn log_once(
+    mut sink: LogSink,
+    flag: vogelleiche_utils.OnceFlag,
+    level: Level,
+    move target: str,
+    move message: str,
+) -> bool {
+    if !flag.set() {
+        return false
+    }
+    sink.emit(LogRecord.new(level, move target, move message))
+}

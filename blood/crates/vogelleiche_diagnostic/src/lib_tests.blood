@@ -1,0 +1,123 @@
+namespace vogelleiche_diagnostic
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    let diff = a - b
+    let abs = if diff < 0.0 { -diff } else { diff }
+    abs <= eps
+}
+
+test "diagnostic_path_components_and_equality" {
+    let p1 = DiagnosticPath.new("render/pass/shadow")
+    let p2 = DiagnosticPath.from_components(["render", "pass", "shadow"])
+    assert(p1 == p2)
+    assert(p1.as_str() == "render/pass/shadow")
+    assert(p1.hash_value() == p2.hash_value())
+    let comps = p1.components()
+    assert(comps.len() == 3)
+    assert(comps[0] == "render")
+    assert(comps[2] == "shadow")
+}
+
+test "diagnostic_ring_buffer_average_and_ema" {
+    let d = Diagnostic.new(DiagnosticPath.new("test/metric"))
+        .with_max_history_length(3)
+        .with_suffix("ms")
+        .with_smoothing_factor(0.1)
+
+    assert(d.value() is .None)
+    assert(d.average() is .None)
+    assert(d.smoothed() is .None)
+    assert(d.suffix == "ms")
+
+    let t0 = vogelleiche_platform.time.Instant.from_nanos(1_000_000_000)
+    let t1 = vogelleiche_platform.time.Instant.from_nanos(1_050_000_000)
+    let t2 = vogelleiche_platform.time.Instant.from_nanos(1_100_000_000)
+    let t3 = vogelleiche_platform.time.Instant.from_nanos(1_150_000_000)
+
+    d.add_measurement(DiagnosticMeasurement.new(t0, 10.0))
+    assert(d.history_len() == 1)
+    assert(d.value() == .Some(10.0))
+    assert(d.average() == .Some(10.0))
+    assert(d.smoothed() == .Some(10.0))
+
+    d.add_measurement(DiagnosticMeasurement.new(t1, 20.0))
+    assert(d.history_len() == 2)
+    assert(d.average() == .Some(15.0))
+    // delta = 0.05s, smoothing_factor = 0.1 => alpha = 0.5 => ema = 10 + 0.5 * (20 - 10) = 15.0
+    let .Some(ema1) = d.smoothed() else {
+        assert(false)
+        return
+    }
+    assert(approx_eq(ema1, 15.0, 0.0001))
+
+    d.add_measurement(DiagnosticMeasurement.new(t2, 30.0))
+    assert(d.history_len() == 3)
+    assert(d.average() == .Some(20.0))
+
+    // Adding 4th evicts 10.0 => retained [20.0, 30.0, 40.0], average = 30.0
+    d.add_measurement(DiagnosticMeasurement.new(t3, 40.0))
+    assert(d.history_len() == 3)
+    assert(d.value() == .Some(40.0))
+    let .Some(avg) = d.average() else {
+        assert(false)
+        return
+    }
+    assert(approx_eq(avg, 30.0, 0.0001))
+}
+
+test "frame_count_wrapping" {
+    let fc = FrameCount.from_u32(std.u32.MAX)
+    fc.increment()
+    assert(fc.value == 0)
+    fc.increment()
+    assert(fc.value == 1)
+
+    let earlier = FrameCount.from_u32(std.u32.MAX - 2)
+    assert(fc.wrapping_sub(earlier) == 4)
+}
+
+test "diagnostics_store_and_standard_updaters" {
+    let store = DiagnosticsStore.new()
+    register_frame_time_diagnostics(mut store)
+    register_entity_count_diagnostic(mut store)
+    assert(store.len() == 4)
+    assert(store.iter_paths().len() == 4)
+
+    let t = vogelleiche_platform.time.Instant.from_nanos(2_000_000_000)
+    let fc = FrameCount.from_u32(10)
+    update_frame_time_diagnostics(mut store, vogelleiche_platform.time.Duration.from_millis(16), fc, t)
+    update_entity_count_diagnostic(mut store, 42, t)
+
+    let .Some(ft) = store.get(frame_time_path()) else {
+        assert(false)
+        return
+    }
+    let .Some(ft_val) = ft.value() else {
+        assert(false)
+        return
+    }
+    assert(approx_eq(ft_val, 16.0, 0.001))
+
+    let .Some(fps) = store.get(fps_path()) else {
+        assert(false)
+        return
+    }
+    let .Some(fps_val) = fps.value() else {
+        assert(false)
+        return
+    }
+    assert(approx_eq(fps_val, 62.5, 0.01))
+
+    let .Some(ec) = store.get(entity_count_path()) else {
+        assert(false)
+        return
+    }
+    assert(ec.value() == .Some(42.0))
+
+    // Disabling a diagnostic via get_mut prevents new measurements.
+    let updated = store.get_mut(entity_count_path()) { mut diag =>
+        diag.is_enabled = false
+    }
+    assert(updated)
+    assert(!store.add_measurement(entity_count_path(), DiagnosticMeasurement.new(t, 99.0)))
+}

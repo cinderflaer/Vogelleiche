@@ -1,0 +1,511 @@
+namespace vogelleiche_settings
+
+/// Error returned by settings parsing or filesystem persistence.
+pub enum SettingsError {
+    ParseError {
+        line: u64
+        message: str
+    }
+    IoError(std.sys.IoError)
+    MalformedUtf8
+    NoSettingsDir
+}
+
+/// Dynamically typed setting value stored in a `SettingsStore`.
+@derive(Eq)
+pub enum SettingValue {
+    Bool(bool)
+    I64(i64)
+    F64(f64)
+    Str(str)
+    List(Vec<SettingValue>)
+}
+
+pub fn SettingValue.as_bool(v: SettingValue) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn SettingValue.as_i64(v: SettingValue) -> Option<i64> {
+    match v {
+        .I64(n) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn SettingValue.as_f64(v: SettingValue) -> Option<f64> {
+    match v {
+        .F64(x) => .Some(x)
+        .I64(n) => .Some(n.to_f64())
+        _ => .None
+    }
+}
+
+pub fn SettingValue.as_str(v: SettingValue) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn SettingValue.as_list(v: SettingValue) -> Option<Vec<SettingValue>> {
+    match v {
+        .List(items) => .Some(items.clone())
+        _ => .None
+    }
+}
+
+/// In-memory grouped key-value settings store with TOML serialization,
+/// dirty tracking, and filesystem persistence.
+pub struct SettingsStore {
+    priv groups: Map<str, Map<str, SettingValue>>
+    priv dirty: bool
+}
+
+/// Creates a new empty, clean `SettingsStore`.
+pub fn SettingsStore.new() -> SettingsStore {
+    SettingsStore {
+        groups: Map.new()
+        dirty: false
+    }
+}
+
+/// Returns `true` if settings have been modified since the last load or save.
+pub fn SettingsStore.is_dirty(store: SettingsStore) -> bool {
+    store.dirty
+}
+
+/// Clears the dirty flag.
+pub fn SettingsStore.mark_clean(mut store: SettingsStore) {
+    store.dirty = false
+}
+
+/// Marks the store as dirty.
+pub fn SettingsStore.mark_dirty(mut store: SettingsStore) {
+    store.dirty = true
+}
+
+/// Inserts or updates a setting in `group` under `key`, marking the store dirty.
+pub fn SettingsStore.set(
+    mut store: SettingsStore,
+    move group: str,
+    move key: str,
+    move value: SettingValue,
+) {
+    let entries = store.groups.remove(group) ?? Map.new()
+    entries.insert(move key, move value)
+    store.groups.insert(move group, move entries)
+    store.dirty = true
+}
+
+/// Retrieves a cloned `SettingValue` by `group` and `key`.
+pub fn SettingsStore.get(store: SettingsStore, group: str, key: str) -> Option<SettingValue> {
+    let .Some(entries) = store.groups.get_view(group) else {
+        return .None
+    }
+    entries.lookup(key)
+}
+
+pub fn SettingsStore.get_bool(store: SettingsStore, group: str, key: str) -> Option<bool> {
+    let .Some(v) = store.get(group, key) else {
+        return .None
+    }
+    v.as_bool()
+}
+
+pub fn SettingsStore.get_i64(store: SettingsStore, group: str, key: str) -> Option<i64> {
+    let .Some(v) = store.get(group, key) else {
+        return .None
+    }
+    v.as_i64()
+}
+
+pub fn SettingsStore.get_f64(store: SettingsStore, group: str, key: str) -> Option<f64> {
+    let .Some(v) = store.get(group, key) else {
+        return .None
+    }
+    v.as_f64()
+}
+
+pub fn SettingsStore.get_str(store: SettingsStore, group: str, key: str) -> Option<str> {
+    let .Some(v) = store.get(group, key) else {
+        return .None
+    }
+    v.as_str()
+}
+
+pub fn SettingsStore.get_list(store: SettingsStore, group: str, key: str) -> Option<Vec<SettingValue>> {
+    let .Some(v) = store.get(group, key) else {
+        return .None
+    }
+    v.as_list()
+}
+
+/// Returns `true` if `group` contains `key`.
+pub fn SettingsStore.contains(store: SettingsStore, group: str, key: str) -> bool {
+    let .Some(entries) = store.groups.get_view(group) else {
+        return false
+    }
+    entries.contains(key)
+}
+
+/// Removes a setting by `group` and `key`, returning its previous value if present.
+pub fn SettingsStore.remove(mut store: SettingsStore, group: str, key: str) -> Option<SettingValue> {
+    let .Some(entries) = store.groups.remove(group) else {
+        return .None
+    }
+    let removed = entries.remove(key)
+    if entries.len() > 0 {
+        store.groups.insert(group.clone(), move entries)
+    }
+    if removed.is_some() {
+        store.dirty = true
+    }
+    removed
+}
+
+/// Returns all group names currently present in the store.
+pub fn SettingsStore.groups(store: SettingsStore) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in store.groups.keys_view() {
+        out.push(k.clone())
+    }
+    out
+}
+
+/// Returns all keys in `group`.
+pub fn SettingsStore.group_keys(store: SettingsStore, group: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(entries) = store.groups.get_view(group) else {
+        return out
+    }
+    for k in entries.keys_view() {
+        out.push(k.clone())
+    }
+    out
+}
+
+/// Removes all groups and entries, marking the store dirty if it was non-empty.
+pub fn SettingsStore.clear(mut store: SettingsStore) {
+    if store.groups.len() > 0 {
+        store.groups = Map.new()
+        store.dirty = true
+    }
+}
+
+priv fn escape_toml_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34)
+    out.to_str() catch { std.Malformed => "\"\"" }
+}
+
+priv fn format_value(v: SettingValue) -> str {
+    match v {
+        .Bool(b) => if b { "true" } else { "false" }
+        .I64(n) => {
+            let s = ""
+            std.text.push_i64(mut s, n)
+            s
+        }
+        .F64(x) => {
+            let s = "$x"
+            if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+                s.push(".0")
+            }
+            s
+        }
+        .Str(s) => escape_toml_str(s)
+        .List(items) => {
+            let parts: Vec<str> = []
+            for item in items {
+                parts.push(format_value(item))
+            }
+            let joined = std.text.join(parts, ", ")
+            "[$joined]"
+        }
+    }
+}
+
+/// Serializes the `SettingsStore` to TOML format.
+pub fn SettingsStore.to_toml(store: SettingsStore) -> str {
+    let out = ""
+    let wrote_any = false
+
+    // Write top-level ("") keys first if present.
+    if store.groups.get_view("") is .Some(root) {
+        for key in root.keys_view() {
+            if root.lookup(key) is .Some(val) {
+                let formatted = format_value(val)
+                out.push("$key = $formatted\n")
+                wrote_any = true
+            }
+        }
+    }
+
+    for group in store.groups.keys_view() {
+        if group == "" {
+            continue
+        }
+        if store.groups.get_view(group) is .Some(entries) {
+            if wrote_any {
+                out.push("\n")
+            }
+            out.push("[$group]\n")
+            wrote_any = true
+            for key in entries.keys_view() {
+                if entries.lookup(key) is .Some(val) {
+                    let formatted = format_value(val)
+                    out.push("$key = $formatted\n")
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn strip_inline_comment(line: str) -> str {
+    let in_quotes = false
+    let escaped = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if in_quotes {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_quotes = false
+            }
+        } else {
+            if b == 34 {
+                in_quotes = true
+            } else if b == 35 {
+                return line[0..i].trim()
+            }
+        }
+    }
+    line.trim()
+}
+
+priv fn parse_quoted_str(raw: str, line_no: u64) -> str fails { SettingsError } {
+    if raw.len() < 2 || raw.byte(0) != 34 || raw.byte(raw.len() - 1) != 34 {
+        fail .ParseError { line: line_no, message: "unterminated string literal" }
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() - 2)
+    let i: u64 = 1
+    let end = raw.len() - 1
+    while i < end {
+        let b = raw.byte(i)
+        if b == 92 {
+            if i + 1 >= end {
+                fail .ParseError { line: line_no, message: "trailing backslash in string" }
+            }
+            let esc = raw.byte(i + 1)
+            if esc == 34 {
+                out.push_byte(34)
+            } else if esc == 92 {
+                out.push_byte(92)
+            } else if esc == 110 {
+                out.push_byte(10)
+            } else if esc == 114 {
+                out.push_byte(13)
+            } else if esc == 116 {
+                out.push_byte(9)
+            } else {
+                out.push_byte(esc)
+            }
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { _ => fail .MalformedUtf8 }
+}
+
+priv fn split_list_elements(inner: str, line_no: u64) -> Vec<str> fails { SettingsError } {
+    let result: Vec<str> = []
+    let trimmed = inner.trim()
+    if trimmed.is_empty() {
+        return result
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let in_quotes = false
+    let escaped = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if in_quotes {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_quotes = false
+            }
+        } else {
+            if b == 34 {
+                in_quotes = true
+            } else if b == 91 {
+                depth += 1
+            } else if b == 93 {
+                if depth == 0 {
+                    fail .ParseError { line: line_no, message: "unexpected ']'" }
+                }
+                depth -= 1
+            } else if b == 44 && depth == 0 {
+                let elem = trimmed[start..i].trim()
+                if !elem.is_empty() {
+                    result.push(elem)
+                }
+                start = i + 1
+            }
+        }
+    }
+    if in_quotes || depth != 0 {
+        fail .ParseError { line: line_no, message: "unterminated list or string" }
+    }
+    let tail = trimmed[start..trimmed.len()].trim()
+    if !tail.is_empty() {
+        result.push(tail)
+    }
+    result
+}
+
+priv fn parse_value(raw: str, line_no: u64) -> SettingValue fails { SettingsError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail .ParseError { line: line_no, message: "empty value" }
+    }
+    if s == "true" {
+        return .Bool(true)
+    }
+    if s == "false" {
+        return .Bool(false)
+    }
+    if s.byte(0) == 34 {
+        let text = parse_quoted_str(s, line_no)?
+        return .Str(text)
+    }
+    if s.byte(0) == 91 {
+        if s.byte(s.len() - 1) != 93 {
+            fail .ParseError { line: line_no, message: "unterminated list" }
+        }
+        let inner = s[1..(s.len() - 1)].clone()
+        let parts = split_list_elements(inner, line_no)?
+        let items: Vec<SettingValue> = []
+        for p in parts {
+            items.push(parse_value(p, line_no)?)
+        }
+        return .List(items)
+    }
+    if s.contains(".") || s.contains("e") || s.contains("E") {
+        let f = std.num.parse_f64(s) catch {
+            _ => fail .ParseError { line: line_no, message: "invalid float value: $s" }
+        }
+        return .F64(f)
+    }
+    let n = std.num.parse_i64(s) catch {
+        _ => fail .ParseError { line: line_no, message: "invalid integer value: $s" }
+    }
+    .I64(n)
+}
+
+/// Parses TOML / key-value text into a clean `SettingsStore`.
+pub fn SettingsStore.from_toml(input: str) -> SettingsStore fails { SettingsError } {
+    let store = SettingsStore.new()
+    let current_group = ""
+    let lines = input.lines()
+    for idx in 0..lines.len() {
+        let line_no = idx + 1
+        let clean = strip_inline_comment(lines[idx])
+        if clean.is_empty() {
+            continue
+        }
+        if clean.starts_with("[") {
+            if !clean.ends_with("]") || clean.len() < 3 {
+                fail .ParseError { line: line_no, message: "invalid section header" }
+            }
+            current_group = clean[1..(clean.len() - 1)].trim()
+            continue
+        }
+        let eq_pos = clean.find("=") catch {
+            _ => fail .ParseError { line: line_no, message: "expected 'key = value'" }
+        }
+        let key = clean[0..eq_pos].trim()
+        let val_raw = clean[(eq_pos + 1)..clean.len()].trim()
+        if key.is_empty() {
+            fail .ParseError { line: line_no, message: "empty key name" }
+        }
+        let val = parse_value(val_raw, line_no)?
+        store.set(current_group.clone(), move key, move val)
+    }
+    store.mark_clean()
+    store
+}
+
+/// Resolves the settings directory for `app_name` using `VOGELLEICHE_SETTINGS_DIR`
+/// (falling back to platform config directory via `vogelleiche_platform.dirs.preferences_dir`).
+pub fn resolve_settings_dir(app_name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(base) = vogelleiche_platform.dirs.preferences_dir() else {
+        return .None
+    }
+    .Some(std.path.join(base, app_name))
+}
+
+/// Resolves the full settings file path for `app_name` and `filename` (appending `.toml` if omitted).
+pub fn resolve_settings_path(app_name: str, filename: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = resolve_settings_dir(app_name) else {
+        return .None
+    }
+    let file = if filename.ends_with(".toml") {
+        filename.clone()
+    } else {
+        "$filename.toml"
+    }
+    .Some(std.path.join(dir, file))
+}
+
+/// Saves the `SettingsStore` as TOML to `path`, creating parent directories if needed,
+/// and clears the dirty flag on success.
+pub fn SettingsStore.save_to_file(
+    mut store: SettingsStore,
+    path: str,
+) needs { std.sys.Fs } fails { SettingsError } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() && parent != "." && parent != "/" {
+            std.sys.Fs.make_dir_all(parent) catch { e => fail .IoError(e) }
+        }
+    }
+    let content = store.to_toml()
+    std.sys.write_text(path, content) catch { e => fail .IoError(e) }
+    store.mark_clean()
+}
+
+/// Loads a `SettingsStore` from a TOML file at `path`.
+pub fn SettingsStore.load_from_file(
+    path: str,
+) -> SettingsStore needs { std.sys.Fs } fails { SettingsError } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail .IoError(e) }
+    let text = std.text.from_utf8(bytes) catch { _ => fail .MalformedUtf8 }
+    SettingsStore.from_toml(text)?
+}

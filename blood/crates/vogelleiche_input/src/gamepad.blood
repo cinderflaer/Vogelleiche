@@ -1,0 +1,376 @@
+namespace vogelleiche_input
+
+/// A button on a gamepad controller.
+@derive(Copy, Eq, Hash)
+pub enum GamepadButton {
+    South
+    East
+    North
+    West
+    C
+    Z
+    LeftTrigger
+    LeftTrigger2
+    RightTrigger
+    RightTrigger2
+    Select
+    Start
+    Mode
+    LeftThumb
+    RightThumb
+    DPadUp
+    DPadDown
+    DPadLeft
+    DPadRight
+    Other(u8)
+}
+
+/// An analog axis on a gamepad controller.
+@derive(Copy, Eq, Hash)
+pub enum GamepadAxis {
+    LeftStickX
+    LeftStickY
+    LeftZ
+    RightStickX
+    RightStickY
+    RightZ
+    Other(u8)
+}
+
+/// Error returned when configuring invalid button thresholds.
+@derive(Copy, Eq)
+pub enum ButtonSettingsError {
+    PressThresholdOutOfRange(f32)
+    ReleaseThresholdOutOfRange(f32)
+    ReleaseThresholdGreaterThanPressThreshold {
+        press_threshold: f32
+        release_threshold: f32
+    }
+}
+
+/// Press and release thresholds for converting an analog gamepad button into digital state.
+@derive(Copy)
+pub struct ButtonSettings {
+    pub press_threshold: f32
+    pub release_threshold: f32
+}
+
+pub fn ButtonSettings.default() -> ButtonSettings {
+    ButtonSettings {
+        press_threshold: 0.75
+        release_threshold: 0.65
+    }
+}
+
+pub fn ButtonSettings.is_pressed(s: ButtonSettings, value: f32) -> bool {
+    value >= s.press_threshold
+}
+
+pub fn ButtonSettings.is_released(s: ButtonSettings, value: f32) -> bool {
+    value <= s.release_threshold
+}
+
+pub fn ButtonSettings.try_set_press_threshold(
+    mut s: ButtonSettings,
+    value: f32,
+) -> Result<(), ButtonSettingsError> {
+    if value < 0.0 || value > 1.0 {
+        return .Err(.PressThresholdOutOfRange(value))
+    }
+    if value < s.release_threshold {
+        return .Err(.ReleaseThresholdGreaterThanPressThreshold {
+            press_threshold: value
+            release_threshold: s.release_threshold
+        })
+    }
+    s.press_threshold = value
+    .Ok(())
+}
+
+pub fn ButtonSettings.try_set_release_threshold(
+    mut s: ButtonSettings,
+    value: f32,
+) -> Result<(), ButtonSettingsError> {
+    if value < 0.0 || value > 1.0 {
+        return .Err(.ReleaseThresholdOutOfRange(value))
+    }
+    if value > s.press_threshold {
+        return .Err(.ReleaseThresholdGreaterThanPressThreshold {
+            press_threshold: s.press_threshold
+            release_threshold: value
+        })
+    }
+    s.release_threshold = value
+    .Ok(())
+}
+
+/// Deadzone, livezone, and change-threshold settings for a `GamepadAxis` in `[-1.0, 1.0]`.
+@derive(Copy)
+pub struct AxisSettings {
+    pub livezone_upperbound: f32
+    pub deadzone_upperbound: f32
+    pub deadzone_lowerbound: f32
+    pub livezone_lowerbound: f32
+    pub threshold: f32
+}
+
+pub fn AxisSettings.default() -> AxisSettings {
+    AxisSettings {
+        livezone_upperbound: 1.0
+        deadzone_upperbound: 0.05
+        deadzone_lowerbound: -0.05
+        livezone_lowerbound: -1.0
+        threshold: 0.01
+    }
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+/// Filters `new_value` through the configured deadzone, livezone, and delta threshold.
+/// Returns `.None` if the filtered value did not change enough relative to `old_value`.
+pub fn AxisSettings.filter(s: AxisSettings, new_value: f32, old_value: Option<f32>) -> Option<f32> {
+    let filtered = if new_value >= s.livezone_upperbound {
+        1.0
+    } else if new_value <= s.livezone_lowerbound {
+        -1.0
+    } else if new_value <= s.deadzone_upperbound && new_value >= s.deadzone_lowerbound {
+        0.0
+    } else if new_value > s.deadzone_upperbound {
+        (new_value - s.deadzone_upperbound) / (s.livezone_upperbound - s.deadzone_upperbound)
+    } else {
+        -(new_value - s.deadzone_lowerbound) / (s.livezone_lowerbound - s.deadzone_lowerbound)
+    }
+
+    if old_value is .Some(old) {
+        if abs_f32(filtered - old) < s.threshold && filtered != 0.0 && filtered != 1.0 && filtered != -1.0 {
+            return .None
+        }
+        if filtered == old {
+            return .None
+        }
+    }
+    .Some(filtered)
+}
+
+/// Deadzone and threshold settings for an analog button axis in `[0.0, 1.0]`.
+@derive(Copy)
+pub struct ButtonAxisSettings {
+    pub high: f32
+    pub low: f32
+    pub threshold: f32
+}
+
+pub fn ButtonAxisSettings.default() -> ButtonAxisSettings {
+    ButtonAxisSettings {
+        high: 0.95
+        low: 0.05
+        threshold: 0.01
+    }
+}
+
+/// Filters an analog button value in `[0.0, 1.0]`.
+pub fn ButtonAxisSettings.filter(
+    s: ButtonAxisSettings,
+    new_value: f32,
+    old_value: Option<f32>,
+) -> Option<f32> {
+    let filtered = if new_value >= s.high {
+        1.0
+    } else if new_value <= s.low {
+        0.0
+    } else {
+        (new_value - s.low) / (s.high - s.low)
+    }
+
+    if old_value is .Some(old) {
+        if abs_f32(filtered - old) < s.threshold && filtered != 0.0 && filtered != 1.0 {
+            return .None
+        }
+        if filtered == old {
+            return .None
+        }
+    }
+    .Some(filtered)
+}
+
+/// Per-gamepad deadzone and threshold configuration.
+pub struct GamepadSettings {
+    pub default_button_settings: ButtonSettings
+    pub default_axis_settings: AxisSettings
+    pub default_button_axis_settings: ButtonAxisSettings
+    pub button_settings: Map<GamepadButton, ButtonSettings>
+    pub axis_settings: Map<GamepadAxis, AxisSettings>
+    pub button_axis_settings: Map<GamepadButton, ButtonAxisSettings>
+}
+
+pub fn GamepadSettings.default() -> GamepadSettings {
+    GamepadSettings {
+        default_button_settings: ButtonSettings.default()
+        default_axis_settings: AxisSettings.default()
+        default_button_axis_settings: ButtonAxisSettings.default()
+        button_settings: Map.new()
+        axis_settings: Map.new()
+        button_axis_settings: Map.new()
+    }
+}
+
+pub fn GamepadSettings.get_button_settings(
+    s: GamepadSettings,
+    button: GamepadButton,
+) -> ButtonSettings {
+    s.button_settings.lookup(button) ?? s.default_button_settings
+}
+
+pub fn GamepadSettings.get_axis_settings(s: GamepadSettings, axis: GamepadAxis) -> AxisSettings {
+    s.axis_settings.lookup(axis) ?? s.default_axis_settings
+}
+
+pub fn GamepadSettings.get_button_axis_settings(
+    s: GamepadSettings,
+    button: GamepadButton,
+) -> ButtonAxisSettings {
+    s.button_axis_settings.lookup(button) ?? s.default_button_axis_settings
+}
+
+/// Rumble motor intensities in `[0.0, 1.0]`.
+@derive(Copy)
+pub struct GamepadRumbleIntensity {
+    pub strong_motor: f32
+    pub weak_motor: f32
+}
+
+pub fn GamepadRumbleIntensity.max() -> GamepadRumbleIntensity {
+    GamepadRumbleIntensity { strong_motor: 1.0, weak_motor: 1.0 }
+}
+
+pub fn GamepadRumbleIntensity.strong(intensity: f32) -> GamepadRumbleIntensity {
+    GamepadRumbleIntensity {
+        strong_motor: std.num.clamp(intensity, 0.0, 1.0)
+        weak_motor: 0.0
+    }
+}
+
+pub fn GamepadRumbleIntensity.weak(intensity: f32) -> GamepadRumbleIntensity {
+    GamepadRumbleIntensity {
+        strong_motor: 0.0
+        weak_motor: std.num.clamp(intensity, 0.0, 1.0)
+    }
+}
+
+/// Request to add or stop a gamepad haptic rumble effect.
+@derive(Copy)
+pub enum GamepadRumbleRequest {
+    Add {
+        duration: vogelleiche_platform.time.Duration
+        intensity: GamepadRumbleIntensity
+        gamepad: u64
+    }
+    Stop {
+        gamepad: u64
+    }
+}
+
+/// Aggregated state for a connected gamepad controller.
+pub struct Gamepad {
+    pub id: u64
+    pub name: str
+    pub connected: bool
+    pub digital: ButtonInput<GamepadButton>
+    pub analog_buttons: Axis<GamepadButton>
+    pub analog_axes: Axis<GamepadAxis>
+    pub settings: GamepadSettings
+    priv rumble_requests: Vec<GamepadRumbleRequest>
+}
+
+pub fn Gamepad.new(id: u64, move name: str) -> Gamepad {
+    Gamepad {
+        id
+        name: move name
+        connected: true
+        digital: ButtonInput.new()
+        analog_buttons: Axis.new()
+        analog_axes: Axis.new()
+        settings: GamepadSettings.default()
+        rumble_requests: []
+    }
+}
+
+pub fn Gamepad.pressed(g: Gamepad, button: GamepadButton) -> bool {
+    g.digital.pressed(button)
+}
+
+pub fn Gamepad.just_pressed(g: Gamepad, button: GamepadButton) -> bool {
+    g.digital.just_pressed(button)
+}
+
+pub fn Gamepad.just_released(g: Gamepad, button: GamepadButton) -> bool {
+    g.digital.just_released(button)
+}
+
+pub fn Gamepad.get_axis(g: Gamepad, axis: GamepadAxis) -> f32 {
+    g.analog_axes.get(axis) ?? 0.0
+}
+
+pub fn Gamepad.get_button_value(g: Gamepad, button: GamepadButton) -> f32 {
+    g.analog_buttons.get(button) ?? 0.0
+}
+
+pub fn Gamepad.left_stick(g: Gamepad) -> vogelleiche_math.Vec2 {
+    vogelleiche_math.Vec2.new(g.get_axis(.LeftStickX), g.get_axis(.LeftStickY))
+}
+
+pub fn Gamepad.right_stick(g: Gamepad) -> vogelleiche_math.Vec2 {
+    vogelleiche_math.Vec2.new(g.get_axis(.RightStickX), g.get_axis(.RightStickY))
+}
+
+pub fn Gamepad.dpad(g: Gamepad) -> vogelleiche_math.Vec2 {
+    let x: f32 = (if g.pressed(.DPadRight) { 1.0 } else { 0.0 })
+        - (if g.pressed(.DPadLeft) { 1.0 } else { 0.0 })
+    let y: f32 = (if g.pressed(.DPadUp) { 1.0 } else { 0.0 })
+        - (if g.pressed(.DPadDown) { 1.0 } else { 0.0 })
+    vogelleiche_math.Vec2.new(x, y)
+}
+
+/// Applies a raw analog button sample using `settings` for both analog filtering and digital thresholds.
+pub fn Gamepad.apply_button_value(mut g: Gamepad, button: GamepadButton, raw_value: f32) {
+    let btn_axis_cfg = g.settings.get_button_axis_settings(button)
+    let old = g.analog_buttons.get_unclamped(button)
+    if btn_axis_cfg.filter(raw_value, old) is .Some(filtered) {
+        g.analog_buttons.set(button, filtered)
+    }
+    let btn_cfg = g.settings.get_button_settings(button)
+    if btn_cfg.is_pressed(raw_value) {
+        g.digital.press(button)
+    } else if btn_cfg.is_released(raw_value) {
+        g.digital.release(button)
+    }
+}
+
+/// Applies a raw analog axis sample using `settings` deadzone/livezone filtering.
+pub fn Gamepad.apply_axis_value(mut g: Gamepad, axis: GamepadAxis, raw_value: f32) -> bool {
+    let axis_cfg = g.settings.get_axis_settings(axis)
+    let old = g.analog_axes.get_unclamped(axis)
+    if axis_cfg.filter(raw_value, old) is .Some(filtered) {
+        g.analog_axes.set(axis, filtered)
+        true
+    } else {
+        false
+    }
+}
+
+/// Queues a haptic rumble request for this gamepad.
+pub fn Gamepad.request_rumble(mut g: Gamepad, req: GamepadRumbleRequest) {
+    g.rumble_requests.push(req)
+}
+
+/// Drains all queued rumble requests.
+pub fn Gamepad.drain_rumble_requests(mut g: Gamepad) -> Vec<GamepadRumbleRequest> {
+    std.mem.replace(mut g.rumble_requests, [])
+}
+
+/// Clears per-frame `just_pressed`/`just_released` button states.
+pub fn Gamepad.clear(mut g: Gamepad) {
+    g.digital.clear()
+}

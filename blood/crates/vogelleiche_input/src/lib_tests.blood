@@ -1,0 +1,203 @@
+namespace vogelleiche_input
+
+priv fn approx_eq_f32(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    let abs = if d < 0.0 { -d } else { d }
+    abs <= eps
+}
+
+test "button_input_press_clear_release_lifecycle" {
+    let keys: ButtonInput<KeyCode> = ButtonInput.new()
+    assert(!keys.pressed(.KeyW))
+    assert(!keys.just_pressed(.KeyW))
+    assert(!keys.just_released(.KeyW))
+
+    keys.press(.KeyW)
+    assert(keys.pressed(.KeyW))
+    assert(keys.just_pressed(.KeyW))
+    assert(keys.any_pressed([.KeyW, .KeyS]))
+    assert(keys.any_just_pressed([.KeyW, .KeyS]))
+
+    // Pressing again while already held does not re-trigger just_pressed after clear.
+    keys.clear()
+    assert(keys.pressed(.KeyW))
+    assert(!keys.just_pressed(.KeyW))
+    keys.press(.KeyW)
+    assert(!keys.just_pressed(.KeyW))
+
+    // clear_just_pressed returns true once.
+    keys.press(.Space)
+    assert(keys.clear_just_pressed(.Space))
+    assert(!keys.clear_just_pressed(.Space))
+    assert(keys.pressed(.Space))
+
+    // Release sets just_released and removes from pressed.
+    keys.release(.KeyW)
+    assert(!keys.pressed(.KeyW))
+    assert(keys.just_released(.KeyW))
+
+    keys.clear()
+    assert(!keys.just_released(.KeyW))
+
+    // reset_all wipes everything including held keys.
+    keys.reset_all()
+    assert(!keys.pressed(.Space))
+    assert(keys.get_pressed().is_empty())
+}
+
+test "axis_clamped_unclamped_and_remove" {
+    let axis: Axis<GamepadAxis> = Axis.new()
+    assert(axis.get(.LeftStickX) is .None)
+
+    assert(axis.set(.LeftStickX, 1.5) is .None)
+    assert(axis.get(.LeftStickX) == .Some(1.0))
+    assert(axis.get_unclamped(.LeftStickX) == .Some(1.5))
+
+    assert(axis.set(.LeftStickX, -2.25) == .Some(1.5))
+    assert(axis.get(.LeftStickX) == .Some(-1.0))
+    assert(axis.get_unclamped(.LeftStickX) == .Some(-2.25))
+
+    assert(axis.remove(.LeftStickX) == .Some(-2.25))
+    assert(axis.get(.LeftStickX) is .None)
+}
+
+test "touches_drag_delta_distance_and_release" {
+    let touches = Touches.new()
+    let t0 = vogelleiche_platform.time.Duration.from_millis(10)
+    touches.process_touch_event(TouchInput {
+        phase: .Started
+        position: vogelleiche_math.Vec2.new(10.0, 20.0)
+        window: 1
+        force: .None
+        id: 7
+        timestamp: t0
+    })
+
+    assert(touches.any_just_pressed())
+    assert(touches.just_pressed(7))
+    assert(touches.pressed_len() == 1)
+    assert(touches.first_pressed_position() == .Some(vogelleiche_math.Vec2.new(10.0, 20.0)))
+
+    // Move finger while pressed.
+    touches.clear()
+    assert(!touches.any_just_pressed())
+    touches.process_touch_event(TouchInput {
+        phase: .Moved
+        position: vogelleiche_math.Vec2.new(25.0, 30.0)
+        window: 1
+        force: .Some(.Normalized(0.5))
+        id: 7
+        timestamp: vogelleiche_platform.time.Duration.from_millis(20)
+    })
+    let .Some(active) = touches.get_pressed(7) else {
+        assert(false)
+        return
+    }
+    assert(active.delta() == vogelleiche_math.Vec2.new(15.0, 10.0))
+    assert(active.distance() == vogelleiche_math.Vec2.new(15.0, 10.0))
+
+    // Move again on next frame: delta resets to step, distance stays from start.
+    touches.clear()
+    touches.process_touch_event(TouchInput {
+        phase: .Moved
+        position: vogelleiche_math.Vec2.new(30.0, 40.0)
+        window: 1
+        force: .None
+        id: 7
+        timestamp: vogelleiche_platform.time.Duration.from_millis(30)
+    })
+    let .Some(active2) = touches.get_pressed(7) else {
+        assert(false)
+        return
+    }
+    assert(active2.delta() == vogelleiche_math.Vec2.new(5.0, 10.0))
+    assert(active2.distance() == vogelleiche_math.Vec2.new(20.0, 20.0))
+
+    // End touch.
+    touches.process_touch_event(TouchInput {
+        phase: .Ended
+        position: vogelleiche_math.Vec2.new(30.0, 40.0)
+        window: 1
+        force: .None
+        id: 7
+        timestamp: vogelleiche_platform.time.Duration.from_millis(40)
+    })
+    assert(touches.pressed_len() == 0)
+    assert(touches.just_released(7))
+    assert(touches.any_just_released())
+}
+
+test "gamepad_settings_deadzone_filtering_and_rumble" {
+    let cfg = AxisSettings.default()
+    // Inside deadzone [-0.05, 0.05] -> 0.0
+    assert(cfg.filter(0.03, .None) == .Some(0.0))
+    assert(cfg.filter(-0.04, .None) == .Some(0.0))
+    // Above livezone -> 1.0, below -> -1.0
+    assert(cfg.filter(1.0, .None) == .Some(1.0))
+    assert(cfg.filter(-1.0, .None) == .Some(-1.0))
+    // Midpoint between 0.05 and 1.0 is 0.525 -> 0.5
+    let .Some(mid) = cfg.filter(0.525, .None) else {
+        assert(false)
+        return
+    }
+    assert(approx_eq_f32(mid, 0.5, 0.001))
+    // Small delta below threshold (0.01) is ignored
+    assert(cfg.filter(0.528, .Some(0.5)) is .None)
+
+    // Button thresholds validation
+    let btn_cfg = ButtonSettings.default()
+    assert(btn_cfg.is_pressed(0.8))
+    assert(!btn_cfg.is_pressed(0.7))
+    assert(btn_cfg.is_released(0.6))
+    assert(btn_cfg.try_set_press_threshold(1.5) is .Err(.PressThresholdOutOfRange(_)))
+    assert(btn_cfg.try_set_press_threshold(0.5) is .Err(.ReleaseThresholdGreaterThanPressThreshold { .. }))
+
+    // Gamepad state & rumble
+    let pad = Gamepad.new(0, "Vogelleiche Pad")
+    assert(pad.apply_axis_value(.LeftStickX, 0.525))
+    assert(approx_eq_f32(pad.left_stick().x, 0.5, 0.001))
+
+    pad.apply_button_value(.South, 0.9)
+    assert(pad.pressed(.South))
+    assert(pad.just_pressed(.South))
+    pad.clear()
+    pad.apply_button_value(.South, 0.2)
+    assert(!pad.pressed(.South))
+    assert(pad.just_released(.South))
+
+    pad.request_rumble(.Add {
+        duration: vogelleiche_platform.time.Duration.from_millis(200)
+        intensity: GamepadRumbleIntensity.strong(0.8)
+        gamepad: 0
+    })
+    let reqs = pad.drain_rumble_requests()
+    assert(reqs.len() == 1)
+    assert(pad.drain_rumble_requests().is_empty())
+}
+
+test "keyboard_mouse_and_gestures" {
+    let kb = KeyboardInput.new(.KeyA, .Character("a"), .Pressed, 1)
+    assert(kb.state.is_pressed())
+    assert(kb.logical_key == .Character("a"))
+
+    let mouse_btns: ButtonInput<MouseButton> = ButtonInput.new()
+    mouse_btns.press(.Left)
+    mouse_btns.press(.Other(4))
+    assert(mouse_btns.pressed(.Left))
+    assert(mouse_btns.pressed(.Other(4)))
+
+    let motion = MouseMotion { delta: vogelleiche_math.Vec2.new(3.0, -4.0) }
+    assert(motion.delta.x == 3.0)
+
+    let wheel = MouseWheel { unit: .Line, x: 0.0, y: 1.0, window: 1 }
+    assert(wheel.unit == .Line)
+
+    let pinch = PinchGesture { delta: 0.25 }
+    let rot = RotationGesture { delta: -0.5 }
+    let dt = DoubleTapGesture {}
+    let pan = PanGesture { delta: vogelleiche_math.Vec2.new(1.0, 2.0) }
+    assert(pinch.delta == 0.25)
+    assert(rot.delta == -0.5)
+    assert(dt == DoubleTapGesture {})
+    assert(pan.delta.y == 2.0)
+}
