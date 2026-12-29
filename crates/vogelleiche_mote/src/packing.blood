@@ -1,0 +1,893 @@
+namespace vogelleiche_mote
+
+// World coordinate step: 1/256 metre (~3.9 mm integer grid).
+pub const MOTE_UNIT: f32 = 1.0 / 256.0
+pub const MOTE_UNITS_PER_M: f32 = 256.0
+pub const MOTE_SLIDE_MAX: f32 = 2.5
+pub const MOTE_PUT_BIT: u32 = 0x80000000
+
+// Frozen GPU ABI byte sizes ([Contract-Mote]).
+pub const MOTE_GPU_SPLAT_BYTES: u64 = 32
+pub const MOTE_GPU_PAGE_BYTES: u64 = 64
+pub const MOTE_GPU_HULL_BYTES: u64 = 32
+pub const MOTE_FRAME_UNIFORM_BYTES: u64 = 256
+pub const MOTE_MAX_SPLATS_PER_PAGE: u64 = 512
+
+// MoteFrameUniform.flags bit assignments ([Contract-Mote]).
+pub const FLAG_PLAIN_LIGHT: u32 = 1 << 0
+pub const FLAG_NO_SHADOWS: u32 = 1 << 1
+pub const FLAG_NO_CLOSING: u32 = 1 << 2
+pub const FLAG_NO_FILTER: u32 = 1 << 3
+pub const FLAG_NO_SLIDING: u32 = 1 << 4
+pub const FLAG_MAGENTA_SKY: u32 = 1 << 5
+pub const FLAG_SHOW_PAGES: u32 = 1 << 6
+pub const FLAG_COLOURED_BOUNCE: u32 = 1 << 7
+pub const FLAG_TWELVE_BANDS: u32 = 1 << 8
+pub const FLAG_TEMPORAL_AA: u32 = 1 << 9
+
+// ---------- PCG Hashing ----------
+
+/// Deterministic 32-bit PCG hash.
+@overflow(wrap)
+pub fn hash(v: u32) -> u32 {
+    let state = v * 747796405 + 2891336453
+    let shift = (state >> 28) + 4
+    let word = ((state >> shift) ^ state) * 277803737
+    (word >> 22) ^ word
+}
+
+/// Deterministic 2D PCG hash.
+@overflow(wrap)
+pub fn hash2(x: u32, y: u32) -> u32 {
+    hash(x ^ (hash(y) + 0x9e3779b9))
+}
+
+/// Deterministic 3D PCG hash.
+@overflow(wrap)
+pub fn hash3(x: u32, y: u32, z: u32) -> u32 {
+    hash(hash2(x, y) ^ (hash(z) + 0x85ebca6b))
+}
+
+/// Uniform pseudo-random float in `[0, 1)`.
+pub fn hash_f32(v: u32) -> f32 {
+    (hash(v) >> 8).to_f32() * (1.0 / 16777216.0)
+}
+
+// ---------- Byte Helpers ----------
+
+priv fn push_i32_le(mut buf: std.bytes.Bytes, v: i32) {
+    buf.push_u32_le(std.i32.cast_unsigned(v))
+}
+
+priv fn push_f32_le(mut buf: std.bytes.Bytes, v: f32) {
+    buf.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+priv fn read_i32_le(b: [u8], off: u64) -> i32 {
+    std.u32.cast_signed(read_u32_le(b, off))
+}
+
+priv fn read_f32_le(b: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(b, off))
+}
+
+priv fn clamp01(x: f32) -> f32 {
+    std.f32.clamp(x, 0.0, 1.0)
+}
+
+priv fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn quantize_u(x: f32, max_val: u32) -> u32 {
+    let clamped = clamp01(x)
+    let scaled = clamped * max_val.to_f32() + 0.5
+    let q = scaled.to_u32()
+    if q > max_val { max_val } else { q }
+}
+
+priv fn quantize_snorm(x: f32, half_max: i32) -> i32 {
+    let clamped = std.f32.clamp(x, -1.0, 1.0)
+    let scaled = clamped * half_max.to_f32()
+    let rounded = if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }
+    clamp_i32(rounded.to_i32(), -half_max, half_max)
+}
+
+priv fn safe_normalize(v: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    let len_sq = v.length_squared()
+    if len_sq > 1e-12 && std.f32.is_finite(len_sq) {
+        v.mul_scalar(1.0 / std.f32.sqrt(len_sq))
+    } else {
+        vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+    }
+}
+
+// ---------- WorldPlace (fixed-point planetary coordinates) ----------
+
+/// World-space position stored as integer steps of `unit = 1/256 m` plus a sub-step `rest` in `[0, unit)`.
+/// Uses `i64` cells on CPU to cover > 60,000 km orbit while keeping sub-millimetre local precision.
+@derive(Copy, Eq)
+pub struct WorldPlace {
+    pub cell_x: i64
+    pub cell_y: i64
+    pub cell_z: i64
+    pub rest: vogelleiche_math.Vec3
+}
+
+/// Constructs a `WorldPlace` at the origin.
+pub fn WorldPlace.zero() -> WorldPlace {
+    WorldPlace {
+        cell_x: 0
+        cell_y: 0
+        cell_z: 0
+        rest: vogelleiche_math.Vec3.zero()
+    }
+}
+
+/// Normalizes `rest` into `[0, MOTE_UNIT)` by carrying whole steps into `cell_*`.
+pub fn WorldPlace.normalize(p: WorldPlace) -> WorldPlace {
+    let sx = std.f32.floor(p.rest.x * MOTE_UNITS_PER_M)
+    let sy = std.f32.floor(p.rest.y * MOTE_UNITS_PER_M)
+    let sz = std.f32.floor(p.rest.z * MOTE_UNITS_PER_M)
+    WorldPlace {
+        cell_x: p.cell_x + sx.to_i64()
+        cell_y: p.cell_y + sy.to_i64()
+        cell_z: p.cell_z + sz.to_i64()
+        rest: vogelleiche_math.Vec3.new(
+            p.rest.x - sx * MOTE_UNIT,
+            p.rest.y - sy * MOTE_UNIT,
+            p.rest.z - sz * MOTE_UNIT,
+        )
+    }
+}
+
+/// Builds a `WorldPlace` from `f64` metre coordinates (exact at Earth scale and beyond).
+pub fn WorldPlace.from_meters_f64(x: f64, y: f64, z: f64) -> WorldPlace {
+    let scale: f64 = 256.0
+    let unit_d: f64 = 1.0 / 256.0
+    let cx = std.f64.floor(x * scale)
+    let cy = std.f64.floor(y * scale)
+    let cz = std.f64.floor(z * scale)
+    let rx = (x - cx * unit_d).to_f32()
+    let ry = (y - cy * unit_d).to_f32()
+    let rz = (z - cz * unit_d).to_f32()
+    WorldPlace {
+        cell_x: cx.to_i64()
+        cell_y: cy.to_i64()
+        cell_z: cz.to_i64()
+        rest: vogelleiche_math.Vec3.new(rx, ry, rz)
+    }
+}
+
+/// Builds a `WorldPlace` from a `Vec3` in metres.
+pub fn WorldPlace.from_vec3(v: vogelleiche_math.Vec3) -> WorldPlace {
+    WorldPlace.from_meters_f64(v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+}
+
+/// Offsets a `WorldPlace` by a metre delta `d` and renormalizes.
+pub fn WorldPlace.offset(p: WorldPlace, d: vogelleiche_math.Vec3) -> WorldPlace {
+    let dx = std.f64.floor(d.x.to_f64() * 256.0)
+    let dy = std.f64.floor(d.y.to_f64() * 256.0)
+    let dz = std.f64.floor(d.z.to_f64() * 256.0)
+    let raw = WorldPlace {
+        cell_x: p.cell_x + dx.to_i64()
+        cell_y: p.cell_y + dy.to_i64()
+        cell_z: p.cell_z + dz.to_i64()
+        rest: vogelleiche_math.Vec3.new(
+            p.rest.x + (d.x.to_f64() - dx / 256.0).to_f32(),
+            p.rest.y + (d.y.to_f64() - dy / 256.0).to_f32(),
+            p.rest.z + (d.z.to_f64() - dz / 256.0).to_f32(),
+        )
+    }
+    raw.normalize()
+}
+
+/// Converts integer cell coordinates to clamped `[i32; 3]` for GPU ABI upload.
+pub fn WorldPlace.cell_i32(p: WorldPlace) -> [i32; 3] {
+    let lo = std.i32.MIN.to_i64()
+    let hi = std.i32.MAX.to_i64()
+    let cx = if p.cell_x < lo { lo } else if p.cell_x > hi { hi } else { p.cell_x }
+    let cy = if p.cell_y < lo { lo } else if p.cell_y > hi { hi } else { p.cell_y }
+    let cz = if p.cell_z < lo { lo } else if p.cell_z > hi { hi } else { p.cell_z }
+    [cx.to_i32(), cy.to_i32(), cz.to_i32()]
+}
+
+/// Converts to approximate `Vec3` in metres (only suitable near the origin).
+pub fn WorldPlace.to_vec3(p: WorldPlace) -> vogelleiche_math.Vec3 {
+    vogelleiche_math.Vec3.new(
+        p.cell_x.to_f32() * MOTE_UNIT + p.rest.x,
+        p.cell_y.to_f32() * MOTE_UNIT + p.rest.y,
+        p.cell_z.to_f32() * MOTE_UNIT + p.rest.z,
+    )
+}
+
+/// Computes `p - eye` in metres by subtracting integer cells first so catastrophic cancellation cannot occur.
+pub fn from_eye(eye: WorldPlace, p: WorldPlace) -> vogelleiche_math.Vec3 {
+    let dx = (p.cell_x - eye.cell_x).to_f64() / 256.0 + (p.rest.x - eye.rest.x).to_f64()
+    let dy = (p.cell_y - eye.cell_y).to_f64() / 256.0 + (p.rest.y - eye.rest.y).to_f64()
+    let dz = (p.cell_z - eye.cell_z).to_f64() / 256.0 + (p.rest.z - eye.rest.z).to_f64()
+    vogelleiche_math.Vec3.new(dx.to_f32(), dy.to_f32(), dz.to_f32())
+}
+
+// ---------- IEEE-754 Half Pair (f16 × 2 in u32) ----------
+
+/// Encodes an `f32` into IEEE-754 binary16 bits (round-to-nearest-even, subnormals preserved).
+pub fn f32_to_f16_bits(v: f32) -> u32 {
+    let bits = std.f32.to_bits(v)
+    let sign = (bits >> 16) & 0x8000
+    let exp = ((bits >> 23) & 0xFF).to_i32() - 127 + 15
+    let mant = bits & 0x7FFFFF
+
+    if ((bits >> 23) & 0xFF) == 0xFF {
+        // Inf or NaN
+        if mant != 0 {
+            return sign | 0x7E00
+        }
+        return sign | 0x7C00
+    }
+    if exp >= 31 {
+        return sign | 0x7C00
+    }
+    if exp <= 0 {
+        if exp < -10 {
+            return sign
+        }
+        let full = mant | 0x800000
+        let shift = (14 - exp).to_u32()
+        let half_m = full >> shift
+        let rem_mask = (1 << shift) - 1
+        let rem = full & rem_mask
+        let mid = 1 << (shift - 1)
+        let round_up = rem > mid || (rem == mid && (half_m & 1) == 1)
+        let out_m = if round_up { half_m + 1 } else { half_m }
+        return sign | out_m
+    }
+    let h_exp = exp.to_u32() << 10
+    let h_mant = mant >> 13
+    let rem = mant & 0x1FFF
+    let round_up = rem > 0x1000 || (rem == 0x1000 && (h_mant & 1) == 1)
+    let out = h_exp | h_mant
+    if round_up {
+        sign | (out + 1)
+    } else {
+        sign | out
+    }
+}
+
+/// Decodes IEEE-754 binary16 bits (low 16 bits) into `f32`.
+pub fn f16_bits_to_f32(h: u32) -> f32 {
+    let bits = h & 0xFFFF
+    let sign = (bits & 0x8000) << 16
+    let exp = (bits >> 10) & 0x1F
+    let mant = bits & 0x3FF
+
+    if exp == 0 {
+        if mant == 0 {
+            return std.f32.from_bits(sign)
+        }
+        // Normalize subnormal
+        let e: i32 = -1
+        let m = mant
+        while (m & 0x400) == 0 {
+            m = m << 1
+            e -= 1
+        }
+        let m_norm = m & 0x3FF
+        let f_exp = (e + 127 - 15 + 1).to_u32() << 23
+        return std.f32.from_bits(sign | f_exp | (m_norm << 13))
+    }
+    if exp == 31 {
+        let f_mant = if mant != 0 { (mant << 13) | 0x400000 } else { 0 }
+        return std.f32.from_bits(sign | 0x7F800000 | f_mant)
+    }
+    let f_exp = (exp.to_i32() - 15 + 127).to_u32() << 23
+    std.f32.from_bits(sign | f_exp | (mant << 13))
+}
+
+/// Packs two `f32` values into a single `u32` as two IEEE-754 binary16 lanes.
+pub fn pack_half_pair(lo: f32, hi: f32) -> u32 {
+    (f32_to_f16_bits(lo) & 0xFFFF) | ((f32_to_f16_bits(hi) & 0xFFFF) << 16)
+}
+
+/// Unpacks two IEEE-754 binary16 lanes from a `u32`.
+pub fn unpack_half_pair(word: u32) -> (f32, f32) {
+    (f16_bits_to_f32(word & 0xFFFF), f16_bits_to_f32(word >> 16))
+}
+
+// ---------- Octahedral Normal & Splat Codecs ----------
+
+priv fn oct_wrap(v: vogelleiche_math.Vec2) -> vogelleiche_math.Vec2 {
+    let sx: f32 = if v.x >= 0.0 { 1.0 } else { -1.0 }
+    let sy: f32 = if v.y >= 0.0 { 1.0 } else { -1.0 }
+    vogelleiche_math.Vec2.new((1.0 - std.f32.abs(v.y)) * sx, (1.0 - std.f32.abs(v.x)) * sy)
+}
+
+/// Projects a unit normal onto the unit octahedron in `[-1, 1]^2`.
+pub fn encode_octahedral(n: vogelleiche_math.Vec3) -> vogelleiche_math.Vec2 {
+    let u = safe_normalize(n)
+    let denom = std.f32.abs(u.x) + std.f32.abs(u.y) + std.f32.abs(u.z)
+    let inv = if denom > 1e-12 { 1.0 / denom } else { 0.0 }
+    let p = vogelleiche_math.Vec2.new(u.x * inv, u.y * inv)
+    if u.z < 0.0 { oct_wrap(p) } else { p }
+}
+
+/// Reconstructs a unit normal from octahedral coordinates in `[-1, 1]^2`.
+pub fn decode_octahedral(e: vogelleiche_math.Vec2) -> vogelleiche_math.Vec3 {
+    let x = e.x
+    let y = e.y
+    let z = 1.0 - std.f32.abs(x) - std.f32.abs(y)
+    let t = std.f32.max(-z, 0.0)
+    let rx = if x >= 0.0 { x - t } else { x + t }
+    let ry = if y >= 0.0 { y - t } else { y + t }
+    safe_normalize(vogelleiche_math.Vec3.new(rx, ry, z))
+}
+
+/// Packs local `[0, 1)` position + signed `slide` in `[-2.5, +2.5]` into `word0 (place_slide)`.
+pub fn pack_place(local: vogelleiche_math.Vec3, slide: f32) -> u32 {
+    let qx = quantize_u(local.x, 255)
+    let qy = quantize_u(local.y, 255)
+    let qz = quantize_u(local.z, 255)
+    let s_norm = std.f32.clamp(slide / MOTE_SLIDE_MAX, -1.0, 1.0)
+    let s_i8 = quantize_snorm(s_norm, 127)
+    let s_byte = std.i32.cast_unsigned(s_i8) & 0xFF
+    qx | (qy << 8) | (qz << 16) | (s_byte << 24)
+}
+
+/// Unpacks local `[0, 1]` position from `word0 (place_slide)`.
+pub fn unpack_place(word0: u32) -> vogelleiche_math.Vec3 {
+    let inv = 1.0 / 255.0
+    vogelleiche_math.Vec3.new(
+        (word0 & 0xFF).to_f32() * inv,
+        ((word0 >> 8) & 0xFF).to_f32() * inv,
+        ((word0 >> 16) & 0xFF).to_f32() * inv,
+    )
+}
+
+/// Unpacks signed `slide` in `[-2.5, +2.5]` cells from `word0 (place_slide)`.
+pub fn unpack_slide(word0: u32) -> f32 {
+    let raw = (word0 >> 24) & 0xFF
+    let signed = if raw >= 128 { raw.to_i32() - 256 } else { raw.to_i32() }
+    (signed.to_f32() / 127.0) * MOTE_SLIDE_MAX
+}
+
+/// Packs octahedral unit normal (12+12 bits) and 4-bit own & elder roughness into `word1 (normal_rough)`.
+pub fn pack_normals(n: vogelleiche_math.Vec3, rough: f32, elder_rough: f32) -> u32 {
+    let e = encode_octahedral(n)
+    let ox = quantize_u(e.x * 0.5 + 0.5, 4095)
+    let oy = quantize_u(e.y * 0.5 + 0.5, 4095)
+    let r = quantize_u(rough, 15)
+    let er = quantize_u(elder_rough, 15)
+    ox | (oy << 12) | (r << 24) | (er << 28)
+}
+
+/// Unpacks octahedral unit normal from `word1 (normal_rough)`.
+pub fn unpack_normal(word1: u32) -> vogelleiche_math.Vec3 {
+    let inv = 1.0 / 4095.0
+    let ex = (word1 & 0xFFF).to_f32() * inv * 2.0 - 1.0
+    let ey = ((word1 >> 12) & 0xFFF).to_f32() * inv * 2.0 - 1.0
+    decode_octahedral(vogelleiche_math.Vec2.new(ex, ey))
+}
+
+/// Unpacks own roughness in `[0, 1]` from `word1 (normal_rough)`.
+pub fn unpack_rough(word1: u32) -> f32 {
+    ((word1 >> 24) & 0xF).to_f32() * (1.0 / 15.0)
+}
+
+/// Unpacks elder roughness in `[0, 1]` from `word1 (normal_rough)`.
+pub fn unpack_elder_rough(word1: u32) -> f32 {
+    ((word1 >> 28) & 0xF).to_f32() * (1.0 / 15.0)
+}
+
+/// Packs sqrt-encoded linear RGB and 4-bit own & elder curvature (`1/radius` in cells) into `word2 (colour_bend)`.
+pub fn pack_colour_bend(linear_rgb: vogelleiche_math.Vec3, own_bend: f32, elder_bend: f32) -> u32 {
+    let rs = quantize_u(std.f32.sqrt(clamp01(linear_rgb.x)), 255)
+    let gs = quantize_u(std.f32.sqrt(clamp01(linear_rgb.y)), 255)
+    let bs = quantize_u(std.f32.sqrt(clamp01(linear_rgb.z)), 255)
+    let ob = quantize_u(own_bend, 15)
+    let eb = quantize_u(elder_bend, 15)
+    rs | (gs << 8) | (bs << 16) | (ob << 24) | (eb << 28)
+}
+
+/// Unpacks linear RGB from `word2 (colour_bend)`.
+pub fn unpack_colour(word2: u32) -> vogelleiche_math.Vec3 {
+    let inv = 1.0 / 255.0
+    let r = (word2 & 0xFF).to_f32() * inv
+    let g = ((word2 >> 8) & 0xFF).to_f32() * inv
+    let b = ((word2 >> 16) & 0xFF).to_f32() * inv
+    vogelleiche_math.Vec3.new(r * r, g * g, b * b)
+}
+
+/// Unpacks own curvature (`[0, 1]`) from `word2 (colour_bend)`.
+pub fn unpack_bend(word2: u32) -> f32 {
+    ((word2 >> 24) & 0xF).to_f32() * (1.0 / 15.0)
+}
+
+/// Unpacks elder curvature (`[0, 1]`) from `word2 (colour_bend)`.
+pub fn unpack_elder_bend(word2: u32) -> f32 {
+    ((word2 >> 28) & 0xF).to_f32() * (1.0 / 15.0)
+}
+
+// Quadratic non-linear encoding keeps small parent deltas precise while covering large jumps.
+priv fn encode_quad_delta(d: f32) -> f32 {
+    let c = std.f32.clamp(d, -1.0, 1.0)
+    let s: f32 = if c < 0.0 { -1.0 } else { 1.0 }
+    s * std.f32.sqrt(std.f32.abs(c))
+}
+
+priv fn decode_quad_delta(q: f32) -> f32 {
+    let s: f32 = if q < 0.0 { -1.0 } else { 1.0 }
+    s * q * q
+}
+
+/// Packs parent-vs-child normal lean (`lean_x/y`: 7 bits each) and color tint (`tint_r/g/b`: 6 bits each) into `word3 (elder_look)`.
+pub fn pack_elder(
+    own_normal: vogelleiche_math.Vec3,
+    parent_normal: vogelleiche_math.Vec3,
+    own_rgb: vogelleiche_math.Vec3,
+    parent_rgb: vogelleiche_math.Vec3,
+) -> u32 {
+    let eo = encode_octahedral(own_normal)
+    let ep = encode_octahedral(parent_normal)
+    let lx = quantize_u(encode_quad_delta((ep.x - eo.x) * 0.5) * 0.5 + 0.5, 127)
+    let ly = quantize_u(encode_quad_delta((ep.y - eo.y) * 0.5) * 0.5 + 0.5, 127)
+    let tr = quantize_u(encode_quad_delta(parent_rgb.x - own_rgb.x) * 0.5 + 0.5, 63)
+    let tg = quantize_u(encode_quad_delta(parent_rgb.y - own_rgb.y) * 0.5 + 0.5, 63)
+    let tb = quantize_u(encode_quad_delta(parent_rgb.z - own_rgb.z) * 0.5 + 0.5, 63)
+    lx | (ly << 7) | (tr << 14) | (tg << 20) | (tb << 26)
+}
+
+/// Reconstructs parent normal from `word1 (normal_rough)` and `word3 (elder_look)`.
+pub fn elder_normal(word1: u32, word3: u32) -> vogelleiche_math.Vec3 {
+    let inv_o = 1.0 / 4095.0
+    let ex = (word1 & 0xFFF).to_f32() * inv_o * 2.0 - 1.0
+    let ey = ((word1 >> 12) & 0xFFF).to_f32() * inv_o * 2.0 - 1.0
+    let dx_q = (word3 & 0x7F).to_f32() * (1.0 / 127.0) * 2.0 - 1.0
+    let dy_q = ((word3 >> 7) & 0x7F).to_f32() * (1.0 / 127.0) * 2.0 - 1.0
+    let px = std.f32.clamp(ex + decode_quad_delta(dx_q) * 2.0, -1.0, 1.0)
+    let py = std.f32.clamp(ey + decode_quad_delta(dy_q) * 2.0, -1.0, 1.0)
+    decode_octahedral(vogelleiche_math.Vec2.new(px, py))
+}
+
+/// Reconstructs parent linear RGB from `word2 (colour_bend)` and `word3 (elder_look)`.
+pub fn elder_colour(word2: u32, word3: u32) -> vogelleiche_math.Vec3 {
+    let own = unpack_colour(word2)
+    let dr_q = ((word3 >> 14) & 0x3F).to_f32() * (1.0 / 63.0) * 2.0 - 1.0
+    let dg_q = ((word3 >> 20) & 0x3F).to_f32() * (1.0 / 63.0) * 2.0 - 1.0
+    let db_q = ((word3 >> 26) & 0x3F).to_f32() * (1.0 / 63.0) * 2.0 - 1.0
+    vogelleiche_math.Vec3.new(
+        clamp01(own.x + decode_quad_delta(dr_q)),
+        clamp01(own.y + decode_quad_delta(dg_q)),
+        clamp01(own.z + decode_quad_delta(db_q)),
+    )
+}
+
+// ---------- Curved Splat Intersection ----------
+
+/// Result of intersecting a camera ray with a curved splat disc / sphere cap.
+@derive(Copy, Eq)
+pub struct SplatHit {
+    pub hit: bool
+    pub t: f32
+    pub nearness: f32
+    pub normal: vogelleiche_math.Vec3
+}
+
+/// Intersects ray `(ray_origin, ray_dir)` against a splat centered at `center` with unit `normal`,
+/// footprint `radius`, and signed curvature `bend` (`1 / sphere_radius`).
+/// Falls back cleanly to a flat disc when `abs(bend) < 1e-4`.
+pub fn meet_splat(
+    ray_origin: vogelleiche_math.Vec3,
+    ray_dir: vogelleiche_math.Vec3,
+    center: vogelleiche_math.Vec3,
+    normal: vogelleiche_math.Vec3,
+    radius: f32,
+    bend: f32,
+) -> SplatHit {
+    let miss = SplatHit {
+        hit: false
+        t: 0.0
+        nearness: 0.0
+        normal: safe_normalize(normal)
+    }
+    let n = safe_normalize(normal)
+    let d_dot_n = ray_dir.dot(n)
+    if std.f32.abs(d_dot_n) < 1e-5 {
+        return miss
+    }
+    let oc = center.sub(ray_origin)
+    let t_plane = oc.dot(n) / d_dot_n
+    if t_plane <= 1e-5 {
+        return miss
+    }
+    let p_plane = ray_origin.add(ray_dir.mul_scalar(t_plane))
+    let diff = p_plane.sub(center)
+    let r2 = diff.length_squared()
+    let max_r2 = radius * radius
+    if r2 > max_r2 {
+        return miss
+    }
+
+    if std.f32.abs(bend) < 1e-4 {
+        return SplatHit {
+            hit: true
+            t: t_plane
+            nearness: 1.0 / t_plane
+            normal: n
+        }
+    }
+
+    // Offset tangent plane by a quadratic sphere-cap sag: z = -0.5 * bend * r^2
+    let sag = -0.5 * bend * r2
+    let t_curved = t_plane + sag / d_dot_n
+    if t_curved <= 1e-5 {
+        return miss
+    }
+    let p_hit = ray_origin.add(ray_dir.mul_scalar(t_curved))
+    let tang = p_hit.sub(center)
+    let hit_n = safe_normalize(n.add(tang.mul_scalar(bend)))
+    SplatHit {
+        hit: true
+        t: t_curved
+        nearness: 1.0 / t_curved
+        normal: hit_n
+    }
+}
+
+// ---------- Frozen GPU ABI Records ([Contract-Mote]) ----------
+
+/// 32-byte aligned GPU splat record (8 × `u32`).
+@derive(Copy, Eq)
+pub struct MoteGpuSplat {
+    pub place_slide: u32
+    pub normal_rough: u32
+    pub colour_bend: u32
+    pub elder_look: u32
+    pub page_idx: u32
+    pub light_ao: u32
+    pub flags: u32
+    pub reserved: u32
+}
+
+/// Writes this 32-byte splat record in little-endian wire order.
+pub fn MoteGpuSplat.write_bytes(s: MoteGpuSplat, mut buf: std.bytes.Bytes) {
+    buf.push_u32_le(s.place_slide)
+    buf.push_u32_le(s.normal_rough)
+    buf.push_u32_le(s.colour_bend)
+    buf.push_u32_le(s.elder_look)
+    buf.push_u32_le(s.page_idx)
+    buf.push_u32_le(s.light_ao)
+    buf.push_u32_le(s.flags)
+    buf.push_u32_le(s.reserved)
+}
+
+/// Serializes this 32-byte splat record to a byte vector.
+pub fn MoteGpuSplat.to_bytes(s: MoteGpuSplat) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(MOTE_GPU_SPLAT_BYTES)
+    s.write_bytes(mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Memory-dense 20-byte-per-splat SoA container (5 × `u32` arrays).
+pub struct MoteSplatSoA {
+    pub place_slide: Vec<u32>
+    pub normal_rough: Vec<u32>
+    pub colour_bend: Vec<u32>
+    pub elder_look: Vec<u32>
+    pub page_idx: Vec<u32>
+}
+
+/// Creates an empty `MoteSplatSoA` with pre-allocated capacity.
+pub fn MoteSplatSoA.with_capacity(cap: u64) -> MoteSplatSoA {
+    MoteSplatSoA {
+        place_slide: Vec.with_capacity(cap)
+        normal_rough: Vec.with_capacity(cap)
+        colour_bend: Vec.with_capacity(cap)
+        elder_look: Vec.with_capacity(cap)
+        page_idx: Vec.with_capacity(cap)
+    }
+}
+
+/// Returns the number of packed splats.
+pub fn MoteSplatSoA.len(soa: MoteSplatSoA) -> u64 {
+    soa.place_slide.len()
+}
+
+/// Appends one packed 20-byte splat into the SoA arrays.
+pub fn MoteSplatSoA.push(
+    mut soa: MoteSplatSoA,
+    place_slide: u32,
+    normal_rough: u32,
+    colour_bend: u32,
+    elder_look: u32,
+    page_idx: u32,
+) {
+    soa.place_slide.push(place_slide)
+    soa.normal_rough.push(normal_rough)
+    soa.colour_bend.push(colour_bend)
+    soa.elder_look.push(elder_look)
+    soa.page_idx.push(page_idx)
+}
+
+/// Converts SoA storage into 32-byte aligned `MoteGpuSplat` records.
+pub fn MoteSplatSoA.to_gpu_splats(soa: MoteSplatSoA, default_ao: u32, default_flags: u32) -> Vec<MoteGpuSplat> {
+    let n = soa.len()
+    let out: Vec<MoteGpuSplat> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(MoteGpuSplat {
+            place_slide: soa.place_slide[i]
+            normal_rough: soa.normal_rough[i]
+            colour_bend: soa.colour_bend[i]
+            elder_look: soa.elder_look[i]
+            page_idx: soa.page_idx[i]
+            light_ao: default_ao
+            flags: default_flags
+            reserved: 0
+        })
+    }
+    out
+}
+
+/// Packed 64-byte page header (`16 × u32`, std430).
+@derive(Copy, Eq)
+pub struct MoteGpuPage {
+    pub origin_cell: [i32; 3]
+    pub size: f32
+    pub centre: [f32; 3]
+    pub reach: f32
+    pub axis: [f32; 3]
+    pub spread: f32
+    pub spacing: f32
+    pub slide: f32
+    pub count: u32
+    pub hull_lo: u32
+}
+
+/// Writes this 64-byte page record in little-endian wire order.
+pub fn MoteGpuPage.write_bytes(p: MoteGpuPage, mut buf: std.bytes.Bytes) {
+    for i in 0..3 { push_i32_le(mut buf, p.origin_cell[i]) }
+    push_f32_le(mut buf, p.size)
+    for i in 0..3 { push_f32_le(mut buf, p.centre[i]) }
+    push_f32_le(mut buf, p.reach)
+    for i in 0..3 { push_f32_le(mut buf, p.axis[i]) }
+    push_f32_le(mut buf, p.spread)
+    push_f32_le(mut buf, p.spacing)
+    push_f32_le(mut buf, p.slide)
+    buf.push_u32_le(p.count)
+    buf.push_u32_le(p.hull_lo)
+}
+
+/// Serializes this 64-byte page record to a byte vector.
+pub fn MoteGpuPage.to_bytes(p: MoteGpuPage) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(MOTE_GPU_PAGE_BYTES)
+    p.write_bytes(mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Packed 32-byte solid hidden-hull block (`8 × f32/u32`).
+@derive(Copy, Eq)
+pub struct MoteGpuHullBlock {
+    pub min_rel: [f32; 3]
+    pub pad0: f32
+    pub max_rel: [f32; 3]
+    pub page_idx: u32
+}
+
+/// Writes this 32-byte hull block record in little-endian wire order.
+pub fn MoteGpuHullBlock.write_bytes(h: MoteGpuHullBlock, mut buf: std.bytes.Bytes) {
+    for i in 0..3 { push_f32_le(mut buf, h.min_rel[i]) }
+    push_f32_le(mut buf, h.pad0)
+    for i in 0..3 { push_f32_le(mut buf, h.max_rel[i]) }
+    buf.push_u32_le(h.page_idx)
+}
+
+/// Serializes this 32-byte hull block record to a byte vector.
+pub fn MoteGpuHullBlock.to_bytes(h: MoteGpuHullBlock) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(MOTE_GPU_HULL_BYTES)
+    h.write_bytes(mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// 256-byte frame uniform block (`64 × u32/f32`, 16 × `vec4`, std140/std430).
+@derive(Eq)
+pub struct MoteFrameUniform {
+    pub eye_at: [i32; 3]
+    pub focal: f32
+    pub eye_rest: [f32; 3]
+    pub unit: f32
+    pub right: [f32; 3]
+    pub width: f32
+    pub up: [f32; 3]
+    pub height: f32
+    pub ahead: [f32; 3]
+    pub near: f32
+    pub sun: [f32; 3]
+    pub radius: f32
+    pub middle: [f32; 3]
+    pub exposure: f32
+    pub shift: [f32; 2]
+    pub blend: f32
+    pub haze: f32
+    pub prev_right: [f32; 3]
+    pub bounce: f32
+    pub prev_up: [f32; 3]
+    pub time: f32
+    pub prev_ahead: [f32; 3]
+    pub detail: f32
+    pub eye_delta: [f32; 3]
+    pub planet_radius: f32
+    pub flags: u32
+    pub splat_count: u32
+    pub page_count: u32
+    pub hull_count: u32
+    pub frame_index: u32
+    pub chart_res: u32
+    pub chart_extent_bits: u32
+    pub sun_elevation_bits: u32
+    pub sky_zenith: [f32; 3]
+    pub haze_far: f32
+    pub sky_horizon: [f32; 3]
+    pub spacing: f32
+}
+
+/// Returns a sensible default `MoteFrameUniform`.
+pub fn MoteFrameUniform.default_frame(width: f32, height: f32) -> MoteFrameUniform {
+    let focal = height * 0.9
+    MoteFrameUniform {
+        eye_at: [0, 0, 0]
+        focal
+        eye_rest: [0.0, 0.0, 0.0]
+        unit: MOTE_UNIT
+        right: [1.0, 0.0, 0.0]
+        width
+        up: [0.0, 1.0, 0.0]
+        height
+        ahead: [0.0, 0.0, 1.0]
+        near: 0.05
+        sun: [0.45, 0.65, 0.61]
+        radius: 1.1
+        middle: [0.0, -6371000.0, 0.0]
+        exposure: 1.0
+        shift: [0.0, 0.0]
+        blend: 1.0
+        haze: 1.0
+        prev_right: [1.0, 0.0, 0.0]
+        bounce: 0.35
+        prev_up: [0.0, 1.0, 0.0]
+        time: 0.0
+        prev_ahead: [0.0, 0.0, 1.0]
+        detail: 1.0
+        eye_delta: [0.0, 0.0, 0.0]
+        planet_radius: 6371000.0
+        flags: FLAG_COLOURED_BOUNCE | FLAG_TEMPORAL_AA
+        splat_count: 0
+        page_count: 0
+        hull_count: 0
+        frame_index: 0
+        chart_res: 64
+        chart_extent_bits: std.f32.to_bits(64.0)
+        sun_elevation_bits: std.f32.to_bits(0.71)
+        sky_zenith: [0.14, 0.34, 0.78]
+        haze_far: 8000.0
+        sky_horizon: [0.68, 0.78, 0.92]
+        spacing: 0.25
+    }
+}
+
+/// Serializes `MoteFrameUniform` to exactly 256 little-endian bytes (`[Contract-Mote]`).
+pub fn MoteFrameUniform.to_bytes(u: MoteFrameUniform) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(MOTE_FRAME_UNIFORM_BYTES)
+    // 0..16
+    for i in 0..3 { push_i32_le(mut buf, u.eye_at[i]) }
+    push_f32_le(mut buf, u.focal)
+    // 16..32
+    for i in 0..3 { push_f32_le(mut buf, u.eye_rest[i]) }
+    push_f32_le(mut buf, u.unit)
+    // 32..48
+    for i in 0..3 { push_f32_le(mut buf, u.right[i]) }
+    push_f32_le(mut buf, u.width)
+    // 48..64
+    for i in 0..3 { push_f32_le(mut buf, u.up[i]) }
+    push_f32_le(mut buf, u.height)
+    // 64..80
+    for i in 0..3 { push_f32_le(mut buf, u.ahead[i]) }
+    push_f32_le(mut buf, u.near)
+    // 80..96
+    for i in 0..3 { push_f32_le(mut buf, u.sun[i]) }
+    push_f32_le(mut buf, u.radius)
+    // 96..112
+    for i in 0..3 { push_f32_le(mut buf, u.middle[i]) }
+    push_f32_le(mut buf, u.exposure)
+    // 112..128
+    push_f32_le(mut buf, u.shift[0])
+    push_f32_le(mut buf, u.shift[1])
+    push_f32_le(mut buf, u.blend)
+    push_f32_le(mut buf, u.haze)
+    // 128..144
+    for i in 0..3 { push_f32_le(mut buf, u.prev_right[i]) }
+    push_f32_le(mut buf, u.bounce)
+    // 144..160
+    for i in 0..3 { push_f32_le(mut buf, u.prev_up[i]) }
+    push_f32_le(mut buf, u.time)
+    // 160..176
+    for i in 0..3 { push_f32_le(mut buf, u.prev_ahead[i]) }
+    push_f32_le(mut buf, u.detail)
+    // 176..192
+    for i in 0..3 { push_f32_le(mut buf, u.eye_delta[i]) }
+    push_f32_le(mut buf, u.planet_radius)
+    // 192..208
+    buf.push_u32_le(u.flags)
+    buf.push_u32_le(u.splat_count)
+    buf.push_u32_le(u.page_count)
+    buf.push_u32_le(u.hull_count)
+    // 208..224
+    buf.push_u32_le(u.frame_index)
+    buf.push_u32_le(u.chart_res)
+    buf.push_u32_le(u.chart_extent_bits)
+    buf.push_u32_le(u.sun_elevation_bits)
+    // 224..240
+    for i in 0..3 { push_f32_le(mut buf, u.sky_zenith[i]) }
+    push_f32_le(mut buf, u.haze_far)
+    // 240..256
+    for i in 0..3 { push_f32_le(mut buf, u.sky_horizon[i]) }
+    push_f32_le(mut buf, u.spacing)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes a 256-byte little-endian `MoteFrameUniform`.
+pub fn MoteFrameUniform.from_bytes(b: [u8]) -> Option<MoteFrameUniform> {
+    if b.len() < MOTE_FRAME_UNIFORM_BYTES {
+        return .None
+    }
+    .Some(MoteFrameUniform {
+        eye_at: [read_i32_le(b, 0), read_i32_le(b, 4), read_i32_le(b, 8)]
+        focal: read_f32_le(b, 12)
+        eye_rest: [read_f32_le(b, 16), read_f32_le(b, 20), read_f32_le(b, 24)]
+        unit: read_f32_le(b, 28)
+        right: [read_f32_le(b, 32), read_f32_le(b, 36), read_f32_le(b, 40)]
+        width: read_f32_le(b, 44)
+        up: [read_f32_le(b, 48), read_f32_le(b, 52), read_f32_le(b, 56)]
+        height: read_f32_le(b, 60)
+        ahead: [read_f32_le(b, 64), read_f32_le(b, 68), read_f32_le(b, 72)]
+        near: read_f32_le(b, 76)
+        sun: [read_f32_le(b, 80), read_f32_le(b, 84), read_f32_le(b, 88)]
+        radius: read_f32_le(b, 92)
+        middle: [read_f32_le(b, 96), read_f32_le(b, 100), read_f32_le(b, 104)]
+        exposure: read_f32_le(b, 108)
+        shift: [read_f32_le(b, 112), read_f32_le(b, 116)]
+        blend: read_f32_le(b, 120)
+        haze: read_f32_le(b, 124)
+        prev_right: [read_f32_le(b, 128), read_f32_le(b, 132), read_f32_le(b, 136)]
+        bounce: read_f32_le(b, 140)
+        prev_up: [read_f32_le(b, 144), read_f32_le(b, 148), read_f32_le(b, 152)]
+        time: read_f32_le(b, 156)
+        prev_ahead: [read_f32_le(b, 160), read_f32_le(b, 164), read_f32_le(b, 168)]
+        detail: read_f32_le(b, 172)
+        eye_delta: [read_f32_le(b, 176), read_f32_le(b, 180), read_f32_le(b, 184)]
+        planet_radius: read_f32_le(b, 188)
+        flags: read_u32_le(b, 192)
+        splat_count: read_u32_le(b, 196)
+        page_count: read_u32_le(b, 200)
+        hull_count: read_u32_le(b, 204)
+        frame_index: read_u32_le(b, 208)
+        chart_res: read_u32_le(b, 212)
+        chart_extent_bits: read_u32_le(b, 216)
+        sun_elevation_bits: read_u32_le(b, 220)
+        sky_zenith: [read_f32_le(b, 224), read_f32_le(b, 228), read_f32_le(b, 232)]
+        haze_far: read_f32_le(b, 236)
+        sky_horizon: [read_f32_le(b, 240), read_f32_le(b, 244), read_f32_le(b, 248)]
+        spacing: read_f32_le(b, 252)
+    })
+}

@@ -1,0 +1,646 @@
+namespace vogelleiche_mote
+
+/// Nearest-wins atomic protocol selector (both modes must produce bit-identical images).
+@derive(Copy, Eq)
+pub enum MoteNearestMode {
+    Nearest64
+    Nearest32Ties
+}
+
+/// Per-frame telemetry emitted by the Pure-Blood reference rasterizer.
+@derive(Copy, Eq)
+pub struct MoteFrameStats {
+    pub splats_drawn: u32
+    pub splats_culled: u32
+    pub hull_blocks_drawn: u32
+    pub tie_count: u32
+    pub gaps_found: u32
+    pub gaps_closed: u32
+    pub open_ratio: f32
+    pub avg_luminance: f32
+}
+
+/// Persistent temporal reprojection history across frames.
+pub struct MoteTemporalState {
+    pub width: u64
+    pub height: u64
+    pub prev_hdr: Vec<f32>
+    pub prev_depth: Vec<f32>
+    pub prev_right: vogelleiche_math.Vec3
+    pub prev_up: vogelleiche_math.Vec3
+    pub prev_ahead: vogelleiche_math.Vec3
+    pub prev_eye: WorldPlace
+    pub frame_index: u32
+    pub valid: bool
+}
+
+/// Allocates empty temporal state for a framebuffer size.
+pub fn MoteTemporalState.new(width: u64, height: u64) -> MoteTemporalState {
+    let pixels = width * height
+    MoteTemporalState {
+        width
+        height
+        prev_hdr: Vec.filled(pixels * 3, 0.0)
+        prev_depth: Vec.filled(pixels, 0.0)
+        prev_right: vogelleiche_math.Vec3.new(1.0, 0.0, 0.0)
+        prev_up: vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+        prev_ahead: vogelleiche_math.Vec3.new(0.0, 0.0, 1.0)
+        prev_eye: WorldPlace.zero()
+        frame_index: 0
+        valid: false
+    }
+}
+
+/// Output buffers produced by `render_mote_frame`.
+pub struct MoteRenderBuffers {
+    pub width: u64
+    pub height: u64
+    pub rgba8: Vec<u8>
+    pub hdr: Vec<f32>
+    pub seen_id: Vec<u32>
+    pub seen_near: Vec<u32>
+    pub hull_depth: Vec<u32>
+    pub stats: MoteFrameStats
+}
+
+@derive(Copy)
+priv struct TieEntry {
+    pub px: u64
+    pub id: u32
+    pub key: u32
+}
+
+/// Offers `(id, nearness)` to pixel `px` using 64-bit packed `(key << 32) | id` atomic max semantics.
+pub fn offer_nearest64(
+    mut seen_packed: Vec<u64>,
+    px: u64,
+    id: u32,
+    nearness: f32,
+) {
+    if nearness <= 0.0 || !std.f32.is_finite(nearness) {
+        return
+    }
+    let key = std.f32.to_bits(nearness)
+    let packed = (key.to_u64() << 32) | id.to_u64()
+    if packed > seen_packed[px] {
+        seen_packed[px] = packed
+    }
+}
+
+/// Offers `(id, nearness)` using lock-free 32-bit `seen_near` + `seen_id` + `ties` recording.
+/// Deterministically matches `offer_nearest64` bit-for-bit after `resolve_nearest32_ties`.
+priv fn offer_nearest32(
+    mut seen_id: Vec<u32>,
+    mut seen_near: Vec<u32>,
+    mut ties: Vec<TieEntry>,
+    px: u64,
+    id: u32,
+    nearness: f32,
+) {
+    if nearness <= 0.0 || !std.f32.is_finite(nearness) {
+        return
+    }
+    let key = std.f32.to_bits(nearness)
+    let cur = seen_near[px]
+    if key < cur {
+        return
+    }
+    if key > cur {
+        seen_near[px] = key
+        seen_id[px] = id | MOTE_PUT_BIT
+    } else {
+        // Tie at identical nearness: record so deterministic resolver chooses largest id.
+        ties.push(TieEntry { px, id, key })
+    }
+}
+
+priv fn resolve_nearest32_ties(
+    mut seen_id: Vec<u32>,
+    seen_near: [u32],
+    ties: [TieEntry],
+) -> u32 {
+    let resolved: u32 = 0
+    for i in 0..ties.len() {
+        let t = ties[i]
+        if seen_near[t.px] == t.key {
+            let cur_id = seen_id[t.px] & 0x7FFFFFFF
+            if t.id > cur_id {
+                seen_id[t.px] = t.id | MOTE_PUT_BIT
+            }
+            resolved += 1
+        }
+    }
+    resolved
+}
+
+/// Halton radical-inverse sequence for sub-pixel temporal jitter.
+pub fn halton(index: u32, base: u32) -> f32 {
+    let f: f32 = 1.0
+    let r: f32 = 0.0
+    let i = index
+    let bf = base.to_f32()
+    while i > 0 {
+        f = f / bf
+        r = r + f * (i % base).to_f32()
+        i = i / base
+    }
+    r
+}
+
+/// Helper: rasterize a conservative screen-space box for a solid hidden-hull block into `hull_depth`.
+priv fn rasterize_hull_block(
+    mut hull_depth: Vec<u32>,
+    w: u64,
+    h: u64,
+    hb: MoteGpuHullBlock,
+    right: vogelleiche_math.Vec3,
+    up: vogelleiche_math.Vec3,
+    ahead: vogelleiche_math.Vec3,
+    focal: f32,
+    near: f32,
+) -> bool {
+    let min_x: f32 = w.to_f32()
+    let min_y: f32 = h.to_f32()
+    let max_x: f32 = -1.0
+    let max_y: f32 = -1.0
+    let min_z: f32 = std.f32.MAX
+    let any_front = false
+    for c in 0..8 {
+        let cx = if (c & 1) != 0 { hb.max_rel[0] } else { hb.min_rel[0] }
+        let cy = if (c & 2) != 0 { hb.max_rel[1] } else { hb.min_rel[1] }
+        let cz = if (c & 4) != 0 { hb.max_rel[2] } else { hb.min_rel[2] }
+        let p = vogelleiche_math.Vec3.new(cx, cy, cz)
+        let vz = p.dot(ahead)
+        if vz <= near {
+            continue
+        }
+        any_front = true
+        let vx = p.dot(right)
+        let vy = p.dot(up)
+        let sx = w.to_f32() * 0.5 + (vx / vz) * focal
+        let sy = h.to_f32() * 0.5 - (vy / vz) * focal
+        min_x = std.f32.min(min_x, sx)
+        max_x = std.f32.max(max_x, sx)
+        min_y = std.f32.min(min_y, sy)
+        max_y = std.f32.max(max_y, sy)
+        // Use farthest corner conservatively so hull never falsely occludes valid foreground splats.
+        min_z = std.f32.min(min_z, vz)
+    }
+    if !any_front {
+        return false
+    }
+    let far_z = std.f32.max(min_z + (hb.max_rel[0] - hb.min_rel[0]), near)
+    let key = std.f32.to_bits(1.0 / far_z)
+    let x0 = std.f32.clamp(std.f32.floor(min_x), 0.0, (w - 1).to_f32()).to_u64()
+    let x1 = std.f32.clamp(std.f32.ceil(max_x), 0.0, (w - 1).to_f32()).to_u64()
+    let y0 = std.f32.clamp(std.f32.floor(min_y), 0.0, (h - 1).to_f32()).to_u64()
+    let y1 = std.f32.clamp(std.f32.ceil(max_y), 0.0, (h - 1).to_f32()).to_u64()
+    for py in y0..=y1 {
+        let row = py * w
+        for px in x0..=x1 {
+            if key > hull_depth[row + px] {
+                hull_depth[row + px] = key
+            }
+        }
+    }
+    true
+}
+
+/// Closes micro-gaps (`settle`) where `hull_depth > 0` yet no splat wrote a valid near surface.
+pub fn settle_gaps(
+    mut seen_id: Vec<u32>,
+    mut seen_near: Vec<u32>,
+    hull_depth: [u32],
+    w: u64,
+    h: u64,
+) -> (u32, u32) {
+    let found: u32 = 0
+    let closed: u32 = 0
+    let copy_id = seen_id.slice(0, seen_id.len())
+    let copy_near = seen_near.slice(0, seen_near.len())
+
+    for py in 0..h {
+        for px in 0..w {
+            let idx = py * w + px
+            let hd = hull_depth[idx]
+            if hd == 0 {
+                continue
+            }
+            if (copy_id[idx] & MOTE_PUT_BIT) != 0 && copy_near[idx] >= hd {
+                continue
+            }
+            found += 1
+            let best_id: u32 = 0
+            let best_near: u32 = 0
+            let y0 = if py > 0 { py - 1 } else { 0 }
+            let y1 = if py + 1 < h { py + 1 } else { h - 1 }
+            let x0 = if px > 0 { px - 1 } else { 0 }
+            let x1 = if px + 1 < w { px + 1 } else { w - 1 }
+            for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    let ni = ny * w + nx
+                    if (copy_id[ni] & MOTE_PUT_BIT) != 0 && copy_near[ni] > best_near {
+                        best_near = copy_near[ni]
+                        best_id = copy_id[ni]
+                    }
+                }
+            }
+            if (best_id & MOTE_PUT_BIT) != 0 {
+                seen_id[idx] = best_id
+                seen_near[idx] = best_near
+                closed += 1
+            }
+        }
+    }
+    (found, closed)
+}
+
+/// Pure-Blood multi-pass Mote reference renderer:
+/// Hidden Hull -> Atomic Nearest-Wins (`nearest64` or `nearest32`+`ties`) -> Gap Closing (`settle`)
+/// -> Shading (slide blend, sun chart, dome, colored bounce, Rayleigh/Mie haze)
+/// -> True-Position Bilateral Filter -> Halton-Jitter Temporal AA + RCAS -> AgX Tone Map -> RGBA8.
+pub fn render_mote_frame(
+    uniform: MoteFrameUniform,
+    pages: [MoteGpuPage],
+    splats: [MoteGpuSplat],
+    hull_blocks: [MoteGpuHullBlock],
+    charts: LightChartCascade,
+    atm: AtmosphereModel,
+    nearest_mode: MoteNearestMode,
+    mut temporal: MoteTemporalState,
+) -> MoteRenderBuffers {
+    let w = std.f32.max(uniform.width, 1.0).to_u64()
+    let h = std.f32.max(uniform.height, 1.0).to_u64()
+    let pixels = w * h
+
+    let seen_id: Vec<u32> = Vec.filled(pixels, 0)
+    let seen_near: Vec<u32> = Vec.filled(pixels, 0)
+    let seen_packed: Vec<u64> = Vec.filled(pixels, 0)
+    let hull_depth: Vec<u32> = Vec.filled(pixels, 0)
+    let ties: Vec<TieEntry> = []
+
+    let eye = WorldPlace {
+        cell_x: uniform.eye_at[0].to_i64()
+        cell_y: uniform.eye_at[1].to_i64()
+        cell_z: uniform.eye_at[2].to_i64()
+        rest: vogelleiche_math.Vec3.new(uniform.eye_rest[0], uniform.eye_rest[1], uniform.eye_rest[2])
+    }
+    let right = vogelleiche_math.Vec3.new(uniform.right[0], uniform.right[1], uniform.right[2]).normalize()
+    let up = vogelleiche_math.Vec3.new(uniform.up[0], uniform.up[1], uniform.up[2]).normalize()
+    let ahead = vogelleiche_math.Vec3.new(uniform.ahead[0], uniform.ahead[1], uniform.ahead[2]).normalize()
+    let sun = vogelleiche_math.Vec3.new(uniform.sun[0], uniform.sun[1], uniform.sun[2]).normalize()
+    let focal = std.f32.max(uniform.focal, 1.0)
+    let near = std.f32.max(uniform.near, 0.01)
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let jx = uniform.shift[0]
+    let jy = uniform.shift[1]
+
+    // Pass 1: Hidden solid hull early occlusion buffer.
+    let hulls_drawn: u32 = 0
+    for hi in 0..hull_blocks.len() {
+        if rasterize_hull_block(mut hull_depth, w, h, hull_blocks[hi], right, up, ahead, focal, near) {
+            hulls_drawn += 1
+        }
+    }
+
+    // Pass 2: Project splats and resolve nearest-wins atomically.
+    let splats_drawn: u32 = 0
+    let splats_culled: u32 = 0
+    let no_sliding = (uniform.flags & FLAG_NO_SLIDING) != 0
+    let fp_scale = std.f32.max(uniform.radius, 0.5)
+
+    for si in 0..splats.len() {
+        let sp = splats[si]
+        let pid = sp.page_idx.to_u64()
+        if pid >= pages.len() {
+            splats_culled += 1
+            continue
+        }
+        let page = pages[pid]
+        let page_origin = WorldPlace {
+            cell_x: page.origin_cell[0].to_i64()
+            cell_y: page.origin_cell[1].to_i64()
+            cell_z: page.origin_cell[2].to_i64()
+            rest: vogelleiche_math.Vec3.zero()
+        }
+        let local = unpack_place(sp.place_slide)
+        let own_n = unpack_normal(sp.normal_rough)
+        let p_n = elder_normal(sp.normal_rough, sp.elder_look)
+        let slide_t = if no_sliding { 1.0 } else { std.f32.clamp(page.slide, 0.0, 1.0) }
+        let slide_off = unpack_slide(sp.place_slide) * page.spacing * (1.0 - slide_t)
+        let center_rel = from_eye(eye, page_origin)
+            .add(local.mul_scalar(page.size))
+            .add(p_n.mul_scalar(slide_off))
+
+        let vz = center_rel.dot(ahead)
+        if vz <= near {
+            splats_culled += 1
+            continue
+        }
+        let rad = page.spacing * fp_scale
+        let px_rad = std.f32.clamp((rad * focal) / vz, 0.75, 48.0)
+        let sx = wf * 0.5 + (center_rel.dot(right) / vz) * focal + jx
+        let sy = hf * 0.5 - (center_rel.dot(up) / vz) * focal + jy
+
+        if sx + px_rad < 0.0 || sx - px_rad >= wf || sy + px_rad < 0.0 || sy - px_rad >= hf {
+            splats_culled += 1
+            continue
+        }
+        let bend = unpack_bend(sp.colour_bend)
+        let x0 = std.f32.clamp(std.f32.floor(sx - px_rad), 0.0, wf - 1.0).to_u64()
+        let x1 = std.f32.clamp(std.f32.ceil(sx + px_rad), 0.0, wf - 1.0).to_u64()
+        let y0 = std.f32.clamp(std.f32.floor(sy - px_rad), 0.0, hf - 1.0).to_u64()
+        let y1 = std.f32.clamp(std.f32.ceil(sy + px_rad), 0.0, hf - 1.0).to_u64()
+
+        splats_drawn += 1
+        let zero_o = vogelleiche_math.Vec3.zero()
+        for py in y0..=y1 {
+            let ry = (hf * 0.5 - (py.to_f32() + 0.5 - jy)) / focal
+            let row = py * w
+            for px in x0..=x1 {
+                let rx = ((px.to_f32() + 0.5 - jx) - wf * 0.5) / focal
+                let ray_dir = ahead.add(right.mul_scalar(rx)).add(up.mul_scalar(ry)).normalize()
+                let hit = meet_splat(zero_o, ray_dir, center_rel, own_n, rad, bend)
+                if !hit.hit {
+                    continue
+                }
+                let p_idx = row + px
+                let key = std.f32.to_bits(hit.nearness)
+                if hull_depth[p_idx] > key {
+                    continue
+                }
+                match nearest_mode {
+                    .Nearest64 => offer_nearest64(mut seen_packed, p_idx, si.to_u32(), hit.nearness)
+                    .Nearest32Ties => offer_nearest32(mut seen_id, mut seen_near, mut ties, p_idx, si.to_u32(), hit.nearness)
+                }
+            }
+        }
+    }
+
+    let tie_count: u32 = 0
+    match nearest_mode {
+        .Nearest64 => {
+            for i in 0..pixels {
+                let p = seen_packed[i]
+                if p != 0 {
+                    seen_near[i] = (p >> 32).to_u32()
+                    seen_id[i] = (p & 0x7FFFFFFF).to_u32() | MOTE_PUT_BIT
+                }
+            }
+        }
+        .Nearest32Ties => {
+            tie_count = resolve_nearest32_ties(mut seen_id, seen_near.view_of(), ties.view_of())
+        }
+    }
+
+    // Pass 3: Gap closing (`settle`).
+    let gaps_found: u32 = 0
+    let gaps_closed: u32 = 0
+    if (uniform.flags & FLAG_NO_CLOSING) == 0 {
+        let (gf, gc) = settle_gaps(mut seen_id, mut seen_near, hull_depth.view_of(), w, h)
+        gaps_found = gf
+        gaps_closed = gc
+    }
+    let open_ratio = if gaps_found > 0 { (gaps_found - gaps_closed).to_f32() / gaps_found.to_f32() } else { 0.0 }
+
+    // Pass 4: Shading (slide blend + light chart + sky dome + colored bounce + Rayleigh/Mie haze).
+    let raw_hdr: Vec<f32> = Vec.filled(pixels * 3, 0.0)
+    let depth_buf: Vec<f32> = Vec.filled(pixels, 0.0)
+    let plain_light = (uniform.flags & FLAG_PLAIN_LIGHT) != 0
+    let no_shadows = (uniform.flags & FLAG_NO_SHADOWS) != 0
+    let magenta_sky = (uniform.flags & FLAG_MAGENTA_SKY) != 0
+    let show_pages = (uniform.flags & FLAG_SHOW_PAGES) != 0
+    let coloured_bounce = (uniform.flags & FLAG_COLOURED_BOUNCE) != 0
+    let twelve_bands = (uniform.flags & FLAG_TWELVE_BANDS) != 0
+    let atm_cur = AtmosphereModel {
+        planet_radius: atm.planet_radius
+        atmosphere_height: atm.atmosphere_height
+        rayleigh_scale: atm.rayleigh_scale
+        mie_scale: atm.mie_scale
+        mie_g: atm.mie_g
+        twelve_bands
+    }
+    let sun_tr = atm_cur.sun_transmittance(sun, 0.0)
+    let eye_m = eye.to_vec3()
+
+    for py in 0..h {
+        let ry = (hf * 0.5 - (py.to_f32() + 0.5 - jy)) / focal
+        let row = py * w
+        for px in 0..w {
+            let rx = ((px.to_f32() + 0.5 - jx) - wf * 0.5) / focal
+            let ray_dir = ahead.add(right.mul_scalar(rx)).add(up.mul_scalar(ry)).normalize()
+            let idx = row + px
+            let o3 = idx * 3
+            let sid_word = seen_id[idx]
+
+            if (sid_word & MOTE_PUT_BIT) == 0 {
+                let sky = if magenta_sky {
+                    vogelleiche_math.Vec3.new(1.0, 0.0, 1.0)
+                } else {
+                    atm_cur.sky_radiance(ray_dir, sun)
+                }
+                raw_hdr[o3] = sky.x
+                raw_hdr[o3 + 1] = sky.y
+                raw_hdr[o3 + 2] = sky.z
+                continue
+            }
+
+            let sid = (sid_word & 0x7FFFFFFF).to_u64()
+            let near_f = std.f32.from_bits(seen_near[idx])
+            let dist = if near_f > 1e-6 { 1.0 / near_f } else { 100.0 }
+            depth_buf[idx] = dist
+            let sp = splats[sid]
+            let page = pages[sp.page_idx.to_u64()]
+            let st = if no_sliding { 1.0 } else { std.f32.clamp(page.slide, 0.0, 1.0) }
+
+            let n_own = unpack_normal(sp.normal_rough)
+            let n_eld = elder_normal(sp.normal_rough, sp.elder_look)
+            let n = n_eld.lerp(n_own, st).normalize()
+
+            let c_own = unpack_colour(sp.colour_bend)
+            let c_eld = elder_colour(sp.colour_bend, sp.elder_look)
+            let albedo = if show_pages {
+                let ph = hash(sp.page_idx + 17)
+                vogelleiche_math.Vec3.new(
+                    0.2 + (ph & 0xFF).to_f32() * (0.75 / 255.0),
+                    0.2 + ((ph >> 8) & 0xFF).to_f32() * (0.75 / 255.0),
+                    0.2 + ((ph >> 16) & 0xFF).to_f32() * (0.75 / 255.0),
+                )
+            } else {
+                c_eld.lerp(c_own, st)
+            }
+            let rough = unpack_elder_rough(sp.normal_rough) * (1.0 - st) + unpack_rough(sp.normal_rough) * st
+
+            let shade = if plain_light {
+                albedo.mul_scalar(0.28 + 0.72 * std.f32.max(n.dot(sun), 0.0))
+            } else {
+                let world_p = eye_m.add(ray_dir.mul_scalar(dist))
+                let vis = if no_shadows { 1.0 } else { charts.sample_shadow(world_p, 0.12) }
+                let ndl = std.f32.max(n.dot(sun), 0.0)
+                let view_back = ray_dir.mul_scalar(-1.0)
+                let half_v = sun.add(view_back).normalize()
+                let ndh = std.f32.max(n.dot(half_v), 0.0)
+                let shin = 2.0 + (1.0 - rough) * 90.0
+                let spec_str = (1.0 - rough) * 0.45 * std.f32.pow(ndh, shin) * ndl * vis
+                let direct = sun_tr.mul_scalar(ndl * vis * 2.2)
+                let sky_hemi = 0.5 + 0.5 * n.y
+                let sky_fill = atm_cur.sky_radiance(vogelleiche_math.Vec3.new(0.0, 0.85, 0.52), sun).mul_scalar(0.32 * sky_hemi)
+                let bounce_col = if coloured_bounce {
+                    charts.sample_bounce_tint(world_p, n).mul_scalar(uniform.bounce)
+                } else {
+                    vogelleiche_math.Vec3.new(0.22, 0.22, 0.22).mul_scalar(uniform.bounce * (0.5 - 0.5 * n.y))
+                }
+                let lit = albedo.mul(direct.add(sky_fill).add(bounce_col)).add(sun_tr.mul_scalar(spec_str))
+                atm_cur.apply_aerial_haze(lit, dist, ray_dir, sun, uniform.haze, uniform.haze_far)
+            }
+
+            raw_hdr[o3] = shade.x
+            raw_hdr[o3 + 1] = shade.y
+            raw_hdr[o3 + 2] = shade.z
+        }
+    }
+
+    // Pass 5: True-position bilateral filter.
+    let filtered_hdr: Vec<f32> = Vec.filled(pixels * 3, 0.0)
+    if (uniform.flags & FLAG_NO_FILTER) != 0 {
+        for i in 0..(pixels * 3) {
+            filtered_hdr[i] = raw_hdr[i]
+        }
+    } else {
+        let reach = std.f32.max(uniform.blend, 0.5)
+        for py in 0..h {
+            let y0 = if py > 0 { py - 1 } else { 0 }
+            let y1 = if py + 1 < h { py + 1 } else { h - 1 }
+            for px in 0..w {
+                let idx = py * w + px
+                let o3 = idx * 3
+                let c_d = depth_buf[idx]
+                if c_d <= 0.0 {
+                    filtered_hdr[o3] = raw_hdr[o3]
+                    filtered_hdr[o3 + 1] = raw_hdr[o3 + 1]
+                    filtered_hdr[o3 + 2] = raw_hdr[o3 + 2]
+                    continue
+                }
+                let sr: f32 = 0.0
+                let sg: f32 = 0.0
+                let sb: f32 = 0.0
+                let sw: f32 = 0.0
+                let x0 = if px > 0 { px - 1 } else { 0 }
+                let x1 = if px + 1 < w { px + 1 } else { w - 1 }
+                for ny in y0..=y1 {
+                    for nx in x0..=x1 {
+                        let ni = ny * w + nx
+                        let nd = depth_buf[ni]
+                        if nd <= 0.0 {
+                            continue
+                        }
+                        let dz = std.f32.abs(nd - c_d) / std.f32.max(c_d * 0.08 * reach, 0.05)
+                        let w_spatial: f32 = if nx == px && ny == py { 1.0 } else { 0.55 }
+                        let wt = w_spatial * std.f32.exp(-dz * dz)
+                        let no3 = ni * 3
+                        sr += raw_hdr[no3] * wt
+                        sg += raw_hdr[no3 + 1] * wt
+                        sb += raw_hdr[no3 + 2] * wt
+                        sw += wt
+                    }
+                }
+                let inv = if sw > 1e-6 { 1.0 / sw } else { 1.0 }
+                filtered_hdr[o3] = sr * inv
+                filtered_hdr[o3 + 1] = sg * inv
+                filtered_hdr[o3 + 2] = sb * inv
+            }
+        }
+    }
+
+    // Pass 6: Temporal accumulation + RCAS sharpening.
+    let accum_hdr: Vec<f32> = Vec.filled(pixels * 3, 0.0)
+    let use_taa = (uniform.flags & FLAG_TEMPORAL_AA) != 0
+        && temporal.valid
+        && temporal.width == w
+        && temporal.height == h
+    if use_taa {
+        let blend_prev: f32 = 0.35
+        for i in 0..pixels {
+            let o3 = i * 3
+            let cur_d = depth_buf[i]
+            let prev_d = temporal.prev_depth[i]
+            let d_ok = cur_d > 0.0 && prev_d > 0.0 && std.f32.abs(cur_d - prev_d) < cur_d * 0.12 + 0.08
+            let k = if d_ok { blend_prev } else { 0.0 }
+            accum_hdr[o3] = filtered_hdr[o3] * (1.0 - k) + temporal.prev_hdr[o3] * k
+            accum_hdr[o3 + 1] = filtered_hdr[o3 + 1] * (1.0 - k) + temporal.prev_hdr[o3 + 1] * k
+            accum_hdr[o3 + 2] = filtered_hdr[o3 + 2] * (1.0 - k) + temporal.prev_hdr[o3 + 2] * k
+        }
+    } else {
+        for i in 0..(pixels * 3) {
+            accum_hdr[i] = filtered_hdr[i]
+        }
+    }
+
+    // Mild RCAS-style unsharp sharpening & AgX tone mapping -> RGBA8.
+    let rgba8: Vec<u8> = Vec.filled(pixels * 4, 255)
+    let lum_sum: f32 = 0.0
+    let exposure = std.f32.max(uniform.exposure, 0.01)
+    for py in 0..h {
+        let ym = if py > 0 { py - 1 } else { 0 }
+        let yp = if py + 1 < h { py + 1 } else { h - 1 }
+        for px in 0..w {
+            let xm = if px > 0 { px - 1 } else { 0 }
+            let xp = if px + 1 < w { px + 1 } else { w - 1 }
+            let idx = py * w + px
+            let o3 = idx * 3
+            let cr = accum_hdr[o3]
+            let cg = accum_hdr[o3 + 1]
+            let cb = accum_hdr[o3 + 2]
+            let nr = (accum_hdr[(ym * w + px) * 3] + accum_hdr[(yp * w + px) * 3] + accum_hdr[(py * w + xm) * 3] + accum_hdr[(py * w + xp) * 3]) * 0.25
+            let ng = (accum_hdr[(ym * w + px) * 3 + 1] + accum_hdr[(yp * w + px) * 3 + 1] + accum_hdr[(py * w + xm) * 3 + 1] + accum_hdr[(py * w + xp) * 3 + 1]) * 0.25
+            let nb = (accum_hdr[(ym * w + px) * 3 + 2] + accum_hdr[(yp * w + px) * 3 + 2] + accum_hdr[(py * w + xm) * 3 + 2] + accum_hdr[(py * w + xp) * 3 + 2]) * 0.25
+            let sharp: f32 = 0.14
+            let hdr_c = vogelleiche_math.Vec3.new(
+                std.f32.max(cr + (cr - nr) * sharp, 0.0) * exposure,
+                std.f32.max(cg + (cg - ng) * sharp, 0.0) * exposure,
+                std.f32.max(cb + (cb - nb) * sharp, 0.0) * exposure,
+            )
+            lum_sum += 0.2126 * hdr_c.x + 0.7152 * hdr_c.y + 0.0722 * hdr_c.z
+            let mapped = agx_tonemap(hdr_c)
+            let o4 = idx * 4
+            rgba8[o4] = linear_to_srgb_u8(mapped.x)
+            rgba8[o4 + 1] = linear_to_srgb_u8(mapped.y)
+            rgba8[o4 + 2] = linear_to_srgb_u8(mapped.z)
+            rgba8[o4 + 3] = 255
+        }
+    }
+
+    // Store temporal history.
+    temporal.width = w
+    temporal.height = h
+    temporal.prev_hdr = accum_hdr.slice(0, accum_hdr.len())
+    temporal.prev_depth = move depth_buf
+    temporal.prev_right = right
+    temporal.prev_up = up
+    temporal.prev_ahead = ahead
+    temporal.prev_eye = eye
+    temporal.frame_index += 1
+    temporal.valid = true
+
+    let avg_lum = if pixels > 0 { lum_sum / pixels.to_f32() } else { 0.0 }
+    MoteRenderBuffers {
+        width: w
+        height: h
+        rgba8: move rgba8
+        hdr: move accum_hdr
+        seen_id: move seen_id
+        seen_near: move seen_near
+        hull_depth: move hull_depth
+        stats: MoteFrameStats {
+            splats_drawn
+            splats_culled
+            hull_blocks_drawn: hulls_drawn
+            tie_count
+            gaps_found
+            gaps_closed
+            open_ratio
+            avg_luminance: avg_lum
+        }
+    }
+}
