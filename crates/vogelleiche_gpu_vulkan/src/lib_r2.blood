@@ -1,0 +1,471 @@
+namespace vogelleiche_gpu_vulkan
+
+/// Rich UI quad draw command (9-slice, rounded-rect SDF, box-shadow, gradient, glyph)
+/// with optional pixel-space scissor rectangle `[x, y, w, h]`.
+@derive(Eq)
+pub struct VulkanRichUiDraw {
+    pub quad: vogelleiche_render.GpuUiRichQuad
+    pub tex_id: u32
+    pub index_offset: u32
+    pub index_count: u32
+    pub scissor: Option<[u32; 4]>
+}
+
+/// GPU-written `VkDrawIndexedIndirectCommand` returned by `dispatch_indirect_draw`.
+@derive(Eq)
+pub struct IndirectDrawResult {
+    pub index_count: u32
+    pub instance_count: u32
+    pub first_index: u32
+    pub vertex_offset: u32
+    pub first_instance: u32
+    pub visibility: Vec<u32>
+    pub stats: VulkanRenderStats
+}
+
+/// Returns `true` if `VK_LAYER_KHRONOS_validation` and its debug utils messenger are active.
+pub fn VulkanContext.validation_layer_active(ctx: VulkanContext) -> bool needs { VulkanFfi } {
+    VulkanFfi.validation_layer_active(ctx.handle) != 0
+}
+
+/// Returns `true` if the active Vulkan device supports 4x MSAA color+depth attachments.
+pub fn VulkanContext.supports_msaa4(ctx: VulkanContext) -> bool needs { VulkanFfi } {
+    VulkanFfi.supports_msaa4(ctx.handle) != 0
+}
+
+/// Loads all R2 Vulkan graphics pipelines: 3-cascade CSM, 5-map PBR (4x MSAA + 1x),
+/// SSAO, Motion Blur, SMAA edge/blend, and Rich UI (`GpuUiRichQuad`).
+pub fn VulkanContext.load_r2_shaders(
+    mut ctx: VulkanContext,
+    csm_size: u32,
+) needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let sh_v = vogelleiche_shader.shadow_depth_vert_spv()
+    let pbr_v = vogelleiche_shader.pbr_3d_full_vert_spv()
+    let pbr_f = vogelleiche_shader.pbr_3d_full_frag_spv()
+    let fs_v = vogelleiche_shader.fullscreen_tri_vert_spv()
+    let ssao_f = vogelleiche_shader.ssao_frag_spv()
+    let mblur_f = vogelleiche_shader.motion_blur_frag_spv()
+    let smaa_f = vogelleiche_shader.smaa_edge_frag_spv()
+    let ui_v = vogelleiche_shader.ui_rich_vert_spv()
+    let ui_f = vogelleiche_shader.ui_rich_frag_spv()
+    let rc = VulkanFfi.set_r2_pipelines(
+        ctx.handle,
+        sh_v, sh_v.len().to_u32(),
+        pbr_v, pbr_v.len().to_u32(),
+        pbr_f, pbr_f.len().to_u32(),
+        fs_v, fs_v.len().to_u32(),
+        ssao_f, ssao_f.len().to_u32(),
+        mblur_f, mblur_f.len().to_u32(),
+        smaa_f, smaa_f.len().to_u32(),
+        ui_v, ui_v.len().to_u32(),
+        ui_f, ui_f.len().to_u32(),
+        csm_size,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+}
+
+priv fn pack_rich_ui_draws(draws: [VulkanRichUiDraw]) -> Vec<RawRichUiDraw> {
+    let out: Vec<RawRichUiDraw> = Vec.with_capacity(draws.len())
+    for d in draws {
+        let (has_sc, sx, sy, sw, sh): (u32, u32, u32, u32, u32) = match d.scissor {
+            .Some(r) => (1, r[0], r[1], r[2], r[3])
+            .None => (0, 0, 0, 0, 0)
+        }
+        let qb = d.quad.to_bytes()
+        let qarr: [u8; 128] = [0; 128]
+        for i in 0..128 {
+            qarr[i] = qb[i]
+        }
+        out.push(RawRichUiDraw {
+            tex_id: d.tex_id
+            index_offset: d.index_offset
+            index_count: d.index_count
+            has_scissor: has_sc
+            sx, sy, sw, sh
+            quad_ubo: qarr
+        })
+    }
+    out
+}
+
+priv fn plan_to_r2_order(plan: vogelleiche_render.GpuRenderGraphPlan) -> Vec<u32> {
+    let ord: Vec<u32> = Vec.with_capacity(plan.passes.len())
+    let emitted_bloom = false
+    for p in plan.passes {
+        match p {
+            .ShadowPass => ord.push(VL_R2_ORD_CSM)
+            .SceneHdrPass { .. } => ord.push(VL_R2_ORD_PBR)
+            .SsaoPass => ord.push(VL_R2_ORD_SSAO)
+            .MotionBlurPass => ord.push(VL_R2_ORD_MBLUR)
+            .BloomExtractPass => {
+                if !emitted_bloom {
+                    ord.push(VL_R2_ORD_BLOOM)
+                    emitted_bloom = true
+                }
+            }
+            .BloomBlurPass { .. } => {
+                if !emitted_bloom {
+                    ord.push(VL_R2_ORD_BLOOM)
+                    emitted_bloom = true
+                }
+            }
+            .CompositeFxaaPass => ord.push(VL_R2_ORD_COMPOSITE)
+            .SmaaPass => ord.push(VL_R2_ORD_SMAA)
+            .UiOverlayPass => ord.push(VL_R2_ORD_UI_RICH)
+            .CustomPass(_) => ()
+        }
+    }
+    ord
+}
+
+/// Executes a compiled `vogelleiche_render.GpuRenderGraphPlan` directly on Vulkan
+/// in exact topological pass order (3-cascade CSM, 5-map PBR with optional 4x MSAA resolve,
+/// SSAO, Motion Blur, Bloom, Composite/FXAA, SMAA, and Rich UI with per-draw scissor).
+pub fn VulkanContext.execute_render_graph(
+    mut ctx: VulkanContext,
+    plan: vogelleiche_render.GpuRenderGraphPlan,
+    pkt: vogelleiche_render.GpuFramePacket,
+    csm: vogelleiche_render.GpuCsmUniforms,
+    ssao: vogelleiche_render.GpuSsaoUniforms,
+    mblur: vogelleiche_render.GpuMotionBlurUniforms,
+    post: vogelleiche_render.GpuPostProcessUniforms,
+    tex_ids5: [u32; 5],
+    use_msaa4: bool,
+    ui_draws: [VulkanRichUiDraw],
+) -> (vogelleiche_image.Image, VulkanRenderStats) needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    if pkt.width == 0 || pkt.height == 0 {
+        fail .InvalidDimensions
+    }
+    if pkt.width != ctx.width || pkt.height != ctx.height {
+        ctx.resize(pkt.width, pkt.height) catch {
+            e => fail e.to_gpu_error()
+        }
+    }
+    let ord = plan_to_r2_order(plan)
+    let raw_ui = pack_rich_ui_draws(ui_draws)
+    let clear: Vec<f32> = [pkt.clear_color[0], pkt.clear_color[1], pkt.clear_color[2], pkt.clear_color[3]]
+    let scene_bytes = pkt.uniforms_bytes()
+    let csm_bytes = csm.to_bytes()
+    let ssao_bytes = ssao.to_bytes()
+    let mblur_bytes = mblur.to_bytes()
+    let post_bytes = post.to_bytes()
+    let tex_vec: Vec<u32> = [tex_ids5[0], tex_ids5[1], tex_ids5[2], tex_ids5[3], tex_ids5[4]]
+    let v3d = pkt.vertices_3d_bytes()
+    let v2d = pkt.vertices_2d_bytes()
+    let byte_len = ctx.width.to_u64() * ctx.height.to_u64() * 4
+    let pixels = Vec.filled<u8>(byte_len, 0)
+    let px_len = pixels.len().to_u32()
+    let raw_stats = RawRenderStats.zero()
+    let rc = VulkanFfi.render_r2_frame(
+        ctx.handle,
+        clear,
+        scene_bytes.view_of(), scene_bytes.len().to_u32(),
+        csm_bytes.view_of(), csm_bytes.len().to_u32(),
+        ssao_bytes.view_of(), ssao_bytes.len().to_u32(),
+        mblur_bytes.view_of(), mblur_bytes.len().to_u32(),
+        post_bytes.view_of(), post_bytes.len().to_u32(),
+        tex_vec.view_of(),
+        if use_msaa4 { 1 } else { 0 },
+        ord.view_of(), ord.len().to_u32(),
+        v3d.view_of(), v3d.len().to_u32(),
+        pkt.indices_3d.view_of(), pkt.indices_3d.len().to_u32(),
+        pkt.draws_3d.view_of(), pkt.draws_3d.len().to_u32(),
+        v2d.view_of(), v2d.len().to_u32(),
+        pkt.indices_2d.view_of(), pkt.indices_2d.len().to_u32(),
+        raw_ui.view_of(), raw_ui.len().to_u32(),
+        mut pixels.view_of_mut(), px_len,
+        mut raw_stats,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+    let img = vogelleiche_image.Image.new(
+        vogelleiche_image.Extent3d.new_2d(ctx.width, ctx.height),
+        .D2,
+        move pixels,
+        .Rgba8UnormSrgb,
+    )
+    (img, raw_stats_to_public(raw_stats))
+}
+
+/// Atomically hot-reloads a SPIR-V 1.3 shader module and rebuilds its owning pipeline.
+/// Leaves the previous pipeline active if validation or compilation fails.
+pub fn VulkanContext.reload_shader_spv(
+    mut ctx: VulkanContext,
+    slot_kind: u32,
+    spv: [u8],
+) needs { VulkanFfi } fails { VulkanError } {
+    let rc = VulkanFfi.reload_shader_spv(ctx.handle, slot_kind, spv, spv.len().to_u32())
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+}
+
+/// Configures the GPU indirect frustum-cull compute pipeline (`compute_indirect_cull_spv`).
+pub fn VulkanContext.load_indirect_cull_shader(
+    mut ctx: VulkanContext,
+) needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let spv = vogelleiche_shader.compute_indirect_cull_spv()
+    let rc = VulkanFfi.set_indirect_cull_pipeline(ctx.handle, spv, spv.len().to_u32())
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+}
+
+/// Runs GPU frustum culling writing `instance_count` into `IndirectCmdSSBO`, inserts a
+/// `COMPUTE -> DRAW_INDIRECT` barrier, and executes `vkCmdDrawIndexedIndirect`.
+pub fn VulkanContext.dispatch_indirect_draw(
+    ctx: VulkanContext,
+    clear_rgba: [f32],
+    scene_uniforms: [u8],
+    cull_uniforms: vogelleiche_render.GpuCullUniforms,
+    spheres: [vogelleiche_render.GpuCullSphere],
+    v3d: [u8],
+    i3d: [u32],
+) -> (vogelleiche_image.Image, IndirectDrawResult) needs { VulkanFfi } fails { VulkanError } {
+    if clear_rgba.len() != 4 {
+        fail .InvalidArg("clear_rgba must have exactly 4 floats")
+    }
+    let count = spheres.len()
+    let cull_bytes = cull_uniforms.to_bytes()
+    let sb = std.bytes.Bytes.with_capacity(count * vogelleiche_render.GPU_CULL_SPHERE_SIZE)
+    for s in spheres {
+        let one = s.to_bytes()
+        sb.push_bytes(one.view_of())
+    }
+    let sph_bytes = std.bytes.Bytes.into_vec(move sb)
+    let out_vis = Vec.filled<u32>(count, 0)
+    let out_cmd = Vec.filled<u32>(5, 0)
+    let byte_len = ctx.width.to_u64() * ctx.height.to_u64() * 4
+    let pixels = Vec.filled<u8>(byte_len, 0)
+    let px_len = pixels.len().to_u32()
+    let raw_stats = RawRenderStats.zero()
+    let rc = VulkanFfi.dispatch_indirect_draw(
+        ctx.handle,
+        clear_rgba,
+        scene_uniforms, scene_uniforms.len().to_u32(),
+        cull_bytes.view_of(), cull_bytes.len().to_u32(),
+        sph_bytes.view_of(), count.to_u32(),
+        v3d, v3d.len().to_u32(),
+        i3d, i3d.len().to_u32(),
+        mut out_vis.view_of_mut(),
+        mut out_cmd.view_of_mut(),
+        mut pixels.view_of_mut(), px_len,
+        mut raw_stats,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    let img = vogelleiche_image.Image.new(
+        vogelleiche_image.Extent3d.new_2d(ctx.width, ctx.height),
+        .D2,
+        move pixels,
+        .Rgba8UnormSrgb,
+    )
+    let res = IndirectDrawResult {
+        index_count: out_cmd[0]
+        instance_count: out_cmd[1]
+        first_index: out_cmd[2]
+        vertex_offset: out_cmd[3]
+        first_instance: out_cmd[4]
+        visibility: move out_vis
+        stats: raw_stats_to_public(raw_stats)
+    }
+    (img, res)
+}
+
+/// Configures the 4-bone skeletal-skinning + 4 morph-target pipeline.
+pub fn VulkanContext.load_morph_skin_shaders(
+    mut ctx: VulkanContext,
+) needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let sv = vogelleiche_shader.pbr_3d_skinned_morph_vert_spv()
+    let sf = vogelleiche_shader.pbr_3d_frag_spv()
+    let rc = VulkanFfi.set_morph_skin_pipeline(
+        ctx.handle,
+        sv, sv.len().to_u32(),
+        sf, sf.len().to_u32(),
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+}
+
+/// Renders a mesh deformed by both `bones` (`mat4[]`) and 4 morph-target delta sets
+/// (`morph_deltas`: 4 `vec4` entries per vertex, 64B/vertex) weighted by `morph_weights`.
+pub fn VulkanContext.render_skinned_morph(
+    ctx: VulkanContext,
+    clear_rgba: [f32],
+    uniforms: [u8],
+    bones: vogelleiche_render.GpuBonePalette,
+    morph_weights: vogelleiche_render.GpuMorphWeights,
+    morph_deltas: [[f32; 4]],
+    vertices: [vogelleiche_render.GpuSkinVertex3d],
+    indices: [u32],
+) -> (vogelleiche_image.Image, VulkanRenderStats) needs { VulkanFfi } fails { VulkanError } {
+    if clear_rgba.len() != 4 {
+        fail .InvalidArg("clear_rgba must have exactly 4 floats")
+    }
+    let bone_bytes = bones.to_bytes()
+    let mw_bytes = morph_weights.to_bytes()
+    let db = std.bytes.Bytes.with_capacity(morph_deltas.len() * 16)
+    for d in morph_deltas {
+        for k in 0..4 {
+            db.push_u32_le(std.f32.to_bits(d[k]))
+        }
+    }
+    let delta_bytes = std.bytes.Bytes.into_vec(move db)
+    let vb = std.bytes.Bytes.with_capacity(vertices.len() * vogelleiche_render.GPU_SKIN_VERTEX_3D_SIZE)
+    for v in vertices {
+        let one = v.to_bytes()
+        vb.push_bytes(one.view_of())
+    }
+    let sv_bytes = std.bytes.Bytes.into_vec(move vb)
+    let byte_len = ctx.width.to_u64() * ctx.height.to_u64() * 4
+    let pixels = Vec.filled<u8>(byte_len, 0)
+    let px_len = pixels.len().to_u32()
+    let raw_stats = RawRenderStats.zero()
+    let rc = VulkanFfi.render_skinned_morph(
+        ctx.handle,
+        clear_rgba,
+        uniforms, uniforms.len().to_u32(),
+        bone_bytes.view_of(), bone_bytes.len().to_u32(),
+        mw_bytes.view_of(), mw_bytes.len().to_u32(),
+        delta_bytes.view_of(), delta_bytes.len().to_u32(),
+        sv_bytes.view_of(), sv_bytes.len().to_u32(),
+        indices, indices.len().to_u32(),
+        mut pixels.view_of_mut(), px_len,
+        mut raw_stats,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    let img = vogelleiche_image.Image.new(
+        vogelleiche_image.Extent3d.new_2d(ctx.width, ctx.height),
+        .D2,
+        move pixels,
+        .Rgba8UnormSrgb,
+    )
+    (img, raw_stats_to_public(raw_stats))
+}
+
+/// Configures the clustered forward light-grid compute pipeline (`compute_cluster_lights_spv`).
+pub fn VulkanContext.load_cluster_lights_shader(
+    mut ctx: VulkanContext,
+) needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let spv = vogelleiche_shader.compute_cluster_lights_spv()
+    let rc = VulkanFfi.set_cluster_lights_pipeline(ctx.handle, spv, spv.len().to_u32())
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+}
+
+/// Assigns up to 32 point lights (`[x, y, z, radius]`) into cluster spheres (`[x, y, z, radius]`),
+/// returning one `u32` bitmask per cluster computed live on the GPU.
+pub fn VulkanContext.dispatch_cluster_lights(
+    ctx: VulkanContext,
+    clusters: [[f32; 4]],
+    lights: [[f32; 4]],
+) -> Vec<u32> needs { VulkanFfi } fails { VulkanError } {
+    let cb = std.bytes.Bytes.with_capacity(clusters.len() * 16)
+    for cl in clusters {
+        for k in 0..4 { cb.push_u32_le(std.f32.to_bits(cl[k])) }
+    }
+    let cbytes = std.bytes.Bytes.into_vec(move cb)
+    let lb = std.bytes.Bytes.with_capacity(lights.len() * 16)
+    for lt in lights {
+        for k in 0..4 { lb.push_u32_le(std.f32.to_bits(lt[k])) }
+    }
+    let lbytes = std.bytes.Bytes.into_vec(move lb)
+    let out_masks = Vec.filled<u32>(clusters.len(), 0)
+    let rc = VulkanFfi.dispatch_cluster_lights(
+        ctx.handle,
+        cbytes.view_of(), clusters.len().to_u32(),
+        lbytes.view_of(), lights.len().to_u32(),
+        mut out_masks.view_of_mut(),
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    out_masks
+}
+
+/// Configures the Solari ReSTIR direct-lighting compute pipeline (`compute_solari_restir_spv`).
+pub fn VulkanContext.load_solari_restir_shader(
+    mut ctx: VulkanContext,
+) needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let spv = vogelleiche_shader.compute_solari_restir_spv()
+    let rc = VulkanFfi.set_solari_restir_pipeline(ctx.handle, spv, spv.len().to_u32())
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+}
+
+/// Runs one live GPU Solari ReSTIR pass (candidate RIS + temporal reuse + spatial reuse).
+/// `lights_pairs`: 2 `vec4`s per light (`pos_rad`, `col_int`).
+/// `gbuf_pairs`: 2 `vec4`s per pixel (`world_pos`, `normal`).
+pub fn VulkanContext.dispatch_solari_restir(
+    ctx: VulkanContext,
+    cam_pos: [f32; 4],
+    seed: u32,
+    lights_pairs: [[f32; 4]],
+    gbuf_pairs: [[f32; 4]],
+    prev_reservoirs: [vogelleiche_render.GpuSolariReservoir],
+) -> Vec<vogelleiche_render.GpuSolariReservoir> needs { VulkanFfi } fails { VulkanError } {
+    let px_count = prev_reservoirs.len()
+    let light_count = lights_pairs.len() / 2
+    if lights_pairs.len() != light_count * 2 || gbuf_pairs.len() != px_count * 2 {
+        fail .InvalidArg("lights_pairs/gbuf_pairs must hold 2 vec4 entries per light/pixel")
+    }
+    let cfg = std.bytes.Bytes.with_capacity(32)
+    cfg.push_u32_le(px_count.to_u32())
+    cfg.push_u32_le(light_count.to_u32())
+    cfg.push_u32_le(seed)
+    cfg.push_u32_le(0)
+    for k in 0..4 { cfg.push_u32_le(std.f32.to_bits(cam_pos[k])) }
+    let cfg_bytes = std.bytes.Bytes.into_vec(move cfg)
+
+    let lb = std.bytes.Bytes.with_capacity(lights_pairs.len() * 16)
+    for v in lights_pairs {
+        for k in 0..4 { lb.push_u32_le(std.f32.to_bits(v[k])) }
+    }
+    let lbytes = std.bytes.Bytes.into_vec(move lb)
+
+    let gb = std.bytes.Bytes.with_capacity(gbuf_pairs.len() * 16)
+    for v in gbuf_pairs {
+        for k in 0..4 { gb.push_u32_le(std.f32.to_bits(v[k])) }
+    }
+    let gbytes = std.bytes.Bytes.into_vec(move gb)
+
+    let pb = std.bytes.Bytes.with_capacity(px_count * vogelleiche_render.GPU_SOLARI_RESERVOIR_SIZE)
+    for res in prev_reservoirs {
+        res.write_bytes(mut pb)
+    }
+    let pbytes = std.bytes.Bytes.into_vec(move pb)
+    let out_bytes = Vec.filled<u8>(px_count * vogelleiche_render.GPU_SOLARI_RESERVOIR_SIZE, 0)
+
+    let rc = VulkanFfi.dispatch_solari_restir(
+        ctx.handle,
+        cfg_bytes.view_of(),
+        px_count.to_u32(),
+        light_count.to_u32(),
+        lbytes.view_of(),
+        gbytes.view_of(),
+        pbytes.view_of(),
+        mut out_bytes.view_of_mut(),
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+
+    let out: Vec<vogelleiche_render.GpuSolariReservoir> = Vec.with_capacity(px_count)
+    for i in 0..px_count {
+        let off = i * vogelleiche_render.GPU_SOLARI_RESERVOIR_SIZE
+        let .Some(res) = vogelleiche_render.GpuSolariReservoir.from_bytes(out_bytes.view_of(), off) else {
+            fail .Internal("failed to decode GPU Solari reservoir output")
+        }
+        out.push(res)
+    }
+    out
+}
