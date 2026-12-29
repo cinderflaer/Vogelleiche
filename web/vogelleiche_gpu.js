@@ -5492,13 +5492,13 @@ vec3 btAgx(vec3 colorIn) {
       const sg = ((w2 >>> 8) & 255) / 255.0;
       const sbC = ((w2 >>> 16) & 255) / 255.0;
 
-      // Exact mote-ref bend packing: sqrt(bend_in_cells) * 15 in bits 24..27 (own) & 28..31 (elder).
-      // Tight radius 1.18 * sp and cap bend * radW <= 0.30 to prevent crescent-moon grazing hooks.
-      const radW = sp * 1.18;
+      // EWA Gaussian surface splatting: 1.56 * sp overlap with C2 radial kernel (zero visible disc rims!).
+      // Cap bend * radW <= 0.28 to prevent crescent-moon grazing hooks.
+      const radW = sp * 1.56;
       const bOwn = ((w2 >>> 24) & 15) / 15.0;
       const bOld = ((w2 >>> 28) & 15) / 15.0;
       const bendCells = bOld * bOld + (bOwn * bOwn - bOld * bOld) * slide;
-      const bendWorld = Math.min(bendCells / Math.max(sp, 0.01), 0.30 / Math.max(radW, 0.01));
+      const bendWorld = Math.min(bendCells / Math.max(sp, 0.01), 0.28 / Math.max(radW, 0.01));
 
       const o = i * 16;
       out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = radW;
@@ -5787,6 +5787,29 @@ float m_vnoise(vec2 p) {
   vec2 sf = f * f * (3.0 - 2.0 * f);
   return mix(mix(m_hash_f(i), m_hash_f(i + vec2(1.0, 0.0)), sf.x), mix(m_hash_f(i + vec2(0.0, 1.0)), m_hash_f(i + vec2(1.0, 1.0)), sf.x), sf.y);
 }
+float m_hash3(vec3 p) {
+  vec3 q = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  q += dot(q, q.yxz + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+float m_vnoise3(vec3 p) {
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  vec3 u = f * f * (3.0 - 2.0 * f);
+  float n000 = m_hash3(i + vec3(0.0, 0.0, 0.0));
+  float n100 = m_hash3(i + vec3(1.0, 0.0, 0.0));
+  float n010 = m_hash3(i + vec3(0.0, 1.0, 0.0));
+  float n110 = m_hash3(i + vec3(1.0, 1.0, 0.0));
+  float n001 = m_hash3(i + vec3(0.0, 0.0, 1.0));
+  float n101 = m_hash3(i + vec3(1.0, 0.0, 1.0));
+  float n011 = m_hash3(i + vec3(0.0, 1.0, 1.0));
+  float n111 = m_hash3(i + vec3(1.0, 1.0, 1.0));
+  return mix(
+    mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
+    mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y),
+    u.z
+  );
+}
 vec3 m_arch_spine(float uN) {
   float au = abs(uN);
   return vec3(uN * 22.8, 22.4 * (1.0 - pow(max(1e-5, au), 1.85) * 1.04) + sin(uN * 3.1) * 0.85, -4.0 + sin(uN * 2.2) * 2.1);
@@ -5908,9 +5931,7 @@ void main() {
 }`
     );
 
-    const progMoteSplat = compileGlProgram(
-      gl,
-      `#version 300 es
+    const GLSL_MOTE_SPLAT_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec4 a_pos_rad;
 layout(location = 1) in vec4 a_nrm_rough;
@@ -5941,9 +5962,9 @@ void main() {
   vec3 rel = a_pos_rad.xyz - u_eye;
   float zc = dot(rel, u_ahead);
   float zNear = 0.12; float zFar = 4000.0;
-  float bend = min(max(0.0, a_extra.x), 0.30 / max(radW, 1e-4));
+  float bend = min(max(0.0, a_extra.x), 0.28 / max(radW, 1e-4));
   float far2 = dot(rel, rel);
-  if (zc + radW <= zNear || zc >= zFar || dot(a_nrm_rough.xyz, rel) >= min(bend * radW, 0.30) * sqrt(max(far2, 1e-6))) {
+  if (zc + radW <= zNear || zc >= zFar || dot(a_nrm_rough.xyz, rel) >= min(bend * radW, 0.28) * sqrt(max(far2, 1e-6))) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
@@ -6023,31 +6044,11 @@ void main() {
   } else {
     v_sh = (ndlV > 0.0) ? 1.0 : 0.14;
   }
-}`,
-      `#version 300 es
-precision highp float;
-flat in vec3 v_rel;
-flat in vec3 v_nrm;
-flat in vec3 v_col;
-flat in float v_rough;
-flat in float v_ao;
-flat in float v_rad;
-flat in float v_bend;
-flat in float v_sh;
-uniform vec3 u_eye;
-uniform vec3 u_right;
-uniform vec3 u_up;
-uniform vec3 u_ahead;
-uniform vec3 u_sun;
-uniform vec4 u_params;
-uniform vec4 u_dims;
-out vec4 o_col;
-${GLSL_MOTE_SHARED}
+}`;
 
-// Exact curved-disc / ball intersection from 3merillon/mote common.wgsl.
-// Caps bend * reach <= 0.30 and rejects back-limb hits to prevent crescent-moon hooks.
+    const GLSL_MEET_SPLAT = `
 float meet_splat(vec3 rel, vec3 normal, float bend, float reach, vec3 ray) {
-  float b_eff = min(max(0.0, bend), 0.30 / max(reach, 1e-4));
+  float b_eff = min(max(0.0, bend), 0.28 / max(reach, 1e-4));
   float t = 0.0;
   if (b_eff <= 1e-6) {
     float slope = dot(normal, ray);
@@ -6068,49 +6069,92 @@ float meet_splat(vec3 rel, vec3 normal, float bend, float reach, vec3 ray) {
   }
   vec3 off = ray * t - rel;
   return (dot(off, off) <= reach * reach) ? t : 0.0;
-}
+}`;
 
+    // Pass 1 (EWA Visibility Depth Shell): writes epsilon-shifted front surface depth so overlapping
+    // front splats blend cleanly in Pass 2 while occluded back surfaces are strictly rejected.
+    const progMoteDepth = compileGlProgram(
+      gl,
+      GLSL_MOTE_SPLAT_VS,
+      `#version 300 es
+precision highp float;
+flat in vec3 v_rel;
+flat in vec3 v_nrm;
+flat in float v_rad;
+flat in float v_bend;
+uniform vec3 u_right;
+uniform vec3 u_up;
+uniform vec3 u_ahead;
+uniform vec4 u_params;
+uniform vec4 u_dims;
+out vec4 o_dummy;
+${GLSL_MEET_SPLAT}
 void main() {
   float invFocal = 1.0 / max(u_params.x, 1.0);
   float sxN = (gl_FragCoord.x - u_dims.x * 0.5) * invFocal;
-  // WebGL2 gl_FragCoord.y is bottom-up (+Y up), matching clip-space and u_up.
   float syN = (gl_FragCoord.y - u_dims.y * 0.5) * invFocal;
   vec3 ray = u_ahead + u_right * sxN + u_up * syN;
   float tHit = meet_splat(v_rel, v_nrm, v_bend, v_rad, ray);
   float zNear = 0.12; float zFar = 4000.0;
   if (tHit <= zNear || tHit >= zFar) discard;
-  gl_FragDepth = clamp(log(1.0 + tHit / zNear) / log(1.0 + zFar / zNear), 0.0, 0.9997);
-
-  vec3 n = v_nrm;
-  vec3 sunDir = normalize(u_sun);
-  vec3 rayDir = normalize(ray);
-  vec3 viewDir = -rayDir;
-  float ndl = max(0.0, dot(n, sunDir));
-  vec3 sunTint = mix(vec3(1.38, 0.46, 0.14), vec3(1.08, 0.92, 0.76), clamp(sunDir.y * 2.2, 0.0, 1.0));
-  vec3 hvec = normalize(sunDir + viewDir + vec3(0.0, 1e-5, 0.0));
-  float ndh = max(0.0, dot(n, hvec));
-  float ndv = max(0.001, dot(n, viewDir));
-  float a = v_rough * v_rough;
-  float a2 = a * a;
-  float den = ndh * ndh * (a2 - 1.0) + 1.0;
-  float dGgx = a2 / max(3.14159265 * den * den, 0.0001);
-  float fres = 0.04 + 0.96 * pow(max(1e-5, 1.0 - max(0.0, dot(hvec, viewDir))), 5.0);
-  vec3 spec = sunTint * (dGgx * fres * ndl * v_sh * 0.34 / max(ndv, 0.25));
-  float skyF = clamp(0.5 + n.y * 0.5, 0.0, 1.0) * v_ao;
-  vec3 skyAmb = mix(vec3(0.035, 0.045, 0.12), vec3(0.085, 0.16, 0.38), skyF) * 0.56;
-  vec3 bounce = vec3(0.10, 0.048, 0.028) * (clamp(0.5 - n.y * 0.5, 0.0, 1.0) * v_ao);
-  vec3 col = v_col * (sunTint * (ndl * v_sh * 2.15) + skyAmb + bounce) + spec;
-
-  float hzRate = (u_dims.z < 0.5) ? 0.0042 : (u_dims.z > 3.5 ? 0.00035 : u_params.z * 0.012);
-  float hz = clamp(1.0 - exp(-max(0.0, tHit - 24.0) * hzRate), 0.0, 0.65);
-  vec3 fogCol = mix(vec3(0.24, 0.13, 0.24), sunTint * 0.52, pow(max(1e-5, dot(rayDir, sunDir)), 8.0) * 0.55);
-  col = mix(col, fogCol, hz);
-  // Output linear HDR color + nearness (1/tHit) for offscreen FBO gap-close & bilateral filter.
-  o_col = vec4(col, 1.0 / tHit);
+  vec3 off = ray * tHit - v_rel;
+  float r2 = dot(off, off) / max(v_rad * v_rad, 1e-8);
+  if (r2 > 0.88) discard;
+  float tShell = tHit + clamp(v_rad * 0.72, 0.02, max(0.08, tHit * 0.045));
+  gl_FragDepth = clamp(log(1.0 + tShell / zNear) / log(1.0 + zFar / zNear), 0.0, 0.9997);
+  o_dummy = vec4(0.0);
 }`
     );
 
-    // Offscreen FBO post-pass: 1px gap-closing + depth-aware bilateral filter + analytical AgX.
+    // Pass 2 (EWA Gaussian Surface Splatting MRT Accumulation): C2 radial kernel hits exact 0 + zero
+    // derivative at the rim so neighboring splats fuse into a continuous smooth surface (zero visible dots!).
+    const progMoteSplat = compileGlProgram(
+      gl,
+      GLSL_MOTE_SPLAT_VS,
+      `#version 300 es
+precision highp float;
+flat in vec3 v_rel;
+flat in vec3 v_nrm;
+flat in vec3 v_col;
+flat in float v_rough;
+flat in float v_ao;
+flat in float v_rad;
+flat in float v_bend;
+flat in float v_sh;
+uniform vec3 u_right;
+uniform vec3 u_up;
+uniform vec3 u_ahead;
+uniform vec4 u_params;
+uniform vec4 u_dims;
+layout(location = 0) out vec4 o_alb_w;
+layout(location = 1) out vec4 o_nrm_near;
+layout(location = 2) out vec4 o_mat_sh;
+${GLSL_MEET_SPLAT}
+void main() {
+  float invFocal = 1.0 / max(u_params.x, 1.0);
+  float sxN = (gl_FragCoord.x - u_dims.x * 0.5) * invFocal;
+  float syN = (gl_FragCoord.y - u_dims.y * 0.5) * invFocal;
+  vec3 ray = u_ahead + u_right * sxN + u_up * syN;
+  float tHit = meet_splat(v_rel, v_nrm, v_bend, v_rad, ray);
+  float zNear = 0.12; float zFar = 4000.0;
+  if (tHit <= zNear || tHit >= zFar) discard;
+  vec3 off = ray * tHit - v_rel;
+  float r2 = dot(off, off) / max(v_rad * v_rad, 1e-8);
+  if (r2 >= 1.0) discard;
+  float u = 1.0 - r2;
+  float w = u * u * exp(-2.2 * r2);
+  if (w <= 1e-5) discard;
+  gl_FragDepth = clamp(log(1.0 + tHit / zNear) / log(1.0 + zFar / zNear), 0.0, 0.9997);
+  vec3 nHit = normalize(v_nrm + off * (v_bend * 0.85));
+  o_alb_w = vec4(v_col * w, w);
+  o_nrm_near = vec4(nHit * w, (1.0 / tHit) * w);
+  o_mat_sh = vec4(v_rough * w, v_ao * w, v_sh * w, w);
+}`
+    );
+
+    // Pass 3 (Deferred EWA Surface Resolve + World-Space Micro-Relief + Analytical Sky/Lake + AgX):
+    // Reconstructs the continuous normalized surface, injects pixel-crisp 3D rock/moss micro-normals,
+    // blends the analytical Caldera glacial lake smoothly at the waterline, and tonemaps with AgX.
     const progMotePost = compileGlProgram(
       gl,
       `#version 300 es
@@ -6124,69 +6168,164 @@ void main() {
       `#version 300 es
 precision highp float;
 in vec2 v_uv;
-uniform sampler2D u_hdr_tex;
-uniform vec4 u_dims; // x=w, y=h, z=exposure, w=flags
+uniform sampler2D u_alb_tex;
+uniform sampler2D u_nrm_tex;
+uniform sampler2D u_mat_tex;
+uniform vec3 u_eye;
+uniform vec3 u_right;
+uniform vec3 u_up;
+uniform vec3 u_ahead;
+uniform vec3 u_sun;
+uniform vec3 u_sky_zen;
+uniform vec3 u_sky_hor;
+uniform vec4 u_params; // x=focal, y=time, z=haze, w=exposure
+uniform vec4 u_dims;   // x=w, y=h, z=sceneKind, w=flags
 out vec4 o_col;
 ${GLSL_MOTE_SHARED}
 void main() {
   ivec2 sz = ivec2(int(u_dims.x), int(u_dims.y));
-  ivec2 p = clamp(ivec2(v_uv * u_dims.xy), ivec2(0), sz - ivec2(1));
+  ivec2 p = clamp(ivec2(gl_FragCoord.xy), ivec2(0), sz - ivec2(1));
   int flags = int(u_dims.w + 0.5);
   bool closingOn = (flags & 4) == 0;
-  bool filterOn = (flags & 8) == 0;
   bool magenta = (flags & 32) != 0;
+  bool showPages = (flags & 64) != 0;
+  bool noShadows = (flags & 2) != 0;
+  float invFocal = 1.0 / max(u_params.x, 1.0);
+  float sxN = (gl_FragCoord.x - u_dims.x * 0.5) * invFocal;
+  float syN = (gl_FragCoord.y - u_dims.y * 0.5) * invFocal;
+  vec3 ray = u_ahead + u_right * sxN + u_up * syN;
+  vec3 rayDir = normalize(ray);
+  vec3 sunDir = normalize(u_sun);
 
-  vec4 c = texelFetch(u_hdr_tex, p, 0);
-  if (c.a <= 1e-6) {
-    // 1-pixel gap closing: fill only if surrounded by >= 2 solid neighbors (avoids silhouette bleed).
-    if (closingOn) {
-      vec3 sum = vec3(0.0);
-      float nSum = 0.0;
-      int hits = 0;
-      for (int oy = -1; oy <= 1; oy++) {
-        for (int ox = -1; ox <= 1; ox++) {
-          if (ox == 0 && oy == 0) continue;
-          ivec2 q = clamp(p + ivec2(ox, oy), ivec2(0), sz - ivec2(1));
-          vec4 s = texelFetch(u_hdr_tex, q, 0);
-          if (s.a > 1e-6) {
-            sum += s.rgb;
-            nSum += s.a;
-            hits++;
-          }
-        }
-      }
-      if (hits >= 3) {
-        c = vec4(sum / float(hits), nSum / float(hits));
-      }
-    }
-    if (c.a <= 1e-6) {
-      if (magenta) { o_col = vec4(1.0, 0.0, 1.0, 1.0); return; }
-      o_col = vec4(m_agx(c.rgb * u_dims.z), 1.0);
-      return;
-    }
-  }
-
-  vec3 col = c.rgb;
-  if (filterOn) {
-    vec3 acc = c.rgb;
-    float wSum = 1.0;
-    float tol = max(0.002, c.a * 0.06);
-    float invT2 = 1.0 / (tol * tol);
+  vec4 c0 = texelFetch(u_alb_tex, p, 0);
+  vec4 c1 = texelFetch(u_nrm_tex, p, 0);
+  vec4 c2 = texelFetch(u_mat_tex, p, 0);
+  const float W_MIN = 0.014;
+  if (c0.a < W_MIN && closingOn) {
+    vec4 s0 = vec4(0.0); vec4 s1 = vec4(0.0); vec4 s2 = vec4(0.0);
+    int hits = 0;
     for (int oy = -1; oy <= 1; oy++) {
       for (int ox = -1; ox <= 1; ox++) {
         if (ox == 0 && oy == 0) continue;
         ivec2 q = clamp(p + ivec2(ox, oy), ivec2(0), sz - ivec2(1));
-        vec4 s = texelFetch(u_hdr_tex, q, 0);
-        if (s.a <= 1e-6) continue;
-        float dn = s.a - c.a;
-        float wt = exp(-(dn * dn) * invT2) * ((ox == 0 || oy == 0) ? 0.55 : 0.30);
-        acc += s.rgb * wt;
-        wSum += wt;
+        vec4 q0 = texelFetch(u_alb_tex, q, 0);
+        if (q0.a >= W_MIN) {
+          s0 += q0;
+          s1 += texelFetch(u_nrm_tex, q, 0);
+          s2 += texelFetch(u_mat_tex, q, 0);
+          hits++;
+        }
       }
     }
-    col = acc / wSum;
+    if (hits >= 3) {
+      float invH = 1.0 / float(hits);
+      c0 = s0 * invH; c1 = s1 * invH; c2 = s2 * invH;
+    }
   }
-  o_col = vec4(m_agx(col * u_dims.z), 1.0);
+
+  // Analytical sky & Caldera mirror glacial lake (exact same unnormalized ray parameter t as meet_splat).
+  float magF = magenta ? 1.0 : 0.0;
+  vec3 bgCol = m_sunset_sky(rayDir, sunDir, u_sky_zen, u_sky_hor, magF);
+  bool hasLake = false;
+  float tLake = 1e9;
+  vec3 lakeCol = bgCol;
+  if (u_dims.z < 0.5 && ray.y < -0.002 && u_eye.y > 0.0) {
+    float tl = -u_eye.y / ray.y;
+    if (tl > 0.2 && tl < 260.0) {
+      hasLake = true;
+      tLake = tl;
+      vec3 lp = u_eye + ray * tl;
+      float tm = u_params.y;
+      float rfade = exp(-tl * 0.020);
+      float rw1 = (sin(lp.x * 0.85 + tm * 1.45) * 0.018 + cos(lp.z * 1.15 - tm * 1.15) * 0.016) * rfade;
+      float rw2 = sin((lp.x * 0.6 - lp.z * 0.9) * 1.9 + tm * 2.1) * 0.010 * rfade;
+      vec3 wn = normalize(vec3(rw1 + rw2, 1.0, rw2 - rw1 * 0.7));
+      vec3 rdir = reflect(rayDir, wn);
+      vec3 skyRef = m_sunset_sky(vec3(rdir.x, max(0.01, rdir.y), rdir.z), sunDir, u_sky_zen, u_sky_hor, magF);
+      float fres = 0.03 + 0.94 * pow(max(1e-5, 1.0 - max(0.0, dot(-rayDir, wn))), 5.0);
+      float lsh = noShadows ? 1.0 : m_caldera_shadow(lp, sunDir);
+      vec3 waterBase = vec3(0.006, 0.026, 0.040) * (0.28 + 0.72 * lsh);
+      vec3 hG = normalize(sunDir - rayDir + vec3(0.0, 1e-5, 0.0));
+      vec3 specW = pow(max(1e-5, dot(wn, hG)), 320.0) * 14.0 * lsh * vec3(1.25, 0.56, 0.22);
+      lakeCol = mix(waterBase, skyRef * (0.36 + 0.64 * lsh), fres * 0.88) + specW;
+      float hzL = clamp(1.0 - exp(-max(0.0, tl - 78.0) * 0.0042), 0.0, 0.58);
+      lakeCol = mix(lakeCol, vec3(0.34, 0.16, 0.24), hzL);
+    }
+  }
+
+  if (c0.a < W_MIN) {
+    if (magenta) { o_col = vec4(1.0, 0.0, 1.0, 1.0); return; }
+    vec3 outBg = hasLake ? lakeCol : bgCol;
+    o_col = vec4(m_agx(outBg * u_params.w), 1.0);
+    return;
+  }
+
+  float invW = 1.0 / c0.a;
+  vec3 albedo = c0.rgb * invW;
+  vec3 n = normalize(c1.rgb / max(length(c1.rgb), 1e-6));
+  float tHit = c0.a / max(c1.a, 1e-6);
+  float rough = clamp(c2.r * invW, 0.06, 0.96);
+  float ao = clamp(c2.g * invW, 0.16, 1.0);
+  float sh = clamp(c2.b * invW, 0.08, 1.0);
+  vec3 wpos = u_eye + ray * tHit;
+
+  // Full-resolution world-space procedural rock/moss/strata micro-relief so close-up surfaces are
+  // pixel-crisp and never look like flat or blurry splats.
+  if (!showPages && abs(u_dims.z - 2.0) > 0.5) {
+    float dFade = exp(-tHit * 0.014);
+    if (dFade > 0.02) {
+      vec3 pC = wpos * 0.72;
+      vec3 pF = wpos * 3.1;
+      float eps = 0.09;
+      float n0 = m_vnoise3(pC) * 0.62 + m_vnoise3(pF) * 0.38;
+      float nx = m_vnoise3(pC + vec3(eps, 0.0, 0.0)) * 0.62 + m_vnoise3(pF + vec3(eps * 2.2, 0.0, 0.0)) * 0.38;
+      float ny = m_vnoise3(pC + vec3(0.0, eps, 0.0)) * 0.62 + m_vnoise3(pF + vec3(0.0, eps * 2.2, 0.0)) * 0.38;
+      float nz = m_vnoise3(pC + vec3(0.0, 0.0, eps)) * 0.62 + m_vnoise3(pF + vec3(0.0, 0.0, eps * 2.2)) * 0.38;
+      vec3 grad = vec3(nx - n0, ny - n0, nz - n0) / eps;
+      // Tangent-projected micro-normal bump + geological cliff strata bands.
+      float cliffW = 1.0 - smoothstep(0.55, 0.88, abs(n.y));
+      float strata = sin(wpos.y * 2.6 + n0 * 3.8) * cliffW;
+      grad.y += strata * 0.35;
+      vec3 tGrad = grad - n * dot(grad, n);
+      n = normalize(n + tGrad * (0.24 * dFade * (0.35 + 0.65 * rough)));
+      albedo *= (1.0 + ((n0 - 0.5) * 0.22 + strata * 0.06) * dFade);
+      rough = clamp(rough + (n0 - 0.5) * 0.14 * dFade, 0.08, 0.96);
+    }
+    if (u_dims.z < 0.5 && !noShadows) {
+      sh = m_caldera_shadow(wpos, sunDir);
+    }
+  }
+
+  vec3 viewDir = -rayDir;
+  float ndl = max(0.0, dot(n, sunDir));
+  vec3 sunTint = mix(vec3(1.38, 0.46, 0.14), vec3(1.08, 0.92, 0.76), clamp(sunDir.y * 2.2, 0.0, 1.0));
+  vec3 hvec = normalize(sunDir + viewDir + vec3(0.0, 1e-5, 0.0));
+  float ndh = max(0.0, dot(n, hvec));
+  float ndv = max(0.001, dot(n, viewDir));
+  float a = rough * rough;
+  float a2 = a * a;
+  float den = ndh * ndh * (a2 - 1.0) + 1.0;
+  float dGgx = a2 / max(3.14159265 * den * den, 0.0001);
+  float fres = 0.04 + 0.96 * pow(max(1e-5, 1.0 - max(0.0, dot(hvec, viewDir))), 5.0);
+  vec3 spec = sunTint * (dGgx * fres * ndl * sh * 0.34 / max(ndv, 0.25));
+  float skyF = clamp(0.5 + n.y * 0.5, 0.0, 1.0) * ao;
+  vec3 skyAmb = mix(vec3(0.035, 0.045, 0.12), vec3(0.085, 0.16, 0.38), skyF) * 0.56;
+  vec3 bounce = vec3(0.10, 0.048, 0.028) * (clamp(0.5 - n.y * 0.5, 0.0, 1.0) * ao);
+  vec3 col = albedo * (sunTint * (ndl * sh * 2.15) + skyAmb + bounce) + spec;
+
+  float hzRate = (u_dims.z < 0.5) ? 0.0042 : (u_dims.z > 3.5 ? 0.00035 : u_params.z * 0.012);
+  float hz = clamp(1.0 - exp(-max(0.0, tHit - 24.0) * hzRate), 0.0, 0.65);
+  vec3 fogCol = mix(vec3(0.24, 0.13, 0.24), sunTint * 0.52, pow(max(1e-5, dot(rayDir, sunDir)), 8.0) * 0.55);
+  col = mix(col, fogCol, hz);
+
+  // Smooth analytical shoreline transition where Caldera glacial lake meets underwater stone.
+  if (hasLake && tLake < tHit) {
+    float waterDepth = max(0.0, -(u_eye.y + ray.y * tHit));
+    float shoreBlend = smoothstep(0.0, 0.38, waterDepth);
+    float foam = (1.0 - smoothstep(0.0, 0.12, waterDepth)) * 0.10;
+    col = mix(col * 0.72, lakeCol, shoreBlend) + vec3(foam);
+  }
+  o_col = vec4(m_agx(col * u_params.w), 1.0);
 }`
     );
 
@@ -6201,6 +6340,15 @@ void main() {
       params: gl.getUniformLocation(progMoteBg, "u_params"),
       dims: gl.getUniformLocation(progMoteBg, "u_dims"),
     };
+    const locMDep = {
+      eye: gl.getUniformLocation(progMoteDepth, "u_eye"),
+      right: gl.getUniformLocation(progMoteDepth, "u_right"),
+      up: gl.getUniformLocation(progMoteDepth, "u_up"),
+      ahead: gl.getUniformLocation(progMoteDepth, "u_ahead"),
+      sun: gl.getUniformLocation(progMoteDepth, "u_sun"),
+      params: gl.getUniformLocation(progMoteDepth, "u_params"),
+      dims: gl.getUniformLocation(progMoteDepth, "u_dims"),
+    };
     const locMSp = {
       eye: gl.getUniformLocation(progMoteSplat, "u_eye"),
       right: gl.getUniformLocation(progMoteSplat, "u_right"),
@@ -6211,7 +6359,17 @@ void main() {
       dims: gl.getUniformLocation(progMoteSplat, "u_dims"),
     };
     const locMPost = {
-      hdr: gl.getUniformLocation(progMotePost, "u_hdr_tex"),
+      alb: gl.getUniformLocation(progMotePost, "u_alb_tex"),
+      nrm: gl.getUniformLocation(progMotePost, "u_nrm_tex"),
+      mat: gl.getUniformLocation(progMotePost, "u_mat_tex"),
+      eye: gl.getUniformLocation(progMotePost, "u_eye"),
+      right: gl.getUniformLocation(progMotePost, "u_right"),
+      up: gl.getUniformLocation(progMotePost, "u_up"),
+      ahead: gl.getUniformLocation(progMotePost, "u_ahead"),
+      sun: gl.getUniformLocation(progMotePost, "u_sun"),
+      skyZen: gl.getUniformLocation(progMotePost, "u_sky_zen"),
+      skyHor: gl.getUniformLocation(progMotePost, "u_sky_hor"),
+      params: gl.getUniformLocation(progMotePost, "u_params"),
       dims: gl.getUniformLocation(progMotePost, "u_dims"),
     };
     function makeInstSplatVao(vbo) {
@@ -6234,29 +6392,40 @@ void main() {
     let glMoteSceneVer = -1;
     let glMoteSplatCount = 0;
 
-    // Offscreen FBO for WebGL2 gap-closing + bilateral filter + AgX post-pass.
+    // Offscreen 3-MRT RGBA16F FBO for Botsch/Kobbelt EWA Gaussian surface splatting + deferred lighting.
     let moteGlW = 0; let moteGlH = 0;
-    let moteGlFbo = null; let moteGlHdrTex = null; let moteGlDepthRb = null;
-    function ensureMoteGlTarget(w, h) {
-      if (moteGlFbo && moteGlW === w && moteGlH === h) return;
-      if (moteGlFbo) gl.deleteFramebuffer(moteGlFbo);
-      if (moteGlHdrTex) gl.deleteTexture(moteGlHdrTex);
-      if (moteGlDepthRb) gl.deleteRenderbuffer(moteGlDepthRb);
-      moteGlW = Math.max(1, w); moteGlH = Math.max(1, h);
-      moteGlHdrTex = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, moteGlHdrTex);
+    let moteGlFbo = null; let moteGlAlbTex = null; let moteGlNrmTex = null; let moteGlMatTex = null; let moteGlDepthRb = null;
+    function makeMoteMrtTex(w, h) {
+      const t = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, t);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texImage2D(gl.TEXTURE_2D, 0, hdrInternalFmt, moteGlW, moteGlH, 0, gl.RGBA, hdrType, null);
+      gl.texImage2D(gl.TEXTURE_2D, 0, hdrInternalFmt, w, h, 0, gl.RGBA, hdrType, null);
+      return t;
+    }
+    function ensureMoteGlTarget(w, h) {
+      if (moteGlFbo && moteGlW === w && moteGlH === h) return;
+      if (moteGlFbo) gl.deleteFramebuffer(moteGlFbo);
+      if (moteGlAlbTex) gl.deleteTexture(moteGlAlbTex);
+      if (moteGlNrmTex) gl.deleteTexture(moteGlNrmTex);
+      if (moteGlMatTex) gl.deleteTexture(moteGlMatTex);
+      if (moteGlDepthRb) gl.deleteRenderbuffer(moteGlDepthRb);
+      moteGlW = Math.max(1, w); moteGlH = Math.max(1, h);
+      moteGlAlbTex = makeMoteMrtTex(moteGlW, moteGlH);
+      moteGlNrmTex = makeMoteMrtTex(moteGlW, moteGlH);
+      moteGlMatTex = makeMoteMrtTex(moteGlW, moteGlH);
       moteGlDepthRb = gl.createRenderbuffer();
       gl.bindRenderbuffer(gl.RENDERBUFFER, moteGlDepthRb);
       gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, moteGlW, moteGlH);
       moteGlFbo = gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, moteGlFbo);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, moteGlHdrTex, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, moteGlAlbTex, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, moteGlNrmTex, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT2, gl.TEXTURE_2D, moteGlMatTex, 0);
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, moteGlDepthRb);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2]);
       if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
         gl.deleteFramebuffer(moteGlFbo); moteGlFbo = null;
       }
@@ -6757,52 +6926,88 @@ void main() {
         const magenta = (rawFlags & 32) !== 0 ? 1.0 : 0.0;
 
         ensureMoteGlTarget(canvas.width, canvas.height);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, moteGlFbo);
-        gl.viewport(0, 0, canvas.width, canvas.height);
-        gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(true);
-        gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
-        gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-
-        // Pass 1: Sky + Mirror Glacial Lake (for Caldera sceneKind === 0) into offscreen HDR FBO.
-        gl.useProgram(progMoteBg);
-        gl.uniform3f(locMBg.eye, eyeX, eyeY, eyeZ);
-        gl.uniform3f(locMBg.right, uF32[8], uF32[9], uF32[10]);
-        gl.uniform3f(locMBg.up, uF32[12], uF32[13], uF32[14]);
-        gl.uniform3f(locMBg.ahead, uF32[16], uF32[17], uF32[18]);
-        gl.uniform3f(locMBg.sun, uF32[20], uF32[21], uF32[22]);
-        gl.uniform3f(locMBg.skyZen, uF32[56], uF32[57], uF32[58]);
-        gl.uniform3f(locMBg.skyHor, uF32[60], uF32[61], uF32[62]);
-        gl.uniform4f(locMBg.params, focal, uF32[43], uF32[31], uF32[27]);
-        gl.uniform4f(locMBg.dims, canvas.width, canvas.height, mf.sceneKind, magenta);
-        gl.bindVertexArray(vaoEmpty);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-        // Pass 2: Live Pure-Blood WASM Adaptive Octree Splats (3-vert circumscribing triangles + curved meet_splat).
-        let moteDraws = 1;
-        if (glMoteSplatCount > 0) {
-          gl.useProgram(progMoteSplat);
-          gl.uniform3f(locMSp.eye, eyeX, eyeY, eyeZ);
-          gl.uniform3f(locMSp.right, uF32[8], uF32[9], uF32[10]);
-          gl.uniform3f(locMSp.up, uF32[12], uF32[13], uF32[14]);
-          gl.uniform3f(locMSp.ahead, uF32[16], uF32[17], uF32[18]);
-          gl.uniform3f(locMSp.sun, uF32[20], uF32[21], uF32[22]);
-          gl.uniform4f(locMSp.params, focal, uF32[43], uF32[31], uF32[27]);
-          gl.uniform4f(locMSp.dims, canvas.width, canvas.height, mf.sceneKind, rawFlags);
-          gl.bindVertexArray(vaoMoteSplat);
-          gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, glMoteSplatCount);
-          moteDraws++;
-        }
-
-        // Pass 3: Offscreen FBO -> 1px gap-closing + depth-aware bilateral filter + AgX post-pass.
+        let moteDraws = 0;
         if (moteGlFbo) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, moteGlFbo);
+          gl.viewport(0, 0, canvas.width, canvas.height);
+          gl.disable(gl.CULL_FACE);
+
+          // Pass 1: Visibility Depth Shell (writes epsilon-shifted front surface depth, zero color writes).
+          gl.drawBuffers([gl.NONE]);
+          gl.colorMask(false, false, false, false);
+          gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(true);
+          gl.disable(gl.BLEND);
+          gl.clearDepth(1.0); gl.clear(gl.DEPTH_BUFFER_BIT);
+          if (glMoteSplatCount > 0) {
+            gl.useProgram(progMoteDepth);
+            gl.uniform3f(locMDep.eye, eyeX, eyeY, eyeZ);
+            gl.uniform3f(locMDep.right, uF32[8], uF32[9], uF32[10]);
+            gl.uniform3f(locMDep.up, uF32[12], uF32[13], uF32[14]);
+            gl.uniform3f(locMDep.ahead, uF32[16], uF32[17], uF32[18]);
+            gl.uniform3f(locMDep.sun, uF32[20], uF32[21], uF32[22]);
+            gl.uniform4f(locMDep.params, focal, uF32[43], uF32[31], uF32[27]);
+            gl.uniform4f(locMDep.dims, canvas.width, canvas.height, mf.sceneKind, rawFlags);
+            gl.bindVertexArray(vaoMoteSplat);
+            gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, glMoteSplatCount);
+            moteDraws++;
+          }
+
+          // Pass 2: EWA Gaussian Attribute Accumulation (additive ONE, ONE into 3x RGBA16F MRTs).
+          gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2]);
+          gl.colorMask(true, true, true, true);
+          gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(false);
+          gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.blendEquation(gl.FUNC_ADD);
+          if (glMoteSplatCount > 0) {
+            gl.useProgram(progMoteSplat);
+            gl.uniform3f(locMSp.eye, eyeX, eyeY, eyeZ);
+            gl.uniform3f(locMSp.right, uF32[8], uF32[9], uF32[10]);
+            gl.uniform3f(locMSp.up, uF32[12], uF32[13], uF32[14]);
+            gl.uniform3f(locMSp.ahead, uF32[16], uF32[17], uF32[18]);
+            gl.uniform3f(locMSp.sun, uF32[20], uF32[21], uF32[22]);
+            gl.uniform4f(locMSp.params, focal, uF32[43], uF32[31], uF32[27]);
+            gl.uniform4f(locMSp.dims, canvas.width, canvas.height, mf.sceneKind, rawFlags);
+            gl.bindVertexArray(vaoMoteSplat);
+            gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, glMoteSplatCount);
+            moteDraws++;
+          }
+
+          // Pass 3: Deferred EWA Surface Resolve + World-Space Micro-Relief + Analytical Sky/Lake + AgX.
           gl.bindFramebuffer(gl.FRAMEBUFFER, null);
           gl.viewport(0, 0, canvas.width, canvas.height);
-          gl.disable(gl.DEPTH_TEST);
+          gl.disable(gl.DEPTH_TEST); gl.depthMask(true);
+          gl.disable(gl.BLEND);
           gl.useProgram(progMotePost);
-          gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, moteGlHdrTex);
-          gl.uniform1i(locMPost.hdr, 0);
-          gl.uniform4f(locMPost.dims, canvas.width, canvas.height, uF32[27] || 1.0, rawFlags);
+          gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, moteGlAlbTex); gl.uniform1i(locMPost.alb, 0);
+          gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, moteGlNrmTex); gl.uniform1i(locMPost.nrm, 1);
+          gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, moteGlMatTex); gl.uniform1i(locMPost.mat, 2);
+          gl.uniform3f(locMPost.eye, eyeX, eyeY, eyeZ);
+          gl.uniform3f(locMPost.right, uF32[8], uF32[9], uF32[10]);
+          gl.uniform3f(locMPost.up, uF32[12], uF32[13], uF32[14]);
+          gl.uniform3f(locMPost.ahead, uF32[16], uF32[17], uF32[18]);
+          gl.uniform3f(locMPost.sun, uF32[20], uF32[21], uF32[22]);
+          gl.uniform3f(locMPost.skyZen, uF32[56], uF32[57], uF32[58]);
+          gl.uniform3f(locMPost.skyHor, uF32[60], uF32[61], uF32[62]);
+          gl.uniform4f(locMPost.params, focal, uF32[43], uF32[31], uF32[27] || 1.0);
+          gl.uniform4f(locMPost.dims, canvas.width, canvas.height, mf.sceneKind, rawFlags);
+          gl.bindVertexArray(vaoEmpty);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+          moteDraws++;
+        } else {
+          // Fallback if MRT FBO unavailable: sky + lake only.
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.viewport(0, 0, canvas.width, canvas.height);
+          gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+          gl.useProgram(progMoteBg);
+          gl.uniform3f(locMBg.eye, eyeX, eyeY, eyeZ);
+          gl.uniform3f(locMBg.right, uF32[8], uF32[9], uF32[10]);
+          gl.uniform3f(locMBg.up, uF32[12], uF32[13], uF32[14]);
+          gl.uniform3f(locMBg.ahead, uF32[16], uF32[17], uF32[18]);
+          gl.uniform3f(locMBg.sun, uF32[20], uF32[21], uF32[22]);
+          gl.uniform3f(locMBg.skyZen, uF32[56], uF32[57], uF32[58]);
+          gl.uniform3f(locMBg.skyHor, uF32[60], uF32[61], uF32[62]);
+          gl.uniform4f(locMBg.params, focal, uF32[43], uF32[31], uF32[27]);
+          gl.uniform4f(locMBg.dims, canvas.width, canvas.height, mf.sceneKind, magenta);
           gl.bindVertexArray(vaoEmpty);
           gl.drawArrays(gl.TRIANGLES, 0, 3);
           moteDraws++;
@@ -7039,11 +7244,13 @@ void main() {
         gl.deleteFramebuffer(csmFbo); gl.deleteTexture(csmTex);
         [texAlbedo, texNormal, texMr, texAo, texEmissive, texFont].forEach((t) => gl.deleteTexture(t));
         if (moteGlFbo) gl.deleteFramebuffer(moteGlFbo);
-        if (moteGlHdrTex) gl.deleteTexture(moteGlHdrTex);
+        if (moteGlAlbTex) gl.deleteTexture(moteGlAlbTex);
+        if (moteGlNrmTex) gl.deleteTexture(moteGlNrmTex);
+        if (moteGlMatTex) gl.deleteTexture(moteGlMatTex);
         if (moteGlDepthRb) gl.deleteRenderbuffer(moteGlDepthRb);
         [vaoEmpty, vao3d, vao2d, instObj.vao, terrainObj.vao, vaoFont, vaoMoteSplat].forEach((v) => gl.deleteVertexArray(v));
         [cubeVbo, cubeIbo, instObj.vbo, terrainObj.vbo, fontVbo, fontIbo, vbo3d, ibo3d, iboWire, vbo2d, ibo2d, vboMoteSplat].forEach((b) => gl.deleteBuffer(b));
-        [progShadow, prog3d, progInst, progSsao, progExtract, progBlur, progComp, progUiRich, progFont, prog2d, progMoteBg, progMoteSplat, progMotePost].forEach((p) => gl.deleteProgram(p));
+        [progShadow, prog3d, progInst, progSsao, progExtract, progBlur, progComp, progUiRich, progFont, prog2d, progMoteBg, progMoteDepth, progMoteSplat, progMotePost].forEach((p) => gl.deleteProgram(p));
         [progBtFlux, progBtDepth, progBtRender].forEach((p) => p && gl.deleteProgram(p));
         [btTexBed, btTexStateA, btTexStateB, btTexFluxA, btTexFluxB].forEach((t) => t && gl.deleteTexture(t));
         [btFboStateA, btFboStateB, btFboFluxA, btFboFluxB].forEach((f) => f && gl.deleteFramebuffer(f));
