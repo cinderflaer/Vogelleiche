@@ -14,7 +14,7 @@
       hasWater: true,
       hasCloudSea: false,
       coneK: 0.012,
-      farDist: 420.0,
+      farDist: 520.0,
     },
     {
       id: 1,
