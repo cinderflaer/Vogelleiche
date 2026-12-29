@@ -107,9 +107,17 @@ typedef struct {
     float    y;
 } VLWindowEvent;
 
+typedef struct {
+    uint32_t first_index;
+    uint32_t index_count;
+    int32_t  vertex_offset;
+    uint32_t material_flags;
+} VLDrawRange;
+
 _Static_assert(sizeof(VLDeviceInfo) == 296, "VLDeviceInfo layout mismatch");
 _Static_assert(sizeof(VLRenderStats) == 24, "VLRenderStats layout mismatch");
 _Static_assert(sizeof(VLWindowEvent) == 32, "VLWindowEvent layout mismatch");
+_Static_assert(sizeof(VLDrawRange) == 16, "VLDrawRange layout mismatch");
 
 /* =========================================================================
  * Self-contained Vulkan 1.0 - 1.2 ABI definitions (LP64)
@@ -2296,8 +2304,10 @@ static int vl_record_draw_pass(VLContext* c, VkCommandBuffer cmd,
                                const uint8_t* uniforms, uint32_t uniforms_len,
                                const uint8_t* v3d, uint32_t v3d_bytes,
                                const uint32_t* i3d, uint32_t i3d_count,
+                               const VLDrawRange* d3d, uint32_t d3d_count,
                                const uint8_t* v2d, uint32_t v2d_bytes,
                                const uint32_t* i2d, uint32_t i2d_count,
+                               const VLDrawRange* d2d, uint32_t d2d_count,
                                VLRenderStats* out_stats) {
     VLRenderStats stats = {0};
     VkDeviceSize zero = 0;
@@ -2374,13 +2384,26 @@ static int vl_record_draw_pass(VLContext* c, VkCommandBuffer cmd,
         g_vk.vkCmdBindVertexBuffers(cmd, 0, 1, &c->v3d_buf.buf, &zero);
         if (i3d_count > 0) {
             g_vk.vkCmdBindIndexBuffer(cmd, c->i3d_buf.buf, 0, VK_INDEX_TYPE_UINT32);
-            g_vk.vkCmdDrawIndexed(cmd, i3d_count, 1, 0, 0, 0);
-            stats.triangles += i3d_count / 3u;
+            if (d3d && d3d_count > 0) {
+                for (uint32_t i = 0; i < d3d_count; i++) {
+                    VLDrawRange d = d3d[i];
+                    if (d.index_count == 0) continue;
+                    if ((uint64_t)d.first_index + (uint64_t)d.index_count > (uint64_t)i3d_count) continue;
+                    if (d.vertex_offset < 0 || (uint32_t)d.vertex_offset >= vcount) continue;
+                    g_vk.vkCmdDrawIndexed(cmd, d.index_count, 1, d.first_index, d.vertex_offset, 0);
+                    stats.triangles += d.index_count / 3u;
+                    stats.draw_calls += 1u;
+                }
+            } else {
+                g_vk.vkCmdDrawIndexed(cmd, i3d_count, 1, 0, 0, 0);
+                stats.triangles += i3d_count / 3u;
+                stats.draw_calls += 1u;
+            }
         } else {
             g_vk.vkCmdDraw(cmd, vcount, 1, 0, 0);
             stats.triangles += vcount / 3u;
+            stats.draw_calls += 1u;
         }
-        stats.draw_calls += 1u;
         stats.vertices_3d = vcount;
     }
 
@@ -2390,13 +2413,26 @@ static int vl_record_draw_pass(VLContext* c, VkCommandBuffer cmd,
         g_vk.vkCmdBindVertexBuffers(cmd, 0, 1, &c->v2d_buf.buf, &zero);
         if (i2d_count > 0) {
             g_vk.vkCmdBindIndexBuffer(cmd, c->i2d_buf.buf, 0, VK_INDEX_TYPE_UINT32);
-            g_vk.vkCmdDrawIndexed(cmd, i2d_count, 1, 0, 0, 0);
-            stats.triangles += i2d_count / 3u;
+            if (d2d && d2d_count > 0) {
+                for (uint32_t i = 0; i < d2d_count; i++) {
+                    VLDrawRange d = d2d[i];
+                    if (d.index_count == 0) continue;
+                    if ((uint64_t)d.first_index + (uint64_t)d.index_count > (uint64_t)i2d_count) continue;
+                    if (d.vertex_offset < 0 || (uint32_t)d.vertex_offset >= vcount) continue;
+                    g_vk.vkCmdDrawIndexed(cmd, d.index_count, 1, d.first_index, d.vertex_offset, 0);
+                    stats.triangles += d.index_count / 3u;
+                    stats.draw_calls += 1u;
+                }
+            } else {
+                g_vk.vkCmdDrawIndexed(cmd, i2d_count, 1, 0, 0, 0);
+                stats.triangles += i2d_count / 3u;
+                stats.draw_calls += 1u;
+            }
         } else {
             g_vk.vkCmdDraw(cmd, vcount, 1, 0, 0);
             stats.triangles += vcount / 3u;
+            stats.draw_calls += 1u;
         }
-        stats.draw_calls += 1u;
         stats.vertices_2d = vcount;
     }
 
@@ -3095,8 +3131,10 @@ int32_t vl_vk_render_frame(uint64_t handle,
                            const uint8_t* uniforms, uint32_t uniforms_len,
                            const uint8_t* v3d, uint32_t v3d_bytes,
                            const uint32_t* i3d, uint32_t i3d_count,
+                           const VLDrawRange* d3d, uint32_t d3d_count,
                            const uint8_t* v2d, uint32_t v2d_bytes,
                            const uint32_t* i2d, uint32_t i2d_count,
+                           const VLDrawRange* d2d, uint32_t d2d_count,
                            uint8_t* out_rgba, uint32_t out_rgba_len,
                            VLRenderStats* out_stats) {
     VLContext* c = vl_get_ctx(handle);
@@ -3140,8 +3178,8 @@ int32_t vl_vk_render_frame(uint64_t handle,
     int rc = vl_record_draw_pass(c, c->cmd_buf, c->offscreen_rp, c->offscreen_fb,
                                  c->width, c->height, c->pipe3d_offscreen, c->pipe2d_offscreen,
                                  clear_rgba4, uniforms, uniforms_len,
-                                 v3d, v3d_bytes, i3d, i3d_count,
-                                 v2d, v2d_bytes, i2d, i2d_count, &stats);
+                                 v3d, v3d_bytes, i3d, i3d_count, d3d, d3d_count,
+                                 v2d, v2d_bytes, i2d, i2d_count, d2d, d2d_count, &stats);
     if (rc != VL_VK_OK) {
         g_vk.vkEndCommandBuffer(c->cmd_buf);
         return rc;
@@ -3699,8 +3737,10 @@ int32_t vl_vk_window_present_frame(uint64_t win_handle,
                                    const uint8_t* uniforms, uint32_t uniforms_len,
                                    const uint8_t* v3d, uint32_t v3d_bytes,
                                    const uint32_t* i3d, uint32_t i3d_count,
+                                   const VLDrawRange* d3d, uint32_t d3d_count,
                                    const uint8_t* v2d, uint32_t v2d_bytes,
                                    const uint32_t* i2d, uint32_t i2d_count,
+                                   const VLDrawRange* d2d, uint32_t d2d_count,
                                    VLRenderStats* out_stats) {
     VLWindow* w = vl_get_win(win_handle);
     if (!w) return VL_VK_ERR_INVALID_HANDLE;
@@ -3755,8 +3795,8 @@ int32_t vl_vk_window_present_frame(uint64_t win_handle,
     int rc = vl_record_draw_pass(c, w->sc_cmd, w->sc_rp, w->sc_fbs[img_idx],
                                  w->sc_w, w->sc_h, w->pipe3d_sc, w->pipe2d_sc,
                                  clear_rgba4, uniforms, uniforms_len,
-                                 v3d, v3d_bytes, i3d, i3d_count,
-                                 v2d, v2d_bytes, i2d, i2d_count, &stats);
+                                 v3d, v3d_bytes, i3d, i3d_count, d3d, d3d_count,
+                                 v2d, v2d_bytes, i2d, i2d_count, d2d, d2d_count, &stats);
     g_vk.vkEndCommandBuffer(w->sc_cmd);
     if (rc != VL_VK_OK) return rc;
 

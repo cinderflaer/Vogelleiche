@@ -1,341 +1,67 @@
 namespace vogelleiche_gpu_vulkan
 
-priv fn spv_push(mut words: Vec<u32>, w: u32) {
-    words.push(w)
-}
-
-priv fn spv_op(mut words: Vec<u32>, wc: u32, opcode: u32) {
-    words.push((wc << 16) | opcode)
-}
-
-priv fn spv_to_bytes(words: [u32]) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(words.len() * 4)
-    for i in 0..words.len() {
-        let w = words[i]
-        out.push((w & 0xFF).to_u8())
-        out.push(((w >> 8) & 0xFF).to_u8())
-        out.push(((w >> 16) & 0xFF).to_u8())
-        out.push(((w >> 24) & 0xFF).to_u8())
-    }
-    out
-}
-
-priv fn push_f32_le(mut out: Vec<u8>, v: f32) {
-    let bits = v.to_bits()
-    out.push((bits & 0xFF).to_u8())
-    out.push(((bits >> 8) & 0xFF).to_u8())
-    out.push(((bits >> 16) & 0xFF).to_u8())
-    out.push(((bits >> 24) & 0xFF).to_u8())
-}
-
-priv fn push_v3d(
-    mut out: Vec<u8>,
-    px: f32, py: f32, pz: f32,
-    nx: f32, ny: f32, nz: f32,
-    u: f32, v: f32,
-    r: f32, g: f32, b: f32, a: f32,
+priv fn push_quad_3d(
+    mut pkt: vogelleiche_render.GpuFramePacket,
+    z: f32,
+    half: f32,
+    color: vogelleiche_color.LinearRgba,
 ) {
-    push_f32_le(mut out, px)
-    push_f32_le(mut out, py)
-    push_f32_le(mut out, pz)
-    push_f32_le(mut out, nx)
-    push_f32_le(mut out, ny)
-    push_f32_le(mut out, nz)
-    push_f32_le(mut out, u)
-    push_f32_le(mut out, v)
-    push_f32_le(mut out, r)
-    push_f32_le(mut out, g)
-    push_f32_le(mut out, b)
-    push_f32_le(mut out, a)
+    let rgba: [f32; 4] = [color.red, color.green, color.blue, color.alpha]
+    let n: [f32; 3] = [0.0, 0.0, 1.0]
+    let verts: Vec<vogelleiche_render.GpuVertex3d> = [
+        vogelleiche_render.GpuVertex3d.new([-half, -half, z], n, [0.0, 0.0], rgba),
+        vogelleiche_render.GpuVertex3d.new([ half, -half, z], n, [1.0, 0.0], rgba),
+        vogelleiche_render.GpuVertex3d.new([ half,  half, z], n, [1.0, 1.0], rgba),
+        vogelleiche_render.GpuVertex3d.new([-half,  half, z], n, [0.0, 1.0], rgba),
+    ]
+    let indices: Vec<u32> = [0, 1, 2, 0, 2, 3]
+    pkt.push_indexed_3d(verts.view_of(), indices.view_of(), 0)
 }
 
-priv fn push_v2d(
-    mut out: Vec<u8>,
-    px: f32, py: f32,
-    u: f32, v: f32,
-    r: f32, g: f32, b: f32, a: f32,
+priv fn push_box_3d(
+    mut pkt: vogelleiche_render.GpuFramePacket,
+    cx: f32, cy: f32, cz: f32,
+    hx: f32, hy: f32, hz: f32,
+    color: vogelleiche_color.LinearRgba,
 ) {
-    push_f32_le(mut out, px)
-    push_f32_le(mut out, py)
-    push_f32_le(mut out, u)
-    push_f32_le(mut out, v)
-    push_f32_le(mut out, r)
-    push_f32_le(mut out, g)
-    push_f32_le(mut out, b)
-    push_f32_le(mut out, a)
-}
-
-priv fn make_identity_uniforms() -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(176)
-    // col-major identity mat4 (64B)
-    for col in 0..4 {
-        for row in 0..4 {
-            push_f32_le(mut out, if col == row { 1.0 } else { 0.0 })
-        }
+    let rgba: [f32; 4] = [color.red, color.green, color.blue, color.alpha]
+    let base: u32 = pkt.vertices_3d.len().to_u32()
+    let faces: Vec<([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3])> = [
+        // Front (+Z)
+        ([0.0, 0.0, 1.0], [cx-hx, cy-hy, cz+hz], [cx+hx, cy-hy, cz+hz], [cx+hx, cy+hy, cz+hz], [cx-hx, cy+hy, cz+hz]),
+        // Back (-Z)
+        ([0.0, 0.0, -1.0], [cx+hx, cy-hy, cz-hz], [cx-hx, cy-hy, cz-hz], [cx-hx, cy+hy, cz-hz], [cx+hx, cy+hy, cz-hz]),
+        // Right (+X)
+        ([1.0, 0.0, 0.0], [cx+hx, cy-hy, cz+hz], [cx+hx, cy-hy, cz-hz], [cx+hx, cy+hy, cz-hz], [cx+hx, cy+hy, cz+hz]),
+        // Left (-X)
+        ([-1.0, 0.0, 0.0], [cx-hx, cy-hy, cz-hz], [cx-hx, cy-hy, cz+hz], [cx-hx, cy+hy, cz+hz], [cx-hx, cy+hy, cz-hz]),
+        // Top (+Y)
+        ([0.0, 1.0, 0.0], [cx-hx, cy+hy, cz+hz], [cx+hx, cy+hy, cz+hz], [cx+hx, cy+hy, cz-hz], [cx-hx, cy+hy, cz-hz]),
+        // Bottom (-Y)
+        ([0.0, -1.0, 0.0], [cx-hx, cy-hy, cz-hz], [cx+hx, cy-hy, cz-hz], [cx+hx, cy-hy, cz+hz], [cx-hx, cy-hy, cz+hz]),
+    ]
+    let verts: Vec<vogelleiche_render.GpuVertex3d> = []
+    let indices: Vec<u32> = []
+    let vi: u32 = 0
+    for f in faces {
+        let (n, p0, p1, p2, p3) = f
+        verts.push(vogelleiche_render.GpuVertex3d.new(p0, n, [0.0, 0.0], rgba))
+        verts.push(vogelleiche_render.GpuVertex3d.new(p1, n, [1.0, 0.0], rgba))
+        verts.push(vogelleiche_render.GpuVertex3d.new(p2, n, [1.0, 1.0], rgba))
+        verts.push(vogelleiche_render.GpuVertex3d.new(p3, n, [0.0, 1.0], rgba))
+        indices.push(vi + 0)
+        indices.push(vi + 1)
+        indices.push(vi + 2)
+        indices.push(vi + 0)
+        indices.push(vi + 2)
+        indices.push(vi + 3)
+        vi += 4
     }
-    // 7 vec4s (112B)
-    for _ in 0..28 {
-        push_f32_le(mut out, 0.0)
-    }
-    out
+    let _ = base
+    pkt.push_indexed_3d(verts.view_of(), indices.view_of(), 0)
 }
 
-// 3D vertex shader (SPIR-V 1.3):
-// Reads UBO set=0 binding=0 mat4 view_proj (offset 0),
-// Inputs: loc0 vec3 pos, loc1 vec3 normal, loc2 vec2 uv, loc3 vec4 color
-// Outputs: BuiltIn Position, loc0 vec4 v_color
-priv fn test_vert_3d_spv() -> Vec<u8> {
-    let w: Vec<u32> = []
-    // Header
-    spv_push(mut w, 0x07230203)
-    spv_push(mut w, 0x00010300)
-    spv_push(mut w, 0)
-    spv_push(mut w, 32)
-    spv_push(mut w, 0)
-    // OpCapability Shader
-    spv_op(mut w, 2, 17); spv_push(mut w, 1)
-    // OpMemoryModel Logical GLSL450
-    spv_op(mut w, 3, 14); spv_push(mut w, 0); spv_push(mut w, 1)
-    // OpEntryPoint Vertex %main(1) "main" %in_pos(16) %in_col(17) %out_pos(18) %out_col(19)
-    spv_op(mut w, 9, 15); spv_push(mut w, 0); spv_push(mut w, 1)
-    spv_push(mut w, 0x6E69616D); spv_push(mut w, 0)
-    spv_push(mut w, 16); spv_push(mut w, 17); spv_push(mut w, 18); spv_push(mut w, 19)
-    // Decorations
-    spv_op(mut w, 4, 71); spv_push(mut w, 16); spv_push(mut w, 30); spv_push(mut w, 0) // in_pos loc 0
-    spv_op(mut w, 4, 71); spv_push(mut w, 17); spv_push(mut w, 30); spv_push(mut w, 3) // in_col loc 3
-    spv_op(mut w, 4, 71); spv_push(mut w, 18); spv_push(mut w, 11); spv_push(mut w, 0) // out_pos BuiltIn Position
-    spv_op(mut w, 4, 71); spv_push(mut w, 19); spv_push(mut w, 30); spv_push(mut w, 0) // out_col loc 0
-    spv_op(mut w, 3, 71); spv_push(mut w, 11); spv_push(mut w, 2)                      // UBO struct Block
-    spv_op(mut w, 5, 72); spv_push(mut w, 11); spv_push(mut w, 0); spv_push(mut w, 35); spv_push(mut w, 0) // member 0 offset 0
-    spv_op(mut w, 4, 71); spv_push(mut w, 20); spv_push(mut w, 34); spv_push(mut w, 0) // ubo set 0
-    spv_op(mut w, 4, 71); spv_push(mut w, 20); spv_push(mut w, 33); spv_push(mut w, 0) // ubo binding 0
-    // Types
-    spv_op(mut w, 2, 19); spv_push(mut w, 2)                                           // %void = 2
-    spv_op(mut w, 3, 33); spv_push(mut w, 3); spv_push(mut w, 2)                       // %fn_v = 3
-    spv_op(mut w, 3, 22); spv_push(mut w, 4); spv_push(mut w, 32)                      // %f32 = 4
-    spv_op(mut w, 4, 23); spv_push(mut w, 5); spv_push(mut w, 4); spv_push(mut w, 3)   // %vec3 = 5
-    spv_op(mut w, 4, 23); spv_push(mut w, 6); spv_push(mut w, 4); spv_push(mut w, 4)   // %vec4 = 6
-    spv_op(mut w, 4, 24); spv_push(mut w, 7); spv_push(mut w, 6); spv_push(mut w, 4)   // %mat4 = 7
-    spv_op(mut w, 4, 21); spv_push(mut w, 8); spv_push(mut w, 32); spv_push(mut w, 1)  // %i32 = 8
-    spv_op(mut w, 4, 43); spv_push(mut w, 8); spv_push(mut w, 9); spv_push(mut w, 0)   // %i32_0 = 9
-    spv_op(mut w, 4, 43); spv_push(mut w, 4); spv_push(mut w, 10); spv_push(mut w, 0x3F800000) // %f_1 = 10
-    spv_op(mut w, 3, 30); spv_push(mut w, 11); spv_push(mut w, 7)                      // %ubo_s = 11 { mat4 }
-    spv_op(mut w, 4, 32); spv_push(mut w, 12); spv_push(mut w, 1); spv_push(mut w, 5)  // %ptr_in_v3 = 12
-    spv_op(mut w, 4, 32); spv_push(mut w, 13); spv_push(mut w, 1); spv_push(mut w, 6)  // %ptr_in_v4 = 13
-    spv_op(mut w, 4, 32); spv_push(mut w, 14); spv_push(mut w, 3); spv_push(mut w, 6)  // %ptr_out_v4 = 14
-    spv_op(mut w, 4, 32); spv_push(mut w, 15); spv_push(mut w, 2); spv_push(mut w, 11) // %ptr_ubo_s = 15
-    spv_op(mut w, 4, 32); spv_push(mut w, 21); spv_push(mut w, 2); spv_push(mut w, 7)  // %ptr_ubo_m4 = 21
-    // Variables
-    spv_op(mut w, 4, 59); spv_push(mut w, 12); spv_push(mut w, 16); spv_push(mut w, 1) // %in_pos = 16
-    spv_op(mut w, 4, 59); spv_push(mut w, 13); spv_push(mut w, 17); spv_push(mut w, 1) // %in_col = 17
-    spv_op(mut w, 4, 59); spv_push(mut w, 14); spv_push(mut w, 18); spv_push(mut w, 3) // %out_pos = 18
-    spv_op(mut w, 4, 59); spv_push(mut w, 14); spv_push(mut w, 19); spv_push(mut w, 3) // %out_col = 19
-    spv_op(mut w, 4, 59); spv_push(mut w, 15); spv_push(mut w, 20); spv_push(mut w, 2) // %ubo = 20
-    // Function main
-    spv_op(mut w, 5, 54); spv_push(mut w, 2); spv_push(mut w, 1); spv_push(mut w, 0); spv_push(mut w, 3)
-    spv_op(mut w, 2, 248); spv_push(mut w, 22)
-    spv_op(mut w, 4, 61); spv_push(mut w, 5); spv_push(mut w, 23); spv_push(mut w, 16)  // %p = load in_pos
-    spv_op(mut w, 5, 81); spv_push(mut w, 4); spv_push(mut w, 24); spv_push(mut w, 23); spv_push(mut w, 0)
-    spv_op(mut w, 5, 81); spv_push(mut w, 4); spv_push(mut w, 25); spv_push(mut w, 23); spv_push(mut w, 1)
-    spv_op(mut w, 5, 81); spv_push(mut w, 4); spv_push(mut w, 26); spv_push(mut w, 23); spv_push(mut w, 2)
-    spv_op(mut w, 7, 80); spv_push(mut w, 6); spv_push(mut w, 27); spv_push(mut w, 24); spv_push(mut w, 25); spv_push(mut w, 26); spv_push(mut w, 10) // vec4(p,1)
-    spv_op(mut w, 5, 65); spv_push(mut w, 21); spv_push(mut w, 28); spv_push(mut w, 20); spv_push(mut w, 9) // &ubo.view_proj
-    spv_op(mut w, 4, 61); spv_push(mut w, 7); spv_push(mut w, 29); spv_push(mut w, 28)  // %mvp
-    spv_op(mut w, 5, 145); spv_push(mut w, 6); spv_push(mut w, 30); spv_push(mut w, 29); spv_push(mut w, 27) // mvp * vec4(p,1)
-    spv_op(mut w, 3, 62); spv_push(mut w, 18); spv_push(mut w, 30)                      // store out_pos
-    spv_op(mut w, 4, 61); spv_push(mut w, 6); spv_push(mut w, 31); spv_push(mut w, 17)  // %c = load in_col
-    spv_op(mut w, 3, 62); spv_push(mut w, 19); spv_push(mut w, 31)                      // store out_col
-    spv_op(mut w, 1, 253)
-    spv_op(mut w, 1, 56)
-    spv_to_bytes(w)
-}
-
-// 2D vertex shader (SPIR-V 1.3):
-// Inputs: loc0 vec2 pos, loc2 vec4 color
-// Outputs: BuiltIn Position, loc0 vec4 v_color
-priv fn test_vert_2d_spv() -> Vec<u8> {
-    let w: Vec<u32> = []
-    spv_push(mut w, 0x07230203)
-    spv_push(mut w, 0x00010300)
-    spv_push(mut w, 0)
-    spv_push(mut w, 26)
-    spv_push(mut w, 0)
-    spv_op(mut w, 2, 17); spv_push(mut w, 1)
-    spv_op(mut w, 3, 14); spv_push(mut w, 0); spv_push(mut w, 1)
-    spv_op(mut w, 9, 15); spv_push(mut w, 0); spv_push(mut w, 1)
-    spv_push(mut w, 0x6E69616D); spv_push(mut w, 0)
-    spv_push(mut w, 12); spv_push(mut w, 13); spv_push(mut w, 14); spv_push(mut w, 15)
-    spv_op(mut w, 4, 71); spv_push(mut w, 12); spv_push(mut w, 30); spv_push(mut w, 0) // in_pos loc 0
-    spv_op(mut w, 4, 71); spv_push(mut w, 13); spv_push(mut w, 30); spv_push(mut w, 2) // in_col loc 2
-    spv_op(mut w, 4, 71); spv_push(mut w, 14); spv_push(mut w, 11); spv_push(mut w, 0) // out_pos Position
-    spv_op(mut w, 4, 71); spv_push(mut w, 15); spv_push(mut w, 30); spv_push(mut w, 0) // out_col loc 0
-    spv_op(mut w, 2, 19); spv_push(mut w, 2)
-    spv_op(mut w, 3, 33); spv_push(mut w, 3); spv_push(mut w, 2)
-    spv_op(mut w, 3, 22); spv_push(mut w, 4); spv_push(mut w, 32)
-    spv_op(mut w, 4, 23); spv_push(mut w, 5); spv_push(mut w, 4); spv_push(mut w, 2)
-    spv_op(mut w, 4, 23); spv_push(mut w, 6); spv_push(mut w, 4); spv_push(mut w, 4)
-    spv_op(mut w, 4, 43); spv_push(mut w, 4); spv_push(mut w, 7); spv_push(mut w, 0x00000000) // 0.0
-    spv_op(mut w, 4, 43); spv_push(mut w, 4); spv_push(mut w, 8); spv_push(mut w, 0x3F800000) // 1.0
-    spv_op(mut w, 4, 32); spv_push(mut w, 9); spv_push(mut w, 1); spv_push(mut w, 5)
-    spv_op(mut w, 4, 32); spv_push(mut w, 10); spv_push(mut w, 1); spv_push(mut w, 6)
-    spv_op(mut w, 4, 32); spv_push(mut w, 11); spv_push(mut w, 3); spv_push(mut w, 6)
-    spv_op(mut w, 4, 59); spv_push(mut w, 9); spv_push(mut w, 12); spv_push(mut w, 1)
-    spv_op(mut w, 4, 59); spv_push(mut w, 10); spv_push(mut w, 13); spv_push(mut w, 1)
-    spv_op(mut w, 4, 59); spv_push(mut w, 11); spv_push(mut w, 14); spv_push(mut w, 3)
-    spv_op(mut w, 4, 59); spv_push(mut w, 11); spv_push(mut w, 15); spv_push(mut w, 3)
-    spv_op(mut w, 5, 54); spv_push(mut w, 2); spv_push(mut w, 1); spv_push(mut w, 0); spv_push(mut w, 3)
-    spv_op(mut w, 2, 248); spv_push(mut w, 16)
-    spv_op(mut w, 4, 61); spv_push(mut w, 5); spv_push(mut w, 17); spv_push(mut w, 12)
-    spv_op(mut w, 5, 81); spv_push(mut w, 4); spv_push(mut w, 18); spv_push(mut w, 17); spv_push(mut w, 0)
-    spv_op(mut w, 5, 81); spv_push(mut w, 4); spv_push(mut w, 19); spv_push(mut w, 17); spv_push(mut w, 1)
-    spv_op(mut w, 7, 80); spv_push(mut w, 6); spv_push(mut w, 20); spv_push(mut w, 18); spv_push(mut w, 19); spv_push(mut w, 7); spv_push(mut w, 8)
-    spv_op(mut w, 3, 62); spv_push(mut w, 14); spv_push(mut w, 20)
-    spv_op(mut w, 4, 61); spv_push(mut w, 6); spv_push(mut w, 21); spv_push(mut w, 13)
-    spv_op(mut w, 3, 62); spv_push(mut w, 15); spv_push(mut w, 21)
-    spv_op(mut w, 1, 253)
-    spv_op(mut w, 1, 56)
-    spv_to_bytes(w)
-}
-
-// Fragment shader (SPIR-V 1.3): pass-through loc0 vec4 -> loc0 vec4
-priv fn test_frag_spv() -> Vec<u8> {
-    let w: Vec<u32> = []
-    spv_push(mut w, 0x07230203)
-    spv_push(mut w, 0x00010300)
-    spv_push(mut w, 0)
-    spv_push(mut w, 12)
-    spv_push(mut w, 0)
-    spv_op(mut w, 2, 17); spv_push(mut w, 1)
-    spv_op(mut w, 3, 14); spv_push(mut w, 0); spv_push(mut w, 1)
-    spv_op(mut w, 7, 15); spv_push(mut w, 4); spv_push(mut w, 1)
-    spv_push(mut w, 0x6E69616D); spv_push(mut w, 0)
-    spv_push(mut w, 8); spv_push(mut w, 9)
-    spv_op(mut w, 3, 16); spv_push(mut w, 1); spv_push(mut w, 7) // OriginUpperLeft
-    spv_op(mut w, 4, 71); spv_push(mut w, 8); spv_push(mut w, 30); spv_push(mut w, 0)
-    spv_op(mut w, 4, 71); spv_push(mut w, 9); spv_push(mut w, 30); spv_push(mut w, 0)
-    spv_op(mut w, 2, 19); spv_push(mut w, 2)
-    spv_op(mut w, 3, 33); spv_push(mut w, 3); spv_push(mut w, 2)
-    spv_op(mut w, 3, 22); spv_push(mut w, 4); spv_push(mut w, 32)
-    spv_op(mut w, 4, 23); spv_push(mut w, 5); spv_push(mut w, 4); spv_push(mut w, 4)
-    spv_op(mut w, 4, 32); spv_push(mut w, 6); spv_push(mut w, 1); spv_push(mut w, 5)
-    spv_op(mut w, 4, 32); spv_push(mut w, 7); spv_push(mut w, 3); spv_push(mut w, 5)
-    spv_op(mut w, 4, 59); spv_push(mut w, 6); spv_push(mut w, 8); spv_push(mut w, 1)
-    spv_op(mut w, 4, 59); spv_push(mut w, 7); spv_push(mut w, 9); spv_push(mut w, 3)
-    spv_op(mut w, 5, 54); spv_push(mut w, 2); spv_push(mut w, 1); spv_push(mut w, 0); spv_push(mut w, 3)
-    spv_op(mut w, 2, 248); spv_push(mut w, 10)
-    spv_op(mut w, 4, 61); spv_push(mut w, 5); spv_push(mut w, 11); spv_push(mut w, 8)
-    spv_op(mut w, 3, 62); spv_push(mut w, 9); spv_push(mut w, 11)
-    spv_op(mut w, 1, 253)
-    spv_op(mut w, 1, 56)
-    spv_to_bytes(w)
-}
-
-// Compute shader (SPIR-V 1.3):
-// LocalSize(64,1,1), StorageBuffer set=0 binding=0 { float data[]; }, PushConstant { uint count; float factor; }
-priv fn test_compute_scale_spv() -> Vec<u8> {
-    let w: Vec<u32> = []
-    spv_push(mut w, 0x07230203)
-    spv_push(mut w, 0x00010300)
-    spv_push(mut w, 0)
-    spv_push(mut w, 40)
-    spv_push(mut w, 0)
-    spv_op(mut w, 2, 17); spv_push(mut w, 1)
-    spv_op(mut w, 3, 14); spv_push(mut w, 0); spv_push(mut w, 1)
-    spv_op(mut w, 6, 15); spv_push(mut w, 5); spv_push(mut w, 1)
-    spv_push(mut w, 0x6E69616D); spv_push(mut w, 0); spv_push(mut w, 20)
-    spv_op(mut w, 6, 16); spv_push(mut w, 1); spv_push(mut w, 17); spv_push(mut w, 64); spv_push(mut w, 1); spv_push(mut w, 1)
-    // Decorations
-    spv_op(mut w, 4, 71); spv_push(mut w, 20); spv_push(mut w, 11); spv_push(mut w, 28) // BuiltIn GlobalInvocationId
-    spv_op(mut w, 4, 71); spv_push(mut w, 9); spv_push(mut w, 6); spv_push(mut w, 4)    // ArrayStride 4
-    spv_op(mut w, 3, 71); spv_push(mut w, 10); spv_push(mut w, 2)                       // SSBO Block
-    spv_op(mut w, 5, 72); spv_push(mut w, 10); spv_push(mut w, 0); spv_push(mut w, 35); spv_push(mut w, 0)
-    spv_op(mut w, 4, 71); spv_push(mut w, 21); spv_push(mut w, 34); spv_push(mut w, 0)  // set 0
-    spv_op(mut w, 4, 71); spv_push(mut w, 21); spv_push(mut w, 33); spv_push(mut w, 0)  // binding 0
-    spv_op(mut w, 3, 71); spv_push(mut w, 11); spv_push(mut w, 2)                       // PC Block
-    spv_op(mut w, 5, 72); spv_push(mut w, 11); spv_push(mut w, 0); spv_push(mut w, 35); spv_push(mut w, 0)
-    spv_op(mut w, 5, 72); spv_push(mut w, 11); spv_push(mut w, 1); spv_push(mut w, 35); spv_push(mut w, 4)
-    // Types
-    spv_op(mut w, 2, 19); spv_push(mut w, 2)                                            // void
-    spv_op(mut w, 3, 33); spv_push(mut w, 3); spv_push(mut w, 2)                        // fn void
-    spv_op(mut w, 2, 20); spv_push(mut w, 4)                                            // bool
-    spv_op(mut w, 4, 21); spv_push(mut w, 5); spv_push(mut w, 32); spv_push(mut w, 0)   // u32
-    spv_op(mut w, 4, 21); spv_push(mut w, 6); spv_push(mut w, 32); spv_push(mut w, 1)   // i32
-    spv_op(mut w, 3, 22); spv_push(mut w, 7); spv_push(mut w, 32)                       // f32
-    spv_op(mut w, 4, 23); spv_push(mut w, 8); spv_push(mut w, 5); spv_push(mut w, 3)    // uvec3
-    spv_op(mut w, 3, 29); spv_push(mut w, 9); spv_push(mut w, 7)                        // float[]
-    spv_op(mut w, 3, 30); spv_push(mut w, 10); spv_push(mut w, 9)                       // struct { float[]; }
-    spv_op(mut w, 4, 30); spv_push(mut w, 11); spv_push(mut w, 5); spv_push(mut w, 7)   // struct { u32; f32; }
-    spv_op(mut w, 4, 43); spv_push(mut w, 6); spv_push(mut w, 12); spv_push(mut w, 0)   // i32 0
-    spv_op(mut w, 4, 43); spv_push(mut w, 6); spv_push(mut w, 13); spv_push(mut w, 1)   // i32 1
-    spv_op(mut w, 4, 32); spv_push(mut w, 14); spv_push(mut w, 1); spv_push(mut w, 8)   // ptr Input uvec3
-    spv_op(mut w, 4, 32); spv_push(mut w, 15); spv_push(mut w, 12); spv_push(mut w, 10) // ptr SSBO struct
-    spv_op(mut w, 4, 32); spv_push(mut w, 16); spv_push(mut w, 12); spv_push(mut w, 7)  // ptr SSBO f32
-    spv_op(mut w, 4, 32); spv_push(mut w, 17); spv_push(mut w, 9); spv_push(mut w, 11)  // ptr PC struct
-    spv_op(mut w, 4, 32); spv_push(mut w, 18); spv_push(mut w, 9); spv_push(mut w, 5)   // ptr PC u32
-    spv_op(mut w, 4, 32); spv_push(mut w, 19); spv_push(mut w, 9); spv_push(mut w, 7)   // ptr PC f32
-    // Variables
-    spv_op(mut w, 4, 59); spv_push(mut w, 14); spv_push(mut w, 20); spv_push(mut w, 1)  // gid
-    spv_op(mut w, 4, 59); spv_push(mut w, 15); spv_push(mut w, 21); spv_push(mut w, 12) // buf
-    spv_op(mut w, 4, 59); spv_push(mut w, 17); spv_push(mut w, 22); spv_push(mut w, 9)  // pc
-    // main
-    spv_op(mut w, 5, 54); spv_push(mut w, 2); spv_push(mut w, 1); spv_push(mut w, 0); spv_push(mut w, 3)
-    spv_op(mut w, 2, 248); spv_push(mut w, 23)                                          // entry
-    spv_op(mut w, 4, 61); spv_push(mut w, 8); spv_push(mut w, 24); spv_push(mut w, 20)
-    spv_op(mut w, 5, 81); spv_push(mut w, 5); spv_push(mut w, 25); spv_push(mut w, 24); spv_push(mut w, 0) // idx = gid.x
-    spv_op(mut w, 5, 65); spv_push(mut w, 18); spv_push(mut w, 26); spv_push(mut w, 22); spv_push(mut w, 12)
-    spv_op(mut w, 4, 61); spv_push(mut w, 5); spv_push(mut w, 27); spv_push(mut w, 26)  // count
-    spv_op(mut w, 5, 176); spv_push(mut w, 4); spv_push(mut w, 28); spv_push(mut w, 25); spv_push(mut w, 27) // OpULessThan idx < count
-    spv_op(mut w, 3, 247); spv_push(mut w, 31); spv_push(mut w, 0)                      // SelectionMerge %merge
-    spv_op(mut w, 4, 250); spv_push(mut w, 28); spv_push(mut w, 29); spv_push(mut w, 31)
-    spv_op(mut w, 2, 248); spv_push(mut w, 29)                                          // then
-    spv_op(mut w, 6, 65); spv_push(mut w, 16); spv_push(mut w, 32); spv_push(mut w, 21); spv_push(mut w, 12); spv_push(mut w, 25)
-    spv_op(mut w, 4, 61); spv_push(mut w, 7); spv_push(mut w, 33); spv_push(mut w, 32)  // val
-    spv_op(mut w, 5, 65); spv_push(mut w, 19); spv_push(mut w, 34); spv_push(mut w, 22); spv_push(mut w, 13)
-    spv_op(mut w, 4, 61); spv_push(mut w, 7); spv_push(mut w, 35); spv_push(mut w, 34)  // factor
-    spv_op(mut w, 5, 133); spv_push(mut w, 7); spv_push(mut w, 36); spv_push(mut w, 33); spv_push(mut w, 35) // val * factor
-    spv_op(mut w, 3, 62); spv_push(mut w, 32); spv_push(mut w, 36)
-    spv_op(mut w, 2, 249); spv_push(mut w, 31)
-    spv_op(mut w, 2, 248); spv_push(mut w, 31)                                          // merge
-    spv_op(mut w, 1, 253)
-    spv_op(mut w, 1, 56)
-    spv_to_bytes(w)
-}
-
-@test
-fn test_vulkan_device_discovery_and_lifecycle() {
-    provide { VulkanFfi } {
-        if !vulkan_is_available() {
-            return
-        }
-        let ctx = VulkanContext.create(.HighPerformance, 128, 128) catch {
-            e => { assert(false); return }
-        }
-        let info = ctx.device_info()
-        assert(info.name.len() > 0)
-        assert(info.api_version >= ((1 << 22) | (2 << 12)))
-        assert(info.vram_mb > 0)
-        // Reject invalid SPIR-V
-        let bad: Vec<u8> = [1, 2, 3, 4]
-        let rejected = false
-        ctx.set_compute_pipeline(bad) catch {
-            .InvalidSpirv(_) => { rejected = true }
-            _ => {}
-        }
-        assert(rejected)
-        // Resize offscreen
-        ctx.resize(256, 192) catch {
-            _ => { assert(false) }
-        }
-        assert(ctx.width() == 256)
-        assert(ctx.height() == 192)
-        // Clean destroy & idempotent second destroy
-        ctx.destroy()
-        ctx.destroy()
-    }
-}
-
-@test
-fn test_vulkan_depth_occlusion_and_2d_blend() {
+test "vulkan device discovery lifecycle and error rejection" {
     provide { VulkanFfi } {
         if !vulkan_is_available() {
             return
@@ -343,60 +69,105 @@ fn test_vulkan_depth_occlusion_and_2d_blend() {
         let ctx = VulkanContext.create(.HighPerformance, 128, 128) catch {
             _ => { assert(false); return }
         }
-        ctx.set_pipelines(test_vert_3d_spv(), test_frag_spv(), test_vert_2d_spv(), test_frag_spv()) catch {
+        let info = ctx.gpu_device_info()
+        assert(info.name.len() > 0)
+        assert(info.backend == .Vulkan)
+        assert(info.api_version >= ((1 << 22) | (2 << 12)))
+        assert(info.vram_mb > 0)
+
+        // Reject invalid SPIR-V
+        let bad: Vec<u8> = [1, 2, 3, 4]
+        let rejected = false
+        ctx.set_compute_pipeline(bad) catch {
+            VulkanError.InvalidSpirv(_) => { rejected = true }
+            other => {
+                let _msg = other.to_gpu_error().message()
+                assert(false)
+            }
+        }
+        assert(rejected)
+
+        // Load real spirv-val validated shaders from vogelleiche_shader
+        ctx.load_default_shaders() catch {
             _ => { ctx.destroy(); assert(false); return }
         }
-        let uniforms = make_identity_uniforms()
-        let clear: Vec<f32> = [0.05, 0.05, 0.1, 1.0]
+
+        // Resize offscreen
+        ctx.resize(256, 192) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        assert(ctx.width() == 256)
+        assert(ctx.height() == 192)
+
+        // Double destroy must be safe and idempotent
+        ctx.destroy()
+        ctx.destroy()
+    }
+}
+
+test "vulkan pbr 3d depth occlusion and 2d alpha blend" {
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            return
+        }
+        let ctx = VulkanContext.create(.HighPerformance, 160, 160) catch {
+            _ => { assert(false); return }
+        }
+        ctx.load_default_shaders() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+
+        let pkt = vogelleiche_render.GpuFramePacket.new(160, 160)
+        pkt.set_clear_color(vogelleiche_color.LinearRgba.new(0.04, 0.05, 0.09, 1.0))
+        // Identity view_proj so NDC z=0.2 is nearer than z=0.7 directly
+        let u = vogelleiche_render.GpuSceneUniforms.default()
+            .with_view_proj(vogelleiche_math.Mat4.identity())
+            .with_camera_pos(vogelleiche_math.Vec3.new(0.0, 0.0, 3.0))
+            .with_sun(
+                vogelleiche_math.Vec3.new(0.2, 0.3, 1.0),
+                3.2,
+                vogelleiche_color.LinearRgba.new(1.0, 0.98, 0.95, 1.0),
+                0.2,
+            )
+            .with_fog(vogelleiche_color.LinearRgba.new(0.04, 0.05, 0.09, 1.0), 0.0)
+            .with_params(0.15, 0.35, 1.0, 0.0)
+        pkt.uniforms = u
 
         // Draw NEAR green quad (z=0.2) FIRST, then FAR red quad (z=0.7) SECOND.
-        // Hardware D32_SFLOAT depth test must keep green in center!
-        let v3d: Vec<u8> = []
-        // Quad 1 (green, z=0.2, covers [-0.5, 0.5])
-        push_v3d(mut v3d, -0.5, -0.5, 0.2, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0)
-        push_v3d(mut v3d,  0.5, -0.5, 0.2, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0)
-        push_v3d(mut v3d,  0.5,  0.5, 0.2, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0)
-        push_v3d(mut v3d, -0.5,  0.5, 0.2, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
-        // Quad 2 (red, z=0.7, covers [-0.8, 0.8])
-        push_v3d(mut v3d, -0.8, -0.8, 0.7, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
-        push_v3d(mut v3d,  0.8, -0.8, 0.7, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0)
-        push_v3d(mut v3d,  0.8,  0.8, 0.7, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0)
-        push_v3d(mut v3d, -0.8,  0.8, 0.7, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0)
-        let i3d: Vec<u32> = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]
+        // Hardware D32_SFLOAT depth test MUST keep green in center!
+        push_quad_3d(mut pkt, 0.2, 0.45, vogelleiche_color.LinearRgba.new(0.05, 0.95, 0.15, 1.0))
+        push_quad_3d(mut pkt, 0.7, 0.80, vogelleiche_color.LinearRgba.new(0.95, 0.08, 0.05, 1.0))
+        // Semi-transparent blue 2D HUD strip across top edge
+        pkt.push_quad_2d_ndc(-0.9, -0.9, 0.9, -0.65, vogelleiche_color.LinearRgba.new(0.1, 0.35, 1.0, 0.6))
 
-        // 2D overlay: 50% alpha blue bar across top half
-        let v2d: Vec<u8> = []
-        push_v2d(mut v2d, -0.9, -0.9, 0.0, 0.0, 0.0, 0.0, 1.0, 0.5)
-        push_v2d(mut v2d,  0.9, -0.9, 1.0, 0.0, 0.0, 0.0, 1.0, 0.5)
-        push_v2d(mut v2d,  0.9, -0.6, 1.0, 1.0, 0.0, 0.0, 1.0, 0.5)
-        push_v2d(mut v2d, -0.9, -0.6, 0.0, 1.0, 0.0, 0.0, 1.0, 0.5)
-        let i2d: Vec<u32> = [0, 1, 2, 0, 2, 3]
-
-        let rgba = Vec.filled<u8>(128 * 128 * 4, 0)
-        let stats = ctx.render_frame_raw(clear, uniforms, v3d, i3d, v2d, i2d, mut rgba.view_of_mut()) catch {
+        let (img, stats) = ctx.render_packet(pkt) catch {
             _ => { ctx.destroy(); assert(false); return }
         }
-        assert(stats.draw_calls == 2)
-        assert(stats.triangles == 6)
+        assert(stats.draw_calls_3d == 2)
+        assert(stats.draw_calls_2d == 1)
+        assert(stats.triangles_3d == 4)
+        assert(stats.triangles_2d == 2)
 
-        // Center pixel (64, 64) must be GREEN (near occluded far!)
-        let center = (64 * 128 + 64) * 4
-        assert(rgba[center + 1] > 230)
-        assert(rgba[center + 0] < 25)
-        // Outer red ring (20, 64) must be RED
-        let ring = (64 * 128 + 20) * 4
-        assert(rgba[ring + 0] > 230)
-        assert(rgba[ring + 1] < 25)
-        // Top overlay pixel (64, 16) must have blended BLUE over red/bg
-        let overlay = (16 * 128 + 64) * 4
-        assert(rgba[overlay + 2] > 110)
+        let .Some(px) = img.data else {
+            ctx.destroy()
+            assert(false)
+            return
+        }
+        // Center pixel (80, 80) -> GREEN (near occluded far!)
+        let center: u64 = (80 * 160 + 80) * 4
+        assert(px[center + 1].to_u32() > px[center + 0].to_u32() + 40)
+        // Outer red region (25, 80) -> RED
+        let outer: u64 = (80 * 160 + 25) * 4
+        assert(px[outer + 0].to_u32() > px[outer + 1].to_u32() + 40)
+        // Top HUD overlay (80, 18) -> BLUE dominant
+        let hud: u64 = (18 * 160 + 80) * 4
+        assert(px[hud + 2].to_u32() > px[hud + 0].to_u32() + 40)
 
         ctx.destroy()
     }
 }
 
-@test
-fn test_vulkan_compute_dispatch_scale() {
+test "vulkan real gpu compute dispatch scale" {
     provide { VulkanFfi } {
         if !vulkan_is_available() {
             return
@@ -404,10 +175,10 @@ fn test_vulkan_compute_dispatch_scale() {
         let ctx = VulkanContext.create(.HighPerformance, 64, 64) catch {
             _ => { assert(false); return }
         }
-        ctx.set_compute_pipeline(test_compute_scale_spv()) catch {
+        ctx.load_default_shaders() catch {
             _ => { ctx.destroy(); assert(false); return }
         }
-        // Non-multiple-of-64 count (130 across 3 workgroups)
+        // 130 elements across 3 workgroups (LocalSize 64,1,1)
         let data: Vec<f32> = []
         for i in 0..130 {
             data.push((i + 1).to_f32())
@@ -417,9 +188,96 @@ fn test_vulkan_compute_dispatch_scale() {
         }
         for i in 0..130 {
             let expected = (i + 1).to_f32() * 3.5
-            let diff = (data[i] - expected).abs()
+            let diff = std.f32.abs(data[i] - expected)
             assert(diff < 0.001)
         }
         ctx.destroy()
+    }
+}
+
+test "vulkan hardware pbr scene renders non-blank png" {
+    let png_opt: Option<Vec<u8>> = provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            .None
+        } else {
+            let w: u32 = 640
+            let h: u32 = 480
+            let ctx = VulkanContext.create(.HighPerformance, w, h) catch {
+                _ => { assert(false); return }
+            }
+            ctx.load_default_shaders() catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+
+            let pkt = vogelleiche_render.GpuFramePacket.new(w, h)
+            pkt.set_clear_color(vogelleiche_color.LinearRgba.new(0.05, 0.06, 0.10, 1.0))
+
+            let eye = vogelleiche_math.Vec3.new(4.2, 2.8, 5.2)
+            let target = vogelleiche_math.Vec3.new(0.0, 0.6, 0.0)
+            let up = vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+            let view = vogelleiche_math.Mat4.look_at_rh(eye, target, up)
+            let proj = vogelleiche_math.Mat4.perspective_rh(0.85, w.to_f32() / h.to_f32(), 0.1, 60.0)
+            // Vulkan NDC Y-flip so +Y points up in rendered image
+            let flip = vogelleiche_math.Mat4.from_scale(vogelleiche_math.Vec3.new(1.0, -1.0, 1.0))
+            let vp = flip.mul_mat4(proj).mul_mat4(view)
+
+            pkt.uniforms = vogelleiche_render.GpuSceneUniforms.default()
+                .with_view_proj(vp)
+                .with_camera_pos(eye)
+                .with_sun(
+                    vogelleiche_math.Vec3.new(0.45, 0.85, 0.4),
+                    3.6,
+                    vogelleiche_color.LinearRgba.new(1.0, 0.96, 0.88, 1.0),
+                    0.18,
+                )
+                .with_point_light(
+                    vogelleiche_math.Vec3.new(-2.4, 2.2, 1.8),
+                    14.0,
+                    vogelleiche_color.LinearRgba.new(1.0, 0.55, 0.25, 1.0),
+                    4.0,
+                )
+                .with_fog(vogelleiche_color.LinearRgba.new(0.06, 0.08, 0.13, 1.0), 0.03)
+                .with_params(0.30, 0.28, 1.15, 0.0)
+
+            // Ground pedestal slab + three colored PBR blocks
+            push_box_3d(mut pkt, 0.0, -0.15, 0.0, 4.2, 0.15, 4.2, vogelleiche_color.LinearRgba.new(0.22, 0.24, 0.28, 1.0))
+            push_box_3d(mut pkt, 0.0, 0.85, 0.0, 0.85, 0.85, 0.85, vogelleiche_color.LinearRgba.new(0.86, 0.36, 0.20, 1.0))
+            push_box_3d(mut pkt, -1.9, 0.55, 0.6, 0.55, 0.55, 0.55, vogelleiche_color.LinearRgba.new(0.20, 0.68, 0.88, 1.0))
+            push_box_3d(mut pkt, 1.8, 0.65, -0.7, 0.55, 0.65, 0.55, vogelleiche_color.LinearRgba.new(0.34, 0.82, 0.44, 1.0))
+            // Subtle translucent HUD framing bars
+            pkt.push_rect_2d_px(16.0, 16.0, 210.0, 32.0, vogelleiche_color.LinearRgba.new(0.08, 0.10, 0.14, 0.72))
+            pkt.push_rect_2d_px(16.0, 16.0, 6.0, 32.0, vogelleiche_color.LinearRgba.new(0.86, 0.40, 0.22, 1.0))
+
+            let (img, stats) = ctx.render_packet(pkt) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            assert(stats.triangles_3d == 48)
+            assert(stats.triangles_2d == 4)
+
+            let png = vogelleiche_image.encode_png(img) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            assert(png.len() > 2000)
+            ctx.destroy()
+            .Some(move png)
+        }
+    }
+    let out_ok = match png_opt {
+        .Some(png) => {
+            assert(png.len() > 2000)
+            true
+        }
+        .None => true
+    }
+    assert(out_ok)
+    if png_opt is .Some(png) {
+        let out_path = provide { std.sys.Host } { std.sys.Env.var("VL_VULKAN_TEST_PNG") }
+        if out_path is .Some(p) {
+            provide { std.sys.Host } {
+                std.sys.Fs.write(p, png) catch {
+                    _ => { assert(false) }
+                }
+            }
+        }
     }
 }
