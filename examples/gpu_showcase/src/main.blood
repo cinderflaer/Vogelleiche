@@ -459,11 +459,74 @@ pub fn main() -> u8 {
             }
 
             let pkt = build_showcase_packet(width, height, 0.62, 0.34, 7.2, 0.45, true)
-            let (img, stats) = ctx.render_packet(pkt) catch {
-                e => {
-                    let _ = write_stdout("${out}render_error=${e.message()}\n")
-                    ctx.destroy()
-                    return 1
+            let p2_ok = match try ctx.load_p2_shaders(1024) {
+                .Ok(_) => true
+                .Err(_) => false
+            }
+            let (img, stats) = if p2_ok {
+                let brick_alb = vogelleiche_render.procedural_brick_albedo(128)
+                let brick_mr = vogelleiche_render.procedural_metallic_grid(128)
+                let atlas_tex = vogelleiche_render.procedural_sprite_atlas(64)
+                let alb_id: u32 = match try ctx.upload_texture(brick_alb, vogelleiche_render.GpuSamplerDesc.default_linear()) {
+                    .Ok(id) => id
+                    .Err(e) => {
+                        out.push("tex_albedo_warn=${e.to_gpu_error().message()}\n")
+                        0
+                    }
+                }
+                let mr_id: u32 = match try ctx.upload_texture(brick_mr, vogelleiche_render.GpuSamplerDesc.default_linear()) {
+                    .Ok(id) => id
+                    .Err(e) => {
+                        out.push("tex_mr_warn=${e.to_gpu_error().message()}\n")
+                        0
+                    }
+                }
+                let atl_id: u32 = match try ctx.upload_texture(atlas_tex, vogelleiche_render.GpuSamplerDesc.nearest_clamp()) {
+                    .Ok(id) => id
+                    .Err(e) => {
+                        out.push("tex_atlas_warn=${e.to_gpu_error().message()}\n")
+                        0
+                    }
+                }
+                let sun_d = vogelleiche_math.Vec3.new(0.52, 0.84, 0.42).normalize_or_zero()
+                let lv = vogelleiche_math.Mat4.look_at_rh(sun_d.mul_scalar(10.0), vogelleiche_math.Vec3.new(0.0, 0.6, 0.0), vogelleiche_math.Vec3.y_axis())
+                let lp = vogelleiche_math.Mat4.orthographic_rh(-6.5, 6.5, -6.5, 6.5, 0.5, 24.0)
+                let sh_u = vogelleiche_render.GpuShadowUniforms.new(lp.mul_mat4(lv), 0.004, 1024, 1024, 0.90)
+                let base_i2d: u32 = pkt.indices_2d.len().to_u32()
+                let spr_draws: Vec<vogelleiche_render.GpuSpriteDraw> = []
+                if base_i2d > 0 {
+                    spr_draws.push(vogelleiche_render.GpuSpriteDraw {
+                        tex_id: 0
+                        index_offset: 0
+                        index_count: base_i2d
+                        scissor: .None
+                    })
+                }
+                if atl_id > 0 {
+                    pkt.push_rect_2d_px(28.0, 20.0, 30.0, 30.0, vogelleiche_color.LinearRgba.new(1.0, 1.0, 1.0, 0.95))
+                    spr_draws.push(vogelleiche_render.GpuSpriteDraw {
+                        tex_id: atl_id
+                        index_offset: base_i2d
+                        index_count: 6
+                        scissor: .Some([18, 18, 48, 34])
+                    })
+                }
+                let p2_res = ctx.render_packet_p2(pkt, sh_u, alb_id, mr_id, spr_draws.view_of()) catch {
+                    e => {
+                        let _ = write_stdout("${out}render_p2_error=${e.message()}\n")
+                        ctx.destroy()
+                        return 1
+                    }
+                }
+                out.push("pipeline=P2_Textured_PBR_PCF_Shadows_1024\n")
+                p2_res
+            } else {
+                ctx.render_packet(pkt) catch {
+                    e => {
+                        let _ = write_stdout("${out}render_error=${e.message()}\n")
+                        ctx.destroy()
+                        return 1
+                    }
                 }
             }
             out.push("render: size=${width}x${height} draws_3d=${stats.draw_calls_3d} tris_3d=${stats.triangles_3d} draws_2d=${stats.draw_calls_2d} tris_2d=${stats.triangles_2d} verts=${stats.vertices_uploaded} bytes=${stats.bytes_uploaded} gpu_us=${stats.frame_time_us}\n")
