@@ -1,12 +1,14 @@
 namespace solaris_vk
 
-// SOLARIS 3D — 100% Pure-Blood Native Vulkan 3D Nano-Dot Arena Combat Game
-// ZERO JavaScript, ZERO triangles on screen (pure GPU Cubic Bezier PN-Triangle Nano-Dots).
+// SOLARIS HYBRID — 100% Pure-Blood Native Vulkan UE5-Nanite-Style Hybrid 3D Engine
+// Routes large patches (edge > 12px) to fixed-function Hardware Curved PN-Triangles (S=4)
+// and tiny sub-pixel patches (edge <= 12px) to Compute Nano-Dots (0 quad overdraw), fused per-pixel!
 
 pub struct SolarisConfig {
     pub width: u32
     pub height: u32
     pub dot_density: f32
+    pub hybrid_mode: u32
     pub warmup: u32
     pub frames: u32
     pub bench: bool
@@ -22,6 +24,7 @@ pub fn SolarisConfig.default() -> SolarisConfig {
         width: 1280
         height: 720
         dot_density: 1.25
+        hybrid_mode: vogelleiche_shader.SOLARIS_HYBRID_AUTO
         warmup: 20
         frames: 240
         bench: false
@@ -30,6 +33,27 @@ pub fn SolarisConfig.default() -> SolarisConfig {
         validate: false
         preview_steps: 45
         boss_preview: false
+    }
+}
+
+priv fn hybrid_mode_name(mode: u32) -> str {
+    match mode {
+        1 => "HEATMAP (Cyan=HW | Gold=Dot)"
+        2 => "100% PURE NANO-DOTS"
+        3 => "100% HW CURVED TRIS"
+        _ => "HYBRID AUTO (HW+Dot)"
+    }
+}
+
+priv fn parse_hybrid_mode(s: str) -> u32 {
+    match s {
+        "heatmap" => vogelleiche_shader.SOLARIS_HYBRID_HEATMAP
+        "1" => vogelleiche_shader.SOLARIS_HYBRID_HEATMAP
+        "dots" => vogelleiche_shader.SOLARIS_HYBRID_PURE_DOTS
+        "2" => vogelleiche_shader.SOLARIS_HYBRID_PURE_DOTS
+        "hw" => vogelleiche_shader.SOLARIS_HYBRID_PURE_HW
+        "3" => vogelleiche_shader.SOLARIS_HYBRID_PURE_HW
+        _ => vogelleiche_shader.SOLARIS_HYBRID_AUTO
     }
 }
 
@@ -60,6 +84,9 @@ pub fn parse_args(args: [str]) -> SolarisConfig {
             i += 2
         } else if a == "--density" && i + 1 < args.len() {
             cfg.dot_density = parse_f32_or(args[i + 1], cfg.dot_density)
+            i += 2
+        } else if a == "--mode" && i + 1 < args.len() {
+            cfg.hybrid_mode = parse_hybrid_mode(args[i + 1])
             i += 2
         } else if a == "--warmup" && i + 1 < args.len() {
             cfg.warmup = parse_u32_or(args[i + 1], cfg.warmup, 0, 500)
@@ -132,20 +159,70 @@ priv fn image_stats(rgba: [u8]) -> (u8, u8, u64) {
     (mn, mx, avg)
 }
 
-priv fn count_refl_entries(g: vogelleiche_web.GpuSvg3dGameState) -> u32 {
-    let total: u32 = 0
+@derive(Copy)
+priv struct HybridSplit {
+    dot_draw: u32
+    hw_draw_off: u32
+    hw_draw_cnt: u32
+    dot_refl: u32
+    hw_refl_off: u32
+    hw_refl_cnt: u32
+}
+
+/// O(1) Nanite-style patch routing using the pre-sorted Pure-Blood screen-space size tiers:
+/// Tiers 0..2 (edge_px <= 12.0) -> Compute Sub-Pixel Nano-Dots (0 quad overdraw)
+/// Tiers 3..7 (edge_px > 12.0)  -> Hardware Curved PN-Triangles (0 atomics, Hi-Z)
+priv fn compute_hybrid_split(g: vogelleiche_web.GpuSvg3dGameState, mode: u32) -> HybridSplit {
+    let total_draw = g.frame.stats[3]
+    let total_refl: u32 = 0
     for t in 0..8 {
-        total += g.frame.refl_tier_counts[t]
+        total_refl += g.frame.refl_tier_counts[t]
     }
-    total
+    if mode == vogelleiche_shader.SOLARIS_HYBRID_PURE_DOTS {
+        return HybridSplit {
+            dot_draw: total_draw
+            hw_draw_off: 0
+            hw_draw_cnt: 0
+            dot_refl: total_refl
+            hw_refl_off: 0
+            hw_refl_cnt: 0
+        }
+    }
+    if mode == vogelleiche_shader.SOLARIS_HYBRID_PURE_HW {
+        return HybridSplit {
+            dot_draw: 0
+            hw_draw_off: 0
+            hw_draw_cnt: total_draw
+            dot_refl: 0
+            hw_refl_off: 0
+            hw_refl_cnt: total_refl
+        }
+    }
+    // Hybrid Auto / Heatmap: Tiers 0..2 (<= 12px) -> Compute Nano-Dots; Tiers 3..7 (> 12px) -> HW Curved PN-Tris
+    let d_cut = g.frame.tier_offsets[3]
+    let dot_d = if d_cut < total_draw { d_cut } else { total_draw }
+    let hw_d = total_draw - dot_d
+
+    let r_cut = g.frame.refl_tier_offsets[3]
+    let dot_r = if r_cut < total_refl { r_cut } else { total_refl }
+    let hw_r = total_refl - dot_r
+
+    HybridSplit {
+        dot_draw: dot_d
+        hw_draw_off: dot_d
+        hw_draw_cnt: hw_d
+        dot_refl: dot_r
+        hw_refl_off: dot_r
+        hw_refl_cnt: hw_r
+    }
 }
 
 priv fn pack_solaris_ubo(
     g: vogelleiche_web.GpuSvg3dGameState,
     w: u32,
     h: u32,
-    draw_count: u32,
-    refl_count: u32,
+    sp: HybridSplit,
+    hybrid_mode: u32,
     dot_density: f32,
 ) -> Vec<u8> {
     let eye = vogelleiche_math.Vec3.new(g.frame.cam_pos[0], g.frame.cam_pos[1], g.frame.cam_pos[2])
@@ -166,11 +243,11 @@ priv fn pack_solaris_ubo(
     let shield_frac: f32 = if g.max_shield > 0.001 { g.shield / g.max_shield } else { 0.0 }
 
     let buf = std.bytes.Bytes.with_capacity(256)
-    // [0]: width, height, draw_count, refl_count
+    // [0]: width, height, dot_draw_count, dot_refl_count
     buf.push_u32_le(w)
     buf.push_u32_le(h)
-    buf.push_u32_le(draw_count)
-    buf.push_u32_le(refl_count)
+    buf.push_u32_le(sp.dot_draw)
+    buf.push_u32_le(sp.dot_refl)
     // [1]: eye.xyz, exposure
     buf.push_u32_le(std.f32.to_bits(eye.x))
     buf.push_u32_le(std.f32.to_bits(eye.y))
@@ -221,13 +298,18 @@ priv fn pack_solaris_ubo(
     buf.push_u32_le(g.frame.hud_u[1])
     buf.push_u32_le(g.frame.hud_u[2])
     buf.push_u32_le(g.frame.hud_u[5])
-    // [11]: enemies_left, combo, compare_mode, flags
+    // [11]: enemies_left, combo, hybrid_mode, flags
     buf.push_u32_le(g.frame.hud_u[4])
     buf.push_u32_le(g.frame.hud_u[3])
-    buf.push_u32_le(g.frame.hud_u[6])
+    buf.push_u32_le(hybrid_mode)
     buf.push_u32_le(0)
-    // [12..15]: reserved
-    for _ in 0..16 {
+    // [12]: hw_draw_off, hw_draw_cnt, hw_refl_off, hw_refl_cnt
+    buf.push_u32_le(sp.hw_draw_off)
+    buf.push_u32_le(sp.hw_draw_cnt)
+    buf.push_u32_le(sp.hw_refl_off)
+    buf.push_u32_le(sp.hw_refl_cnt)
+    // [13..15]: reserved
+    for _ in 0..12 {
         buf.push_u32_le(0)
     }
     std.bytes.Bytes.into_vec(move buf)
@@ -307,12 +389,13 @@ priv fn run_solaris(cfg: SolarisConfig) -> u8 needs { vogelleiche_gpu_vulkan.Vul
     }
 
     let dev_name = ctx.device_info().name
-    write_stdout("SOLARIS 3D (Pure Blood Vulkan | 0 Tris | patches=${g.total_patches}) gpu=\"${dev_name}\"\n")
+    write_stdout("SOLARIS HYBRID (Pure Blood Vulkan | HW PN-Tris + Compute Nano-Dots | patches=${g.total_patches}) gpu=\"${dev_name}\"\n")
+
+    let hybrid_mode = cfg.hybrid_mode
 
     // Headless benchmark and/or PNG screenshot proof mode
     if cfg.bench || !cfg.save_path.is_empty() {
         if cfg.boss_preview {
-            // Place Celestial Sovereign Boss right in front of the Valkyrie for close-up inspection
             g.en_alive[0] = 1
             g.en_kind[0] = 2
             g.en_x[0] = g.px
@@ -337,9 +420,8 @@ priv fn run_solaris(cfg: SolarisConfig) -> u8 needs { vogelleiche_gpu_vulkan.Vul
             let ay = std.f32.cos(ang) * 0.18
             vogelleiche_web.svg3d_game_step(mut g, 16.0, 0.35, 0.18, ax, ay, 1, btns, cfg.width, cfg.height)
         }
-        let draw_n = g.frame.stats[3]
-        let refl_n = count_refl_entries(g)
-        let ubo = pack_solaris_ubo(g, cfg.width, cfg.height, draw_n, refl_n, cfg.dot_density)
+        let sp = compute_hybrid_split(g, hybrid_mode)
+        let ubo = pack_solaris_ubo(g, cfg.width, cfg.height, sp, hybrid_mode, cfg.dot_density)
 
         if cfg.bench {
             let bs = ctx.bench_solaris(
@@ -358,7 +440,7 @@ priv fn run_solaris(cfg: SolarisConfig) -> u8 needs { vogelleiche_gpu_vulkan.Vul
             let fps_w = bs.fps_x100 / 100
             let fps_f = bs.fps_x100 % 100
             let fps_fs = if fps_f < 10 { "0${fps_f}" } else { "${fps_f}" }
-            write_stdout("solaris_vk bench ${cfg.width}x${cfg.height} draw=${draw_n} refl=${refl_n} inst=${g.inst_count} gpu_avg=${bs.gpu_avg_us}us wall_avg=${bs.wall_avg_us}us fps=${fps_w}.${fps_fs}\n")
+            write_stdout("solaris_hybrid bench mode=\"${hybrid_mode_name(hybrid_mode)}\" ${cfg.width}x${cfg.height} hw_draw=${sp.hw_draw_cnt} dot_draw=${sp.dot_draw} hw_refl=${sp.hw_refl_cnt} dot_refl=${sp.dot_refl} gpu_avg=${bs.gpu_avg_us}us wall_avg=${bs.wall_avg_us}us fps=${fps_w}.${fps_fs}\n")
         }
 
         if !cfg.save_path.is_empty() {
@@ -377,7 +459,7 @@ priv fn run_solaris(cfg: SolarisConfig) -> u8 needs { vogelleiche_gpu_vulkan.Vul
                 }
             }
             let (mn, mx, avg) = image_stats(rgba.view_of())
-            write_stdout("solaris_vk render ${cfg.width}x${cfg.height} draw=${draw_n} refl=${refl_n} gpu_us=${st.gpu_time_us} lum=${mn}..${mx} avg=${avg}\n")
+            write_stdout("solaris_hybrid render mode=\"${hybrid_mode_name(hybrid_mode)}\" ${cfg.width}x${cfg.height} hw=${sp.hw_draw_cnt} dot=${sp.dot_draw} gpu_us=${st.gpu_time_us} lum=${mn}..${mx} avg=${avg}\n")
             if !save_png(rgba.view_of(), cfg.width, cfg.height, cfg.save_path) {
                 write_stdout("solaris_vk: failed to save ${cfg.save_path}\n")
                 return 1
@@ -392,7 +474,7 @@ priv fn run_solaris(cfg: SolarisConfig) -> u8 needs { vogelleiche_gpu_vulkan.Vul
     let cur_h = cfg.height
     let win = vogelleiche_gpu_vulkan.VulkanWindow.create(
         ctx,
-        "SOLARIS 3D | Pure Blood Vulkan (0 Tris) | WASD Move | Mouse Aim | LMB Fire | RMB Nova | Shift Dash | C Cam | R Restart",
+        "SOLARIS HYBRID | Pure Blood Vulkan | WASD Move | Mouse Aim | LMB/RMB Fire | Shift Dash | H Hybrid Mode/Heatmap | C Cam | R Restart",
         cur_w,
         cur_h,
         !cfg.uncapped,
@@ -470,6 +552,11 @@ priv fn run_solaris(cfg: SolarisConfig) -> u8 needs { vogelleiche_gpu_vulkan.Vul
                                 let _ = vogelleiche_web.svg3d_game_cycle_camera(mut g)
                             }
                         }
+                        .KeyH => {
+                            if pressed && !repeat {
+                                hybrid_mode = (hybrid_mode + 1) % 4
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -507,9 +594,8 @@ priv fn run_solaris(cfg: SolarisConfig) -> u8 needs { vogelleiche_gpu_vulkan.Vul
             cur_h,
         )
 
-        let draw_n = g.frame.stats[3]
-        let refl_n = count_refl_entries(g)
-        let ubo = pack_solaris_ubo(g, cur_w, cur_h, draw_n, refl_n, cfg.dot_density)
+        let sp = compute_hybrid_split(g, hybrid_mode)
+        let ubo = pack_solaris_ubo(g, cur_w, cur_h, sp, hybrid_mode, cfg.dot_density)
         let _ = ctx.present_solaris_frame(
             win,
             ubo.view_of(),
@@ -527,8 +613,8 @@ priv fn run_solaris(cfg: SolarisConfig) -> u8 needs { vogelleiche_gpu_vulkan.Vul
         let elapsed_us = if now_us > fps_timer_us { now_us - fps_timer_us } else { 0 }
         if elapsed_us >= 250000 {
             let fps = (fps_frames * 1000000) / elapsed_us
-            let status = if g.game_over != 0 { "GAME OVER [R to Restart]" } else { "0 TRIS" }
-            let title = "SOLARIS 3D | Wave ${g.wave} | Score ${g.score} | Kills ${g.kills} | x${g.combo} | Hostiles ${g.frame.hud_u[4]} | ${fps} FPS | ${status}"
+            let status = if g.game_over != 0 { "GAME OVER [R]" } else { hybrid_mode_name(hybrid_mode) }
+            let title = "SOLARIS HYBRID | W${g.wave} | Score ${g.score} | x${g.combo} | ${fps} FPS | ${status} [HW:${sp.hw_draw_cnt} Dot:${sp.dot_draw}]"
             win.set_title(title) catch {
                 err => { write_stdout("solaris_vk: set_title failed: ${err.to_gpu_error().message()}\n") }
             }
