@@ -219,3 +219,84 @@ test "gpu instance batch, particle, and font atlas invariants" {
     }
     assert(lit > 400)
 }
+
+test "gpu r2 contract sizes, csm cascades, normal ao emissive atlas, and sdf font" {
+    assert(std.mem.size_of<GpuCsmUniforms>().to_u32() == GPU_CSM_UNIFORMS_SIZE)
+    assert(std.mem.size_of<GpuSsaoUniforms>().to_u32() == GPU_SSAO_UNIFORMS_SIZE)
+    assert(std.mem.size_of<GpuMotionBlurUniforms>().to_u32() == GPU_MOTION_BLUR_UNIFORMS_SIZE)
+    assert(std.mem.size_of<GpuUiRichQuad>().to_u32() == GPU_UI_RICH_QUAD_SIZE)
+    assert(std.mem.size_of<GpuUiRichBatch>().to_u32() == 4112)
+    assert(std.mem.size_of<GpuTextureAtlasR2>().to_u32() == 786448)
+    assert(std.mem.size_of<GpuFontAtlasSdf>().to_u32() == 65552)
+
+    let csm = GpuCsmUniforms {
+        light_view_proj: [[0.0; 16]; 3],
+        cascade_splits: [0.0; 4],
+        csm_params: [0.0; 4],
+    }
+    gpu_set_csm_cascade(mut csm, 0, 4.0, 0.5, 20.0, 4.0, 8.0, 4.0, 0.0, 0.0, 0.0)
+    gpu_set_csm_cascade(mut csm, 1, 10.0, 0.5, 32.0, 6.0, 12.0, 6.0, 0.0, 0.0, 0.0)
+    gpu_set_csm_cascade(mut csm, 2, 22.0, 0.5, 52.0, 10.0, 18.0, 10.0, 0.0, 0.0, 0.0)
+    gpu_set_csm_params(mut csm, 6.0, 15.0, 32.0, 1.5, 0.0022, 1024.0, 0.85)
+    assert(abs_f32(csm.light_view_proj[0][15] - 1.0) < 0.001)
+    assert(abs_f32(csm.light_view_proj[2][15] - 1.0) < 0.001)
+    assert(csm.cascade_splits[0] < csm.cascade_splits[1] && csm.cascade_splits[1] < csm.cascade_splits[2])
+    assert(abs_f32(csm.csm_params[1] - 1.0 / 3072.0) < 0.00001)
+
+    let ssao = GpuSsaoUniforms { screen_params: [0.0; 4], sample_params: [0.0; 4], flags: [0; 4] }
+    gpu_set_ssao_uniforms(mut ssao, 1280, 720, 0.45, 0.025, 1.15, 1.6, 0.12, 42.0, 8, 1)
+    assert(ssao.flags[0] == 8 && ssao.flags[1] == 1)
+
+    let mb = GpuMotionBlurUniforms { prev_view_proj: [0.0; 16], params: [0.0; 4] }
+    gpu_set_motion_blur_uniforms(mut mb, csm.light_view_proj[0], 1280, 720, 0.45, 6.0, 1)
+    assert(abs_f32(mb.params[0] - 0.45) < 0.001 && abs_f32(mb.params[1] - 6.0) < 0.001)
+
+    let ui = GpuUiRichBatch {
+        count: 0, max_count: 32, viewport_w: 640, viewport_h: 360,
+        quads: [GpuUiRichQuad {
+            rect: [0.0; 4], uv_rect: [0.0; 4], color_start: [0.0; 4], color_end: [0.0; 4],
+            slice_margins: [0.0; 4], corner_shadow: [0.0; 4], border_color: [0.0; 4], flags: [0.0; 4],
+        }; 32],
+    }
+    gpu_ui_rich_begin(mut ui, 640, 360)
+    gpu_ui_rich_push(mut ui, gpu_ui_rect_quad(
+        10.0, 10.0, 120.0, 40.0,
+        [0.1, 0.1, 0.15, 0.9], [0.2, 0.08, 0.12, 0.9], [0.9, 0.12, 0.23, 1.0],
+        [8.0, 8.0, 8.0, 8.0], [6.0, 10.0, 2.0, 0.5], 1.5, UI_KIND_GRADIENT,
+    ))
+    assert(ui.count == 1 && ui.quads[0].flags[1] == UI_KIND_GRADIENT)
+
+    let atlas = GpuTextureAtlasR2 {
+        width: 0, height: 0, version: 0, flags: 0,
+        normal_rgba: [0; 262144], ao_rgba: [0; 262144], emissive_rgba: [0; 262144],
+    }
+    gpu_generate_atlas_r2(mut atlas)
+    assert(atlas.width == 256 && atlas.height == 256 && atlas.flags == 7)
+    // Verify brick mortar AO is darker than brick interior and emissive LEDs exist.
+    let brick_interior: u64 = (8 * 256 + 12) * 4
+    let brick_mortar: u64 = (0 * 256 + 12) * 4
+    assert(atlas.ao_rgba[brick_mortar] < atlas.ao_rgba[brick_interior])
+    let nrm_z: u64 = (8 * 256 + 12) * 4 + 2
+    assert(atlas.normal_rgba[nrm_z] > 180)
+    let em_sum: u32 = 0
+    let k: u64 = 0
+    while k < 262144 {
+        em_sum += atlas.emissive_rgba[k].to_u32() + atlas.emissive_rgba[k + 1].to_u32()
+        k += 16
+    }
+    assert(em_sum > 1000)
+
+    let sdf = GpuFontAtlasSdf { width: 0, height: 0, cell_w: 0, cell_h: 0, pixels: [0; 65536] }
+    gpu_generate_font_atlas_sdf(mut sdf)
+    assert(sdf.width == 256 && sdf.height == 64 && sdf.cell_w == 16)
+    let bright: u32 = 0
+    let mid: u32 = 0
+    let si: u64 = 0
+    while si < 65536 {
+        let v = sdf.pixels[si]
+        if v > 190 { bright += 1 }
+        if v > 40 && v < 190 { mid += 1 }
+        si += 4
+    }
+    assert(bright > 500 && mid > 500)
+}

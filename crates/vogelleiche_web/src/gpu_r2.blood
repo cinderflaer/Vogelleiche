@@ -1,0 +1,461 @@
+namespace vogelleiche_web
+
+/// Exact byte size of `GpuCsmUniforms` matching std140 `[Contract-R2]`.
+pub const GPU_CSM_UNIFORMS_SIZE: u32 = 224
+
+/// Exact byte size of `GpuSsaoUniforms` matching std140 `[Contract-R2]`.
+pub const GPU_SSAO_UNIFORMS_SIZE: u32 = 48
+
+/// Exact byte size of `GpuMotionBlurUniforms` matching std140 `[Contract-R2]`.
+pub const GPU_MOTION_BLUR_UNIFORMS_SIZE: u32 = 80
+
+/// Exact byte size of `GpuUiRichQuad` matching `[Contract-R2]`.
+pub const GPU_UI_RICH_QUAD_SIZE: u32 = 128
+
+/// Maximum rich SDF UI quads streamed per frame (`32 * 128B = 4,096B`).
+pub const MAX_GPU_UI_RICH_QUADS: u64 = 32
+
+/// Rich UI quad kinds matching `[Contract-R2]`.
+pub const UI_KIND_SOLID: f32 = 0.0
+pub const UI_KIND_TEXTURED: f32 = 1.0
+pub const UI_KIND_GLYPH: f32 = 2.0
+pub const UI_KIND_SHADOW: f32 = 3.0
+pub const UI_KIND_NINE_SLICE: f32 = 4.0
+pub const UI_KIND_GRADIENT: f32 = 5.0
+
+/// AA modes encoded in `GpuPostProcessUniforms.flags[1]`.
+pub const AA_MODE_OFF: u32 = 0
+pub const AA_MODE_FXAA: u32 = 1
+pub const AA_MODE_SMAA: u32 = 2
+
+/// SDF font atlas dimensions: 64 printable ASCII glyphs (`32..95`) in a `16x4` grid of `16x16` cells (`256x64`).
+pub const GPU_SDF_FONT_W: u32 = 256
+pub const GPU_SDF_FONT_H: u32 = 64
+pub const GPU_SDF_FONT_CELL: u32 = 16
+
+/// 3-cascade directional CSM shadow uniform block (224B std140 LE `@repr(C)`):
+/// `light_view_proj@0` (192B), `cascade_splits@192` (16B), `csm_params@208` (`bias, inv_w, inv_h, pcf_strength`).
+@repr(C)
+pub struct GpuCsmUniforms {
+    pub light_view_proj: [[f32; 16]; 3]
+    pub cascade_splits: [f32; 4]
+    pub csm_params: [f32; 4]
+}
+
+/// Screen-space ambient occlusion uniform block (48B std140 LE `@repr(C)`):
+/// `screen_params@0` (`inv_w, inv_h, radius, bias`),
+/// `sample_params@16` (`intensity, power, z_near, z_far`),
+/// `flags@32` (`samples, enable, 0, 0`).
+@repr(C)
+pub struct GpuSsaoUniforms {
+    pub screen_params: [f32; 4]
+    pub sample_params: [f32; 4]
+    pub flags: [u32; 4]
+}
+
+/// Per-pixel camera motion-blur uniform block (80B std140 LE `@repr(C)`):
+/// `prev_view_proj@0` (64B), `params@64` (`velocity_scale, samples, inv_w, inv_h`).
+@repr(C)
+pub struct GpuMotionBlurUniforms {
+    pub prev_view_proj: [f32; 16]
+    pub params: [f32; 4]
+}
+
+/// Rich GPU UI primitive (128B LE `@repr(C)` matching `[Contract-R2]`):
+/// rounded-rect SDF, soft box-shadow, linear gradient, 9-slice frame, and border.
+@repr(C) @derive(Copy)
+pub struct GpuUiRichQuad {
+    pub rect: [f32; 4]
+    pub uv_rect: [f32; 4]
+    pub color_start: [f32; 4]
+    pub color_end: [f32; 4]
+    pub slice_margins: [f32; 4]
+    pub corner_shadow: [f32; 4]
+    pub border_color: [f32; 4]
+    pub flags: [f32; 4]
+}
+
+/// Zero-alloc linear-memory rich UI batch (`16 + 32 * 128 = 4,112B`).
+@repr(C)
+pub struct GpuUiRichBatch {
+    pub count: u32
+    pub max_count: u32
+    pub viewport_w: u32
+    pub viewport_h: u32
+    pub quads: [GpuUiRichQuad; 32]
+}
+
+/// R2 extended PBR texture atlas (256x256 RGBA8 planes for tangent-space normal, AO, emissive).
+/// Header (16B) + `normal_rgba` (262,144B) + `ao_rgba` (262,144B) + `emissive_rgba` (262,144B) = `786,448B`.
+@repr(C)
+pub struct GpuTextureAtlasR2 {
+    pub width: u32
+    pub height: u32
+    pub version: u32
+    pub flags: u32
+    pub normal_rgba: [u8; 262144]
+    pub ao_rgba: [u8; 262144]
+    pub emissive_rgba: [u8; 262144]
+}
+
+/// Smooth Euclidean SDF font atlas (`256x64` RGBA8, 64 ASCII glyphs `32..95` in `16x4` cells of `16x16`).
+/// Header (16B) + `pixels` (`256 * 64 * 4 = 65,536B`) = `65,552B`.
+@repr(C)
+pub struct GpuFontAtlasSdf {
+    pub width: u32
+    pub height: u32
+    pub cell_w: u32
+    pub cell_h: u32
+    pub pixels: [u8; 65536]
+}
+
+/// Write a single directional orthographic cascade matrix into `csm.light_view_proj[idx]`.
+pub fn gpu_set_csm_cascade(
+    mut csm: GpuCsmUniforms,
+    cascade_idx: u64,
+    half_extent: f32,
+    z_near: f32,
+    z_far: f32,
+    ex: f32, ey: f32, ez: f32,
+    tx: f32, ty: f32, tz: f32,
+) {
+    if cascade_idx >= 3 {
+        return
+    }
+    let proj = mat4_ortho_zo(-half_extent, half_extent, -half_extent, half_extent, z_near, z_far)
+    let view = mat4_look_at(ex, ey, ez, tx, ty, tz, 0.0, 1.0, 0.0)
+    mat4_mul_into(proj, view, mut csm.light_view_proj[cascade_idx])
+}
+
+/// Finalize 3-cascade CSM split distances and shadow atlas sampling parameters.
+pub fn gpu_set_csm_params(
+    mut csm: GpuCsmUniforms,
+    split0: f32, split1: f32, split2: f32, blend_band: f32,
+    bias: f32,
+    tile_size: f32,
+    pcf_strength: f32,
+) {
+    csm.cascade_splits[0] = split0
+    csm.cascade_splits[1] = split1
+    csm.cascade_splits[2] = split2
+    csm.cascade_splits[3] = clamp_f32(blend_band, 0.0, 8.0)
+    let inv_w = 1.0 / max_f32(1.0, tile_size * 3.0)
+    let inv_h = 1.0 / max_f32(1.0, tile_size)
+    csm.csm_params[0] = bias
+    csm.csm_params[1] = inv_w
+    csm.csm_params[2] = inv_h
+    csm.csm_params[3] = clamp_f32(pcf_strength, 0.0, 1.0)
+}
+
+/// Populate `GpuSsaoUniforms` for depth-based screen-space ambient occlusion.
+pub fn gpu_set_ssao_uniforms(
+    mut ssao: GpuSsaoUniforms,
+    width: u32,
+    height: u32,
+    radius: f32,
+    bias: f32,
+    intensity: f32,
+    power: f32,
+    z_near: f32,
+    z_far: f32,
+    samples: u32,
+    enabled: u32,
+) {
+    let wf = max_f32(1.0, width.to_f32())
+    let hf = max_f32(1.0, height.to_f32())
+    ssao.screen_params[0] = 1.0 / wf
+    ssao.screen_params[1] = 1.0 / hf
+    ssao.screen_params[2] = clamp_f32(radius, 0.05, 4.0)
+    ssao.screen_params[3] = clamp_f32(bias, 0.0, 0.25)
+    ssao.sample_params[0] = clamp_f32(intensity, 0.0, 3.0)
+    ssao.sample_params[1] = clamp_f32(power, 0.5, 4.0)
+    ssao.sample_params[2] = max_f32(0.01, z_near)
+    ssao.sample_params[3] = max_f32(z_near + 0.5, z_far)
+    ssao.flags[0] = if samples < 4 { 4 } else if samples > 16 { 16 } else { samples }
+    ssao.flags[1] = if enabled != 0 { 1 } else { 0 }
+    ssao.flags[2] = 0
+    ssao.flags[3] = 0
+}
+
+/// Column-major 4x4 matrix wrapper for clean C/WASM32 ABI passing (64B `@repr(C)`).
+@repr(C) @derive(Copy)
+pub struct GpuMat4 {
+    pub m: [f32; 16]
+}
+
+/// Populate `GpuMotionBlurUniforms` from the previous frame's view-projection matrix.
+pub fn gpu_set_motion_blur_uniforms(
+    mut mb: GpuMotionBlurUniforms,
+    prev_vp: [f32; 16],
+    width: u32,
+    height: u32,
+    velocity_scale: f32,
+    samples: f32,
+    enabled: u32,
+) {
+    let i: u64 = 0
+    while i < 16 {
+        mb.prev_view_proj[i] = prev_vp[i]
+        i += 1
+    }
+    mb.params[0] = if enabled != 0 { clamp_f32(velocity_scale, 0.0, 2.5) } else { 0.0 }
+    mb.params[1] = clamp_f32(samples, 2.0, 12.0)
+    mb.params[2] = 1.0 / max_f32(1.0, width.to_f32())
+    mb.params[3] = 1.0 / max_f32(1.0, height.to_f32())
+}
+
+/// Reset rich UI quad batch counters in-place.
+pub fn gpu_ui_rich_begin(mut batch: GpuUiRichBatch, viewport_w: u32, viewport_h: u32) {
+    batch.count = 0
+    batch.max_count = MAX_GPU_UI_RICH_QUADS.to_u32()
+    batch.viewport_w = if viewport_w == 0 { 640 } else { viewport_w }
+    batch.viewport_h = if viewport_h == 0 { 360 } else { viewport_h }
+}
+
+/// Append a prebuilt rich SDF UI primitive into the batch.
+pub fn gpu_ui_rich_push(mut batch: GpuUiRichBatch, q: GpuUiRichQuad) {
+    let idx = batch.count.to_u64()
+    if idx >= MAX_GPU_UI_RICH_QUADS {
+        return
+    }
+    batch.quads[idx] = q
+    batch.count += 1
+}
+
+/// Build a rounded-rectangle / gradient / border / shadow rich UI quad.
+pub fn gpu_ui_rect_quad(
+    x: f32, y: f32, w: f32, h: f32,
+    color_start: [f32; 4],
+    color_end: [f32; 4],
+    border_color: [f32; 4],
+    slice_margins: [f32; 4],
+    corner_shadow: [f32; 4],
+    border_w: f32,
+    kind: f32,
+) -> GpuUiRichQuad {
+    GpuUiRichQuad {
+        rect: [x, y, w, h],
+        uv_rect: [0.0, 0.0, 1.0, 1.0],
+        color_start: color_start,
+        color_end: color_end,
+        slice_margins: slice_margins,
+        corner_shadow: corner_shadow,
+        border_color: border_color,
+        flags: [border_w, kind, 0.0, 0.0],
+    }
+}
+
+/// Evaluate procedural surface height `[0..1]` for quadrant-local coordinates `[0..127]`.
+priv fn atlas_quadrant_height(qx: i32, qy: i32, x: i32, y: i32) -> f32 {
+    let lx = x & 127
+    let ly = y & 127
+    let grain = ((((lx * 37) ^ (ly * 53)) + lx + ly * 3) & 15).to_f32() / 16.0
+    if qx == 0 && qy == 0 {
+        // Obsidian fortress brick mortar, bevels, and rivets.
+        let row = ly >> 4
+        let by = ly & 15
+        let bx = if (row & 1) == 0 { lx & 31 } else { (lx + 16) & 31 }
+        if by == 0 || by == 15 || bx == 0 {
+            return 0.08
+        }
+        if (ly == 54 || ly == 72) && ((lx & 15) >= 7 && (lx & 15) <= 9) {
+            return 0.96
+        }
+        if by == 1 || by == 14 || bx == 1 || bx == 31 {
+            return 0.56
+        }
+        return 0.72 + grain * 0.14
+    }
+    if qx == 1 && qy == 0 {
+        // Riveted copper/steel armor plate + recessed louvers + hazard strip.
+        let px = lx & 31
+        let py = ly & 31
+        if ly >= 108 && ly <= 122 {
+            if ly == 108 || ly == 122 {
+                return 0.20
+            }
+            return 0.68 + grain * 0.08
+        }
+        if px == 0 || py == 0 {
+            return 0.12
+        }
+        if (px == 4 || px == 27) && (py == 4 || py == 27) {
+            return 0.98
+        }
+        if ly >= 18 && ly <= 46 && px >= 7 && px <= 24 {
+            if (ly & 3) == 0 { return 0.18 }
+            return 0.76
+        }
+        return 0.70 + grain * 0.08
+    }
+    if qx == 0 && qy == 1 {
+        // Checkered metallic slate studio floor tiles with crisp grout grooves.
+        let fx = lx & 31
+        let fy = ly & 31
+        if fx == 0 || fy == 0 || fx == 31 || fy == 31 {
+            return 0.10
+        }
+        if fx == 1 || fy == 1 || fx == 30 || fy == 30 {
+            return 0.58
+        }
+        return 0.78 + grain * 0.08
+    }
+    // Neutral brushed metallic grain micro-streaks.
+    let streak = (((ly * 19) ^ (lx * 3)) & 15).to_f32() / 16.0
+    0.72 + streak * 0.12
+}
+
+/// Generate R2 extended PBR maps (tangent-space normal, AO, emissive) matching `gpu_generate_atlas`.
+pub fn gpu_generate_atlas_r2(mut atlas: GpuTextureAtlasR2) {
+    atlas.width = GPU_ATLAS_SIZE
+    atlas.height = GPU_ATLAS_SIZE
+    atlas.version = 2
+    atlas.flags = 7
+
+    let y: i32 = 0
+    while y < 256 {
+        let qy = y >> 7
+        let x: i32 = 0
+        while x < 256 {
+            let qx = x >> 7
+            let lx = x & 127
+            let ly = y & 127
+            let x_l = (qx << 7) | ((lx - 1) & 127)
+            let x_r = (qx << 7) | ((lx + 1) & 127)
+            let y_u = (qy << 7) | ((ly - 1) & 127)
+            let y_d = (qy << 7) | ((ly + 1) & 127)
+
+            let hc = atlas_quadrant_height(qx, qy, x, y)
+            let hl = atlas_quadrant_height(qx, qy, x_l, y)
+            let hr = atlas_quadrant_height(qx, qy, x_r, y)
+            let hu = atlas_quadrant_height(qx, qy, x, y_u)
+            let hd = atlas_quadrant_height(qx, qy, x, y_d)
+
+            let bump: f32 = if qx == 1 && qy == 1 { 1.4 } else { 3.2 }
+            let nx = (hl - hr) * bump
+            let ny = (hu - hd) * bump
+            let nz: f32 = 1.0
+            let inv_l = 1.0 / max_f32(0.0001, sqrt_f32(nx * nx + ny * ny + nz * nz))
+            let idx = (y * 256 + x).to_u64() * 4
+
+            atlas.normal_rgba[idx] = clamp_u8(((nx * inv_l * 0.5 + 0.5) * 255.0).to_i32())
+            atlas.normal_rgba[idx + 1] = clamp_u8(((ny * inv_l * 0.5 + 0.5) * 255.0).to_i32())
+            atlas.normal_rgba[idx + 2] = clamp_u8(((nz * inv_l * 0.5 + 0.5) * 255.0).to_i32())
+            atlas.normal_rgba[idx + 3] = 255
+
+            // Local crevice ambient occlusion from neighbor height excess.
+            let avg_n = (hl + hr + hu + hd) * 0.25
+            let cavity = max_f32(0.0, avg_n - hc)
+            let ao_f = clamp_f32(1.0 - cavity * 1.45 - (0.30 - min_f32(0.30, hc)) * 1.25, 0.28, 1.0)
+            let ao_u = clamp_u8((ao_f * 255.0).to_i32())
+            atlas.ao_rgba[idx] = ao_u
+            atlas.ao_rgba[idx + 1] = ao_u
+            atlas.ao_rgba[idx + 2] = ao_u
+            atlas.ao_rgba[idx + 3] = 255
+
+            // Subtle emissive micro-accents (crimson conduits on bricks, cyan/amber LEDs on armor).
+            let er: i32 = 0
+            let eg: i32 = 0
+            let eb: i32 = 0
+            if qx == 0 && qy == 0 {
+                if ly == 63 && (lx & 31) >= 4 && (lx & 31) <= 27 {
+                    er = 128; eg = 18; eb = 36
+                }
+            } else if qx == 1 && qy == 0 {
+                let px = lx & 31
+                let py = ly & 31
+                if (px == 15 || px == 16) && py >= 12 && py <= 14 {
+                    er = 28; eg = 190; eb = 225
+                } else if ly >= 112 && ly <= 118 && (((lx + ly) >> 3) & 1) == 0 {
+                    er = 76; eg = 52; eb = 10
+                }
+            } else if qx == 0 && qy == 1 {
+                let fx = lx & 31
+                let fy = ly & 31
+                if (fx == 15 || fx == 16) && (fy == 15 || fy == 16) {
+                    er = 14; eg = 54; eb = 72
+                }
+            }
+            atlas.emissive_rgba[idx] = clamp_u8(er)
+            atlas.emissive_rgba[idx + 1] = clamp_u8(eg)
+            atlas.emissive_rgba[idx + 2] = clamp_u8(eb)
+            atlas.emissive_rgba[idx + 3] = 255
+
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Evaluate whether sub-pixel `(gx, gy)` inside `[0..5) x [0..7)` is lit in `bits`.
+priv fn glyph_bit_lit(bits: u64, gx: i32, gy: i32) -> bool {
+    if gx < 0 || gx >= 5 || gy < 0 || gy >= 7 {
+        return false
+    }
+    let row_bits = (bits >> (gy * 5).to_u64()) & 31
+    let mask: u64 = 1 << (4 - gx).to_u64()
+    (row_bits & mask) != 0
+}
+
+/// Rasterize a smooth Euclidean SDF font atlas (`256x64` RGBA8, 64 ASCII glyphs `32..95` in `16x4` cells of `16x16`).
+pub fn gpu_generate_font_atlas_sdf(mut atlas: GpuFontAtlasSdf) {
+    atlas.width = GPU_SDF_FONT_W
+    atlas.height = GPU_SDF_FONT_H
+    atlas.cell_w = GPU_SDF_FONT_CELL
+    atlas.cell_h = GPU_SDF_FONT_CELL
+
+    let gi: u32 = 0
+    while gi < 64 {
+        let cell_x = (gi & 15) * GPU_SDF_FONT_CELL
+        let cell_y = (gi >> 4) * GPU_SDF_FONT_CELL
+        let bits = glyph_5x7((32 + gi).to_u8())
+
+        let py: i32 = 0
+        while py < 16 {
+            // Map 16x16 cell onto 5x7 glyph with 2px SDF padding on every side.
+            let gy_f = (py.to_f32() - 1.5) * (7.0 / 13.0)
+            let gy_i = floor_f32(gy_f).to_i32()
+            let px: i32 = 0
+            while px < 16 {
+                let gx_f = (px.to_f32() - 3.0) * (5.0 / 10.0)
+                let gx_i = floor_f32(gx_f).to_i32()
+
+                let val: u8 = 0
+                if bits != 0 {
+                    let inside = glyph_bit_lit(bits, gx_i, gy_i)
+                    let min_d2: f32 = 25.0
+                    let sy: i32 = 0
+                    while sy < 7 {
+                        let sx: i32 = 0
+                        while sx < 5 {
+                            let s_lit = glyph_bit_lit(bits, sx, sy)
+                            if s_lit != inside {
+                                let dx = (sx.to_f32() + 0.5) - gx_f
+                                let dy = (sy.to_f32() + 0.5) - gy_f
+                                let d2 = dx * dx + dy * dy
+                                if d2 < min_d2 {
+                                    min_d2 = d2
+                                }
+                            }
+                            sx += 1
+                        }
+                        sy += 1
+                    }
+                    let dist = sqrt_f32(min_d2)
+                    let signed = if inside { dist } else { -dist }
+                    let norm = clamp_f32(0.5 + signed * 0.24, 0.0, 1.0)
+                    val = clamp_u8((norm * 255.0).to_i32())
+                }
+
+                let idx = ((cell_y + py.to_u32()) * GPU_SDF_FONT_W + (cell_x + px.to_u32())).to_u64() * 4
+                atlas.pixels[idx] = val
+                atlas.pixels[idx + 1] = val
+                atlas.pixels[idx + 2] = val
+                atlas.pixels[idx + 3] = val
+                px += 1
+            }
+            py += 1
+        }
+        gi += 1
+    }
+}
