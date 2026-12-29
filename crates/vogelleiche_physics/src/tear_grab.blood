@@ -1,0 +1,238 @@
+namespace vogelleiche_physics
+
+/// Spring-damper grab constraint attaching a grabber anchor to a rigid body / ragdoll limb point.
+@derive(Copy, Eq)
+pub struct GrabConstraint {
+    pub body_id: BodyId
+    pub local_anchor: vogelleiche_math.Vec3
+    pub target_world: vogelleiche_math.Vec3
+    pub stiffness: f32
+    pub damping: f32
+    pub max_grip_force: f32
+    pub active: bool
+    pub slipping: bool
+    pub last_force_mag: f32
+}
+
+/// Creates an active `GrabConstraint` with safe defaults.
+pub fn GrabConstraint.new(
+    body_id: BodyId,
+    local_anchor: vogelleiche_math.Vec3,
+    target_world: vogelleiche_math.Vec3,
+    stiffness: f32,
+    damping: f32,
+    max_grip_force: f32,
+) -> GrabConstraint {
+    GrabConstraint {
+        body_id
+        local_anchor
+        target_world
+        stiffness: std.f32.max(stiffness, 0.0)
+        damping: std.f32.max(damping, 0.0)
+        max_grip_force: std.f32.max(max_grip_force, 0.0)
+        active: true
+        slipping: false
+        last_force_mag: 0.0
+    }
+}
+
+/// Breakable ragdoll/skeleton joint with structural integrity and force/impulse tear thresholds.
+@derive(Eq)
+pub struct TearableJoint {
+    pub joint_id: JointId
+    pub parent_body: BodyId
+    pub child_body: BodyId
+    pub parent_bone: u64
+    pub child_bone: u64
+    pub local_anchor_parent: vogelleiche_math.Vec3
+    pub local_anchor_child: vogelleiche_math.Vec3
+    pub tear_force_threshold: f32
+    pub tear_impulse_threshold: f32
+    pub structural_integrity: f32
+    pub strain: f32
+    pub torn: bool
+}
+
+/// Creates an intact `TearableJoint` with `structural_integrity = 1.0`.
+pub fn TearableJoint.new(
+    joint_id: JointId,
+    parent_body: BodyId,
+    child_body: BodyId,
+    parent_bone: u64,
+    child_bone: u64,
+    local_anchor_parent: vogelleiche_math.Vec3,
+    local_anchor_child: vogelleiche_math.Vec3,
+    tear_force_threshold: f32,
+    tear_impulse_threshold: f32,
+) -> TearableJoint {
+    TearableJoint {
+        joint_id
+        parent_body
+        child_body
+        parent_bone
+        child_bone
+        local_anchor_parent
+        local_anchor_child
+        tear_force_threshold: std.f32.max(tear_force_threshold, 1.0)
+        tear_impulse_threshold: std.f32.max(tear_impulse_threshold, 0.5)
+        structural_integrity: 1.0
+        strain: 0.0
+        torn: false
+    }
+}
+
+/// Deterministic event emitted when a `TearableJoint` snaps.
+@derive(Copy, Eq)
+pub struct TearEvent {
+    pub joint_id: JointId
+    pub parent_bone: u64
+    pub child_bone: u64
+    pub world_pos: vogelleiche_math.Vec3
+    pub tear_dir: vogelleiche_math.Vec3
+    pub impulse_mag: f32
+}
+
+priv fn disable_world_joint(mut world: PhysicsWorld3d, jid: JointId) {
+    for i in 0..world.joints.len() {
+        if world.joints[i].id == jid {
+            world.joints[i].enabled = false
+            return
+        }
+    }
+}
+
+/// Evaluates active grab handles, accumulates tension/strain on `TearableJoint`s, snaps any
+/// joint exceeding force/impulse thresholds, splits the sub-chain cleanly, and emits `TearEvent`s.
+pub fn step_grab_and_tear(
+    mut world: PhysicsWorld3d,
+    mut grabs: Vec<GrabConstraint>,
+    mut tear_joints: Vec<TearableJoint>,
+    dt: f32,
+) -> Vec<TearEvent> {
+    let events: Vec<TearEvent> = []
+    if dt <= 0.0 || !std.f32.is_finite(dt) {
+        return events
+    }
+
+    // Track peak external force magnitude per body from grabs during this step.
+    let force_map: Map<u64, f32> = Map.new()
+
+    // 1. Apply spring-damper grab forces (clamped to max_grip_force with slip detection).
+    for gi in 0..grabs.len() {
+        let g = grabs[gi]
+        if !g.active {
+            continue
+        }
+        let .Some(bi) = find_body_idx_3d(world.bodies.view_of(), g.body_id) else {
+            continue
+        }
+        let b = world.bodies[bi]
+        if b.body_type != .Dynamic {
+            continue
+        }
+        let anchor_w = b.position.add(b.rotation.mul_vec3(g.local_anchor))
+        let err = g.target_world.sub(anchor_w)
+        let vel = b.point_velocity(anchor_w)
+        let raw_f = err.mul_scalar(g.stiffness).sub(vel.mul_scalar(g.damping))
+        let f_mag = raw_f.length()
+        let final_f = if f_mag > g.max_grip_force && g.max_grip_force > 0.0 {
+            g.slipping = true
+            raw_f.mul_scalar(g.max_grip_force / f_mag)
+        } else {
+            g.slipping = false
+            raw_f
+        }
+        let applied_mag = final_f.length()
+        g.last_force_mag = applied_mag
+        grabs[gi] = g
+
+        b.wake_up()
+        b.apply_impulse_at_point(final_f.mul_scalar(dt), anchor_w)
+        world.bodies[bi] = b
+
+        let prev = force_map.lookup(g.body_id.raw) ?? 0.0
+        if applied_mag > prev {
+            force_map.insert(g.body_id.raw, applied_mag)
+        }
+    }
+
+    // 2. Evaluate tension & separation across intact tearable joints.
+    for ji in 0..tear_joints.len() {
+        let tj = tear_joints[ji].clone()
+        if tj.torn {
+            continue
+        }
+        let .Some(pi) = find_body_idx_3d(world.bodies.view_of(), tj.parent_body) else {
+            continue
+        }
+        let .Some(ci) = find_body_idx_3d(world.bodies.view_of(), tj.child_body) else {
+            continue
+        }
+        let pb = world.bodies[pi]
+        let cb = world.bodies[ci]
+
+        let ap_w = pb.position.add(pb.rotation.mul_vec3(tj.local_anchor_parent))
+        let ac_w = cb.position.add(cb.rotation.mul_vec3(tj.local_anchor_child))
+        let sep = ac_w.sub(ap_w)
+        let sep_len = sep.length()
+        let rel_v = cb.linear_velocity.sub(pb.linear_velocity)
+        let rel_v_mag = rel_v.length()
+
+        // Effective tension force combines direct grab pull, anchor stretch, and relative momentum.
+        let grab_pull = std.f32.max(
+            force_map.lookup(tj.parent_body.raw) ?? 0.0,
+            force_map.lookup(tj.child_body.raw) ?? 0.0,
+        )
+        let stretch_force = sep_len * 2200.0
+        let eff_mass = if pb.inv_mass + cb.inv_mass > 1e-8 {
+            1.0 / (pb.inv_mass + cb.inv_mass)
+        } else {
+            1.0
+        }
+        let rel_impulse = rel_v_mag * eff_mass
+        let eff_force = std.f32.max(grab_pull, stretch_force)
+        let eff_impulse = std.f32.max(eff_force * dt, rel_impulse)
+
+        tj.strain = eff_force / tj.tear_force_threshold
+        if tj.strain > 0.6 {
+            let dmg = (tj.strain - 0.6) * dt * 2.5
+            tj.structural_integrity = std.f32.max(0.0, tj.structural_integrity - dmg)
+        }
+
+        let should_tear = eff_force >= tj.tear_force_threshold
+            || eff_impulse >= tj.tear_impulse_threshold
+            || tj.structural_integrity <= 0.0
+
+        if should_tear {
+            tj.torn = true
+            tj.structural_integrity = 0.0
+            disable_world_joint(mut world, tj.joint_id)
+
+            let tear_dir = if sep_len > 1e-5 {
+                sep.mul_scalar(1.0 / sep_len)
+            } else if rel_v_mag > 1e-5 {
+                rel_v.mul_scalar(1.0 / rel_v_mag)
+            } else {
+                vogelleiche_math.Vec3.y_axis()
+            }
+            let recoil = std.f32.clamp(eff_impulse * 0.25, 0.5, 18.0)
+            let mid = ap_w.add(ac_w).mul_scalar(0.5)
+            pb.apply_impulse_at_point(tear_dir.mul_scalar(-recoil * 0.5), ap_w)
+            cb.apply_impulse_at_point(tear_dir.mul_scalar(recoil * 0.5), ac_w)
+            world.bodies[pi] = pb
+            world.bodies[ci] = cb
+
+            events.push(TearEvent {
+                joint_id: tj.joint_id
+                parent_bone: tj.parent_bone
+                child_bone: tj.child_bone
+                world_pos: mid
+                tear_dir
+                impulse_mag: eff_impulse
+            })
+        }
+        tear_joints[ji] = move tj
+    }
+
+    events
+}

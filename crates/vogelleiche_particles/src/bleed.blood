@@ -1,0 +1,211 @@
+namespace vogelleiche_particles
+
+/// Impact record emitted when a ballistic blood droplet strikes a floor or wall surface.
+@derive(Copy, Eq)
+pub struct SplatterHit {
+    pub pos: vogelleiche_math.Vec3
+    pub normal: vogelleiche_math.Vec3
+    pub velocity: vogelleiche_math.Vec3
+    pub radius: f32
+}
+
+/// Simple analytic impact plane (floor or wall) for droplet hit detection.
+@derive(Copy, Eq)
+pub struct BleedPlane {
+    pub point: vogelleiche_math.Vec3
+    pub normal: vogelleiche_math.Vec3
+}
+
+/// Individual ballistic blood droplet / arterial jet element.
+@derive(Copy, Eq)
+pub struct BleedDroplet {
+    pub pos: vogelleiche_math.Vec3
+    pub vel: vogelleiche_math.Vec3
+    pub radius: f32
+    pub age: f32
+    pub lifetime: f32
+    pub active: bool
+    pub is_jet: bool
+}
+
+/// Arterial pulse jet and droplet spray emitter spawned from a tear socket.
+pub struct BleedEmitter {
+    pub origin: vogelleiche_math.Vec3
+    pub dir: vogelleiche_math.Vec3
+    pub impulse_mag: f32
+    pub pulse_rate_hz: f32
+    pub pulse_phase: f32
+    pub duration: f32
+    pub elapsed: f32
+    pub spawn_accum: f32
+    pub active: bool
+    pub gravity: vogelleiche_math.Vec3
+    pub drag: f32
+    pub prng: ParticleRng
+    pub droplets: Vec<BleedDroplet>
+}
+
+priv fn ortho_pair(n: vogelleiche_math.Vec3) -> (vogelleiche_math.Vec3, vogelleiche_math.Vec3) {
+    let ref_v = if std.f32.abs(n.y) < 0.9 {
+        vogelleiche_math.Vec3.y_axis()
+    } else {
+        vogelleiche_math.Vec3.x_axis()
+    }
+    let u = ref_v.cross(n).normalize()
+    let v = n.cross(u).normalize()
+    (u, v)
+}
+
+/// Spawns a `BleedEmitter` from tear event parameters (`origin`, `tear_dir`, `impulse_mag`).
+pub fn BleedEmitter.from_tear(
+    origin: vogelleiche_math.Vec3,
+    tear_dir: vogelleiche_math.Vec3,
+    impulse_mag: f32,
+    seed: u64,
+) -> BleedEmitter {
+    let dir = if tear_dir.length_squared() > 1e-8 {
+        tear_dir.normalize()
+    } else {
+        vogelleiche_math.Vec3.y_axis()
+    }
+    let imp = std.f32.clamp(impulse_mag, 1.0, 40.0)
+    let em = BleedEmitter {
+        origin
+        dir
+        impulse_mag: imp
+        pulse_rate_hz: 1.6
+        pulse_phase: 0.0
+        duration: 4.5
+        elapsed: 0.0
+        spawn_accum: 0.0
+        active: true
+        gravity: vogelleiche_math.Vec3.new(0.0, -9.81, 0.0)
+        drag: 0.35
+        prng: ParticleRng.new(seed)
+        droplets: []
+    }
+    // Emit immediate high-energy burst matching the tear impulse.
+    em.emit_burst(18, true)
+    em
+}
+
+/// Emits a spray burst of blood droplets along `dir` with deterministic angular spread.
+pub fn BleedEmitter.emit_burst(mut em: BleedEmitter, count: u64, is_jet: bool) {
+    let (u, v) = ortho_pair(em.dir)
+    let speed_base = if is_jet {
+        2.8 + em.impulse_mag * 0.16
+    } else {
+        1.4 + em.impulse_mag * 0.08
+    }
+    let spread = if is_jet { 0.28 } else { 0.52 }
+
+    for _i in 0..count {
+        let rx = (em.prng.next_f32() * 2.0 - 1.0) * spread
+        let ry = (em.prng.next_f32() * 2.0 - 1.0) * spread
+        let sp_mul = 0.65 + em.prng.next_f32() * 0.75
+        let launch_dir = em.dir.add(u.mul_scalar(rx)).add(v.mul_scalar(ry)).normalize()
+        let rad = 0.025 + em.prng.next_f32() * (if is_jet { 0.045 } else { 0.035 })
+        em.droplets.push(BleedDroplet {
+            pos: em.origin
+            vel: launch_dir.mul_scalar(speed_base * sp_mul)
+            radius: rad
+            age: 0.0
+            lifetime: 2.2 + em.prng.next_f32() * 1.6
+            active: true
+            is_jet
+        })
+    }
+}
+
+/// Steps arterial pulse spawning, ballistic gravity + drag, and surface collision checks.
+/// Returns all `SplatterHit` surface impacts detected during this step.
+pub fn BleedEmitter.step(
+    mut em: BleedEmitter,
+    dt: f32,
+    surfaces: [BleedPlane],
+) -> Vec<SplatterHit> {
+    let hits: Vec<SplatterHit> = []
+    if dt <= 0.0 || !std.f32.is_finite(dt) {
+        return hits
+    }
+
+    if em.active && em.elapsed < em.duration {
+        em.elapsed += dt
+        em.pulse_phase += dt * em.pulse_rate_hz * std.f32.TAU
+        let pulse = std.f32.pow(std.f32.max(std.f32.sin(em.pulse_phase), 0.0), 3.0)
+        let rate = 8.0 + pulse * 38.0
+        em.spawn_accum += rate * dt
+        let to_spawn = std.f32.floor(em.spawn_accum).to_u64()
+        if to_spawn > 0 {
+            em.spawn_accum -= to_spawn.to_f32()
+            em.emit_burst(to_spawn, pulse > 0.35)
+        }
+        if em.elapsed >= em.duration {
+            em.active = false
+        }
+    }
+
+    let damp = 1.0 / (1.0 + em.drag * dt)
+    let write_idx: u64 = 0
+    for i in 0..em.droplets.len() {
+        let d = em.droplets[i]
+        if !d.active {
+            continue
+        }
+        d.age += dt
+        if d.age >= d.lifetime {
+            continue
+        }
+        let prev_pos = d.pos
+        d.vel = d.vel.add(em.gravity.mul_scalar(dt)).mul_scalar(damp)
+        let next_pos = prev_pos.add(d.vel.mul_scalar(dt))
+
+        let hit_surface = false
+        let best_t: f32 = 2.0
+        let best_hit = SplatterHit {
+            pos: next_pos
+            normal: vogelleiche_math.Vec3.y_axis()
+            velocity: d.vel
+            radius: d.radius
+        }
+
+        for si in 0..surfaces.len() {
+            let s = surfaces[si]
+            let n = s.normal.normalize()
+            let d0 = prev_pos.sub(s.point).dot(n)
+            let d1 = next_pos.sub(s.point).dot(n)
+            if d0 >= -1e-4 && d1 <= 0.0 && (d0 - d1) > 1e-6 {
+                let t = std.f32.clamp(d0 / (d0 - d1), 0.0, 1.0)
+                if t < best_t {
+                    best_t = t
+                    hit_surface = true
+                    let impact_pos = prev_pos.add(next_pos.sub(prev_pos).mul_scalar(t))
+                    let speed_scale = std.f32.clamp(d.vel.length() * 0.08, 0.7, 2.2)
+                    best_hit = SplatterHit {
+                        pos: impact_pos
+                        normal: n
+                        velocity: d.vel
+                        radius: d.radius * speed_scale * 2.2
+                    }
+                }
+            }
+        }
+
+        if hit_surface {
+            hits.push(best_hit)
+            continue
+        }
+
+        d.pos = next_pos
+        em.droplets[write_idx] = d
+        write_idx += 1
+    }
+    while em.droplets.len() > write_idx {
+        match try em.droplets.pop() {
+            .Ok(_) => {}
+            .Err(_) => break
+        }
+    }
+
+    hits
+}
