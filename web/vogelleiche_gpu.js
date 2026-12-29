@@ -1276,16 +1276,14 @@ fn caldera_cliff_pos(ang: f32, t: f32) -> vec3<f32> {
   let cx = cos(ang);
   let cz = sin(ang);
   let n_wall = mote_fbm2(vec2<f32>(cx * 2.7 + 2.4, cz * 2.7 - 1.2));
-  let n_buttress = mote_fbm2(vec2<f32>(cx * 6.4 - 1.8, cz * 6.4 + 3.5));
-  let n_ridge = 1.0 - abs(mote_fbm2(vec2<f32>(cx * 4.2 + 5.1, cz * 4.2 - 4.0)) * 2.0 - 1.0);
-  let buttress = pow(max(1e-5, n_buttress), 1.8) * 20.0 + n_ridge * 12.0;
-  let peak_h = 24.0 + n_wall * 22.0 + buttress;
+  let n_buttress = mote_fbm2(vec2<f32>(cx * 5.8 - 1.8, cz * 5.8 + 3.5));
+  let n_ridge = 1.0 - abs(mote_fbm2(vec2<f32>(cx * 3.8 + 5.1, cz * 3.8 - 4.0)) * 2.0 - 1.0);
+  let buttress = pow(max(1e-5, n_buttress), 1.8) * 18.0 + n_ridge * 11.0;
+  let peak_h = 24.0 + n_wall * 20.0 + buttress;
   let wy = -1.2 + t * peak_h;
-  let jut = pow(max(1e-5, t), 2.3) * 4.6;
-  let ledge_p = wy * 0.24 + n_wall * 1.6;
-  let ledge = floor(ledge_p) * 0.45 + smoothstep(0.35, 0.85, fract(ledge_p)) * 1.15;
-  let crag = (mote_fbm2(vec2<f32>(cx * 12.0 + wy * 0.08, cz * 12.0 - wy * 0.06)) - 0.5) * 3.8;
-  let rad = 36.0 + n_wall * 22.0 - n_buttress * 6.5 - jut + crag - ledge * 0.85;
+  let jut = pow(max(1e-5, t), 2.3) * 3.8;
+  let crag = (mote_fbm2(vec2<f32>(cx * 9.0 + wy * 0.09, cz * 9.0 - wy * 0.07)) - 0.5) * 4.2;
+  let rad = 37.0 + n_wall * 21.0 - n_buttress * 6.0 - jut + crag;
   return vec3<f32>(cx * rad, wy, cz * rad - 8.0);
 }
 
@@ -1385,12 +1383,12 @@ fn cs_mote_gen_world(@builtin(global_invocation_id) gid: vec3<u32>) {
   } else if (id < 1103872u) {
     // Zone 2: Distant Snow-Capped Alpine Mountain Ring — airtight 1440x448 micro-splat grid!
     pg_idx = 2u;
-    sp_rad = 0.62;
     let lid = id - 458752u;
     let ia = lid % 1440u;
     let ir = lid / 1440u;
     let ang = ((f32(ia) + 0.5 + j0) * (1.0 / 1440.0)) * 6.2831853;
     let rad = 82.0 + ((f32(ir) + 0.5 + j1) * (1.0 / 448.0)) * 184.0;
+    sp_rad = max(0.62, rad * 0.0068);
     let wx = cos(ang) * rad;
     let wz = sin(ang) * rad - 10.0;
     let wy = caldera_peak_height(wx, wz, rad);
@@ -1581,8 +1579,8 @@ fn cs_mote_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
   let pg = pages[sp.page_idx];
   let p_rel = mote_splat_world_rel(u, pg, sp);
   let n_w = mote_unpack_normal(sp.normal_rough);
-  // Subtle backface culling on oriented splats (keep grazing edges for silhouettes).
-  if (dot(n_w, p_rel) > 0.22 * length(p_rel)) {
+  // Strict front-face culling: never let back-facing splats behind ridges bleed into silhouettes!
+  if (dot(n_w, p_rel) >= 0.01 * length(p_rel)) {
     return;
   }
   let zc = dot(p_rel, u.ahead_near.xyz);
@@ -1602,23 +1600,8 @@ fn cs_mote_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
     bitcast<f32>(sp.elder_look),
     pg.spacing_slide_cnt.w == 0xCA1D0000u && sp.elder_look != 0u
   );
-  // Distance-adaptive deterministic LOD thinning (1/2 or 3/4 cull with radius boost for airtight coverage).
-  let cell_px = spacing * focal * inv_z;
-  let sid = id ^ (id >> 9u);
-  var lod_scale: f32 = 1.0;
-  if (cell_px < 0.45) {
-    if ((sid & 3u) != 0u) {
-      return;
-    }
-    lod_scale = 2.0;
-  } else if (cell_px < 0.75) {
-    if ((sid & 1u) != 0u) {
-      return;
-    }
-    lod_scale = 1.42;
-  }
-  let radius_w = spacing * u.sun_radius.w * 1.18 * lod_scale;
-  let rad_px = clamp(radius_w * focal * inv_z, 0.72, 20.0);
+  let radius_w = spacing * u.sun_radius.w * 1.25;
+  let rad_px = clamp(radius_w * focal * inv_z, 0.72, 18.0);
 
   let x0 = i32(clamp(floor(sx - rad_px), 0.0, wf - 1.0));
   let x1 = i32(clamp(ceil(sx + rad_px), 0.0, wf - 1.0));
@@ -1644,20 +1627,19 @@ fn cs_mote_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
         let sx_n = (f32(px) + 0.5 - wf * 0.5 - u.shift_blend_haze.x) * inv_focal;
         let ray = u.ahead_near.xyz + u.right_width.xyz * sx_n + u.up_height.xyz * sy_n;
         let slope = dot(n_w, ray);
-        if (slope < -0.14) {
-          let t_plane = clamp(plane_d * (1.0 / slope), zc - radius_w, zc + radius_w);
-          let off = ray * t_plane - p_rel;
-          if (dot(off, off) > rad_w2) {
-            continue;
-          }
-          z_hit = max(near_z, t_plane);
-        } else {
-          let dx = f32(px) + 0.5 - sx;
-          let dy = f32(py) + 0.5 - sy;
-          if (dx * dx + dy * dy > rad_px * rad_px) {
-            continue;
-          }
+        // Pure flat tangent-plane ray-disc clip — NEVER fall back to a round billboard circle!
+        if (slope > -0.025) {
+          continue;
         }
+        let t_plane = plane_d * (1.0 / slope);
+        if (t_plane <= near_z || abs(t_plane - zc) > radius_w * 1.45) {
+          continue;
+        }
+        let off = ray * t_plane - p_rel;
+        if (dot(off, off) > rad_w2) {
+          continue;
+        }
+        z_hit = t_plane;
       }
       let key = bitcast<u32>(1.0 / z_hit);
       let pidx = u32(row + px);
@@ -1927,8 +1909,8 @@ fn cs_mote_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
     let denom = ndh * ndh * (a2 - 1.0) + 1.0;
     let d_ggx = a2 * (1.0 / max(3.14159265 * denom * denom, 0.0001));
     let fres = 0.04 + 0.96 * pow(max(1e-5, 1.0 - max(0.0, dot(hvec, view_dir))), 5.0);
-    let spec = sun_tint * (d_ggx * fres * ndl * shadow * 0.42 * (1.0 / max(ndv, 0.22)));
-    let rim = pow(max(1e-5, 1.0 - ndv), 2.8) * pow(max(1e-5, dot(sun_dir, ray_dir)), 2.5) * sun_tint * 0.58 * ao;
+    let spec = sun_tint * (d_ggx * fres * ndl * shadow * 0.34 * (1.0 / max(ndv, 0.25)));
+    let rim = pow(max(1e-5, 1.0 - ndv), 2.8) * smoothstep(0.12, 0.45, ndv) * pow(max(1e-5, dot(sun_dir, ray_dir)), 2.5) * sun_tint * 0.14 * ao;
 
     let sky_f = clamp(0.5 + n.y * 0.5, 0.0, 1.0) * ao;
     let sky_amb = mix(vec3<f32>(0.035, 0.045, 0.12), vec3<f32>(0.075, 0.14, 0.36), sky_f) * 0.52;
@@ -4865,17 +4847,14 @@ vec3 btAgx(vec3 colorIn) {
   function glCalderaCliffPos(ang, t, dst) {
     const cx = Math.cos(ang); const cz = Math.sin(ang);
     const nWall = glMoteFbm2(cx * 2.7 + 2.4, cz * 2.7 - 1.2);
-    const nButt = glMoteFbm2(cx * 6.4 - 1.8, cz * 6.4 + 3.5);
-    const nRidge = 1.0 - Math.abs(glMoteFbm2(cx * 4.2 + 5.1, cz * 4.2 - 4.0) * 2.0 - 1.0);
-    const buttress = Math.pow(Math.max(1e-5, nButt), 1.8) * 20.0 + nRidge * 12.0;
-    const peakH = 24.0 + nWall * 22.0 + buttress;
+    const nButt = glMoteFbm2(cx * 5.8 - 1.8, cz * 5.8 + 3.5);
+    const nRidge = 1.0 - Math.abs(glMoteFbm2(cx * 3.8 + 5.1, cz * 3.8 - 4.0) * 2.0 - 1.0);
+    const buttress = Math.pow(Math.max(1e-5, nButt), 1.8) * 18.0 + nRidge * 11.0;
+    const peakH = 24.0 + nWall * 20.0 + buttress;
     const wy = -1.2 + t * peakH;
-    const jut = Math.pow(Math.max(1e-5, t), 2.3) * 4.6;
-    const ledgeP = wy * 0.24 + nWall * 1.6;
-    const ledgeFrac = ledgeP - Math.floor(ledgeP);
-    const ledge = Math.floor(ledgeP) * 0.45 + glSmooth(0.35, 0.85, ledgeFrac) * 1.15;
-    const crag = (glMoteFbm2(cx * 12.0 + wy * 0.08, cz * 12.0 - wy * 0.06) - 0.5) * 3.8;
-    const rWall = 36.0 + nWall * 22.0 - nButt * 6.5 - jut + crag - ledge * 0.85;
+    const jut = Math.pow(Math.max(1e-5, t), 2.3) * 3.8;
+    const crag = (glMoteFbm2(cx * 9.0 + wy * 0.09, cz * 9.0 - wy * 0.07) - 0.5) * 4.2;
+    const rWall = 37.0 + nWall * 21.0 - nButt * 6.0 - jut + crag;
     dst[0] = cx * rWall; dst[1] = wy; dst[2] = cz * rWall - 8.0;
   }
 
@@ -4984,7 +4963,7 @@ vec3 btAgx(vec3 colorIn) {
         nx /= nl; ny /= nl; nz /= nl;
         const snow = glSmooth(24.0, 44.0, wy) * glSmooth(0.28, 0.62, ny);
         const o = idx * 12;
-        out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = 0.72;
+        out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = Math.max(0.65, rad * 0.0072);
         out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(0.86, 0.32, snow);
         out[o + 8] = glMix(0.15, 0.90, snow); out[o + 9] = glMix(0.14, 0.92, snow); out[o + 10] = glMix(0.21, 0.97, snow);
         out[o + 11] = glClamp(0.38 + wy * 0.0055, 0.28, 1.0);
@@ -5510,7 +5489,7 @@ void main() {
   vec3 rel = a_pos_rad.xyz - u_eye;
   float zc = dot(rel, u_ahead);
   float zNear = 0.15; float zFar = 360.0;
-  if (zc <= zNear || zc >= zFar || dot(a_nrm_rough.xyz, rel) > 0.28 * length(rel)) {
+  if (zc <= zNear || zc >= zFar || dot(a_nrm_rough.xyz, rel) >= 0.01 * length(rel)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     gl_PointSize = 0.0;
     return;
@@ -5527,28 +5506,9 @@ void main() {
   }
   float ndcZ = (zc - zNear) / (zFar - zNear);
   gl_Position = vec4(ndcX, ndcY, ndcZ * 2.0 - 1.0, 1.0);
-  // Distance-adaptive deterministic LOD thinning (1/2 or 3/4 cull with radius boost for airtight coverage).
-  float cellPx = a_pos_rad.w * u_params.x * invZ;
-  uint sid = uint(gl_VertexID) ^ (uint(gl_VertexID) >> 9u);
-  float lodScale = 1.0;
-  if (cellPx < 0.45) {
-    if ((sid & 3u) != 0u) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-      gl_PointSize = 0.0;
-      return;
-    }
-    lodScale = 2.0;
-  } else if (cellPx < 0.75) {
-    if ((sid & 1u) != 0u) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-      gl_PointSize = 0.0;
-      return;
-    }
-    lodScale = 1.42;
-  }
-  float radW = a_pos_rad.w * 1.18 * lodScale;
+  float radW = a_pos_rad.w * 1.25;
   float pxRad = radW * u_params.x * invZ;
-  gl_PointSize = clamp(pxRad * 2.0 + 0.5, 1.25, 20.0);
+  gl_PointSize = clamp(pxRad * 2.0 + 0.5, 1.25, 18.0);
   v_wpos = a_pos_rad.xyz;
   v_nrm = a_nrm_rough.xyz;
   v_rough = a_nrm_rough.w;
@@ -5578,25 +5538,20 @@ uniform vec4 u_dims;
 out vec4 o_col;
 ${GLSL_MOTE_SHARED}
 void main() {
-  // Exact flat tangent-plane ray-disc intersection (mote.gs meet_splat) — ZERO round sphere bubbles!
+  // Pure flat tangent-plane ray-disc intersection (mote.gs meet_splat) — NEVER draw round billboard circles!
   float invFocal = 1.0 / max(u_params.x, 1.0);
   float sxN = (gl_FragCoord.x - u_dims.x * 0.5) * invFocal;
   float syN = (gl_FragCoord.y - u_dims.y * 0.5) * invFocal;
   vec3 ray = u_ahead + u_right * sxN + u_up * syN;
   vec3 rel = v_wpos - u_eye;
   float slope = dot(v_nrm, ray);
-  float zHit = v_zc;
-  vec3 wHit = v_wpos;
-  if (slope < -0.14) {
-    float tPlane = clamp(dot(v_nrm, rel) / slope, v_zc - v_rad, v_zc + v_rad);
-    vec3 off = ray * tPlane - rel;
-    if (dot(off, off) > v_rad * v_rad) discard;
-    zHit = max(0.15, tPlane);
-    wHit = u_eye + ray * zHit;
-  } else {
-    vec2 d = gl_PointCoord * 2.0 - 1.0;
-    if (dot(d, d) > 1.0) discard;
-  }
+  if (slope > -0.025) discard;
+  float tPlane = dot(v_nrm, rel) / slope;
+  if (tPlane <= 0.15 || abs(tPlane - v_zc) > v_rad * 1.45) discard;
+  vec3 off = ray * tPlane - rel;
+  if (dot(off, off) > v_rad * v_rad) discard;
+  float zHit = tPlane;
+  vec3 wHit = u_eye + ray * zHit;
   gl_FragDepth = clamp((zHit - 0.15) / (360.0 - 0.15), 0.0, 0.9997);
 
   // Continuous world-space rock/strata micro-relief at wHit (ZERO per-dot bubble normal!)
@@ -5622,8 +5577,8 @@ void main() {
   float den = ndh * ndh * (a2 - 1.0) + 1.0;
   float dGgx = a2 / max(3.14159265 * den * den, 0.0001);
   float fres = 0.04 + 0.96 * pow(max(1e-5, 1.0 - max(0.0, dot(hvec, viewDir))), 5.0);
-  vec3 spec = sunTint * (dGgx * fres * ndl * sh * 0.42 / max(ndv, 0.22));
-  vec3 rim = pow(max(1e-5, 1.0 - ndv), 2.8) * pow(max(1e-5, dot(sunDir, rayDir)), 2.5) * sunTint * 0.52 * v_ao;
+  vec3 spec = sunTint * (dGgx * fres * ndl * sh * 0.34 / max(ndv, 0.25));
+  vec3 rim = pow(max(1e-5, 1.0 - ndv), 2.8) * smoothstep(0.12, 0.45, ndv) * pow(max(1e-5, dot(sunDir, rayDir)), 2.5) * sunTint * 0.14 * v_ao;
   float skyF = clamp(0.5 + n.y * 0.5, 0.0, 1.0) * v_ao;
   vec3 skyAmb = mix(vec3(0.035, 0.045, 0.12), vec3(0.075, 0.14, 0.36), skyF) * 0.52;
   vec3 bounce = vec3(0.10, 0.045, 0.025) * (clamp(0.5 - n.y * 0.5, 0.0, 1.0) * v_ao);
