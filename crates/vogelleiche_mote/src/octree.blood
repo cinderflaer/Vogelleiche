@@ -339,8 +339,46 @@ priv fn compact_splats_if_needed(mut tree: MoteOctree) {
     tree.splats = move next_splats
 }
 
-/// Ensures space for a new page by popping from `free_pages` or evicting the LRU alive page.
-priv fn alloc_page_slot(mut tree: MoteOctree) -> Option<u32> {
+/// Computes distance from `eye` to the closest point on a node's axis-aligned bounding box.
+/// Prevents center-distance from underestimating foreground brick error by 30x+ when close to/inside a brick.
+priv fn node_aabb_dist(eye: WorldPlace, origin: WorldPlace, size: f32) -> f32 {
+    let bmin = from_eye(eye, origin)
+    let cx = std.f32.clamp(0.0, bmin.x, bmin.x + size)
+    let cy = std.f32.clamp(0.0, bmin.y, bmin.y + size)
+    let cz = std.f32.clamp(0.0, bmin.z, bmin.z + size)
+    std.f32.max(0.25, std.f32.sqrt(cx * cx + cy * cy + cz * cz))
+}
+
+priv fn node_px_error(tree: MoteOctree, node_id: u32, eye: WorldPlace, focal: f32) -> f32 {
+    let ni = node_id.to_u64()
+    if ni >= tree.nodes.len() {
+        return 0.0
+    }
+    let size = tree.nodes[ni].size
+    let dist = node_aabb_dist(eye, tree.nodes[ni].origin, size)
+    let spacing = size / (BRICK_SIDE - 1).to_f32()
+    (spacing * std.f32.max(focal, 120.0)) / dist
+}
+
+priv fn page_px_error(page: MoteGpuPage, eye: WorldPlace, focal: f32) -> f32 {
+    let origin = WorldPlace {
+        cell_x: page.origin_cell[0].to_i64()
+        cell_y: page.origin_cell[1].to_i64()
+        cell_z: page.origin_cell[2].to_i64()
+        rest: vogelleiche_math.Vec3.zero()
+    }
+    let dist = node_aabb_dist(eye, origin, page.size)
+    (page.spacing * std.f32.max(focal, 120.0)) / dist
+}
+
+/// Ensures space for a new page by popping from `free_pages` or evicting the lowest screen-space-error
+/// alive leaf page (only if `need_err` is higher so foreground bricks always win the budget).
+priv fn alloc_page_slot_for_err(
+    mut tree: MoteOctree,
+    eye: WorldPlace,
+    focal: f32,
+    need_err: f32,
+) -> Option<u32> {
     if !tree.free_pages.is_empty() {
         match try tree.free_pages.pop() {
             .Ok(p) => return .Some(p)
@@ -351,30 +389,42 @@ priv fn alloc_page_slot(mut tree: MoteOctree) -> Option<u32> {
     if alive_count < tree.max_pages {
         return .None
     }
-    let oldest_idx: u64 = 0
-    let oldest_frame: u64 = std.u64.MAX
+    let worst_idx: u64 = 0
+    let lowest_err: f32 = 1e30
     let found = false
     for i in 0..tree.page_alive.len() {
-        if tree.page_alive[i] && tree.page_last_used[i] < oldest_frame {
-            oldest_frame = tree.page_last_used[i]
-            oldest_idx = i
-            found = true
+        if tree.page_alive[i] {
+            let is_root = false
+            for ni in 0..tree.nodes.len() {
+                if tree.nodes[ni].has_page && tree.nodes[ni].page_idx.to_u64() == i && tree.nodes[ni].level == 0 {
+                    is_root = true
+                    break
+                }
+            }
+            if !is_root {
+                let e = page_px_error(tree.pages[i], eye, focal)
+                if e < lowest_err {
+                    lowest_err = e
+                    worst_idx = i
+                    found = true
+                }
+            }
         }
     }
-    if !found {
+    if !found || lowest_err >= need_err * 0.95 {
         return .None
     }
-    tree.page_alive[oldest_idx] = false
-    tree.pages[oldest_idx].count = 0
+    tree.page_alive[worst_idx] = false
+    tree.pages[worst_idx].count = 0
     for ni in 0..tree.nodes.len() {
-        if tree.nodes[ni].has_page && tree.nodes[ni].page_idx.to_u64() == oldest_idx {
+        if tree.nodes[ni].has_page && tree.nodes[ni].page_idx.to_u64() == worst_idx {
             tree.nodes[ni].has_page = false
             tree.nodes[ni].state = .Empty
             tree.nodes[ni].slide = 0.0
         }
     }
     tree.tree_version += 1
-    .Some(oldest_idx.to_u32())
+    .Some(worst_idx.to_u32())
 }
 
 /// Fast conservative 9-point probe to skip bricks deeply inside uniform solid rock or open air.
@@ -414,6 +464,7 @@ priv fn refine_node(
     node_id: u32,
     scene: MoteSceneKind,
     eye: WorldPlace,
+    focal: f32,
     frame_index: u64,
 ) {
     let ni = node_id.to_u64()
@@ -435,14 +486,20 @@ priv fn refine_node(
         return
     }
 
-    let cell_size = size / (BRICK_SIDE - 1).to_f32()
-    let brick = refine_brick(.None, scene, origin, cell_size, level, octant, tree.seed)
-
-    let reuse = alloc_page_slot(mut tree)
+    let need_err = node_px_error(tree, node_id, eye, focal)
+    let reuse = alloc_page_slot_for_err(mut tree, eye, focal, need_err)
     let page_idx: u32 = match reuse {
         .Some(p) => p
-        .None => tree.pages.len().to_u32()
+        .None => {
+            if tree.active_page_count() >= tree.max_pages {
+                return
+            }
+            tree.pages.len().to_u32()
+        }
     }
+
+    let cell_size = size / (BRICK_SIDE - 1).to_f32()
+    let brick = refine_brick(.None, scene, origin, cell_size, level, octant, tree.seed)
     let emission = emit_brick_splats(brick, .None, page_idx, scene, eye)
     let emitted_n = emission.splats.len()
     // If brick produced zero surface crossings, mark Ready without consuming a page slot!
@@ -575,25 +632,39 @@ pub fn MoteOctree.update_for_camera(
     let target_px = std.f32.clamp(detail_px, 1.0, 128.0)
     let coarsen_px = target_px * 0.62
 
-    // Process up to refine_budget_per_frame pending nodes while respecting max_splats.
+    // Process up to refine_budget_per_frame pending nodes in HIGHEST screen-space error order.
     let done: u32 = 0
-    let remaining: Vec<u32> = []
-    for i in 0..tree.refine_queue.len() {
-        let nid = tree.refine_queue[i]
-        if done < tree.refine_budget_per_frame {
-            if nid.to_u64() < tree.nodes.len() && tree.nodes[nid.to_u64()].state != .Ready && tree.nodes[nid.to_u64()].state != .Split {
-                if tree.total_active_splats() + 128 <= tree.max_splats || tree.nodes[nid.to_u64()].level == 0 {
-                    refine_node(mut tree, nid, scene, eye, frame_index)
-                    done += 1
-                } else {
-                    remaining.push(nid)
+    while done < tree.refine_budget_per_frame && !tree.refine_queue.is_empty() {
+        let best_i: u64 = 0
+        let best_err: f32 = -1.0
+        let found = false
+        for i in 0..tree.refine_queue.len() {
+            let cand = tree.refine_queue[i]
+            let ci = cand.to_u64()
+            if ci < tree.nodes.len() && tree.nodes[ci].state != .Ready && tree.nodes[ci].state != .Split {
+                let e = node_px_error(tree, cand, eye, focal)
+                if e > best_err {
+                    best_err = e
+                    best_i = i
+                    found = true
                 }
             }
+        }
+        if !found {
+            tree.refine_queue.clear()
+            break
+        }
+        let last_i = tree.refine_queue.len() - 1
+        let nid = tree.refine_queue[best_i]
+        tree.refine_queue[best_i] = tree.refine_queue[last_i]
+        let _ = try tree.refine_queue.pop()
+        if tree.total_active_splats() + 128 <= tree.max_splats || tree.nodes[nid.to_u64()].level == 0 {
+            refine_node(mut tree, nid, scene, eye, focal, frame_index)
+            done += 1
         } else {
-            remaining.push(nid)
+            break
         }
     }
-    tree.refine_queue = move remaining
 
     // Adaptive traversal with split, hysteresis coarsen, and crack-free slide gate.
     let slide_step = std.f32.clamp(dt * 4.0, 0.05, 1.0)
@@ -639,9 +710,8 @@ pub fn MoteOctree.update_for_camera(
             continue
         }
 
-        // Projected cell spacing in pixels.
-        let center_rel = from_eye(eye, origin).add(vogelleiche_math.Vec3.splat(size * 0.5))
-        let dist = std.f32.max(center_rel.length(), size * 0.55)
+        // Projected cell spacing in pixels using closest point on brick AABB.
+        let dist = node_aabb_dist(eye, origin, size)
         let spacing = size / (BRICK_SIDE - 1).to_f32()
         let px_spacing = (spacing * focal) / dist
         let err = px_spacing / target_px

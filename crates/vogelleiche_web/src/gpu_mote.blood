@@ -8,11 +8,11 @@ pub const GPU_MOTE_UNIFORMS_SIZE: u32 = 256
 
 /// Fixed capacity constants for zero-alloc WASM32 adaptive octree linear memory layout.
 pub const MAX_MOTE_PAGES: u64 = 512
-pub const MAX_MOTE_SPLATS: u64 = 65536
+pub const MAX_MOTE_SPLATS: u64 = 98304
 pub const MAX_MOTE_HULLS: u64 = 1024
 pub const MAX_MOTE_NODES: u64 = 2048
 pub const MAX_MOTE_QUEUE: u64 = 512
-pub const MAX_MOTE_SPLATS_PER_PAGE: u64 = 256
+pub const MAX_MOTE_SPLATS_PER_PAGE: u64 = 384
 pub const MOTE_MAX_OCT_LEVEL: u32 = 10
 pub const MOTE_NO_ID: u32 = 0xFFFFFFFF
 pub const MOTE_CHART_RES: u32 = 64
@@ -51,9 +51,9 @@ pub const MOTE_OFF_UNIFORMS: u32 = 0
 pub const MOTE_OFF_HEADER: u32 = 256
 pub const MOTE_OFF_PAGES: u32 = 384
 pub const MOTE_OFF_SPLATS: u32 = 33152
-pub const MOTE_OFF_HULLS: u32 = 2130304
-pub const MOTE_OFF_CHART_HEIGHT: u32 = 2163072
-pub const MOTE_OFF_CHART_ALBEDO: u32 = 2179456
+pub const MOTE_OFF_HULLS: u32 = 3178880
+pub const MOTE_OFF_CHART_HEIGHT: u32 = 3211648
+pub const MOTE_OFF_CHART_ALBEDO: u32 = 3228032
 
 /// Octree node lifecycle state codes.
 pub const OCT_EMPTY: u32 = 0
@@ -158,7 +158,7 @@ pub struct GpuMoteUniforms {
     pub spacing: f32
 }
 
-/// Zero-alloc heap state for Mote adaptive octree (`2,310,560B`, allocated once via `blood_alloc`).
+/// Zero-alloc heap state for Mote adaptive octree (`3,359,136B`, allocated once via `blood_alloc`).
 @repr(C)
 pub struct GpuMoteState {
     pub uniforms: GpuMoteUniforms
@@ -189,7 +189,7 @@ pub struct GpuMoteState {
     pub prev_ahead: [f32; 3]
     pub pad_pa: f32
     pub pages: [GpuMotePage; 512]
-    pub splats: [GpuMoteSplat; 65536]
+    pub splats: [GpuMoteSplat; 98304]
     pub hulls: [GpuMoteHullBlock; 1024]
     pub chart_height: [f32; 4096]
     pub chart_albedo: [u32; 4096]
@@ -768,16 +768,20 @@ priv fn mote_sample_mat(
 
 // ---------- Zero-Alloc Adaptive 3D Octree Engine ----------
 
+priv fn oct_aabb_dist(cam_x: f32, cam_y: f32, cam_z: f32, ox: f32, oy: f32, oz: f32, sz: f32) -> f32 {
+    let cx = clamp_f32(cam_x, ox, ox + sz) - cam_x
+    let cy = clamp_f32(cam_y, oy, oy + sz) - cam_y
+    let cz = clamp_f32(cam_z, oz, oz + sz) - cam_z
+    max_f32(0.25, sqrt_f32(cx * cx + cy * cy + cz * cz))
+}
+
 priv fn oct_node_err(st: GpuMoteState, nid: u32) -> f32 {
     if nid >= st.node_count {
         return 0.0
     }
     let ni = nid.to_u64()
     let sz = st.oct_nodes[ni].size
-    let rx = (st.oct_nodes[ni].ox + sz * 0.5) - st.cam_x
-    let ry = (st.oct_nodes[ni].oy + sz * 0.5) - st.cam_y
-    let rz = (st.oct_nodes[ni].oz + sz * 0.5) - st.cam_z
-    let dist = max_f32(sqrt_f32(rx * rx + ry * ry + rz * rz), sz * 0.55)
+    let dist = oct_aabb_dist(st.cam_x, st.cam_y, st.cam_z, st.oct_nodes[ni].ox, st.oct_nodes[ni].oy, st.oct_nodes[ni].oz, sz)
     let focal = max_f32(st.uniforms.focal, 120.0)
     ((sz / MOTE_BRICK_CELLS.to_f32()) * focal) / dist
 }
@@ -943,7 +947,9 @@ priv fn oct_compact_export(mut st: GpuMoteState) {
 
     let s: u64 = 0
     while s < MAX_MOTE_PAGES {
-        if st.slot_alive[s] != 0 && st.slot_count[s] > 0 {
+        let owner = st.slot_owner[s]
+        let owner_split = owner < st.node_count && st.oct_nodes[owner.to_u64()].state == OCT_SPLIT && st.oct_nodes[owner.to_u64()].level > 0
+        if st.slot_alive[s] != 0 && st.slot_count[s] > 0 && !owner_split {
             let owner = st.slot_owner[s]
             let src_start = st.slot_start[s].to_u64()
             let cnt = st.slot_count[s].to_u64()
@@ -1309,7 +1315,7 @@ priv fn oct_update_for_camera(mut st: GpuMoteState, budget: u32, dt: f32) {
         }
     }
 
-    let detail_px: f32 = 5.5
+    let detail_px: f32 = 3.5
     let coarsen_px = detail_px * 0.62
     let focal = max_f32(st.uniforms.focal, 120.0)
     let slide_step = clamp_f32(dt * 4.0, 0.08, 1.0)
@@ -1343,10 +1349,7 @@ priv fn oct_update_for_camera(mut st: GpuMoteState, budget: u32, dt: f32) {
             continue
         }
 
-        let rx = (ox + sz * 0.5) - st.cam_x
-        let ry = (oy + sz * 0.5) - st.cam_y
-        let rz = (oz + sz * 0.5) - st.cam_z
-        let dist = max_f32(sqrt_f32(rx * rx + ry * ry + rz * rz), sz * 0.55)
+        let dist = oct_aabb_dist(st.cam_x, st.cam_y, st.cam_z, ox, oy, oz, sz)
         let spacing = sz / MOTE_BRICK_CELLS.to_f32()
         let px_spacing = (spacing * focal) / dist
 
@@ -1370,10 +1373,21 @@ priv fn oct_update_for_camera(mut st: GpuMoteState, budget: u32, dt: f32) {
         }
 
         let want_split = px_spacing > detail_px && lvl < MOTE_MAX_OCT_LEVEL
-        if want_split && st.oct_nodes[ni].has_page != 0 {
+        if want_split && (st.oct_nodes[ni].has_page != 0 || st_code == OCT_SPLIT) {
             if oct_ensure_children(mut st, nid) != 0 {
                 if oct_all_children_ready(st, nid) != 0 {
                     st.oct_nodes[ni].state = OCT_SPLIT
+                    // Retire coarse parent page once all 8 children are ready so parents never overlap children.
+                    if st.oct_nodes[ni].has_page != 0 && lvl > 0 {
+                        let rps = st.oct_nodes[ni].page_slot.to_u64()
+                        if rps < MAX_MOTE_PAGES {
+                            st.slot_alive[rps] = 0
+                            st.slot_count[rps] = 0
+                            st.needs_compact = 1
+                            st.oct_dirty = 1
+                        }
+                        st.oct_nodes[ni].has_page = 0
+                    }
                     let base = st.oct_nodes[ni].child_base
                     let o: u32 = 0
                     while o < 8 && top < 256 {
