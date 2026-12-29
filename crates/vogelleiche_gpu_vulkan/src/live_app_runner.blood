@@ -1,0 +1,298 @@
+namespace vogelleiche_gpu_vulkan
+
+/// Launch configuration for a live Vogelleiche `App` backed by a native Vulkan + Wayland/X11 window
+/// (or headless schedule loop when `headless == true`).
+@derive(Eq)
+pub struct LiveAppConfig {
+    pub title: str
+    pub width: u32
+    pub height: u32
+    pub present_mode: vogelleiche_window.PresentMode
+    pub fullscreen: bool
+    pub cursor_options: vogelleiche_window.CursorOptions
+    pub fixed_hz: f64
+    pub max_frames: u64
+    pub headless: bool
+    pub assets_root: str
+    pub enable_validation: bool
+}
+
+/// Returns a sensible desktop game configuration (`1280x720`, `AutoNoVsync`, 60 Hz fixed update).
+pub fn LiveAppConfig.game(title: str) -> LiveAppConfig {
+    LiveAppConfig {
+        title: title.clone()
+        width: 1280
+        height: 720
+        present_mode: .AutoNoVsync
+        fullscreen: false
+        cursor_options: vogelleiche_window.CursorOptions.default()
+        fixed_hz: 60.0
+        max_frames: 0
+        headless: false
+        assets_root: "assets"
+        enable_validation: false
+    }
+}
+
+/// Returns a deterministic headless configuration for CI / server / bootstrap verification.
+pub fn LiveAppConfig.headless(title: str, max_frames: u64) -> LiveAppConfig {
+    LiveAppConfig {
+        title: title.clone()
+        width: 1280
+        height: 720
+        present_mode: .Fifo
+        fullscreen: false
+        cursor_options: vogelleiche_window.CursorOptions.default()
+        fixed_hz: 60.0
+        max_frames
+        headless: true
+        assets_root: "assets"
+        enable_validation: false
+    }
+}
+
+/// Per-frame live runtime state bridged between the native Wayland/X11 Vulkan window,
+/// Bevy-compatible input resources, virtual/fixed clocks, asset server, and `App`.
+pub struct LiveFrameContext {
+    pub vulkan: Option<VulkanContext>
+    pub window: Option<VulkanWindow>
+    pub winit: vogelleiche_winit.WinitEventLoopState
+    pub mouse_motion: vogelleiche_input.AccumulatedMouseMotion
+    pub mouse_scroll: vogelleiche_input.AccumulatedMouseScroll
+    pub cursor_options: vogelleiche_window.CursorOptions
+    pub present_mode: vogelleiche_window.PresentMode
+    pub fullscreen: bool
+    pub title: str
+    pub width: u32
+    pub height: u32
+    pub frame_count: u64
+    pub dt_secs: f64
+    pub elapsed_secs: f64
+    pub fixed_steps_this_frame: u64
+    pub asset_server: vogelleiche_asset.server.AssetServer
+    pub exit_requested: bool
+    priv applied_cursor: vogelleiche_window.CursorOptions
+    priv applied_present: vogelleiche_window.PresentMode
+    priv applied_fullscreen: bool
+    priv applied_title: str
+}
+
+/// Requests that the live application loop exit cleanly at the end of the current frame.
+pub fn LiveFrameContext.request_exit(mut ctx: LiveFrameContext) {
+    ctx.exit_requested = true
+}
+
+/// Returns `true` if `key` is currently held down.
+pub fn LiveFrameContext.key_pressed(ctx: LiveFrameContext, key: vogelleiche_input.KeyCode) -> bool {
+    ctx.winit.key_input.pressed(key)
+}
+
+/// Returns `true` if `key` was pressed on this frame.
+pub fn LiveFrameContext.key_just_pressed(ctx: LiveFrameContext, key: vogelleiche_input.KeyCode) -> bool {
+    ctx.winit.key_input.just_pressed(key)
+}
+
+/// Returns `true` if mouse `button` is currently held down.
+pub fn LiveFrameContext.mouse_pressed(ctx: LiveFrameContext, button: vogelleiche_input.MouseButton) -> bool {
+    ctx.winit.mouse_button_input.pressed(button)
+}
+
+/// Returns `true` if mouse `button` was pressed on this frame.
+pub fn LiveFrameContext.mouse_just_pressed(ctx: LiveFrameContext, button: vogelleiche_input.MouseButton) -> bool {
+    ctx.winit.mouse_button_input.just_pressed(button)
+}
+
+priv fn sync_window_mutations(mut ctx: LiveFrameContext) needs { VulkanFfi } fails { VulkanError } {
+    let .Some(win) = ctx.window else {
+        return
+    }
+    if ctx.cursor_options != ctx.applied_cursor {
+        win.set_cursor_options(ctx.cursor_options)?
+        ctx.applied_cursor = ctx.cursor_options
+    }
+    if ctx.present_mode != ctx.applied_present {
+        win.set_present_mode(ctx.present_mode)?
+        ctx.applied_present = ctx.present_mode
+    }
+    if ctx.fullscreen != ctx.applied_fullscreen {
+        win.set_fullscreen(ctx.fullscreen)?
+        ctx.applied_fullscreen = ctx.fullscreen
+    }
+    if ctx.title != ctx.applied_title {
+        win.set_title(ctx.title)?
+        ctx.applied_title = ctx.title.clone()
+    }
+}
+
+/// Runs `app` in a live native Wayland/X11 + Vulkan frame loop (or headless deterministic loop
+/// when `cfg.headless == true`), pumping platform events into `WinitEventLoopState`, updating
+/// `AccumulatedMouseMotion` / `AccumulatedMouseScroll`, stepping `FixedUpdate` at `cfg.fixed_hz`,
+/// executing `app.update()`, and calling `on_frame` for GPU presentation.
+pub fn run_live_app(
+    mut app: vogelleiche_app.App,
+    cfg: LiveAppConfig,
+    on_frame: |mut LiveFrameContext, mut vogelleiche_app.App| -> (),
+) -> vogelleiche_app.AppExit needs { VulkanFfi } fails { VulkanError } {
+    let vk_opt: Option<VulkanContext> = .None
+    let win_opt: Option<VulkanWindow> = .None
+    let cur_w = cfg.width
+    let cur_h = cfg.height
+
+    let winit = vogelleiche_winit.WinitEventLoopState.new(
+        vogelleiche_winit.WinitSettings.game(),
+        .OnPrimaryClosed,
+        true,
+        vogelleiche_platform.time.Instant.from_nanos(std.perf.now_ns()),
+    )
+
+    if !cfg.headless {
+        let vk = VulkanContext.create_with_validation(.HighPerformance, cfg.width, cfg.height, cfg.enable_validation)?
+        let vsync = cfg.present_mode == .Fifo || cfg.present_mode == .AutoVsync || cfg.present_mode == .FifoRelaxed
+        let win = VulkanWindow.create(vk, cfg.title, cfg.width, cfg.height, vsync)?
+        win.set_present_mode(cfg.present_mode)?
+        win.set_cursor_options(cfg.cursor_options)?
+        if cfg.fullscreen {
+            win.set_fullscreen(true)?
+        }
+        let (sw, sh) = win.size()?
+        if sw > 0 && sh > 0 {
+            cur_w = sw
+            cur_h = sh
+        }
+        let win_entity = app.main.world.spawn_empty()
+        let desc = vogelleiche_window.Window.default()
+        desc.title = cfg.title.clone()
+        desc.resolution = vogelleiche_window.WindowResolution.new(cur_w, cur_h)
+        let _ = winit.windows.register(win.window_id, win_entity, move desc, true)
+        vk_opt = .Some(vk)
+        win_opt = .Some(win)
+    }
+
+    let asset_server = vogelleiche_asset.server.AssetServer.new()
+    let fs_reader = vogelleiche_asset.io.FsAssetReader.new(cfg.assets_root)
+    asset_server.register_source(vogelleiche_asset.io.AssetSource.fs(.Default, move fs_reader))
+
+    let frame_ctx = LiveFrameContext {
+        vulkan: vk_opt
+        window: win_opt
+        winit
+        mouse_motion: vogelleiche_input.AccumulatedMouseMotion.default()
+        mouse_scroll: vogelleiche_input.AccumulatedMouseScroll.default()
+        cursor_options: cfg.cursor_options
+        present_mode: cfg.present_mode
+        fullscreen: cfg.fullscreen
+        title: cfg.title.clone()
+        width: cur_w
+        height: cur_h
+        frame_count: 0
+        dt_secs: 0.0
+        elapsed_secs: 0.0
+        fixed_steps_this_frame: 0
+        asset_server
+        exit_requested: false
+        applied_cursor: cfg.cursor_options
+        applied_present: cfg.present_mode
+        applied_fullscreen: cfg.fullscreen
+        applied_title: cfg.title.clone()
+    }
+
+    let fixed_step_secs: f64 = if cfg.fixed_hz > 0.0 { 1.0 / cfg.fixed_hz } else { 1.0 / 60.0 }
+    let fixed_accum: f64 = 0.0
+    let start_ns = std.perf.now_ns()
+    let prev_ns = start_ns
+    let exit_code: vogelleiche_app.AppExit = .Success
+
+    loop {
+        if cfg.max_frames > 0 && frame_ctx.frame_count >= cfg.max_frames {
+            break
+        }
+
+        let now_ns = std.perf.now_ns()
+        let dt_ns = if now_ns >= prev_ns { now_ns - prev_ns } else { 0 }
+        prev_ns = now_ns
+        let raw_dt = if cfg.headless {
+            fixed_step_secs
+        } else {
+            let s = dt_ns.to_f64() * 1.0e-9
+            if s > 0.25 { 0.25 } else { s }
+        }
+        frame_ctx.dt_secs = raw_dt
+        frame_ctx.elapsed_secs += raw_dt
+
+        fixed_accum += raw_dt
+        let fsteps: u64 = 0
+        while fixed_accum >= fixed_step_secs && fsteps < 8 {
+            fixed_accum -= fixed_step_secs
+            fsteps += 1
+        }
+        frame_ctx.fixed_steps_this_frame = fsteps
+        app.fixed_steps_per_update = fsteps
+
+        // 1. Begin input frame & pump native Wayland/X11 events
+        frame_ctx.winit.begin_frame()
+        frame_ctx.mouse_motion.clear()
+        frame_ctx.mouse_scroll.clear()
+
+        if frame_ctx.window is .Some(win) {
+            if (try win.poll_platform_events()) is .Ok(evts) {
+                frame_ctx.winit.dispatch_batch(evts.view_of())
+            }
+            if (try win.size()) is .Ok((sw, sh)) {
+                if sw > 0 && sh > 0 {
+                    frame_ctx.width = sw
+                    frame_ctx.height = sh
+                }
+            }
+        }
+        frame_ctx.mouse_motion.accumulate(frame_ctx.winit.accumulated_mouse_motion)
+        frame_ctx.mouse_scroll.accumulate(
+            .Line,
+            frame_ctx.winit.accumulated_mouse_scroll.x,
+            frame_ctx.winit.accumulated_mouse_scroll.y,
+        )
+
+        if frame_ctx.winit.app_exit is .Some(ex) {
+            exit_code = ex
+            break
+        }
+
+        // 2. Step ECS App schedules (Startup once + First/PreUpdate/StateTransition/FixedUpdate/Update/PostUpdate/Last)
+        match try app.update() {
+            .Ok(_) => {}
+            .Err(_) => {
+                exit_code = vogelleiche_app.AppExit.error()
+                break
+            }
+        }
+
+        // 3. Apply any cursor/present-mode/fullscreen/title changes requested by game systems
+        sync_window_mutations(mut frame_ctx)?
+
+        // 4. Invoke render / presentation callback
+        on_frame(mut frame_ctx, mut app)
+        frame_ctx.frame_count += 1
+
+        if frame_ctx.exit_requested {
+            exit_code = .Success
+            break
+        }
+        if app.should_exit() is .Some(ex) {
+            exit_code = ex
+            break
+        }
+    }
+
+    app.finish()
+    app.cleanup()
+
+    if frame_ctx.window is .Some(w) {
+        let win_owned = w
+        win_owned.destroy()
+    }
+    if frame_ctx.vulkan is .Some(v) {
+        let vk_owned = v
+        vk_owned.destroy()
+    }
+
+    exit_code
+}

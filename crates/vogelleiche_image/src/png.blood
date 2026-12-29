@@ -675,7 +675,10 @@ pub fn decode_png(bytes: [u8]) -> Image fails { CodecError } {
             if width == 0 || height == 0 {
                 fail .InvalidDimensions
             }
-            if bit_depth != 8 || compression != 0 || filter_method != 0 || interlace != 0 {
+            if (bit_depth != 8 && bit_depth != 16) || compression != 0 || filter_method != 0 || interlace != 0 {
+                fail .UnsupportedFormat
+            }
+            if bit_depth == 16 && color_type == 3 {
                 fail .UnsupportedFormat
             }
             if color_type != 0 && color_type != 2 && color_type != 3 && color_type != 4 && color_type != 6 {
@@ -716,12 +719,13 @@ pub fn decode_png(bytes: [u8]) -> Image fails { CodecError } {
         fail .TruncatedData
     }
 
+    let chan_bytes: u64 = if bit_depth == 16 { 2 } else { 1 }
     let bpp: u64 = match color_type {
-        0 => 1
-        2 => 3
+        0 => 1 * chan_bytes
+        2 => 3 * chan_bytes
         3 => 1
-        4 => 2
-        6 => 4
+        4 => 2 * chan_bytes
+        6 => 4 * chan_bytes
         _ => fail .UnsupportedFormat
     }
 
@@ -758,6 +762,62 @@ pub fn decode_png(bytes: [u8]) -> Image fails { CodecError } {
     }
 
     let pixel_count = w64 * h64
+    if bit_depth == 16 {
+        if color_type == 0 {
+            // Convert PNG big-endian 16-bit grayscale to native little-endian R16Unorm.
+            let out = Vec.with_capacity<u8>(pixel_count * 2)
+            for i in 0..pixel_count {
+                let off = i * 2
+                out.push(recon[off + 1])
+                out.push(recon[off])
+            }
+            return Image.new(Extent3d.new_2d(width, height), .D2, move out, .R16Unorm)
+        }
+        let rgba16 = Vec.with_capacity<u8>(pixel_count * 8)
+        if color_type == 2 {
+            for i in 0..pixel_count {
+                let off = i * 6
+                rgba16.push(recon[off + 1])
+                rgba16.push(recon[off])
+                rgba16.push(recon[off + 3])
+                rgba16.push(recon[off + 2])
+                rgba16.push(recon[off + 5])
+                rgba16.push(recon[off + 4])
+                rgba16.push(0xFF)
+                rgba16.push(0xFF)
+            }
+        } else if color_type == 4 {
+            for i in 0..pixel_count {
+                let off = i * 4
+                let lo = recon[off + 1]
+                let hi = recon[off]
+                let alo = recon[off + 3]
+                let ahi = recon[off + 2]
+                rgba16.push(lo)
+                rgba16.push(hi)
+                rgba16.push(lo)
+                rgba16.push(hi)
+                rgba16.push(lo)
+                rgba16.push(hi)
+                rgba16.push(alo)
+                rgba16.push(ahi)
+            }
+        } else if color_type == 6 {
+            for i in 0..pixel_count {
+                let off = i * 8
+                rgba16.push(recon[off + 1])
+                rgba16.push(recon[off])
+                rgba16.push(recon[off + 3])
+                rgba16.push(recon[off + 2])
+                rgba16.push(recon[off + 5])
+                rgba16.push(recon[off + 4])
+                rgba16.push(recon[off + 7])
+                rgba16.push(recon[off + 6])
+            }
+        }
+        return Image.new(Extent3d.new_2d(width, height), .D2, move rgba16, .Rgba16Unorm)
+    }
+
     if color_type == 0 {
         if trns.len() >= 2 {
             let key = read_u16_be(trns.view_of(), 0)

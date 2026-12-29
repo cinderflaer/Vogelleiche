@@ -14,12 +14,14 @@
 #include <dlfcn.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 /* Multi-platform Vulkan loader/WSI declarations (Phase 4).
  * Linux x86_64/arm64 is actively tested on real hardware; Win32, macOS
@@ -87,6 +89,18 @@
 #define VL_EVT_MOUSE_WHEEL         6u
 #define VL_EVT_KEY                 7u
 #define VL_EVT_REDRAW              8u
+#define VL_EVT_MOUSE_MOTION        9u
+#define VL_EVT_CURSOR_ENTERED      10u
+#define VL_EVT_CURSOR_LEFT         11u
+
+#define VL_CURSOR_GRAB_NONE        0u
+#define VL_CURSOR_GRAB_CONFINED    1u
+#define VL_CURSOR_GRAB_LOCKED      2u
+
+#define VL_PRESENT_FIFO            0u
+#define VL_PRESENT_MAILBOX         1u
+#define VL_PRESENT_IMMEDIATE       2u
+#define VL_PRESENT_FIFO_RELAXED    3u
 
 #define VL_WIN_BACKEND_NONE        0u
 #define VL_WIN_BACKEND_X11         1u
@@ -1218,6 +1232,8 @@ typedef VkResult (*PFN_vkQueuePresentKHR)(VkQueue, const VkPresentInfoKHR*);
 #define VL_X_ButtonPress       4
 #define VL_X_ButtonRelease     5
 #define VL_X_MotionNotify      6
+#define VL_X_EnterNotify       7
+#define VL_X_LeaveNotify       8
 #define VL_X_FocusIn           9
 #define VL_X_FocusOut          10
 #define VL_X_Expose            12
@@ -1228,10 +1244,24 @@ typedef VkResult (*PFN_vkQueuePresentKHR)(VkQueue, const VkPresentInfoKHR*);
 #define VL_X_KeyReleaseMask    (1L << 1)
 #define VL_X_ButtonPressMask   (1L << 2)
 #define VL_X_ButtonReleaseMask (1L << 3)
+#define VL_X_EnterWindowMask   (1L << 4)
+#define VL_X_LeaveWindowMask   (1L << 5)
 #define VL_X_PointerMotionMask (1L << 6)
 #define VL_X_ExposureMask      (1L << 15)
 #define VL_X_StructureNotify   (1L << 17)
+#define VL_X_SubstructureRedirectMask (1L << 20)
+#define VL_X_SubstructureNotifyMask   (1L << 19)
 #define VL_X_FocusChangeMask   (1L << 21)
+
+#define VL_X_GrabModeAsync     1
+#define VL_X_CurrentTime       0UL
+
+typedef struct {
+    unsigned long pixel;
+    unsigned short red, green, blue;
+    char flags;
+    char pad;
+} VL_XColor;
 
 typedef unsigned long XID;
 typedef unsigned long Atom;
@@ -1294,6 +1324,16 @@ typedef int (*PFN_XFlush)(VL_XDisplay*);
 typedef int (*PFN_XPending)(VL_XDisplay*);
 typedef int (*PFN_XNextEvent)(VL_XDisplay*, VL_XEvent*);
 typedef KeySym (*PFN_XLookupKeysym)(VL_XKeyEvent*, int);
+typedef int (*PFN_XGrabPointer)(VL_XDisplay*, XID, int, unsigned int, int, int, XID, XID, unsigned long);
+typedef int (*PFN_XUngrabPointer)(VL_XDisplay*, unsigned long);
+typedef int (*PFN_XWarpPointer)(VL_XDisplay*, XID, XID, int, int, unsigned int, unsigned int, int, int);
+typedef XID (*PFN_XCreateBitmapFromData)(VL_XDisplay*, XID, const char*, unsigned int, unsigned int);
+typedef XID (*PFN_XCreatePixmapCursor)(VL_XDisplay*, XID, XID, VL_XColor*, VL_XColor*, unsigned int, unsigned int);
+typedef int (*PFN_XFreePixmap)(VL_XDisplay*, XID);
+typedef int (*PFN_XFreeCursor)(VL_XDisplay*, XID);
+typedef int (*PFN_XDefineCursor)(VL_XDisplay*, XID, XID);
+typedef int (*PFN_XUndefineCursor)(VL_XDisplay*, XID);
+typedef int (*PFN_XSendEvent)(VL_XDisplay*, XID, int, long, VL_XEvent*);
 
 typedef struct {
     void* lib;
@@ -1314,6 +1354,17 @@ typedef struct {
     PFN_XPending XPending;
     PFN_XNextEvent XNextEvent;
     PFN_XLookupKeysym XLookupKeysym;
+    /* Optional extended X11 symbols for cursor grab/hide/fullscreen */
+    PFN_XGrabPointer XGrabPointer;
+    PFN_XUngrabPointer XUngrabPointer;
+    PFN_XWarpPointer XWarpPointer;
+    PFN_XCreateBitmapFromData XCreateBitmapFromData;
+    PFN_XCreatePixmapCursor XCreatePixmapCursor;
+    PFN_XFreePixmap XFreePixmap;
+    PFN_XFreeCursor XFreeCursor;
+    PFN_XDefineCursor XDefineCursor;
+    PFN_XUndefineCursor XUndefineCursor;
+    PFN_XSendEvent XSendEvent;
 } VLXlib;
 
 /* =========================================================================
@@ -1330,6 +1381,10 @@ typedef void (*PFN_wl_display_disconnect)(struct wl_display*);
 typedef int (*PFN_wl_display_roundtrip)(struct wl_display*);
 typedef int (*PFN_wl_display_dispatch_pending)(struct wl_display*);
 typedef int (*PFN_wl_display_flush)(struct wl_display*);
+typedef int (*PFN_wl_display_get_fd)(struct wl_display*);
+typedef int (*PFN_wl_display_prepare_read)(struct wl_display*);
+typedef int (*PFN_wl_display_read_events)(struct wl_display*);
+typedef void (*PFN_wl_display_cancel_read)(struct wl_display*);
 typedef int (*PFN_wl_proxy_add_listener)(struct wl_proxy*, void(**)(void), void*);
 typedef void (*PFN_wl_proxy_destroy)(struct wl_proxy*);
 typedef struct wl_proxy* (*PFN_wl_proxy_marshal_constructor)(struct wl_proxy*, uint32_t, const struct wl_interface*, ...);
@@ -1350,6 +1405,10 @@ typedef struct {
     PFN_wl_display_roundtrip wl_display_roundtrip;
     PFN_wl_display_dispatch_pending wl_display_dispatch_pending;
     PFN_wl_display_flush wl_display_flush;
+    PFN_wl_display_get_fd wl_display_get_fd;
+    PFN_wl_display_prepare_read wl_display_prepare_read;
+    PFN_wl_display_read_events wl_display_read_events;
+    PFN_wl_display_cancel_read wl_display_cancel_read;
     PFN_wl_proxy_add_listener wl_proxy_add_listener;
     PFN_wl_proxy_destroy wl_proxy_destroy;
     PFN_wl_proxy_marshal_constructor wl_proxy_marshal_constructor;
@@ -1675,6 +1734,18 @@ typedef struct {
     VL_XDisplay*   x_dpy;
     XID            x_win;
     Atom           x_wm_delete;
+    XID            x_blank_cursor;
+    int            x_warping;
+
+    /* Cursor / input / present state (shared across X11 & Wayland) */
+    uint32_t       cursor_visible;
+    uint32_t       cursor_grab_mode;
+    uint32_t       present_mode_req;
+    int            fullscreen;
+    int            has_last_cursor;
+    float          last_cursor_x;
+    float          last_cursor_y;
+    uint32_t       kb_mods;
 
     /* Wayland state */
     struct wl_display*  wl_dpy;
@@ -1687,6 +1758,12 @@ typedef struct {
     struct wl_proxy*    xdg_wm_base;
     struct wl_proxy*    xdg_surface;
     struct wl_proxy*    xdg_toplevel;
+    struct wl_proxy*    wl_rel_ptr_mgr;
+    struct wl_proxy*    wl_rel_ptr;
+    struct wl_proxy*    wl_ptr_constraints;
+    struct wl_proxy*    wl_locked_ptr;
+    struct wl_proxy*    wl_confined_ptr;
+    uint32_t            wl_pointer_serial;
     int                 wl_configured;
     int                 wl_pending_w;
     int                 wl_pending_h;
@@ -1964,6 +2041,18 @@ static int vl_load_xlib(void) {
     LOAD_X(XNextEvent);
     LOAD_X(XLookupKeysym);
 #undef LOAD_X
+#define LOAD_X_OPT(fn) do { g_xlib.fn = (PFN_##fn)dlsym(g_xlib.lib, #fn); } while (0)
+    LOAD_X_OPT(XGrabPointer);
+    LOAD_X_OPT(XUngrabPointer);
+    LOAD_X_OPT(XWarpPointer);
+    LOAD_X_OPT(XCreateBitmapFromData);
+    LOAD_X_OPT(XCreatePixmapCursor);
+    LOAD_X_OPT(XFreePixmap);
+    LOAD_X_OPT(XFreeCursor);
+    LOAD_X_OPT(XDefineCursor);
+    LOAD_X_OPT(XUndefineCursor);
+    LOAD_X_OPT(XSendEvent);
+#undef LOAD_X_OPT
     g_xlib.loaded = 1;
     return 1;
 }
@@ -1990,6 +2079,10 @@ static int vl_load_wayland(void) {
     LOAD_WL_SYM(wl_proxy_marshal_constructor_versioned);
     LOAD_WL_SYM(wl_proxy_marshal);
 #undef LOAD_WL_SYM
+    g_wl.wl_display_get_fd = (PFN_wl_display_get_fd)dlsym(g_wl.lib, "wl_display_get_fd");
+    g_wl.wl_display_prepare_read = (PFN_wl_display_prepare_read)dlsym(g_wl.lib, "wl_display_prepare_read");
+    g_wl.wl_display_read_events = (PFN_wl_display_read_events)dlsym(g_wl.lib, "wl_display_read_events");
+    g_wl.wl_display_cancel_read = (PFN_wl_display_cancel_read)dlsym(g_wl.lib, "wl_display_cancel_read");
 #define LOAD_WL_IF(name) \
     do { g_wl.name = (const struct wl_interface*)dlsym(g_wl.lib, #name); if (!g_wl.name) { dlclose(g_wl.lib); g_wl.lib = NULL; g_wl.loaded = -1; return 0; } } while (0)
     LOAD_WL_IF(wl_registry_interface);
@@ -2852,14 +2945,281 @@ static const struct wl_message xdg_toplevel_reqs[] = {
     { "set_parent", "?o", wl_types_null },
     { "set_title", "s", wl_types_null },
     { "set_app_id", "s", wl_types_null },
+    { "show_window_menu", "ouii", wl_types_null },
+    { "move", "ou", wl_types_null },
+    { "resize", "ouu", wl_types_null },
+    { "set_max_size", "ii", wl_types_null },
+    { "set_min_size", "ii", wl_types_null },
+    { "set_maximized", "", wl_types_null },
+    { "unset_maximized", "", wl_types_null },
+    { "set_fullscreen", "?o", wl_types_null },
+    { "unset_fullscreen", "", wl_types_null },
+    { "set_minimized", "", wl_types_null },
 };
 static const struct wl_message xdg_toplevel_evts[] = {
     { "configure", "iia", wl_types_null },
     { "close", "", wl_types_null },
 };
 static const struct wl_interface wl_if_xdg_toplevel = {
-    "xdg_toplevel", 2, 4, xdg_toplevel_reqs, 2, xdg_toplevel_evts
+    "xdg_toplevel", 2, 14, xdg_toplevel_reqs, 2, xdg_toplevel_evts
 };
+
+/* zwp_relative_pointer_v1 + manager (version 1) */
+static const struct wl_message zwp_rel_ptr_reqs[] = {
+    { "destroy", "", wl_types_null },
+};
+static const struct wl_message zwp_rel_ptr_evts[] = {
+    { "relative_motion", "uuffff", wl_types_null },
+};
+static const struct wl_interface wl_if_zwp_rel_ptr = {
+    "zwp_relative_pointer_v1", 1, 1, zwp_rel_ptr_reqs, 1, zwp_rel_ptr_evts
+};
+static const struct wl_interface* wl_types_get_rel_ptr[2] = { &wl_if_zwp_rel_ptr, NULL };
+static const struct wl_message zwp_rel_ptr_mgr_reqs[] = {
+    { "destroy", "", wl_types_null },
+    { "get_relative_pointer", "no", wl_types_get_rel_ptr },
+};
+static const struct wl_interface wl_if_zwp_rel_ptr_mgr = {
+    "zwp_relative_pointer_manager_v1", 1, 2, zwp_rel_ptr_mgr_reqs, 0, NULL
+};
+
+/* zwp_pointer_constraints_v1 + locked/confined pointer (version 1) */
+static const struct wl_message zwp_locked_ptr_reqs[] = {
+    { "destroy", "", wl_types_null },
+    { "set_cursor_position_hint", "ff", wl_types_null },
+    { "set_region", "?o", wl_types_null },
+};
+static const struct wl_message zwp_locked_ptr_evts[] = {
+    { "locked", "", wl_types_null },
+    { "unlocked", "", wl_types_null },
+};
+static const struct wl_interface wl_if_zwp_locked_ptr = {
+    "zwp_locked_pointer_v1", 1, 3, zwp_locked_ptr_reqs, 2, zwp_locked_ptr_evts
+};
+static const struct wl_message zwp_confined_ptr_reqs[] = {
+    { "destroy", "", wl_types_null },
+    { "set_region", "?o", wl_types_null },
+};
+static const struct wl_message zwp_confined_ptr_evts[] = {
+    { "confined", "", wl_types_null },
+    { "unconfined", "", wl_types_null },
+};
+static const struct wl_interface wl_if_zwp_confined_ptr = {
+    "zwp_confined_pointer_v1", 1, 2, zwp_confined_ptr_reqs, 2, zwp_confined_ptr_evts
+};
+static const struct wl_interface* wl_types_lock_ptr[5] = { &wl_if_zwp_locked_ptr, NULL, NULL, NULL, NULL };
+static const struct wl_interface* wl_types_confine_ptr[5] = { &wl_if_zwp_confined_ptr, NULL, NULL, NULL, NULL };
+static const struct wl_message zwp_ptr_constraints_reqs[] = {
+    { "destroy", "", wl_types_null },
+    { "lock_pointer", "noo?ou", wl_types_lock_ptr },
+    { "confine_pointer", "noo?ou", wl_types_confine_ptr },
+};
+static const struct wl_interface wl_if_zwp_ptr_constraints = {
+    "zwp_pointer_constraints_v1", 1, 3, zwp_ptr_constraints_reqs, 0, NULL
+};
+
+static void wl_on_rel_motion(void* data, struct wl_proxy* p,
+                             uint32_t ut_hi, uint32_t ut_lo,
+                             int32_t dx, int32_t dy,
+                             int32_t dx_unaccel, int32_t dy_unaccel) {
+    (void)p; (void)ut_hi; (void)ut_lo; (void)dx; (void)dy;
+    VLWindow* w = (VLWindow*)data;
+    VLWindowEvent ev = {0};
+    ev.kind = VL_EVT_MOUSE_MOTION;
+    ev.x = (float)dx_unaccel / 256.0f;
+    ev.y = (float)dy_unaccel / 256.0f;
+    vl_push_event(w, &ev);
+}
+static const struct {
+    void (*relative_motion)(void*, struct wl_proxy*, uint32_t, uint32_t, int32_t, int32_t, int32_t, int32_t);
+} g_wl_rel_ptr_listener = { wl_on_rel_motion };
+
+static void wl_on_ptr_enter(void* data, struct wl_proxy* p, uint32_t serial,
+                            struct wl_proxy* surf, int32_t sx, int32_t sy) {
+    (void)surf;
+    VLWindow* w = (VLWindow*)data;
+    w->wl_pointer_serial = serial;
+    if (!w->cursor_visible) {
+        g_wl.wl_proxy_marshal(p, 0, serial, NULL, 0, 0); /* set_cursor(NULL) hides cursor */
+    }
+    float fx = (float)sx / 256.0f;
+    float fy = (float)sy / 256.0f;
+    w->last_cursor_x = fx;
+    w->last_cursor_y = fy;
+    w->has_last_cursor = 1;
+    VLWindowEvent ev = {0};
+    ev.kind = VL_EVT_CURSOR_ENTERED;
+    vl_push_event(w, &ev);
+    ev.kind = VL_EVT_CURSOR_MOVED;
+    ev.x = fx;
+    ev.y = fy;
+    vl_push_event(w, &ev);
+}
+static void wl_on_ptr_leave(void* data, struct wl_proxy* p, uint32_t serial, struct wl_proxy* surf) {
+    (void)p; (void)serial; (void)surf;
+    VLWindow* w = (VLWindow*)data;
+    w->has_last_cursor = 0;
+    VLWindowEvent ev = {0};
+    ev.kind = VL_EVT_CURSOR_LEFT;
+    vl_push_event(w, &ev);
+}
+static void wl_on_ptr_motion(void* data, struct wl_proxy* p, uint32_t time_ms, int32_t sx, int32_t sy) {
+    (void)p; (void)time_ms;
+    VLWindow* w = (VLWindow*)data;
+    float fx = (float)sx / 256.0f;
+    float fy = (float)sy / 256.0f;
+    if (!w->wl_rel_ptr && w->has_last_cursor) {
+        float dx = fx - w->last_cursor_x;
+        float dy = fy - w->last_cursor_y;
+        if (dx != 0.0f || dy != 0.0f) {
+            VLWindowEvent mev = {0};
+            mev.kind = VL_EVT_MOUSE_MOTION;
+            mev.x = dx;
+            mev.y = dy;
+            vl_push_event(w, &mev);
+        }
+    }
+    w->last_cursor_x = fx;
+    w->last_cursor_y = fy;
+    w->has_last_cursor = 1;
+    VLWindowEvent ev = {0};
+    ev.kind = VL_EVT_CURSOR_MOVED;
+    ev.x = fx;
+    ev.y = fy;
+    vl_push_event(w, &ev);
+}
+static void wl_on_ptr_button(void* data, struct wl_proxy* p, uint32_t serial,
+                             uint32_t time_ms, uint32_t button, uint32_t state) {
+    (void)p; (void)serial; (void)time_ms;
+    VLWindow* w = (VLWindow*)data;
+    VLWindowEvent ev = {0};
+    ev.kind = VL_EVT_MOUSE_BUTTON;
+    ev.code = button;
+    ev.state = state ? 1u : 0u;
+    vl_push_event(w, &ev);
+}
+static void wl_on_ptr_axis(void* data, struct wl_proxy* p, uint32_t time_ms, uint32_t axis, int32_t value) {
+    (void)p; (void)time_ms;
+    VLWindow* w = (VLWindow*)data;
+    float v = -((float)value / 256.0f) / 10.0f;
+    VLWindowEvent ev = {0};
+    ev.kind = VL_EVT_MOUSE_WHEEL;
+    if (axis == 0u) ev.y = v; else ev.x = v;
+    vl_push_event(w, &ev);
+}
+static void wl_on_ptr_frame(void* data, struct wl_proxy* p) { (void)data; (void)p; }
+static void wl_on_ptr_axis_source(void* data, struct wl_proxy* p, uint32_t s) { (void)data; (void)p; (void)s; }
+static void wl_on_ptr_axis_stop(void* data, struct wl_proxy* p, uint32_t t, uint32_t a) { (void)data; (void)p; (void)t; (void)a; }
+static void wl_on_ptr_axis_discrete(void* data, struct wl_proxy* p, uint32_t a, int32_t d) { (void)data; (void)p; (void)a; (void)d; }
+static const struct {
+    void (*enter)(void*, struct wl_proxy*, uint32_t, struct wl_proxy*, int32_t, int32_t);
+    void (*leave)(void*, struct wl_proxy*, uint32_t, struct wl_proxy*);
+    void (*motion)(void*, struct wl_proxy*, uint32_t, int32_t, int32_t);
+    void (*button)(void*, struct wl_proxy*, uint32_t, uint32_t, uint32_t, uint32_t);
+    void (*axis)(void*, struct wl_proxy*, uint32_t, uint32_t, int32_t);
+    void (*frame)(void*, struct wl_proxy*);
+    void (*axis_source)(void*, struct wl_proxy*, uint32_t);
+    void (*axis_stop)(void*, struct wl_proxy*, uint32_t, uint32_t);
+    void (*axis_discrete)(void*, struct wl_proxy*, uint32_t, int32_t);
+} g_wl_pointer_listener = {
+    wl_on_ptr_enter, wl_on_ptr_leave, wl_on_ptr_motion,
+    wl_on_ptr_button, wl_on_ptr_axis, wl_on_ptr_frame,
+    wl_on_ptr_axis_source, wl_on_ptr_axis_stop, wl_on_ptr_axis_discrete
+};
+
+static void wl_on_kb_keymap(void* data, struct wl_proxy* p, uint32_t fmt, int32_t fd, uint32_t sz) {
+    (void)data; (void)p; (void)fmt; (void)sz;
+    if (fd >= 0) close(fd);
+}
+static void wl_on_kb_enter(void* data, struct wl_proxy* p, uint32_t serial, struct wl_proxy* surf, void* keys) {
+    (void)p; (void)serial; (void)surf; (void)keys;
+    VLWindow* w = (VLWindow*)data;
+    VLWindowEvent ev = {0};
+    ev.kind = VL_EVT_FOCUSED;
+    ev.state = 1u;
+    vl_push_event(w, &ev);
+}
+static void wl_on_kb_leave(void* data, struct wl_proxy* p, uint32_t serial, struct wl_proxy* surf) {
+    (void)p; (void)serial; (void)surf;
+    VLWindow* w = (VLWindow*)data;
+    VLWindowEvent ev = {0};
+    ev.kind = VL_EVT_FOCUSED;
+    ev.state = 0u;
+    vl_push_event(w, &ev);
+}
+static void wl_on_kb_key(void* data, struct wl_proxy* p, uint32_t serial, uint32_t time_ms, uint32_t key, uint32_t state) {
+    (void)p; (void)serial; (void)time_ms;
+    VLWindow* w = (VLWindow*)data;
+    VLWindowEvent ev = {0};
+    ev.kind = VL_EVT_KEY;
+    ev.code = 0x80000000u | key; /* evdev scancode flag */
+    ev.state = state ? 1u : 0u;
+    ev.a = (int32_t)w->kb_mods;
+    vl_push_event(w, &ev);
+}
+static void wl_on_kb_modifiers(void* data, struct wl_proxy* p, uint32_t serial,
+                               uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
+    (void)p; (void)serial; (void)latched; (void)group;
+    VLWindow* w = (VLWindow*)data;
+    w->kb_mods = depressed | locked;
+}
+static void wl_on_kb_repeat(void* data, struct wl_proxy* p, int32_t rate, int32_t delay) {
+    (void)data; (void)p; (void)rate; (void)delay;
+}
+static const struct {
+    void (*keymap)(void*, struct wl_proxy*, uint32_t, int32_t, uint32_t);
+    void (*enter)(void*, struct wl_proxy*, uint32_t, struct wl_proxy*, void*);
+    void (*leave)(void*, struct wl_proxy*, uint32_t, struct wl_proxy*);
+    void (*key)(void*, struct wl_proxy*, uint32_t, uint32_t, uint32_t, uint32_t);
+    void (*modifiers)(void*, struct wl_proxy*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    void (*repeat_info)(void*, struct wl_proxy*, int32_t, int32_t);
+} g_wl_keyboard_listener = {
+    wl_on_kb_keymap, wl_on_kb_enter, wl_on_kb_leave,
+    wl_on_kb_key, wl_on_kb_modifiers, wl_on_kb_repeat
+};
+
+static void wl_bind_rel_pointer_if_ready(VLWindow* w) {
+    if (!w->wl_rel_ptr && w->wl_rel_ptr_mgr && w->wl_pointer) {
+        w->wl_rel_ptr = g_wl.wl_proxy_marshal_constructor(
+            w->wl_rel_ptr_mgr, 1, &wl_if_zwp_rel_ptr, NULL, w->wl_pointer);
+        if (w->wl_rel_ptr) {
+            g_wl.wl_proxy_add_listener(w->wl_rel_ptr, (void(**)(void))&g_wl_rel_ptr_listener, w);
+        }
+    }
+}
+
+static void wl_on_seat_capabilities(void* data, struct wl_proxy* seat, uint32_t caps) {
+    VLWindow* w = (VLWindow*)data;
+    if ((caps & 1u) && !w->wl_pointer) {
+        w->wl_pointer = g_wl.wl_proxy_marshal_constructor(seat, 0, g_wl.wl_pointer_interface, NULL);
+        if (w->wl_pointer) {
+            g_wl.wl_proxy_add_listener(w->wl_pointer, (void(**)(void))&g_wl_pointer_listener, w);
+            wl_bind_rel_pointer_if_ready(w);
+        }
+    } else if (!(caps & 1u) && w->wl_pointer) {
+        if (w->wl_rel_ptr) { g_wl.wl_proxy_marshal(w->wl_rel_ptr, 0); g_wl.wl_proxy_destroy(w->wl_rel_ptr); w->wl_rel_ptr = NULL; }
+        g_wl.wl_proxy_marshal(w->wl_pointer, 1); /* release */
+        g_wl.wl_proxy_destroy(w->wl_pointer);
+        w->wl_pointer = NULL;
+    }
+    if ((caps & 2u) && !w->wl_keyboard) {
+        w->wl_keyboard = g_wl.wl_proxy_marshal_constructor(seat, 1, g_wl.wl_keyboard_interface, NULL);
+        if (w->wl_keyboard) {
+            g_wl.wl_proxy_add_listener(w->wl_keyboard, (void(**)(void))&g_wl_keyboard_listener, w);
+        }
+    } else if (!(caps & 2u) && w->wl_keyboard) {
+        g_wl.wl_proxy_marshal(w->wl_keyboard, 0); /* release */
+        g_wl.wl_proxy_destroy(w->wl_keyboard);
+        w->wl_keyboard = NULL;
+    }
+}
+static void wl_on_seat_name(void* data, struct wl_proxy* seat, const char* name) {
+    (void)data; (void)seat; (void)name;
+}
+static const struct {
+    void (*capabilities)(void*, struct wl_proxy*, uint32_t);
+    void (*name)(void*, struct wl_proxy*, const char*);
+} g_wl_seat_listener = { wl_on_seat_capabilities, wl_on_seat_name };
 
 static void wl_on_xdg_wm_base_ping(void* data, struct wl_proxy* proxy, uint32_t serial) {
     (void)data;
@@ -2920,6 +3280,17 @@ static void wl_on_registry_global(void* data, struct wl_proxy* reg, uint32_t nam
     } else if (strcmp(iface, "xdg_wm_base") == 0 && !w->xdg_wm_base) {
         uint32_t v = ver < 2u ? ver : 2u;
         w->xdg_wm_base = g_wl.wl_proxy_marshal_constructor_versioned(reg, 0, &wl_if_xdg_wm_base, v, name, "xdg_wm_base", v, NULL);
+    } else if (strcmp(iface, "wl_seat") == 0 && !w->wl_seat) {
+        uint32_t v = ver < 5u ? ver : 5u;
+        w->wl_seat = g_wl.wl_proxy_marshal_constructor_versioned(reg, 0, g_wl.wl_seat_interface, v, name, "wl_seat", v, NULL);
+        if (w->wl_seat) {
+            g_wl.wl_proxy_add_listener(w->wl_seat, (void(**)(void))&g_wl_seat_listener, w);
+        }
+    } else if (strcmp(iface, "zwp_relative_pointer_manager_v1") == 0 && !w->wl_rel_ptr_mgr) {
+        w->wl_rel_ptr_mgr = g_wl.wl_proxy_marshal_constructor_versioned(reg, 0, &wl_if_zwp_rel_ptr_mgr, 1u, name, "zwp_relative_pointer_manager_v1", 1u, NULL);
+        wl_bind_rel_pointer_if_ready(w);
+    } else if (strcmp(iface, "zwp_pointer_constraints_v1") == 0 && !w->wl_ptr_constraints) {
+        w->wl_ptr_constraints = g_wl.wl_proxy_marshal_constructor_versioned(reg, 0, &wl_if_zwp_ptr_constraints, 1u, name, "zwp_pointer_constraints_v1", 1u, NULL);
     }
 }
 static void wl_on_registry_remove(void* data, struct wl_proxy* reg, uint32_t name) {
@@ -4128,6 +4499,9 @@ int32_t vl_vk_window_create(uint64_t ctx_handle, const uint8_t* title_ptr, uint3
     w->width = width;
     w->height = height;
     w->vsync = vsync ? 1 : 0;
+    w->cursor_visible = 1u;
+    w->cursor_grab_mode = VL_CURSOR_GRAB_NONE;
+    w->present_mode_req = vsync ? VL_PRESENT_FIFO : VL_PRESENT_MAILBOX;
 
     int rc = vl_load_wsi_funcs(c, w);
     if (rc != VL_VK_OK) {
@@ -4155,6 +4529,7 @@ int32_t vl_vk_window_create(uint64_t ctx_handle, const uint8_t* title_ptr, uint3
                 g_xlib.XSelectInput(w->x_dpy, w->x_win,
                                     VL_X_KeyPressMask | VL_X_KeyReleaseMask |
                                     VL_X_ButtonPressMask | VL_X_ButtonReleaseMask |
+                                    VL_X_EnterWindowMask | VL_X_LeaveWindowMask |
                                     VL_X_PointerMotionMask | VL_X_ExposureMask |
                                     VL_X_StructureNotify | VL_X_FocusChangeMask);
                 g_xlib.XStoreName(w->x_dpy, w->x_win, win_title);
@@ -4344,18 +4719,70 @@ int32_t vl_vk_window_poll_events(uint64_t win_handle, VLWindowEvent* out_events,
                     ev.kind = VL_EVT_FOCUSED; ev.state = 1; vl_push_event(w, &ev); break;
                 case VL_X_FocusOut:
                     ev.kind = VL_EVT_FOCUSED; ev.state = 0; vl_push_event(w, &ev); break;
-                case VL_X_MotionNotify:
-                    ev.kind = VL_EVT_CURSOR_MOVED;
-                    ev.x = (float)xev.xmotion.x;
-                    ev.y = (float)xev.xmotion.y;
-                    vl_push_event(w, &ev);
+                case VL_X_EnterNotify:
+                    w->has_last_cursor = 0;
+                    ev.kind = VL_EVT_CURSOR_ENTERED; vl_push_event(w, &ev); break;
+                case VL_X_LeaveNotify:
+                    w->has_last_cursor = 0;
+                    ev.kind = VL_EVT_CURSOR_LEFT; vl_push_event(w, &ev); break;
+                case VL_X_MotionNotify: {
+                    float mx = (float)xev.xmotion.x;
+                    float my = (float)xev.xmotion.y;
+                    if (w->cursor_grab_mode == VL_CURSOR_GRAB_LOCKED) {
+                        int cx = (int)(w->width / 2u);
+                        int cy = (int)(w->height / 2u);
+                        if (w->x_warping && xev.xmotion.x == cx && xev.xmotion.y == cy) {
+                            w->x_warping = 0;
+                            break;
+                        }
+                        float dx = mx - (float)cx;
+                        float dy = my - (float)cy;
+                        if (dx != 0.0f || dy != 0.0f) {
+                            VLWindowEvent mev = {0};
+                            mev.kind = VL_EVT_MOUSE_MOTION;
+                            mev.x = dx;
+                            mev.y = dy;
+                            vl_push_event(w, &mev);
+                            if (g_xlib.XWarpPointer) {
+                                w->x_warping = 1;
+                                g_xlib.XWarpPointer(w->x_dpy, 0, w->x_win, 0, 0, 0, 0, cx, cy);
+                                g_xlib.XFlush(w->x_dpy);
+                            }
+                        }
+                    } else {
+                        if (w->has_last_cursor) {
+                            float dx = mx - w->last_cursor_x;
+                            float dy = my - w->last_cursor_y;
+                            if (dx != 0.0f || dy != 0.0f) {
+                                VLWindowEvent mev = {0};
+                                mev.kind = VL_EVT_MOUSE_MOTION;
+                                mev.x = dx;
+                                mev.y = dy;
+                                vl_push_event(w, &mev);
+                            }
+                        }
+                        w->last_cursor_x = mx;
+                        w->last_cursor_y = my;
+                        w->has_last_cursor = 1;
+                        ev.kind = VL_EVT_CURSOR_MOVED;
+                        ev.x = mx;
+                        ev.y = my;
+                        vl_push_event(w, &ev);
+                    }
                     break;
+                }
                 case VL_X_ButtonPress:
                 case VL_X_ButtonRelease:
                     if (xev.xbutton.button == 4 || xev.xbutton.button == 5) {
                         if (xev.type == VL_X_ButtonPress) {
                             ev.kind = VL_EVT_MOUSE_WHEEL;
                             ev.y = (xev.xbutton.button == 4) ? 1.0f : -1.0f;
+                            vl_push_event(w, &ev);
+                        }
+                    } else if (xev.xbutton.button == 6 || xev.xbutton.button == 7) {
+                        if (xev.type == VL_X_ButtonPress) {
+                            ev.kind = VL_EVT_MOUSE_WHEEL;
+                            ev.x = (xev.xbutton.button == 6) ? 1.0f : -1.0f;
                             vl_push_event(w, &ev);
                         }
                     } else {
@@ -4371,6 +4798,7 @@ int32_t vl_vk_window_poll_events(uint64_t win_handle, VLWindowEvent* out_events,
                     ev.kind = VL_EVT_KEY;
                     ev.code = (uint32_t)ks;
                     ev.state = (xev.type == VL_X_KeyPress) ? 1u : 0u;
+                    ev.a = (int32_t)xev.xkey.state; /* ShiftMask=1, LockMask=2 */
                     vl_push_event(w, &ev);
                     break;
                 }
@@ -4385,6 +4813,23 @@ int32_t vl_vk_window_poll_events(uint64_t win_handle, VLWindowEvent* out_events,
     } else if (w->backend == VL_WIN_BACKEND_WAYLAND && w->wl_dpy) {
         g_wl.wl_display_dispatch_pending(w->wl_dpy);
         g_wl.wl_display_flush(w->wl_dpy);
+        if (g_wl.wl_display_get_fd && g_wl.wl_display_prepare_read &&
+            g_wl.wl_display_read_events && g_wl.wl_display_cancel_read) {
+            if (g_wl.wl_display_prepare_read(w->wl_dpy) == 0) {
+                struct pollfd pfd;
+                pfd.fd = g_wl.wl_display_get_fd(w->wl_dpy);
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+                    g_wl.wl_display_read_events(w->wl_dpy);
+                    g_wl.wl_display_dispatch_pending(w->wl_dpy);
+                } else {
+                    g_wl.wl_display_cancel_read(w->wl_dpy);
+                }
+            } else {
+                g_wl.wl_display_dispatch_pending(w->wl_dpy);
+            }
+        }
     }
 
     int32_t n = 0;
@@ -4518,6 +4963,132 @@ int32_t vl_vk_window_present_frame(uint64_t win_handle,
     return VL_VK_OK;
 }
 
+int32_t vl_vk_window_set_cursor_options(uint64_t win_handle, uint32_t visible, uint32_t grab_mode) {
+    VLWindow* w = vl_get_win(win_handle);
+    if (!w) return VL_VK_ERR_INVALID_HANDLE;
+    if (grab_mode > VL_CURSOR_GRAB_LOCKED) return VL_VK_ERR_INVALID_ARG;
+    w->cursor_visible = visible ? 1u : 0u;
+    w->cursor_grab_mode = grab_mode;
+
+    if (w->backend == VL_WIN_BACKEND_X11 && w->x_dpy && w->x_win) {
+        if (!w->cursor_visible) {
+            if (!w->x_blank_cursor && g_xlib.XCreateBitmapFromData && g_xlib.XCreatePixmapCursor) {
+                static const char zero_bits[1] = { 0 };
+                XID bm = g_xlib.XCreateBitmapFromData(w->x_dpy, w->x_win, zero_bits, 1, 1);
+                if (bm) {
+                    VL_XColor black;
+                    memset(&black, 0, sizeof(black));
+                    w->x_blank_cursor = g_xlib.XCreatePixmapCursor(w->x_dpy, bm, bm, &black, &black, 0, 0);
+                    if (g_xlib.XFreePixmap) g_xlib.XFreePixmap(w->x_dpy, bm);
+                }
+            }
+            if (w->x_blank_cursor && g_xlib.XDefineCursor) {
+                g_xlib.XDefineCursor(w->x_dpy, w->x_win, w->x_blank_cursor);
+            }
+        } else if (g_xlib.XUndefineCursor) {
+            g_xlib.XUndefineCursor(w->x_dpy, w->x_win);
+        }
+        if (grab_mode == VL_CURSOR_GRAB_NONE) {
+            if (g_xlib.XUngrabPointer) g_xlib.XUngrabPointer(w->x_dpy, VL_X_CurrentTime);
+            w->x_warping = 0;
+        } else {
+            if (g_xlib.XGrabPointer) {
+                unsigned int mask = (unsigned int)(VL_X_ButtonPressMask | VL_X_ButtonReleaseMask | VL_X_PointerMotionMask);
+                g_xlib.XGrabPointer(w->x_dpy, w->x_win, 1, mask,
+                                    VL_X_GrabModeAsync, VL_X_GrabModeAsync,
+                                    w->x_win, w->cursor_visible ? 0 : w->x_blank_cursor,
+                                    VL_X_CurrentTime);
+            }
+            if (grab_mode == VL_CURSOR_GRAB_LOCKED && g_xlib.XWarpPointer) {
+                w->x_warping = 1;
+                g_xlib.XWarpPointer(w->x_dpy, 0, w->x_win, 0, 0, 0, 0, (int)(w->width / 2u), (int)(w->height / 2u));
+            }
+        }
+        g_xlib.XFlush(w->x_dpy);
+    } else if (w->backend == VL_WIN_BACKEND_WAYLAND && w->wl_dpy) {
+        if (w->wl_locked_ptr) {
+            g_wl.wl_proxy_marshal(w->wl_locked_ptr, 0);
+            g_wl.wl_proxy_destroy(w->wl_locked_ptr);
+            w->wl_locked_ptr = NULL;
+        }
+        if (w->wl_confined_ptr) {
+            g_wl.wl_proxy_marshal(w->wl_confined_ptr, 0);
+            g_wl.wl_proxy_destroy(w->wl_confined_ptr);
+            w->wl_confined_ptr = NULL;
+        }
+        if (w->wl_pointer && !w->cursor_visible) {
+            g_wl.wl_proxy_marshal(w->wl_pointer, 0, w->wl_pointer_serial, NULL, 0, 0);
+        }
+        if (w->wl_ptr_constraints && w->wl_surface && w->wl_pointer) {
+            if (grab_mode == VL_CURSOR_GRAB_LOCKED) {
+                w->wl_locked_ptr = g_wl.wl_proxy_marshal_constructor(
+                    w->wl_ptr_constraints, 1, &wl_if_zwp_locked_ptr,
+                    NULL, w->wl_surface, w->wl_pointer, NULL, 2u /* PERSISTENT */);
+            } else if (grab_mode == VL_CURSOR_GRAB_CONFINED) {
+                w->wl_confined_ptr = g_wl.wl_proxy_marshal_constructor(
+                    w->wl_ptr_constraints, 2, &wl_if_zwp_confined_ptr,
+                    NULL, w->wl_surface, w->wl_pointer, NULL, 2u /* PERSISTENT */);
+            }
+        }
+        g_wl.wl_display_flush(w->wl_dpy);
+    }
+    return VL_VK_OK;
+}
+
+int32_t vl_vk_window_set_fullscreen(uint64_t win_handle, uint32_t fullscreen) {
+    VLWindow* w = vl_get_win(win_handle);
+    if (!w) return VL_VK_ERR_INVALID_HANDLE;
+    w->fullscreen = fullscreen ? 1 : 0;
+    if (w->backend == VL_WIN_BACKEND_X11 && w->x_dpy && w->x_win && g_xlib.XSendEvent) {
+        Atom wm_state = g_xlib.XInternAtom(w->x_dpy, "_NET_WM_STATE", 0);
+        Atom wm_fs = g_xlib.XInternAtom(w->x_dpy, "_NET_WM_STATE_FULLSCREEN", 0);
+        int scr = g_xlib.XDefaultScreen(w->x_dpy);
+        XID root = g_xlib.XRootWindow(w->x_dpy, scr);
+        VL_XEvent xev;
+        memset(&xev, 0, sizeof(xev));
+        xev.type = VL_X_ClientMessage;
+        xev.xclient.window = w->x_win;
+        xev.xclient.message_type = wm_state;
+        xev.xclient.format = 32;
+        xev.xclient.data.l[0] = w->fullscreen ? 1L : 0L; /* _NET_WM_STATE_ADD / REMOVE */
+        xev.xclient.data.l[1] = (long)wm_fs;
+        xev.xclient.data.l[2] = 0;
+        xev.xclient.data.l[3] = 1L;
+        g_xlib.XSendEvent(w->x_dpy, root, 0, VL_X_SubstructureRedirectMask | VL_X_SubstructureNotifyMask, &xev);
+        g_xlib.XFlush(w->x_dpy);
+    } else if (w->backend == VL_WIN_BACKEND_WAYLAND && w->xdg_toplevel) {
+        if (w->fullscreen) {
+            g_wl.wl_proxy_marshal(w->xdg_toplevel, 11, NULL); /* set_fullscreen(NULL) */
+        } else {
+            g_wl.wl_proxy_marshal(w->xdg_toplevel, 12);       /* unset_fullscreen() */
+        }
+        g_wl.wl_display_flush(w->wl_dpy);
+    }
+    return VL_VK_OK;
+}
+
+int32_t vl_vk_window_set_present_mode(uint64_t win_handle, uint32_t mode) {
+    VLWindow* w = vl_get_win(win_handle);
+    if (!w) return VL_VK_ERR_INVALID_HANDLE;
+    VLContext* c = vl_get_ctx(w->ctx_handle);
+    if (!c) return VL_VK_ERR_INVALID_HANDLE;
+    w->present_mode_req = mode;
+    if (mode == VL_PRESENT_FIFO || mode == VL_PRESENT_FIFO_RELAXED) {
+        w->vsync = 1;
+        w->prefer_immediate = 0;
+    } else if (mode == VL_PRESENT_IMMEDIATE) {
+        w->vsync = 0;
+        w->prefer_immediate = 1;
+    } else {
+        w->vsync = 0;
+        w->prefer_immediate = 0;
+    }
+    if (w->swapchain) {
+        return vl_create_swapchain_resources(c, w);
+    }
+    return VL_VK_OK;
+}
+
 int32_t vl_vk_window_destroy(uint64_t win_handle) {
     VLWindow* w = vl_get_win(win_handle);
     if (!w) return VL_VK_ERR_INVALID_HANDLE;
@@ -4535,9 +5106,23 @@ int32_t vl_vk_window_destroy(uint64_t win_handle) {
         if (w->surface && w->vkDestroySurfaceKHR) w->vkDestroySurfaceKHR(c->instance, w->surface, NULL);
     }
     if (w->backend == VL_WIN_BACKEND_X11) {
+        if (w->x_dpy && w->cursor_grab_mode != VL_CURSOR_GRAB_NONE && g_xlib.XUngrabPointer) {
+            g_xlib.XUngrabPointer(w->x_dpy, VL_X_CurrentTime);
+        }
+        if (w->x_dpy && w->x_blank_cursor && g_xlib.XFreeCursor) {
+            g_xlib.XFreeCursor(w->x_dpy, w->x_blank_cursor);
+        }
         if (w->x_dpy && w->x_win) g_xlib.XDestroyWindow(w->x_dpy, w->x_win);
         if (w->x_dpy) g_xlib.XCloseDisplay(w->x_dpy);
     } else if (w->backend == VL_WIN_BACKEND_WAYLAND && w->wl_dpy) {
+        if (w->wl_locked_ptr)    { g_wl.wl_proxy_marshal(w->wl_locked_ptr, 0); g_wl.wl_proxy_destroy(w->wl_locked_ptr); }
+        if (w->wl_confined_ptr)  { g_wl.wl_proxy_marshal(w->wl_confined_ptr, 0); g_wl.wl_proxy_destroy(w->wl_confined_ptr); }
+        if (w->wl_rel_ptr)       { g_wl.wl_proxy_marshal(w->wl_rel_ptr, 0); g_wl.wl_proxy_destroy(w->wl_rel_ptr); }
+        if (w->wl_rel_ptr_mgr)   { g_wl.wl_proxy_marshal(w->wl_rel_ptr_mgr, 0); g_wl.wl_proxy_destroy(w->wl_rel_ptr_mgr); }
+        if (w->wl_ptr_constraints) { g_wl.wl_proxy_marshal(w->wl_ptr_constraints, 0); g_wl.wl_proxy_destroy(w->wl_ptr_constraints); }
+        if (w->wl_pointer)       { g_wl.wl_proxy_marshal(w->wl_pointer, 1); g_wl.wl_proxy_destroy(w->wl_pointer); }
+        if (w->wl_keyboard)      { g_wl.wl_proxy_marshal(w->wl_keyboard, 0); g_wl.wl_proxy_destroy(w->wl_keyboard); }
+        if (w->wl_seat)          g_wl.wl_proxy_destroy(w->wl_seat);
         if (w->xdg_toplevel) { g_wl.wl_proxy_marshal(w->xdg_toplevel, 0); g_wl.wl_proxy_destroy(w->xdg_toplevel); }
         if (w->xdg_surface)  { g_wl.wl_proxy_marshal(w->xdg_surface, 0); g_wl.wl_proxy_destroy(w->xdg_surface); }
         if (w->wl_surface)   g_wl.wl_proxy_destroy(w->wl_surface);

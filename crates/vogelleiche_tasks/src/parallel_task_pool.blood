@@ -1,0 +1,163 @@
+namespace vogelleiche_tasks
+
+/// Creates the three default task pools (`IO`, `AsyncCompute`, `Compute`) sized from the
+/// active multi-threaded `std.tasks.Tasks` host core count (`std.tasks.Tasks.width()`).
+pub fn TaskPoolOptions.create_host_pools(
+    opts: TaskPoolOptions,
+) -> DefaultTaskPools needs { std.tasks.Tasks } {
+    opts.create_default_pools(available_parallelism_tasks())
+}
+
+/// Executes `f` across `items` in parallel on real OS worker threads via `std.tasks.Tasks`,
+/// preserving input order.
+pub fn TaskPool.par_map<T: ?Discard, U>(
+    pool: TaskPool,
+    items: [T],
+    f: |T| -> U from {},
+) -> Vec<U> needs { std.tasks.Tasks } {
+    let _ = pool.num_threads
+    std.tasks.par_map(items, f)
+}
+
+/// Executes `f` for every item in `items` in parallel on real OS worker threads.
+pub fn TaskPool.par_for<T>(
+    pool: TaskPool,
+    items: [T],
+    f: |T| -> () from {},
+) needs { std.tasks.Tasks } {
+    let _ = pool.num_threads
+    std.tasks.par_for(items, f)
+}
+
+/// Runs `n` indexed jobs `0..n` in parallel bounded by `pool.thread_num()` (at least 1).
+pub fn TaskPool.for_n<T: std.Portable>(
+    pool: TaskPool,
+    n: u64,
+    f: |u64| -> T from {},
+) -> Vec<T> needs { std.tasks.Tasks } {
+    if n == 0 {
+        return []
+    }
+    let width = if pool.num_threads == 0 { 1 } else { pool.num_threads }
+    std.tasks.for_n_bounded(n, width, f)
+}
+
+/// Runs `f` over `items` in parallel on `ComputeTaskPool`'s OS worker threads.
+pub fn ComputeTaskPool.par_map<T: ?Discard, U>(
+    p: ComputeTaskPool,
+    items: [T],
+    f: |T| -> U from {},
+) -> Vec<U> needs { std.tasks.Tasks } {
+    p.inner.par_map(items, f)
+}
+
+/// Runs `f` for each element of `items` in parallel on `ComputeTaskPool`'s OS worker threads.
+pub fn ComputeTaskPool.par_for<T>(
+    p: ComputeTaskPool,
+    items: [T],
+    f: |T| -> () from {},
+) needs { std.tasks.Tasks } {
+    p.inner.par_for(items, f)
+}
+
+/// Runs `n` indexed jobs `0..n` in parallel bounded by `AsyncComputeTaskPool.thread_num()`.
+pub fn AsyncComputeTaskPool.for_n<T: std.Portable>(
+    p: AsyncComputeTaskPool,
+    n: u64,
+    f: |u64| -> T from {},
+) -> Vec<T> needs { std.tasks.Tasks } {
+    p.inner.for_n(n, f)
+}
+
+/// Runs `n` indexed I/O jobs `0..n` in parallel bounded by `IoTaskPool.thread_num()`.
+pub fn IoTaskPool.for_n<T: std.Portable>(
+    p: IoTaskPool,
+    n: u64,
+    f: |u64| -> T from {},
+) -> Vec<T> needs { std.tasks.Tasks } {
+    p.inner.for_n(n, f)
+}
+
+/// Non-blocking receiver handle for a background multi-frame task result delivered over
+/// an atomic-RC `std.sync.Channel<T>`.
+///
+/// Mirrors Bevy's `Task<T>` polled per frame via `try_poll()` without stalling the render loop.
+pub linear struct AsyncHandle<T: std.Portable> {
+    priv rx: std.sync.Channel<T>
+    priv cancel_src: std.tasks.CancelSource
+    priv done: bool
+}
+
+/// Creates a paired `(std.sync.Sink<T>, std.tasks.CancelSource, AsyncHandle<T>)` for
+/// non-blocking multi-frame background work on `std.tasks.PoolTasks`.
+///
+/// Inside `fork { ... }`, call `std.sync.Sink.share(tx)` and `cancel.share()` to share the
+/// producer across OS worker threads with zero lock contention.
+pub fn async_channel<T: std.Portable>() -> (std.sync.Sink<T>, std.tasks.CancelSource, AsyncHandle<T>) {
+    let ch = std.sync.Channel.new<T>(1)
+    let tx = ch.sink()
+    let cancel_src = std.tasks.CancelSource.new()
+    let worker_cancel = cancel_src.share()
+    (
+        move tx,
+        move worker_cancel,
+        AsyncHandle { rx: move ch, cancel_src: move cancel_src, done: false },
+    )
+}
+
+/// Non-blocking single-frame poll: returns `.Ready(val)` if the background worker finished,
+/// or `.Pending` if still running (never blocks the frame loop).
+pub fn AsyncHandle.try_poll<T: std.Portable>(mut h: AsyncHandle<T>) -> Poll<T> {
+    if h.done {
+        return .Pending
+    }
+    let res = h.rx.try_recv()
+    if res.is_ok() {
+        h.done = true
+        let opt = res.ok()
+        return match move opt {
+            .Some(v) => .Ready(move v)
+            .None => .Pending
+        }
+    }
+    match res {
+        .Err(.Closed) => {
+            h.done = true
+            .Pending
+        }
+        _ => .Pending
+    }
+}
+
+/// Blocks until the background worker delivers its result, returning `.None` if aborted.
+pub fn AsyncHandle.wait<T: std.Portable>(move h: AsyncHandle<T>) -> Option<T> {
+    let AsyncHandle { rx, cancel_src, done } = h
+    let res: Option<T> = if done {
+        .None
+    } else {
+        match try rx.recv() {
+            .Ok(v) => .Some(move v)
+            .Err(_) => .None
+        }
+    }
+    std.sync.Channel.release(move rx)
+    cancel_src.close()
+    res
+}
+
+/// Requests cancellation and releases the handle immediately without blocking.
+pub fn AsyncHandle.cancel<T: std.Portable>(move h: AsyncHandle<T>) {
+    let AsyncHandle { rx, cancel_src, done } = h
+    let _ = done
+    cancel_src.cancel()
+    std.sync.Channel.release(move rx)
+    cancel_src.close()
+}
+
+/// Releases an already-completed handle cleanly.
+pub fn AsyncHandle.close<T: std.Portable>(move h: AsyncHandle<T>) {
+    let AsyncHandle { rx, cancel_src, done } = h
+    let _ = done
+    std.sync.Channel.release(move rx)
+    cancel_src.close()
+}

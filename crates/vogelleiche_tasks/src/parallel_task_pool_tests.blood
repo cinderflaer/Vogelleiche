@@ -1,0 +1,56 @@
+namespace vogelleiche_tasks
+
+test "parallel task pool runs real multi-threaded par_map, for_n, and non-blocking async handles" {
+    provide { std.tasks.PoolTasks } {
+        let host_width = available_parallelism_tasks()
+        assert(host_width >= 1)
+
+        let pools = TaskPoolOptions.default().create_host_pools()
+        assert(pools.compute.thread_num() >= 1)
+        assert(pools.async_compute.thread_num() >= 1)
+        assert(pools.io.thread_num() >= 1)
+
+        let nums: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8]
+        let doubled = pools.compute.par_map(nums.view_of(), |x| x * 2)
+        assert(doubled.len() == 8)
+        assert(doubled[0] == 2)
+        assert(doubled[7] == 16)
+
+        let squares = pools.async_compute.for_n(16, |i| i * i)
+        assert(squares.len() == 16)
+        assert(squares[0] == 0)
+        assert(squares[15] == 225)
+
+        // True non-blocking multi-frame AsyncHandle delivery across a real forked OS worker.
+        let (tx, cancel_w, handle) = async_channel<u64>()
+        scope {
+            let worker = fork {
+                let sink = std.sync.Sink.share(tx)
+                let c = cancel_w.share()
+                let sum: u64 = 0
+                for i in 1..=100 {
+                    if c.is_cancelled() {
+                        break
+                    }
+                    sum += i
+                }
+                let _ = sink.try_send(sum)
+                std.sync.Sink.release(move sink)
+                c.close()
+            }
+            let got = handle.wait()
+            assert(got == .Some(5050))
+            let _ = worker.join_ok()
+        }
+        std.sync.Sink.release(move tx)
+        cancel_w.close()
+
+        // Cancellation signal propagates to worker cleanly.
+        let (tx2, cancel_w2, handle2) = async_channel<u64>()
+        assert(!cancel_w2.is_cancelled())
+        handle2.cancel()
+        assert(cancel_w2.is_cancelled())
+        std.sync.Sink.release(move tx2)
+        cancel_w2.close()
+    }
+}
