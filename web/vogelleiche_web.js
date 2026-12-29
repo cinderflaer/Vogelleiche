@@ -66,6 +66,8 @@
   let statePtr = 0;
   let fbPtr = 0;
   let streamPtr = 0;
+  let shadowPtr = 0;
+  let atlasPtr = 0;
   let streamReader = null;
   let gpuBackend = null;
   let preferredBackend = "auto";
@@ -299,9 +301,10 @@
     if (canTryWebGpu) {
       try {
         syncCanvasSize();
+        const atlas = streamReader ? streamReader.readAtlas() : null;
         const backend = await api.createWebGpuBackend(canvas, () => {
           if (seq === backendSwitchSeq) initBackend("webgl2");
-        });
+        }, atlas);
         if (seq !== backendSwitchSeq) {
           backend.dispose();
           return;
@@ -309,7 +312,7 @@
         gpuBackend = backend;
         activeBackendKind = "webgpu";
         syncCanvasSize();
-        updateBackendUi(backend.shortLabel, `${backend.label} — ${backend.adapterName}`, false);
+        updateBackendUi(backend.shortLabel, `${backend.label} — ${backend.adapterName} [${backend.features}]`, false);
         return;
       } catch (err) {
         fallbackNote = ` (WebGPU unavailable: ${err.message})`;
@@ -320,7 +323,8 @@
     if (canTryWebGl2) {
       try {
         syncCanvasSize();
-        const backend = api.createWebGl2Backend(canvas);
+        const atlas = streamReader ? streamReader.readAtlas() : null;
+        const backend = api.createWebGl2Backend(canvas, atlas);
         if (seq !== backendSwitchSeq) {
           backend.dispose();
           return;
@@ -328,7 +332,7 @@
         gpuBackend = backend;
         activeBackendKind = "webgl2";
         syncCanvasSize();
-        updateBackendUi(backend.shortLabel, `${backend.label} — ${backend.adapterName}${fallbackNote}`, false);
+        updateBackendUi(backend.shortLabel, `${backend.label} — ${backend.adapterName} [${backend.features}]${fallbackNote}`, false);
         return;
       } catch (err) {
         fallbackNote = ` (GPU unavailable: ${err.message})`;
@@ -461,6 +465,7 @@
     if (gpuBackend && streamReader) {
       syncCanvasSize();
       wasm.vl_tick_gpu(statePtr, streamPtr, dtMs, forward, right, dx, dy, btn);
+      if (shadowPtr) wasm.vl_emit_shadow(statePtr, shadowPtr);
       const gpuFrame = streamReader.read();
       const stats = gpuBackend.render(gpuFrame);
       lastTris = stats.tris;
@@ -651,10 +656,15 @@
       }
       const stateSize = wasm.vl_state_size() >>> 0;
       const streamSize = wasm.vl_gpu_stream_size() >>> 0;
+      const shadowSize = wasm.vl_gpu_shadow_size() >>> 0;
+      const atlasSize = wasm.vl_gpu_atlas_size() >>> 0;
       statePtr = wasm.blood_alloc(stateSize, 16) >>> 0;
       fbPtr = wasm.blood_alloc(WIDTH * HEIGHT * 4, 16) >>> 0;
       streamPtr = wasm.blood_alloc(streamSize, 16) >>> 0;
-      streamReader = window.VogelleicheGpu.createStreamReader(wasm.memory, streamPtr);
+      shadowPtr = wasm.blood_alloc(shadowSize, 16) >>> 0;
+      atlasPtr = wasm.blood_alloc(atlasSize, 16) >>> 0;
+      wasm.vl_gpu_generate_atlas(atlasPtr);
+      streamReader = window.VogelleicheGpu.createStreamReader(wasm.memory, streamPtr, shadowPtr, atlasPtr);
       cachedBuffer = null;
       imageData = null;
       lastTs = 0;
