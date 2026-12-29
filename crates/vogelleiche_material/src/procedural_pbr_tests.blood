@@ -1,0 +1,168 @@
+namespace vogelleiche_material
+
+priv fn chan_min_max(buf: Vec<u8>, chan: u64) -> (u8, u8) {
+    let lo: u8 = 255
+    let hi: u8 = 0
+    let i: u64 = chan
+    while i < buf.len() {
+        let v = buf[i]
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        i += 4
+    }
+    (lo, hi)
+}
+
+priv fn chan_mean(buf: Vec<u8>, chan: u64) -> f32 {
+    let sum: u64 = 0
+    let count: u64 = 0
+    let i: u64 = chan
+    while i < buf.len() {
+        sum += buf[i].to_u64()
+        count += 1
+        i += 4
+    }
+    if count == 0 { 0.0 } else { sum.to_f32() / count.to_f32() }
+}
+
+priv fn edge_wrap_diff(buf: Vec<u8>, w: u32, h: u32) -> f32 {
+    let wi = w.to_u64()
+    let hi = h.to_u64()
+    let sum: u64 = 0
+    let count: u64 = 0
+    let y: u64 = 0
+    while y < hi {
+        let l = (y * wi) * 4
+        let r = (y * wi + (wi - 1)) * 4
+        let dr = if buf[l] > buf[r] { buf[l] - buf[r] } else { buf[r] - buf[l] }
+        let dg = if buf[l + 1] > buf[r + 1] { buf[l + 1] - buf[r + 1] } else { buf[r + 1] - buf[l + 1] }
+        let db = if buf[l + 2] > buf[r + 2] { buf[l + 2] - buf[r + 2] } else { buf[r + 2] - buf[l + 2] }
+        sum += (dr.to_u64() + dg.to_u64() + db.to_u64())
+        count += 3
+        y += 1
+    }
+    let x: u64 = 0
+    while x < wi {
+        let t = x * 4
+        let b = ((hi - 1) * wi + x) * 4
+        let dr = if buf[t] > buf[b] { buf[t] - buf[b] } else { buf[b] - buf[t] }
+        let dg = if buf[t + 1] > buf[b + 1] { buf[t + 1] - buf[b + 1] } else { buf[b + 1] - buf[t + 1] }
+        let db = if buf[t + 2] > buf[b + 2] { buf[t + 2] - buf[b + 2] } else { buf[b + 2] - buf[t + 2] }
+        sum += (dr.to_u64() + dg.to_u64() + db.to_u64())
+        count += 3
+        x += 1
+    }
+    sum.to_f32() / count.to_f32()
+}
+
+test "all 6 procedural pbr presets produce rich non-flat 5-map textures" {
+    let presets: [PbrMaterialPreset; 6] = [
+        .BrushedSteel,
+        .WeatheredGranite,
+        .CreatureSkin,
+        .CarPaintMetallic,
+        .AsphaltRoad,
+        .EmissivePanel,
+    ]
+    let p_idx: u64 = 0
+    while p_idx < 6 {
+        let preset = presets[p_idx]
+        let set = synthesize_pbr_5map(preset, 64, 64, 42 + p_idx.to_u32() * 19)
+        let expected_bytes: u64 = 64 * 64 * 4
+        assert(set.albedo_rgba.len() == expected_bytes)
+        assert(set.normal_rgba.len() == expected_bytes)
+        assert(set.mr_rgba.len() == expected_bytes)
+        assert(set.ao_rgba.len() == expected_bytes)
+        assert(set.emissive_rgba.len() == expected_bytes)
+
+        // Albedo contrast (non-clay).
+        let (a_lo, a_hi) = chan_min_max(set.albedo_rgba, 0)
+        assert((a_hi - a_lo) >= 24)
+
+        // Non-trivial tangent normals deviating from flat (128, 128, 255) and unit-length.
+        let (nx_lo, nx_hi) = chan_min_max(set.normal_rgba, 0)
+        let (ny_lo, ny_hi) = chan_min_max(set.normal_rgba, 1)
+        assert((nx_hi - nx_lo) >= 12 || (ny_hi - ny_lo) >= 12)
+        let px: u64 = 0
+        while px < expected_bytes {
+            let nx = set.normal_rgba[px].to_f32() / 127.5 - 1.0
+            let ny = set.normal_rgba[px + 1].to_f32() / 127.5 - 1.0
+            let nz = set.normal_rgba[px + 2].to_f32() / 127.5 - 1.0
+            let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+            assert(len > 0.90 && len < 1.12)
+            px += 28
+        }
+
+        // Roughness spread & cavity AO darkening.
+        let (r_lo, r_hi) = chan_min_max(set.mr_rgba, 1)
+        assert((r_hi - r_lo) >= 12)
+        let (ao_lo, ao_hi) = chan_min_max(set.ao_rgba, 0)
+        assert(ao_hi > ao_lo && (ao_hi - ao_lo) >= 25)
+
+        // Seamless tileability: opposing border edges stay continuous.
+        let wrap_err = edge_wrap_diff(set.albedo_rgba, 64, 64)
+        assert(wrap_err < 38.0)
+
+        p_idx += 1
+    }
+}
+
+test "preset physical signatures and emissive panel glow" {
+    let steel = synthesize_pbr_5map(.BrushedSteel, 64, 64, 7)
+    let granite = synthesize_pbr_5map(.WeatheredGranite, 64, 64, 7)
+    let paint = synthesize_pbr_5map(.CarPaintMetallic, 64, 64, 7)
+    let panel = synthesize_pbr_5map(.EmissivePanel, 64, 64, 7)
+    let asphalt = synthesize_pbr_5map(.AsphaltRoad, 64, 64, 7)
+
+    // BrushedSteel is highly metallic; WeatheredGranite and AsphaltRoad are dielectric.
+    assert(chan_mean(steel.mr_rgba, 2) > 200.0)
+    assert(chan_mean(granite.mr_rgba, 2) < 25.0)
+    assert(chan_mean(asphalt.mr_rgba, 2) < 16.0)
+    // CarPaintMetallic has low clearcoat roughness relative to AsphaltRoad.
+    assert(chan_mean(paint.mr_rgba, 1) < chan_mean(asphalt.mr_rgba, 1) * 0.4)
+    // EmissivePanel emits bright cyan/amber vent & LED strips; granite stays dark.
+    let em_lit: u32 = 0
+    let i: u64 = 0
+    while i < panel.emissive_rgba.len() {
+        if panel.emissive_rgba[i + 1] > 120 || panel.emissive_rgba[i] > 120 {
+            em_lit += 1
+        }
+        i += 4
+    }
+    assert(em_lit > 100)
+    assert(chan_mean(granite.emissive_rgba, 0) < 0.5)
+}
+
+test "deterministic seeds and 256x256 5-map atlas packing" {
+    let a = synthesize_pbr_5map(.CreatureSkin, 32, 32, 123)
+    let b = synthesize_pbr_5map(.CreatureSkin, 32, 32, 123)
+    let c = synthesize_pbr_5map(.CreatureSkin, 32, 32, 999)
+    assert(a.albedo_rgba[512] == b.albedo_rgba[512])
+    assert(a.normal_rgba[513] == b.normal_rgba[513])
+    let diff_count: u32 = 0
+    let k: u64 = 0
+    while k < a.albedo_rgba.len() {
+        if a.albedo_rgba[k] != c.albedo_rgba[k] { diff_count += 1 }
+        k += 16
+    }
+    assert(diff_count > 50)
+
+    let atlas_presets: [PbrMaterialPreset; 4] = [
+        .WeatheredGranite,
+        .BrushedSteel,
+        .AsphaltRoad,
+        .EmissivePanel,
+    ]
+    let atlas = pack_pbr_5map_atlas_256(atlas_presets)
+    assert(atlas.width == 256 && atlas.height == 256)
+    let sz: u64 = 256 * 256 * 4
+    assert(atlas.albedo_rgba.len() == sz)
+    assert(atlas.normal_rgba.len() == sz)
+    assert(atlas.mr_rgba.len() == sz)
+    assert(atlas.ao_rgba.len() == sz)
+    assert(atlas.emissive_rgba.len() == sz)
+    // Q(1,0) steel metallic channel should exceed Q(0,0) granite metallic channel.
+    let q00: u64 = (64 * 256 + 64) * 4 + 2
+    let q10: u64 = (64 * 256 + 192) * 4 + 2
+    assert(atlas.mr_rgba[q10] > atlas.mr_rgba[q00] + 150)
+}
