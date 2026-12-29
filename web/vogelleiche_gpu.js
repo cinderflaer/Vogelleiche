@@ -16,17 +16,26 @@
   const MAX_INDICES_2D = 6144;
 
   const SHADOW_UNIFORMS_SIZE = 80;
+  const CSM_UNIFORMS_SIZE = 224;
+  const CSM_TILE_SIZE = 1024;
+  const CSM_ATLAS_W = CSM_TILE_SIZE * 3;
+  const CSM_ATLAS_H = CSM_TILE_SIZE;
+  const SSAO_UNIFORMS_SIZE = 48;
+  const MBLUR_UNIFORMS_SIZE = 80;
   const POST_UNIFORMS_SIZE = 64;
   const INSTANCE_HEADER_SIZE = 16;
   const INSTANCE_SIZE = 80;
   const MAX_INSTANCES = 256;
+  const UI_RICH_HEADER_SIZE = 16;
+  const UI_RICH_QUAD_SIZE = 128;
+  const MAX_UI_RICH_QUADS = 32;
   const PARTICLE_COUNT = 256;
   const PARTICLE_SIZE = 64;
-  const FONT_HEADER_SIZE = 16;
-  const FONT_ATLAS_W = 512;
-  const FONT_ATLAS_H = 8;
-  const FONT_ATLAS_BYTES = FONT_ATLAS_W * FONT_ATLAS_H * 4;
-  const SHADOW_MAP_SIZE = 1024;
+  const FONT_SDF_HEADER_SIZE = 16;
+  const FONT_SDF_W = 256;
+  const FONT_SDF_H = 64;
+  const FONT_SDF_CELL = 16;
+  const FONT_SDF_BYTES = FONT_SDF_W * FONT_SDF_H * 4;
   const ATLAS_HEADER_SIZE = 16;
   const ATLAS_SIZE = 256;
   const ATLAS_PLANE_BYTES = ATLAS_SIZE * ATLAS_SIZE * 4;
@@ -64,25 +73,29 @@
   }
   const UNIT_CUBE = makeUnitCube();
 
-  function buildFontBadgeQuads(text, xPx, yPx, scalePx, vpW, vpH, r, g, b, a) {
+  function buildSdfBadgeQuads(text, xPx, yPx, sizePx, vpW, vpH, r, g, b, a) {
     const verts = new Float32Array(text.length * 4 * 8);
     const idx = new Uint32Array(text.length * 6);
     let vo = 0; let io = 0;
+    const adv = sizePx * 0.78;
     for (let i = 0; i < text.length; i++) {
       const code = text.charCodeAt(i);
       const gi = Math.max(0, Math.min(63, code - 32));
-      const u0 = (gi * 8) / FONT_ATLAS_W;
-      const u1 = ((gi + 1) * 8) / FONT_ATLAS_W;
-      const cw = 8 * scalePx; const ch = 8 * scalePx;
-      const px = xPx + i * (6 * scalePx);
+      const col = gi & 15;
+      const row = gi >> 4;
+      const u0 = (col * FONT_SDF_CELL) / FONT_SDF_W;
+      const v0 = (row * FONT_SDF_CELL) / FONT_SDF_H;
+      const u1 = ((col + 1) * FONT_SDF_CELL) / FONT_SDF_W;
+      const v1 = ((row + 1) * FONT_SDF_CELL) / FONT_SDF_H;
+      const px = xPx + i * adv;
       const x0 = (px / vpW) * 2 - 1;
-      const x1 = ((px + cw) / vpW) * 2 - 1;
+      const x1 = ((px + sizePx) / vpW) * 2 - 1;
       const y0 = 1 - (yPx / vpH) * 2;
-      const y1 = 1 - ((yPx + ch) / vpH) * 2;
+      const y1 = 1 - ((yPx + sizePx) / vpH) * 2;
       const base = i * 4;
       const pts = [
-        [x0, y1, u0, 1], [x1, y1, u1, 1],
-        [x1, y0, u1, 0], [x0, y0, u0, 0],
+        [x0, y1, u0, v1], [x1, y1, u1, v1],
+        [x1, y0, u1, v0], [x0, y0, u0, v0],
       ];
       for (let v = 0; v < 4; v++) {
         verts[vo++] = pts[v][0]; verts[vo++] = pts[v][1];
@@ -115,11 +128,51 @@
       data[o + 10] = cyan ? 1.0 : 0.38;
       data[o + 11] = 0.0;
       data[o + 12] = 0.032;
-      data[o + 13] = 0.0;
-      data[o + 14] = 0.0;
-      data[o + 15] = 0.0;
     }
     return data;
+  }
+
+  // Column-major 4x4 matrix inverse for motion-blur depth reprojection.
+  function invertMat4(m, out) {
+    const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3];
+    const a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7];
+    const a20 = m[8], a21 = m[9], a22 = m[10], a23 = m[11];
+    const a30 = m[12], a31 = m[13], a32 = m[14], a33 = m[15];
+    const b00 = a00 * a11 - a01 * a10;
+    const b01 = a00 * a12 - a02 * a10;
+    const b02 = a00 * a13 - a03 * a10;
+    const b03 = a01 * a12 - a02 * a11;
+    const b04 = a01 * a13 - a03 * a11;
+    const b05 = a02 * a13 - a03 * a12;
+    const b06 = a20 * a31 - a21 * a30;
+    const b07 = a20 * a32 - a22 * a30;
+    const b08 = a20 * a33 - a23 * a30;
+    const b09 = a21 * a32 - a22 * a31;
+    const b10 = a21 * a33 - a23 * a31;
+    const b11 = a22 * a33 - a23 * a32;
+    let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    if (Math.abs(det) < 1e-8) {
+      out.fill(0); out[0] = out[5] = out[10] = out[15] = 1;
+      return out;
+    }
+    det = 1.0 / det;
+    out[0] = (a11 * b11 - a12 * b10 + a13 * b09) * det;
+    out[1] = (a02 * b10 - a01 * b11 - a03 * b09) * det;
+    out[2] = (a31 * b05 - a32 * b04 + a33 * b03) * det;
+    out[3] = (a22 * b04 - a21 * b05 - a23 * b03) * det;
+    out[4] = (a12 * b08 - a10 * b11 - a13 * b07) * det;
+    out[5] = (a00 * b11 - a02 * b08 + a03 * b07) * det;
+    out[6] = (a32 * b02 - a30 * b05 - a33 * b01) * det;
+    out[7] = (a20 * b05 - a22 * b02 + a23 * b01) * det;
+    out[8] = (a10 * b10 - a11 * b08 + a13 * b06) * det;
+    out[9] = (a01 * b08 - a00 * b10 - a03 * b06) * det;
+    out[10] = (a30 * b04 - a31 * b02 + a33 * b00) * det;
+    out[11] = (a21 * b02 - a20 * b04 - a23 * b00) * det;
+    out[12] = (a11 * b07 - a10 * b09 - a12 * b06) * det;
+    out[13] = (a00 * b09 - a01 * b07 + a02 * b06) * det;
+    out[14] = (a31 * b01 - a30 * b03 - a32 * b00) * det;
+    out[15] = (a20 * b03 - a21 * b01 + a22 * b00) * det;
+    return out;
   }
 
   const WGSL_SHADOW = /* wgsl */ `
@@ -127,7 +180,6 @@ struct ShadowUniforms {
   light_view_proj: mat4x4<f32>,
   shadow_params: vec4<f32>,
 };
-
 @group(0) @binding(0) var<uniform> sh: ShadowUniforms;
 
 struct VsIn {
@@ -146,6 +198,48 @@ fn vs_shadow(inp: VsIn) -> @builtin(position) vec4<f32> {
 }
 `;
 
+  const WGSL_DEPTH_PRE = /* wgsl */ `
+struct SceneUniforms {
+  view_proj: mat4x4<f32>,
+  camera_pos: vec4<f32>,
+  sun_dir_intensity: vec4<f32>,
+  sun_color_ambient: vec4<f32>,
+  point_light_pos_radius: vec4<f32>,
+  point_light_color_intensity: vec4<f32>,
+  fog_color_density: vec4<f32>,
+  render_params: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: SceneUniforms;
+
+struct VsIn {
+  @location(0) pos: vec3<f32>,
+  @location(1) normal: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) color: vec4<f32>,
+};
+@vertex
+fn vs_depth(inp: VsIn) -> @builtin(position) vec4<f32> {
+  return u.view_proj * vec4<f32>(inp.pos, 1.0);
+}
+
+struct InstVsIn {
+  @location(0) pos: vec3<f32>,
+  @location(1) normal: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) color: vec4<f32>,
+  @location(4) m0: vec4<f32>,
+  @location(5) m1: vec4<f32>,
+  @location(6) m2: vec4<f32>,
+  @location(7) m3: vec4<f32>,
+  @location(8) tint: vec4<f32>,
+};
+@vertex
+fn vs_depth_inst(inp: InstVsIn) -> @builtin(position) vec4<f32> {
+  let model = mat4x4<f32>(inp.m0, inp.m1, inp.m2, inp.m3);
+  return u.view_proj * (model * vec4<f32>(inp.pos, 1.0));
+}
+`;
+
   const WGSL_3D = /* wgsl */ `
 struct SceneUniforms {
   view_proj: mat4x4<f32>,
@@ -158,18 +252,24 @@ struct SceneUniforms {
   render_params: vec4<f32>,
 };
 
-struct ShadowUniforms {
-  light_view_proj: mat4x4<f32>,
-  shadow_params: vec4<f32>,
+struct CsmUniforms {
+  light_vp0: mat4x4<f32>,
+  light_vp1: mat4x4<f32>,
+  light_vp2: mat4x4<f32>,
+  cascade_splits: vec4<f32>,
+  csm_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SceneUniforms;
-@group(0) @binding(1) var<uniform> sh: ShadowUniforms;
+@group(0) @binding(1) var<uniform> csm: CsmUniforms;
 @group(0) @binding(2) var t_albedo: texture_2d<f32>;
-@group(0) @binding(3) var t_mr: texture_2d<f32>;
-@group(0) @binding(4) var s_mat: sampler;
-@group(0) @binding(5) var t_shadow: texture_depth_2d;
-@group(0) @binding(6) var s_shadow: sampler_comparison;
+@group(0) @binding(3) var t_normal: texture_2d<f32>;
+@group(0) @binding(4) var t_mr: texture_2d<f32>;
+@group(0) @binding(5) var t_ao: texture_2d<f32>;
+@group(0) @binding(6) var t_emissive: texture_2d<f32>;
+@group(0) @binding(7) var s_mat: sampler;
+@group(0) @binding(8) var t_csm: texture_depth_2d;
+@group(0) @binding(9) var s_shadow: sampler_comparison;
 
 struct VsIn {
   @location(0) pos: vec3<f32>,
@@ -229,26 +329,58 @@ fn eval_light(
   return (kd * albedo / PI + spec) * radiance * n_dot_l;
 }
 
-fn sample_shadow_pcf(world_pos: vec3<f32>, n_dot_l: f32) -> f32 {
-  let strength = sh.shadow_params.w;
-  if (strength <= 0.001) { return 1.0; }
-  let light_clip = sh.light_view_proj * vec4<f32>(world_pos, 1.0);
+fn sample_csm_tile(tile_idx: i32, lvp: mat4x4<f32>, world_pos: vec3<f32>, n_dot_l: f32) -> f32 {
+  let light_clip = lvp * vec4<f32>(world_pos, 1.0);
   if (light_clip.w <= 0.0001) { return 1.0; }
   let ndc = light_clip.xyz / light_clip.w;
-  let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+  let u_local = ndc.x * 0.5 + 0.5;
+  let v_local = 0.5 - ndc.y * 0.5;
   let depth = ndc.z;
-  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || depth < 0.0 || depth > 1.0) {
+  if (u_local < 0.01 || u_local > 0.99 || v_local < 0.01 || v_local > 0.99 || depth < 0.0 || depth > 1.0) {
     return 1.0;
   }
-  let bias = max(sh.shadow_params.x * (1.0 - n_dot_l), sh.shadow_params.x * 0.45);
-  let texel = sh.shadow_params.yz;
+  let tile_u_min = (f32(tile_idx) + 0.002) / 3.0;
+  let tile_u_max = (f32(tile_idx + 1) - 0.002) / 3.0;
+  let uv = vec2<f32>((f32(tile_idx) + u_local) / 3.0, v_local);
+  let bias = max(csm.csm_params.x * (1.0 - n_dot_l), csm.csm_params.x * 0.45);
+  let texel = csm.csm_params.yz;
   var lit: f32 = 0.0;
   for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
     for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-      lit += textureSampleCompareLevel(t_shadow, s_shadow, uv + vec2<f32>(f32(dx), f32(dy)) * texel, depth - bias);
+      let suv = vec2<f32>(clamp(uv.x + f32(dx) * texel.x, tile_u_min, tile_u_max), clamp(uv.y + f32(dy) * texel.y, 0.002, 0.998));
+      lit += textureSampleCompareLevel(t_csm, s_shadow, suv, depth - bias);
     }
   }
-  return mix(1.0, lit / 9.0, strength);
+  return lit / 9.0;
+}
+
+fn sample_csm_pcf(world_pos: vec3<f32>, view_dist: f32, n_dot_l: f32) -> f32 {
+  let strength = csm.csm_params.w;
+  if (strength <= 0.001) { return 1.0; }
+  var lit: f32 = 1.0;
+  if (view_dist < csm.cascade_splits.x) {
+    lit = sample_csm_tile(0, csm.light_vp0, world_pos, n_dot_l);
+    let blend = smoothstep(csm.cascade_splits.x - csm.cascade_splits.w, csm.cascade_splits.x, view_dist);
+    if (blend > 0.01) {
+      lit = mix(lit, sample_csm_tile(1, csm.light_vp1, world_pos, n_dot_l), blend);
+    }
+  } else if (view_dist < csm.cascade_splits.y) {
+    lit = sample_csm_tile(1, csm.light_vp1, world_pos, n_dot_l);
+  } else if (view_dist < csm.cascade_splits.z) {
+    lit = sample_csm_tile(2, csm.light_vp2, world_pos, n_dot_l);
+  }
+  return mix(1.0, lit, strength);
+}
+
+fn perturb_normal(geom_n: vec3<f32>, wp: vec3<f32>, uv: vec2<f32>, map_n: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>, duv2: vec2<f32>) -> vec3<f32> {
+  let dp2perp = cross(dp2, geom_n);
+  let dp1perp = cross(geom_n, dp1);
+  let t = dp2perp * duv1.x + dp1perp * duv2.x;
+  let b = dp2perp * duv1.y + dp1perp * duv2.y;
+  let invmax = inverseSqrt(max(max(dot(t, t), dot(b, b)), 1e-6));
+  let tn = map_n * 2.0 - 1.0;
+  let perturbed = t * (tn.x * invmax * 0.65) + b * (tn.y * invmax * 0.65) + geom_n * max(tn.z, 0.2);
+  return normalize(perturbed);
 }
 
 @vertex
@@ -264,8 +396,17 @@ fn vs_main(inp: VsIn) -> VsOut {
 
 @fragment
 fn fs_main_hdr(inp: VsOut) -> @location(0) vec4<f32> {
+  // Compute screen-space derivatives in uniform control flow for strict WGSL validity.
+  let dp1 = dpdx(inp.world_pos);
+  let dp2 = dpdy(inp.world_pos);
+  let duv1 = dpdx(inp.uv);
+  let duv2 = dpdy(inp.uv);
+
   let tex_albedo = textureSample(t_albedo, s_mat, inp.uv).rgb;
+  let tex_normal = textureSample(t_normal, s_mat, inp.uv).rgb;
   let tex_mr = textureSample(t_mr, s_mat, inp.uv).rgb;
+  let tex_ao = textureSample(t_ao, s_mat, inp.uv).r;
+  let tex_emissive = textureSample(t_emissive, s_mat, inp.uv).rgb;
 
   let dist = length(u.camera_pos.xyz - inp.world_pos);
   let fog_amt = clamp(1.0 - exp(-u.fog_color_density.w * dist), 0.0, 1.0);
@@ -274,13 +415,13 @@ fn fs_main_hdr(inp: VsOut) -> @location(0) vec4<f32> {
 
   var col: vec3<f32>;
   if (inp.color.a < 0.05) {
-    // Emit true linear HDR radiance (>1.0) so bloom captures glowing orbs, conduits, and lasers.
     let v = normalize(u.camera_pos.xyz - inp.world_pos);
     let n = normalize(inp.normal);
     let core = pow(clamp(abs(dot(n, v)), 0.0, 1.0), 2.2);
     col = base_linear * (1.85 + core * 1.45);
   } else {
-    let n = normalize(inp.normal);
+    let geom_n = normalize(inp.normal);
+    let n = perturb_normal(geom_n, inp.world_pos, inp.uv, tex_normal, dp1, dp2, duv1, duv2);
     let v = normalize(u.camera_pos.xyz - inp.world_pos);
     let albedo = base_linear * pow(max(tex_albedo, vec3<f32>(0.0)), vec3<f32>(2.2));
     let metallic = clamp((inp.color.a * 0.65 + u.render_params.x * 0.35) * tex_mr.b, 0.0, 1.0);
@@ -288,7 +429,7 @@ fn fs_main_hdr(inp: VsOut) -> @location(0) vec4<f32> {
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
     let l_dir = normalize(u.sun_dir_intensity.xyz);
-    let shadow = sample_shadow_pcf(inp.world_pos, max(dot(n, l_dir), 0.0));
+    let shadow = sample_csm_pcf(inp.world_pos, dist, max(dot(geom_n, l_dir), 0.0));
     let sun_rad = u.sun_color_ambient.rgb * u.sun_dir_intensity.w * shadow;
     var lit = eval_light(n, v, l_dir, sun_rad, albedo, metallic, roughness, f0);
 
@@ -302,9 +443,10 @@ fn fs_main_hdr(inp: VsOut) -> @location(0) vec4<f32> {
     }
 
     let hemi = 0.55 + 0.45 * n.y;
-    let ambient = albedo * u.sun_color_ambient.w * hemi;
-    let rim = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 3.0) * 0.18;
-    col = ambient + lit + mix(vec3<f32>(0.08, 0.12, 0.18), albedo, 0.4) * rim;
+    let ambient = albedo * u.sun_color_ambient.w * hemi * tex_ao;
+    let rim = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 3.0) * 0.18 * tex_ao;
+    let em_lin = pow(max(tex_emissive, vec3<f32>(0.0)), vec3<f32>(2.2)) * 1.65;
+    col = ambient + lit + mix(vec3<f32>(0.08, 0.12, 0.18), albedo, 0.4) * rim + em_lin;
   }
 
   col = mix(col, fog_linear, fog_amt * select(1.0, 0.35, inp.color.a < 0.05));
@@ -326,6 +468,18 @@ struct PostUniforms {
   flags: vec4<u32>,
 };
 
+struct SsaoUniforms {
+  screen_params: vec4<f32>,
+  sample_params: vec4<f32>,
+  flags: vec4<u32>,
+};
+
+struct MotionBlurUniforms {
+  inv_view_proj: mat4x4<f32>,
+  prev_view_proj: mat4x4<f32>,
+  params: vec4<f32>,
+};
+
 struct FsOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) uv: vec2<f32>,
@@ -339,6 +493,52 @@ fn vs_full(@builtin(vertex_index) vid: u32) -> FsOut {
   out.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
   out.uv = vec2<f32>(x, y);
   return out;
+}
+
+@group(0) @binding(0) var t_ssao_depth: texture_depth_2d;
+@group(0) @binding(1) var<uniform> ssao_u: SsaoUniforms;
+
+fn linearize_depth(d: f32, z_near: f32, z_far: f32) -> f32 {
+  return (z_near * z_far) / max(z_far - d * (z_far - z_near), 0.0001);
+}
+
+@fragment
+fn fs_ssao(inp: FsOut) -> @location(0) vec4<f32> {
+  if (ssao_u.flags.y == 0u) {
+    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+  }
+  let dims = vec2<i32>(textureDimensions(t_ssao_depth));
+  let px = clamp(vec2<i32>(inp.uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+  let cd = textureLoad(t_ssao_depth, px, 0);
+  if (cd >= 0.9999) {
+    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+  }
+  let z_near = ssao_u.sample_params.z;
+  let z_far = ssao_u.sample_params.w;
+  let cz = linearize_depth(cd, z_near, z_far);
+  let rad_px = clamp(ssao_u.screen_params.z * 26.0 / max(cz, 0.6), 2.5, 16.0);
+  let bias = ssao_u.screen_params.w * 2.4;
+
+  var occ: f32 = 0.0;
+  let dirs = array<vec2<f32>, 8>(
+    vec2<f32>( 1.0,  0.0), vec2<f32>(-1.0,  0.0),
+    vec2<f32>( 0.0,  1.0), vec2<f32>( 0.0, -1.0),
+    vec2<f32>( 0.707,  0.707), vec2<f32>(-0.707,  0.707),
+    vec2<f32>( 0.707, -0.707), vec2<f32>(-0.707, -0.707),
+  );
+  for (var i: i32 = 0; i < 8; i = i + 1) {
+    let sc = select(0.58, 1.0, (i & 1) == 0);
+    let spx = clamp(px + vec2<i32>(dirs[i] * rad_px * sc), vec2<i32>(0), dims - vec2<i32>(1));
+    let sd = textureLoad(t_ssao_depth, spx, 0);
+    let sz = linearize_depth(sd, z_near, z_far);
+    let dz = cz - sz;
+    if (dz > bias && dz < ssao_u.screen_params.z * 2.2) {
+      let range_w = smoothstep(ssao_u.screen_params.z * 2.2, 0.0, dz);
+      occ += range_w;
+    }
+  }
+  let ao = pow(clamp(1.0 - (occ / 8.0) * ssao_u.sample_params.x * 0.78, 0.35, 1.0), ssao_u.sample_params.y);
+  return vec4<f32>(ao, ao, ao, 1.0);
 }
 
 @group(0) @binding(0) var t_in: texture_2d<f32>;
@@ -374,8 +574,11 @@ fn fs_bloom_blur(inp: FsOut) -> @location(0) vec4<f32> {
 
 @group(0) @binding(0) var t_hdr: texture_2d<f32>;
 @group(0) @binding(1) var t_bloom: texture_2d<f32>;
-@group(0) @binding(2) var s_post: sampler;
-@group(0) @binding(3) var<uniform> pc: PostUniforms;
+@group(0) @binding(2) var t_ssao: texture_2d<f32>;
+@group(0) @binding(3) var t_mb_depth: texture_depth_2d;
+@group(0) @binding(4) var s_post: sampler;
+@group(0) @binding(5) var<uniform> pc: PostUniforms;
+@group(0) @binding(6) var<uniform> mb: MotionBlurUniforms;
 
 fn luma(c: vec3<f32>) -> f32 {
   return dot(c, vec3<f32>(0.299, 0.587, 0.114));
@@ -410,23 +613,41 @@ fn agx_tonemap(col: vec3<f32>) -> vec3<f32> {
   return clamp(pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-fn sample_hdr_fxaa(uv: vec2<f32>) -> vec3<f32> {
+fn sample_hdr_aa(uv: vec2<f32>) -> vec3<f32> {
   let ca = pc.vignette_aberration.z;
   let inv = pc.screen_params.xy;
   let base_r = textureSample(t_hdr, s_post, uv + vec2<f32>(ca, 0.0)).r;
   let base_g = textureSample(t_hdr, s_post, uv).g;
   let base_b = textureSample(t_hdr, s_post, uv - vec2<f32>(ca, 0.0)).b;
   var hdr = vec3<f32>(base_r, base_g, base_b);
-  if (pc.flags.y != 0u) {
+  let mode = pc.flags.y;
+  if (mode == 2u) {
+    // SMAA-style luma edge detection + orthogonal neighborhood blend.
+    let c_l = textureSample(t_hdr, s_post, uv + vec2<f32>(-inv.x, 0.0)).rgb;
+    let c_r = textureSample(t_hdr, s_post, uv + vec2<f32>( inv.x, 0.0)).rgb;
+    let c_u = textureSample(t_hdr, s_post, uv + vec2<f32>(0.0, -inv.y)).rgb;
+    let c_d = textureSample(t_hdr, s_post, uv + vec2<f32>(0.0,  inv.y)).rgb;
+    let lm = luma(hdr);
+    let edge_h = abs(lm - luma(c_l)) + abs(lm - luma(c_r));
+    let edge_v = abs(lm - luma(c_u)) + abs(lm - luma(c_d));
+    if (max(edge_h, edge_v) > 0.06) {
+      let w_h = clamp(edge_v / max(edge_h + edge_v, 0.001), 0.0, 1.0);
+      let blend_dir = mix(vec2<f32>(inv.x, 0.0), vec2<f32>(0.0, inv.y), step(edge_h, edge_v));
+      let s1 = textureSample(t_hdr, s_post, uv + blend_dir * 0.5).rgb;
+      let s2 = textureSample(t_hdr, s_post, uv - blend_dir * 0.5).rgb;
+      let s3 = textureSample(t_hdr, s_post, uv + blend_dir * 1.5).rgb;
+      let s4 = textureSample(t_hdr, s_post, uv - blend_dir * 1.5).rgb;
+      let sm = hdr * 0.44 + (s1 + s2) * 0.20 + (s3 + s4) * 0.08;
+      hdr = mix(hdr, sm, clamp(max(edge_h, edge_v) * 1.6 * max(w_h, 0.45), 0.0, 0.85));
+    }
+  } else if (mode == 1u) {
+    // Classic FXAA neighborhood span filter.
     let nw = textureSample(t_hdr, s_post, uv + vec2<f32>(-inv.x, -inv.y)).rgb;
     let ne = textureSample(t_hdr, s_post, uv + vec2<f32>(inv.x, -inv.y)).rgb;
     let sw = textureSample(t_hdr, s_post, uv + vec2<f32>(-inv.x, inv.y)).rgb;
     let se = textureSample(t_hdr, s_post, uv + vec2<f32>(inv.x, inv.y)).rgb;
     let lm = luma(hdr);
-    let lnw = luma(nw);
-    let lne = luma(ne);
-    let lsw = luma(sw);
-    let lse = luma(se);
+    let lnw = luma(nw); let lne = luma(ne); let lsw = luma(sw); let lse = luma(se);
     let lmin = min(lm, min(min(lnw, lne), min(lsw, lse)));
     let lmax = max(lm, max(max(lnw, lne), max(lsw, lse)));
     if (lmax - lmin > 0.04) {
@@ -435,14 +656,8 @@ fn sample_hdr_fxaa(uv: vec2<f32>) -> vec3<f32> {
       let rcp = 1.0 / (min(abs(dir_raw.x), abs(dir_raw.y)) + reduce);
       let span = pc.tone_params.z;
       let dir = clamp(dir_raw * rcp, vec2<f32>(-span), vec2<f32>(span)) * inv;
-      let a = 0.5 * (
-        textureSample(t_hdr, s_post, uv + dir * (1.0 / 3.0 - 0.5)).rgb +
-        textureSample(t_hdr, s_post, uv + dir * (2.0 / 3.0 - 0.5)).rgb
-      );
-      let b = a * 0.5 + 0.25 * (
-        textureSample(t_hdr, s_post, uv + dir * -0.5).rgb +
-        textureSample(t_hdr, s_post, uv + dir * 0.5).rgb
-      );
+      let a = 0.5 * (textureSample(t_hdr, s_post, uv + dir * (1.0 / 3.0 - 0.5)).rgb + textureSample(t_hdr, s_post, uv + dir * (2.0 / 3.0 - 0.5)).rgb);
+      let b = a * 0.5 + 0.25 * (textureSample(t_hdr, s_post, uv + dir * -0.5).rgb + textureSample(t_hdr, s_post, uv + dir * 0.5).rgb);
       let lb = luma(b);
       hdr = select(b, a, lb < lmin || lb > lmax);
     }
@@ -452,15 +667,38 @@ fn sample_hdr_fxaa(uv: vec2<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_composite(inp: FsOut) -> @location(0) vec4<f32> {
-  var hdr = sample_hdr_fxaa(inp.uv);
+  var hdr = sample_hdr_aa(inp.uv);
+  if (mb.params.x > 0.001) {
+    let dims = vec2<i32>(textureDimensions(t_mb_depth));
+    let px = clamp(vec2<i32>(inp.uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+    let d = textureLoad(t_mb_depth, px, 0);
+    let ndc = vec4<f32>(inp.uv.x * 2.0 - 1.0, 1.0 - inp.uv.y * 2.0, d, 1.0);
+    let wp = mb.inv_view_proj * ndc;
+    let prev_clip = mb.prev_view_proj * (wp / max(abs(wp.w), 0.0001));
+    let prev_ndc = prev_clip.xy / max(abs(prev_clip.w), 0.0001);
+    let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+    var vel = (inp.uv - prev_uv) * mb.params.x;
+    let vl = length(vel);
+    if (vl > 0.025) { vel = vel * (0.025 / vl); }
+    if (vl > 0.0006) {
+      var acc = hdr;
+      for (var i: i32 = 1; i < 6; i = i + 1) {
+        let t = f32(i) / 5.0 - 0.5;
+        acc += textureSample(t_hdr, s_post, clamp(inp.uv + vel * t, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+      }
+      hdr = acc / 6.0;
+    }
+  }
+  let ao = textureSample(t_ssao, s_post, inp.uv).r;
+  hdr *= ao;
   if (pc.flags.x != 0u) {
     hdr += textureSample(t_bloom, s_post, inp.uv).rgb * pc.screen_params.w;
   }
   let exposed = hdr * pc.tone_params.x;
   var mapped = select(aces_tonemap(exposed), agx_tonemap(exposed), pc.flags.z == 1u);
 
-  let d = length(inp.uv - vec2<f32>(0.5));
-  let vig = 1.0 - smoothstep(pc.vignette_aberration.y * 0.55, pc.vignette_aberration.y, d) * pc.vignette_aberration.x;
+  let dist_c = length(inp.uv - vec2<f32>(0.5));
+  let vig = 1.0 - smoothstep(pc.vignette_aberration.y * 0.55, pc.vignette_aberration.y, dist_c) * pc.vignette_aberration.x;
   mapped *= vig;
 
   let inv_gamma = 1.0 / max(pc.tone_params.y, 1.0);
@@ -521,8 +759,93 @@ fn fs_inst(inp: InstVsOut) -> @location(0) vec4<f32> {
   let n = normalize(inp.normal);
   let l = normalize(u.sun_dir_intensity.xyz);
   let diff = max(dot(n, l), 0.0) * u.sun_dir_intensity.w;
-  let col = base_lin * (u.sun_color_ambient.w + diff * 0.85);
+  let dist = length(u.camera_pos.xyz - inp.world_pos);
+  let fog_amt = clamp(1.0 - exp(-u.fog_color_density.w * dist), 0.0, 1.0);
+  let fog_lin = pow(max(u.fog_color_density.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+  let col = mix(base_lin * (u.sun_color_ambient.w + diff * 0.85), fog_lin, fog_amt);
   return vec4<f32>(col, 1.0);
+}
+`;
+
+  const WGSL_UI_RICH = /* wgsl */ `
+struct UiRichUniform {
+  rect: vec4<f32>,
+  uv_rect: vec4<f32>,
+  color_start: vec4<f32>,
+  color_end: vec4<f32>,
+  slice_margins: vec4<f32>,
+  corner_shadow: vec4<f32>,
+  border_color: vec4<f32>,
+  flags: vec4<f32>,
+};
+struct UiVp {
+  size: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> q: UiRichUniform;
+@group(0) @binding(1) var<uniform> vp: UiVp;
+
+struct UiOut {
+  @builtin(position) clip_pos: vec4<f32>,
+  @location(0) local_px: vec2<f32>,
+};
+
+@vertex
+fn vs_ui_rich(@builtin(vertex_index) vid: u32) -> UiOut {
+  let pad = max(q.corner_shadow.y + q.corner_shadow.z, 2.0);
+  let x = f32((vid << 1u) & 2u);
+  let y = f32(vid & 2u);
+  let uv = vec2<f32>(x * 0.5, y * 0.5);
+  let ext = q.rect.zw + vec2<f32>(pad * 2.0);
+  let px = q.rect.xy - vec2<f32>(pad) + uv * ext;
+  var out: UiOut;
+  out.clip_pos = vec4<f32>((px.x / vp.size.x) * 2.0 - 1.0, 1.0 - (px.y / vp.size.y) * 2.0, 0.0, 1.0);
+  out.local_px = px - (q.rect.xy + q.rect.zw * 0.5);
+  return out;
+}
+
+fn sd_round_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+  let rr = min(r, min(b.x, b.y));
+  let qv = abs(p) - b + vec2<f32>(rr);
+  return min(max(qv.x, qv.y), 0.0) + length(max(qv, vec2<f32>(0.0))) - rr;
+}
+
+@fragment
+fn fs_ui_rich(inp: UiOut) -> @location(0) vec4<f32> {
+  let half_sz = q.rect.zw * 0.5;
+  let radius = q.corner_shadow.x;
+  let blur = max(q.corner_shadow.y, 1.0);
+  let spread = q.corner_shadow.z;
+  let angle = q.corner_shadow.w;
+  let border_w = q.flags.x;
+  let kind = q.flags.y;
+
+  let d = sd_round_box(inp.local_px, half_sz, radius);
+  if (kind > 2.5 && kind < 3.5) {
+    let sd = sd_round_box(inp.local_px, half_sz + vec2<f32>(spread), radius);
+    let sh_a = (1.0 - smoothstep(-blur * 0.25, blur, sd)) * q.color_start.a;
+    return vec4<f32>(q.color_start.rgb, sh_a);
+  }
+
+  let luv = (inp.local_px + half_sz) / max(q.rect.zw, vec2<f32>(1.0));
+  let dir = vec2<f32>(cos(angle), sin(angle));
+  let t = clamp(dot(luv - vec2<f32>(0.5), dir) + 0.5, 0.0, 1.0);
+  var fill = select(q.color_start, mix(q.color_start, q.color_end, t), kind > 4.5);
+
+  if (kind > 3.5 && kind < 4.5) {
+    // 9-slice crisp corner highlight & recessed center sheen.
+    let e_l = smoothstep(0.0, max(q.slice_margins.x, 1.0), luv.x * q.rect.z);
+    let e_r = smoothstep(0.0, max(q.slice_margins.z, 1.0), (1.0 - luv.x) * q.rect.z);
+    let e_t = smoothstep(0.0, max(q.slice_margins.y, 1.0), luv.y * q.rect.w);
+    let e_b = smoothstep(0.0, max(q.slice_margins.w, 1.0), (1.0 - luv.y) * q.rect.w);
+    let bevel = (1.0 - e_l * e_r * e_t * e_b) * 0.14;
+    fill = vec4<f32>(fill.rgb + vec3<f32>(bevel * 0.6, bevel, bevel * 1.15), fill.a);
+  }
+
+  let fill_a = 1.0 - smoothstep(-0.75, 0.75, d);
+  let border_a = select(0.0, (1.0 - smoothstep(-0.75, 0.75, abs(d) - border_w * 0.5)), border_w > 0.01);
+  let out_rgb = mix(fill.rgb, q.border_color.rgb, border_a * q.border_color.a);
+  let out_a = clamp(fill.a * fill_a + q.border_color.a * border_a * (1.0 - fill.a * fill_a), 0.0, 1.0);
+  return vec4<f32>(out_rgb, out_a);
 }
 `;
 
@@ -555,7 +878,7 @@ fn cs_particles(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-  const WGSL_FONT_2D = /* wgsl */ `
+  const WGSL_FONT_SDF = /* wgsl */ `
 @group(0) @binding(0) var t_font: texture_2d<f32>;
 @group(0) @binding(1) var s_font: sampler;
 struct VsInF {
@@ -578,7 +901,8 @@ fn vs_font(inp: VsInF) -> VsOutF {
 }
 @fragment
 fn fs_font(inp: VsOutF) -> @location(0) vec4<f32> {
-  let mask = textureSample(t_font, s_font, inp.uv).a;
+  let d = textureSample(t_font, s_font, inp.uv).a;
+  let mask = smoothstep(0.45, 0.55, d);
   return vec4<f32>(inp.color.rgb, inp.color.a * mask);
 }
 `;
@@ -589,12 +913,10 @@ struct VsIn2d {
   @location(1) uv: vec2<f32>,
   @location(2) color: vec4<f32>,
 };
-
 struct VsOut2d {
   @builtin(position) clip_pos: vec4<f32>,
   @location(0) color: vec4<f32>,
 };
-
 @vertex
 fn vs_2d(inp: VsIn2d) -> VsOut2d {
   var out: VsOut2d;
@@ -602,7 +924,6 @@ fn vs_2d(inp: VsIn2d) -> VsOut2d {
   out.color = inp.color;
   return out;
 }
-
 @fragment
 fn fs_2d(inp: VsOut2d) -> @location(0) vec4<f32> {
   return inp.color;
@@ -612,8 +933,6 @@ fn fs_2d(inp: VsOut2d) -> @location(0) vec4<f32> {
   const GLSL_SHADOW_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec3 a_pos;
-layout(location = 1) in vec3 a_normal;
-layout(location = 2) in vec2 a_uv;
 layout(location = 3) in vec4 a_color;
 uniform mat4 u_light_vp;
 void main() {
@@ -626,7 +945,6 @@ void main() {
   gl_Position = clip;
 }
 `;
-
   const GLSL_SHADOW_FS = `#version 300 es
 precision highp float;
 void main() {}
@@ -668,16 +986,21 @@ uniform vec4 u_pt_pos_radius;
 uniform vec4 u_pt_color_intensity;
 uniform vec4 u_fog_color_density;
 uniform vec4 u_render_params;
-uniform mat4 u_light_vp;
-uniform vec4 u_shadow_params;
+uniform mat4 u_csm_vp0;
+uniform mat4 u_csm_vp1;
+uniform mat4 u_csm_vp2;
+uniform vec4 u_csm_splits;
+uniform vec4 u_csm_params;
 uniform sampler2D u_albedo_tex;
+uniform sampler2D u_normal_tex;
 uniform sampler2D u_mr_tex;
-uniform sampler2D u_shadow_map;
+uniform sampler2D u_ao_tex;
+uniform sampler2D u_emissive_tex;
+uniform sampler2D u_csm_map;
 uniform int u_is_wire;
 uniform int u_hdr_out;
 
 out vec4 frag_color;
-
 const float PI = 3.14159265359;
 
 float dist_ggx(float nh, float rough) {
@@ -686,21 +1009,17 @@ float dist_ggx(float nh, float rough) {
   float d = nh * nh * (a2 - 1.0) + 1.0;
   return a2 / max(PI * d * d, 0.0001);
 }
-
 float geom_schlick(float nv, float rough) {
   float r = rough + 1.0;
   float k = (r * r) * 0.125;
   return nv / max(nv * (1.0 - k) + k, 0.0001);
 }
-
 vec3 fresnel(float ct, vec3 f0) {
   return f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - ct, 0.0, 1.0), 5.0);
 }
-
 vec3 aces(vec3 x) {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3(0.0), vec3(1.0));
 }
-
 vec3 eval_light(vec3 n, vec3 v, vec3 l, vec3 rad, vec3 albedo, float metallic, float rough, vec3 f0) {
   float nl = max(dot(n, l), 0.0);
   if (nl <= 0.0) return vec3(0.0);
@@ -715,39 +1034,68 @@ vec3 eval_light(vec3 n, vec3 v, vec3 l, vec3 rad, vec3 albedo, float metallic, f
   vec3 kd = (vec3(1.0) - f) * (1.0 - metallic);
   return (kd * albedo / PI + spec) * rad * nl;
 }
-
-float sample_shadow_pcf(vec3 world_pos, float n_dot_l) {
-  float strength = u_shadow_params.w;
-  if (strength <= 0.001) return 1.0;
-  vec4 light_clip = u_light_vp * vec4(world_pos, 1.0);
+float sample_csm_tile(int tile, mat4 lvp, vec3 world_pos, float n_dot_l) {
+  vec4 light_clip = lvp * vec4(world_pos, 1.0);
   light_clip.z = light_clip.z * 2.0 - light_clip.w;
   if (light_clip.w <= 0.0001) return 1.0;
-  vec3 ndc = light_clip.xyz / light_clip.w;
-  vec3 proj = ndc * 0.5 + 0.5;
-  if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
+  vec3 proj = (light_clip.xyz / light_clip.w) * 0.5 + 0.5;
+  if (proj.x < 0.01 || proj.x > 0.99 || proj.y < 0.01 || proj.y > 0.99 || proj.z < 0.0 || proj.z > 1.0) {
     return 1.0;
   }
-  float bias = max(u_shadow_params.x * (1.0 - n_dot_l), u_shadow_params.x * 0.45);
-  vec2 texel = u_shadow_params.yz;
+  float tmin = (float(tile) + 0.002) / 3.0;
+  float tmax = (float(tile + 1) - 0.002) / 3.0;
+  vec2 uv = vec2((float(tile) + proj.x) / 3.0, proj.y);
+  float bias = max(u_csm_params.x * (1.0 - n_dot_l), u_csm_params.x * 0.45);
+  vec2 texel = u_csm_params.yz;
   float lit = 0.0;
   for (int dy = -1; dy <= 1; dy++) {
     for (int dx = -1; dx <= 1; dx++) {
-      float closest = texture(u_shadow_map, proj.xy + vec2(float(dx), float(dy)) * texel).r;
+      vec2 suv = vec2(clamp(uv.x + float(dx) * texel.x, tmin, tmax), clamp(uv.y + float(dy) * texel.y, 0.002, 0.998));
+      float closest = texture(u_csm_map, suv).r;
       lit += (proj.z - bias <= closest) ? 1.0 : 0.0;
     }
   }
-  return mix(1.0, lit / 9.0, strength);
+  return lit / 9.0;
 }
-
+float sample_csm_pcf(vec3 wp, float dist, float nl) {
+  float strength = u_csm_params.w;
+  if (strength <= 0.001) return 1.0;
+  float lit = 1.0;
+  if (dist < u_csm_splits.x) {
+    lit = sample_csm_tile(0, u_csm_vp0, wp, nl);
+    float b = smoothstep(u_csm_splits.x - u_csm_splits.w, u_csm_splits.x, dist);
+    if (b > 0.01) lit = mix(lit, sample_csm_tile(1, u_csm_vp1, wp, nl), b);
+  } else if (dist < u_csm_splits.y) {
+    lit = sample_csm_tile(1, u_csm_vp1, wp, nl);
+  } else if (dist < u_csm_splits.z) {
+    lit = sample_csm_tile(2, u_csm_vp2, wp, nl);
+  }
+  return mix(1.0, lit, strength);
+}
+vec3 perturb_normal(vec3 geom_n, vec3 map_n, vec3 dp1, vec3 dp2, vec2 duv1, vec2 duv2) {
+  vec3 dp2perp = cross(dp2, geom_n);
+  vec3 dp1perp = cross(geom_n, dp1);
+  vec3 t = dp2perp * duv1.x + dp1perp * duv2.x;
+  vec3 b = dp2perp * duv1.y + dp1perp * duv2.y;
+  float invmax = inversesqrt(max(max(dot(t, t), dot(b, b)), 1e-6));
+  vec3 tn = map_n * 2.0 - 1.0;
+  return normalize(t * (tn.x * invmax * 0.65) + b * (tn.y * invmax * 0.65) + geom_n * max(tn.z, 0.2));
+}
 void main() {
+  vec3 dp1 = dFdx(v_world_pos);
+  vec3 dp2 = dFdy(v_world_pos);
+  vec2 duv1 = dFdx(v_uv);
+  vec2 duv2 = dFdy(v_uv);
   if (u_is_wire != 0) {
     vec3 wc = v_color.a < 0.05 ? v_color.rgb * (u_hdr_out != 0 ? 1.65 : 1.0) : (u_hdr_out != 0 ? vec3(1.45, 0.14, 0.30) : vec3(0.90, 0.14, 0.26));
     frag_color = vec4(wc, 1.0);
     return;
   }
-
   vec3 tex_albedo = texture(u_albedo_tex, v_uv).rgb;
+  vec3 tex_normal = texture(u_normal_tex, v_uv).rgb;
   vec3 tex_mr = texture(u_mr_tex, v_uv).rgb;
+  float tex_ao = texture(u_ao_tex, v_uv).r;
+  vec3 tex_emissive = texture(u_emissive_tex, v_uv).rgb;
 
   float dist = length(u_camera_pos.xyz - v_world_pos);
   float fog_amt = clamp(1.0 - exp(-u_fog_color_density.w * dist), 0.0, 1.0);
@@ -761,7 +1109,8 @@ void main() {
     float core = pow(clamp(abs(dot(n, v)), 0.0, 1.0), 2.2);
     col = base_lin * (1.85 + core * 1.45);
   } else {
-    vec3 n = normalize(v_normal);
+    vec3 geom_n = normalize(v_normal);
+    vec3 n = perturb_normal(geom_n, tex_normal, dp1, dp2, duv1, duv2);
     vec3 v = normalize(u_camera_pos.xyz - v_world_pos);
     vec3 albedo = base_lin * pow(max(tex_albedo, vec3(0.0)), vec3(2.2));
     float metallic = clamp((v_color.a * 0.65 + u_render_params.x * 0.35) * tex_mr.b, 0.0, 1.0);
@@ -769,7 +1118,7 @@ void main() {
     vec3 f0 = mix(vec3(0.04), albedo, metallic);
 
     vec3 l_dir = normalize(u_sun_dir_intensity.xyz);
-    float shadow = sample_shadow_pcf(v_world_pos, max(dot(n, l_dir), 0.0));
+    float shadow = sample_csm_pcf(v_world_pos, dist, max(dot(geom_n, l_dir), 0.0));
     vec3 lit = eval_light(n, v, l_dir, u_sun_color_ambient.rgb * u_sun_dir_intensity.w * shadow, albedo, metallic, rough, f0);
 
     vec3 to_pt = u_pt_pos_radius.xyz - v_world_pos;
@@ -781,9 +1130,10 @@ void main() {
     }
 
     float hemi = 0.55 + 0.45 * n.y;
-    vec3 ambient = albedo * u_sun_color_ambient.w * hemi;
-    float rim = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 3.0) * 0.18;
-    col = ambient + lit + mix(vec3(0.08, 0.12, 0.18), albedo, 0.4) * rim;
+    vec3 ambient = albedo * u_sun_color_ambient.w * hemi * tex_ao;
+    float rim = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 3.0) * 0.18 * tex_ao;
+    vec3 em_lin = pow(max(tex_emissive, vec3(0.0)), vec3(2.2)) * 1.65;
+    col = ambient + lit + mix(vec3(0.08, 0.12, 0.18), albedo, 0.4) * rim + em_lin;
   }
 
   col = mix(col, fog_lin, fog_amt * (v_color.a < 0.05 ? 0.35 : 1.0));
@@ -804,6 +1154,51 @@ void main() {
   float y = float(gl_VertexID & 2);
   v_uv = vec2(x, y);
   gl_Position = vec4(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+}
+`;
+
+  const GLSL_SSAO_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_depth_tex;
+uniform vec4 u_ssao_screen;
+uniform vec4 u_ssao_sample;
+uniform ivec4 u_ssao_flags;
+out vec4 frag_color;
+float lin_depth(float d, float zn, float zf) {
+  float z = d * 2.0 - 1.0;
+  return (2.0 * zn * zf) / max(zf + zn - z * (zf - zn), 0.0001);
+}
+void main() {
+  if (u_ssao_flags.y == 0) {
+    frag_color = vec4(1.0);
+    return;
+  }
+  float cd = texture(u_depth_tex, v_uv).r;
+  if (cd >= 0.9999) { frag_color = vec4(1.0); return; }
+  float zn = u_ssao_sample.z;
+  float zf = u_ssao_sample.w;
+  float cz = lin_depth(cd, zn, zf);
+  vec2 inv = u_ssao_screen.xy;
+  float rad = clamp(u_ssao_screen.z * 26.0 / max(cz, 0.6), 2.5, 16.0);
+  float bias = u_ssao_screen.w * 2.4;
+  float occ = 0.0;
+  vec2 dirs[8];
+  dirs[0] = vec2( 1.0,  0.0); dirs[1] = vec2(-1.0,  0.0);
+  dirs[2] = vec2( 0.0,  1.0); dirs[3] = vec2( 0.0, -1.0);
+  dirs[4] = vec2( 0.707,  0.707); dirs[5] = vec2(-0.707,  0.707);
+  dirs[6] = vec2( 0.707, -0.707); dirs[7] = vec2(-0.707, -0.707);
+  for (int i = 0; i < 8; i++) {
+    float sc = ((i & 1) == 0) ? 1.0 : 0.58;
+    vec2 suv = clamp(v_uv + dirs[i] * inv * rad * sc, vec2(0.0), vec2(1.0));
+    float sz = lin_depth(texture(u_depth_tex, suv).r, zn, zf);
+    float dz = cz - sz;
+    if (dz > bias && dz < u_ssao_screen.z * 2.2) {
+      occ += smoothstep(u_ssao_screen.z * 2.2, 0.0, dz);
+    }
+  }
+  float ao = pow(clamp(1.0 - (occ / 8.0) * u_ssao_sample.x * 0.78, 0.35, 1.0), u_ssao_sample.y);
+  frag_color = vec4(ao, ao, ao, 1.0);
 }
 `;
 
@@ -846,35 +1241,28 @@ precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_hdr_tex;
 uniform sampler2D u_bloom_tex;
+uniform sampler2D u_ssao_tex;
+uniform sampler2D u_depth_tex;
 uniform vec4 u_screen_params;
 uniform vec4 u_tone_params;
 uniform vec4 u_vig_ab;
 uniform ivec4 u_flags;
+uniform mat4 u_inv_vp;
+uniform mat4 u_prev_vp;
+uniform vec4 u_mb_params;
 out vec4 frag_color;
 
 float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
-
 vec3 aces(vec3 x) {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3(0.0), vec3(1.0));
 }
-
 vec3 agx_contrast(vec3 x) {
-  vec3 x2 = x * x;
-  vec3 x4 = x2 * x2;
+  vec3 x2 = x * x; vec3 x4 = x2 * x2;
   return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
 }
-
 vec3 agx(vec3 col) {
-  mat3 inset = mat3(
-    vec3(0.842479, 0.042328, 0.042376),
-    vec3(0.078434, 0.878469, 0.078434),
-    vec3(0.079224, 0.079166, 0.879143)
-  );
-  mat3 outset = mat3(
-    vec3(1.196879, -0.052897, -0.052972),
-    vec3(-0.098021, 1.151903, -0.098043),
-    vec3(-0.099029, -0.098961, 1.151074)
-  );
+  mat3 inset = mat3(vec3(0.842479, 0.042328, 0.042376), vec3(0.078434, 0.878469, 0.078434), vec3(0.079224, 0.079166, 0.879143));
+  mat3 outset = mat3(vec3(1.196879, -0.052897, -0.052972), vec3(-0.098021, 1.151903, -0.098043), vec3(-0.099029, -0.098961, 1.151074));
   vec3 c = inset * max(col, vec3(0.0));
   c = clamp(log2(max(c, vec3(1e-6))), vec3(-12.47393), vec3(4.026069));
   c = (c - vec3(-12.47393)) / (4.026069 + 12.47393);
@@ -882,7 +1270,6 @@ vec3 agx(vec3 col) {
   c = outset * max(c, vec3(0.0));
   return clamp(pow(max(c, vec3(0.0)), vec3(2.2)), vec3(0.0), vec3(1.0));
 }
-
 void main() {
   float ca = u_vig_ab.z;
   vec2 inv = u_screen_params.xy;
@@ -891,7 +1278,25 @@ void main() {
     texture(u_hdr_tex, v_uv).g,
     texture(u_hdr_tex, v_uv - vec2(ca, 0.0)).b
   );
-  if (u_flags.y != 0) {
+  if (u_flags.y == 2) {
+    vec3 cl = texture(u_hdr_tex, v_uv + vec2(-inv.x, 0.0)).rgb;
+    vec3 cr = texture(u_hdr_tex, v_uv + vec2( inv.x, 0.0)).rgb;
+    vec3 cu = texture(u_hdr_tex, v_uv + vec2(0.0, -inv.y)).rgb;
+    vec3 cd = texture(u_hdr_tex, v_uv + vec2(0.0,  inv.y)).rgb;
+    float lm = luma(hdr);
+    float eh = abs(lm - luma(cl)) + abs(lm - luma(cr));
+    float ev = abs(lm - luma(cu)) + abs(lm - luma(cd));
+    if (max(eh, ev) > 0.06) {
+      vec2 bd = (eh <= ev) ? vec2(inv.x, 0.0) : vec2(0.0, inv.y);
+      vec3 s1 = texture(u_hdr_tex, v_uv + bd * 0.5).rgb;
+      vec3 s2 = texture(u_hdr_tex, v_uv - bd * 0.5).rgb;
+      vec3 s3 = texture(u_hdr_tex, v_uv + bd * 1.5).rgb;
+      vec3 s4 = texture(u_hdr_tex, v_uv - bd * 1.5).rgb;
+      vec3 sm = hdr * 0.44 + (s1 + s2) * 0.20 + (s3 + s4) * 0.08;
+      float wh = clamp(ev / max(eh + ev, 0.001), 0.0, 1.0);
+      hdr = mix(hdr, sm, clamp(max(eh, ev) * 1.6 * max(wh, 0.45), 0.0, 0.85));
+    }
+  } else if (u_flags.y == 1) {
     vec3 nw = texture(u_hdr_tex, v_uv + vec2(-inv.x, -inv.y)).rgb;
     vec3 ne = texture(u_hdr_tex, v_uv + vec2(inv.x, -inv.y)).rgb;
     vec3 sw = texture(u_hdr_tex, v_uv + vec2(-inv.x, inv.y)).rgb;
@@ -904,27 +1309,38 @@ void main() {
       vec2 dir_raw = vec2(-((lnw + lne) - (lsw + lse)), (lnw + lsw) - (lne + lse));
       float reduce = max((lnw + lne + lsw + lse) * (0.25 * u_tone_params.w), 0.0078125);
       float rcp = 1.0 / (min(abs(dir_raw.x), abs(dir_raw.y)) + reduce);
-      float span = u_tone_params.z;
-      vec2 dir = clamp(dir_raw * rcp, vec2(-span), vec2(span)) * inv;
-      vec3 a = 0.5 * (
-        texture(u_hdr_tex, v_uv + dir * (1.0 / 3.0 - 0.5)).rgb +
-        texture(u_hdr_tex, v_uv + dir * (2.0 / 3.0 - 0.5)).rgb
-      );
-      vec3 b = a * 0.5 + 0.25 * (
-        texture(u_hdr_tex, v_uv + dir * -0.5).rgb +
-        texture(u_hdr_tex, v_uv + dir * 0.5).rgb
-      );
+      vec2 dir = clamp(dir_raw * rcp, vec2(-u_tone_params.z), vec2(u_tone_params.z)) * inv;
+      vec3 a = 0.5 * (texture(u_hdr_tex, v_uv + dir * (1.0 / 3.0 - 0.5)).rgb + texture(u_hdr_tex, v_uv + dir * (2.0 / 3.0 - 0.5)).rgb);
+      vec3 b = a * 0.5 + 0.25 * (texture(u_hdr_tex, v_uv + dir * -0.5).rgb + texture(u_hdr_tex, v_uv + dir * 0.5).rgb);
       float lb = luma(b);
       hdr = (lb < lmin || lb > lmax) ? a : b;
     }
   }
+  if (u_mb_params.x > 0.001) {
+    float d = texture(u_depth_tex, v_uv).r;
+    vec4 ndc = vec4(v_uv * 2.0 - 1.0, d, 1.0);
+    vec4 wp = u_inv_vp * ndc;
+    vec4 pclip = u_prev_vp * (wp / max(abs(wp.w), 0.0001));
+    vec2 puv = (pclip.xy / max(abs(pclip.w), 0.0001)) * 0.5 + 0.5;
+    vec2 vel = (v_uv - puv) * u_mb_params.x;
+    float vl = length(vel);
+    if (vl > 0.025) vel *= 0.025 / vl;
+    if (vl > 0.0006) {
+      vec3 acc = hdr;
+      for (int i = 1; i < 6; i++) {
+        acc += texture(u_hdr_tex, clamp(v_uv + vel * (float(i) / 5.0 - 0.5), vec2(0.0), vec2(1.0))).rgb;
+      }
+      hdr = acc / 6.0;
+    }
+  }
+  hdr *= texture(u_ssao_tex, v_uv).r;
   if (u_flags.x != 0) {
     hdr += texture(u_bloom_tex, v_uv).rgb * u_screen_params.w;
   }
   vec3 exposed = hdr * u_tone_params.x;
   vec3 mapped = (u_flags.z == 1) ? agx(exposed) : aces(exposed);
-  float d = length(v_uv - vec2(0.5));
-  float vig = 1.0 - smoothstep(u_vig_ab.y * 0.55, u_vig_ab.y, d) * u_vig_ab.x;
+  float dist_c = length(v_uv - vec2(0.5));
+  float vig = 1.0 - smoothstep(u_vig_ab.y * 0.55, u_vig_ab.y, dist_c) * u_vig_ab.x;
   mapped *= vig;
   frag_color = vec4(pow(max(mapped, vec3(0.0)), vec3(1.0 / max(u_tone_params.y, 1.0))), 1.0);
 }
@@ -940,13 +1356,16 @@ layout(location = 6) in vec4 a_m2;
 layout(location = 7) in vec4 a_m3;
 layout(location = 8) in vec4 a_tint;
 uniform mat4 u_view_proj;
+out vec3 v_world_pos;
 out vec3 v_normal;
 out vec4 v_color;
 void main() {
   mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
-  vec4 clip = u_view_proj * (model * vec4(a_pos, 1.0));
+  vec4 wp = model * vec4(a_pos, 1.0);
+  vec4 clip = u_view_proj * wp;
   clip.z = clip.z * 2.0 - clip.w;
   gl_Position = clip;
+  v_world_pos = wp.xyz;
   v_normal = normalize((model * vec4(a_normal, 0.0)).xyz);
   v_color = a_tint;
 }
@@ -954,10 +1373,13 @@ void main() {
 
   const GLSL_INST_FS = `#version 300 es
 precision highp float;
+in vec3 v_world_pos;
 in vec3 v_normal;
 in vec4 v_color;
+uniform vec4 u_camera_pos;
 uniform vec4 u_sun_dir_intensity;
 uniform vec4 u_sun_color_ambient;
+uniform vec4 u_fog_color_density;
 out vec4 frag_color;
 void main() {
   vec3 base_lin = pow(max(v_color.rgb, vec3(0.0)), vec3(2.2));
@@ -967,7 +1389,80 @@ void main() {
   }
   vec3 n = normalize(v_normal);
   float diff = max(dot(n, normalize(u_sun_dir_intensity.xyz)), 0.0) * u_sun_dir_intensity.w;
-  frag_color = vec4(base_lin * (u_sun_color_ambient.w + diff * 0.85), 1.0);
+  float dist = length(u_camera_pos.xyz - v_world_pos);
+  float fog_amt = clamp(1.0 - exp(-u_fog_color_density.w * dist), 0.0, 1.0);
+  vec3 fog_lin = pow(max(u_fog_color_density.rgb, vec3(0.0)), vec3(2.2));
+  frag_color = vec4(mix(base_lin * (u_sun_color_ambient.w + diff * 0.85), fog_lin, fog_amt), 1.0);
+}
+`;
+
+  const GLSL_UI_RICH_VS = `#version 300 es
+precision highp float;
+uniform vec4 u_rect;
+uniform vec4 u_corner_shadow;
+uniform vec2 u_vp;
+out vec2 v_local_px;
+void main() {
+  float pad = max(u_corner_shadow.y + u_corner_shadow.z, 2.0);
+  float x = float((gl_VertexID << 1) & 2) * 0.5;
+  float y = float(gl_VertexID & 2) * 0.5;
+  vec2 ext = u_rect.zw + vec2(pad * 2.0);
+  vec2 px = u_rect.xy - vec2(pad) + vec2(x, y) * ext;
+  gl_Position = vec4((px.x / u_vp.x) * 2.0 - 1.0, 1.0 - (px.y / u_vp.y) * 2.0, 0.0, 1.0);
+  v_local_px = px - (u_rect.xy + u_rect.zw * 0.5);
+}
+`;
+
+  const GLSL_UI_RICH_FS = `#version 300 es
+precision highp float;
+in vec2 v_local_px;
+uniform vec4 u_rect;
+uniform vec4 u_col_start;
+uniform vec4 u_col_end;
+uniform vec4 u_margins;
+uniform vec4 u_corner_shadow;
+uniform vec4 u_border_col;
+uniform vec4 u_flags;
+out vec4 frag_color;
+
+float sd_round_box(vec2 p, vec2 b, float r) {
+  float rr = min(r, min(b.x, b.y));
+  vec2 qv = abs(p) - b + vec2(rr);
+  return min(max(qv.x, qv.y), 0.0) + length(max(qv, vec2(0.0))) - rr;
+}
+void main() {
+  vec2 half_sz = u_rect.zw * 0.5;
+  float radius = u_corner_shadow.x;
+  float blur = max(u_corner_shadow.y, 1.0);
+  float spread = u_corner_shadow.z;
+  float angle = u_corner_shadow.w;
+  float bw = u_flags.x;
+  float kind = u_flags.y;
+
+  float d = sd_round_box(v_local_px, half_sz, radius);
+  if (kind > 2.5 && kind < 3.5) {
+    float sd = sd_round_box(v_local_px, half_sz + vec2(spread), radius);
+    float sa = (1.0 - smoothstep(-blur * 0.25, blur, sd)) * u_col_start.a;
+    frag_color = vec4(u_col_start.rgb, sa);
+    return;
+  }
+  vec2 luv = (v_local_px + half_sz) / max(u_rect.zw, vec2(1.0));
+  vec2 dir = vec2(cos(angle), sin(angle));
+  float t = clamp(dot(luv - vec2(0.5), dir) + 0.5, 0.0, 1.0);
+  vec4 fill = (kind > 4.5) ? mix(u_col_start, u_col_end, t) : u_col_start;
+  if (kind > 3.5 && kind < 4.5) {
+    float el = smoothstep(0.0, max(u_margins.x, 1.0), luv.x * u_rect.z);
+    float er = smoothstep(0.0, max(u_margins.z, 1.0), (1.0 - luv.x) * u_rect.z);
+    float et = smoothstep(0.0, max(u_margins.y, 1.0), luv.y * u_rect.w);
+    float eb = smoothstep(0.0, max(u_margins.w, 1.0), (1.0 - luv.y) * u_rect.w);
+    float bev = (1.0 - el * er * et * eb) * 0.14;
+    fill.rgb += vec3(bev * 0.6, bev, bev * 1.15);
+  }
+  float fa = 1.0 - smoothstep(-0.75, 0.75, d);
+  float ba = (bw > 0.01) ? (1.0 - smoothstep(-0.75, 0.75, abs(d) - bw * 0.5)) : 0.0;
+  vec3 rgb = mix(fill.rgb, u_border_col.rgb, ba * u_border_col.a);
+  float a = clamp(fill.a * fa + u_border_col.a * ba * (1.0 - fill.a * fa), 0.0, 1.0);
+  frag_color = vec4(rgb, a);
 }
 `;
 
@@ -984,19 +1479,18 @@ void main() {
   v_color = a_color;
 }
 `;
-
-  const GLSL_FONT_FS = `#version 300 es
+  const GLSL_FONT_SDF_FS = `#version 300 es
 precision highp float;
 in vec2 v_uv;
 in vec4 v_color;
 uniform sampler2D u_font_tex;
 out vec4 frag_color;
 void main() {
-  float a = texture(u_font_tex, v_uv).a;
-  frag_color = vec4(v_color.rgb, v_color.a * a);
+  float d = texture(u_font_tex, v_uv).a;
+  float mask = smoothstep(0.45, 0.55, d);
+  frag_color = vec4(v_color.rgb, v_color.a * mask);
 }
 `;
-
   const GLSL_2D_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec2 a_pos;
@@ -1008,7 +1502,6 @@ void main() {
   v_color = a_color;
 }
 `;
-
   const GLSL_2D_FS = `#version 300 es
 precision highp float;
 in vec4 v_color;
@@ -1019,7 +1512,11 @@ void main() {
 `;
 
   const SOFTWARE_HINT_RE = /swiftshader|llvmpipe|software|mesa offscreen|basic render driver/i;
-  const ZERO_SHADOW = new Float32Array(20);
+  const ZERO_CSM = new Float32Array(56);
+  const DEFAULT_SSAO = new Float32Array([1 / 640, 1 / 360, 0.55, 0.025, 1.15, 1.55, 0.12, 42.0, 0, 0, 0, 0]);
+  const DEFAULT_SSAO_U32 = new Uint32Array(DEFAULT_SSAO.buffer, 32, 4);
+  DEFAULT_SSAO_U32[0] = 8; DEFAULT_SSAO_U32[1] = 1;
+  const DEFAULT_MBLUR = new Float32Array(20);
   const DEFAULT_POST = new Float32Array([
     1 / 640, 1 / 360, 0.82, 0.52,
     1.18, 2.2, 8.0, 0.125,
@@ -1027,8 +1524,10 @@ void main() {
     0, 0, 0, 0,
   ]);
   const DEFAULT_POST_U32 = new Uint32Array(DEFAULT_POST.buffer, 48, 4);
-  DEFAULT_POST_U32[0] = 1; DEFAULT_POST_U32[1] = 1; DEFAULT_POST_U32[2] = 0; DEFAULT_POST_U32[3] = 1;
+  DEFAULT_POST_U32[0] = 1; DEFAULT_POST_U32[1] = 2; DEFAULT_POST_U32[2] = 0; DEFAULT_POST_U32[3] = 4;
   const WHITE_1X1 = new Uint8Array([255, 255, 255, 255]);
+  const FLAT_NORMAL_1X1 = new Uint8Array([128, 128, 255, 255]);
+  const BLACK_1X1 = new Uint8Array([0, 0, 0, 255]);
 
   function buildWireIndices(src, triIdxCount, dst) {
     let out = 0;
@@ -1067,42 +1566,67 @@ void main() {
     return out;
   }
 
-  function createStreamReader(wasmMemory, streamPtr, shadowPtr, atlasPtr, postPtr, instPtr, fontPtr) {
+  function createStreamReader(wasmMemory, ptrs) {
+    const p = (typeof ptrs === "object" && ptrs !== null)
+      ? ptrs
+      : { streamPtr: ptrs, shadowPtr: arguments[2], atlasPtr: arguments[3], postPtr: arguments[4], instPtr: arguments[5], fontPtr: arguments[6] };
     let cachedBuf = null;
     let f32 = null; let u32 = null;
     let uniformsView = null; let verts3dView = null; let idx3dView = null;
     let verts2dView = null; let idx2dView = null;
-    let shadowView = null; let postF32 = null; let postU32 = null;
+    let shadowView = null; let csmView = null; let ssaoF32 = null; let ssaoU32 = null;
+    let mblurView = null; let postF32 = null; let postU32 = null;
     let atlasHeader = null; let albedoView = null; let mrView = null;
+    let atlasR2Header = null; let normalView = null; let aoView = null; let emissiveView = null;
     let instHeader = null; let instView = null;
-    let fontHeader = null; let fontPixels = null;
+    let terrainHeader = null; let terrainView = null;
+    let uiRichHeader = null; let uiRichView = null;
+    let fontSdfHeader = null; let fontSdfPixels = null;
 
     function sync() {
       const buf = wasmMemory.buffer;
       if (buf !== cachedBuf) {
         cachedBuf = buf;
-        f32 = new Float32Array(buf, streamPtr, HEADER_SIZE / 4);
-        u32 = new Uint32Array(buf, streamPtr, HEADER_SIZE / 4);
-        uniformsView = new Float32Array(buf, streamPtr + UNIFORMS_OFFSET, UNIFORMS_SIZE / 4);
-        verts3dView = new Uint8Array(buf, streamPtr + VERTS_3D_OFFSET, MAX_VERTS_3D * VERT_3D_SIZE);
-        idx3dView = new Uint32Array(buf, streamPtr + INDICES_3D_OFFSET, MAX_INDICES_3D);
-        verts2dView = new Uint8Array(buf, streamPtr + VERTS_2D_OFFSET, MAX_VERTS_2D * VERT_2D_SIZE);
-        idx2dView = new Uint32Array(buf, streamPtr + INDICES_2D_OFFSET, MAX_INDICES_2D);
-        shadowView = shadowPtr ? new Float32Array(buf, shadowPtr, SHADOW_UNIFORMS_SIZE / 4) : ZERO_SHADOW;
-        postF32 = postPtr ? new Float32Array(buf, postPtr, POST_UNIFORMS_SIZE / 4) : DEFAULT_POST;
-        postU32 = postPtr ? new Uint32Array(buf, postPtr, POST_UNIFORMS_SIZE / 4) : new Uint32Array(DEFAULT_POST.buffer);
-        if (atlasPtr) {
-          atlasHeader = new Uint32Array(buf, atlasPtr, ATLAS_HEADER_SIZE / 4);
-          albedoView = new Uint8Array(buf, atlasPtr + ATLAS_HEADER_SIZE, ATLAS_PLANE_BYTES);
-          mrView = new Uint8Array(buf, atlasPtr + ATLAS_HEADER_SIZE + ATLAS_PLANE_BYTES, ATLAS_PLANE_BYTES);
+        f32 = new Float32Array(buf, p.streamPtr, HEADER_SIZE / 4);
+        u32 = new Uint32Array(buf, p.streamPtr, HEADER_SIZE / 4);
+        uniformsView = new Float32Array(buf, p.streamPtr + UNIFORMS_OFFSET, UNIFORMS_SIZE / 4);
+        verts3dView = new Uint8Array(buf, p.streamPtr + VERTS_3D_OFFSET, MAX_VERTS_3D * VERT_3D_SIZE);
+        idx3dView = new Uint32Array(buf, p.streamPtr + INDICES_3D_OFFSET, MAX_INDICES_3D);
+        verts2dView = new Uint8Array(buf, p.streamPtr + VERTS_2D_OFFSET, MAX_VERTS_2D * VERT_2D_SIZE);
+        idx2dView = new Uint32Array(buf, p.streamPtr + INDICES_2D_OFFSET, MAX_INDICES_2D);
+        shadowView = p.shadowPtr ? new Float32Array(buf, p.shadowPtr, SHADOW_UNIFORMS_SIZE / 4) : null;
+        csmView = p.csmPtr ? new Float32Array(buf, p.csmPtr, CSM_UNIFORMS_SIZE / 4) : ZERO_CSM;
+        ssaoF32 = p.ssaoPtr ? new Float32Array(buf, p.ssaoPtr, SSAO_UNIFORMS_SIZE / 4) : DEFAULT_SSAO;
+        ssaoU32 = p.ssaoPtr ? new Uint32Array(buf, p.ssaoPtr, SSAO_UNIFORMS_SIZE / 4) : new Uint32Array(DEFAULT_SSAO.buffer);
+        mblurView = p.mblurPtr ? new Float32Array(buf, p.mblurPtr, MBLUR_UNIFORMS_SIZE / 4) : DEFAULT_MBLUR;
+        postF32 = p.postPtr ? new Float32Array(buf, p.postPtr, POST_UNIFORMS_SIZE / 4) : DEFAULT_POST;
+        postU32 = p.postPtr ? new Uint32Array(buf, p.postPtr, POST_UNIFORMS_SIZE / 4) : new Uint32Array(DEFAULT_POST.buffer);
+        if (p.atlasPtr) {
+          atlasHeader = new Uint32Array(buf, p.atlasPtr, ATLAS_HEADER_SIZE / 4);
+          albedoView = new Uint8Array(buf, p.atlasPtr + ATLAS_HEADER_SIZE, ATLAS_PLANE_BYTES);
+          mrView = new Uint8Array(buf, p.atlasPtr + ATLAS_HEADER_SIZE + ATLAS_PLANE_BYTES, ATLAS_PLANE_BYTES);
         }
-        if (instPtr) {
-          instHeader = new Uint32Array(buf, instPtr, INSTANCE_HEADER_SIZE / 4);
-          instView = new Uint8Array(buf, instPtr + INSTANCE_HEADER_SIZE, MAX_INSTANCES * INSTANCE_SIZE);
+        if (p.atlasR2Ptr) {
+          atlasR2Header = new Uint32Array(buf, p.atlasR2Ptr, ATLAS_HEADER_SIZE / 4);
+          normalView = new Uint8Array(buf, p.atlasR2Ptr + ATLAS_HEADER_SIZE, ATLAS_PLANE_BYTES);
+          aoView = new Uint8Array(buf, p.atlasR2Ptr + ATLAS_HEADER_SIZE + ATLAS_PLANE_BYTES, ATLAS_PLANE_BYTES);
+          emissiveView = new Uint8Array(buf, p.atlasR2Ptr + ATLAS_HEADER_SIZE + ATLAS_PLANE_BYTES * 2, ATLAS_PLANE_BYTES);
         }
-        if (fontPtr) {
-          fontHeader = new Uint32Array(buf, fontPtr, FONT_HEADER_SIZE / 4);
-          fontPixels = new Uint8Array(buf, fontPtr + FONT_HEADER_SIZE, FONT_ATLAS_BYTES);
+        if (p.instPtr) {
+          instHeader = new Uint32Array(buf, p.instPtr, INSTANCE_HEADER_SIZE / 4);
+          instView = new Uint8Array(buf, p.instPtr + INSTANCE_HEADER_SIZE, MAX_INSTANCES * INSTANCE_SIZE);
+        }
+        if (p.terrainPtr) {
+          terrainHeader = new Uint32Array(buf, p.terrainPtr, INSTANCE_HEADER_SIZE / 4);
+          terrainView = new Uint8Array(buf, p.terrainPtr + INSTANCE_HEADER_SIZE, MAX_INSTANCES * INSTANCE_SIZE);
+        }
+        if (p.uiRichPtr) {
+          uiRichHeader = new Uint32Array(buf, p.uiRichPtr, UI_RICH_HEADER_SIZE / 4);
+          uiRichView = new Float32Array(buf, p.uiRichPtr + UI_RICH_HEADER_SIZE, (MAX_UI_RICH_QUADS * UI_RICH_QUAD_SIZE) / 4);
+        }
+        if (p.fontSdfPtr) {
+          fontSdfHeader = new Uint32Array(buf, p.fontSdfPtr, FONT_SDF_HEADER_SIZE / 4);
+          fontSdfPixels = new Uint8Array(buf, p.fontSdfPtr + FONT_SDF_HEADER_SIZE, FONT_SDF_BYTES);
         }
       }
     }
@@ -1119,8 +1643,18 @@ void main() {
           idx2dCount: Math.min(u32[11], MAX_INDICES_2D),
           instanceCount: instHeader ? Math.min(instHeader[0], MAX_INSTANCES) : 0,
           instances: instView,
+          terrainCount: terrainHeader ? Math.min(terrainHeader[0], MAX_INSTANCES) : 0,
+          terrainInstances: terrainView,
+          uiRichCount: uiRichHeader ? Math.min(uiRichHeader[0], MAX_UI_RICH_QUADS) : 0,
+          uiRichVpW: uiRichHeader ? (uiRichHeader[2] || 640) : 640,
+          uiRichVpH: uiRichHeader ? (uiRichHeader[3] || 360) : 360,
+          uiRichData: uiRichView,
           uniforms: uniformsView,
           shadowUniforms: shadowView,
+          csmUniforms: csmView,
+          ssaoUniforms: ssaoF32,
+          ssaoFlags: ssaoU32,
+          mblurUniforms: mblurView,
           postUniforms: postF32,
           postFlags: postU32,
           verts3d: verts3dView, idx3d: idx3dView,
@@ -1130,20 +1664,17 @@ void main() {
       readAtlas() {
         sync();
         if (!atlasHeader || !albedoView || !mrView) return null;
-        return {
-          width: atlasHeader[0] || ATLAS_SIZE,
-          height: atlasHeader[1] || ATLAS_SIZE,
-          albedo: albedoView, mr: mrView,
-        };
+        return { width: atlasHeader[0] || ATLAS_SIZE, height: atlasHeader[1] || ATLAS_SIZE, albedo: albedoView, mr: mrView };
       },
-      readFontAtlas() {
+      readAtlasR2() {
         sync();
-        if (!fontHeader || !fontPixels) return null;
-        return {
-          width: fontHeader[0] || FONT_ATLAS_W,
-          height: fontHeader[1] || FONT_ATLAS_H,
-          pixels: fontPixels,
-        };
+        if (!atlasR2Header || !normalView || !aoView || !emissiveView) return null;
+        return { width: atlasR2Header[0] || ATLAS_SIZE, height: atlasR2Header[1] || ATLAS_SIZE, normal: normalView, ao: aoView, emissive: emissiveView };
+      },
+      readFontAtlasSdf() {
+        sync();
+        if (!fontSdfHeader || !fontSdfPixels) return null;
+        return { width: fontSdfHeader[0] || FONT_SDF_W, height: fontSdfHeader[1] || FONT_SDF_H, pixels: fontSdfPixels };
       },
     };
   }
@@ -1171,7 +1702,7 @@ void main() {
     return tex;
   }
 
-  async function createWebGpuBackend(canvas, onLost, atlasData, fontAtlasData) {
+  async function createWebGpuBackend(canvas, onLost, atlasData, atlasR2Data, fontSdfData) {
     if (!navigator.gpu) throw new Error("navigator.gpu unavailable");
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
     if (!adapter) throw new Error("No WebGPU adapter found");
@@ -1193,11 +1724,13 @@ void main() {
     context.configure({ device, format, alphaMode: "opaque" });
 
     const shaderShadow = device.createShaderModule({ code: WGSL_SHADOW });
+    const shaderDepth = device.createShaderModule({ code: WGSL_DEPTH_PRE });
     const shader3d = device.createShaderModule({ code: WGSL_3D });
     const shaderInst = device.createShaderModule({ code: WGSL_INST });
     const shaderCompute = device.createShaderModule({ code: WGSL_COMPUTE_PARTICLES });
     const shaderPost = device.createShaderModule({ code: WGSL_POST });
-    const shaderFont = device.createShaderModule({ code: WGSL_FONT_2D });
+    const shaderUiRich = device.createShaderModule({ code: WGSL_UI_RICH });
+    const shaderFont = device.createShaderModule({ code: WGSL_FONT_SDF });
     const shader2d = device.createShaderModule({ code: WGSL_2D });
 
     const v3dLayout = {
@@ -1209,46 +1742,6 @@ void main() {
         { shaderLocation: 3, offset: 32, format: "float32x4" },
       ],
     };
-
-    const shadowBgl = device.createBindGroupLayout({
-      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } }],
-    });
-    const pipelineShadow = device.createRenderPipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [shadowBgl] }),
-      vertex: { module: shaderShadow, entryPoint: "vs_shadow", buffers: [v3dLayout] },
-      primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
-      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less", depthBias: 2, depthBiasSlopeScale: 2.0 },
-    });
-
-    const bgl3d = device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
-        { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
-        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
-        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
-        { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
-        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
-        { binding: 6, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "comparison" } },
-      ],
-    });
-    const layout3d = device.createPipelineLayout({ bindGroupLayouts: [bgl3d] });
-    const hdrFmt = "rgba16float";
-
-    const pipeline3d = device.createRenderPipeline({
-      layout: layout3d,
-      vertex: { module: shader3d, entryPoint: "vs_main", buffers: [v3dLayout] },
-      fragment: { module: shader3d, entryPoint: "fs_main_hdr", targets: [{ format: hdrFmt }] },
-      primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
-      depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
-    });
-    const pipeline3dWire = device.createRenderPipeline({
-      layout: layout3d,
-      vertex: { module: shader3d, entryPoint: "vs_main", buffers: [v3dLayout] },
-      fragment: { module: shader3d, entryPoint: "fs_wire_hdr", targets: [{ format: hdrFmt }] },
-      primitive: { topology: "line-list", cullMode: "none" },
-      depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less-equal" },
-    });
-
     const instLayout = {
       arrayStride: INSTANCE_SIZE,
       stepMode: "instance",
@@ -1260,16 +1753,87 @@ void main() {
         { shaderLocation: 8, offset: 64, format: "float32x4" },
       ],
     };
+    const hdrFmt = "rgba16float";
+
+    const shadowBgl = device.createBindGroupLayout({
+      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } }],
+    });
+    const pipelineShadow = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [shadowBgl] }),
+      vertex: { module: shaderShadow, entryPoint: "vs_shadow", buffers: [v3dLayout] },
+      primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less", depthBias: 2, depthBiasSlopeScale: 2.0 },
+    });
+
+    const bglDepth = device.createBindGroupLayout({
+      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } }],
+    });
+    const pipelineDepth = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bglDepth] }),
+      vertex: { module: shaderDepth, entryPoint: "vs_depth", buffers: [v3dLayout] },
+      primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+    });
+    const pipelineDepthInst = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bglDepth] }),
+      vertex: { module: shaderDepth, entryPoint: "vs_depth_inst", buffers: [v3dLayout, instLayout] },
+      primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+    });
+
+    const bgl3d = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+        { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
+        { binding: 9, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "comparison" } },
+      ],
+    });
+    const layout3d = device.createPipelineLayout({ bindGroupLayouts: [bgl3d] });
+
     const bglInst = device.createBindGroupLayout({
       entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }],
     });
-    const pipelineInst = device.createRenderPipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [bglInst] }),
-      vertex: { module: shaderInst, entryPoint: "vs_inst", buffers: [v3dLayout, instLayout] },
-      fragment: { module: shaderInst, entryPoint: "fs_inst", targets: [{ format: hdrFmt }] },
-      primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
-      depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
-    });
+    const layoutInst = device.createPipelineLayout({ bindGroupLayouts: [bglInst] });
+
+    function makeScenePipelines(sampleCount) {
+      return {
+        p3d: device.createRenderPipeline({
+          layout: layout3d,
+          vertex: { module: shader3d, entryPoint: "vs_main", buffers: [v3dLayout] },
+          fragment: { module: shader3d, entryPoint: "fs_main_hdr", targets: [{ format: hdrFmt }] },
+          primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
+          depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+          multisample: { count: sampleCount },
+        }),
+        p3dWire: device.createRenderPipeline({
+          layout: layout3d,
+          vertex: { module: shader3d, entryPoint: "vs_main", buffers: [v3dLayout] },
+          fragment: { module: shader3d, entryPoint: "fs_wire_hdr", targets: [{ format: hdrFmt }] },
+          primitive: { topology: "line-list", cullMode: "none" },
+          depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less-equal" },
+          multisample: { count: sampleCount },
+        }),
+        pInst: device.createRenderPipeline({
+          layout: layoutInst,
+          vertex: { module: shaderInst, entryPoint: "vs_inst", buffers: [v3dLayout, instLayout] },
+          fragment: { module: shaderInst, entryPoint: "fs_inst", targets: [{ format: hdrFmt }] },
+          primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
+          depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+          multisample: { count: sampleCount },
+        }),
+      };
+    }
+
+    const scenePipes1x = makeScenePipelines(1);
+    let scenePipes4x = null;
+    try { scenePipes4x = makeScenePipelines(4); } catch (_err) { scenePipes4x = null; }
 
     const computeStage = typeof GPUShaderStage !== "undefined" && GPUShaderStage.COMPUTE ? GPUShaderStage.COMPUTE : 4;
     const bglCompute = device.createBindGroupLayout({
@@ -1285,36 +1849,17 @@ void main() {
         })
       : null;
 
-    const bglFont = device.createBindGroupLayout({
+    const bglSsao = device.createBindGroupLayout({
       entries: [
-        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
-        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
       ],
     });
-    const pipelineFont = device.createRenderPipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [bglFont] }),
-      vertex: {
-        module: shaderFont, entryPoint: "vs_font",
-        buffers: [{
-          arrayStride: VERT_2D_SIZE,
-          attributes: [
-            { shaderLocation: 0, offset: 0, format: "float32x2" },
-            { shaderLocation: 1, offset: 8, format: "float32x2" },
-            { shaderLocation: 2, offset: 16, format: "float32x4" },
-          ],
-        }],
-      },
-      fragment: {
-        module: shaderFont, entryPoint: "fs_font",
-        targets: [{
-          format,
-          blend: {
-            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
-            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-          },
-        }],
-      },
-      primitive: { topology: "triangle-list", cullMode: "none" },
+    const pipelineSsao = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bglSsao] }),
+      vertex: { module: shaderPost, entryPoint: "vs_full" },
+      fragment: { module: shaderPost, entryPoint: "fs_ssao", targets: [{ format: "rgba8unorm" }] },
+      primitive: { topology: "triangle-list" },
     });
 
     const bglExtract = device.createBindGroupLayout({
@@ -1349,8 +1894,11 @@ void main() {
       entries: [
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
-        { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
-        { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
       ],
     });
     const pipelineComp = device.createRenderPipeline({
@@ -1358,6 +1906,60 @@ void main() {
       vertex: { module: shaderPost, entryPoint: "vs_full" },
       fragment: { module: shaderPost, entryPoint: "fs_composite", targets: [{ format }] },
       primitive: { topology: "triangle-list" },
+    });
+
+    const bglUiRich = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } },
+      ],
+    });
+    const pipelineUiRich = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bglUiRich] }),
+      vertex: { module: shaderUiRich, entryPoint: "vs_ui_rich" },
+      fragment: {
+        module: shaderUiRich, entryPoint: "fs_ui_rich",
+        targets: [{
+          format,
+          blend: {
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+          },
+        }],
+      },
+      primitive: { topology: "triangle-strip" },
+    });
+
+    const bglFont = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+      ],
+    });
+    const pipelineFont = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bglFont] }),
+      vertex: {
+        module: shaderFont, entryPoint: "vs_font",
+        buffers: [{
+          arrayStride: VERT_2D_SIZE,
+          attributes: [
+            { shaderLocation: 0, offset: 0, format: "float32x2" },
+            { shaderLocation: 1, offset: 8, format: "float32x2" },
+            { shaderLocation: 2, offset: 16, format: "float32x4" },
+          ],
+        }],
+      },
+      fragment: {
+        module: shaderFont, entryPoint: "fs_font",
+        targets: [{
+          format,
+          blend: {
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+          },
+        }],
+      },
+      primitive: { topology: "triangle-list", cullMode: "none" },
     });
 
     const pipeline2d = device.createRenderPipeline({
@@ -1387,11 +1989,27 @@ void main() {
     });
 
     const uniformBuf = device.createBuffer({ size: UNIFORMS_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const shadowBuf = device.createBuffer({ size: SHADOW_UNIFORMS_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const csmBuf = device.createBuffer({ size: CSM_UNIFORMS_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const csmTileBufs = [0, 1, 2].map(() => device.createBuffer({ size: SHADOW_UNIFORMS_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
+    const ssaoBuf = device.createBuffer({ size: SSAO_UNIFORMS_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const mblurBuf = device.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const postBuf = device.createBuffer({ size: POST_UNIFORMS_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const blurHBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const blurVBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const uiVpBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const uiQuadBufs = Array.from({ length: MAX_UI_RICH_QUADS }, () =>
+      device.createBuffer({ size: UI_RICH_QUAD_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+    );
+    const uiQuadBgs = uiQuadBufs.map((ub) => device.createBindGroup({
+      layout: bglUiRich,
+      entries: [{ binding: 0, resource: { buffer: ub } }, { binding: 1, resource: { buffer: uiVpBuf } }],
+    }));
+
     const blurDirScratch = new Float32Array(4);
+    const mblurScratch = new Float32Array(36);
+    const invVpScratch = new Float32Array(16);
+    const uiVpScratch = new Float32Array(4);
+    const shTileScratch = new Float32Array(20);
     const vbo3d = device.createBuffer({ size: MAX_VERTS_3D * VERT_3D_SIZE, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     const ibo3d = device.createBuffer({ size: MAX_INDICES_3D * 4, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
     const iboWire = device.createBuffer({ size: MAX_INDICES_3D * 2 * 4, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
@@ -1400,6 +2018,7 @@ void main() {
     const cubeVbo = device.createBuffer({ size: UNIT_CUBE.verts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     const cubeIbo = device.createBuffer({ size: UNIT_CUBE.idx.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
     const instVbo = device.createBuffer({ size: MAX_INSTANCES * INSTANCE_SIZE, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    const terrainVbo = device.createBuffer({ size: MAX_INSTANCES * INSTANCE_SIZE, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     device.queue.writeBuffer(cubeVbo, 0, UNIT_CUBE.verts.buffer, UNIT_CUBE.verts.byteOffset, UNIT_CUBE.verts.byteLength);
     device.queue.writeBuffer(cubeIbo, 0, UNIT_CUBE.idx.buffer, UNIT_CUBE.idx.byteOffset, UNIT_CUBE.idx.byteLength);
 
@@ -1409,76 +2028,90 @@ void main() {
     device.queue.writeBuffer(particleBuf, 0, initParticles.buffer, 0, initParticles.byteLength);
     const simBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const simScratch = new Float32Array([0.016, PARTICLE_COUNT, 0.0, 0.0]);
+    const bgDepth = device.createBindGroup({ layout: bglDepth, entries: [{ binding: 0, resource: { buffer: uniformBuf } }] });
     const bgInst = device.createBindGroup({ layout: bglInst, entries: [{ binding: 0, resource: { buffer: uniformBuf } }] });
     const bgCompute = pipelineCompute ? device.createBindGroup({
       layout: bglCompute,
       entries: [{ binding: 0, resource: { buffer: particleBuf } }, { binding: 1, resource: { buffer: simBuf } }],
     }) : null;
 
-    const fontBadge = buildFontBadgeQuads("WGPU INST+CS", 268, 344, 1.5, 640, 360, 0.36, 0.90, 0.98, 0.85);
+    const fontBadge = buildSdfBadgeQuads("WGPU 5PBR+CSM3+MSAA4", 419, 333.5, 13.0, 640, 360, 0.52, 0.94, 1.0, 0.96);
     const fontVbo = device.createBuffer({ size: fontBadge.verts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     const fontIbo = device.createBuffer({ size: fontBadge.idx.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
     device.queue.writeBuffer(fontVbo, 0, fontBadge.verts.buffer, fontBadge.verts.byteOffset, fontBadge.verts.byteLength);
     device.queue.writeBuffer(fontIbo, 0, fontBadge.idx.buffer, fontBadge.idx.byteOffset, fontBadge.idx.byteLength);
-    const hasFont = Boolean(fontAtlasData && fontAtlasData.pixels);
+    const hasFont = Boolean(fontSdfData && fontSdfData.pixels);
     const texFont = hasFont
-      ? uploadWebGpuTextureWithMips(device, fontAtlasData.pixels, fontAtlasData.width, fontAtlasData.height, 1)
+      ? uploadWebGpuTextureWithMips(device, fontSdfData.pixels, fontSdfData.width, fontSdfData.height, 1)
       : uploadWebGpuTextureWithMips(device, WHITE_1X1, 1, 1, 1);
-    const samplerFont = device.createSampler({ magFilter: "nearest", minFilter: "nearest", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" });
+    const samplerFont = device.createSampler({ magFilter: "linear", minFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" });
     const bgFont = device.createBindGroup({ layout: bglFont, entries: [{ binding: 0, resource: texFont.createView() }, { binding: 1, resource: samplerFont }] });
     const wireScratch = new Uint32Array(MAX_INDICES_3D * 2);
 
     const hasAtlas = Boolean(atlasData && atlasData.albedo && atlasData.mr);
-    const texAlbedo = hasAtlas
-      ? uploadWebGpuTextureWithMips(device, atlasData.albedo, atlasData.width, atlasData.height, ATLAS_MIPS)
-      : uploadWebGpuTextureWithMips(device, WHITE_1X1, 1, 1, 1);
-    const texMr = hasAtlas
-      ? uploadWebGpuTextureWithMips(device, atlasData.mr, atlasData.width, atlasData.height, ATLAS_MIPS)
-      : uploadWebGpuTextureWithMips(device, WHITE_1X1, 1, 1, 1);
+    const hasAtlasR2 = Boolean(atlasR2Data && atlasR2Data.normal && atlasR2Data.ao && atlasR2Data.emissive);
+    const texAlbedo = hasAtlas ? uploadWebGpuTextureWithMips(device, atlasData.albedo, atlasData.width, atlasData.height, ATLAS_MIPS) : uploadWebGpuTextureWithMips(device, WHITE_1X1, 1, 1, 1);
+    const texMr = hasAtlas ? uploadWebGpuTextureWithMips(device, atlasData.mr, atlasData.width, atlasData.height, ATLAS_MIPS) : uploadWebGpuTextureWithMips(device, WHITE_1X1, 1, 1, 1);
+    const texNormal = hasAtlasR2 ? uploadWebGpuTextureWithMips(device, atlasR2Data.normal, atlasR2Data.width, atlasR2Data.height, ATLAS_MIPS) : uploadWebGpuTextureWithMips(device, FLAT_NORMAL_1X1, 1, 1, 1);
+    const texAo = hasAtlasR2 ? uploadWebGpuTextureWithMips(device, atlasR2Data.ao, atlasR2Data.width, atlasR2Data.height, ATLAS_MIPS) : uploadWebGpuTextureWithMips(device, WHITE_1X1, 1, 1, 1);
+    const texEmissive = hasAtlasR2 ? uploadWebGpuTextureWithMips(device, atlasR2Data.emissive, atlasR2Data.width, atlasR2Data.height, ATLAS_MIPS) : uploadWebGpuTextureWithMips(device, BLACK_1X1, 1, 1, 1);
     const samplerMat = device.createSampler({ magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" });
     const samplerLin = device.createSampler({ magFilter: "linear", minFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" });
 
-    const shadowTex = device.createTexture({
-      size: [SHADOW_MAP_SIZE, SHADOW_MAP_SIZE], format: "depth32float",
+    const csmTex = device.createTexture({
+      size: [CSM_ATLAS_W, CSM_ATLAS_H], format: "depth32float",
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
-    const shadowView = shadowTex.createView();
+    const csmView = csmTex.createView();
     const samplerShadow = device.createSampler({ compare: "less-equal", magFilter: "linear", minFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" });
+    const csmTileBgs = csmTileBufs.map((buf) => device.createBindGroup({ layout: shadowBgl, entries: [{ binding: 0, resource: { buffer: buf } }] }));
 
-    const shadowBindGroup = device.createBindGroup({ layout: shadowBgl, entries: [{ binding: 0, resource: { buffer: shadowBuf } }] });
     const bindGroup3d = device.createBindGroup({
       layout: bgl3d,
       entries: [
         { binding: 0, resource: { buffer: uniformBuf } },
-        { binding: 1, resource: { buffer: shadowBuf } },
+        { binding: 1, resource: { buffer: csmBuf } },
         { binding: 2, resource: texAlbedo.createView() },
-        { binding: 3, resource: texMr.createView() },
-        { binding: 4, resource: samplerMat },
-        { binding: 5, resource: shadowView },
-        { binding: 6, resource: samplerShadow },
+        { binding: 3, resource: texNormal.createView() },
+        { binding: 4, resource: texMr.createView() },
+        { binding: 5, resource: texAo.createView() },
+        { binding: 6, resource: texEmissive.createView() },
+        { binding: 7, resource: samplerMat },
+        { binding: 8, resource: csmView },
+        { binding: 9, resource: samplerShadow },
       ],
     });
 
     let rtW = 0; let rtH = 0;
-    let depthTex = null; let hdrTex = null; let bloomA = null; let bloomB = null;
-    let depthView = null; let hdrView = null; let bloomAView = null; let bloomBView = null;
-    let bgExtract = null; let bgBlurH = null; let bgBlurV = null; let bgComp = null;
+    let depthTex = null; let depthPreTex = null; let msaaColorTex = null; let msaaDepthTex = null;
+    let hdrTex = null; let ssaoTex = null; let bloomA = null; let bloomB = null;
+    let depthView = null; let depthPreView = null; let msaaColorView = null; let msaaDepthView = null;
+    let hdrView = null; let ssaoView = null; let bloomAView = null; let bloomBView = null;
+    let bgSsao = null; let bgExtract = null; let bgBlurH = null; let bgBlurV = null; let bgComp = null;
 
     function ensureTargets(w, h) {
       if (hdrTex && rtW === w && rtH === h) return;
-      if (depthTex) depthTex.destroy();
-      if (hdrTex) hdrTex.destroy();
-      if (bloomA) bloomA.destroy();
-      if (bloomB) bloomB.destroy();
+      [depthTex, depthPreTex, msaaColorTex, msaaDepthTex, hdrTex, ssaoTex, bloomA, bloomB].forEach((t) => t && t.destroy());
       rtW = Math.max(1, w); rtH = Math.max(1, h);
       const bw = Math.max(1, rtW >> 1); const bh = Math.max(1, rtH >> 1);
 
       depthTex = device.createTexture({ size: [rtW, rtH], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      depthPreTex = device.createTexture({ size: [rtW, rtH], format: "depth32float", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+      if (scenePipes4x) {
+        msaaColorTex = device.createTexture({ size: [rtW, rtH], sampleCount: 4, format: hdrFmt, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+        msaaDepthTex = device.createTexture({ size: [rtW, rtH], sampleCount: 4, format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+        msaaColorView = msaaColorTex.createView();
+        msaaDepthView = msaaDepthTex.createView();
+      }
       hdrTex = device.createTexture({ size: [rtW, rtH], format: hdrFmt, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+      ssaoTex = device.createTexture({ size: [rtW, rtH], format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
       bloomA = device.createTexture({ size: [bw, bh], format: hdrFmt, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
       bloomB = device.createTexture({ size: [bw, bh], format: hdrFmt, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+
       depthView = depthTex.createView();
+      depthPreView = depthPreTex.createView();
       hdrView = hdrTex.createView();
+      ssaoView = ssaoTex.createView();
       bloomAView = bloomA.createView();
       bloomBView = bloomB.createView();
 
@@ -1487,10 +2120,19 @@ void main() {
       blurDirScratch[0] = 0.0; blurDirScratch[1] = 1.0 / bh;
       device.queue.writeBuffer(blurVBuf, 0, blurDirScratch.buffer, 0, 16);
 
-      bgExtract = device.createBindGroup({ layout: bglExtract, entries: [{ binding: 0, resource: hdrView }, { binding: 1, resource: samplerLin }, { binding: 2, resource: postBuf }] });
-      bgBlurH = device.createBindGroup({ layout: bglBlur, entries: [{ binding: 0, resource: bloomAView }, { binding: 1, resource: samplerLin }, { binding: 2, resource: blurHBuf }] });
-      bgBlurV = device.createBindGroup({ layout: bglBlur, entries: [{ binding: 0, resource: bloomBView }, { binding: 1, resource: samplerLin }, { binding: 2, resource: blurVBuf }] });
-      bgComp = device.createBindGroup({ layout: bglComp, entries: [{ binding: 0, resource: hdrView }, { binding: 1, resource: bloomAView }, { binding: 2, resource: samplerLin }, { binding: 3, resource: postBuf }] });
+      bgSsao = device.createBindGroup({ layout: bglSsao, entries: [{ binding: 0, resource: depthPreView }, { binding: 1, resource: { buffer: ssaoBuf } }] });
+      bgExtract = device.createBindGroup({ layout: bglExtract, entries: [{ binding: 0, resource: hdrView }, { binding: 1, resource: samplerLin }, { binding: 2, resource: { buffer: postBuf } }] });
+      bgBlurH = device.createBindGroup({ layout: bglBlur, entries: [{ binding: 0, resource: bloomAView }, { binding: 1, resource: samplerLin }, { binding: 2, resource: { buffer: blurHBuf } }] });
+      bgBlurV = device.createBindGroup({ layout: bglBlur, entries: [{ binding: 0, resource: bloomBView }, { binding: 1, resource: samplerLin }, { binding: 2, resource: { buffer: blurVBuf } }] });
+      bgComp = device.createBindGroup({
+        layout: bglComp,
+        entries: [
+          { binding: 0, resource: hdrView }, { binding: 1, resource: bloomAView },
+          { binding: 2, resource: ssaoView }, { binding: 3, resource: depthPreView },
+          { binding: 4, resource: samplerLin }, { binding: 5, resource: { buffer: postBuf } },
+          { binding: 6, resource: { buffer: mblurBuf } },
+        ],
+      });
     }
 
     return {
@@ -1499,7 +2141,7 @@ void main() {
       label: isSoftware ? "WebGPU (Software)" : "WebGPU (Hardware)",
       adapterName,
       isSoftware,
-      features: "HDR16F • PCF • Bloom • FXAA • Inst+CS",
+      features: `5-Map PBR • CSM3 • ${scenePipes4x ? "MSAA4 • " : ""}SSAO • MBlur • SMAA • SDF UI`,
       render(frame) {
         const w = Math.max(1, canvas.width); const h = Math.max(1, canvas.height);
         ensureTargets(w, h);
@@ -1507,29 +2149,44 @@ void main() {
         const pp = frame.postUniforms || DEFAULT_POST;
         const ppFlags = frame.postFlags || DEFAULT_POST_U32;
         const bloomOn = ppFlags[12] !== 0;
+        const useMsaa = Boolean(frame.msaaEnabled !== false && scenePipes4x && msaaColorView);
+        const pipes = useMsaa ? scenePipes4x : scenePipes1x;
 
         let draws = 0; let tris = 0;
         const has3d = (frame.flags & FLAG_3D) !== 0 && frame.idx3dCount >= 3 && frame.vert3dCount > 0;
         const hasInst = Boolean(frame.instanceCount > 0 && frame.instances);
+        const hasTerrain = Boolean(frame.terrainCount > 0 && frame.terrainInstances);
         const has2d = (frame.flags & FLAG_2D) !== 0 && frame.idx2dCount >= 3 && frame.vert2dCount > 0;
+        const csm = frame.csmUniforms || ZERO_CSM;
+        const ssaoU = frame.ssaoUniforms || DEFAULT_SSAO;
+        const mbU = frame.mblurUniforms || DEFAULT_MBLUR;
 
         device.queue.writeBuffer(postBuf, 0, pp.buffer, pp.byteOffset, POST_UNIFORMS_SIZE);
+        device.queue.writeBuffer(ssaoBuf, 0, ssaoU.buffer, ssaoU.byteOffset, SSAO_UNIFORMS_SIZE);
+        invertMat4(frame.uniforms.subarray(0, 16), invVpScratch);
+        mblurScratch.set(invVpScratch, 0);
+        mblurScratch.set(mbU.subarray(0, 16), 16);
+        mblurScratch.set(mbU.subarray(16, 20), 32);
+        device.queue.writeBuffer(mblurBuf, 0, mblurScratch.buffer, 0, 144);
 
         let wireCount = 0;
         if (has3d) {
           device.queue.writeBuffer(uniformBuf, 0, frame.uniforms.buffer, frame.uniforms.byteOffset, UNIFORMS_SIZE);
-          const sh = frame.shadowUniforms || ZERO_SHADOW;
-          device.queue.writeBuffer(shadowBuf, 0, sh.buffer, sh.byteOffset, SHADOW_UNIFORMS_SIZE);
+          device.queue.writeBuffer(csmBuf, 0, csm.buffer, csm.byteOffset, CSM_UNIFORMS_SIZE);
           device.queue.writeBuffer(vbo3d, 0, frame.verts3d.buffer, frame.verts3d.byteOffset, frame.vert3dCount * VERT_3D_SIZE);
           device.queue.writeBuffer(ibo3d, 0, frame.idx3d.buffer, frame.idx3d.byteOffset, frame.idx3dCount * 4);
           if (frame.wireframe) {
             wireCount = buildWireIndices(frame.idx3d, frame.idx3dCount, wireScratch);
             device.queue.writeBuffer(iboWire, 0, wireScratch.buffer, 0, wireCount * 4);
           }
+          for (let t = 0; t < 3; t++) {
+            shTileScratch.set(csm.subarray(t * 16, t * 16 + 16), 0);
+            shTileScratch.set(csm.subarray(52, 56), 16);
+            device.queue.writeBuffer(csmTileBufs[t], 0, shTileScratch.buffer, 0, SHADOW_UNIFORMS_SIZE);
+          }
         }
-        if (hasInst) {
-          device.queue.writeBuffer(instVbo, 0, frame.instances.buffer, frame.instances.byteOffset, frame.instanceCount * INSTANCE_SIZE);
-        }
+        if (hasInst) device.queue.writeBuffer(instVbo, 0, frame.instances.buffer, frame.instances.byteOffset, frame.instanceCount * INSTANCE_SIZE);
+        if (hasTerrain) device.queue.writeBuffer(terrainVbo, 0, frame.terrainInstances.buffer, frame.terrainInstances.byteOffset, frame.terrainCount * INSTANCE_SIZE);
         if (has2d) {
           device.queue.writeBuffer(vbo2d, 0, frame.verts2d.buffer, frame.verts2d.byteOffset, frame.vert2dCount * VERT_2D_SIZE);
           device.queue.writeBuffer(ibo2d, 0, frame.idx2d.buffer, frame.idx2d.byteOffset, frame.idx2dCount * 4);
@@ -1540,58 +2197,80 @@ void main() {
           simScratch[2] = frame.uniforms[43] || 0;
           device.queue.writeBuffer(simBuf, 0, simScratch.buffer, 0, 16);
           const cp = enc.beginComputePass();
-          cp.setPipeline(pipelineCompute);
-          cp.setBindGroup(0, bgCompute);
-          cp.dispatchWorkgroups(Math.ceil(PARTICLE_COUNT / 64), 1, 1);
-          cp.end();
-        }
-        if (has3d && !frame.wireframe) {
-          const sp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: shadowView, depthClearValue: 1.0, depthLoadOp: "clear", depthStoreOp: "store" } });
-          sp.setPipeline(pipelineShadow);
-          sp.setBindGroup(0, shadowBindGroup);
-          sp.setVertexBuffer(0, vbo3d);
-          sp.setIndexBuffer(ibo3d, "uint32");
-          sp.drawIndexed(frame.idx3dCount);
-          sp.end();
-          draws++;
+          cp.setPipeline(pipelineCompute); cp.setBindGroup(0, bgCompute);
+          cp.dispatchWorkgroups(Math.ceil(PARTICLE_COUNT / 64), 1, 1); cp.end();
         }
 
+        // 1. 3-Cascade CSM Shadow Atlas (3072x1024).
+        if (has3d && !frame.wireframe) {
+          for (let t = 0; t < 3; t++) {
+            const sp = enc.beginRenderPass({
+              colorAttachments: [],
+              depthStencilAttachment: { view: csmView, depthClearValue: 1.0, depthLoadOp: t === 0 ? "clear" : "load", depthStoreOp: "store" },
+            });
+            if (typeof sp.setViewport === "function") sp.setViewport(t * CSM_TILE_SIZE, 0, CSM_TILE_SIZE, CSM_TILE_SIZE, 0, 1);
+            sp.setPipeline(pipelineShadow); sp.setBindGroup(0, csmTileBgs[t]);
+            sp.setVertexBuffer(0, vbo3d); sp.setIndexBuffer(ibo3d, "uint32");
+            sp.drawIndexed(frame.idx3dCount); sp.end();
+            draws++;
+          }
+        }
+
+        // 2. Single-sample depth pre-pass for SSAO & Motion Blur.
+        const dp = enc.beginRenderPass({
+          colorAttachments: [],
+          depthStencilAttachment: { view: depthPreView, depthClearValue: 1.0, depthLoadOp: "clear", depthStoreOp: "store" },
+        });
+        if (has3d && !frame.wireframe) {
+          dp.setPipeline(pipelineDepth); dp.setBindGroup(0, bgDepth);
+          dp.setVertexBuffer(0, vbo3d); dp.setIndexBuffer(ibo3d, "uint32");
+          dp.drawIndexed(frame.idx3dCount);
+        }
+        if (hasTerrain && !frame.wireframe) {
+          dp.setPipeline(pipelineDepthInst); dp.setBindGroup(0, bgDepth);
+          dp.setVertexBuffer(0, cubeVbo); dp.setVertexBuffer(1, terrainVbo);
+          dp.setIndexBuffer(cubeIbo, "uint32"); dp.drawIndexed(36, frame.terrainCount);
+        }
+        dp.end();
+
+        // 3. 3D Scene Pass (4x MSAA -> HDR16F hardware resolve when enabled).
         const p3 = enc.beginRenderPass({
           colorAttachments: [{
-            view: hdrView,
+            view: useMsaa ? msaaColorView : hdrView,
+            resolveTarget: useMsaa ? hdrView : undefined,
             clearValue: { r: Math.pow(frame.clearR, 2.2), g: Math.pow(frame.clearG, 2.2), b: Math.pow(frame.clearB, 2.2), a: 1.0 },
-            loadOp: "clear",
-            storeOp: "store",
+            loadOp: "clear", storeOp: "store",
           }],
-          depthStencilAttachment: { view: depthView, depthClearValue: 1.0, depthLoadOp: "clear", depthStoreOp: "discard" },
+          depthStencilAttachment: { view: useMsaa ? msaaDepthView : depthView, depthClearValue: 1.0, depthLoadOp: "clear", depthStoreOp: "discard" },
         });
         if (has3d) {
-          p3.setBindGroup(0, bindGroup3d);
-          p3.setVertexBuffer(0, vbo3d);
+          p3.setBindGroup(0, bindGroup3d); p3.setVertexBuffer(0, vbo3d);
           if (frame.wireframe && wireCount >= 2) {
-            p3.setPipeline(pipeline3dWire);
-            p3.setIndexBuffer(iboWire, "uint32");
-            p3.drawIndexed(wireCount);
+            p3.setPipeline(pipes.p3dWire); p3.setIndexBuffer(iboWire, "uint32"); p3.drawIndexed(wireCount);
           } else {
-            p3.setPipeline(pipeline3d);
-            p3.setIndexBuffer(ibo3d, "uint32");
-            p3.drawIndexed(frame.idx3dCount);
+            p3.setPipeline(pipes.p3d); p3.setIndexBuffer(ibo3d, "uint32"); p3.drawIndexed(frame.idx3dCount);
           }
-          tris += (frame.idx3dCount / 3) | 0;
-          draws++;
+          tris += (frame.idx3dCount / 3) | 0; draws++;
+        }
+        if (hasTerrain && !frame.wireframe) {
+          p3.setPipeline(pipes.pInst); p3.setBindGroup(0, bgInst);
+          p3.setVertexBuffer(0, cubeVbo); p3.setVertexBuffer(1, terrainVbo);
+          p3.setIndexBuffer(cubeIbo, "uint32"); p3.drawIndexed(36, frame.terrainCount);
+          tris += frame.terrainCount * 12; draws++;
         }
         if (hasInst && !frame.wireframe) {
-          p3.setPipeline(pipelineInst);
-          p3.setBindGroup(0, bgInst);
-          p3.setVertexBuffer(0, cubeVbo);
-          p3.setVertexBuffer(1, instVbo);
-          p3.setIndexBuffer(cubeIbo, "uint32");
-          p3.drawIndexed(36, frame.instanceCount);
-          tris += frame.instanceCount * 12;
-          draws++;
+          p3.setPipeline(pipes.pInst); p3.setBindGroup(0, bgInst);
+          p3.setVertexBuffer(0, cubeVbo); p3.setVertexBuffer(1, instVbo);
+          p3.setIndexBuffer(cubeIbo, "uint32"); p3.drawIndexed(36, frame.instanceCount);
+          tris += frame.instanceCount * 12; draws++;
         }
         p3.end();
 
+        // 4. SSAO Pass.
+        const ps = enc.beginRenderPass({ colorAttachments: [{ view: ssaoView, loadOp: "clear", clearValue: { r: 1, g: 1, b: 1, a: 1 }, storeOp: "store" }] });
+        ps.setPipeline(pipelineSsao); ps.setBindGroup(0, bgSsao); ps.draw(3); ps.end(); draws++;
+
+        // 5. Bloom Extract + Separable Blur.
         if (bloomOn) {
           const pe = enc.beginRenderPass({ colorAttachments: [{ view: bloomAView, loadOp: "clear", clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: "store" }] });
           pe.setPipeline(pipelineExtract); pe.setBindGroup(0, bgExtract); pe.draw(3); pe.end();
@@ -1602,42 +2281,50 @@ void main() {
           draws += 3;
         }
 
+        // 6. Composite (SMAA/FXAA + Motion Blur + SSAO + Bloom + ACES/AgX + Vignette).
         const pc = enc.beginRenderPass({ colorAttachments: [{ view: swapView, loadOp: "clear", clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: "store" }] });
-        pc.setPipeline(pipelineComp); pc.setBindGroup(0, bgComp); pc.draw(3); pc.end();
-        draws++;
+        pc.setPipeline(pipelineComp); pc.setBindGroup(0, bgComp); pc.draw(3); pc.end(); draws++;
 
-        if (has2d) {
+        // 7. Rich SDF UI + 2D HUD + Smooth SDF Font Badge.
+        if (has2d || frame.uiRichCount > 0) {
+          const uiCount = Math.min(frame.uiRichCount || 0, MAX_UI_RICH_QUADS);
+          if (uiCount > 0 && frame.uiRichData) {
+            uiVpScratch[0] = frame.uiRichVpW || 640;
+            uiVpScratch[1] = frame.uiRichVpH || 360;
+            device.queue.writeBuffer(uiVpBuf, 0, uiVpScratch.buffer, 0, 16);
+            for (let i = 0; i < uiCount; i++) {
+              device.queue.writeBuffer(uiQuadBufs[i], 0, frame.uiRichData.buffer, frame.uiRichData.byteOffset + i * UI_RICH_QUAD_SIZE, UI_RICH_QUAD_SIZE);
+            }
+          }
           const p2 = enc.beginRenderPass({ colorAttachments: [{ view: swapView, loadOp: "load", storeOp: "store" }] });
-          p2.setPipeline(pipeline2d);
-          p2.setVertexBuffer(0, vbo2d);
-          p2.setIndexBuffer(ibo2d, "uint32");
-          p2.drawIndexed(frame.idx2dCount);
-          if (hasFont) {
-            p2.setPipeline(pipelineFont);
-            p2.setBindGroup(0, bgFont);
-            p2.setVertexBuffer(0, fontVbo);
-            p2.setIndexBuffer(fontIbo, "uint32");
-            p2.drawIndexed(fontBadge.idxCount);
+          if (uiCount > 0) {
+            p2.setPipeline(pipelineUiRich);
+            for (let i = 0; i < uiCount; i++) {
+              p2.setBindGroup(0, uiQuadBgs[i]); p2.draw(4);
+            }
             draws++;
           }
+          if (has2d) {
+            p2.setPipeline(pipeline2d); p2.setVertexBuffer(0, vbo2d); p2.setIndexBuffer(ibo2d, "uint32");
+            p2.drawIndexed(frame.idx2dCount); draws++; tris += (frame.idx2dCount / 3) | 0;
+          }
+          if (hasFont) {
+            p2.setPipeline(pipelineFont); p2.setBindGroup(0, bgFont);
+            p2.setVertexBuffer(0, fontVbo); p2.setIndexBuffer(fontIbo, "uint32");
+            p2.drawIndexed(fontBadge.idxCount); draws++;
+          }
           p2.end();
-          draws++;
-          tris += (frame.idx2dCount / 3) | 0;
         }
 
         device.queue.submit([enc.finish()]);
         return { draws, tris };
       },
       dispose() {
-        if (depthTex) depthTex.destroy();
-        if (hdrTex) hdrTex.destroy();
-        if (bloomA) bloomA.destroy();
-        if (bloomB) bloomB.destroy();
-        shadowTex.destroy(); texAlbedo.destroy(); texMr.destroy(); texFont.destroy();
-        uniformBuf.destroy(); shadowBuf.destroy(); postBuf.destroy(); blurHBuf.destroy(); blurVBuf.destroy();
-        cubeVbo.destroy(); cubeIbo.destroy(); instVbo.destroy(); particleBuf.destroy(); simBuf.destroy();
-        fontVbo.destroy(); fontIbo.destroy();
-        vbo3d.destroy(); ibo3d.destroy(); iboWire.destroy(); vbo2d.destroy(); ibo2d.destroy();
+        [depthTex, depthPreTex, msaaColorTex, msaaDepthTex, hdrTex, ssaoTex, bloomA, bloomB].forEach((t) => t && t.destroy());
+        [csmTex, texAlbedo, texNormal, texMr, texAo, texEmissive, texFont].forEach((t) => t.destroy());
+        [uniformBuf, csmBuf, ssaoBuf, mblurBuf, postBuf, blurHBuf, blurVBuf, uiVpBuf, cubeVbo, cubeIbo, instVbo, terrainVbo, particleBuf, simBuf, fontVbo, fontIbo, vbo3d, ibo3d, iboWire, vbo2d, ibo2d].forEach((b) => b.destroy());
+        csmTileBufs.forEach((b) => b.destroy());
+        uiQuadBufs.forEach((b) => b.destroy());
         device.destroy();
       },
     };
@@ -1694,7 +2381,7 @@ void main() {
     return { tex, fbo };
   }
 
-  function createWebGl2Backend(canvas, atlasData, fontAtlasData) {
+  function createWebGl2Backend(canvas, atlasData, atlasR2Data, fontSdfData) {
     const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, depth: true, preserveDrawingBuffer: true });
     if (!gl) throw new Error("WebGL2 unavailable");
 
@@ -1707,22 +2394,18 @@ void main() {
     let hdrInternalFmt = hasExtFloat ? gl.RGBA16F : gl.RGBA8;
     let hdrType = hasExtFloat ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
     let hdrLabel = hasExtFloat ? "HDR16F" : "RGBA8";
+    const maxSamples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES) || 1);
 
     const progShadow = compileGlProgram(gl, GLSL_SHADOW_VS, GLSL_SHADOW_FS);
     const prog3d = compileGlProgram(gl, GLSL_3D_VS, GLSL_3D_FS);
     const progInst = compileGlProgram(gl, GLSL_INST_VS, GLSL_INST_FS);
+    const progSsao = compileGlProgram(gl, GLSL_FULL_VS, GLSL_SSAO_FS);
     const progExtract = compileGlProgram(gl, GLSL_FULL_VS, GLSL_BLOOM_EXTRACT_FS);
     const progBlur = compileGlProgram(gl, GLSL_FULL_VS, GLSL_BLOOM_BLUR_FS);
     const progComp = compileGlProgram(gl, GLSL_FULL_VS, GLSL_COMPOSITE_FS);
-    const progFont = compileGlProgram(gl, GLSL_FONT_VS, GLSL_FONT_FS);
+    const progUiRich = compileGlProgram(gl, GLSL_UI_RICH_VS, GLSL_UI_RICH_FS);
+    const progFont = compileGlProgram(gl, GLSL_FONT_VS, GLSL_FONT_SDF_FS);
     const prog2d = compileGlProgram(gl, GLSL_2D_VS, GLSL_2D_FS);
-
-    const locInst = {
-      vp: gl.getUniformLocation(progInst, "u_view_proj"),
-      sunDir: gl.getUniformLocation(progInst, "u_sun_dir_intensity"),
-      sunCol: gl.getUniformLocation(progInst, "u_sun_color_ambient"),
-    };
-    const locFontTex = gl.getUniformLocation(progFont, "u_font_tex");
 
     const locShadowVp = gl.getUniformLocation(progShadow, "u_light_vp");
     const loc = {
@@ -1734,65 +2417,101 @@ void main() {
       ptCol: gl.getUniformLocation(prog3d, "u_pt_color_intensity"),
       fog: gl.getUniformLocation(prog3d, "u_fog_color_density"),
       params: gl.getUniformLocation(prog3d, "u_render_params"),
-      lightVp: gl.getUniformLocation(prog3d, "u_light_vp"),
-      shadowParams: gl.getUniformLocation(prog3d, "u_shadow_params"),
+      csmVp0: gl.getUniformLocation(prog3d, "u_csm_vp0"),
+      csmVp1: gl.getUniformLocation(prog3d, "u_csm_vp1"),
+      csmVp2: gl.getUniformLocation(prog3d, "u_csm_vp2"),
+      csmSplits: gl.getUniformLocation(prog3d, "u_csm_splits"),
+      csmParams: gl.getUniformLocation(prog3d, "u_csm_params"),
       albedoTex: gl.getUniformLocation(prog3d, "u_albedo_tex"),
+      normalTex: gl.getUniformLocation(prog3d, "u_normal_tex"),
       mrTex: gl.getUniformLocation(prog3d, "u_mr_tex"),
-      shadowMap: gl.getUniformLocation(prog3d, "u_shadow_map"),
+      aoTex: gl.getUniformLocation(prog3d, "u_ao_tex"),
+      emissiveTex: gl.getUniformLocation(prog3d, "u_emissive_tex"),
+      csmMap: gl.getUniformLocation(prog3d, "u_csm_map"),
       isWire: gl.getUniformLocation(prog3d, "u_is_wire"),
       hdrOut: gl.getUniformLocation(prog3d, "u_hdr_out"),
+    };
+    const locInst = {
+      vp: gl.getUniformLocation(progInst, "u_view_proj"),
+      cam: gl.getUniformLocation(progInst, "u_camera_pos"),
+      sunDir: gl.getUniformLocation(progInst, "u_sun_dir_intensity"),
+      sunCol: gl.getUniformLocation(progInst, "u_sun_color_ambient"),
+      fog: gl.getUniformLocation(progInst, "u_fog_color_density"),
+    };
+    const locSsao = {
+      depth: gl.getUniformLocation(progSsao, "u_depth_tex"),
+      screen: gl.getUniformLocation(progSsao, "u_ssao_screen"),
+      sample: gl.getUniformLocation(progSsao, "u_ssao_sample"),
+      flags: gl.getUniformLocation(progSsao, "u_ssao_flags"),
     };
     const locExt = { tex: gl.getUniformLocation(progExtract, "u_in_tex"), sp: gl.getUniformLocation(progExtract, "u_screen_params") };
     const locBlur = { tex: gl.getUniformLocation(progBlur, "u_blur_tex"), dir: gl.getUniformLocation(progBlur, "u_blur_dir") };
     const locComp = {
       hdr: gl.getUniformLocation(progComp, "u_hdr_tex"),
       bloom: gl.getUniformLocation(progComp, "u_bloom_tex"),
+      ssao: gl.getUniformLocation(progComp, "u_ssao_tex"),
+      depth: gl.getUniformLocation(progComp, "u_depth_tex"),
       sp: gl.getUniformLocation(progComp, "u_screen_params"),
       tp: gl.getUniformLocation(progComp, "u_tone_params"),
       vig: gl.getUniformLocation(progComp, "u_vig_ab"),
       flags: gl.getUniformLocation(progComp, "u_flags"),
+      invVp: gl.getUniformLocation(progComp, "u_inv_vp"),
+      prevVp: gl.getUniformLocation(progComp, "u_prev_vp"),
+      mbParams: gl.getUniformLocation(progComp, "u_mb_params"),
     };
+    const locUi = {
+      rect: gl.getUniformLocation(progUiRich, "u_rect"),
+      colS: gl.getUniformLocation(progUiRich, "u_col_start"),
+      colE: gl.getUniformLocation(progUiRich, "u_col_end"),
+      margins: gl.getUniformLocation(progUiRich, "u_margins"),
+      cs: gl.getUniformLocation(progUiRich, "u_corner_shadow"),
+      bc: gl.getUniformLocation(progUiRich, "u_border_col"),
+      flags: gl.getUniformLocation(progUiRich, "u_flags"),
+      vp: gl.getUniformLocation(progUiRich, "u_vp"),
+    };
+    const locFontTex = gl.getUniformLocation(progFont, "u_font_tex");
 
     const hasAtlas = Boolean(atlasData && atlasData.albedo && atlasData.mr);
+    const hasAtlasR2 = Boolean(atlasR2Data && atlasR2Data.normal && atlasR2Data.ao && atlasR2Data.emissive);
     const texAlbedo = hasAtlas ? createGlTexture(gl, atlasData.albedo, atlasData.width, atlasData.height, true) : createGlTexture(gl, WHITE_1X1, 1, 1, false);
     const texMr = hasAtlas ? createGlTexture(gl, atlasData.mr, atlasData.width, atlasData.height, true) : createGlTexture(gl, WHITE_1X1, 1, 1, false);
+    const texNormal = hasAtlasR2 ? createGlTexture(gl, atlasR2Data.normal, atlasR2Data.width, atlasR2Data.height, true) : createGlTexture(gl, FLAT_NORMAL_1X1, 1, 1, false);
+    const texAo = hasAtlasR2 ? createGlTexture(gl, atlasR2Data.ao, atlasR2Data.width, atlasR2Data.height, true) : createGlTexture(gl, WHITE_1X1, 1, 1, false);
+    const texEmissive = hasAtlasR2 ? createGlTexture(gl, atlasR2Data.emissive, atlasR2Data.width, atlasR2Data.height, true) : createGlTexture(gl, BLACK_1X1, 1, 1, false);
 
-    const hasFont = Boolean(fontAtlasData && fontAtlasData.pixels);
-    const texFont = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, texFont);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, hasFont ? fontAtlasData.width : 1, hasFont ? fontAtlasData.height : 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, hasFont ? fontAtlasData.pixels : WHITE_1X1);
+    const hasFont = Boolean(fontSdfData && fontSdfData.pixels);
+    const texFont = createGlTexture(gl, hasFont ? fontSdfData.pixels : WHITE_1X1, hasFont ? fontSdfData.width : 1, hasFont ? fontSdfData.height : 1, false);
 
-    const shadowTex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, shadowTex);
+    // 3-Cascade CSM Depth Atlas (3072x1024).
+    const csmTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, csmTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT32F, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, 0, gl.DEPTH_COMPONENT, gl.FLOAT, null);
-    const shadowFbo = gl.createFramebuffer();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTex, 0);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, CSM_ATLAS_W, CSM_ATLAS_H, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+    const csmFbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, csmFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, csmTex, 0);
     gl.drawBuffers([gl.NONE]); gl.readBuffer(gl.NONE);
-    let hasShadows = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-    if (!hasShadows) {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
-      hasShadows = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-    }
+    const hasCsm = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
     let rtW = 0; let rtH = 0;
-    let hdrRt = null; let hdrDepth = null; let bloomARt = null; let bloomBRt = null;
-    let hasPost = false;
+    let hdrRt = null; let hdrDepthTex = null; let msaaFbo = null; let msaaColorRb = null; let msaaDepthRb = null;
+    let ssaoRt = null; let bloomARt = null; let bloomBRt = null;
+    let hasPost = false; let hasMsaa = false;
 
     function destroyPostTargets() {
+      if (msaaFbo) { gl.deleteFramebuffer(msaaFbo); msaaFbo = null; }
+      if (msaaColorRb) { gl.deleteRenderbuffer(msaaColorRb); msaaColorRb = null; }
+      if (msaaDepthRb) { gl.deleteRenderbuffer(msaaDepthRb); msaaDepthRb = null; }
       if (hdrRt) { gl.deleteFramebuffer(hdrRt.fbo); gl.deleteTexture(hdrRt.tex); hdrRt = null; }
-      if (hdrDepth) { gl.deleteRenderbuffer(hdrDepth); hdrDepth = null; }
+      if (hdrDepthTex) { gl.deleteTexture(hdrDepthTex); hdrDepthTex = null; }
+      if (ssaoRt) { gl.deleteFramebuffer(ssaoRt.fbo); gl.deleteTexture(ssaoRt.tex); ssaoRt = null; }
       if (bloomARt) { gl.deleteFramebuffer(bloomARt.fbo); gl.deleteTexture(bloomARt.tex); bloomARt = null; }
       if (bloomBRt) { gl.deleteFramebuffer(bloomBRt.fbo); gl.deleteTexture(bloomBRt.tex); bloomBRt = null; }
+      hasMsaa = false; hasPost = false;
     }
 
     function ensurePostTargets(w, h) {
@@ -1802,31 +2521,53 @@ void main() {
       const bw = Math.max(1, rtW >> 1); const bh = Math.max(1, rtH >> 1);
 
       hdrRt = makeColorTarget(gl, rtW, rtH, hdrInternalFmt, hdrType);
-      hdrDepth = gl.createRenderbuffer();
-      gl.bindRenderbuffer(gl.RENDERBUFFER, hdrDepth);
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, rtW, rtH);
-      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, hdrDepth);
+      hdrDepthTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, hdrDepthTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, rtW, rtH, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, hdrDepthTex, 0);
       let ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
 
       if (!ok && hdrInternalFmt !== gl.RGBA8) {
         destroyPostTargets();
         hdrInternalFmt = gl.RGBA8; hdrType = gl.UNSIGNED_BYTE; hdrLabel = "RGBA8";
         hdrRt = makeColorTarget(gl, rtW, rtH, hdrInternalFmt, hdrType);
-        hdrDepth = gl.createRenderbuffer();
-        gl.bindRenderbuffer(gl.RENDERBUFFER, hdrDepth);
-        gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, rtW, rtH);
-        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, hdrDepth);
+        hdrDepthTex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, hdrDepthTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, rtW, rtH, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, hdrDepthTex, 0);
         ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
       }
 
+      if (ok && maxSamples >= 2) {
+        msaaFbo = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, msaaFbo);
+        msaaColorRb = gl.createRenderbuffer();
+        gl.bindRenderbuffer(gl.RENDERBUFFER, msaaColorRb);
+        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, maxSamples, hdrInternalFmt, rtW, rtH);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, msaaColorRb);
+        msaaDepthRb = gl.createRenderbuffer();
+        gl.bindRenderbuffer(gl.RENDERBUFFER, msaaDepthRb);
+        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, maxSamples, gl.DEPTH_COMPONENT24, rtW, rtH);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, msaaDepthRb);
+        hasMsaa = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      }
+
       if (ok) {
+        ssaoRt = makeColorTarget(gl, rtW, rtH, gl.RGBA8, gl.UNSIGNED_BYTE);
+        const okS = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
         bloomARt = makeColorTarget(gl, bw, bh, hdrInternalFmt, hdrType);
         const okA = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
         bloomBRt = makeColorTarget(gl, bw, bh, hdrInternalFmt, hdrType);
         const okB = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-        hasPost = okA && okB;
-      } else {
-        hasPost = false;
+        hasPost = okS && okA && okB;
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
@@ -1837,6 +2578,7 @@ void main() {
     const ibo3d = gl.createBuffer();
     const iboWire = gl.createBuffer();
     const wireScratch = new Uint32Array(MAX_INDICES_3D * 2);
+    const invVpScratch = new Float32Array(16);
 
     gl.bindVertexArray(vao3d);
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo3d);
@@ -1865,39 +2607,42 @@ void main() {
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, MAX_INDICES_2D * 4, gl.DYNAMIC_DRAW);
     gl.bindVertexArray(null);
 
-    const vaoInst = gl.createVertexArray();
     const cubeVbo = gl.createBuffer();
     const cubeIbo = gl.createBuffer();
-    const instVbo = gl.createBuffer();
-    gl.bindVertexArray(vaoInst);
-    gl.bindBuffer(gl.ARRAY_BUFFER, cubeVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, UNIT_CUBE.verts, gl.STATIC_DRAW);
-    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, VERT_3D_SIZE, 0);
-    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, VERT_3D_SIZE, 12);
-    gl.bindBuffer(gl.ARRAY_BUFFER, instVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, MAX_INSTANCES * INSTANCE_SIZE, gl.DYNAMIC_DRAW);
-    for (let c = 0; c < 5; c++) {
-      const aLoc = 4 + c;
-      gl.enableVertexAttribArray(aLoc);
-      gl.vertexAttribPointer(aLoc, 4, gl.FLOAT, false, INSTANCE_SIZE, c * 16);
-      gl.vertexAttribDivisor(aLoc, 1);
-    }
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cubeIbo);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, UNIT_CUBE.idx, gl.STATIC_DRAW);
-    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, cubeVbo); gl.bufferData(gl.ARRAY_BUFFER, UNIT_CUBE.verts, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cubeIbo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, UNIT_CUBE.idx, gl.STATIC_DRAW);
 
-    const fontBadge = buildFontBadgeQuads("GL2 INSTANCED", 272, 344, 1.5, 640, 360, 0.36, 0.90, 0.98, 0.88);
+    function makeInstVao() {
+      const vao = gl.createVertexArray();
+      const vbo = gl.createBuffer();
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, cubeVbo);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, VERT_3D_SIZE, 0);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, VERT_3D_SIZE, 12);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, MAX_INSTANCES * INSTANCE_SIZE, gl.DYNAMIC_DRAW);
+      for (let c = 0; c < 5; c++) {
+        gl.enableVertexAttribArray(4 + c);
+        gl.vertexAttribPointer(4 + c, 4, gl.FLOAT, false, INSTANCE_SIZE, c * 16);
+        gl.vertexAttribDivisor(4 + c, 1);
+      }
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cubeIbo);
+      gl.bindVertexArray(null);
+      return { vao, vbo };
+    }
+    const instObj = makeInstVao();
+    const terrainObj = makeInstVao();
+
+    const fontBadge = buildSdfBadgeQuads("GL2 5PBR+CSM3+MSAA4", 423, 333.5, 13.0, 640, 360, 0.52, 0.94, 1.0, 0.96);
     const vaoFont = gl.createVertexArray();
     const fontVbo = gl.createBuffer();
     const fontIbo = gl.createBuffer();
     gl.bindVertexArray(vaoFont);
-    gl.bindBuffer(gl.ARRAY_BUFFER, fontVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, fontBadge.verts, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, fontVbo); gl.bufferData(gl.ARRAY_BUFFER, fontBadge.verts, gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, VERT_2D_SIZE, 0);
     gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, VERT_2D_SIZE, 8);
     gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, VERT_2D_SIZE, 16);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, fontIbo);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, fontBadge.idx, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, fontIbo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, fontBadge.idx, gl.STATIC_DRAW);
     gl.bindVertexArray(null);
 
     ensurePostTargets(canvas.width || 640, canvas.height || 360);
@@ -1908,16 +2653,20 @@ void main() {
       label: isSoftware ? "WebGL2 (Software)" : "WebGL2 (Hardware)",
       adapterName,
       isSoftware,
-      features: hasPost ? `${hdrLabel} • ${hasShadows ? "PCF • " : ""}Bloom • FXAA • Inst` : "PBR Atlas • Inst",
+      features: hasPost ? `${hdrLabel} • 5-Map PBR • ${hasCsm ? "CSM3 • " : ""}${hasMsaa ? `MSAA${maxSamples} • ` : ""}SSAO • MBlur • SMAA` : "5-Map PBR • Inst",
       render(frame) {
         ensurePostTargets(canvas.width, canvas.height);
         const pp = frame.postUniforms || DEFAULT_POST;
         const pf = frame.postFlags || DEFAULT_POST_U32;
         const bloomOn = hasPost && pf[12] !== 0;
+        const useMsaa = Boolean(frame.msaaEnabled !== false && hasPost && hasMsaa);
+        const csm = frame.csmUniforms || ZERO_CSM;
+        const ssaoU = frame.ssaoUniforms || DEFAULT_SSAO;
+        const ssaoF = frame.ssaoFlags || DEFAULT_SSAO_U32;
+        const mbU = frame.mblurUniforms || DEFAULT_MBLUR;
 
         let draws = 0; let tris = 0;
         const has3d = (frame.flags & FLAG_3D) !== 0 && frame.idx3dCount >= 3 && frame.vert3dCount > 0;
-        const sh = frame.shadowUniforms || ZERO_SHADOW;
 
         if (has3d) {
           gl.bindVertexArray(vao3d);
@@ -1926,25 +2675,29 @@ void main() {
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo3d);
           gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, frame.idx3d.subarray(0, frame.idx3dCount));
 
-          if (hasShadows && !frame.wireframe) {
-            gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
-            gl.viewport(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
+          // 1. 3-Cascade CSM Shadow Atlas (3x1024).
+          if (hasCsm && !frame.wireframe) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, csmFbo);
+            gl.viewport(0, 0, CSM_ATLAS_W, CSM_ATLAS_H);
             gl.clearDepth(1.0); gl.clear(gl.DEPTH_BUFFER_BIT);
             gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS);
             gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);
             gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(2.0, 2.0);
             gl.colorMask(false, false, false, false);
             gl.useProgram(progShadow);
-            gl.uniformMatrix4fv(locShadowVp, false, sh.subarray(0, 16));
-            gl.drawElements(gl.TRIANGLES, frame.idx3dCount, gl.UNSIGNED_INT, 0);
+            for (let t = 0; t < 3; t++) {
+              gl.viewport(t * CSM_TILE_SIZE, 0, CSM_TILE_SIZE, CSM_TILE_SIZE);
+              gl.uniformMatrix4fv(locShadowVp, false, csm.subarray(t * 16, t * 16 + 16));
+              gl.drawElements(gl.TRIANGLES, frame.idx3dCount, gl.UNSIGNED_INT, 0);
+              draws++;
+            }
             gl.colorMask(true, true, true, true);
             gl.disable(gl.POLYGON_OFFSET_FILL);
-            draws++;
           }
         }
 
-        // Scene pass into HDR FBO (or directly to screen if post FBOs unavailable).
-        gl.bindFramebuffer(gl.FRAMEBUFFER, hasPost ? hdrRt.fbo : null);
+        // 2. Scene pass into MSAA FBO (resolved to hdrRt) or single-sample hdrRt.
+        gl.bindFramebuffer(gl.FRAMEBUFFER, hasPost ? (useMsaa ? msaaFbo : hdrRt.fbo) : null);
         gl.viewport(0, 0, canvas.width, canvas.height);
         if (hasPost) {
           gl.clearColor(Math.pow(frame.clearR, 2.2), Math.pow(frame.clearG, 2.2), Math.pow(frame.clearB, 2.2), 1.0);
@@ -1966,13 +2719,19 @@ void main() {
           gl.uniform4fv(loc.ptCol, u.subarray(32, 36));
           gl.uniform4fv(loc.fog, u.subarray(36, 40));
           gl.uniform4fv(loc.params, u.subarray(40, 44));
-          gl.uniformMatrix4fv(loc.lightVp, false, sh.subarray(0, 16));
-          gl.uniform4fv(loc.shadowParams, hasShadows ? sh.subarray(16, 20) : ZERO_SHADOW.subarray(0, 4));
+          gl.uniformMatrix4fv(loc.csmVp0, false, csm.subarray(0, 16));
+          gl.uniformMatrix4fv(loc.csmVp1, false, csm.subarray(16, 32));
+          gl.uniformMatrix4fv(loc.csmVp2, false, csm.subarray(32, 48));
+          gl.uniform4fv(loc.csmSplits, csm.subarray(48, 52));
+          gl.uniform4fv(loc.csmParams, hasCsm ? csm.subarray(52, 56) : ZERO_CSM.subarray(52, 56));
           gl.uniform1i(loc.hdrOut, hasPost ? 1 : 0);
 
           gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texAlbedo); gl.uniform1i(loc.albedoTex, 0);
-          gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texMr); gl.uniform1i(loc.mrTex, 1);
-          gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, shadowTex); gl.uniform1i(loc.shadowMap, 2);
+          gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texNormal); gl.uniform1i(loc.normalTex, 1);
+          gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, texMr); gl.uniform1i(loc.mrTex, 2);
+          gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, texAo); gl.uniform1i(loc.aoTex, 3);
+          gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, texEmissive); gl.uniform1i(loc.emissiveTex, 4);
+          gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, csmTex); gl.uniform1i(loc.csmMap, 5);
 
           if (frame.wireframe) {
             const wireCount = buildWireIndices(frame.idx3d, frame.idx3dCount, wireScratch);
@@ -1985,24 +2744,33 @@ void main() {
             gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo3d);
             gl.drawElements(gl.TRIANGLES, frame.idx3dCount, gl.UNSIGNED_INT, 0);
           }
-          tris += (frame.idx3dCount / 3) | 0;
-          draws++;
+          tris += (frame.idx3dCount / 3) | 0; draws++;
         }
 
-        if (frame.instanceCount > 0 && frame.instances && !frame.wireframe) {
+        function drawInstBatch(obj, data, count) {
           gl.useProgram(progInst);
           gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.disable(gl.BLEND);
           gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW);
           const u = frame.uniforms;
           gl.uniformMatrix4fv(locInst.vp, false, u.subarray(0, 16));
+          gl.uniform4fv(locInst.cam, u.subarray(16, 20));
           gl.uniform4fv(locInst.sunDir, u.subarray(20, 24));
           gl.uniform4fv(locInst.sunCol, u.subarray(24, 28));
-          gl.bindVertexArray(vaoInst);
-          gl.bindBuffer(gl.ARRAY_BUFFER, instVbo);
-          gl.bufferSubData(gl.ARRAY_BUFFER, 0, frame.instances.subarray(0, frame.instanceCount * INSTANCE_SIZE));
-          gl.drawElementsInstanced(gl.TRIANGLES, 36, gl.UNSIGNED_INT, 0, frame.instanceCount);
-          tris += frame.instanceCount * 12;
-          draws++;
+          gl.uniform4fv(locInst.fog, u.subarray(36, 40));
+          gl.bindVertexArray(obj.vao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, obj.vbo);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, data.subarray(0, count * INSTANCE_SIZE));
+          gl.drawElementsInstanced(gl.TRIANGLES, 36, gl.UNSIGNED_INT, 0, count);
+          tris += count * 12; draws++;
+        }
+        if (frame.terrainCount > 0 && frame.terrainInstances && !frame.wireframe) drawInstBatch(terrainObj, frame.terrainInstances, frame.terrainCount);
+        if (frame.instanceCount > 0 && frame.instances && !frame.wireframe) drawInstBatch(instObj, frame.instances, frame.instanceCount);
+
+        // 3. Hardware MSAA Color + Depth Resolve into single-sample textures.
+        if (useMsaa) {
+          gl.bindFramebuffer(gl.READ_FRAMEBUFFER, msaaFbo);
+          gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, hdrRt.fbo);
+          gl.blitFramebuffer(0, 0, rtW, rtH, 0, 0, rtW, rtH, gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT, gl.NEAREST);
         }
 
         if (hasPost) {
@@ -2010,6 +2778,18 @@ void main() {
           gl.bindVertexArray(vaoEmpty);
           const bw = Math.max(1, rtW >> 1); const bh = Math.max(1, rtH >> 1);
 
+          // 4. SSAO Pass.
+          gl.bindFramebuffer(gl.FRAMEBUFFER, ssaoRt.fbo);
+          gl.viewport(0, 0, rtW, rtH);
+          gl.useProgram(progSsao);
+          gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, hdrDepthTex); gl.uniform1i(locSsao.depth, 0);
+          gl.uniform4fv(locSsao.screen, ssaoU.subarray(0, 4));
+          gl.uniform4fv(locSsao.sample, ssaoU.subarray(4, 8));
+          gl.uniform4i(locSsao.flags, ssaoF[8] | 0, ssaoF[9] | 0, 0, 0);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+          draws++;
+
+          // 5. Bloom Extract + Separable Blur.
           if (bloomOn) {
             gl.bindFramebuffer(gl.FRAMEBUFFER, bloomARt.fbo);
             gl.viewport(0, 0, bw, bh);
@@ -2017,13 +2797,11 @@ void main() {
             gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, hdrRt.tex); gl.uniform1i(locExt.tex, 0);
             gl.uniform4fv(locExt.sp, pp.subarray(0, 4));
             gl.drawArrays(gl.TRIANGLES, 0, 3);
-
             gl.useProgram(progBlur);
             gl.bindFramebuffer(gl.FRAMEBUFFER, bloomBRt.fbo);
             gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, bloomARt.tex); gl.uniform1i(locBlur.tex, 0);
             gl.uniform2f(locBlur.dir, 1.0 / bw, 0.0);
             gl.drawArrays(gl.TRIANGLES, 0, 3);
-
             gl.bindFramebuffer(gl.FRAMEBUFFER, bloomARt.fbo);
             gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, bloomBRt.tex); gl.uniform1i(locBlur.tex, 0);
             gl.uniform2f(locBlur.dir, 0.0, 1.0 / bh);
@@ -2031,20 +2809,50 @@ void main() {
             draws += 3;
           }
 
+          // 6. Composite (SMAA/FXAA + Motion Blur + SSAO + Bloom + ACES/AgX + Vignette).
           gl.bindFramebuffer(gl.FRAMEBUFFER, null);
           gl.viewport(0, 0, canvas.width, canvas.height);
           gl.useProgram(progComp);
+          invertMat4(frame.uniforms.subarray(0, 16), invVpScratch);
           gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, hdrRt.tex); gl.uniform1i(locComp.hdr, 0);
           gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, bloomARt.tex); gl.uniform1i(locComp.bloom, 1);
+          gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, ssaoRt.tex); gl.uniform1i(locComp.ssao, 2);
+          gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, hdrDepthTex); gl.uniform1i(locComp.depth, 3);
           gl.uniform4fv(locComp.sp, pp.subarray(0, 4));
           gl.uniform4fv(locComp.tp, pp.subarray(4, 8));
           gl.uniform4fv(locComp.vig, pp.subarray(8, 12));
           gl.uniform4i(locComp.flags, pf[12] | 0, pf[13] | 0, pf[14] | 0, pf[15] | 0);
+          gl.uniformMatrix4fv(locComp.invVp, false, invVpScratch);
+          gl.uniformMatrix4fv(locComp.prevVp, false, mbU.subarray(0, 16));
+          gl.uniform4fv(locComp.mbParams, mbU.subarray(16, 20));
           gl.drawArrays(gl.TRIANGLES, 0, 3);
           draws++;
         }
 
-        // Crisp 2D HUD rendered directly to swapchain AFTER bloom/FXAA/tonemap.
+        // 7. Rich SDF UI Panels (shadow, rounded-rect, gradient, 9-slice) BEFORE 2D HUD text.
+        if (frame.uiRichCount > 0 && frame.uiRichData) {
+          gl.useProgram(progUiRich);
+          gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
+          gl.enable(gl.BLEND);
+          gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          gl.bindVertexArray(vaoEmpty);
+          gl.uniform2f(locUi.vp, frame.uiRichVpW || 640, frame.uiRichVpH || 360);
+          const d = frame.uiRichData;
+          for (let i = 0; i < frame.uiRichCount; i++) {
+            const o = i * 32;
+            gl.uniform4f(locUi.rect, d[o], d[o + 1], d[o + 2], d[o + 3]);
+            gl.uniform4f(locUi.colS, d[o + 8], d[o + 9], d[o + 10], d[o + 11]);
+            gl.uniform4f(locUi.colE, d[o + 12], d[o + 13], d[o + 14], d[o + 15]);
+            gl.uniform4f(locUi.margins, d[o + 16], d[o + 17], d[o + 18], d[o + 19]);
+            gl.uniform4f(locUi.cs, d[o + 20], d[o + 21], d[o + 22], d[o + 23]);
+            gl.uniform4f(locUi.bc, d[o + 24], d[o + 25], d[o + 26], d[o + 27]);
+            gl.uniform4f(locUi.flags, d[o + 28], d[o + 29], d[o + 30], d[o + 31]);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          }
+          draws++;
+        }
+
+        // 8. Crisp 2D HUD + Smooth SDF Font Badge.
         if ((frame.flags & FLAG_2D) !== 0 && frame.idx2dCount >= 3 && frame.vert2dCount > 0) {
           gl.useProgram(prog2d);
           gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
@@ -2064,8 +2872,7 @@ void main() {
             gl.drawElements(gl.TRIANGLES, fontBadge.idxCount, gl.UNSIGNED_INT, 0);
             draws++;
           }
-          draws++;
-          tris += (frame.idx2dCount / 3) | 0;
+          draws++; tris += (frame.idx2dCount / 3) | 0;
         }
 
         gl.bindVertexArray(null);
@@ -2073,16 +2880,11 @@ void main() {
       },
       dispose() {
         destroyPostTargets();
-        gl.deleteFramebuffer(shadowFbo); gl.deleteTexture(shadowTex);
-        gl.deleteTexture(texAlbedo); gl.deleteTexture(texMr); gl.deleteTexture(texFont);
-        gl.deleteVertexArray(vaoEmpty); gl.deleteVertexArray(vao3d); gl.deleteVertexArray(vao2d);
-        gl.deleteVertexArray(vaoInst); gl.deleteVertexArray(vaoFont);
-        gl.deleteBuffer(cubeVbo); gl.deleteBuffer(cubeIbo); gl.deleteBuffer(instVbo);
-        gl.deleteBuffer(fontVbo); gl.deleteBuffer(fontIbo);
-        gl.deleteBuffer(vbo3d); gl.deleteBuffer(ibo3d); gl.deleteBuffer(iboWire); gl.deleteBuffer(vbo2d); gl.deleteBuffer(ibo2d);
-        gl.deleteProgram(progShadow); gl.deleteProgram(prog3d); gl.deleteProgram(progInst);
-        gl.deleteProgram(progExtract); gl.deleteProgram(progBlur); gl.deleteProgram(progComp);
-        gl.deleteProgram(progFont); gl.deleteProgram(prog2d);
+        gl.deleteFramebuffer(csmFbo); gl.deleteTexture(csmTex);
+        [texAlbedo, texNormal, texMr, texAo, texEmissive, texFont].forEach((t) => gl.deleteTexture(t));
+        [vaoEmpty, vao3d, vao2d, instObj.vao, terrainObj.vao, vaoFont].forEach((v) => gl.deleteVertexArray(v));
+        [cubeVbo, cubeIbo, instObj.vbo, terrainObj.vbo, fontVbo, fontIbo, vbo3d, ibo3d, iboWire, vbo2d, ibo2d].forEach((b) => gl.deleteBuffer(b));
+        [progShadow, prog3d, progInst, progSsao, progExtract, progBlur, progComp, progUiRich, progFont, prog2d].forEach((p) => gl.deleteProgram(p));
       },
     };
   }
@@ -2095,7 +2897,9 @@ void main() {
     constants: {
       HEADER_SIZE, UNIFORMS_OFFSET, UNIFORMS_SIZE, VERTS_3D_OFFSET, VERT_3D_SIZE,
       INDICES_3D_OFFSET, VERTS_2D_OFFSET, VERT_2D_SIZE, INDICES_2D_OFFSET,
-      SHADOW_UNIFORMS_SIZE, POST_UNIFORMS_SIZE, SHADOW_MAP_SIZE, ATLAS_SIZE,
+      SHADOW_UNIFORMS_SIZE, CSM_UNIFORMS_SIZE, CSM_ATLAS_W, CSM_ATLAS_H,
+      SSAO_UNIFORMS_SIZE, MBLUR_UNIFORMS_SIZE, POST_UNIFORMS_SIZE, UI_RICH_QUAD_SIZE,
+      ATLAS_SIZE, FONT_SDF_W, FONT_SDF_H,
     },
   };
 })();

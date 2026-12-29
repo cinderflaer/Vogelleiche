@@ -59,8 +59,11 @@
   const btnRestart = document.getElementById("btn-restart");
   const btnFullscreen = document.getElementById("btn-fullscreen");
   const btnExitFs = document.getElementById("btn-exit-fs");
+  const btnMsaa = document.getElementById("btn-msaa");
+  const btnSsao = document.getElementById("btn-ssao");
+  const btnMblur = document.getElementById("btn-mblur");
   const btnBloom = document.getElementById("btn-bloom");
-  const btnFxaa = document.getElementById("btn-fxaa");
+  const btnAa = document.getElementById("btn-aa");
   const btnTonemap = document.getElementById("btn-tonemap");
   const tabButtons = Array.from(document.querySelectorAll(".tab-btn"));
   const backendButtons = Array.from(document.querySelectorAll(".backend-btn"));
@@ -71,13 +74,25 @@
   let streamPtr = 0;
   let shadowPtr = 0;
   let atlasPtr = 0;
+  let atlasR2Ptr = 0;
+  let csmPtr = 0;
+  let ssaoPtr = 0;
+  let mblurPtr = 0;
+  let prevVpPtr = 0;
+  let uiRichPtr = 0;
+  let terrainPtr = 0;
   let postPtr = 0;
   let instPtr = 0;
   let fontPtr = 0;
+  let fontSdfPtr = 0;
   let streamReader = null;
+  let msaaEnabled = true;
+  let ssaoEnabled = true;
+  let mblurEnabled = false;
   let bloomEnabled = true;
-  let fxaaEnabled = true;
+  let aaMode = 2; // 0 = off, 1 = FXAA, 2 = SMAA
   let tonemapMode = 0;
+  let hasPrevVp = false;
   let gpuBackend = null;
   let preferredBackend = "auto";
   let activeBackendKind = "cpu";
@@ -311,10 +326,11 @@
       try {
         syncCanvasSize();
         const atlas = streamReader ? streamReader.readAtlas() : null;
-        const fontAtlas = streamReader ? streamReader.readFontAtlas() : null;
+        const atlasR2 = streamReader ? streamReader.readAtlasR2() : null;
+        const fontAtlas = streamReader ? streamReader.readFontAtlasSdf() : null;
         const backend = await api.createWebGpuBackend(canvas, () => {
           if (seq === backendSwitchSeq) initBackend("webgl2");
-        }, atlas, fontAtlas);
+        }, atlas, atlasR2, fontAtlas);
         if (seq !== backendSwitchSeq) {
           backend.dispose();
           return;
@@ -334,8 +350,9 @@
       try {
         syncCanvasSize();
         const atlas = streamReader ? streamReader.readAtlas() : null;
-        const fontAtlas = streamReader ? streamReader.readFontAtlas() : null;
-        const backend = api.createWebGl2Backend(canvas, atlas, fontAtlas);
+        const atlasR2 = streamReader ? streamReader.readAtlasR2() : null;
+        const fontAtlas = streamReader ? streamReader.readFontAtlasSdf() : null;
+        const backend = api.createWebGl2Backend(canvas, atlas, atlasR2, fontAtlas);
         if (seq !== backendSwitchSeq) {
           backend.dispose();
           return;
@@ -437,6 +454,7 @@
     renderControlsLegend(demoId);
     if (wasm) {
       wasm.vl_init(statePtr, demoId, WIDTH, HEIGHT);
+      hasPrevVp = false;
       syncButtonsUi();
     }
   }
@@ -477,9 +495,28 @@
       syncCanvasSize();
       wasm.vl_tick_gpu(statePtr, streamPtr, dtMs, forward, right, dx, dy, btn);
       if (shadowPtr) wasm.vl_emit_shadow(statePtr, shadowPtr);
+      if (csmPtr) wasm.vl_emit_csm(statePtr, csmPtr);
       if (instPtr) wasm.vl_emit_instances(statePtr, instPtr);
-      if (postPtr) wasm.vl_emit_post(statePtr, postPtr, canvas.width, canvas.height, bloomEnabled ? 1 : 0, fxaaEnabled ? 1 : 0, tonemapMode);
+      if (terrainPtr) wasm.vl_emit_terrain_instances(statePtr, terrainPtr);
+      if (uiRichPtr) wasm.vl_emit_ui_rich(statePtr, uiRichPtr, WIDTH, HEIGHT);
+      if (ssaoPtr) wasm.vl_emit_ssao(statePtr, ssaoPtr, canvas.width, canvas.height, ssaoEnabled ? 1 : 0);
+      if (postPtr) wasm.vl_emit_post(statePtr, postPtr, canvas.width, canvas.height, bloomEnabled ? 1 : 0, aaMode, tonemapMode);
       const gpuFrame = streamReader.read();
+      if (mblurPtr && prevVpPtr) {
+        const vpView = new Float32Array(wasm.memory.buffer, prevVpPtr, 16);
+        if (!hasPrevVp) {
+          vpView.set(gpuFrame.uniforms.subarray(0, 16));
+          hasPrevVp = true;
+        }
+        wasm.vl_emit_motion_blur(statePtr, mblurPtr, prevVpPtr, canvas.width, canvas.height, mblurEnabled ? 1 : 0);
+        // Save current view_proj for next frame's velocity reprojection.
+        new Float32Array(wasm.memory.buffer, prevVpPtr, 16).set(gpuFrame.uniforms.subarray(0, 16));
+      }
+      gpuFrame.demoId = currentDemo;
+      gpuFrame.msaaEnabled = msaaEnabled;
+      gpuFrame.ssaoEnabled = ssaoEnabled;
+      gpuFrame.mblurEnabled = mblurEnabled;
+      gpuFrame.aaMode = aaMode;
       const stats = gpuBackend.render(gpuFrame);
       lastTris = stats.tris;
       lastDraws = stats.draws;
@@ -635,6 +672,27 @@
     });
   }
 
+  if (btnMsaa) {
+    btnMsaa.addEventListener("click", () => {
+      msaaEnabled = !msaaEnabled;
+      btnMsaa.classList.toggle("is-toggled", msaaEnabled);
+      btnMsaa.setAttribute("aria-pressed", String(msaaEnabled));
+    });
+  }
+  if (btnSsao) {
+    btnSsao.addEventListener("click", () => {
+      ssaoEnabled = !ssaoEnabled;
+      btnSsao.classList.toggle("is-toggled", ssaoEnabled);
+      btnSsao.setAttribute("aria-pressed", String(ssaoEnabled));
+    });
+  }
+  if (btnMblur) {
+    btnMblur.addEventListener("click", () => {
+      mblurEnabled = !mblurEnabled;
+      btnMblur.classList.toggle("is-toggled", mblurEnabled);
+      btnMblur.setAttribute("aria-pressed", String(mblurEnabled));
+    });
+  }
   if (btnBloom) {
     btnBloom.addEventListener("click", () => {
       bloomEnabled = !bloomEnabled;
@@ -642,11 +700,12 @@
       btnBloom.setAttribute("aria-pressed", String(bloomEnabled));
     });
   }
-  if (btnFxaa) {
-    btnFxaa.addEventListener("click", () => {
-      fxaaEnabled = !fxaaEnabled;
-      btnFxaa.classList.toggle("is-toggled", fxaaEnabled);
-      btnFxaa.setAttribute("aria-pressed", String(fxaaEnabled));
+  if (btnAa) {
+    btnAa.addEventListener("click", () => {
+      aaMode = aaMode === 2 ? 1 : aaMode === 1 ? 0 : 2;
+      btnAa.textContent = aaMode === 2 ? "SMAA" : aaMode === 1 ? "FXAA" : "AA Off";
+      btnAa.classList.toggle("is-toggled", aaMode !== 0);
+      btnAa.setAttribute("aria-pressed", String(aaMode !== 0));
     });
   }
   if (btnTonemap) {
@@ -692,21 +751,40 @@
       const stateSize = wasm.vl_state_size() >>> 0;
       const streamSize = wasm.vl_gpu_stream_size() >>> 0;
       const shadowSize = wasm.vl_gpu_shadow_size() >>> 0;
+      const csmSize = wasm.vl_gpu_csm_size() >>> 0;
+      const ssaoSize = wasm.vl_gpu_ssao_size() >>> 0;
+      const mblurSize = wasm.vl_gpu_motion_blur_size() >>> 0;
       const atlasSize = wasm.vl_gpu_atlas_size() >>> 0;
+      const atlasR2Size = wasm.vl_gpu_atlas_r2_size() >>> 0;
       const postSize = wasm.vl_gpu_post_size() >>> 0;
       const instSize = wasm.vl_gpu_instances_size() >>> 0;
+      const uiRichSize = wasm.vl_gpu_ui_rich_size() >>> 0;
       const fontSize = wasm.vl_gpu_font_atlas_size() >>> 0;
+      const fontSdfSize = wasm.vl_gpu_font_sdf_size() >>> 0;
       statePtr = wasm.blood_alloc(stateSize, 16) >>> 0;
       fbPtr = wasm.blood_alloc(WIDTH * HEIGHT * 4, 16) >>> 0;
       streamPtr = wasm.blood_alloc(streamSize, 16) >>> 0;
       shadowPtr = wasm.blood_alloc(shadowSize, 16) >>> 0;
+      csmPtr = wasm.blood_alloc(csmSize, 16) >>> 0;
+      ssaoPtr = wasm.blood_alloc(ssaoSize, 16) >>> 0;
+      mblurPtr = wasm.blood_alloc(mblurSize, 16) >>> 0;
+      prevVpPtr = wasm.blood_alloc(64, 16) >>> 0;
       atlasPtr = wasm.blood_alloc(atlasSize, 16) >>> 0;
+      atlasR2Ptr = wasm.blood_alloc(atlasR2Size, 16) >>> 0;
       postPtr = wasm.blood_alloc(postSize, 16) >>> 0;
       instPtr = wasm.blood_alloc(instSize, 16) >>> 0;
+      terrainPtr = wasm.blood_alloc(instSize, 16) >>> 0;
+      uiRichPtr = wasm.blood_alloc(uiRichSize, 16) >>> 0;
       fontPtr = wasm.blood_alloc(fontSize, 16) >>> 0;
+      fontSdfPtr = wasm.blood_alloc(fontSdfSize, 16) >>> 0;
       wasm.vl_gpu_generate_atlas(atlasPtr);
+      wasm.vl_gpu_generate_atlas_r2(atlasR2Ptr);
       wasm.vl_gpu_generate_font_atlas(fontPtr);
-      streamReader = window.VogelleicheGpu.createStreamReader(wasm.memory, streamPtr, shadowPtr, atlasPtr, postPtr, instPtr, fontPtr);
+      wasm.vl_gpu_generate_font_sdf(fontSdfPtr);
+      streamReader = window.VogelleicheGpu.createStreamReader(wasm.memory, {
+        streamPtr, shadowPtr, csmPtr, ssaoPtr, mblurPtr,
+        atlasPtr, atlasR2Ptr, postPtr, instPtr, terrainPtr, uiRichPtr, fontPtr, fontSdfPtr,
+      });
       cachedBuffer = null;
       imageData = null;
       lastTs = 0;
