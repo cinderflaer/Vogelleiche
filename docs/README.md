@@ -10,6 +10,7 @@ Technical documentation for **Vogelleiche**, a code-first game engine and ECS li
 | [Workspace Manifest](/workspace.blood) | Root Blood `0.0.26` workspace configuration (`crates/*`, `examples/*`). |
 | [Game SDK (`vogelleiche`)](/crates/vogelleiche/README.md) | Top-level Blood game API (`Game`, `FrameRenderer` with pixel font, TrueColor `▀`, and PNG/BMP/PPM export). |
 | [Examples](/examples/hello_game/README.md) | Six runnable Pure-Blood examples (`web_demos`, `blood_arena`, `hello_game`, `space_arcade`, `pbr_3d_scene`, `ecs_remote_ron`). |
+| [GPU Roadmap](/docs/GPU_ROADMAP.md) | Phased roadmap for hardware GPU textures, shadows, HDR post-processing, WESL-to-SPIR-V, instancing, compute, and multi-platform backends. |
 
 ## Verification Gate
 
