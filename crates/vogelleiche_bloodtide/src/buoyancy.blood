@@ -1,0 +1,224 @@
+namespace vogelleiche_bloodtide
+
+/// Net hydrodynamic force, torque, and submergence fraction returned by `compute_buoyancy_forces`.
+@derive(Copy, Eq)
+pub struct BuoyancyResult {
+    pub force: vogelleiche_math.Vec3
+    pub torque: vogelleiche_math.Vec3
+    pub submerged_fraction: f32
+    pub submerged_count: u32
+}
+
+/// Multi-pontoon rigid-body buoyancy specification coupled to `BloodtideGrid`.
+pub struct BuoyantBody {
+    pub pontoon_offsets: Vec<vogelleiche_math.Vec3>
+    pub pontoon_drafts: Vec<f32>
+    pub displaced_volume: f32
+    pub fluid_density: f32
+    pub linear_drag: f32
+    pub angular_drag: f32
+    pub wake_strength: f32
+}
+
+/// Constructs a 4-corner pontoon raft buoyancy spec from `half_extents` and total `displaced_volume`.
+pub fn BuoyantBody.box_raft(
+    half_extents: vogelleiche_math.Vec3,
+    displaced_volume: f32,
+) -> BuoyantBody {
+    let hx = std.f32.max(half_extents.x, 0.05) * 0.8
+    let hy = std.f32.max(half_extents.y, 0.05)
+    let hz = std.f32.max(half_extents.z, 0.05) * 0.8
+    BuoyantBody {
+        pontoon_offsets: [
+            vogelleiche_math.Vec3.new(-hx, 0.0, -hz),
+            vogelleiche_math.Vec3.new(hx, 0.0, -hz),
+            vogelleiche_math.Vec3.new(-hx, 0.0, hz),
+            vogelleiche_math.Vec3.new(hx, 0.0, hz),
+        ]
+        pontoon_drafts: [hy, hy, hy, hy]
+        displaced_volume: std.f32.max(displaced_volume, 0.01)
+        fluid_density: DEFAULT_WATER_DENSITY
+        linear_drag: 2.2
+        angular_drag: 1.6
+        wake_strength: 0.18
+    }
+}
+
+/// Constructs a single-pontoon spherical buoy spec.
+pub fn BuoyantBody.single_sphere(radius: f32) -> BuoyantBody {
+    let r = std.f32.max(radius, 0.05)
+    let vol = (4.0 / 3.0) * 3.14159265 * r * r * r
+    BuoyantBody {
+        pontoon_offsets: [vogelleiche_math.Vec3.zero()]
+        pontoon_drafts: [r]
+        displaced_volume: vol
+        fluid_density: DEFAULT_WATER_DENSITY
+        linear_drag: 2.0
+        angular_drag: 1.2
+        wake_strength: 0.15
+    }
+}
+
+/// Computes Archimedes upward buoyancy, flow-current drag, and rotational damping at all pontoons.
+pub fn compute_buoyancy_forces(
+    g: BloodtideGrid,
+    body_pos: vogelleiche_math.Vec3,
+    body_vel: vogelleiche_math.Vec3,
+    body_ang_vel: vogelleiche_math.Vec3,
+    body_rot: vogelleiche_math.Quat,
+    spec: BuoyantBody,
+) -> BuoyancyResult {
+    let count = spec.pontoon_offsets.len()
+    if count == 0 {
+        return BuoyancyResult {
+            force: vogelleiche_math.Vec3.zero()
+            torque: vogelleiche_math.Vec3.zero()
+            submerged_fraction: 0.0
+            submerged_count: 0
+        }
+    }
+    let vol_each = spec.displaced_volume / count.to_f32()
+    let total_force = vogelleiche_math.Vec3.zero()
+    let total_torque = vogelleiche_math.Vec3.zero()
+    let sub_sum: f32 = 0.0
+    let sub_count: u32 = 0
+    let gravity = g.config.gravity
+
+    for i in 0..count {
+        let local_off = spec.pontoon_offsets[i]
+        let draft = if i < spec.pontoon_drafts.len() {
+            std.f32.max(spec.pontoon_drafts[i], 0.02)
+        } else {
+            0.25
+        }
+        let r_world = body_rot.mul_vec3(local_off)
+        let p_world = body_pos.add(r_world)
+        let s = sample_world(g, p_world.x, p_world.z)
+        if s.depth <= 1e-4 {
+            continue
+        }
+        let bottom_y = p_world.y - draft
+        if bottom_y >= s.surface {
+            continue
+        }
+        let sub_frac = std.f32.clamp((s.surface - bottom_y) / (2.0 * draft), 0.0, 1.0)
+        if sub_frac <= 0.0 {
+            continue
+        }
+
+        let sub_mass = spec.fluid_density * vol_each * sub_frac
+        let f_arch = vogelleiche_math.Vec3.new(0.0, sub_mass * gravity, 0.0)
+        let v_pt = body_vel.add(body_ang_vel.cross(r_world))
+        let v_fluid = vogelleiche_math.Vec3.new(s.vx, 0.0, s.vz)
+        let v_rel = v_fluid.sub(v_pt)
+        let f_drag = v_rel.mul_scalar(spec.linear_drag * sub_mass)
+        let f_pt = f_arch.add(f_drag)
+
+        total_force = total_force.add(f_pt)
+        total_torque = total_torque.add(r_world.cross(f_pt))
+        sub_sum += sub_frac
+        sub_count += 1
+    }
+
+    let avg_sub = sub_sum / count.to_f32()
+    if avg_sub > 0.0 && spec.angular_drag > 0.0 {
+        let ang_damp = spec.angular_drag * spec.fluid_density * spec.displaced_volume * avg_sub
+        total_torque = total_torque.sub(body_ang_vel.mul_scalar(ang_damp))
+    }
+
+    BuoyancyResult {
+        force: total_force
+        torque: total_torque
+        submerged_fraction: avg_sub
+        submerged_count: sub_count
+    }
+}
+
+/// Injects wake ripples and foam back into `g` driven by submerged moving pontoons.
+pub fn apply_buoyancy_wake(
+    mut g: BloodtideGrid,
+    body_pos: vogelleiche_math.Vec3,
+    body_vel: vogelleiche_math.Vec3,
+    body_rot: vogelleiche_math.Quat,
+    spec: BuoyantBody,
+    dt: f32,
+) {
+    if spec.wake_strength <= 0.0 || dt <= 0.0 {
+        return
+    }
+    let count = spec.pontoon_offsets.len()
+    for i in 0..count {
+        let r_world = body_rot.mul_vec3(spec.pontoon_offsets[i])
+        let p_world = body_pos.add(r_world)
+        let draft = if i < spec.pontoon_drafts.len() { spec.pontoon_drafts[i] } else { 0.25 }
+        let (gx, gz) = g.world_to_grid(p_world.x, p_world.z)
+        let s = sample_surface(g, gx, gz)
+        if s.depth <= 1e-4 || (p_world.y - draft) >= s.surface {
+            continue
+        }
+        let rel_vx = body_vel.x - s.vx
+        let rel_vy = body_vel.y
+        let rel_vz = body_vel.z - s.vz
+        let rel_speed = std.f32.sqrt(rel_vx * rel_vx + rel_vy * rel_vy + rel_vz * rel_vz)
+        if rel_speed > 0.05 {
+            let impulse = std.f32.min(rel_speed * spec.wake_strength * dt * 20.0, 2.5)
+            apply_wake_impulse(mut g, gx, gz, 1.5, impulse)
+        }
+    }
+}
+
+/// Advances a `vogelleiche_physics.RigidBody3d` under gravity + Bloodtide buoyancy with two-way wake feedback.
+pub fn step_buoyant_rigid_body(
+    mut g: BloodtideGrid,
+    mut body: vogelleiche_physics.RigidBody3d,
+    spec: BuoyantBody,
+    gravity_y: f32,
+    dt: f32,
+) -> BuoyancyResult {
+    let res = compute_buoyancy_forces(
+        g,
+        body.position,
+        body.linear_velocity,
+        body.angular_velocity,
+        body.rotation,
+        spec,
+    )
+    if body.is_dynamic() && dt > 0.0 {
+        let grav_force = vogelleiche_math.Vec3.new(0.0, body.mass * gravity_y * body.gravity_scale, 0.0)
+        body.apply_force(grav_force.add(res.force))
+        body.apply_torque(res.torque)
+
+        // Semi-implicit Euler integration matching RigidBody3d mass/inertia tensors.
+        let inv_m = body.effective_inv_mass()
+        if inv_m > 0.0 {
+            let dv = body.force.mul_scalar(inv_m * dt)
+            body.linear_velocity = body.linear_velocity.add(dv)
+            if body.linear_damping > 0.0 {
+                let damp = std.f32.exp(-body.linear_damping * dt)
+                body.linear_velocity = body.linear_velocity.mul_scalar(damp)
+            }
+            if body.locked_axes.lock_x { body.linear_velocity.x = 0.0 }
+            if body.locked_axes.lock_y { body.linear_velocity.y = 0.0 }
+            if body.locked_axes.lock_z { body.linear_velocity.z = 0.0 }
+            body.position = body.position.add(body.linear_velocity.mul_scalar(dt))
+
+            let inv_i = body.world_inv_inertia_tensor()
+            body.angular_velocity = body.angular_velocity.add(inv_i.mul_vec3(body.torque.mul_scalar(dt)))
+            if body.angular_damping > 0.0 {
+                let adamp = std.f32.exp(-body.angular_damping * dt)
+                body.angular_velocity = body.angular_velocity.mul_scalar(adamp)
+            }
+            let omega = body.angular_velocity
+            let omega_mag = omega.length()
+            if omega_mag > 1e-6 {
+                let dq = vogelleiche_math.Quat.from_axis_angle(omega.mul_scalar(1.0 / omega_mag), omega_mag * dt)
+                body.rotation = dq.mul_quat(body.rotation).normalize()
+            }
+        }
+        body.force = vogelleiche_math.Vec3.zero()
+        body.torque = vogelleiche_math.Vec3.zero()
+
+        apply_buoyancy_wake(mut g, body.position, body.linear_velocity, body.rotation, spec, dt)
+    }
+    res
+}
