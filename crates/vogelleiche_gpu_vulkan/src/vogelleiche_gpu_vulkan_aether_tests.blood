@@ -1,0 +1,70 @@
+namespace vogelleiche_gpu_vulkan
+
+priv fn ae_test_require_val() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("VL_VK_REQUIRE_VALIDATION") is .Some(v) {
+        return v == "1" || v == "true"
+    }
+    false
+}
+
+priv fn aether_mean_lum(rgba: [u8]) -> (u8, u8, u64) {
+    let min_l: u8 = 255
+    let max_l: u8 = 0
+    let sum: u64 = 0
+    let px = rgba.len() / 4
+    for i in 0..px {
+        let r = rgba[i * 4].to_u64()
+        let g = rgba[i * 4 + 1].to_u64()
+        let b = rgba[i * 4 + 2].to_u64()
+        let l = ((r + g + b) / 3).to_u8()
+        if l < min_l { min_l = l }
+        if l > max_l { max_l = l }
+        sum += l.to_u64()
+    }
+    let avg = if px > 0 { sum / px } else { 0 }
+    (min_l, max_l, avg)
+}
+
+test "aether 3-pass compute pipeline renders all 5 scenes cleanly with 0 validation errors" {
+    let require_val = provide { std.sys.Host } { ae_test_require_val() }
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            assert(!require_val)
+            return
+        }
+        let ctx = VulkanContext.create_with_validation(.HighPerformance, 160, 90, true) catch {
+            _ => {
+                assert(!require_val)
+                return
+            }
+        }
+        defer { ctx.destroy() }
+
+        let loaded = try ctx.load_aether_shaders()
+        assert(loaded.is_ok())
+
+        let rgba: Vec<u8> = Vec.filled(160 * 90 * 4, 0)
+        for scene_id in 0..5 {
+            let p = AetherFrameParams.preset(scene_id.to_u32(), 160, 90)
+            p.frame_idx = 1
+            let ubo = p.to_bytes()
+            assert(ubo.len() == 256)
+            let st = try ctx.render_aether_frame(ubo.view_of(), mut rgba.view_of_mut())
+            assert(st.is_ok())
+            let (mn, mx, avg) = aether_mean_lum(rgba.view_of())
+            assert(mx > mn)
+            assert(avg > 5 && avg < 250)
+        }
+
+        // Zero-readback bench path
+        let p0 = AetherFrameParams.preset(0, 160, 90)
+        let ubo0 = p0.to_bytes()
+        let bench = try ctx.bench_aether(ubo0.view_of(), 2, 4)
+        assert(bench.is_ok())
+
+        if require_val {
+            assert(ctx.validation_layer_active())
+        }
+        assert(ctx.validation_error_count() == 0)
+    }
+}

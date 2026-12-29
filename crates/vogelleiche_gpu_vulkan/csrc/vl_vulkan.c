@@ -1548,6 +1548,7 @@ typedef struct {
     void*                 mote;
     void*                 rt;
     void*                 bloodtide;
+    void*                 aether;
 
     /* Phase 2: Textures, Shadow Map, Textured PBR & 2D Sprite Pipelines */
     VLTexture             textures[VL_MAX_TEXTURES + 1]; /* index 0 = 1x1 white fallback */
@@ -1653,6 +1654,7 @@ static void vl_cleanup_r2_slot(VLContext* c);
 static void vl_cleanup_mote_slot(VLContext* c);
 static void vl_cleanup_rt_slot(VLContext* c);
 static void vl_cleanup_bloodtide_slot(VLContext* c);
+static void vl_cleanup_aether_slot(VLContext* c);
 
 typedef struct {
     int            in_use;
@@ -1662,6 +1664,7 @@ typedef struct {
     uint32_t       width;
     uint32_t       height;
     int            vsync;
+    int            prefer_immediate;
     int            closed;
 
     /* X11 state */
@@ -2983,10 +2986,17 @@ static int vl_create_swapchain_resources(VLContext* c, VLWindow* w) {
         if (pm_count > 16) pm_count = 16;
         uint32_t pms[16];
         if (w->vkGetPhysicalDeviceSurfacePresentModesKHR(c->phys, w->surface, &pm_count, pms) == VK_SUCCESS) {
+        if (w->prefer_immediate) {
+            for (uint32_t i = 0; i < pm_count; i++) {
+                if (pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) { present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR; break; }
+                if (pms[i] == VK_PRESENT_MODE_MAILBOX_KHR) present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+            }
+        } else {
             for (uint32_t i = 0; i < pm_count; i++) {
                 if (pms[i] == VK_PRESENT_MODE_MAILBOX_KHR) { present_mode = VK_PRESENT_MODE_MAILBOX_KHR; break; }
                 if (pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
             }
+        }
         }
     }
 
@@ -3225,6 +3235,7 @@ static void vl_cleanup_ctx_slot(VLContext* c) {
         vl_cleanup_rt_slot(c);
         vl_cleanup_mote_slot(c);
         vl_cleanup_bloodtide_slot(c);
+        vl_cleanup_aether_slot(c);
         vl_cleanup_r2_slot(c);
         vl_cleanup_p34_slot(c);
         /* Wave 1 cleanup */
@@ -5555,3 +5566,5 @@ int32_t vl_vk_render_frame_p2(uint64_t handle,
 #include "vl_vulkan_mote.inc"
 #include "vl_vulkan_rt.inc"
 #include "vl_vulkan_bloodtide.inc"
+
+#include "vl_vulkan_aether.inc"
