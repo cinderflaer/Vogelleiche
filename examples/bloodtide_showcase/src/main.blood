@@ -1,0 +1,534 @@
+namespace bloodtide_showcase
+
+@derive(Copy, Eq)
+pub enum BackendMode {
+    Auto
+    Gpu
+    Cpu
+}
+
+@derive(Copy, Eq)
+pub enum ShowcaseScene {
+    Canyon
+    Coastal
+    Caldera
+}
+
+@derive(Eq)
+pub struct ShowcaseConfig {
+    pub scene: ShowcaseScene
+    pub backend: BackendMode
+    pub steps: u32
+    pub grid: u32
+    pub width: u32
+    pub height: u32
+    pub bench: bool
+    pub save_path: str
+}
+
+pub struct ShowcaseOutput {
+    pub rgba: Vec<u8>
+    pub width: u32
+    pub height: u32
+    pub used_gpu: bool
+    pub vol_before: f64
+    pub vol_after: f64
+    pub max_foam: f32
+    pub buoy_gx: f32
+    pub buoy_gz: f32
+    pub buoy_y: f32
+    pub gpu_time_us: u64
+}
+
+pub fn ShowcaseConfig.default() -> ShowcaseConfig {
+    ShowcaseConfig {
+        scene: .Canyon
+        backend: .Auto
+        steps: 120
+        grid: 128
+        width: 640
+        height: 640
+        bench: false
+        save_path: ""
+    }
+}
+
+pub fn parse_scene(name: str) -> ShowcaseScene {
+    match name {
+        "coastal" => .Coastal
+        "caldera" => .Caldera
+        _ => .Canyon
+    }
+}
+
+pub fn scene_name(scene: ShowcaseScene) -> str {
+    match scene {
+        .Canyon => "canyon"
+        .Coastal => "coastal"
+        .Caldera => "caldera"
+    }
+}
+
+priv fn parse_u32_or(s: str, fallback: u32) -> u32 {
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    let v = parsed ?? fallback.to_u64()
+    if v == 0 { fallback } else if v > 2048 { 2048 } else { v.to_u32() }
+}
+
+pub fn parse_args(args: [str]) -> ShowcaseConfig {
+    let cfg = ShowcaseConfig.default()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--scene" && i + 1 < args.len() {
+            cfg.scene = parse_scene(args[i + 1])
+            i += 2
+        } else if a == "--gpu" {
+            cfg.backend = .Gpu
+            i += 1
+        } else if a == "--cpu" {
+            cfg.backend = .Cpu
+            i += 1
+        } else if a == "--bench" {
+            cfg.bench = true
+            i += 1
+        } else if a == "--steps" && i + 1 < args.len() {
+            cfg.steps = parse_u32_or(args[i + 1], cfg.steps)
+            i += 2
+        } else if a == "--grid" && i + 1 < args.len() {
+            cfg.grid = parse_u32_or(args[i + 1], cfg.grid)
+            i += 2
+        } else if a == "--width" && i + 1 < args.len() {
+            cfg.width = parse_u32_or(args[i + 1], cfg.width)
+            i += 2
+        } else if a == "--height" && i + 1 < args.len() {
+            cfg.height = parse_u32_or(args[i + 1], cfg.height)
+            i += 2
+        } else if a == "--save" && i + 1 < args.len() {
+            cfg.save_path = args[i + 1].clone()
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    cfg
+}
+
+pub fn build_scene_grid(scene: ShowcaseScene, grid_n: u32) -> vogelleiche_bloodtide.BloodtideGrid {
+    let n = if grid_n < 16 { 16 } else if grid_n > 512 { 512 } else { grid_n }
+    match scene {
+        .Canyon => vogelleiche_bloodtide.canyon_waterfall_bed(n, n, 0.5)
+        .Coastal => vogelleiche_bloodtide.coastal_shore_bed(n, n, 0.5)
+        .Caldera => vogelleiche_bloodtide.caldera_basin_bed(n, n, 0.5)
+    }
+}
+
+priv fn buoy_start_grid(scene: ShowcaseScene, n: u32) -> (f32, f32) {
+    let nf = (n - 1).to_f32()
+    match scene {
+        .Canyon => (nf * 0.42, nf * 0.52)
+        .Coastal => (nf * 0.62, nf * 0.30)
+        .Caldera => (nf * 0.68, nf * 0.55)
+    }
+}
+
+priv fn scene_gpu_ubo(
+    g: vogelleiche_bloodtide.BloodtideGrid,
+    scene: ShowcaseScene,
+    dt: f32,
+) -> Vec<u8> {
+    let wf = (g.config.width - 1).to_f32()
+    let hf = (g.config.height - 1).to_f32()
+    let (flags, bx, by, br, bs): (u32, f32, f32, f32, f32) = match scene {
+        // Continuous waterfall inflow pouring into the upper canyon shelf
+        .Canyon => (
+            vogelleiche_shader.BLOODTIDE_FLAG_BRUSH_ADD_WATER,
+            wf * 0.5,
+            hf * 0.14,
+            std.f32.max(wf * 0.085, 2.0),
+            2.4,
+        )
+        // Offshore wave pulse for coastal cove
+        .Coastal => (0, wf * 0.5, hf * 0.16, std.f32.max(wf * 0.18, 3.0), 4.5)
+        // Pure closed basin (strict mass conservation!)
+        .Caldera => (0, 0.0, 0.0, 0.0, 0.0)
+    }
+    let u = vogelleiche_bloodtide.BloodtideUniforms {
+        width: g.config.width
+        height: g.config.height
+        boundary_mode: 0
+        flags
+        dt
+        dx: g.config.dx
+        gravity: g.config.gravity
+        damping: 0.99
+        pipe_area: 0.5
+        foam_decay: 0.35
+        max_speed: 12.0
+        evap_rate: 0.0
+        brush_x: bx
+        brush_y: by
+        brush_radius: br
+        brush_strength: bs
+    }
+    u.to_bytes()
+}
+
+// Writes packed state readback back into BloodtideGrid for sampling & buoyancy.
+priv fn unpack_state_into_grid(mut g: vogelleiche_bloodtide.BloodtideGrid, state_v4: [f32]) {
+    let n = g.len()
+    for i in 0..n {
+        let base = i * 4
+        g.depth[i] = std.f32.max(state_v4[base], 0.0)
+        g.vx[i] = state_v4[base + 1]
+        g.vz[i] = state_v4[base + 2]
+        g.foam[i] = std.f32.clamp(state_v4[base + 3], 0.0, 1.0)
+    }
+}
+
+priv fn max_foam_in_grid(g: vogelleiche_bloodtide.BloodtideGrid) -> f32 {
+    let m: f32 = 0.0
+    let n = g.len()
+    for i in 0..n {
+        if g.foam[i] > m { m = g.foam[i] }
+    }
+    m
+}
+
+// Steps a floating wooden buoy across the final fluid field to compute equilibrium height & drift.
+priv fn settle_buoy(
+    g: vogelleiche_bloodtide.BloodtideGrid,
+    scene: ShowcaseScene,
+) -> (f32, f32, f32) {
+    let (gx, gz) = buoy_start_grid(scene, g.config.width)
+    let (wx, wz) = g.grid_to_world(gx, gz)
+    let s0 = vogelleiche_bloodtide.sample_world(g, wx, wz)
+    let pos = vogelleiche_math.Vec3.new(wx, s0.surface + 0.15, wz)
+    let vel = vogelleiche_math.Vec3.zero()
+    let ang_vel = vogelleiche_math.Vec3.zero()
+    let rot = vogelleiche_math.Quat.identity()
+    let spec = vogelleiche_bloodtide.BuoyantBody.single_sphere(0.45)
+    let mass = spec.fluid_density * spec.displaced_volume * 0.45
+    let dt: f32 = 0.04
+    for _ in 0..30 {
+        let res = vogelleiche_bloodtide.compute_buoyancy_forces(g, pos, vel, ang_vel, rot, spec)
+        let acc = vogelleiche_math.Vec3.new(
+            res.force.x / mass,
+            res.force.y / mass - g.config.gravity,
+            res.force.z / mass,
+        )
+        vel = vel.add(acc.mul_scalar(dt)).mul_scalar(0.92)
+        pos = pos.add(vel.mul_scalar(dt))
+    }
+    let (final_gx, final_gz) = g.world_to_grid(pos.x, pos.z)
+    let clamped_gx = std.f32.clamp(final_gx, 2.0, (g.config.width - 3).to_f32())
+    let clamped_gz = std.f32.clamp(final_gz, 2.0, (g.config.height - 3).to_f32())
+    (clamped_gx, clamped_gz, pos.y)
+}
+
+// Draws a shaded circular floating wooden/orange life-buoy marker with water contact shadow.
+priv fn draw_buoy_overlay(
+    mut rgba: [u8],
+    out_w: u32,
+    out_h: u32,
+    grid_w: u32,
+    grid_h: u32,
+    buoy_gx: f32,
+    buoy_gz: f32,
+) {
+    let cx = (buoy_gx / std.f32.max((grid_w - 1).to_f32(), 1.0)) * (out_w - 1).to_f32()
+    let cy = (buoy_gz / std.f32.max((grid_h - 1).to_f32(), 1.0)) * (out_h - 1).to_f32()
+    let rad = std.f32.max(std.f32.min(out_w.to_f32(), out_h.to_f32()) * 0.022, 5.0)
+    let x0 = std.f32.max(cx - rad - 4.0, 0.0).to_u32()
+    let x1 = std.f32.min(cx + rad + 4.0, (out_w - 1).to_f32()).to_u32()
+    let y0 = std.f32.max(cy - rad - 4.0, 0.0).to_u32()
+    let y1 = std.f32.min(cy + rad + 4.0, (out_h - 1).to_f32()).to_u32()
+
+    for py in y0..=y1 {
+        for px in x0..=x1 {
+            let dx = px.to_f32() - cx
+            let dy = py.to_f32() - cy
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            let pi = ((py * out_w + px) * 4).to_u64()
+            // Contact shadow offset toward bottom-left
+            let sdx = dx + rad * 0.25
+            let sdy = dy - rad * 0.25
+            let sd = std.f32.sqrt(sdx * sdx + sdy * sdy)
+            if d > rad && sd < rad * 1.15 {
+                let sh = 0.55 + 0.45 * (sd / (rad * 1.15))
+                rgba[pi] = (rgba[pi].to_f32() * sh).to_u8()
+                rgba[pi + 1] = (rgba[pi + 1].to_f32() * sh).to_u8()
+                rgba[pi + 2] = (rgba[pi + 2].to_f32() * sh).to_u8()
+            } else if d <= rad {
+                let nd = d / rad
+                let nz = std.f32.sqrt(std.f32.max(1.0 - nd * nd, 0.0))
+                let nx = dx / rad
+                let ny = -dy / rad
+                let ndotl = std.f32.max(nx * 0.55 + ny * 0.42 + nz * 0.72, 0.0)
+                let lit = 0.28 + 0.85 * ndotl
+                let is_ring = nd > 0.48 && nd < 0.80
+                let (br, bg, bb): (f32, f32, f32) = if is_ring {
+                    (242.0, 108.0, 46.0)
+                } else {
+                    (238.0, 224.0, 198.0)
+                }
+                rgba[pi] = std.f32.clamp(br * lit, 0.0, 255.0).to_u8()
+                rgba[pi + 1] = std.f32.clamp(bg * lit, 0.0, 255.0).to_u8()
+                rgba[pi + 2] = std.f32.clamp(bb * lit, 0.0, 255.0).to_u8()
+                rgba[pi + 3] = 255
+            }
+        }
+    }
+}
+
+priv fn render_cpu_rgba(
+    g: vogelleiche_bloodtide.BloodtideGrid,
+    out_w: u32,
+    out_h: u32,
+) -> Vec<u8> {
+    let out = Vec.filled<u8>((out_w * out_h * 4).to_u64(), 255)
+    let gw = g.config.width
+    let gh = g.config.height
+    let wm1 = (gw - 1).to_f32()
+    let hm1 = (gh - 1).to_f32()
+    let dx = std.f32.max(g.config.dx, 0.0001)
+    let two_dx = 2.0 * dx
+    let sun = vogelleiche_math.Vec3.new(0.551, 0.722, -0.421)
+    let view = vogelleiche_math.Vec3.new(0.0, 0.86, 0.51)
+    let half_v = sun.add(view).normalize()
+
+    for py in 0..out_h {
+        let v = (py.to_f32() + 0.5) / std.f32.max(out_h.to_f32(), 1.0)
+        let gy = std.f32.clamp(v * hm1, 0.0, hm1)
+        let iy = std.f32.clamp(gy + 0.5, 0.0, hm1).to_u64()
+        let iy_t = if iy > 0 { iy - 1 } else { iy }
+        let iy_b = if iy + 1 < gh.to_u64() { iy + 1 } else { iy }
+        for px in 0..out_w {
+            let u = (px.to_f32() + 0.5) / std.f32.max(out_w.to_f32(), 1.0)
+            let gx = std.f32.clamp(u * wm1, 0.0, wm1)
+            let ix = std.f32.clamp(gx + 0.5, 0.0, wm1).to_u64()
+            let ix_l = if ix > 0 { ix - 1 } else { ix }
+            let ix_r = if ix + 1 < gw.to_u64() { ix + 1 } else { ix }
+
+            let c = g.idx(ix, iy)
+            let l = g.idx(ix_l, iy)
+            let r = g.idx(ix_r, iy)
+            let t = g.idx(ix, iy_t)
+            let b = g.idx(ix, iy_b)
+
+            let bed = g.terrain[c]
+            let h_c = std.f32.max(g.depth[c], 0.0)
+            let foam = std.f32.clamp(g.foam[c], 0.0, 1.0)
+            let sc = bed + h_c
+            let sl = g.terrain[l] + std.f32.max(g.depth[l], 0.0)
+            let sr = g.terrain[r] + std.f32.max(g.depth[r], 0.0)
+            let st = g.terrain[t] + std.f32.max(g.depth[t], 0.0)
+            let sb = g.terrain[b] + std.f32.max(g.depth[b], 0.0)
+
+            let bed_n = vogelleiche_math.Vec3.new(g.terrain[l] - g.terrain[r], two_dx, g.terrain[t] - g.terrain[b]).normalize()
+            let strata = 0.5 * (1.0 + std.f32.sin(bed * 4.2))
+            let rk_r = 0.19 + (0.56 - 0.19) * strata
+            let rk_g = 0.16 + (0.38 - 0.16) * strata
+            let rk_b = 0.14 + (0.24 - 0.14) * strata
+            let bed_lit_k = 0.28 + 0.90 * std.f32.max(bed_n.dot(sun), 0.0)
+            let bed_r = rk_r * bed_lit_k
+            let bed_g = rk_g * bed_lit_k
+            let bed_b = rk_b * bed_lit_k
+
+            let wn = vogelleiche_math.Vec3.new(sl - sr, two_dx, st - sb).normalize()
+            let lap = (sl + sr + st + sb) - 4.0 * sc
+            let caust = std.f32.clamp(-lap * 1.85 / dx, 0.0, 1.0) * 0.55
+            let bl_r = bed_r + caust
+            let bl_g = bed_g + caust * 0.88
+            let bl_b = bed_b + caust * 0.68
+
+            let tr_r = std.f32.exp(-1.35 * h_c)
+            let tr_g = std.f32.exp(-0.48 * h_c)
+            let tr_b = std.f32.exp(-0.24 * h_c)
+            let deep_t = std.f32.clamp(1.0 - tr_g, 0.0, 1.0)
+            let bd_r = 0.09 + (0.02 - 0.09) * deep_t
+            let bd_g = 0.62 + (0.10 - 0.62) * deep_t
+            let bd_b = 0.64 + (0.26 - 0.64) * deep_t
+
+            let rf_r = bl_r * tr_r + bd_r * (1.0 - tr_r)
+            let rf_g = bl_g * tr_g + bd_g * (1.0 - tr_g)
+            let rf_b = bl_b * tr_b + bd_b * (1.0 - tr_b)
+
+            let ndotv = std.f32.clamp(wn.dot(view), 0.0, 1.0)
+            let fres = 0.04 + 0.96 * std.f32.pow(std.f32.max(1.0 - ndotv, 0.0001), 5.0)
+            let sky_t = std.f32.clamp(1.0 - v, 0.0, 1.0)
+            let sk_r = 0.96 + (0.08 - 0.96) * sky_t
+            let sk_g = 0.56 + (0.22 - 0.56) * sky_t
+            let sk_b = 0.30 + (0.52 - 0.30) * sky_t
+
+            let ndoth = std.f32.max(wn.dot(half_v), 0.0001)
+            let spec = std.f32.pow(ndoth, 96.0) * 1.6
+
+            let wr = rf_r * (1.0 - fres) + sk_r * fres + spec
+            let wg = rf_g * (1.0 - fres) + sk_g * fres + spec * 0.88
+            let wb = rf_b * (1.0 - fres) + sk_b * fres + spec * 0.68
+
+            let wf_r = wr * (1.0 - foam) + 0.96 * foam
+            let wf_g = wg * (1.0 - foam) + 0.97 * foam
+            let wf_b = wb * (1.0 - foam) + 0.99 * foam
+
+            let sa = std.f32.clamp((h_c - 0.015) / 0.08, 0.0, 1.0)
+            let lr = std.f32.max(bed_r * (1.0 - sa) + wf_r * sa, 0.0001)
+            let lg = std.f32.max(bed_g * (1.0 - sa) + wf_g * sa, 0.0001)
+            let lb = std.f32.max(bed_b * (1.0 - sa) + wf_b * sa, 0.0001)
+
+            let pi = ((py * out_w + px) * 4).to_u64()
+            out[pi] = (std.f32.clamp(std.f32.pow(lr, 0.4545), 0.0, 1.0) * 255.0).to_u8()
+            out[pi + 1] = (std.f32.clamp(std.f32.pow(lg, 0.4545), 0.0, 1.0) * 255.0).to_u8()
+            out[pi + 2] = (std.f32.clamp(std.f32.pow(lb, 0.4545), 0.0, 1.0) * 255.0).to_u8()
+            out[pi + 3] = 255
+        }
+    }
+    out
+}
+
+pub fn run_showcase(cfg: ShowcaseConfig) -> ShowcaseOutput needs { vogelleiche_gpu_vulkan.VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let g = build_scene_grid(cfg.scene, cfg.grid)
+    let vol_before = vogelleiche_bloodtide.total_volume(g)
+    let dt: f32 = 0.025
+
+    let want_gpu = match cfg.backend {
+        .Gpu => true
+        .Cpu => false
+        .Auto => vogelleiche_gpu_vulkan.vulkan_is_available()
+    }
+
+    if want_gpu {
+        let ctx = vogelleiche_gpu_vulkan.VulkanContext.create_with_validation(
+            .HighPerformance,
+            cfg.width,
+            cfg.height,
+            true,
+        ) catch {
+            e => { fail e.to_gpu_error() }
+        }
+        defer { ctx.destroy() }
+        ctx.load_bloodtide_shaders()?
+        let init_state = g.pack_state_f32()
+        ctx.init_bloodtide_grid(g.config.width, g.config.height, g.terrain.view_of(), init_state.view_of())?
+
+        let ubo = scene_gpu_ubo(g, cfg.scene, dt)
+        let st_step = ctx.step_bloodtide(ubo.view_of(), cfg.steps)?
+        let state_after = Vec.filled<f32>(g.len() * 4, 0.0)
+        ctx.readback_bloodtide_state(mut state_after.view_of_mut())?
+
+        let rgba = Vec.filled<u8>((cfg.width * cfg.height * 4).to_u64(), 0)
+        let st_ren = ctx.render_bloodtide_frame(ubo.view_of(), mut rgba.view_of_mut())?
+
+        unpack_state_into_grid(mut g, state_after.view_of())
+        let vol_after = vogelleiche_bloodtide.total_volume(g)
+        let mf = max_foam_in_grid(g)
+        let (bx, bz, by) = settle_buoy(g, cfg.scene)
+        draw_buoy_overlay(mut rgba.view_of_mut(), cfg.width, cfg.height, g.config.width, g.config.height, bx, bz)
+
+        return ShowcaseOutput {
+            rgba
+            width: cfg.width
+            height: cfg.height
+            used_gpu: true
+            vol_before
+            vol_after
+            max_foam: mf
+            buoy_gx: bx
+            buoy_gz: bz
+            buoy_y: by
+            gpu_time_us: st_step.gpu_time_us + st_ren.gpu_time_us
+        }
+    }
+
+    for _ in 0..cfg.steps {
+        vogelleiche_bloodtide.step_bloodtide(mut g, dt)
+    }
+    let vol_after = vogelleiche_bloodtide.total_volume(g)
+    let mf = max_foam_in_grid(g)
+    let (bx, bz, by) = settle_buoy(g, cfg.scene)
+    let rgba = render_cpu_rgba(g, cfg.width, cfg.height)
+    draw_buoy_overlay(mut rgba.view_of_mut(), cfg.width, cfg.height, g.config.width, g.config.height, bx, bz)
+
+    ShowcaseOutput {
+        rgba
+        width: cfg.width
+        height: cfg.height
+        used_gpu: false
+        vol_before
+        vol_after
+        max_foam: mf
+        buoy_gx: bx
+        buoy_gz: bz
+        buoy_y: by
+        gpu_time_us: 0
+    }
+}
+
+priv fn save_image(path: str, w: u32, h: u32, move data: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let ext = vogelleiche_image.Extent3d { width: w, height: h, depth_or_array_layers: 1 }
+    let img = vogelleiche_image.Image.new(ext, .D2, move data, .Rgba8UnormSrgb)
+    let bytes: Vec<u8> = if path.ends_with(".ppm") {
+        match try vogelleiche_image.encode_ppm(img) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    } else if path.ends_with(".bmp") {
+        match try vogelleiche_image.encode_bmp(img) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    } else {
+        match try vogelleiche_image.encode_png(img) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    }
+    if bytes.is_empty() {
+        return false
+    }
+    match try std.sys.Fs.write(path, bytes) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, vogelleiche_gpu_vulkan.VulkanFfi } {
+        let cfg = parse_args(std.os.args().view_of())
+        let out = run_showcase(cfg) catch {
+            e => {
+                let _ = std.sys.Stdio.eprintln("bloodtide_showcase error: ${e.message()}")
+                return 1
+            }
+        }
+        let backend = if out.used_gpu { "gpu" } else { "cpu" }
+        let drift = if out.vol_before > 0.0 {
+            ((out.vol_after - out.vol_before).abs() / out.vol_before) * 100.0
+        } else {
+            0.0
+        }
+        let sname = scene_name(cfg.scene)
+        std.sys.Stdio.write_out(
+            "bloodtide scene=$sname backend=$backend grid=${cfg.grid}x${cfg.grid} steps=${cfg.steps} vol_before=${out.vol_before} vol_after=${out.vol_after} drift_pct=$drift max_foam=${out.max_foam} buoy=(${out.buoy_gx},${out.buoy_y},${out.buoy_gz}) gpu_us=${out.gpu_time_us}\n"
+        ) catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloodtide_showcase stdout write failed")
+                return 1
+            }
+        }
+        if cfg.save_path != "" {
+            if !save_image(cfg.save_path, out.width, out.height, move out.rgba) {
+                std.sys.Stdio.eprintln("failed to save ${cfg.save_path}")
+                return 1
+            }
+            std.sys.Stdio.write_out("saved ${cfg.save_path}\n") catch {
+                _ => {
+                    std.sys.Stdio.eprintln("bloodtide_showcase stdout write failed")
+                    return 1
+                }
+            }
+        }
+        0
+    }
+}

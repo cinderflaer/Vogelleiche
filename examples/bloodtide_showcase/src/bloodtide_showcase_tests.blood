@@ -1,0 +1,94 @@
+namespace bloodtide_showcase
+
+priv fn sc_require_val() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("VL_VK_REQUIRE_VALIDATION") is .Some(v) {
+        return v == "1"
+    }
+    false
+}
+
+test "bloodtide showcase parses all CLI flags" {
+    let cfg = parse_args(["--scene", "coastal", "--gpu", "--steps", "90", "--grid", "64", "--width", "320", "--height", "240", "--bench", "--save", "out.png"])
+    assert(cfg.scene == .Coastal)
+    assert(cfg.backend == .Gpu)
+    assert(cfg.steps == 90)
+    assert(cfg.grid == 64)
+    assert(cfg.width == 320)
+    assert(cfg.height == 240)
+    assert(cfg.bench)
+    assert(cfg.save_path == "out.png")
+}
+
+test "bloodtide showcase cpu canyon waterfall and buoy render" {
+    let cfg = ShowcaseConfig {
+        scene: .Canyon
+        backend: .Cpu
+        steps: 24
+        grid: 32
+        width: 96
+        height: 96
+        bench: false
+        save_path: ""
+    }
+    provide { vogelleiche_gpu_vulkan.VulkanFfi } {
+        let out = run_showcase(cfg) catch {
+            _ => { assert(false); return }
+        }
+        assert(!out.used_gpu)
+        let expected_cpu: u64 = 96 * 96 * 4
+        assert(out.rgba.len() == expected_cpu)
+        assert(out.vol_after > out.vol_before)
+        assert(out.buoy_y == out.buoy_y)
+        assert(out.rgba[3] == 255)
+    }
+}
+
+test "bloodtide showcase gpu canyon waterfall and caldera mass conservation" {
+    let require_val = provide { std.sys.Host } { sc_require_val() }
+    provide { vogelleiche_gpu_vulkan.VulkanFfi } {
+        if !vogelleiche_gpu_vulkan.vulkan_is_available() {
+            if require_val { assert(false) }
+            return
+        }
+        let canyon_cfg = ShowcaseConfig {
+            scene: .Canyon
+            backend: .Gpu
+            steps: 60
+            grid: 64
+            width: 128
+            height: 128
+            bench: false
+            save_path: ""
+        }
+        let out = run_showcase(canyon_cfg) catch {
+            _ => { assert(false); return }
+        }
+        assert(out.used_gpu)
+        let expected_gpu: u64 = 128 * 128 * 4
+        assert(out.rgba.len() == expected_gpu)
+        assert(out.vol_after > out.vol_before)
+        assert(out.max_foam > 0.0)
+        assert(out.buoy_y == out.buoy_y)
+        let ext = vogelleiche_image.Extent3d { width: 128, height: 128, depth_or_array_layers: 1 }
+        let img = vogelleiche_image.Image.new(ext, .D2, move out.rgba, .Rgba8UnormSrgb)
+        let png_opt: Option<Vec<u8>> = try vogelleiche_image.encode_png(img)
+        let png = png_opt ?? []
+        assert(png.len() > 256)
+
+        let caldera_cfg = ShowcaseConfig {
+            scene: .Caldera
+            backend: .Gpu
+            steps: 80
+            grid: 48
+            width: 64
+            height: 64
+            bench: false
+            save_path: ""
+        }
+        let cal = run_showcase(caldera_cfg) catch {
+            _ => { assert(false); return }
+        }
+        let rel_err = (cal.vol_after - cal.vol_before).abs() / cal.vol_before
+        assert(rel_err < 0.0001)
+    }
+}
