@@ -1814,7 +1814,7 @@ static void vl_s3d_nd_record_dispatch(VLSvg3dState* s, VkCommandBuffer cmd, uint
                               0u, 1u, &mb0, 0u, NULL, 1u, &to_gen);
     s->out_layout = VL_S3D_IMAGE_LAYOUT_GENERAL;
 
-    uint32_t ped_groups = (ped_rings > 0u ? ped_rings : 320u) + 48u;
+    uint32_t ped_groups = (ped_rings > 0u ? ped_rings : 480u) + 68u;
     uint32_t pc0[2] = { 0u, 0u };
     uint32_t pc1[2] = { 1u, 0u };
     uint32_t pc2[2] = { 2u, 0u };
