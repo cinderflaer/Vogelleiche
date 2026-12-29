@@ -439,7 +439,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     (all_ok, report)
 }
 
-/// CLI entrypoint supporting `--gpu`, `--hdr`, `--p34`, `--compute`, `--window`, `--cpu`,
+/// CLI entrypoint supporting `--gpu`, `--r2`, `--hdr`, `--p34`, `--compute`, `--window`, `--cpu`,
 /// `--save <path>`, `--width <N>`, `--height <N>`, `--frames <N>`, and `--ansi`.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -449,6 +449,7 @@ pub fn main() -> u8 {
         let run_compute = false
         let run_hdr = false
         let run_p34 = false
+        let run_r2 = false
         let use_ansi = false
         let save_path = ""
         let width: u32 = 960
@@ -466,6 +467,8 @@ pub fn main() -> u8 {
                 run_hdr = true
             } else if a == "--p34" {
                 run_p34 = true
+            } else if a == "--r2" {
+                run_r2 = true
             } else if a == "--window" {
                 run_window = true
             } else if a == "--compute" {
@@ -571,6 +574,222 @@ pub fn main() -> u8 {
                 let (c_ok, c_count, c_err) = run_compute_verification(ctx)
                 compute_ok = c_ok
                 out.push("compute_scale: passed=${c_ok} elements=${c_count} workgroups=${c_count / 64} max_err=${c_err}\n")
+            }
+
+            if run_r2 {
+                let csm_size: u32 = 1024
+                ctx.load_p3_shaders() catch {
+                    e => {
+                        let _ = write_stdout("${out}r2_p3_error=${e.message()}\n")
+                        ctx.destroy()
+                        return 1
+                    }
+                }
+                ctx.load_r2_shaders(csm_size) catch {
+                    e => {
+                        let _ = write_stdout("${out}r2_shader_error=${e.message()}\n")
+                        ctx.destroy()
+                        return 1
+                    }
+                }
+                // 1. Live GPU Indirect Cull + vkCmdDrawIndexedIndirect driven by terrain_chunks_to_gpu.
+                let r2_ind_ok = match try ctx.load_indirect_cull_shader() {
+                    .Err(_) => false
+                    .Ok(_) => {
+                        let terr = vogelleiche_terrain.Terrain.new(2, 2, 5, 5, 2.0, vogelleiche_math.Vec3.new(-4.0, -0.5, -4.0))
+                        let t_scene = vogelleiche_terrain.terrain_chunks_to_gpu(
+                            terr,
+                            vogelleiche_math.Vec3.new(0.0, 2.0, 5.0),
+                            .None,
+                            vogelleiche_color.LinearRgba.new(0.35, 0.65, 0.30, 1.0),
+                        )
+                        let spheres = t_scene.cull_spheres()
+                        let cull_u = vogelleiche_render.GpuCullUniforms {
+                            planes: [
+                                [ 1.0, 0.0, 0.0, 20.0],
+                                [-1.0, 0.0, 0.0, 20.0],
+                                [ 0.0, 1.0, 0.0, 20.0],
+                                [ 0.0,-1.0, 0.0, 20.0],
+                                [ 0.0, 0.0, 1.0, 20.0],
+                                [ 0.0, 0.0,-1.0, 20.0],
+                            ]
+                            params: [spheres.len().to_u32(), 0, 0, 0]
+                        }
+                        let clear4: Vec<f32> = [0.02, 0.03, 0.05, 1.0]
+                        let scene_u = vogelleiche_render.GpuSceneUniforms.default().to_bytes()
+                        let v3d = t_scene.vertices_bytes()
+                        match try ctx.dispatch_indirect_draw(
+                            clear4.view_of(),
+                            scene_u.view_of(),
+                            cull_u,
+                            spheres.view_of(),
+                            v3d.view_of(),
+                            t_scene.indices.view_of(),
+                        ) {
+                            .Err(_) => false
+                            .Ok(pair) => {
+                                let (_, ind_res) = pair
+                                out.push("r2_indirect_draw: terrain_chunks=${spheres.len()} instance_count=${ind_res.instance_count} index_count=${ind_res.index_count}\n")
+                                ind_res.instance_count == spheres.len().to_u32()
+                            }
+                        }
+                    }
+                }
+                // 2. Live GPU Clustered Forward Light Grid dispatch.
+                let r2_cl_ok = match try ctx.load_cluster_lights_shader() {
+                    .Err(_) => false
+                    .Ok(_) => {
+                        let clusters: Vec<[f32; 4]> = [[0.0, 0.0, 0.0, 2.0], [50.0, 0.0, 0.0, 2.0]]
+                        let lights: Vec<[f32; 4]> = [[0.5, 0.0, 0.0, 3.0], [49.5, 0.0, 0.0, 3.0]]
+                        match try ctx.dispatch_cluster_lights(clusters.view_of(), lights.view_of()) {
+                            .Err(_) => false
+                            .Ok(masks) => {
+                                out.push("r2_cluster_lights: masks=[${masks[0]},${masks[1]}]\n")
+                                masks.len() == 2 && masks[0] == 1 && masks[1] == 2
+                            }
+                        }
+                    }
+                }
+                // 3. Live GPU Solari ReSTIR GI compute dispatch.
+                let r2_gi_ok = match try ctx.load_solari_restir_shader() {
+                    .Err(_) => false
+                    .Ok(_) => {
+                        let lights_p: Vec<[f32; 4]> = [[0.0, 4.0, 0.0, 20.0], [1.0, 0.9, 0.7, 8.0]]
+                        let gbuf_p: Vec<[f32; 4]> = [
+                            [0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0],
+                            [1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0],
+                        ]
+                        let prev_r: Vec<vogelleiche_render.GpuSolariReservoir> = [
+                            vogelleiche_render.GpuSolariReservoir.empty(),
+                            vogelleiche_render.GpuSolariReservoir.empty(),
+                        ]
+                        match try ctx.dispatch_solari_restir([0.0, 2.0, 5.0, 1.0], 42, lights_p.view_of(), gbuf_p.view_of(), prev_r.view_of()) {
+                            .Err(_) => false
+                            .Ok(out_r) => {
+                                out.push("r2_solari_restir: reservoirs=${out_r.len()} m0=${out_r[0].sample_meta[0]} w0=${out_r[0].sample_meta[2]}\n")
+                                out_r.len() == 2 && out_r[0].sample_meta[0] >= 1.0
+                            }
+                        }
+                    }
+                }
+                // 4. Live 5-map PBR + 3-cascade CSM + 4x MSAA resolve + SSAO + Motion Blur + Bloom + FXAA + SMAA + Rich UI.
+                let sampler = vogelleiche_render.GpuSamplerDesc.default_linear()
+                let t_alb = ctx.upload_texture(vogelleiche_render.procedural_brick_albedo(128), sampler) catch {
+                    e => { let _ = write_stdout("${out}r2_tex_err=${e.to_gpu_error().message()}\n"); ctx.destroy(); return 1 }
+                }
+                let t_nrm = ctx.upload_texture(vogelleiche_render.procedural_normal_map(128), sampler) catch {
+                    e => { let _ = write_stdout("${out}r2_tex_err=${e.to_gpu_error().message()}\n"); ctx.destroy(); return 1 }
+                }
+                let t_mr = ctx.upload_texture(vogelleiche_render.procedural_metallic_grid(128), sampler) catch {
+                    e => { let _ = write_stdout("${out}r2_tex_err=${e.to_gpu_error().message()}\n"); ctx.destroy(); return 1 }
+                }
+                let t_ao = ctx.upload_texture(vogelleiche_render.procedural_ao_map(128), sampler) catch {
+                    e => { let _ = write_stdout("${out}r2_tex_err=${e.to_gpu_error().message()}\n"); ctx.destroy(); return 1 }
+                }
+                let t_emi = ctx.upload_texture(vogelleiche_render.procedural_emissive_map(128), sampler) catch {
+                    e => { let _ = write_stdout("${out}r2_tex_err=${e.to_gpu_error().message()}\n"); ctx.destroy(); return 1 }
+                }
+                let t_glyph = ctx.upload_glyph_atlas(make_showcase_glyph_atlas()) catch {
+                    e => { let _ = write_stdout("${out}r2_glyph_err=${e.to_gpu_error().message()}\n"); ctx.destroy(); return 1 }
+                }
+
+                let r2_pkt = build_showcase_packet(width, height, 0.62, 0.34, 7.2, 0.45, true)
+                r2_pkt.vertices_2d.clear()
+                r2_pkt.indices_2d.clear()
+                r2_pkt.draws_2d.clear()
+
+                // Rich UI card: soft shadow + linear gradient + rounded accent badge + scissored glyph.
+                let i_sh = r2_pkt.indices_2d.len().to_u32()
+                r2_pkt.push_rect_2d_px(10.0, 12.0, 308.0, 82.0, vogelleiche_color.LinearRgba.new(0.0, 0.0, 0.0, 0.55))
+                let i_card = r2_pkt.indices_2d.len().to_u32()
+                r2_pkt.push_rect_2d_px(22.0, 22.0, 282.0, 58.0, vogelleiche_color.LinearRgba.new(1.0, 1.0, 1.0, 1.0))
+                let i_badge = r2_pkt.indices_2d.len().to_u32()
+                r2_pkt.push_rect_2d_px(36.0, 35.0, 32.0, 32.0, vogelleiche_color.LinearRgba.new(1.0, 1.0, 1.0, 1.0))
+                let i_glyph = r2_pkt.indices_2d.len().to_u32()
+                r2_pkt.push_rect_2d_px(82.0, 36.0, 96.0, 30.0, vogelleiche_color.LinearRgba.new(1.0, 0.96, 0.90, 1.0))
+
+                let ui_draws: Vec<vogelleiche_gpu_vulkan.VulkanRichUiDraw> = [
+                    vogelleiche_gpu_vulkan.VulkanRichUiDraw {
+                        quad: vogelleiche_render.GpuUiRichQuad.shadow(22.0, 22.0, 282.0, 58.0, [0.0, 0.0, 0.0, 0.55], 12.0, 12.0, 0.0)
+                        tex_id: 0
+                        index_offset: i_sh
+                        index_count: 6
+                        scissor: .None
+                    },
+                    vogelleiche_gpu_vulkan.VulkanRichUiDraw {
+                        quad: vogelleiche_render.GpuUiRichQuad.gradient(22.0, 22.0, 282.0, 58.0, [0.16, 0.13, 0.13, 0.94], [0.82, 0.36, 0.22, 0.90], 0.40, 10.0)
+                        tex_id: 0
+                        index_offset: i_card
+                        index_count: 6
+                        scissor: .None
+                    },
+                    vogelleiche_gpu_vulkan.VulkanRichUiDraw {
+                        quad: vogelleiche_render.GpuUiRichQuad.rounded(36.0, 35.0, 32.0, 32.0, [0.95, 0.72, 0.32, 1.0], 8.0, 2.0, [1.0, 0.95, 0.85, 1.0])
+                        tex_id: 0
+                        index_offset: i_badge
+                        index_count: 6
+                        scissor: .None
+                    },
+                    vogelleiche_gpu_vulkan.VulkanRichUiDraw {
+                        quad: vogelleiche_render.GpuUiRichQuad {
+                            rect: [82.0, 36.0, 96.0, 30.0]
+                            uv_rect: [0.0, 0.0, 1.0, 1.0]
+                            color_start: [1.0, 0.96, 0.90, 1.0]
+                            color_end: [1.0, 0.96, 0.90, 1.0]
+                            slice_margins: [0.0, 0.0, 0.0, 0.0]
+                            corner_shadow: [0.0, 0.0, 0.0, 0.0]
+                            border_color: [0.0, 0.0, 0.0, 0.0]
+                            flags: [0.0, 2.0, t_glyph.to_f32(), 0.0]
+                        }
+                        tex_id: t_glyph
+                        index_offset: i_glyph
+                        index_count: 6
+                        scissor: .Some([80, 34, 102, 34])
+                    },
+                ]
+
+                let sun_d = vogelleiche_math.Vec3.new(0.52, 0.84, 0.42).normalize_or_zero()
+                let lv = vogelleiche_math.Mat4.look_at_rh(sun_d.mul_scalar(10.0), vogelleiche_math.Vec3.new(0.0, 0.6, 0.0), vogelleiche_math.Vec3.y_axis())
+                let lp0 = vogelleiche_math.Mat4.orthographic_rh(-3.5, 3.5, -3.5, 3.5, 0.5, 22.0)
+                let lp1 = vogelleiche_math.Mat4.orthographic_rh(-7.0, 7.0, -7.0, 7.0, 0.5, 32.0)
+                let lp2 = vogelleiche_math.Mat4.orthographic_rh(-14.0, 14.0, -14.0, 14.0, 0.5, 48.0)
+                let csm = vogelleiche_render.GpuCsmUniforms.new(
+                    [lp0.mul_mat4(lv), lp1.mul_mat4(lv), lp2.mul_mat4(lv)],
+                    [6.0, 14.0, 32.0, 64.0],
+                    0.004,
+                    csm_size * 3,
+                    csm_size,
+                    0.85,
+                )
+                let ssao = vogelleiche_render.GpuSsaoUniforms.default(width, height)
+                let mblur = vogelleiche_render.GpuMotionBlurUniforms.new(vogelleiche_math.Mat4.identity(), 0.0, 4, width, height)
+                let post = vogelleiche_render.GpuPostProcessUniforms.default(width, height)
+                let plan = vogelleiche_render.GpuRenderGraphPlan.default_hdr_r2(4, true, true, true, true, true)
+                let (img_r2, st_r2) = ctx.execute_render_graph(
+                    plan,
+                    r2_pkt,
+                    csm,
+                    ssao,
+                    mblur,
+                    post,
+                    [t_alb, t_nrm, t_mr, t_ao, t_emi],
+                    ctx.supports_msaa4(),
+                    ui_draws.view_of(),
+                ) catch {
+                    e => {
+                        let _ = write_stdout("${out}r2_render_error=${e.message()}\n")
+                        ctx.destroy()
+                        return 1
+                    }
+                }
+                let save_ok = if save_path.is_empty() { true } else { save_image_to_path(img_r2, save_path) }
+                out.push("pipeline=R2_5MapPBR_CSM3_MSAA4_SSAO_MBlur_Bloom_FXAA_SMAA_RichUI msaa4=${ctx.supports_msaa4()} draws=${st_r2.draw_calls} tris=${st_r2.triangles} gpu_us=${st_r2.gpu_time_us}\n")
+                if !save_path.is_empty() {
+                    out.push("saved=${save_path} save_ok=${save_ok}\n")
+                }
+                ctx.destroy()
+                let write_ok = write_stdout(out)
+                return if write_ok && save_ok && compute_ok && p34_ok && r2_ind_ok && r2_cl_ok && r2_gi_ok { 0 } else { 1 }
             }
 
             if run_hdr {

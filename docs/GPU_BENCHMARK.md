@@ -15,3 +15,5 @@
 | mid-640x360 | 640x360 | 6348 | 2.0 | 1.9 | 1.1 | 0.6x | 0.6x |
 | high-1280x720 | 1280x720 | 25932 | 13.9 | 13.6 | 4.5 | 0.3x | 0.3x |
 | ultra-1280x720 | 1280x720 | 147212 | 14.1 | 13.0 | 8.6 | 0.6x | 0.7x |
+
+**Key observation:** Scaling 5.7× from `25,932` to `147,212` triangles at `1280x720` barely changed RX 9060 XT frame time (`13.6 ms` → `13.0 ms` kernel+readback) because virtually all of the ~13 ms is fixed per-frame PCIe `RGBA8` host readback (`3.68 MB`) plus `vkQueueWaitIdle`. CPU `FrameRenderer` (flat Lambert, no PBR/ACES/fog) nearly doubled (`4.5 ms` → `8.6 ms`).

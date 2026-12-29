@@ -2,6 +2,31 @@
 
 All notable changes to **Vogelleiche** are recorded here.
 
+## `feat/gpu-roadmap-complete`: Complete GPU Roadmap (R2 Pipeline, Validation & Pure-Blood Bridges)
+
+- **Core GPU contracts & expanded SPIR-V 1.3 (`vogelleiche_render`, `vogelleiche_shader`, `caps: []`, 0 `std.Unsafe`)**:
+  - Added `gpu_r2.blood` (`GpuCsmUniforms` 224B, `GpuSsaoUniforms` 48B, `GpuMotionBlurUniforms` 80B, `GpuMorphWeights` 32B, `GpuSolariReservoir` 48B, `GpuUiRichQuad` 128B), `RenderGraph.compile_gpu_plan()`, and procedural normal/AO/emissive maps.
+  - Added `spirv_r2.blood` (10 new SPIR-V 1.3 modules: `pbr_3d_full_{vert,frag}`, `ssao_frag`, `motion_blur_frag`, `smaa_edge_frag`, `ui_rich_{vert,frag}`, `pbr_3d_skinned_morph_vert`, `compute_indirect_cull`, `compute_solari_restir`) — **`35/35` modules validated via `spirv-val --target-env vulkan1.2`**.
+  - Expanded `wgsl_to_spirv.blood` (`for`, `switch`, `var<private>`, `mat3x3`, `textureSample`, `#import` via `ShaderPreprocessor`) + 168-`.wesl` corpus scan test.
+- **Native Vulkan 1.2+ R2 backend (`crates/vogelleiche_gpu_vulkan`, `9,363` C11 LOC: `5,477` + `1,379` + `2,507`)**:
+  - Added 5-map PBR + 3-cascade CSM horizontal shadow atlas, 4× MSAA resolve→HDR16F, SSAO, Motion Blur, SMAA, generic `execute_render_graph`, atomic `reload_shader_spv` (15 slots), Rich UI + dynamic UBO + scissor + glyph atlas, `vkCmdDrawIndexedIndirect` + indirect cull, morph+4-bone skinning, live clustered light grid, and live Solari ReSTIR GI compute.
+  - Verified **`19/19` passing on AMD Radeon RX 9060 XT (RADV GFX1200)** and **`19/19` passing with `0` errors under `VK_LAYER_KHRONOS_validation` `1.4.341.0`** (`VL_VK_REQUIRE_VALIDATION=1` on headless `llvmpipe`; caught & fixed 3 real VUIDs).
+- **WebGPU / WebGL2 R2 backend (`crates/vogelleiche_web`, `examples/web_demos`, `web/`)**:
+  - Upgraded `vogelleiche_gpu.js` (WebGPU WGSL + WebGL2 GLSL ES 3.00) with 5-map PBR, 3-cascade CSM, 4× MSAA resolve, SSAO, motion blur, SMAA/FXAA/Off toggles, rich SDF UI cards, SDF font badge, and batched terrain/tilemap instancing.
+  - Rebuilt `web/dist/vogelleiche_demos.wasm` (`164,521` bytes / `160.7 KB`, 0 imports); verified via `WebKitWebDriver` (`glErr: 0`).
+- **6 Pure-Blood Engine Subsystem GPU Bridges (`caps: []`, 0 `std.Unsafe`)**:
+  - `vogelleiche_gltf`: `glb_to_gpu_scene` / `gltf_json_to_gpu_scene` (meshes, embedded PNG/BMP/PPM textures, joints, bone palettes, morph targets).
+  - `vogelleiche_tilemap`: `tilemap_to_gpu_sprites` (z-ordered, culled, D4-transformed textured `GpuVertex2d` + `GpuSpriteDraw` batches).
+  - `vogelleiche_terrain`: `terrain_chunks_to_gpu` (stitched LOD meshes, `GpuCullSphere`s, `GpuDrawIndexedIndirectCmd`s).
+  - `vogelleiche_ui_render`: `ui_batcher_to_gpu_quads` (rounded-rect, border, 9-slice, box-shadow, linear gradient, glyph -> `GpuUiRichQuad`).
+  - `vogelleiche_text`: `pack_ttf_glyph_atlas` / `pack_ttf_string_atlas` / `pack_ttf_ascii_atlas` (runtime `.ttf` shelf packer -> `GpuGlyphAtlasBridge`).
+  - `vogelleiche_animation`: `pose_to_gpu_bone_palette` / `absm_to_gpu_bone_palette` / `blendspace_to_gpu_bone_palette`.
+- **Benchmark, Showcase & CI**:
+  - Added `examples/gpu_bench` + `scripts/bench-gpu-vs-cpu.sh` + `docs/GPU_BENCHMARK.md` (measured on RX 9060 XT vs Ryzen 5 7600 CPU).
+  - Upgraded `examples/gpu_showcase` with `--r2` exercising all R2 features live on RX 9060 XT.
+  - Verified GitHub Actions `GPU CI` green on `main`.
+- **Verified workspace gate**: `73` library packages (`72/73` `caps: []`), `9` examples, `671` `.blood` files (`178,216` LOC), `168` `.wesl` shaders (`28,346` lines), `9,363` C11 lines, `0` `std.Unsafe` hits, **`643/643` tests passing** (`blood test --all-reaching`), `blood check` ok, `blood lint` exit 0 (0 warnings).
+
 ## `feat/gpu-support`: Real Hardware GPU Support (Vulkan 1.2+ & WebGPU/WebGL2)
 
 - **Pure-Blood GPU contracts, SPIR-V 1.3 emitter & WGSL→SPIR-V compiler (`caps: []`, 0 `std.Unsafe`)**:
