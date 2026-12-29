@@ -952,8 +952,8 @@ fn fs_2d(inp: VsOut2d) -> @location(0) vec4<f32> {
   const MOTE_MAX_TIES = 131072;
   const MOTE_MAX_W = 1280;
   const MOTE_MAX_H = 720;
-  const MOTE_CALDERA_SPLATS = 262144;
-  const MOTE_GL_CALDERA_SPLATS = 185000;
+  const MOTE_CALDERA_SPLATS = 1310720;
+  const MOTE_GL_CALDERA_SPLATS = 919920;
   const MOTE_CALDERA_MAGIC = 0xCA1D0000;
 
   const WGSL_MOTE_COMMON = /* wgsl */ `
@@ -1260,18 +1260,53 @@ fn mote_agx_real(color: vec3<f32>) -> vec3<f32> {
 @group(0) @binding(1) var<storage, read_write> pages: array<MotePage>;
 @group(0) @binding(2) var<storage, read_write> splats: array<MoteSplat>;
 
+fn caldera_arch_pos(u_n: f32, ang: f32) -> vec3<f32> {
+  let spine = mote_arch_spine(u_n);
+  let base_r = mote_arch_radius(u_n);
+  let ca = cos(ang);
+  let sa = sin(ang);
+  let flute = sin(u_n * 38.0 + ang * 5.0) * 0.24;
+  let n_fbm = mote_fbm2(vec2<f32>(u_n * 8.5 + ca * 1.4, ang * 2.2 + spine.y * 0.28));
+  let strata = sin(spine.y * 1.65 + n_fbm * 3.4);
+  let rad = base_r + flute + (n_fbm - 0.5) * 1.05 + strata * 0.18;
+  return spine + vec3<f32>(ca * 0.30 * rad, sa * 0.96 * rad, ca * 1.18 * rad);
+}
+
+fn caldera_cliff_pos(ang: f32, t: f32) -> vec3<f32> {
+  let cx = cos(ang);
+  let cz = sin(ang);
+  let n_wall = mote_fbm2(vec2<f32>(cx * 3.1 + 2.4, cz * 3.1 - 1.2));
+  let spire = pow(max(1e-5, abs(sin(ang * 5.0 + n_wall * 2.2))), 3.0) * 18.0;
+  let peak_h = 26.0 + n_wall * 24.0 + spire;
+  let wy = -1.2 + t * peak_h;
+  let jut = pow(max(1e-5, t), 2.4) * 5.2;
+  let crag = (mote_fbm2(vec2<f32>(ang * 14.0, wy * 0.18)) - 0.5) * 2.1 + sin(wy * 1.05) * 0.55;
+  let rad = 36.0 + n_wall * 24.0 - jut + crag;
+  return vec3<f32>(cx * rad, wy, cz * rad - 8.0);
+}
+
+fn caldera_peak_height(wx: f32, wz: f32, rad: f32) -> f32 {
+  let p2 = vec2<f32>(wx * 0.018, (wz + 10.0) * 0.018);
+  let rid0 = 1.0 - abs(mote_fbm2(p2) * 2.0 - 1.0);
+  let rid1 = 1.0 - abs(mote_fbm2(p2 * 2.45 + vec2<f32>(5.1, -3.7)) * 2.0 - 1.0);
+  let rid2 = 1.0 - abs(mote_fbm2(p2 * 5.8 - vec2<f32>(2.3, 4.9)) * 2.0 - 1.0);
+  let crest = pow(max(1e-5, rid0 * 0.58 + rid1 * 0.30 + rid2 * 0.12), 1.6);
+  let env = smoothstep(82.0, 140.0, rad) * (1.0 - smoothstep(225.0, 268.0, rad));
+  return max(-1.0, 3.0 + crest * 124.0 * (0.45 + env * 0.78) - 5.5);
+}
+
 @compute @workgroup_size(64)
 fn cs_mote_gen_world(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let id = gid.x;
-  if (id >= 262144u) {
+  let id = gid.y * 16384u + gid.x;
+  if (id >= 1310720u) {
     return;
   }
   if (id < 5u) {
-    var sp_val: f32 = 0.34;
-    if (id == 1u) { sp_val = 0.92; }
-    else if (id == 2u) { sp_val = 2.65; }
-    else if (id == 3u) { sp_val = 0.24; }
-    else if (id == 4u) { sp_val = 0.56; }
+    var sp_val: f32 = 0.105;
+    if (id == 1u) { sp_val = 0.25; }
+    else if (id == 2u) { sp_val = 0.48; }
+    else if (id == 3u) { sp_val = 0.058; }
+    else if (id == 4u) { sp_val = 0.18; }
     pages[id] = MotePage(
       vec4<i32>(0, 0, 0, bitcast<i32>(600.0)),
       vec4<f32>(0.0, 0.0, 0.0, 600.0),
@@ -1282,134 +1317,130 @@ fn cs_mote_gen_world(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let h0 = mote_hash(id * 3u + 11u);
   let h1 = mote_hash(id * 7u + 37u);
-  let h2 = mote_hash(id * 13u + 97u);
-  let r0 = f32(h0 & 0xFFFFu) * (1.0 / 65535.0);
-  let r1 = f32(h1 & 0xFFFFu) * (1.0 / 65535.0);
-  let r2 = f32(h2 & 0xFFFFu) * (1.0 / 65535.0);
+  let j0 = (f32(h0 & 0xFFFFu) * (1.0 / 65535.0) - 0.5) * 0.32;
+  let j1 = (f32(h1 & 0xFFFFu) * (1.0 / 65535.0) - 0.5) * 0.32;
 
   var wp = vec3<f32>(0.0);
   var wn = vec3<f32>(0.0, 1.0, 0.0);
   var col = vec3<f32>(0.35, 0.30, 0.26);
   var rough: f32 = 0.84;
-  var bend: f32 = 0.25;
+  var bend: f32 = 0.0;
   var ao: f32 = 0.85;
   var pg_idx: u32 = 0u;
 
-  if (id < 73728u) {
-    // Zone 0: Cathedral Natural Stone Arch (true 3D catenary overhang!)
+  if (id < 131072u) {
+    // Zone 0: Cathedral Natural Stone Arch — airtight 512x256 micro-splat surface grid
     pg_idx = 0u;
-    let u_n = r0 * 2.0 - 1.0;
-    let ang = r1 * 6.2831853;
-    let spine = mote_arch_spine(u_n);
-    let base_r = mote_arch_radius(u_n);
-    let ca = cos(ang);
-    let sa = sin(ang);
-    let flute = sin(u_n * 38.0 + ang * 5.0) * 0.28;
-    let n_fbm = mote_fbm2(vec2<f32>(u_n * 8.5 + ca * 1.4, ang * 2.2 + spine.y * 0.28));
-    let strata = sin(spine.y * 1.45 + n_fbm * 3.8);
-    let rad = base_r + flute + (n_fbm - 0.5) * 1.35 + strata * 0.22;
-    wp = spine + vec3<f32>(ca * 0.30 * rad, sa * 0.96 * rad, ca * 1.18 * rad);
-    wn = normalize(vec3<f32>(ca * 0.38, sa * 0.94, ca * 1.05) + vec3<f32>((n_fbm - 0.5) * 0.4, strata * 0.35, (r2 - 0.5) * 0.2));
-    let st_t = strata * 0.5 + 0.5;
-    col = mix(vec3<f32>(0.18, 0.14, 0.15), vec3<f32>(0.54, 0.32, 0.22), st_t);
-    col = mix(col, vec3<f32>(0.36, 0.33, 0.34), smoothstep(0.45, 0.85, n_fbm) * 0.45);
-    let moss = smoothstep(0.48, 0.82, wn.y) * smoothstep(2.0, 7.0, wp.y) * (1.0 - smoothstep(21.5, 25.0, wp.y));
-    col = mix(col, vec3<f32>(0.14, 0.32, 0.10), moss * 0.82);
+    let iu = id & 511u;
+    let ia = id >> 9u;
+    let u_n = ((f32(iu) + 0.5 + j0) * (1.0 / 512.0)) * 2.0 - 1.0;
+    let ang = ((f32(ia) + 0.5 + j1) * (1.0 / 256.0)) * 6.2831853;
+    wp = caldera_arch_pos(u_n, ang);
+    let pu = caldera_arch_pos(u_n + 0.004, ang) - wp;
+    let pa = caldera_arch_pos(u_n, ang + 0.025) - wp;
+    var n_calc = normalize(cross(pa, pu));
+    let out_hint = wp - mote_arch_spine(u_n);
+    if (dot(n_calc, out_hint) < 0.0) { n_calc = -n_calc; }
+    wn = n_calc;
+    let n_fbm = mote_fbm2(vec2<f32>(wp.x * 0.24, wp.z * 0.24 + wp.y * 0.18));
+    let st_t = sin(wp.y * 1.65 + n_fbm * 3.4) * 0.5 + 0.5;
+    col = mix(vec3<f32>(0.15, 0.12, 0.13), vec3<f32>(0.52, 0.30, 0.20), st_t);
+    col = mix(col, vec3<f32>(0.34, 0.31, 0.32), smoothstep(0.45, 0.85, n_fbm) * 0.42);
+    let moss = smoothstep(0.46, 0.80, wn.y) * smoothstep(2.0, 6.5, wp.y) * (1.0 - smoothstep(21.5, 25.0, wp.y));
+    col = mix(col, vec3<f32>(0.11, 0.29, 0.09), moss * 0.86);
     let wet = 1.0 - smoothstep(0.0, 2.0, wp.y);
-    col = mix(col, vec3<f32>(0.08, 0.08, 0.10), wet * 0.72);
-    rough = mix(0.88 - st_t * 0.12, 0.09, wet);
-    ao = clamp(0.32 + wn.y * 0.36 + (wp.y * 0.015) + st_t * 0.18, 0.18, 1.0);
-    bend = 0.42;
-  } else if (id < 139264u) {
-    // Zone 1: Amphitheater Overhanging Rim Cliffs & Monolith Spires
+    col = mix(col, vec3<f32>(0.06, 0.07, 0.09), wet * 0.76);
+    rough = mix(0.88 - st_t * 0.12, 0.08, wet);
+    ao = clamp(0.26 + wn.y * 0.38 + (wp.y * 0.015) + st_t * 0.18, 0.16, 1.0);
+  } else if (id < 458752u) {
+    // Zone 1: Amphitheater Overhanging Rim Cliffs — airtight 1024x320 grid (ZERO random cloud!)
     pg_idx = 1u;
-    let ang = -2.75 + r0 * 5.50 - 1.5707963;
-    let cx = cos(ang);
-    let cz = sin(ang);
-    let n_wall = mote_fbm2(vec2<f32>(cx * 3.1 + 2.4, cz * 3.1 - 1.2));
-    let spire = pow(max(1e-5, abs(sin(ang * 5.0 + n_wall * 2.2))), 3.0) * 18.0;
-    let peak_h = 26.0 + n_wall * 24.0 + spire;
-    let t = r1;
-    let wy = -1.2 + t * peak_h;
-    // Outward overhang lip near upper 30% of cliff face.
-    let jut = pow(max(1e-5, t), 2.4) * 5.5;
-    let rad = 36.0 + n_wall * 24.0 - jut + (r2 - 0.5) * 4.2 + sin(wy * 0.85) * 0.8;
-    wp = vec3<f32>(cx * rad, wy, cz * rad - 8.0);
-    let n_dt = mote_fbm2(wp.xz * 0.16 + vec2<f32>(wy * 0.12, 0.0));
-    wn = normalize(vec3<f32>(-cx, 0.25 + (t - 0.65) * 0.8, -cz) + vec3<f32>((n_dt - 0.5) * 0.6, sin(wy * 1.1) * 0.28, (r2 - 0.5) * 0.4));
-    let strata = sin(wy * 0.95 + n_dt * 3.0) * 0.5 + 0.5;
-    col = mix(vec3<f32>(0.15, 0.13, 0.16), vec3<f32>(0.42, 0.27, 0.22), strata);
-    let snow = smoothstep(28.0, 38.0, wy) * smoothstep(0.25, 0.72, wn.y + t * 0.35);
+    let lid = id - 131072u;
+    let ia = lid & 1023u;
+    let it = lid >> 10u;
+    let ang = -2.75 + ((f32(ia) + 0.5 + j0) * (1.0 / 1024.0)) * 5.50 - 1.5707963;
+    let t = (f32(it) + 0.5 + j1) * (1.0 / 320.0);
+    wp = caldera_cliff_pos(ang, t);
+    let pa = caldera_cliff_pos(ang + 0.006, t) - wp;
+    let pt = caldera_cliff_pos(ang, min(0.999, t + 0.004)) - wp;
+    var n_calc = normalize(cross(pt, pa));
+    let in_hint = vec3<f32>(-wp.x, 0.0, -(wp.z + 8.0));
+    if (dot(n_calc, in_hint) < 0.0) { n_calc = -n_calc; }
+    wn = n_calc;
+    let n_dt = mote_fbm2(wp.xz * 0.16 + vec2<f32>(wp.y * 0.12, 0.0));
+    let strata = sin(wp.y * 1.05 + n_dt * 3.0) * 0.5 + 0.5;
+    col = mix(vec3<f32>(0.13, 0.11, 0.15), vec3<f32>(0.42, 0.25, 0.20), strata);
+    let snow = smoothstep(27.0, 37.0, wp.y) * smoothstep(0.22, 0.68, wn.y + t * 0.35);
     col = mix(col, vec3<f32>(0.88, 0.90, 0.96), snow);
-    let wet = 1.0 - smoothstep(0.0, 1.9, wy);
-    col = mix(col, vec3<f32>(0.07, 0.08, 0.10), wet * 0.7);
-    rough = mix(mix(0.88, 0.38, snow), 0.10, wet);
-    ao = clamp(0.28 + t * 0.56 + strata * 0.16, 0.20, 1.0);
-    bend = 0.22;
-  } else if (id < 212992u) {
-    // Zone 2: Distant Snow-Capped Alpine Mountain Ring (r = 85..275m)
+    let wet = 1.0 - smoothstep(0.0, 1.9, wp.y);
+    col = mix(col, vec3<f32>(0.06, 0.07, 0.09), wet * 0.72);
+    rough = mix(mix(0.88, 0.36, snow), 0.10, wet);
+    ao = clamp(0.24 + t * 0.56 + strata * 0.18, 0.18, 1.0);
+  } else if (id < 1103872u) {
+    // Zone 2: Distant Snow-Capped Alpine Mountain Ring — airtight 1440x448 micro-splat grid!
     pg_idx = 2u;
-    let ang = r0 * 6.2831853;
-    let cx = cos(ang);
-    let cz = sin(ang);
-    let rad = 86.0 + r1 * 188.0;
-    let p2 = vec2<f32>(cx * rad * 0.018, cz * rad * 0.018);
-    let rid0 = 1.0 - abs(mote_fbm2(p2) * 2.0 - 1.0);
-    let rid1 = 1.0 - abs(mote_fbm2(p2 * 2.4 + vec2<f32>(5.1, -3.7)) * 2.0 - 1.0);
-    let crest = pow(max(1e-5, (rid0 * 0.65 + rid1 * 0.35)), 1.65);
-    let env = smoothstep(86.0, 145.0, rad) * (1.0 - smoothstep(230.0, 275.0, rad));
-    let wy = 4.0 + crest * 124.0 * (0.45 + env * 0.78) - 6.0;
-    wp = vec3<f32>(cx * rad, max(-1.0, wy), cz * rad - 10.0);
-    let e_x = 1.0 - abs(mote_fbm2(p2 + vec2<f32>(0.08, 0.0)) * 2.0 - 1.0);
-    let e_z = 1.0 - abs(mote_fbm2(p2 + vec2<f32>(0.0, 0.08)) * 2.0 - 1.0);
-    wn = normalize(vec3<f32>((rid0 - e_x) * 3.2 - cx * 0.25, 0.62, (rid0 - e_z) * 3.2 - cz * 0.25));
-    let snow = smoothstep(26.0, 46.0, wp.y) * smoothstep(0.28, 0.65, wn.y);
-    col = mix(vec3<f32>(0.18, 0.16, 0.22), vec3<f32>(0.90, 0.91, 0.96), snow);
-    rough = mix(0.86, 0.34, snow);
-    ao = clamp(0.45 + wp.y * 0.005, 0.35, 1.0);
-    bend = 0.12;
-  } else if (id < 245760u) {
-    // Zone 3: Foreground Glacial Boulders & Shoreline Scree (18 hero clusters!)
+    let lid = id - 458752u;
+    let ia = lid % 1440u;
+    let ir = lid / 1440u;
+    let ang = ((f32(ia) + 0.5 + j0) * (1.0 / 1440.0)) * 6.2831853;
+    let rad = 82.0 + ((f32(ir) + 0.5 + j1) * (1.0 / 448.0)) * 184.0;
+    let wx = cos(ang) * rad;
+    let wz = sin(ang) * rad - 10.0;
+    let wy = caldera_peak_height(wx, wz, rad);
+    wp = vec3<f32>(wx, wy, wz);
+    let eps = 0.85;
+    let hx = caldera_peak_height(wx + eps, wz, length(vec2<f32>(wx + eps, wz + 10.0)));
+    let hz = caldera_peak_height(wx, wz + eps, length(vec2<f32>(wx, wz + eps + 10.0)));
+    wn = normalize(vec3<f32>(wy - hx, eps, wy - hz));
+    let snow = smoothstep(24.0, 44.0, wp.y) * smoothstep(0.28, 0.62, wn.y);
+    col = mix(vec3<f32>(0.15, 0.14, 0.21), vec3<f32>(0.90, 0.92, 0.97), snow);
+    rough = mix(0.86, 0.32, snow);
+    ao = clamp(0.38 + wp.y * 0.0055, 0.28, 1.0);
+  } else if (id < 1185792u) {
+    // Zone 3: 20 Foreground Glacial Boulders — uniform 4096-pt Fibonacci sphere lattice per boulder!
     pg_idx = 3u;
-    let bi = id % 18u;
+    let lid = id - 1103872u;
+    let bi = lid >> 12u;
+    let si = lid & 4095u;
     let bf = f32(bi);
-    let bang = bf * 0.36 - 1.45;
+    let bang = bf * 0.34 - 1.50;
     let bring = 10.0 + f32(bi % 5u) * 4.4;
     let bx = sin(bang) * bring * 1.15 - 3.0;
     let bz = cos(bang) * bring * 0.72 + 12.0;
-    let brad = 1.15 + f32((bi * 7u) % 5u) * 0.58;
-    let t = r0 * 2.0 - 1.0;
-    let phi = r1 * 6.2831853;
+    let brad = 1.15 + f32((bi * 7u) % 5u) * 0.56;
+    let t = 1.0 - 2.0 * ((f32(si) + 0.5) * (1.0 / 4096.0));
+    let phi = f32(si) * 2.39996323;
     let ring = sqrt(max(0.0, 1.0 - t * t));
     let d_n = vec3<f32>(cos(phi) * ring, t, sin(phi) * ring);
-    let lump = 0.84 + mote_fbm2(vec2<f32>(d_n.x * 2.3 + bf, d_n.z * 2.3 - d_n.y * 1.6)) * 0.34;
+    let lump = 0.84 + mote_fbm2(vec2<f32>(d_n.x * 2.3 + bf, d_n.z * 2.3 - d_n.y * 1.6)) * 0.32;
     wp = vec3<f32>(bx, brad * 0.32, bz) + vec3<f32>(d_n.x * brad * lump, d_n.y * brad * 0.72 * lump, d_n.z * brad * lump);
-    wn = normalize(d_n + vec3<f32>(0.0, 0.12, 0.0));
+    wn = normalize(vec3<f32>(d_n.x, d_n.y * 1.25 + 0.08, d_n.z));
     let wet = 1.0 - smoothstep(0.0, 1.15, wp.y);
     let moss = smoothstep(0.38, 0.75, wn.y) * smoothstep(0.85, 1.8, wp.y);
-    col = mix(vec3<f32>(0.24, 0.22, 0.21), vec3<f32>(0.14, 0.34, 0.11), moss * 0.85);
-    col = mix(col, vec3<f32>(0.07, 0.08, 0.10), wet * 0.78);
+    col = mix(vec3<f32>(0.21, 0.20, 0.20), vec3<f32>(0.11, 0.31, 0.09), moss * 0.88);
+    col = mix(col, vec3<f32>(0.05, 0.06, 0.08), wet * 0.80);
     rough = mix(0.84, 0.08, wet);
-    ao = clamp(0.36 + wn.y * 0.45 + (wp.y * 0.08), 0.22, 1.0);
-    bend = 0.68;
+    ao = clamp(0.32 + wn.y * 0.48 + (wp.y * 0.08), 0.20, 1.0);
   } else {
-    // Zone 4: Shoreline Bank & Submerged Glacial Lake Pebbles
+    // Zone 4: Shoreline Bank & Meadow — airtight 512x244 polar micro-splat grid
     pg_idx = 4u;
-    let ang = r0 * 6.2831853;
-    let rad = 6.0 + r1 * 34.0;
+    let lid = id - 1185792u;
+    let ia = lid & 511u;
+    let ir = lid >> 9u;
+    let ang = ((f32(ia) + 0.5 + j0) * (1.0 / 512.0)) * 6.2831853;
+    let rad = 5.0 + ((f32(ir) + 0.5 + j1) * (1.0 / 244.0)) * 36.0;
     let wx = cos(ang) * rad;
     let wz = sin(ang) * rad + 2.0;
     let nb = mote_fbm2(vec2<f32>(wx * 0.14, wz * 0.14));
     let shore = smoothstep(19.0, 38.0, rad);
-    let wy = -0.85 + shore * (2.6 + nb * 3.8) + (nb - 0.5) * 0.9;
+    let wy = -0.85 + shore * (2.6 + nb * 3.8) + (nb - 0.5) * 0.85;
     wp = vec3<f32>(wx, wy, wz);
     wn = normalize(vec3<f32>(-cos(ang) * 0.35 * shore, 0.94, -sin(ang) * 0.35 * shore));
     let wet = 1.0 - smoothstep(0.0, 1.4, wy);
-    col = mix(vec3<f32>(0.16, 0.30, 0.12), vec3<f32>(0.26, 0.24, 0.20), smoothstep(0.45, 0.85, nb));
-    col = mix(col, vec3<f32>(0.08, 0.11, 0.12), wet * 0.72);
+    col = mix(vec3<f32>(0.12, 0.27, 0.10), vec3<f32>(0.24, 0.22, 0.19), smoothstep(0.45, 0.85, nb));
+    col = mix(col, vec3<f32>(0.06, 0.09, 0.11), wet * 0.74);
     rough = mix(0.82, 0.12, wet);
-    ao = clamp(0.48 + wy * 0.12, 0.25, 1.0);
-    bend = 0.18;
+    ao = clamp(0.42 + wy * 0.12, 0.22, 1.0);
   }
 
   splats[id] = MoteSplat(
@@ -1533,7 +1564,7 @@ fn cs_mote_hull(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn cs_mote_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let id = gid.x;
+  let id = gid.y * 16384u + gid.x;
   if (id >= u.counts.y) {
     return;
   }
@@ -1542,7 +1573,7 @@ fn cs_mote_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
   let p_rel = mote_splat_world_rel(u, pg, sp);
   let n_w = mote_unpack_normal(sp.normal_rough);
   // Subtle backface culling on oriented splats (keep grazing edges for silhouettes).
-  if (dot(n_w, p_rel) > 0.25 * length(p_rel)) {
+  if (dot(n_w, p_rel) > 0.22 * length(p_rel)) {
     return;
   }
   let zc = dot(p_rel, u.ahead_near.xyz);
@@ -1558,9 +1589,8 @@ fn cs_mote_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
   let sy = hf * 0.5 - dot(p_rel, u.up_height.xyz) * focal * inv_z + u.shift_blend_haze.y;
 
   let spacing = bitcast<f32>(pg.spacing_slide_cnt.x);
-  let radius_w = spacing * u.sun_radius.w;
-  let bend = mote_unpack_bend(sp.colour_bend);
-  let rad_px = clamp(radius_w * focal * inv_z, 0.85, 22.0);
+  let radius_w = spacing * u.sun_radius.w * 1.18;
+  let rad_px = clamp(radius_w * focal * inv_z, 0.72, 9.0);
 
   let x0 = i32(clamp(floor(sx - rad_px), 0.0, wf - 1.0));
   let x1 = i32(clamp(ceil(sx + rad_px), 0.0, wf - 1.0));
@@ -1572,20 +1602,35 @@ fn cs_mote_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let wi = i32(wf);
   let id_put = id | MOTE_PUT;
-  let inv_rad2 = 1.0 / max(rad_px * rad_px, 0.25);
+  let inv_focal = 1.0 / focal;
+  let rad_w2 = radius_w * radius_w;
+  let plane_d = dot(n_w, p_rel);
+  let is_tiny = rad_px < 0.85;
 
   for (var py: i32 = y0; py <= y1; py = py + 1) {
-    let dy = f32(py) + 0.5 - sy;
+    let sy_n = (hf * 0.5 + u.shift_blend_haze.y - (f32(py) + 0.5)) * inv_focal;
     let row = py * wi;
     for (var px: i32 = x0; px <= x1; px = px + 1) {
-      let dx = f32(px) + 0.5 - sx;
-      let r2 = (dx * dx + dy * dy) * inv_rad2;
-      if (r2 > 1.0) {
-        continue;
+      var z_hit = zc;
+      if (!is_tiny) {
+        let sx_n = (f32(px) + 0.5 - wf * 0.5 - u.shift_blend_haze.x) * inv_focal;
+        let ray = u.ahead_near.xyz + u.right_width.xyz * sx_n + u.up_height.xyz * sy_n;
+        let slope = dot(n_w, ray);
+        if (slope < -0.05) {
+          let t_plane = clamp(plane_d * (1.0 / slope), zc - radius_w, zc + radius_w);
+          let off = ray * t_plane - p_rel;
+          if (dot(off, off) > rad_w2) {
+            continue;
+          }
+          z_hit = max(near_z, t_plane);
+        } else {
+          let dx = f32(px) + 0.5 - sx;
+          let dy = f32(py) + 0.5 - sy;
+          if (dx * dx + dy * dy > rad_px * rad_px) {
+            continue;
+          }
+        }
       }
-      // Curved sphere-cap depth offset using packed own_bend (0 = flat disc, >0 = rounded dome).
-      let dome = sqrt(max(0.0, 1.0 - r2)) * bend * radius_w * 0.35;
-      let z_hit = max(near_z, zc - dome);
       let key = bitcast<u32>(1.0 / z_hit);
       let pidx = u32(row + px);
 
@@ -1799,15 +1844,23 @@ fn cs_mote_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
   let sp = splats[id];
   let pg = pages[sp.page_idx];
   let is_caldera = pg.spacing_slide_cnt.w == 0xCA1D0000u;
-  let p_rel = mote_splat_world_rel(u, pg, sp);
-  let wpos = mote_world_pos(u, p_rel);
   let z_dist = max(u.ahead_near.w, 1.0 / max(bitcast<f32>(near_bits), 1e-6));
+  let eye_w = vec3<f32>(u.eye_at_focal.xyz) * u.eye_rest_unit.w + u.eye_rest_unit.xyz;
+  let ray_len = 1.0 / max(dot(ray_dir, u.ahead_near.xyz), 0.1);
+  let wpos = eye_w + ray_dir * (z_dist * ray_len);
 
   var n = mote_unpack_normal(sp.normal_rough);
   let slide = bitcast<f32>(pg.spacing_slide_cnt.y);
   let lean = mote_unpack_elder_lean(sp.elder_look);
   if (!is_caldera && (u.counts.x & MOTE_FLAG_NO_SLIDING) == 0u) {
     n = normalize(n + vec3<f32>(lean.x, 0.0, lean.y) * (slide * 0.45));
+  }
+  if (is_caldera) {
+    // Continuous world-space rock/strata micro-normal at exact ray hit -> seamless across splat edges!
+    let st_g = cos(wpos.y * 2.8 + mote_fbm2(wpos.xz * 0.25) * 4.0) * 0.12;
+    let cr_x = (mote_vnoise(wpos.xz * 1.45 + vec2<f32>(wpos.y * 0.6, 0.0)) - 0.5) * 0.18;
+    let cr_z = (mote_vnoise(wpos.xz * 1.45 + vec2<f32>(3.7, wpos.y * 0.6)) - 0.5) * 0.18;
+    n = normalize(n + vec3<f32>(cr_x, st_g, cr_z));
   }
   var albedo = mote_unpack_colour(sp.colour_bend);
   if (!is_caldera) {
@@ -3481,7 +3534,7 @@ void main() {
       label: isSoftware ? "WebGPU (Software)" : "WebGPU (Hardware)",
       adapterName,
       isSoftware,
-      features: `5-Map PBR • CSM3 • ${scenePipes4x ? "MSAA4 • " : ""}SSAO • MBlur • SMAA • Mote`,
+      features: `5-Map PBR • CSM3 • ${scenePipes4x ? "MSAA4 • " : ""}SSAO • MBlur • SMAA • Mote 1.3M`,
       getMoteSize(w, h) {
         return { width: Math.max(64, Math.min(MOTE_MAX_W, w)), height: Math.max(64, Math.min(MOTE_MAX_H, h)) };
       },
@@ -3523,7 +3576,7 @@ void main() {
         const cp = enc.beginComputePass();
         if (needGen) {
           cp.setPipeline(pipeMoteGen); cp.setBindGroup(0, bgMoteGen);
-          cp.dispatchWorkgroups(Math.ceil(MOTE_CALDERA_SPLATS / 64), 1, 1);
+          cp.dispatchWorkgroups(256, Math.ceil(MOTE_CALDERA_SPLATS / 16384), 1);
         }
         cp.setPipeline(pipeMoteClear); cp.setBindGroup(0, bgMoteClear);
         cp.dispatchWorkgroups(Math.ceil(pxCount / 64), 1, 1);
@@ -3533,7 +3586,7 @@ void main() {
         }
         if (activeSplats > 0) {
           cp.setPipeline(pipeMoteSplat); cp.setBindGroup(0, bgMoteSplat);
-          cp.dispatchWorkgroups(Math.ceil(activeSplats / 64), 1, 1);
+          cp.dispatchWorkgroups(256, Math.ceil(activeSplats / 16384), 1);
         }
         cp.setPipeline(pipeMoteTies); cp.setBindGroup(0, bgMoteTies);
         cp.dispatchWorkgroups(Math.ceil(MOTE_MAX_TIES / 64), 1, 1);
@@ -3830,142 +3883,203 @@ void main() {
   function glMix(a, b, t) { return a + (b - a) * t; }
   function glSmooth(e0, e1, x) { const t = glClamp((x - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); }
 
-  function buildGlCalderaSplats(count) {
-    const out = new Float32Array(count * 12);
-    const z0 = Math.floor(count * 0.28);
-    const z1 = Math.floor(count * 0.53);
-    const z2 = Math.floor(count * 0.81);
-    const z3 = Math.floor(count * 0.935);
-    for (let id = 0; id < count; id++) {
-      const r0 = (glMoteHash(id * 3 + 11) & 0xFFFF) / 65535.0;
-      const r1 = (glMoteHash(id * 7 + 37) & 0xFFFF) / 65535.0;
-      const r2 = (glMoteHash(id * 13 + 97) & 0xFFFF) / 65535.0;
-      let wx = 0, wy = 0, wz = 0, rad = 0.42;
-      let nx = 0, ny = 1, nz = 0, rough = 0.84;
-      let cr = 0.35, cg = 0.30, cb = 0.26, ao = 0.85;
+  function glCalderaArchPos(uN, ang, dst) {
+    const au = Math.abs(uN);
+    const sx = uN * 22.8;
+    const sy = 22.4 * (1.0 - Math.pow(Math.max(1e-5, au), 1.85) * 1.04) + Math.sin(uN * 3.1) * 0.85;
+    const sz = -4.0 + Math.sin(uN * 2.2) * 2.1;
+    const baseR = 2.15 + au * au * 3.35;
+    const ca = Math.cos(ang); const sa = Math.sin(ang);
+    const nFbm = glMoteFbm2(uN * 8.5 + ca * 1.4, ang * 2.2 + sy * 0.28);
+    const strata = Math.sin(sy * 1.65 + nFbm * 3.4);
+    const rArch = baseR + Math.sin(uN * 38.0 + ang * 5.0) * 0.24 + (nFbm - 0.5) * 1.05 + strata * 0.18;
+    dst[0] = sx + ca * 0.30 * rArch;
+    dst[1] = sy + sa * 0.96 * rArch;
+    dst[2] = sz + ca * 1.18 * rArch;
+    dst[3] = sx; dst[4] = sy; dst[5] = sz;
+    dst[6] = nFbm; dst[7] = strata;
+  }
 
-      if (id < z0) {
-        // Cathedral Natural Stone Arch
-        const uN = r0 * 2.0 - 1.0;
-        const au = Math.abs(uN);
-        const ang = r1 * 6.2831853;
-        const sx = uN * 22.8;
-        const sy = 22.4 * (1.0 - Math.pow(Math.max(1e-5, au), 1.85) * 1.04) + Math.sin(uN * 3.1) * 0.85;
-        const sz = -4.0 + Math.sin(uN * 2.2) * 2.1;
-        const baseR = 2.15 + au * au * 3.35;
-        const ca = Math.cos(ang); const sa = Math.sin(ang);
-        const nFbm = glMoteFbm2(uN * 8.5 + ca * 1.4, ang * 2.2 + sy * 0.28);
-        const strata = Math.sin(sy * 1.45 + nFbm * 3.8);
-        const rArch = baseR + Math.sin(uN * 38.0 + ang * 5.0) * 0.28 + (nFbm - 0.5) * 1.35 + strata * 0.22;
-        wx = sx + ca * 0.30 * rArch;
-        wy = sy + sa * 0.96 * rArch;
-        wz = sz + ca * 1.18 * rArch;
-        nx = ca * 0.38 + (nFbm - 0.5) * 0.4;
-        ny = sa * 0.94 + strata * 0.35;
-        nz = ca * 1.05 + (r2 - 0.5) * 0.2;
-        const stT = strata * 0.5 + 0.5;
-        cr = glMix(0.18, 0.54, stT); cg = glMix(0.14, 0.32, stT); cb = glMix(0.15, 0.22, stT);
-        const gFac = glSmooth(0.45, 0.85, nFbm) * 0.45;
-        cr = glMix(cr, 0.36, gFac); cg = glMix(cg, 0.33, gFac); cb = glMix(cb, 0.34, gFac);
-        const moss = glSmooth(0.48, 0.82, ny) * glSmooth(2.0, 7.0, wy) * (1.0 - glSmooth(21.5, 25.0, wy)) * 0.82;
-        cr = glMix(cr, 0.14, moss); cg = glMix(cg, 0.32, moss); cb = glMix(cb, 0.10, moss);
-        const wet = (1.0 - glSmooth(0.0, 2.0, wy)) * 0.72;
-        cr = glMix(cr, 0.08, wet); cg = glMix(cg, 0.08, wet); cb = glMix(cb, 0.10, wet);
-        rough = glMix(0.88 - stT * 0.12, 0.09, wet);
-        ao = glClamp(0.32 + ny * 0.36 + wy * 0.015 + stT * 0.18, 0.18, 1.0);
-        rad = 0.52;
-      } else if (id < z1) {
-        // Amphitheater Overhanging Rim Cliffs & Monolith Spires
-        const ang = -2.75 + r0 * 5.50 - 1.5707963;
-        const cx = Math.cos(ang); const cz = Math.sin(ang);
-        const nWall = glMoteFbm2(cx * 3.1 + 2.4, cz * 3.1 - 1.2);
-        const spire = Math.pow(Math.max(1e-5, Math.abs(Math.sin(ang * 5.0 + nWall * 2.2))), 3.0) * 18.0;
-        const peakH = 26.0 + nWall * 24.0 + spire;
-        const t = r1;
-        wy = -1.2 + t * peakH;
-        const jut = Math.pow(Math.max(1e-5, t), 2.4) * 5.5;
-        const rWall = 36.0 + nWall * 24.0 - jut + (r2 - 0.5) * 4.2 + Math.sin(wy * 0.85) * 0.8;
-        wx = cx * rWall; wz = cz * rWall - 8.0;
-        const nDt = glMoteFbm2(wx * 0.16 + wy * 0.12, wz * 0.16);
-        nx = -cx + (nDt - 0.5) * 0.6;
-        ny = 0.25 + (t - 0.65) * 0.8 + Math.sin(wy * 1.1) * 0.28;
-        nz = -cz + (r2 - 0.5) * 0.4;
-        const strata = Math.sin(wy * 0.95 + nDt * 3.0) * 0.5 + 0.5;
-        cr = glMix(0.15, 0.42, strata); cg = glMix(0.13, 0.27, strata); cb = glMix(0.16, 0.22, strata);
-        const snow = glSmooth(28.0, 38.0, wy) * glSmooth(0.25, 0.72, ny + t * 0.35);
+  function glCalderaCliffPos(ang, t, dst) {
+    const cx = Math.cos(ang); const cz = Math.sin(ang);
+    const nWall = glMoteFbm2(cx * 3.1 + 2.4, cz * 3.1 - 1.2);
+    const spire = Math.pow(Math.max(1e-5, Math.abs(Math.sin(ang * 5.0 + nWall * 2.2))), 3.0) * 18.0;
+    const peakH = 26.0 + nWall * 24.0 + spire;
+    const wy = -1.2 + t * peakH;
+    const jut = Math.pow(Math.max(1e-5, t), 2.4) * 5.2;
+    const crag = (glMoteFbm2(ang * 14.0, wy * 0.18) - 0.5) * 2.1 + Math.sin(wy * 1.05) * 0.55;
+    const rWall = 36.0 + nWall * 24.0 - jut + crag;
+    dst[0] = cx * rWall; dst[1] = wy; dst[2] = cz * rWall - 8.0;
+  }
+
+  function glCalderaPeakH(wx, wz, rad) {
+    const p2x = wx * 0.018; const p2z = (wz + 10.0) * 0.018;
+    const rid0 = 1.0 - Math.abs(glMoteFbm2(p2x, p2z) * 2.0 - 1.0);
+    const rid1 = 1.0 - Math.abs(glMoteFbm2(p2x * 2.45 + 5.1, p2z * 2.45 - 3.7) * 2.0 - 1.0);
+    const rid2 = 1.0 - Math.abs(glMoteFbm2(p2x * 5.8 - 2.3, p2z * 5.8 + 4.9) * 2.0 - 1.0);
+    const crest = Math.pow(Math.max(1e-5, rid0 * 0.58 + rid1 * 0.30 + rid2 * 0.12), 1.6);
+    const env = glSmooth(82.0, 140.0, rad) * (1.0 - glSmooth(225.0, 268.0, rad));
+    return Math.max(-1.0, 3.0 + crest * 124.0 * (0.45 + env * 0.78) - 5.5);
+  }
+
+  function buildGlCalderaSplats() {
+    // 919,920 airtight regular-grid micro-splats (zero random cloud scatter!)
+    const nArch = 420 * 240;     // 100,800
+    const nCliff = 840 * 280;    // 235,200
+    const nPeak = 1200 * 360;    // 432,000
+    const nBould = 20 * 4096;    //  81,920
+    const nShore = 350 * 200;    //  70,000
+    const total = nArch + nCliff + nPeak + nBould + nShore;
+    const out = new Float32Array(total * 12);
+    const p0 = new Float64Array(8);
+    const pu = new Float64Array(8);
+    const pa = new Float64Array(8);
+    let idx = 0;
+
+    // Zone 0: Cathedral Natural Stone Arch (420x240 tight grid, r = 0.115m)
+    for (let ia = 0; ia < 240; ia++) {
+      for (let iu = 0; iu < 420; iu++) {
+        const j0 = ((glMoteHash(idx * 3 + 11) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
+        const j1 = ((glMoteHash(idx * 7 + 37) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
+        const uN = ((iu + 0.5 + j0) / 420.0) * 2.0 - 1.0;
+        const ang = ((ia + 0.5 + j1) / 240.0) * 6.2831853;
+        glCalderaArchPos(uN, ang, p0);
+        glCalderaArchPos(uN + 0.004, ang, pu);
+        glCalderaArchPos(uN, ang + 0.025, pa);
+        const ux = pu[0] - p0[0], uy = pu[1] - p0[1], uz = pu[2] - p0[2];
+        const ax = pa[0] - p0[0], ay = pa[1] - p0[1], az = pa[2] - p0[2];
+        let nx = ay * uz - az * uy, ny = az * ux - ax * uz, nz = ax * uy - ay * ux;
+        if (nx * (p0[0] - p0[3]) + ny * (p0[1] - p0[4]) + nz * (p0[2] - p0[5]) < 0) { nx = -nx; ny = -ny; nz = -nz; }
+        const nl = Math.hypot(nx, ny, nz) || 1.0;
+        nx /= nl; ny /= nl; nz /= nl;
+        const wy = p0[1], nFbm = p0[6], stT = p0[7] * 0.5 + 0.5;
+        let cr = glMix(0.15, 0.52, stT), cg = glMix(0.12, 0.30, stT), cb = glMix(0.13, 0.20, stT);
+        const gFac = glSmooth(0.45, 0.85, nFbm) * 0.42;
+        cr = glMix(cr, 0.34, gFac); cg = glMix(cg, 0.31, gFac); cb = glMix(cb, 0.32, gFac);
+        const moss = glSmooth(0.46, 0.80, ny) * glSmooth(2.0, 6.5, wy) * (1.0 - glSmooth(21.5, 25.0, wy)) * 0.86;
+        cr = glMix(cr, 0.11, moss); cg = glMix(cg, 0.29, moss); cb = glMix(cb, 0.09, moss);
+        const wet = (1.0 - glSmooth(0.0, 2.0, wy)) * 0.76;
+        cr = glMix(cr, 0.06, wet); cg = glMix(cg, 0.07, wet); cb = glMix(cb, 0.09, wet);
+        const o = idx * 12;
+        out[o] = p0[0]; out[o + 1] = wy; out[o + 2] = p0[2]; out[o + 3] = 0.115;
+        out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(0.88 - stT * 0.12, 0.08, wet);
+        out[o + 8] = cr; out[o + 9] = cg; out[o + 10] = cb; out[o + 11] = glClamp(0.26 + ny * 0.38 + wy * 0.015 + stT * 0.18, 0.16, 1.0);
+        idx++;
+      }
+    }
+
+    // Zone 1: Amphitheater Overhanging Rim Cliffs (840x280 tight grid, r = 0.27m, ZERO random cloud!)
+    for (let it = 0; it < 280; it++) {
+      for (let ia = 0; ia < 840; ia++) {
+        const j0 = ((glMoteHash(idx * 3 + 11) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
+        const j1 = ((glMoteHash(idx * 7 + 37) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
+        const ang = -2.75 + ((ia + 0.5 + j0) / 840.0) * 5.50 - 1.5707963;
+        const t = (it + 0.5 + j1) / 280.0;
+        glCalderaCliffPos(ang, t, p0);
+        glCalderaCliffPos(ang + 0.006, t, pa);
+        glCalderaCliffPos(ang, Math.min(0.999, t + 0.004), pu);
+        const ax = pa[0] - p0[0], ay = pa[1] - p0[1], az = pa[2] - p0[2];
+        const tx = pu[0] - p0[0], ty = pu[1] - p0[1], tz = pu[2] - p0[2];
+        let nx = ty * az - tz * ay, ny = tz * ax - tx * az, nz = tx * ay - ty * ax;
+        if (nx * (-p0[0]) + nz * (-(p0[2] + 8.0)) < 0) { nx = -nx; ny = -ny; nz = -nz; }
+        const nl = Math.hypot(nx, ny, nz) || 1.0;
+        nx /= nl; ny /= nl; nz /= nl;
+        const wy = p0[1];
+        const nDt = glMoteFbm2(p0[0] * 0.16 + wy * 0.12, p0[2] * 0.16);
+        const strata = Math.sin(wy * 1.05 + nDt * 3.0) * 0.5 + 0.5;
+        let cr = glMix(0.13, 0.42, strata), cg = glMix(0.11, 0.25, strata), cb = glMix(0.15, 0.20, strata);
+        const snow = glSmooth(27.0, 37.0, wy) * glSmooth(0.22, 0.68, ny + t * 0.35);
         cr = glMix(cr, 0.88, snow); cg = glMix(cg, 0.90, snow); cb = glMix(cb, 0.96, snow);
-        const wet = (1.0 - glSmooth(0.0, 1.9, wy)) * 0.7;
-        cr = glMix(cr, 0.07, wet); cg = glMix(cg, 0.08, wet); cb = glMix(cb, 0.10, wet);
-        rough = glMix(glMix(0.88, 0.38, snow), 0.10, wet);
-        ao = glClamp(0.28 + t * 0.56 + strata * 0.16, 0.20, 1.0);
-        rad = 1.38;
-      } else if (id < z2) {
-        // Distant Snow-Capped Alpine Mountain Ring
-        const ang = r0 * 6.2831853;
-        const cx = Math.cos(ang); const cz = Math.sin(ang);
-        const rPk = 86.0 + r1 * 188.0;
-        const p2x = cx * rPk * 0.018; const p2z = cz * rPk * 0.018;
-        const rid0 = 1.0 - Math.abs(glMoteFbm2(p2x, p2z) * 2.0 - 1.0);
-        const rid1 = 1.0 - Math.abs(glMoteFbm2(p2x * 2.4 + 5.1, p2z * 2.4 - 3.7) * 2.0 - 1.0);
-        const crest = Math.pow(Math.max(1e-5, rid0 * 0.65 + rid1 * 0.35), 1.65);
-        const env = glSmooth(86.0, 145.0, rPk) * (1.0 - glSmooth(230.0, 275.0, rPk));
-        wy = Math.max(-1.0, 4.0 + crest * 124.0 * (0.45 + env * 0.78) - 6.0);
-        wx = cx * rPk; wz = cz * rPk - 10.0;
-        const ex = 1.0 - Math.abs(glMoteFbm2(p2x + 0.08, p2z) * 2.0 - 1.0);
-        const ez = 1.0 - Math.abs(glMoteFbm2(p2x, p2z + 0.08) * 2.0 - 1.0);
-        nx = (rid0 - ex) * 3.2 - cx * 0.25; ny = 0.62; nz = (rid0 - ez) * 3.2 - cz * 0.25;
-        const nl = Math.hypot(nx, ny, nz) || 1;
-        const snow = glSmooth(26.0, 46.0, wy) * glSmooth(0.28, 0.65, ny / nl);
-        cr = glMix(0.18, 0.90, snow); cg = glMix(0.16, 0.91, snow); cb = glMix(0.22, 0.96, snow);
-        rough = glMix(0.86, 0.34, snow);
-        ao = glClamp(0.45 + wy * 0.005, 0.35, 1.0);
-        rad = 3.85;
-      } else if (id < z3) {
-        // Foreground Glacial Boulders & Shoreline Scree
-        const bi = id % 18;
-        const bang = bi * 0.36 - 1.45;
-        const bring = 10.0 + (bi % 5) * 4.4;
-        const bx = Math.sin(bang) * bring * 1.15 - 3.0;
-        const bz = Math.cos(bang) * bring * 0.72 + 12.0;
-        const brad = 1.15 + ((bi * 7) % 5) * 0.58;
-        const t = r0 * 2.0 - 1.0;
-        const phi = r1 * 6.2831853;
+        const wet = (1.0 - glSmooth(0.0, 1.9, wy)) * 0.72;
+        cr = glMix(cr, 0.06, wet); cg = glMix(cg, 0.07, wet); cb = glMix(cb, 0.09, wet);
+        const o = idx * 12;
+        out[o] = p0[0]; out[o + 1] = wy; out[o + 2] = p0[2]; out[o + 3] = 0.27;
+        out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(glMix(0.88, 0.36, snow), 0.10, wet);
+        out[o + 8] = cr; out[o + 9] = cg; out[o + 10] = cb; out[o + 11] = glClamp(0.24 + t * 0.56 + strata * 0.18, 0.18, 1.0);
+        idx++;
+      }
+    }
+
+    // Zone 2: Distant Snow-Capped Alpine Mountain Ring (1200x360 tight grid, r = 0.54m — 7x smaller!)
+    for (let ir = 0; ir < 360; ir++) {
+      for (let ia = 0; ia < 1200; ia++) {
+        const j0 = ((glMoteHash(idx * 3 + 11) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
+        const j1 = ((glMoteHash(idx * 7 + 37) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
+        const ang = ((ia + 0.5 + j0) / 1200.0) * 6.2831853;
+        const rad = 82.0 + ((ir + 0.5 + j1) / 360.0) * 184.0;
+        const wx = Math.cos(ang) * rad; const wz = Math.sin(ang) * rad - 10.0;
+        const wy = glCalderaPeakH(wx, wz, rad);
+        const eps = 0.9;
+        const hx = glCalderaPeakH(wx + eps, wz, Math.hypot(wx + eps, wz + 10.0));
+        const hz = glCalderaPeakH(wx, wz + eps, Math.hypot(wx, wz + eps + 10.0));
+        let nx = wy - hx, ny = eps, nz = wy - hz;
+        const nl = Math.hypot(nx, ny, nz) || 1.0;
+        nx /= nl; ny /= nl; nz /= nl;
+        const snow = glSmooth(24.0, 44.0, wy) * glSmooth(0.28, 0.62, ny);
+        const o = idx * 12;
+        out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = 0.54;
+        out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(0.86, 0.32, snow);
+        out[o + 8] = glMix(0.15, 0.90, snow); out[o + 9] = glMix(0.14, 0.92, snow); out[o + 10] = glMix(0.21, 0.97, snow);
+        out[o + 11] = glClamp(0.38 + wy * 0.0055, 0.28, 1.0);
+        idx++;
+      }
+    }
+
+    // Zone 3: 20 Foreground Glacial Boulders (4096-pt Fibonacci lattice each, r = 0.062m)
+    for (let bi = 0; bi < 20; bi++) {
+      const bang = bi * 0.34 - 1.50;
+      const bring = 10.0 + (bi % 5) * 4.4;
+      const bx = Math.sin(bang) * bring * 1.15 - 3.0;
+      const bz = Math.cos(bang) * bring * 0.72 + 12.0;
+      const brad = 1.15 + ((bi * 7) % 5) * 0.56;
+      for (let si = 0; si < 4096; si++) {
+        const t = 1.0 - 2.0 * ((si + 0.5) / 4096.0);
+        const phi = si * 2.39996323;
         const ring = Math.sqrt(Math.max(0.0, 1.0 - t * t));
-        const dx = Math.cos(phi) * ring; const dz = Math.sin(phi) * ring;
-        const lump = 0.84 + glMoteFbm2(dx * 2.3 + bi, dz * 2.3 - t * 1.6) * 0.34;
-        wx = bx + dx * brad * lump;
-        wy = brad * 0.32 + t * brad * 0.72 * lump;
-        wz = bz + dz * brad * lump;
-        nx = dx; ny = t + 0.12; nz = dz;
-        const wet = (1.0 - glSmooth(0.0, 1.15, wy)) * 0.78;
-        const moss = glSmooth(0.38, 0.75, ny) * glSmooth(0.85, 1.8, wy) * 0.85;
-        cr = glMix(0.24, 0.14, moss); cg = glMix(0.22, 0.34, moss); cb = glMix(0.21, 0.11, moss);
-        cr = glMix(cr, 0.07, wet); cg = glMix(cg, 0.08, wet); cb = glMix(cb, 0.10, wet);
-        rough = glMix(0.84, 0.08, wet);
-        ao = glClamp(0.36 + ny * 0.45 + wy * 0.08, 0.22, 1.0);
-        rad = 0.38;
-      } else {
-        // Shoreline Bank & Submerged Glacial Lake Pebbles
-        const ang = r0 * 6.2831853;
-        const rSh = 6.0 + r1 * 34.0;
-        wx = Math.cos(ang) * rSh; wz = Math.sin(ang) * rSh + 2.0;
+        const dx = Math.cos(phi) * ring, dz = Math.sin(phi) * ring;
+        const lump = 0.84 + glMoteFbm2(dx * 2.3 + bi, dz * 2.3 - t * 1.6) * 0.32;
+        const wx = bx + dx * brad * lump;
+        const wy = brad * 0.32 + t * brad * 0.72 * lump;
+        const wz = bz + dz * brad * lump;
+        let nx = dx, ny = t * 1.25 + 0.08, nz = dz;
+        const nl = Math.hypot(nx, ny, nz) || 1.0;
+        nx /= nl; ny /= nl; nz /= nl;
+        const wet = (1.0 - glSmooth(0.0, 1.15, wy)) * 0.80;
+        const moss = glSmooth(0.38, 0.75, ny) * glSmooth(0.85, 1.8, wy) * 0.88;
+        let cr = glMix(0.21, 0.11, moss), cg = glMix(0.20, 0.31, moss), cb = glMix(0.20, 0.09, moss);
+        cr = glMix(cr, 0.05, wet); cg = glMix(cg, 0.06, wet); cb = glMix(cb, 0.08, wet);
+        const o = idx * 12;
+        out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = 0.062;
+        out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(0.84, 0.08, wet);
+        out[o + 8] = cr; out[o + 9] = cg; out[o + 10] = cb; out[o + 11] = glClamp(0.32 + ny * 0.48 + wy * 0.08, 0.20, 1.0);
+        idx++;
+      }
+    }
+
+    // Zone 4: Shoreline Bank & Meadow (350x200 polar micro-splat grid, r = 0.21m)
+    for (let ir = 0; ir < 200; ir++) {
+      for (let ia = 0; ia < 350; ia++) {
+        const j0 = ((glMoteHash(idx * 3 + 11) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
+        const j1 = ((glMoteHash(idx * 7 + 37) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
+        const ang = ((ia + 0.5 + j0) / 350.0) * 6.2831853;
+        const rSh = 5.0 + ((ir + 0.5 + j1) / 200.0) * 36.0;
+        const wx = Math.cos(ang) * rSh, wz = Math.sin(ang) * rSh + 2.0;
         const nb = glMoteFbm2(wx * 0.14, wz * 0.14);
         const shore = glSmooth(19.0, 38.0, rSh);
-        wy = -0.85 + shore * (2.6 + nb * 3.8) + (nb - 0.5) * 0.9;
-        nx = -Math.cos(ang) * 0.35 * shore; ny = 0.94; nz = -Math.sin(ang) * 0.35 * shore;
-        const wet = (1.0 - glSmooth(0.0, 1.4, wy)) * 0.72;
+        const wy = -0.85 + shore * (2.6 + nb * 3.8) + (nb - 0.5) * 0.85;
+        let nx = -Math.cos(ang) * 0.35 * shore, ny = 0.94, nz = -Math.sin(ang) * 0.35 * shore;
+        const nl = Math.hypot(nx, ny, nz) || 1.0;
+        nx /= nl; ny /= nl; nz /= nl;
+        const wet = (1.0 - glSmooth(0.0, 1.4, wy)) * 0.74;
         const rockF = glSmooth(0.45, 0.85, nb);
-        cr = glMix(0.16, 0.26, rockF); cg = glMix(0.30, 0.24, rockF); cb = glMix(0.12, 0.20, rockF);
-        cr = glMix(cr, 0.08, wet); cg = glMix(cg, 0.11, wet); cb = glMix(cb, 0.12, wet);
-        rough = glMix(0.82, 0.12, wet);
-        ao = glClamp(0.48 + wy * 0.12, 0.25, 1.0);
-        rad = 0.88;
+        let cr = glMix(0.12, 0.24, rockF), cg = glMix(0.27, 0.22, rockF), cb = glMix(0.10, 0.19, rockF);
+        cr = glMix(cr, 0.06, wet); cg = glMix(cg, 0.09, wet); cb = glMix(cb, 0.11, wet);
+        const o = idx * 12;
+        out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = 0.21;
+        out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(0.82, 0.12, wet);
+        out[o + 8] = cr; out[o + 9] = cg; out[o + 10] = cb; out[o + 11] = glClamp(0.42 + wy * 0.12, 0.22, 1.0);
+        idx++;
       }
-      const nl = Math.hypot(nx, ny, nz) || 1.0;
-      const o = id * 12;
-      out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = rad;
-      out[o + 4] = nx / nl; out[o + 5] = ny / nl; out[o + 6] = nz / nl; out[o + 7] = rough;
-      out[o + 8] = cr; out[o + 9] = cg; out[o + 10] = cb; out[o + 11] = ao;
     }
     return out;
   }
@@ -4446,14 +4560,16 @@ void main() {
   }
   float ndcZ = (zc - zNear) / (zFar - zNear);
   gl_Position = vec4(ndcX, ndcY, ndcZ * 2.0 - 1.0, 1.0);
-  gl_PointSize = clamp(a_pos_rad.w * 1.72 * u_params.x * invZ, 1.25, 22.0);
+  // Distance-adaptive LOD point diameter: tiny 1.1..9px flat surface micro-splats (zero bubble dots!)
+  float pxRad = a_pos_rad.w * 1.18 * u_params.x * invZ;
+  gl_PointSize = clamp(pxRad * 2.0 + 0.5, 1.25, 9.5);
   v_wpos = a_pos_rad.xyz;
   v_nrm = a_nrm_rough.xyz;
   v_rough = a_nrm_rough.w;
   v_col = a_col_ao.rgb;
   v_ao = a_col_ao.w;
   v_zc = zc;
-  v_rad = a_pos_rad.w;
+  v_rad = a_pos_rad.w * 1.18;
 }`,
       `#version 300 es
 precision highp float;
@@ -4465,6 +4581,9 @@ in float v_ao;
 in float v_zc;
 in float v_rad;
 uniform vec3 u_eye;
+uniform vec3 u_right;
+uniform vec3 u_up;
+uniform vec3 u_ahead;
 uniform vec3 u_sun;
 uniform vec3 u_sky_zen;
 uniform vec3 u_sky_hor;
@@ -4473,19 +4592,41 @@ uniform vec4 u_dims;
 out vec4 o_col;
 ${GLSL_MOTE_SHARED}
 void main() {
-  vec2 d = gl_PointCoord * 2.0 - 1.0;
-  float r2 = dot(d, d);
-  if (r2 > 1.0) discard;
-  float dome = sqrt(max(0.0, 1.0 - r2)) * v_rad * 0.30;
-  float zHit = max(0.15, v_zc - dome);
+  // Exact flat tangent-plane ray-disc intersection (mote.gs meet_splat) — ZERO round sphere bubbles!
+  float invFocal = 1.0 / max(u_params.x, 1.0);
+  float sxN = (gl_FragCoord.x - u_dims.x * 0.5) * invFocal;
+  float syN = (gl_FragCoord.y - u_dims.y * 0.5) * invFocal;
+  vec3 ray = u_ahead + u_right * sxN + u_up * syN;
+  vec3 rel = v_wpos - u_eye;
+  float slope = dot(v_nrm, ray);
+  float zHit = v_zc;
+  vec3 wHit = v_wpos;
+  if (slope < -0.05) {
+    float tPlane = clamp(dot(v_nrm, rel) / slope, v_zc - v_rad, v_zc + v_rad);
+    vec3 off = ray * tPlane - rel;
+    if (dot(off, off) > v_rad * v_rad) discard;
+    zHit = max(0.15, tPlane);
+    wHit = u_eye + ray * zHit;
+  } else {
+    vec2 d = gl_PointCoord * 2.0 - 1.0;
+    if (dot(d, d) > 1.0) discard;
+  }
   gl_FragDepth = clamp((zHit - 0.15) / (360.0 - 0.15), 0.0, 0.9997);
 
-  vec3 n = normalize(v_nrm + vec3(d.x * 0.24, -d.y * 0.24, 0.0));
+  // Continuous world-space rock/strata micro-relief at wHit (ZERO per-dot bubble normal!)
+  vec3 n = v_nrm;
+  if (u_dims.z > 0.5) {
+    float nStrata = m_vnoise(wHit.xz * 0.25) * 0.65 + m_vnoise(wHit.xz * 0.55 + vec2(3.1, -2.4)) * 0.35;
+    float stG = cos(wHit.y * 2.8 + nStrata * 4.0) * 0.13;
+    float crX = (m_vnoise(wHit.xz * 1.45 + vec2(wHit.y * 0.6, 0.0)) - 0.5) * 0.20;
+    float crZ = (m_vnoise(wHit.xz * 1.45 + vec2(3.7, wHit.y * 0.6)) - 0.5) * 0.20;
+    n = normalize(v_nrm + vec3(crX, stG, crZ));
+  }
   vec3 sunDir = normalize(u_sun);
-  vec3 rayDir = normalize(v_wpos - u_eye);
+  vec3 rayDir = normalize(ray);
   vec3 viewDir = -rayDir;
   float ndl = max(0.0, dot(n, sunDir));
-  float sh = (ndl > 0.01 && u_dims.z > 0.5) ? m_caldera_shadow(v_wpos, sunDir) : (ndl > 0.01 ? 1.0 : 0.10);
+  float sh = (ndl > 0.01 && u_dims.z > 0.5) ? m_caldera_shadow(wHit, sunDir) : (ndl > 0.01 ? 1.0 : 0.10);
   vec3 sunTint = mix(vec3(1.38, 0.46, 0.14), vec3(1.08, 0.92, 0.76), clamp(sunDir.y * 2.2, 0.0, 1.0));
   vec3 hvec = normalize(sunDir + viewDir + vec3(0.0, 1e-5, 0.0));
   float ndh = max(0.0, dot(n, hvec));
@@ -4496,15 +4637,15 @@ void main() {
   float dGgx = a2 / max(3.14159265 * den * den, 0.0001);
   float fres = 0.04 + 0.96 * pow(max(1e-5, 1.0 - max(0.0, dot(hvec, viewDir))), 5.0);
   vec3 spec = sunTint * (dGgx * fres * ndl * sh * 0.42 / max(ndv, 0.22));
-  vec3 rim = pow(max(1e-5, 1.0 - ndv), 2.8) * pow(max(1e-5, dot(sunDir, rayDir)), 2.5) * sunTint * 0.58 * v_ao;
+  vec3 rim = pow(max(1e-5, 1.0 - ndv), 2.8) * pow(max(1e-5, dot(sunDir, rayDir)), 2.5) * sunTint * 0.52 * v_ao;
   float skyF = clamp(0.5 + n.y * 0.5, 0.0, 1.0) * v_ao;
   vec3 skyAmb = mix(vec3(0.035, 0.045, 0.12), vec3(0.075, 0.14, 0.36), skyF) * 0.52;
   vec3 bounce = vec3(0.10, 0.045, 0.025) * (clamp(0.5 - n.y * 0.5, 0.0, 1.0) * v_ao);
-  float grain = 1.0 + (m_hash_f(v_wpos.xz * 7.3 + vec2(v_wpos.y * 5.1, 0.0)) - 0.5) * 0.14;
+  float grain = 1.0 + (m_vnoise(wHit.xz * 3.8 + vec2(wHit.y * 2.6, 0.0)) - 0.5) * 0.16;
   vec3 col = (v_col * grain) * (sunTint * (ndl * sh * 2.15) + skyAmb + bounce) + spec + rim;
   float hzStart = (u_dims.z > 0.5) ? 68.0 : 0.0;
   float hzRate = (u_dims.z > 0.5) ? 0.0042 : (u_params.z * 0.45);
-  float hz = clamp(1.0 - exp(-max(0.0, v_zc - hzStart) * hzRate), 0.0, 0.62);
+  float hz = clamp(1.0 - exp(-max(0.0, zHit - hzStart) * hzRate), 0.0, 0.62);
   vec3 fogCol = mix(vec3(0.24, 0.13, 0.24), sunTint * 0.52, pow(max(1e-5, dot(rayDir, sunDir)), 8.0) * 0.55);
   col = mix(col, fogCol, hz);
   o_col = vec4(m_agx(col * u_params.w), 1.0);
@@ -4550,7 +4691,7 @@ void main() {
       label: isSoftware ? "WebGL2 (Software)" : "WebGL2 (Hardware)",
       adapterName,
       isSoftware,
-      features: hasPost ? `${hdrLabel} • 5-Map PBR • ${hasCsm ? "CSM3 • " : ""}${hasMsaa ? `MSAA${maxSamples} • ` : ""}Mote 185K` : "5-Map PBR • Mote 185K",
+      features: hasPost ? `${hdrLabel} • 5-Map PBR • ${hasCsm ? "CSM3 • " : ""}${hasMsaa ? `MSAA${maxSamples} • ` : ""}Mote 920K` : "5-Map PBR • Mote 920K",
       getMoteSize(w, h) {
         return { width: Math.max(64, Math.min(MOTE_MAX_W, w)), height: Math.max(64, Math.min(MOTE_MAX_H, h)) };
       },
@@ -4559,7 +4700,7 @@ void main() {
         const isCaldera = mf.sceneKind === 0;
         if (mf.sceneVersion !== glMoteSceneVer) {
           glMoteSceneVer = mf.sceneVersion;
-          const data = isCaldera ? buildGlCalderaSplats(MOTE_GL_CALDERA_SPLATS) : unpackWasmSplatsForGl(mf);
+          const data = isCaldera ? buildGlCalderaSplats() : unpackWasmSplatsForGl(mf);
           glMoteSplatCount = data.length / 12;
           gl.bindBuffer(gl.ARRAY_BUFFER, vboMoteSplat);
           gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
