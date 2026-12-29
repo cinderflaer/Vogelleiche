@@ -5452,7 +5452,7 @@ vec3 btAgx(vec3 colorIn) {
     const shore = glSmooth(19.0, 38.0, rSh);
     let h = -0.85 + shore * (2.6 + nb * 3.8) + (nb - 0.5) * 0.85;
     if (withPebbles) {
-      h += (glMoteVNoise(wx * 4.8, wz * 4.8) - 0.5) * 0.055 + (glMoteVNoise(wx * 14.0, wz * 14.0) - 0.5) * 0.022;
+      h += (glMoteNoise2(wx * 4.8, wz * 4.8) - 0.5) * 0.055 + (glMoteNoise2(wx * 14.0, wz * 14.0) - 0.5) * 0.022;
     }
     return h;
   }
@@ -5469,7 +5469,7 @@ vec3 btAgx(vec3 colorIn) {
   function glCalderaBoulderPos(bi, info, dx, dy, dz, outP) {
     const brad = info[3];
     const lump = 0.84 + glMoteFbm2(dx * 2.3 + bi, dz * 2.3 - dy * 1.6) * 0.32;
-    const micro = (glMoteVNoise(dx * 9.5 + bi * 3.1, dz * 9.5 - dy * 6.4) - 0.5) * 0.045;
+    const micro = (glMoteNoise2(dx * 9.5 + bi * 3.1, dz * 9.5 - dy * 6.4) - 0.5) * 0.045;
     const sc = brad * (lump + micro);
     outP[0] = info[0] + dx * sc;
     outP[1] = info[1] + dy * sc * 0.72;
@@ -5507,7 +5507,7 @@ vec3 btAgx(vec3 colorIn) {
           const slopeStretch = Math.min(nl / eps, 2.3);
           nx /= nl; ny /= nl; nz /= nl;
           const nb = glMoteFbm2(wx * 0.14, wz * 0.14);
-          const pebC = glMoteVNoise(wx * 6.5, wz * 6.5);
+          const pebC = glMoteNoise2(wx * 6.5, wz * 6.5);
           const wet = (1.0 - glSmooth(0.0, 1.4, wy)) * 0.74;
           const rockF = glSmooth(0.42, 0.84, nb);
           let cr = glMix(0.11, 0.25, rockF), cg = glMix(0.27, 0.22, rockF), cb = glMix(0.09, 0.19, rockF);
@@ -5565,7 +5565,7 @@ vec3 btAgx(vec3 colorIn) {
         const wy = p0[1];
         const wet = (1.0 - glSmooth(0.0, 1.15, wy)) * 0.80;
         const moss = glSmooth(0.38, 0.75, ny) * glSmooth(0.85, 1.8, wy) * 0.88;
-        const rv = glMoteVNoise(p0[0] * 4.5 + wy * 3.8, p0[2] * 4.5);
+        const rv = glMoteNoise2(p0[0] * 4.5 + wy * 3.8, p0[2] * 4.5);
         let cr = glMix(0.19, 0.26, rv), cg = glMix(0.18, 0.24, rv), cb = glMix(0.19, 0.23, rv);
         cr = glMix(cr, 0.10, moss); cg = glMix(cg, 0.31, moss); cb = glMix(cb, 0.09, moss);
         cr = glMix(cr, 0.05, wet); cg = glMix(cg, 0.06, wet); cb = glMix(cb, 0.08, wet);
