@@ -2116,19 +2116,23 @@ fn vs_mote_wide(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) 
   var high = vec2<f32>(1.0, 1.0);
   let zc = dot(p_rel, u.ahead_near.xyz);
   let near_z = u.ahead_near.w;
+  let focal = bitcast<f32>(u.eye_at_focal.w);
+  let wf = u.right_width.w;
+  let hf = u.up_height.w;
+  let side = vec2<f32>(dot(p_rel, u.right_width.xyz), dot(p_rel, u.up_height.xyz));
+  let scale = vec2<f32>(2.0 * focal * (1.0 / wf), 2.0 * focal * (1.0 / hf));
+  let shifted = vec2<f32>(2.0 * u.shift_blend_haze.x * (1.0 / wf), -2.0 * u.shift_blend_haze.y * (1.0 / hf));
   if (zc > radius_w * 1.05 + near_z) {
-    let focal = bitcast<f32>(u.eye_at_focal.w);
-    let wf = u.right_width.w;
-    let hf = u.up_height.w;
-    let side = vec2<f32>(dot(p_rel, u.right_width.xyz), dot(p_rel, u.up_height.xyz));
-    let scale = vec2<f32>(2.0 * focal * (1.0 / wf), 2.0 * focal * (1.0 / hf));
     let a = (side - vec2<f32>(radius_w)) * scale;
     let b = (side + vec2<f32>(radius_w)) * scale;
     let inv_near = 1.0 / (zc - radius_w);
     let inv_far = 1.0 / (zc + radius_w);
-    let shifted = vec2<f32>(2.0 * u.shift_blend_haze.x * (1.0 / wf), -2.0 * u.shift_blend_haze.y * (1.0 / hf));
     low = max(low, min(a * inv_near, a * inv_far) + shifted);
     high = min(high, max(b * inv_near, b * inv_far) + shifted);
+  } else {
+    let inv_n = 1.0 / near_z;
+    low = clamp((side - vec2<f32>(radius_w)) * scale * inv_n + shifted, vec2<f32>(-1.0), vec2<f32>(1.0));
+    high = clamp((side + vec2<f32>(radius_w)) * scale * inv_n + shifted, vec2<f32>(-1.0), vec2<f32>(1.0));
   }
   if (dot(n_w, p_rel) >= 0.0 || low.x >= high.x || low.y >= high.y) {
     out.at = vec4<f32>(2.0, 2.0, 2.0, 1.0);
@@ -5642,20 +5646,22 @@ vec3 btAgx(vec3 colorIn) {
   }
 
   function buildGlCalderaSplats() {
-    // 290,080 airtight smart-density regular-grid splats (60 FPS locked with dynamic close-up micro-LOD!)
-    const nArch = 320 * 160;     //  51,200
-    const nCliff = 480 * 160;    //  76,800
-    const nPeak = 512 * 160;     //  81,920
-    const nBould = 20 * 2048;    //  40,960
-    const nShore = 280 * 140;    //  39,200
-    const total = nArch + nCliff + nPeak + nBould + nShore;
-    const out = new Float32Array(total * 12);
+    // 290,080 airtight smart-density splats split into Foreground (131K exact depth) + Far (158K Hardware Early-Z!).
+    const nArch = 320 * 160;     //  51,200 (FG)
+    const nBould = 20 * 2048;    //  40,960 (FG)
+    const nShore = 280 * 140;    //  39,200 (FG)
+    const nCliff = 480 * 160;    //  76,800 (FAR - Early-Z!)
+    const nPeak = 512 * 160;     //  81,920 (FAR - Early-Z!)
+    const fgCount = nArch + nBould + nShore;
+    const farCount = nCliff + nPeak;
+    const outFg = new Float32Array(fgCount * 12);
+    const outFar = new Float32Array(farCount * 12);
     const p0 = new Float64Array(8);
     const pu = new Float64Array(8);
     const pa = new Float64Array(8);
     let idx = 0;
 
-    // Zone 0: Cathedral Natural Stone Arch (320x160 airtight grid)
+    // FG Zone 0: Cathedral Natural Stone Arch (320x160 airtight grid)
     for (let ia = 0; ia < 160; ia++) {
       for (let iu = 0; iu < 320; iu++) {
         const j0 = ((glMoteHash(idx * 3 + 11) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
@@ -5681,79 +5687,14 @@ vec3 btAgx(vec3 colorIn) {
         cr = glMix(cr, 0.06, wet); cg = glMix(cg, 0.07, wet); cb = glMix(cb, 0.09, wet);
         const o = idx * 12;
         const archRad = glClamp(0.90 * Math.max(Math.hypot(ux, uy, uz), Math.hypot(ax, ay, az)), 0.14, 1.15);
-        out[o] = p0[0]; out[o + 1] = wy; out[o + 2] = p0[2]; out[o + 3] = archRad;
-        out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(0.88 - stT * 0.12, 0.08, wet);
-        out[o + 8] = cr; out[o + 9] = cg; out[o + 10] = cb; out[o + 11] = glClamp(0.26 + ny * 0.38 + wy * 0.015 + stT * 0.18, 0.16, 1.0);
+        outFg[o] = p0[0]; outFg[o + 1] = wy; outFg[o + 2] = p0[2]; outFg[o + 3] = archRad;
+        outFg[o + 4] = nx; outFg[o + 5] = ny; outFg[o + 6] = nz; outFg[o + 7] = glMix(0.88 - stT * 0.12, 0.08, wet);
+        outFg[o + 8] = cr; outFg[o + 9] = cg; outFg[o + 10] = cb; outFg[o + 11] = glClamp(0.26 + ny * 0.38 + wy * 0.015 + stT * 0.18, 0.16, 1.0);
         idx++;
       }
     }
 
-    // Zone 1: Full 360-deg Amphitheater Rim Cliffs (480x160 airtight grid!)
-    for (let it = 0; it < 160; it++) {
-      for (let ia = 0; ia < 480; ia++) {
-        const j0 = ((glMoteHash(idx * 3 + 11) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
-        const j1 = ((glMoteHash(idx * 7 + 37) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
-        const ang = ((ia + 0.5 + j0) / 480.0) * 6.2831853;
-        const t = (it + 0.5 + j1) / 160.0;
-        glCalderaCliffPos(ang, t, p0);
-        glCalderaCliffPos(ang + 6.2831853 / 480.0, t, pa);
-        glCalderaCliffPos(ang, Math.min(0.999, t + 1.0 / 160.0), pu);
-        const ax = pa[0] - p0[0], ay = pa[1] - p0[1], az = pa[2] - p0[2];
-        const tx = pu[0] - p0[0], ty = pu[1] - p0[1], tz = pu[2] - p0[2];
-        const stepRad = glClamp(0.92 * Math.max(Math.hypot(ax, ay, az), Math.hypot(tx, ty, tz)), 0.42, 4.2);
-        let nx = ty * az - tz * ay, ny = tz * ax - tx * az, nz = tx * ay - ty * ax;
-        if (nx * (-p0[0]) + nz * (-(p0[2] + 8.0)) < 0) { nx = -nx; ny = -ny; nz = -nz; }
-        const nl = Math.hypot(nx, ny, nz) || 1.0;
-        nx /= nl; ny /= nl; nz /= nl;
-        const wy = p0[1];
-        const nDt = glMoteFbm2(p0[0] * 0.16 + wy * 0.12, p0[2] * 0.16);
-        const strata = Math.sin(wy * 1.05 + nDt * 3.0) * 0.5 + 0.5;
-        let cr = glMix(0.13, 0.42, strata), cg = glMix(0.11, 0.25, strata), cb = glMix(0.15, 0.20, strata);
-        const snow = glSmooth(27.0, 37.0, wy) * glSmooth(0.22, 0.68, ny + t * 0.35);
-        cr = glMix(cr, 0.88, snow); cg = glMix(cg, 0.90, snow); cb = glMix(cb, 0.96, snow);
-        const wet = (1.0 - glSmooth(0.0, 1.9, wy)) * 0.72;
-        cr = glMix(cr, 0.06, wet); cg = glMix(cg, 0.07, wet); cb = glMix(cb, 0.09, wet);
-        const o = idx * 12;
-        out[o] = p0[0]; out[o + 1] = wy; out[o + 2] = p0[2]; out[o + 3] = stepRad;
-        out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(glMix(0.88, 0.36, snow), 0.10, wet);
-        out[o + 8] = cr; out[o + 9] = cg; out[o + 10] = cb; out[o + 11] = glClamp(0.24 + t * 0.56 + strata * 0.18, 0.18, 1.0);
-        idx++;
-      }
-    }
-
-    // Zone 2: Distant Snow-Capped Alpine Mountain Ring (512x160 airtight slope-stretched grid!)
-    const dAngP = 6.2831853 / 512.0;
-    const dRadP = 184.0 / 160.0;
-    for (let ir = 0; ir < 160; ir++) {
-      for (let ia = 0; ia < 512; ia++) {
-        const j0 = ((glMoteHash(idx * 3 + 11) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
-        const j1 = ((glMoteHash(idx * 7 + 37) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
-        const ang = ((ia + 0.5 + j0) / 512.0) * 6.2831853;
-        const rad = 82.0 + ((ir + 0.5 + j1) / 160.0) * 184.0;
-        const wx = Math.cos(ang) * rad; const wz = Math.sin(ang) * rad - 10.0;
-        const wy = glCalderaPeakH(wx, wz, rad);
-        const wxa = Math.cos(ang + dAngP) * rad, wza = Math.sin(ang + dAngP) * rad - 10.0;
-        const wya = glCalderaPeakH(wxa, wza, rad);
-        const wxr = Math.cos(ang) * (rad + dRadP), wzr = Math.sin(ang) * (rad + dRadP) - 10.0;
-        const wyr = glCalderaPeakH(wxr, wzr, rad + dRadP);
-        const sax = wxa - wx, say = wya - wy, saz = wza - wz;
-        const srx = wxr - wx, sry = wyr - wy, srz = wzr - wz;
-        const stepRad = glClamp(0.95 * Math.max(Math.hypot(sax, say, saz), Math.hypot(srx, sry, srz)), 1.2, 11.5);
-        let nx = say * srz - saz * sry, ny = saz * srx - sax * srz, nz = sax * sry - say * srx;
-        if (ny < 0) { nx = -nx; ny = -ny; nz = -nz; }
-        const nl = Math.hypot(nx, ny, nz) || 1.0;
-        nx /= nl; ny /= nl; nz /= nl;
-        const snow = glSmooth(24.0, 44.0, wy) * glSmooth(0.28, 0.62, ny);
-        const o = idx * 12;
-        out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = stepRad;
-        out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(0.86, 0.32, snow);
-        out[o + 8] = glMix(0.15, 0.90, snow); out[o + 9] = glMix(0.14, 0.92, snow); out[o + 10] = glMix(0.21, 0.97, snow);
-        out[o + 11] = glClamp(0.38 + wy * 0.0055, 0.28, 1.0);
-        idx++;
-      }
-    }
-
-    // Zone 3: 20 Foreground Glacial Boulders (2048-pt Fibonacci lattice with true tangent normals!)
+    // FG Zone 3: 20 Foreground Glacial Boulders (2048-pt Fibonacci lattice with true tangent normals!)
     const bp0 = new Float64Array(3), bp1 = new Float64Array(3), bp2 = new Float64Array(3);
     for (let bi = 0; bi < 20; bi++) {
       const info = glCalderaBoulderInfo(bi);
@@ -5790,14 +5731,14 @@ vec3 btAgx(vec3 colorIn) {
         let cr = glMix(0.21, 0.11, moss), cg = glMix(0.20, 0.31, moss), cb = glMix(0.20, 0.09, moss);
         cr = glMix(cr, 0.05, wet); cg = glMix(cg, 0.06, wet); cb = glMix(cb, 0.08, wet);
         const o = idx * 12;
-        out[o] = bp0[0]; out[o + 1] = wy; out[o + 2] = bp0[2]; out[o + 3] = spRad;
-        out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(0.84, 0.08, wet);
-        out[o + 8] = cr; out[o + 9] = cg; out[o + 10] = cb; out[o + 11] = glClamp(0.32 + ny * 0.48 + wy * 0.08, 0.20, 1.0);
+        outFg[o] = bp0[0]; outFg[o + 1] = wy; outFg[o + 2] = bp0[2]; outFg[o + 3] = spRad;
+        outFg[o + 4] = nx; outFg[o + 5] = ny; outFg[o + 6] = nz; outFg[o + 7] = glMix(0.84, 0.08, wet);
+        outFg[o + 8] = cr; outFg[o + 9] = cg; outFg[o + 10] = cb; outFg[o + 11] = glClamp(0.32 + ny * 0.48 + wy * 0.08, 0.20, 1.0);
         idx++;
       }
     }
 
-    // Zone 4: Shoreline Bank & Meadow (280x140 polar grid with true slope finite-diff normals!)
+    // FG Zone 4: Shoreline Bank & Meadow (280x140 polar grid with true slope finite-diff normals!)
     for (let ir = 0; ir < 140; ir++) {
       for (let ia = 0; ia < 280; ia++) {
         const j0 = ((glMoteHash(idx * 3 + 11) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
@@ -5822,13 +5763,79 @@ vec3 btAgx(vec3 colorIn) {
         const dRad = 36.0 / 140.0;
         const spRad = glClamp(0.95 * Math.max(dArc, dRad * 1.35) * slopeStretch, 0.28, 1.35);
         const o = idx * 12;
-        out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = spRad;
-        out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(0.82, 0.12, wet);
-        out[o + 8] = cr; out[o + 9] = cg; out[o + 10] = cb; out[o + 11] = glClamp(0.42 + wy * 0.12, 0.22, 1.0);
+        outFg[o] = wx; outFg[o + 1] = wy; outFg[o + 2] = wz; outFg[o + 3] = spRad;
+        outFg[o + 4] = nx; outFg[o + 5] = ny; outFg[o + 6] = nz; outFg[o + 7] = glMix(0.82, 0.12, wet);
+        outFg[o + 8] = cr; outFg[o + 9] = cg; outFg[o + 10] = cb; outFg[o + 11] = glClamp(0.42 + wy * 0.12, 0.22, 1.0);
         idx++;
       }
     }
-    return out;
+
+    // FAR Zone 1: Full 360-deg Amphitheater Rim Cliffs (480x160 -> Hardware Early-Z!)
+    let fidx = 0;
+    for (let it = 0; it < 160; it++) {
+      for (let ia = 0; ia < 480; ia++) {
+        const j0 = ((glMoteHash((fidx + 131072) * 3 + 11) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
+        const j1 = ((glMoteHash((fidx + 131072) * 7 + 37) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
+        const ang = ((ia + 0.5 + j0) / 480.0) * 6.2831853;
+        const t = (it + 0.5 + j1) / 160.0;
+        glCalderaCliffPos(ang, t, p0);
+        glCalderaCliffPos(ang + 6.2831853 / 480.0, t, pa);
+        glCalderaCliffPos(ang, Math.min(0.999, t + 1.0 / 160.0), pu);
+        const ax = pa[0] - p0[0], ay = pa[1] - p0[1], az = pa[2] - p0[2];
+        const tx = pu[0] - p0[0], ty = pu[1] - p0[1], tz = pu[2] - p0[2];
+        const stepRad = glClamp(0.92 * Math.max(Math.hypot(ax, ay, az), Math.hypot(tx, ty, tz)), 0.42, 4.2);
+        let nx = ty * az - tz * ay, ny = tz * ax - tx * az, nz = tx * ay - ty * ax;
+        if (nx * (-p0[0]) + nz * (-(p0[2] + 8.0)) < 0) { nx = -nx; ny = -ny; nz = -nz; }
+        const nl = Math.hypot(nx, ny, nz) || 1.0;
+        nx /= nl; ny /= nl; nz /= nl;
+        const wy = p0[1];
+        const nDt = glMoteFbm2(p0[0] * 0.16 + wy * 0.12, p0[2] * 0.16);
+        const strata = Math.sin(wy * 1.05 + nDt * 3.0) * 0.5 + 0.5;
+        let cr = glMix(0.13, 0.42, strata), cg = glMix(0.11, 0.25, strata), cb = glMix(0.15, 0.20, strata);
+        const snow = glSmooth(27.0, 37.0, wy) * glSmooth(0.22, 0.68, ny + t * 0.35);
+        cr = glMix(cr, 0.88, snow); cg = glMix(cg, 0.90, snow); cb = glMix(cb, 0.96, snow);
+        const wet = (1.0 - glSmooth(0.0, 1.9, wy)) * 0.72;
+        cr = glMix(cr, 0.06, wet); cg = glMix(cg, 0.07, wet); cb = glMix(cb, 0.09, wet);
+        const o = fidx * 12;
+        outFar[o] = p0[0]; outFar[o + 1] = wy; outFar[o + 2] = p0[2]; outFar[o + 3] = stepRad;
+        outFar[o + 4] = nx; outFar[o + 5] = ny; outFar[o + 6] = nz; outFar[o + 7] = glMix(glMix(0.88, 0.36, snow), 0.10, wet);
+        outFar[o + 8] = cr; outFar[o + 9] = cg; outFar[o + 10] = cb; outFar[o + 11] = glClamp(0.24 + t * 0.56 + strata * 0.18, 0.18, 1.0);
+        fidx++;
+      }
+    }
+
+    // FAR Zone 2: Distant Snow-Capped Alpine Mountain Ring (512x160 -> Hardware Early-Z!)
+    const dAngP = 6.2831853 / 512.0;
+    const dRadP = 184.0 / 160.0;
+    for (let ir = 0; ir < 160; ir++) {
+      for (let ia = 0; ia < 512; ia++) {
+        const j0 = ((glMoteHash((fidx + 131072) * 3 + 11) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
+        const j1 = ((glMoteHash((fidx + 131072) * 7 + 37) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
+        const ang = ((ia + 0.5 + j0) / 512.0) * 6.2831853;
+        const rad = 82.0 + ((ir + 0.5 + j1) / 160.0) * 184.0;
+        const wx = Math.cos(ang) * rad; const wz = Math.sin(ang) * rad - 10.0;
+        const wy = glCalderaPeakH(wx, wz, rad);
+        const wxa = Math.cos(ang + dAngP) * rad, wza = Math.sin(ang + dAngP) * rad - 10.0;
+        const wya = glCalderaPeakH(wxa, wza, rad);
+        const wxr = Math.cos(ang) * (rad + dRadP), wzr = Math.sin(ang) * (rad + dRadP) - 10.0;
+        const wyr = glCalderaPeakH(wxr, wzr, rad + dRadP);
+        const sax = wxa - wx, say = wya - wy, saz = wza - wz;
+        const srx = wxr - wx, sry = wyr - wy, srz = wzr - wz;
+        const stepRad = glClamp(0.95 * Math.max(Math.hypot(sax, say, saz), Math.hypot(srx, sry, srz)), 1.2, 11.5);
+        let nx = say * srz - saz * sry, ny = saz * srx - sax * srz, nz = sax * sry - say * srx;
+        if (ny < 0) { nx = -nx; ny = -ny; nz = -nz; }
+        const nl = Math.hypot(nx, ny, nz) || 1.0;
+        nx /= nl; ny /= nl; nz /= nl;
+        const snow = glSmooth(24.0, 44.0, wy) * glSmooth(0.28, 0.62, ny);
+        const o = fidx * 12;
+        outFar[o] = wx; outFar[o + 1] = wy; outFar[o + 2] = wz; outFar[o + 3] = stepRad;
+        outFar[o + 4] = nx; outFar[o + 5] = ny; outFar[o + 6] = nz; outFar[o + 7] = glMix(0.86, 0.32, snow);
+        outFar[o + 8] = glMix(0.15, 0.90, snow); outFar[o + 9] = glMix(0.14, 0.92, snow); outFar[o + 10] = glMix(0.21, 0.97, snow);
+        outFar[o + 11] = glClamp(0.38 + wy * 0.0055, 0.28, 1.0);
+        fidx++;
+      }
+    }
+    return { fg: outFg, far: outFar };
   }
 
   function unpackWasmSplatsForGl(mf) {
@@ -6290,8 +6297,16 @@ flat out float v_rough;
 flat out float v_ao;
 flat out float v_rad;
 flat out float v_sh;
-${GLSL_MOTE_SHARED}
 void main() {
+  // Fast backface + distance exit FIRST before any other math.
+  vec3 rel = a_pos_rad.xyz - u_eye;
+  float radW = a_pos_rad.w * 1.15;
+  float zc = dot(rel, u_ahead);
+  float zNear = 0.15; float zFar = 360.0;
+  if (zc + radW <= zNear || zc >= zFar || dot(a_nrm_rough.xyz, rel) >= 0.0) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
   // Skip coarse static macro splats replaced by dynamic camera-following micro-LOD pass.
   if (u_near_meadow.w < 0.5 && u_dims.z > 0.5) {
     if (u_near_meadow.z > 0.0 && a_pos_rad.y < 6.0 && a_pos_rad.w > 0.16 &&
@@ -6304,14 +6319,6 @@ void main() {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
     }
-  }
-  vec3 rel = a_pos_rad.xyz - u_eye;
-  float radW = a_pos_rad.w * 1.15;
-  float zc = dot(rel, u_ahead);
-  float zNear = 0.15; float zFar = 360.0;
-  if (zc + radW <= zNear || zc >= zFar || dot(a_nrm_rough.xyz, rel) >= 0.0) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    return;
   }
   // Exact 4-plane frustum cull BEFORE projection — kills 99% of near-plane overdraw!
   float sideX = dot(rel, u_right);
@@ -6374,25 +6381,25 @@ void main() {
   v_col = a_col_ao.rgb;
   v_ao = a_col_ao.w;
   v_rad = radW;
-  // Evaluate caldera arch/cliff shadow ONCE per visible splat in vertex shader (50x faster than per-fragment raymarch!)
+  // O(1) analytic stone-arch plane shadow (ZERO loops, ZERO noise in vertex shader -> locked 60 FPS!).
   vec3 sunDir = normalize(u_sun);
   float ndlV = dot(a_nrm_rough.xyz, sunDir);
-  if (ndlV > -0.15 && u_dims.z > 0.5) {
-    float occ = 0.0; float tS = 1.0;
-    for (int si = 0; si < 6; si++) {
-      vec3 sp = a_pos_rad.xyz + sunDir * tS;
-      float dA = m_arch_dist(sp);
-      if (dA < 1.8) occ = max(occ, clamp((1.8 - dA) * 0.58, 0.0, 1.0));
-      float pr = length(vec2(sp.x, sp.z + 8.0));
-      if (pr > 34.0 && pr < 74.0 && sp.z < 22.0) {
-        float rimH = 26.0 + m_vnoise(vec2(atan(sp.z, sp.x) * 2.4, 1.3)) * 28.0;
-        if (sp.y < rimH) occ = max(occ, clamp((rimH - sp.y) * 0.16, 0.0, 0.9));
+  if (ndlV > -0.1 && u_dims.z > 0.5) {
+    float occ = 0.0;
+    if (abs(sunDir.z) > 0.05) {
+      float tArch = (-4.0 - a_pos_rad.z) / sunDir.z;
+      if (tArch > 0.6 && tArch < 80.0) {
+        vec3 pA = a_pos_rad.xyz + sunDir * tArch;
+        float uN = clamp(pA.x * (1.0 / 22.8), -1.0, 1.0);
+        float au = abs(uN);
+        vec3 sp = vec3(uN * 22.8, 22.4 * (1.0 - au * au * 1.04) + sin(uN * 3.1) * 0.85, -4.0 + sin(uN * 2.2) * 2.1);
+        float dA = length(pA - sp) - (2.15 + au * au * 3.35);
+        occ = clamp((2.0 - dA) * 0.52, 0.0, 0.92);
       }
-      tS += 4.2 + float(si) * 1.1;
     }
-    v_sh = mix(1.0, 0.10, occ);
+    v_sh = mix(1.0, 0.14, occ);
   } else {
-    v_sh = (ndlV > 0.0) ? 1.0 : 0.10;
+    v_sh = (ndlV > 0.0) ? 1.0 : 0.12;
   }
 }`,
       `#version 300 es
@@ -6471,6 +6478,107 @@ void main() {
 }`
     );
 
+    // Ultra-fast Hardware Early-Z program for Far Cliffs & Mountains (NO gl_FragDepth -> 100% HW Hi-Z/Early-Z rejection behind foreground!)
+    const progMoteFar = compileGlProgram(
+      gl,
+      `#version 300 es
+precision highp float;
+layout(location = 0) in vec4 a_pos_rad;
+layout(location = 1) in vec4 a_nrm_rough;
+layout(location = 2) in vec4 a_col_ao;
+uniform vec3 u_eye;
+uniform vec3 u_right;
+uniform vec3 u_up;
+uniform vec3 u_ahead;
+uniform vec3 u_sun;
+uniform vec4 u_params;
+uniform vec4 u_dims;
+out vec2 v_tri;
+flat out vec3 v_col_lit;
+void main() {
+  vec3 rel = a_pos_rad.xyz - u_eye;
+  float radW = a_pos_rad.w * 1.15;
+  float zc = dot(rel, u_ahead);
+  float zNear = 0.15; float zFar = 360.0;
+  if (zc <= radW + zNear || zc >= zFar || dot(a_nrm_rough.xyz, rel) >= 0.0) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  float sideX = dot(rel, u_right);
+  float sideY = dot(rel, u_up);
+  float tanX = (u_dims.x * 0.5) / max(u_params.x, 1.0);
+  float tanY = (u_dims.y * 0.5) / max(u_params.x, 1.0);
+  if (abs(sideX) > zc * tanX + radW * sqrt(1.0 + tanX * tanX) ||
+      abs(sideY) > zc * tanY + radW * sqrt(1.0 + tanY * tanY)) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  vec2 tri;
+  if (gl_VertexID == 0) tri = vec2(-1.73205, -1.0);
+  else if (gl_VertexID == 1) tri = vec2(1.73205, -1.0);
+  else tri = vec2(0.0, 2.0);
+  float invZ = 1.0 / zc;
+  vec2 sc = vec2(2.0 * u_params.x / u_dims.x, 2.0 * u_params.x / u_dims.y);
+  vec2 center = vec2(sideX, sideY) * sc * invZ;
+  float nR = dot(a_nrm_rough.xyz, u_right);
+  float nU = dot(a_nrm_rough.xyz, u_up);
+  float nA = dot(a_nrm_rough.xyz, u_ahead);
+  float tiltX = sideX * invZ;
+  float tiltY = sideY * invZ;
+  float fx = nR - tiltX * nA;
+  float fy = nU - tiltY * nA;
+  float nearZ = max(zNear, zc - radW * sqrt(max(0.0, 1.0 - nA * nA)));
+  vec2 halfE = vec2(
+    sqrt(max(0.04, 1.0 + tiltX * tiltX - fx * fx)),
+    sqrt(max(0.04, 1.0 + tiltY * tiltY - fy * fy))
+  ) * (radW / nearZ) * sc * 1.06;
+  halfE = max(halfE, vec2(1.15 / u_dims.x, 1.15 / u_dims.y));
+  float depth01 = clamp((zc - zNear) / (zFar - zNear), 0.0, 0.9997);
+  gl_Position = vec4(center + tri * halfE, depth01 * 2.0 - 1.0, 1.0);
+  v_tri = tri;
+  // Pre-shade distant cliff/mountain splats ONCE in vertex shader -> 2-instruction Early-Z fragment shader!
+  vec3 n = a_nrm_rough.xyz;
+  vec3 sunDir = normalize(u_sun);
+  vec3 rayDir = normalize(rel);
+  float ndl = max(0.0, dot(n, sunDir));
+  vec3 sunTint = mix(vec3(1.38, 0.46, 0.14), vec3(1.08, 0.92, 0.76), clamp(sunDir.y * 2.2, 0.0, 1.0));
+  float skyF = clamp(0.5 + n.y * 0.5, 0.0, 1.0) * a_col_ao.w;
+  vec3 skyAmb = mix(vec3(0.035, 0.045, 0.12), vec3(0.075, 0.14, 0.36), skyF) * 0.52;
+  vec3 bounce = vec3(0.10, 0.045, 0.025) * (clamp(0.5 - n.y * 0.5, 0.0, 1.0) * a_col_ao.w);
+  vec3 col = a_col_ao.rgb * (sunTint * (ndl * 2.15) + skyAmb + bounce);
+  float hz = clamp(1.0 - exp(-max(0.0, zc - 68.0) * 0.0042), 0.0, 0.62);
+  vec3 fogCol = mix(vec3(0.24, 0.13, 0.24), sunTint * 0.52, pow(max(1e-5, dot(rayDir, sunDir)), 8.0) * 0.55);
+  col = mix(col, fogCol, hz) * u_params.w;
+  // Inline fast AgX output in vertex shader
+  vec3 c0 = pow(max(col, vec3(0.0)), vec3(1.14));
+  mat3 mIn = mat3(vec3(0.84247906, 0.04232824, 0.04237565), vec3(0.07843360, 0.87846864, 0.07843360), vec3(0.07922375, 0.07916613, 0.87914297));
+  mat3 mOut = mat3(vec3(1.19687901, -0.05289685, -0.05297164), vec3(-0.09802088, 1.15190313, -0.09804345), vec3(-0.09902974, -0.09896118, 1.15107367));
+  vec3 v = clamp((log2(max(mIn * c0, vec3(1e-10))) + 12.47393) / 16.5, 0.0, 1.0);
+  vec3 x2 = v * v; vec3 x4 = x2 * x2;
+  v = 15.5 * x4 * x2 - 40.14 * x4 * v + 31.96 * x4 - 6.868 * x2 * v + 0.4298 * x2 + 0.1191 * v - 0.00232;
+  v_col_lit = pow(clamp(mOut * v, 0.0, 1.0), vec3(1.0 / 2.2));
+}`,
+      `#version 300 es
+precision mediump float;
+in vec2 v_tri;
+flat in vec3 v_col_lit;
+out vec4 o_col;
+void main() {
+  if (dot(v_tri, v_tri) > 1.0) discard;
+  o_col = vec4(v_col_lit, 1.0);
+}`
+    );
+
+    const locMFar = {
+      eye: gl.getUniformLocation(progMoteFar, "u_eye"),
+      right: gl.getUniformLocation(progMoteFar, "u_right"),
+      up: gl.getUniformLocation(progMoteFar, "u_up"),
+      ahead: gl.getUniformLocation(progMoteFar, "u_ahead"),
+      sun: gl.getUniformLocation(progMoteFar, "u_sun"),
+      params: gl.getUniformLocation(progMoteFar, "u_params"),
+      dims: gl.getUniformLocation(progMoteFar, "u_dims"),
+    };
+
     const locMBg = {
       eye: gl.getUniformLocation(progMoteBg, "u_eye"),
       right: gl.getUniformLocation(progMoteBg, "u_right"),
@@ -6507,11 +6615,14 @@ void main() {
     }
     const vboMoteSplat = gl.createBuffer();
     const vaoMoteSplat = makeInstSplatVao(vboMoteSplat);
+    const vboMoteFar = gl.createBuffer();
+    const vaoMoteFar = makeInstSplatVao(vboMoteFar);
     const vboMoteNear = gl.createBuffer();
     const vaoMoteNear = makeInstSplatVao(vboMoteNear);
     const glMoteNearScratch = new Float32Array(20000 * 12);
     let glMoteSceneVer = -1;
     let glMoteSplatCount = 0;
+    let glMoteFarCount = 0;
     let glMoteNearCount = 0;
     let glMoteNearEyeX = 1e9, glMoteNearEyeY = 1e9, glMoteNearEyeZ = 1e9;
     let glMoteNearMeta = { focusX: 0, focusZ: 0, boulderX: 0, boulderY: -999, boulderZ: 0, boulderCutR: 0 };
@@ -6993,10 +7104,21 @@ void main() {
         const isCaldera = mf.sceneKind === 0;
         if (mf.sceneVersion !== glMoteSceneVer) {
           glMoteSceneVer = mf.sceneVersion;
-          const data = isCaldera ? buildGlCalderaSplats() : unpackWasmSplatsForGl(mf);
-          glMoteSplatCount = data.length / 12;
-          gl.bindBuffer(gl.ARRAY_BUFFER, vboMoteSplat);
-          gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+          if (isCaldera) {
+            const split = buildGlCalderaSplats();
+            glMoteSplatCount = split.fg.length / 12;
+            glMoteFarCount = split.far.length / 12;
+            gl.bindBuffer(gl.ARRAY_BUFFER, vboMoteSplat);
+            gl.bufferData(gl.ARRAY_BUFFER, split.fg, gl.STATIC_DRAW);
+            gl.bindBuffer(gl.ARRAY_BUFFER, vboMoteFar);
+            gl.bufferData(gl.ARRAY_BUFFER, split.far, gl.STATIC_DRAW);
+          } else {
+            const data = unpackWasmSplatsForGl(mf);
+            glMoteSplatCount = data.length / 12;
+            glMoteFarCount = 0;
+            gl.bindBuffer(gl.ARRAY_BUFFER, vboMoteSplat);
+            gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+          }
           glMoteNearEyeX = 1e9;
           glMoteNearCount = 0;
         }
@@ -7041,7 +7163,7 @@ void main() {
         gl.bindVertexArray(vaoEmpty);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-        // Pass 2: Hardware Instanced Oriented-Quad Splats (ZERO gl_PointSize square clamp, ZERO near-plane holes!)
+        // Pass 2: Front-to-Back Instanced Oriented-Triangle Splats (Near -> FG -> Far Early-Z!)
         let moteDraws = 1;
         if (glMoteSplatCount > 0) {
           gl.useProgram(progMoteSplat);
@@ -7054,11 +7176,7 @@ void main() {
           gl.uniform3f(locMSp.skyHor, uF32[60], uF32[61], uF32[62]);
           gl.uniform4f(locMSp.params, focal, uF32[43], uF32[31], uF32[27]);
           gl.uniform4f(locMSp.dims, canvas.width, canvas.height, isCaldera ? 1.0 : 0.0, magenta);
-          gl.uniform4f(locMSp.nearMeadow, glMoteNearMeta.focusX, glMoteNearMeta.focusZ, isCaldera && glMoteNearCount > 0 ? 6.6 : 0.0, 0.0);
-          gl.uniform4f(locMSp.nearBoulder, glMoteNearMeta.boulderX, glMoteNearMeta.boulderY, glMoteNearMeta.boulderZ, isCaldera && glMoteNearCount > 0 ? glMoteNearMeta.boulderCutR : 0.0);
-          gl.bindVertexArray(vaoMoteSplat);
-          gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, glMoteSplatCount);
-          moteDraws++;
+          // Draw closest micro-LOD FIRST to populate Z-buffer for foreground & far passes!
           if (isCaldera && glMoteNearCount > 0) {
             gl.uniform4f(locMSp.nearMeadow, glMoteNearMeta.focusX, glMoteNearMeta.focusZ, 0.0, 1.0);
             gl.uniform4f(locMSp.nearBoulder, 0.0, -999.0, 0.0, 0.0);
@@ -7066,9 +7184,28 @@ void main() {
             gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, glMoteNearCount);
             moteDraws++;
           }
+          gl.uniform4f(locMSp.nearMeadow, glMoteNearMeta.focusX, glMoteNearMeta.focusZ, isCaldera && glMoteNearCount > 0 ? 6.6 : 0.0, 0.0);
+          gl.uniform4f(locMSp.nearBoulder, glMoteNearMeta.boulderX, glMoteNearMeta.boulderY, glMoteNearMeta.boulderZ, isCaldera && glMoteNearCount > 0 ? glMoteNearMeta.boulderCutR : 0.0);
+          gl.bindVertexArray(vaoMoteSplat);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, glMoteSplatCount);
+          moteDraws++;
+        }
+        // Pass 3: Far Cliffs & Alpine Mountains with Hardware Early-Z (ZERO hidden overdraw when turning around!)
+        if (isCaldera && glMoteFarCount > 0) {
+          gl.useProgram(progMoteFar);
+          gl.uniform3f(locMFar.eye, eyeX, eyeY, eyeZ);
+          gl.uniform3f(locMFar.right, uF32[8], uF32[9], uF32[10]);
+          gl.uniform3f(locMFar.up, uF32[12], uF32[13], uF32[14]);
+          gl.uniform3f(locMFar.ahead, uF32[16], uF32[17], uF32[18]);
+          gl.uniform3f(locMFar.sun, uF32[20], uF32[21], uF32[22]);
+          gl.uniform4f(locMFar.params, focal, uF32[43], uF32[31], uF32[27]);
+          gl.uniform4f(locMFar.dims, canvas.width, canvas.height, 1.0, magenta);
+          gl.bindVertexArray(vaoMoteFar);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, glMoteFarCount);
+          moteDraws++;
         }
         gl.bindVertexArray(null);
-        return { draws: moteDraws, tris: glMoteSplatCount + (isCaldera ? glMoteNearCount : 0) };
+        return { draws: moteDraws, tris: glMoteSplatCount + glMoteFarCount + (isCaldera ? glMoteNearCount : 0) };
       },
       render(frame) {
         ensurePostTargets(canvas.width, canvas.height);
@@ -7298,9 +7435,9 @@ void main() {
         destroyPostTargets();
         gl.deleteFramebuffer(csmFbo); gl.deleteTexture(csmTex);
         [texAlbedo, texNormal, texMr, texAo, texEmissive, texFont].forEach((t) => gl.deleteTexture(t));
-        [vaoEmpty, vao3d, vao2d, instObj.vao, terrainObj.vao, vaoFont, vaoMoteSplat, vaoMoteNear].forEach((v) => gl.deleteVertexArray(v));
-        [cubeVbo, cubeIbo, instObj.vbo, terrainObj.vbo, fontVbo, fontIbo, vbo3d, ibo3d, iboWire, vbo2d, ibo2d, vboMoteSplat, vboMoteNear].forEach((b) => gl.deleteBuffer(b));
-        [progShadow, prog3d, progInst, progSsao, progExtract, progBlur, progComp, progUiRich, progFont, prog2d, progMoteBg, progMoteSplat].forEach((p) => gl.deleteProgram(p));
+        [vaoEmpty, vao3d, vao2d, instObj.vao, terrainObj.vao, vaoFont, vaoMoteSplat, vaoMoteFar, vaoMoteNear].forEach((v) => gl.deleteVertexArray(v));
+        [cubeVbo, cubeIbo, instObj.vbo, terrainObj.vbo, fontVbo, fontIbo, vbo3d, ibo3d, iboWire, vbo2d, ibo2d, vboMoteSplat, vboMoteFar, vboMoteNear].forEach((b) => gl.deleteBuffer(b));
+        [progShadow, prog3d, progInst, progSsao, progExtract, progBlur, progComp, progUiRich, progFont, prog2d, progMoteBg, progMoteSplat, progMoteFar].forEach((p) => gl.deleteProgram(p));
         [progBtFlux, progBtDepth, progBtRender].forEach((p) => p && gl.deleteProgram(p));
         [btTexBed, btTexStateA, btTexStateB, btTexFluxA, btTexFluxB].forEach((t) => t && gl.deleteTexture(t));
         [btFboStateA, btFboStateB, btFboFluxA, btFboFluxB].forEach((f) => f && gl.deleteFramebuffer(f));
