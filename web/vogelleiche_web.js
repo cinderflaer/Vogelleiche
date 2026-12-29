@@ -52,6 +52,14 @@
       ["C / F / B / V", "Toggle Caustics / Foam / Buoys / Inflow"],
       ["P / O / R", "Pause / Auto-orbit / Reset scene"],
     ],
+    5: [
+      ["WASD + Drag", "Fly camera (Space up, Shift down, Arrows turn)"],
+      ["1-5 / N", "World: Caldera / Matterhorn / Canyon / Archipelago / Fjord"],
+      ["O", "10s cinematic flythrough"],
+      ["T", "Animate sun time-of-day arc"],
+      ["Q", "Preset: AAA-Ultra / 1K-Fast"],
+      ["R / F11", "Reset hero shot or toggle fullscreen"],
+    ],
   };
 
   const MOTE_SCENES = ["Aether Caldera", "Planet Alpine", "Glass Marbles", "Overhang Cliff", "Mote World"];
@@ -135,13 +143,18 @@
   let tonemapMode = 0;
   let hasPrevVp = false;
   let gpuBackend = null;
+  let wasmBackendInitDone = false;
   let preferredBackend = "auto";
   let activeBackendKind = "cpu";
   let backendSwitchSeq = 0;
 
   let cachedBuffer = null;
   let imageData = null;
-  let currentDemo = 0;
+  let currentDemo = 5;
+  let aetherCtrl = null;
+  let aetherReady = false;
+  let aetherInitPromise = null;
+  let aetherErr = "";
   let audioEnabled = true;
   let audioCtx = null;
   let dragging = false;
@@ -456,6 +469,67 @@
     updateBackendUi("CPU", `CPU Software — 2D Canvas Pixel Buffer${fallbackNote}`, true);
   }
 
+  function ensureAether(mode) {
+    if (!window.AetherAaa) {
+      aetherErr = "aether_aaa.js missing";
+      return Promise.resolve();
+    }
+    if (!aetherCtrl) {
+      aetherCtrl = window.AetherAaa.createController(viewportFrame);
+    }
+    const targetMode = mode || (preferredBackend === "cpu" ? "auto" : preferredBackend);
+    aetherReady = false;
+    aetherErr = "";
+    aetherInitPromise = aetherCtrl.init(targetMode).then((b) => {
+      aetherReady = true;
+      if (currentDemo === 5 && b) {
+        updateBackendUi(b.shortLabel, `${b.label} — ${b.adapterName} [${b.features}]`, false);
+        syncButtonsUi();
+      }
+    }).catch((err) => {
+      aetherErr = err.message;
+      if (currentDemo === 5) syncButtonsUi();
+    });
+    return aetherInitPromise;
+  }
+
+  function syncPostFxButtonsForDemo() {
+    if (currentDemo === 5 && aetherCtrl) {
+      if (btnAa) {
+        const on = aetherCtrl.isTaa();
+        btnAa.textContent = on ? "TAA" : "TAA Off";
+        btnAa.classList.toggle("is-toggled", on);
+        btnAa.setAttribute("aria-pressed", String(on));
+      }
+      if (btnTonemap) {
+        const tm = aetherCtrl.getTonemap();
+        btnTonemap.textContent = tm === 0 ? "AgX" : "ACES";
+        btnTonemap.classList.toggle("is-toggled", tm === 0);
+      }
+      if (btnBloom) {
+        const gr = aetherCtrl.isGodRays();
+        btnBloom.textContent = "God Rays";
+        btnBloom.classList.toggle("is-toggled", gr);
+        btnBloom.setAttribute("aria-pressed", String(gr));
+      }
+    } else {
+      if (btnAa) {
+        btnAa.textContent = aaMode === 2 ? "SMAA" : aaMode === 1 ? "FXAA" : "AA Off";
+        btnAa.classList.toggle("is-toggled", aaMode !== 0);
+        btnAa.setAttribute("aria-pressed", String(aaMode !== 0));
+      }
+      if (btnTonemap) {
+        btnTonemap.textContent = tonemapMode === 1 ? "AgX" : "ACES";
+        btnTonemap.classList.toggle("is-toggled", tonemapMode === 1);
+      }
+      if (btnBloom) {
+        btnBloom.textContent = "Bloom";
+        btnBloom.classList.toggle("is-toggled", bloomEnabled);
+        btnBloom.setAttribute("aria-pressed", String(bloomEnabled));
+      }
+    }
+  }
+
   function refreshView() {
     if (!wasm) return;
     const buf = wasm.memory.buffer;
@@ -489,12 +563,13 @@
   }
 
   function syncButtonsUi() {
-    if (!wasm) return;
     const locked = document.pointerLockElement === canvas;
     const fs = isFullscreen();
     viewportFrame.classList.toggle("is-fs-locked", fs && locked);
 
-    if (currentDemo === 0) {
+    if (currentDemo === 5) {
+      btnPlay.textContent = aetherCtrl && aetherCtrl.isFlythrough() ? "Stop Flythrough (O)" : "Flythrough (O)";
+    } else if (currentDemo === 0) {
       btnPlay.textContent = "Play & Lock Mouse";
     } else if (currentDemo === 1) {
       btnPlay.textContent = "Focus Game";
@@ -513,7 +588,26 @@
     setButtonLabelWithKbd(btnFullscreen, fs ? "Exit Fullscreen" : "Fullscreen", "F11");
     btnFullscreen.classList.toggle("is-toggled", fs);
     btnFullscreen.setAttribute("aria-pressed", String(fs));
+    syncPostFxButtonsForDemo();
 
+    if (currentDemo === 5) {
+      if (aetherErr) {
+        statusPill.textContent = `Aether AAA error: ${aetherErr}`;
+        statusPill.classList.add("is-error");
+      } else if (!aetherReady) {
+        statusPill.classList.remove("is-error");
+        statusPill.textContent = "Compiling Aether AAA shaders...";
+      } else if (aetherCtrl) {
+        statusPill.classList.remove("is-error");
+        const sc = aetherCtrl.getSceneName();
+        const preset = aetherCtrl.getPresetName();
+        statusPill.textContent = `${sc} (${preset}) — 1-5/N world, O flythrough, T sun, Q preset`;
+      }
+      return;
+    }
+
+    if (!wasm) return;
+    statusPill.classList.remove("is-error");
     if (fs && !locked) {
       statusPill.textContent = "Click canvas to lock mouse (Esc to exit, R to restart)";
     } else if (locked) {
@@ -537,16 +631,53 @@
   function selectDemo(demoId) {
     currentDemo = demoId;
     bhopPitchStep = 0;
+    dragging = false;
     for (const btn of tabButtons) {
       const active = Number(btn.dataset.demo) === demoId;
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-selected", String(active));
     }
     renderControlsLegend(demoId);
+
+    const isAether = demoId === 5;
+    if (canvas) canvas.style.display = isAether ? "none" : "block";
+    if (aetherCtrl) aetherCtrl.setVisible(isAether);
+    if (isAether) {
+      errorOverlay.hidden = true;
+      if (!aetherCtrl || (!aetherReady && !aetherInitPromise)) {
+        ensureAether();
+      } else if (aetherCtrl.getBackend()) {
+        const b = aetherCtrl.getBackend();
+        updateBackendUi(b.shortLabel, `${b.label} — ${b.adapterName} [${b.features}]`, false);
+      }
+      syncButtonsUi();
+      return;
+    }
+
     if (wasm) {
+      if (!wasmBackendInitDone) {
+        wasmBackendInitDone = true;
+        initBackend(preferredBackend || "auto").then(() => {
+          if (currentDemo !== 5) {
+            wasm.vl_init(statePtr, currentDemo, WIDTH, HEIGHT);
+            hasPrevVp = false;
+            syncButtonsUi();
+          } else {
+            canvas.style.display = "none";
+          }
+        });
+        return;
+      }
+      if (gpuBackend) {
+        updateBackendUi(gpuBackend.shortLabel, `${gpuBackend.label} — ${gpuBackend.adapterName} [${gpuBackend.features}]`, false);
+      } else if (activeBackendKind === "cpu") {
+        updateBackendUi("CPU", "CPU Software — 2D Canvas Pixel Buffer", true);
+      }
       wasm.vl_init(statePtr, demoId, WIDTH, HEIGHT);
       hasPrevVp = false;
       syncButtonsUi();
+    } else {
+      statusPill.textContent = "Loading WASM bundle...";
     }
   }
 
@@ -575,11 +706,55 @@
   }
 
   function frame(ts) {
-    if (!wasm) return;
     if (!lastTs) lastTs = ts;
     const dtMs = Math.min(50, Math.max(1, ts - lastTs));
     lastTs = ts;
 
+    if (currentDemo === 5) {
+      if (aetherCtrl && aetherReady) {
+        let forward = 0;
+        let rightMove = 0;
+        let upMove = 0;
+        let turnInput = 0;
+        if (keys.has("KeyW") || keys.has("ArrowUp")) forward += 1;
+        if (keys.has("KeyS") || keys.has("ArrowDown")) forward -= 1;
+        if (keys.has("KeyD")) rightMove += 1;
+        if (keys.has("KeyA")) rightMove -= 1;
+        if (keys.has("Space")) upMove += 1;
+        if (keys.has("ShiftLeft") || keys.has("ShiftRight") || keys.has("KeyC")) upMove -= 1;
+        if (keys.has("ArrowRight")) turnInput += 1;
+        if (keys.has("ArrowLeft")) turnInput -= 1;
+        const dx = mouseDx;
+        const dy = mouseDy;
+        mouseDx = 0;
+        mouseDy = 0;
+        pulseButtons = 0;
+
+        const rect = viewportFrame.getBoundingClientRect();
+        const stats = aetherCtrl.stepAndRender(dtMs, forward, rightMove, upMove, dx, dy, turnInput, rect);
+        if (stats) {
+          fpsFrames++;
+          fpsAccum += dtMs;
+          if (fpsAccum >= 250) {
+            statFps.textContent = String(Math.round((fpsFrames * 1000) / fpsAccum));
+            statTris.textContent = "0";
+            statUps.textContent = String(stats.sceneId + 1);
+            statScore.textContent = stats.presetName;
+            const gpuTxt = stats.gpuMs > 0.01 ? `GPU ${stats.gpuMs.toFixed(2)}ms` : stats.backendKind.toUpperCase();
+            adapterDrawsEl.textContent = `${stats.iw}x${stats.ih}  ${gpuTxt}  CPU ${stats.cpuMs.toFixed(2)}ms  ${stats.sceneName}`;
+            fpsFrames = 0;
+            fpsAccum = 0;
+          }
+        }
+      }
+      rafId = requestAnimationFrame(frame);
+      return;
+    }
+
+    if (!wasm) {
+      rafId = requestAnimationFrame(frame);
+      return;
+    }
     const { forward, right, dx, dy, btn } = collectInputs();
 
     if (currentDemo === 3 && motePtr) {
@@ -734,7 +909,10 @@
 
     ensureAudio();
     if (ev.code === "KeyR") {
-      if (currentDemo === 3 && motePtr) {
+      if (currentDemo === 5 && aetherCtrl) {
+        aetherCtrl.resetScene();
+        syncButtonsUi();
+      } else if (currentDemo === 3 && motePtr) {
         const sc = wasm.vl_mote_stat(motePtr, 3);
         wasm.vl_mote_init(motePtr, sc);
         syncButtonsUi();
@@ -750,6 +928,19 @@
     if (ev.code === "KeyM") {
       audioEnabled = !audioEnabled;
       syncButtonsUi();
+      return;
+    }
+    if (currentDemo === 5 && aetherCtrl) {
+      if (ev.code === "KeyN") { aetherCtrl.nextScene(); syncButtonsUi(); return; }
+      if (ev.code === "KeyO") { aetherCtrl.toggleFlythrough(); syncButtonsUi(); return; }
+      if (ev.code === "KeyT") { aetherCtrl.toggleSunAnim(); syncButtonsUi(); return; }
+      if (ev.code === "KeyQ") { aetherCtrl.toggleQuality(); syncButtonsUi(); return; }
+      if (ev.code === "Digit1") { aetherCtrl.setScene(0); syncButtonsUi(); return; }
+      if (ev.code === "Digit2") { aetherCtrl.setScene(1); syncButtonsUi(); return; }
+      if (ev.code === "Digit3") { aetherCtrl.setScene(2); syncButtonsUi(); return; }
+      if (ev.code === "Digit4") { aetherCtrl.setScene(3); syncButtonsUi(); return; }
+      if (ev.code === "Digit5") { aetherCtrl.setScene(4); syncButtonsUi(); return; }
+      keys.add(ev.code);
       return;
     }
     if (currentDemo === 4 && btPtr && btScratchPtr) {
@@ -804,6 +995,12 @@
   });
 
   viewportFrame.addEventListener("contextmenu", (ev) => ev.preventDefault());
+  viewportFrame.addEventListener("mousedown", (ev) => {
+    if (currentDemo === 5 && ev.button === 0) {
+      dragging = true;
+      if (aetherCtrl) aetherCtrl.getCanvas().focus();
+    }
+  });
   bindCanvasEvents(canvas);
 
   window.addEventListener("mouseup", (ev) => {
@@ -853,12 +1050,25 @@
   for (const btn of backendButtons) {
     btn.addEventListener("click", () => {
       const mode = btn.dataset.backend;
-      if (mode) initBackend(mode);
+      if (!mode) return;
+      preferredBackend = mode;
+      if (currentDemo === 5) {
+        ensureAether(mode);
+        syncButtonsUi();
+      } else {
+        initBackend(mode);
+      }
     });
   }
 
   btnPlay.addEventListener("click", () => {
     ensureAudio();
+    if (currentDemo === 5 && aetherCtrl) {
+      aetherCtrl.toggleFlythrough();
+      aetherCtrl.getCanvas().focus();
+      syncButtonsUi();
+      return;
+    }
     canvas.focus();
     if (currentDemo === 3 && motePtr) {
       wasm.vl_mote_trigger_dive(motePtr);
@@ -879,6 +1089,11 @@
 
   btnRestart.addEventListener("click", () => {
     ensureAudio();
+    if (currentDemo === 5 && aetherCtrl) {
+      aetherCtrl.resetScene();
+      syncButtonsUi();
+      return;
+    }
     pulseButtons |= BTN_RESTART;
   });
 
@@ -916,6 +1131,11 @@
   }
   if (btnBloom) {
     btnBloom.addEventListener("click", () => {
+      if (currentDemo === 5 && aetherCtrl) {
+        aetherCtrl.setGodRays(!aetherCtrl.isGodRays());
+        syncPostFxButtonsForDemo();
+        return;
+      }
       bloomEnabled = !bloomEnabled;
       btnBloom.classList.toggle("is-toggled", bloomEnabled);
       btnBloom.setAttribute("aria-pressed", String(bloomEnabled));
@@ -923,6 +1143,11 @@
   }
   if (btnAa) {
     btnAa.addEventListener("click", () => {
+      if (currentDemo === 5 && aetherCtrl) {
+        aetherCtrl.toggleTaa();
+        syncPostFxButtonsForDemo();
+        return;
+      }
       aaMode = aaMode === 2 ? 1 : aaMode === 1 ? 0 : 2;
       btnAa.textContent = aaMode === 2 ? "SMAA" : aaMode === 1 ? "FXAA" : "AA Off";
       btnAa.classList.toggle("is-toggled", aaMode !== 0);
@@ -931,6 +1156,11 @@
   }
   if (btnTonemap) {
     btnTonemap.addEventListener("click", () => {
+      if (currentDemo === 5 && aetherCtrl) {
+        aetherCtrl.setTonemap(aetherCtrl.getTonemap() === 0 ? 1 : 0);
+        syncPostFxButtonsForDemo();
+        return;
+      }
       tonemapMode = tonemapMode === 0 ? 1 : 0;
       btnTonemap.textContent = tonemapMode === 1 ? "AgX" : "ACES";
       btnTonemap.classList.toggle("is-toggled", tonemapMode === 1);
@@ -957,6 +1187,23 @@
     if (webgpuBtn && !(window.VogelleicheGpu && window.VogelleicheGpu.hasWebGpu())) {
       webgpuBtn.disabled = true;
       webgpuBtn.title = "WebGPU (navigator.gpu) is not available in this browser";
+    }
+
+    const params = new URLSearchParams(window.location.search);
+    const reqBackend = params.get("backend");
+    const reqDemo = params.get("demo");
+    if (reqDemo !== null) {
+      const d = Number(reqDemo);
+      if (d >= 0 && d <= 5) currentDemo = d;
+    }
+    if (reqBackend) preferredBackend = reqBackend;
+
+    // Launch Aether AAA immediately with zero WASM stall!
+    if (currentDemo === 5) {
+      statWasm.textContent = "0 KB (GPU)";
+      selectDemo(5);
+      ensureAether(preferredBackend === "cpu" ? "auto" : preferredBackend);
+      rafId = requestAnimationFrame(frame);
     }
 
     try {
@@ -1033,22 +1280,19 @@
       imageData = null;
       lastTs = 0;
 
-      const params = new URLSearchParams(window.location.search);
-      const reqBackend = params.get("backend");
-      const reqDemo = params.get("demo");
-      if (reqDemo !== null) {
-        const d = Number(reqDemo);
-        if (d >= 0 && d <= 4) currentDemo = d;
+      if (currentDemo !== 5) {
+        wasmBackendInitDone = true;
+        await initBackend(preferredBackend || "auto");
+        selectDemo(currentDemo);
       }
-
-      await initBackend(reqBackend || "auto");
-      selectDemo(currentDemo);
-      rafId = requestAnimationFrame(frame);
+      if (!rafId) rafId = requestAnimationFrame(frame);
     } catch (err) {
-      statusPill.textContent = "WASM failed to load";
-      statusPill.classList.add("is-error");
-      errorDetail.textContent = err.message;
-      errorOverlay.hidden = false;
+      if (currentDemo !== 5) {
+        statusPill.textContent = "WASM failed to load";
+        statusPill.classList.add("is-error");
+        errorDetail.textContent = err.message;
+        errorOverlay.hidden = false;
+      }
     }
   }
 
