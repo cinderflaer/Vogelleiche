@@ -7,7 +7,7 @@
   <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood-v0.0.26-18181b?style=flat-square" alt="Blood v0.0.26"></a>
   <!-- BLOOD-STATS:START -->
   <a href="#engine-packages"><img src="https://img.shields.io/badge/Packages-73%20lib%20%2B%208%20examples-18181b?style=flat-square" alt="73 Library Packages + 8 Examples"></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-622%2F622-2f855a?style=flat-square" alt="622/622 Tests Passing"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-623%2F623-2f855a?style=flat-square" alt="623/623 Tests Passing"></a>
   <!-- BLOOD-STATS:END -->
   <a href="/LICENSE"><img src="https://img.shields.io/badge/License-MIT-18181b?style=flat-square" alt="MIT License"></a>
 </p>
@@ -24,18 +24,18 @@
   <a href="/docs/README.md">Docs</a>
 </p>
 
-**Vogelleiche** is a code-first, data-driven game engine and ECS library written in Pure Blood `v0.0.26` with hardware-accelerated **Vulkan 1.2+** (native Linux) and **WebGPU / WebGL2** (browser WASM32) rendering & compute support. Zero Rust/Cargo toolchain, zero UI editor, and zero `std.Unsafe` across all `648` `.blood` files; native GPU/windowing FFI is isolated inside a single backend crate (`vogelleiche_gpu_vulkan`, `+6,735` LOC C11).
+**Vogelleiche** is a code-first, data-driven game engine and ECS library written in Pure Blood `v0.0.26` with hardware-accelerated **Vulkan 1.2+** (native Linux) and **WebGPU / WebGL2** (browser WASM32) rendering & compute support. Zero Rust/Cargo toolchain, zero UI editor, and zero `std.Unsafe` across all `648` `.blood` files; native GPU/windowing FFI is isolated inside a single backend crate (`vogelleiche_gpu_vulkan`, `+6,797` LOC C11).
 
 Play the three Pure-Blood WebAssembly (`wasm32`, 640×360, `134.0 KB` / `137,217` bytes on `feat/gpu-support`, pending GitHub Pages deploy) demos in your browser: **Blood Arena**, **Space Arcade**, and **PBR 3D Orbit** — backed on `feat/gpu-support` by WebGPU (WGSL GGX PBR + `depth24plus` + `depth32float` PCF shadows + HDR16F bloom/FXAA/AgX + instancing + compute particles) with automatic WebGL2 (GLSL ES 3.00) and CPU Canvas fallbacks (live site at **[cinderflaer.github.io/Vogelleiche](https://cinderflaer.github.io/Vogelleiche/)** serves `main` until merged/deployed).
 
 ### What Ships in the Workspace
 
-- **73 library packages and 8 runnable examples**: `648` `.blood` files (`171,225` LOC), `168` `.wesl` shaders (`28,346` lines), and `6,735` C11 lines in `crates/vogelleiche_gpu_vulkan/csrc/`, pinned to Blood `v0.0.26`.
+- **73 library packages and 8 runnable examples**: `648` `.blood` files (`171,286` LOC), `168` `.wesl` shaders (`28,346` lines), and `6,797` C11 lines in `crates/vogelleiche_gpu_vulkan/csrc/`, pinned to Blood `v0.0.26`.
 - **Hardware GPU rendering & compute**: Pure-Blood SPIR-V 1.3 binary emitter & WGSL/WESL→SPIR-V compiler (`vogelleiche_shader`: 24 modules verified via external `spirv-val --target-env vulkan1.2` in `vsection`), backend-neutral GPU packet/texture/post/compute contracts (`vogelleiche_render`), native Linux Vulkan 1.2+ backend with X11/XWayland + Wayland swapchain windows (`vogelleiche_gpu_vulkan`: textures/mipmaps, `1024×1024` PCF shadows, HDR16F Bloom/FXAA/AgX, R8 glyph SDF UI, instancing, 4-bone skinning, compute particles & frustum culling), and browser WebGPU + WebGL2 fallback (`vogelleiche_web` + `web/vogelleiche_gpu.js`). Verified live on `AMD Radeon RX 9060 XT (RADV GFX1200)` (`16304 MiB VRAM`, Vulkan API `1.4.363`, `compute_scale` `1024` elements `max_err=0.0`, live `compile_wgsl_to_spirv` compute `128` elements `max_err=0.0`).
 - **Zero-unsafe typed ECS**: Generational `TypedStore<T>`, `TypedWorld`, `query1..3`, `BlobVec` over linear `OwningPtr`, `Observer` bubbling via `ChildOf`, `ComponentHooks`, and `ParallelScheduleExecutor`.
 - **Simulation, world & audio subsystems**: 2D/3D rigid-body physics + joints/ragdolls (`vogelleiche_physics`), QuadTree/Octree/BVH (`vogelleiche_spatial`), A*/NavMesh/BehaviorTree (`vogelleiche_ai`), GPU-ready particles (`vogelleiche_particles`), WFC/autotile tilemaps (`vogelleiche_tilemap`), chunked LOD terrain + erosion (`vogelleiche_terrain`), OBB decals (`vogelleiche_decal`), CPU lightmap baker (`vogelleiche_lightmap`), audio DSP/Freeverb/HRTF/bus graph, and ABSM/BlendSpace animation.
 - **Native codecs and OS drivers**: Pure-Blood PNG (zlib/DEFLATE), TrueType (`.ttf`) glyph rasterizer, glTF 2.0/GLB, RON, WAV/PipeWire audio, Linux `evdev` gamepads, Wayland/X11 clipboard, and a live TCP VRP server.
-- **Modular library boundary**: `72` of `73` library packages declare `caps: []` (only the top-level `vogelleiche` SDK requests `.Stdio`). All `622` tests pass under `blood test --all-reaching`, alongside `blood check`, `blood lint` (0 warnings), and the `134.0 KB` WASM32 bundle build.
+- **Modular library boundary**: `72` of `73` library packages declare `caps: []` (only the top-level `vogelleiche` SDK requests `.Stdio`). All `623` tests pass under `blood test --all-reaching`, alongside `blood check`, `blood lint` (0 warnings), and the `134.0 KB` WASM32 bundle build.
 
 ---
 
@@ -82,7 +82,7 @@ Requires **Blood `v0.0.26`** and **Clang 16+**. Run every command from the repos
 git clone https://github.com/cinderflaer/Vogelleiche.git
 cd Vogelleiche
 
-# Run all 622 unit and integration tests across all 81 workspace packages
+# Run all 623 unit and integration tests across all 81 workspace packages
 blood test --all-reaching
 
 # Type-check, ownership-check, and lint the workspace
@@ -192,7 +192,7 @@ All **73** engine library packages on `feat/gpu-support`:
 | **7–8 · Render & 3D** | [`vogelleiche_sprite`](/crates/vogelleiche_sprite/README.md) | 7 | 1,630 | 8 | — | `Anchor`, 9-slice & tiled `TextureSlicer`, `Sprite`, `Text2d`/`Text2dShadow`, `BoundingBox` & `AlphaThreshold` `pick_sprite` |
 | **7–8 · Render & 3D** | [`vogelleiche_sprite_render`](/crates/vogelleiche_sprite_render/README.md) | 7 | 1,215 | 5 | 16 | `SpriteBatcher` z-sorting & texture batching, `Mesh2dUniform`, `ColorMaterial2d`, `TilemapChunkRender` & `16` `.wesl` shaders |
 | **7–8 · Render & 3D** | [`vogelleiche_render`](/crates/vogelleiche_render/README.md) | 18 | 5,473 | 17 | 11 | `RenderGraph` DAG, `Sorted`/`BinnedRenderPhase`, `DynamicUniformBuffer`, `SlabAllocator`, GPU packet/texture/shadow/post/instancing/particle/skinning contracts & `11` `.wesl` shaders |
-| **7–8 · Render & 3D** | `vogelleiche_gpu_vulkan` | 7 | 2,749 | 12 | — | Isolated native Linux Vulkan 1.2+ backend (textures/mipmaps, PCF shadows, HDR16F Bloom/FXAA/AgX, glyph SDF UI, instancing, skinning, compute, X11/Wayland; `+6,735` LOC C11 `csrc/`) |
+| **7–8 · Render & 3D** | `vogelleiche_gpu_vulkan` | 7 | 2,810 | 13 | — | Isolated native Linux Vulkan 1.2+ backend (textures/mipmaps, PCF shadows, HDR16F Bloom/FXAA/AgX, glyph SDF UI, instancing, skinning, compute, X11/Wayland; `+6,797` LOC C11 `csrc/`) |
 | **7–8 · Render & 3D** | [`vogelleiche_core_pipeline`](/crates/vogelleiche_core_pipeline/README.md) | 8 | 1,236 | 5 | 13 | Core 2D/3D render graph nodes, depth/normal/motion prepass, deferred lighting, OIT, skybox, 7 tonemappers & `13` `.wesl` shaders |
 | **7–8 · Render & 3D** | [`vogelleiche_anti_alias`](/crates/vogelleiche_anti_alias/README.md) | 7 | 484 | 5 | 4 | `Fxaa`, `SmaaPreset`, `TemporalAntiAliasing` (Halton jitter), `ContrastAdaptiveSharpening` & `4` `.wesl` shaders |
 | **7–8 · Render & 3D** | [`vogelleiche_post_process`](/crates/vogelleiche_post_process/README.md) | 9 | 794 | 6 | 9 | `Bloom`, `DepthOfField`, `MotionBlur`, `AutoExposure`, `ChromaticAberration`, `Vignette`, `LensDistortion` & `9` `.wesl` shaders |
@@ -215,7 +215,7 @@ All **73** engine library packages on `feat/gpu-support`:
 | **10 · Engine SDK & Tooling** | [`vogelleiche_web`](/crates/vogelleiche_web/README.md) | 10 | 1,967 | 11 | — | Freestanding Pure-Blood WebAssembly (`wasm32-unknown-unknown`) runtime: `GpuStream`, textures/PCF shadows, HDR16F post, instancing, compute particles & font atlas |
 | **10 · Engine SDK & Tooling** | [`vogelleiche`](/crates/vogelleiche/README.md) | 8 | 2,081 | 10 | — | Top-level Blood Game Engine SDK: `Game` facade (`build_gpu_frame_packet`), `FrameRenderer` (CPU 2D/3D/UI z-buffer, 5×7 font, ANSI `▀`, PNG/BMP/PPM) & E2E smoke |
 | **Examples** | **8 Standalone Blood Examples** | **31** | **10,311** | **18** | — | `gpu_showcase`, `web_demos` (WASM32), `blood_arena`, `physics_sandbox`, `hello_game`, `space_arcade`, `pbr_3d_scene`, `ecs_remote_ron` |
-| **Total** | **73 Library Packages + 8 Examples** | **648** | **171,225** | **622** | **168** | `blood test --all-reaching` (`622/622`) · `blood check` · `blood lint` · `wasm32` (`134.0 KB`) · `+6,735` C11 LOC |
+| **Total** | **73 Library Packages + 8 Examples** | **648** | **171,286** | **623** | **168** | `blood test --all-reaching` (`623/623`) · `blood check` · `blood lint` · `wasm32` (`134.0 KB`) · `+6,797` C11 LOC |
 
 ---
 

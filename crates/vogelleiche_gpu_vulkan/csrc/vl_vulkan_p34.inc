@@ -13,8 +13,8 @@
 static uint32_t vl_pick_hdr_format(VkPhysicalDevice pd) {
     VkFormatProperties fp = {0};
     g_vk.vkGetPhysicalDeviceFormatProperties(pd, VK_FORMAT_R16G16B16A16_SFLOAT, &fp);
-    /* COLOR_ATTACHMENT (0x80) | SAMPLED_IMAGE (0x01) */
-    if ((fp.optimalTilingFeatures & 0x81u) == 0x81u) {
+    /* COLOR_ATTACHMENT (0x80) | SAMPLED_IMAGE (0x01) | SAMPLED_IMAGE_FILTER_LINEAR (0x1000) */
+    if ((fp.optimalTilingFeatures & 0x1081u) == 0x1081u) {
         return VK_FORMAT_R16G16B16A16_SFLOAT;
     }
     return VK_FORMAT_R8G8B8A8_UNORM;
@@ -570,14 +570,14 @@ int32_t vl_vk_render_hdr_post(uint64_t handle,
     ws[8].dstSet = c->comp_fxaa_ds; ws[8].dstBinding = 2; ws[8].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; ws[8].pBufferInfo = &pu_bi;
     g_vk.vkUpdateDescriptorSets(c->device, 9, ws, 0, NULL);
 
-    g_vk.vkResetFences(c->device, 1, &c->fence);
     g_vk.vkResetCommandBuffer(c->cmd_buf, 0);
     VkCommandBufferBeginInfo cbbi = {0};
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME;
-    g_vk.vkBeginCommandBuffer(c->cmd_buf, &cbbi);
-
-    /* Pass 1: HDR16F scene render pass */
+    if (g_vk.vkBeginCommandBuffer(c->cmd_buf, &cbbi) != VK_SUCCESS) {
+        vl_set_err("HDR post-process vkBeginCommandBuffer failed");
+        return VL_VK_ERR_INTERNAL;
+    }
     VkClearValue hc[2];
     memset(hc, 0, sizeof(hc));
     if (clear_rgba4) { memcpy(hc[0].color.float32, clear_rgba4, 16); } else { hc[0].color.float32[3] = 1.0f; }
@@ -710,7 +710,11 @@ int32_t vl_vk_render_hdr_post(uint64_t handle,
     g_vk.vkCmdPipelineBarrier(c->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
                               VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hbar, 0, NULL, 0, NULL);
 
-    g_vk.vkEndCommandBuffer(c->cmd_buf);
+    if (g_vk.vkEndCommandBuffer(c->cmd_buf) != VK_SUCCESS) {
+        vl_set_err("HDR post-process vkEndCommandBuffer failed");
+        return VL_VK_ERR_INTERNAL;
+    }
+    g_vk.vkResetFences(c->device, 1, &c->fence);
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1; si.pCommandBuffers = &c->cmd_buf;
@@ -848,12 +852,14 @@ int32_t vl_vk_render_instanced(uint64_t handle,
     if ((rc = vl_ensure_buffer(c, &c->inst_buf, ibytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) != VL_VK_OK) return rc;
     memcpy(c->inst_buf.mapped, inst_data, (size_t)ibytes);
 
-    g_vk.vkResetFences(c->device, 1, &c->fence);
     g_vk.vkResetCommandBuffer(c->cmd_buf, 0);
     VkCommandBufferBeginInfo cbbi = {0};
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME;
-    g_vk.vkBeginCommandBuffer(c->cmd_buf, &cbbi);
+    if (g_vk.vkBeginCommandBuffer(c->cmd_buf, &cbbi) != VK_SUCCESS) {
+        vl_set_err("instanced vkBeginCommandBuffer failed");
+        return VL_VK_ERR_INTERNAL;
+    }
 
     VkClearValue clears[2];
     memset(clears, 0, sizeof(clears));
@@ -903,7 +909,11 @@ int32_t vl_vk_render_instanced(uint64_t handle,
     hbar.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     g_vk.vkCmdPipelineBarrier(c->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
                               VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hbar, 0, NULL, 0, NULL);
-    g_vk.vkEndCommandBuffer(c->cmd_buf);
+    if (g_vk.vkEndCommandBuffer(c->cmd_buf) != VK_SUCCESS) {
+        vl_set_err("draw vkEndCommandBuffer failed");
+        return VL_VK_ERR_INTERNAL;
+    }
+    g_vk.vkResetFences(c->device, 1, &c->fence);
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1; si.pCommandBuffers = &c->cmd_buf;
@@ -1070,12 +1080,14 @@ int32_t vl_vk_render_skinned(uint64_t handle,
     ws[1].dstBinding = 1; ws[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[1].pBufferInfo = &bbi;
     g_vk.vkUpdateDescriptorSets(c->device, 2, ws, 0, NULL);
 
-    g_vk.vkResetFences(c->device, 1, &c->fence);
     g_vk.vkResetCommandBuffer(c->cmd_buf, 0);
     VkCommandBufferBeginInfo cbbi = {0};
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME;
-    g_vk.vkBeginCommandBuffer(c->cmd_buf, &cbbi);
+    if (g_vk.vkBeginCommandBuffer(c->cmd_buf, &cbbi) != VK_SUCCESS) {
+        vl_set_err("skinned vkBeginCommandBuffer failed");
+        return VL_VK_ERR_INTERNAL;
+    }
 
     VkClearValue clears[2];
     memset(clears, 0, sizeof(clears));
@@ -1124,7 +1136,11 @@ int32_t vl_vk_render_skinned(uint64_t handle,
     hbar.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     g_vk.vkCmdPipelineBarrier(c->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
                               VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hbar, 0, NULL, 0, NULL);
-    g_vk.vkEndCommandBuffer(c->cmd_buf);
+    if (g_vk.vkEndCommandBuffer(c->cmd_buf) != VK_SUCCESS) {
+        vl_set_err("draw vkEndCommandBuffer failed");
+        return VL_VK_ERR_INTERNAL;
+    }
+    g_vk.vkResetFences(c->device, 1, &c->fence);
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1; si.pCommandBuffers = &c->cmd_buf;
@@ -1212,12 +1228,14 @@ int32_t vl_vk_dispatch_particles(uint64_t handle, uint8_t* data, uint32_t count,
     g_vk.vkUpdateDescriptorSets(c->device, 1, &w, 0, NULL);
 
     struct { uint32_t count; float dt; float gravity; float drag; } pc = { count, dt, gravity, drag };
-    g_vk.vkResetFences(c->device, 1, &c->fence);
     g_vk.vkResetCommandBuffer(c->cmd_buf, 0);
     VkCommandBufferBeginInfo cbbi = {0};
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME;
-    g_vk.vkBeginCommandBuffer(c->cmd_buf, &cbbi);
+    if (g_vk.vkBeginCommandBuffer(c->cmd_buf, &cbbi) != VK_SUCCESS) {
+        vl_set_err("particles vkBeginCommandBuffer failed");
+        return VL_VK_ERR_INTERNAL;
+    }
     g_vk.vkCmdBindPipeline(c->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, c->part_pipe);
     g_vk.vkCmdBindDescriptorSets(c->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, c->part_layout, 0, 1, &c->part_ds, 0, NULL);
     g_vk.vkCmdPushConstants(c->cmd_buf, c->part_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc);
@@ -1227,7 +1245,11 @@ int32_t vl_vk_dispatch_particles(uint64_t handle, uint8_t* data, uint32_t count,
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     g_vk.vkCmdPipelineBarrier(c->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                               VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
-    g_vk.vkEndCommandBuffer(c->cmd_buf);
+    if (g_vk.vkEndCommandBuffer(c->cmd_buf) != VK_SUCCESS) {
+        vl_set_err("compute vkEndCommandBuffer failed");
+        return VL_VK_ERR_INTERNAL;
+    }
+    g_vk.vkResetFences(c->device, 1, &c->fence);
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1; si.pCommandBuffers = &c->cmd_buf;
@@ -1324,12 +1346,14 @@ int32_t vl_vk_dispatch_frustum_cull(uint64_t handle,
     ws[2].dstBinding = 2; ws[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[2].pBufferInfo = &bi2;
     g_vk.vkUpdateDescriptorSets(c->device, 3, ws, 0, NULL);
 
-    g_vk.vkResetFences(c->device, 1, &c->fence);
     g_vk.vkResetCommandBuffer(c->cmd_buf, 0);
     VkCommandBufferBeginInfo cbbi = {0};
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME;
-    g_vk.vkBeginCommandBuffer(c->cmd_buf, &cbbi);
+    if (g_vk.vkBeginCommandBuffer(c->cmd_buf, &cbbi) != VK_SUCCESS) {
+        vl_set_err("cull vkBeginCommandBuffer failed");
+        return VL_VK_ERR_INTERNAL;
+    }
     g_vk.vkCmdBindPipeline(c->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, c->cull_pipe);
     g_vk.vkCmdBindDescriptorSets(c->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, c->cull_layout, 0, 1, &c->cull_ds, 0, NULL);
     g_vk.vkCmdDispatch(c->cmd_buf, (count + 63u) / 64u, 1, 1);
@@ -1338,7 +1362,11 @@ int32_t vl_vk_dispatch_frustum_cull(uint64_t handle,
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     g_vk.vkCmdPipelineBarrier(c->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                               VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
-    g_vk.vkEndCommandBuffer(c->cmd_buf);
+    if (g_vk.vkEndCommandBuffer(c->cmd_buf) != VK_SUCCESS) {
+        vl_set_err("compute vkEndCommandBuffer failed");
+        return VL_VK_ERR_INTERNAL;
+    }
+    g_vk.vkResetFences(c->device, 1, &c->fence);
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1; si.pCommandBuffers = &c->cmd_buf;

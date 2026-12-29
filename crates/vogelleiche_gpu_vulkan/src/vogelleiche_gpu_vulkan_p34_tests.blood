@@ -543,3 +543,64 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         ctx.destroy()
     }
 }
+
+test "vulkan p3 before p2 and 270 texture upload destroy cycles" {
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            return
+        }
+        let w: u32 = 64
+        let h: u32 = 64
+        let ctx = VulkanContext.create_with_validation(.HighPerformance, w, h, true) catch {
+            _ => { assert(false); return }
+        }
+        ctx.load_default_shaders() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        // Call P3 BEFORE P2 to exercise shared spr_dsl/spr_layout reuse guard
+        ctx.load_p3_shaders() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        ctx.load_p2_shaders(256) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+
+        // Cycle > maxSets (256) upload + destroy calls to verify sprite_ds reuse
+        let sampler = vogelleiche_render.GpuSamplerDesc.nearest_clamp()
+        let green_px: Vec<u8> = [0, 255, 0, 255]
+        let tex = vogelleiche_render.GpuTextureData.new(1, 1, .Rgba8Unorm, false, green_px)
+        for _ in 0..270 {
+            let tid = ctx.upload_texture(tex, sampler) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            assert(tid > 0)
+            ctx.destroy_texture(tid) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+        }
+        let final_tid = ctx.upload_texture(tex, sampler) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        let pkt = vogelleiche_render.GpuFramePacket.new(w, h)
+        pkt.set_clear_color(vogelleiche_color.LinearRgba.new(0.0, 0.0, 0.0, 1.0))
+        let idx = p34_push_ui_quad_px(mut pkt, 0.0, 0.0, 64.0, 64.0, vogelleiche_color.LinearRgba.new(1.0, 1.0, 1.0, 1.0))
+        let sprs: Vec<vogelleiche_render.GpuSpriteDraw> = [
+            vogelleiche_render.GpuSpriteDraw.new(final_tid, idx, 6, .None),
+        ]
+        let (img, _) = ctx.render_packet_p2(
+            pkt,
+            vogelleiche_render.GpuShadowUniforms.disabled(),
+            0,
+            0,
+            sprs.view_of(),
+        ) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        let .Some(px) = img.data else { ctx.destroy(); assert(false); return }
+        let mid: u64 = (32 * w.to_u64() + 32) * 4
+        assert(px[mid + 1].to_u32() > 200)
+        assert(px[mid + 0].to_u32() < 20)
+        assert(ctx.validation_error_count() == 0)
+        ctx.destroy()
+    }
+}
