@@ -952,6 +952,9 @@ fn fs_2d(inp: VsOut2d) -> @location(0) vec4<f32> {
   const MOTE_MAX_TIES = 131072;
   const MOTE_MAX_W = 1280;
   const MOTE_MAX_H = 720;
+  const MOTE_CALDERA_SPLATS = 262144;
+  const MOTE_GL_CALDERA_SPLATS = 185000;
+  const MOTE_CALDERA_MAGIC = 0xCA1D0000;
 
   const WGSL_MOTE_COMMON = /* wgsl */ `
 struct MoteUniforms {
@@ -1084,6 +1087,11 @@ fn mote_unpack_elder_tint(w3: u32) -> vec3<f32> {
 
 fn mote_splat_world_rel(u: MoteUniforms, pg: MotePage, sp: MoteSplat) -> vec3<f32> {
   let unit = u.eye_rest_unit.w;
+  if (pg.spacing_slide_cnt.w == 0xCA1D0000u) {
+    let eye_w = vec3<f32>(u.eye_at_focal.xyz) * unit + u.eye_rest_unit.xyz;
+    let wp = vec3<f32>(bitcast<f32>(sp.place_slide), bitcast<f32>(sp.flags), bitcast<f32>(sp.reserved));
+    return wp - eye_w;
+  }
   let diff_cell = vec3<f32>(pg.origin_size.xyz - u.eye_at_focal.xyz);
   let p_size = bitcast<f32>(pg.origin_size.w);
   let local = mote_unpack_local(sp.place_slide) * p_size;
@@ -1098,6 +1106,321 @@ fn mote_splat_world_rel(u: MoteUniforms, pg: MotePage, sp: MoteSplat) -> vec3<f3
 fn mote_world_pos(u: MoteUniforms, p_rel: vec3<f32>) -> vec3<f32> {
   let unit = u.eye_rest_unit.w;
   return vec3<f32>(u.eye_at_focal.xyz) * unit + u.eye_rest_unit.xyz + p_rel;
+}
+
+fn mote_hash_f(p: vec2<f32>) -> f32 {
+  var q = fract(p * vec2<f32>(123.34, 456.21));
+  q = q + vec2<f32>(dot(q, q + vec2<f32>(45.32, 45.32)));
+  return fract(q.x * q.y);
+}
+
+fn mote_vnoise(p: vec2<f32>) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let sf = f * f * (vec2<f32>(3.0) - f * 2.0);
+  let a = mote_hash_f(i);
+  let b = mote_hash_f(i + vec2<f32>(1.0, 0.0));
+  let c = mote_hash_f(i + vec2<f32>(0.0, 1.0));
+  let d = mote_hash_f(i + vec2<f32>(1.0, 1.0));
+  return mix(mix(a, b, sf.x), mix(c, d, sf.x), sf.y);
+}
+
+fn mote_fbm2(p: vec2<f32>) -> f32 {
+  var v: f32 = 0.0;
+  var a: f32 = 0.5;
+  var q = p;
+  for (var i: u32 = 0u; i < 4u; i = i + 1u) {
+    v = v + a * mote_vnoise(q);
+    q = q * 2.07 + vec2<f32>(13.1, -7.7);
+    a = a * 0.5;
+  }
+  return v;
+}
+
+fn mote_arch_spine(u_norm: f32) -> vec3<f32> {
+  let x = u_norm * 22.8;
+  let au = abs(u_norm);
+  let y = 22.4 * (1.0 - pow(max(1e-5, au), 1.85) * 1.04) + sin(u_norm * 3.1) * 0.85;
+  let z = -4.0 + sin(u_norm * 2.2) * 2.1;
+  return vec3<f32>(x, y, z);
+}
+
+fn mote_arch_radius(u_norm: f32) -> f32 {
+  let au = abs(u_norm);
+  return 2.15 + au * au * 3.35;
+}
+
+// Fast analytic Cathedral Stone Arch SDF for exact 3D shadows on lake & boulders!
+fn mote_arch_dist(p: vec3<f32>) -> f32 {
+  let u_norm = clamp(p.x * (1.0 / 22.8), -1.0, 1.0);
+  let spine = mote_arch_spine(u_norm);
+  let r = mote_arch_radius(u_norm);
+  let warp = (mote_vnoise(p.xz * 0.28 + vec2<f32>(p.y * 0.14, 1.7)) - 0.5) * 0.9;
+  return length(p - spine) - (r + warp);
+}
+
+fn mote_caldera_shadow(wpos: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+  var occ: f32 = 0.0;
+  var t: f32 = 0.8;
+  for (var i: u32 = 0u; i < 14u; i = i + 1u) {
+    let p = wpos + sun_dir * t;
+    let d_arch = mote_arch_dist(p);
+    if (d_arch < 1.8) {
+      occ = max(occ, clamp((1.8 - d_arch) * 0.58, 0.0, 1.0));
+    }
+    // Check outer amphitheater walls (-Z / +/-X rim).
+    let pr = length(vec2<f32>(p.x, p.z + 8.0));
+    if (pr > 34.0 && pr < 74.0 && p.z < 22.0) {
+      let rim_h = 26.0 + mote_vnoise(vec2<f32>(atan2(p.z, p.x) * 2.4, 1.3)) * 28.0;
+      if (p.y < rim_h) {
+        occ = max(occ, clamp((rim_h - p.y) * 0.16, 0.0, 0.9));
+      }
+    }
+    t = t + 2.6 + f32(i) * 0.45;
+  }
+  return mix(1.0, 0.16, occ);
+}
+
+fn mote_pack_oct_rough(n: vec3<f32>, rough: f32, erough: f32) -> u32 {
+  let inv = 1.0 / max(0.0001, abs(n.x) + abs(n.y) + abs(n.z));
+  var ox = n.x * inv;
+  var oy = n.y * inv;
+  if (n.z < 0.0) {
+    let tx = (1.0 - abs(oy)) * select(-1.0, 1.0, ox >= 0.0);
+    let ty = (1.0 - abs(ox)) * select(-1.0, 1.0, oy >= 0.0);
+    ox = tx;
+    oy = ty;
+  }
+  let qx = u32(clamp((ox * 0.5 + 0.5) * 4095.0 + 0.5, 0.0, 4095.0));
+  let qy = u32(clamp((oy * 0.5 + 0.5) * 4095.0 + 0.5, 0.0, 4095.0));
+  let r0 = u32(clamp(rough * 15.0 + 0.5, 0.0, 15.0));
+  let r1 = u32(clamp(erough * 15.0 + 0.5, 0.0, 15.0));
+  return qx | (qy << 12u) | (r0 << 24u) | (r1 << 28u);
+}
+
+fn mote_pack_col_bend(c: vec3<f32>, bend: f32) -> u32 {
+  let cc = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+  let qr = u32(clamp(sqrt(cc.x) * 255.0 + 0.5, 0.0, 255.0));
+  let qg = u32(clamp(sqrt(cc.y) * 255.0 + 0.5, 0.0, 255.0));
+  let qb = u32(clamp(sqrt(cc.z) * 255.0 + 0.5, 0.0, 255.0));
+  let b0 = u32(clamp(bend * 15.0 + 0.5, 0.0, 15.0));
+  return qr | (qg << 8u) | (qb << 16u) | (b0 << 24u) | (b0 << 28u);
+}
+
+fn mote_sunset_sky(u: MoteUniforms, dir: vec3<f32>) -> vec3<f32> {
+  if ((u.counts.x & MOTE_FLAG_MAGENTA_SKY) != 0u) {
+    return vec3<f32>(1.0, 0.0, 1.0);
+  }
+  let y = clamp(dir.y, -0.02, 1.0);
+  let horizon_band = pow(max(1e-5, 1.0 - max(0.0, y)), 3.2);
+  let mid_band = smoothstep(0.02, 0.34, y) * (1.0 - smoothstep(0.32, 0.85, y));
+  let zenith_col = u.sky_zenith_hfar.xyz;
+  let mid_col = mix(vec3<f32>(0.38, 0.14, 0.34), vec3<f32>(0.22, 0.42, 0.78), clamp(u.sun_radius.y * 1.4, 0.0, 1.0));
+  let hor_col = u.sky_horizon_sp.xyz;
+  var col = mix(zenith_col, mid_col, mid_band * 0.85);
+  col = mix(col, hor_col, horizon_band);
+
+  let sun_dir = normalize(u.sun_radius.xyz);
+  let sdot = max(1e-5, dot(dir, sun_dir));
+  let mie = pow(sdot, 6.0) * 0.55 + pow(sdot, 36.0) * 1.9 + pow(sdot, 220.0) * 4.5;
+  let disc = smoothstep(0.9988, 0.9996, sdot) * 12.0;
+  let sun_tint = mix(vec3<f32>(1.15, 0.42, 0.16), vec3<f32>(1.05, 0.94, 0.78), clamp(sun_dir.y * 2.0, 0.0, 1.0));
+  col = col + sun_tint * (mie + disc) * (0.45 + horizon_band * 0.85);
+  return col;
+}
+
+// Real AgX filmic tone map (inset -> log2 -> 6th-order sigmoid -> outset -> sRGB).
+fn mote_agx_real(color: vec3<f32>) -> vec3<f32> {
+  let c0 = max(color, vec3<f32>(0.0));
+  let m_in = mat3x3<f32>(
+    vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+    vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
+    vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104)
+  );
+  let m_out = mat3x3<f32>(
+    vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+    vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+    vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116)
+  );
+  var v = max(m_in * c0, vec3<f32>(1e-10));
+  v = (log2(v) - vec3<f32>(-12.47393)) * (1.0 / (4.026069 - (-12.47393)));
+  v = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+  let x2 = v * v;
+  let x4 = x2 * x2;
+  v = (vec3<f32>(15.5) * x4 * x2) - (vec3<f32>(40.14) * x4 * v) + (vec3<f32>(31.96) * x4) - (vec3<f32>(6.868) * x2 * v) + (vec3<f32>(0.4298) * x2) + (vec3<f32>(0.1191) * v) - vec3<f32>(0.00232);
+  v = m_out * v;
+  v = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+  return pow(v, vec3<f32>(1.0 / 2.2));
+}
+`;
+
+  const WGSL_MOTE_GEN = WGSL_MOTE_COMMON + /* wgsl */ `
+@group(0) @binding(0) var<uniform> u: MoteUniforms;
+@group(0) @binding(1) var<storage, read_write> pages: array<MotePage>;
+@group(0) @binding(2) var<storage, read_write> splats: array<MoteSplat>;
+
+@compute @workgroup_size(64)
+fn cs_mote_gen_world(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let id = gid.x;
+  if (id >= 262144u) {
+    return;
+  }
+  if (id < 5u) {
+    var sp_val: f32 = 0.34;
+    if (id == 1u) { sp_val = 0.92; }
+    else if (id == 2u) { sp_val = 2.65; }
+    else if (id == 3u) { sp_val = 0.24; }
+    else if (id == 4u) { sp_val = 0.56; }
+    pages[id] = MotePage(
+      vec4<i32>(0, 0, 0, bitcast<i32>(600.0)),
+      vec4<f32>(0.0, 0.0, 0.0, 600.0),
+      vec4<f32>(0.0, 1.0, 0.0, 1.0),
+      vec4<u32>(bitcast<u32>(sp_val), 0u, 1u, 0xCA1D0000u)
+    );
+  }
+
+  let h0 = mote_hash(id * 3u + 11u);
+  let h1 = mote_hash(id * 7u + 37u);
+  let h2 = mote_hash(id * 13u + 97u);
+  let r0 = f32(h0 & 0xFFFFu) * (1.0 / 65535.0);
+  let r1 = f32(h1 & 0xFFFFu) * (1.0 / 65535.0);
+  let r2 = f32(h2 & 0xFFFFu) * (1.0 / 65535.0);
+
+  var wp = vec3<f32>(0.0);
+  var wn = vec3<f32>(0.0, 1.0, 0.0);
+  var col = vec3<f32>(0.35, 0.30, 0.26);
+  var rough: f32 = 0.84;
+  var bend: f32 = 0.25;
+  var ao: f32 = 0.85;
+  var pg_idx: u32 = 0u;
+
+  if (id < 73728u) {
+    // Zone 0: Cathedral Natural Stone Arch (true 3D catenary overhang!)
+    pg_idx = 0u;
+    let u_n = r0 * 2.0 - 1.0;
+    let ang = r1 * 6.2831853;
+    let spine = mote_arch_spine(u_n);
+    let base_r = mote_arch_radius(u_n);
+    let ca = cos(ang);
+    let sa = sin(ang);
+    let flute = sin(u_n * 38.0 + ang * 5.0) * 0.28;
+    let n_fbm = mote_fbm2(vec2<f32>(u_n * 8.5 + ca * 1.4, ang * 2.2 + spine.y * 0.28));
+    let strata = sin(spine.y * 1.45 + n_fbm * 3.8);
+    let rad = base_r + flute + (n_fbm - 0.5) * 1.35 + strata * 0.22;
+    wp = spine + vec3<f32>(ca * 0.30 * rad, sa * 0.96 * rad, ca * 1.18 * rad);
+    wn = normalize(vec3<f32>(ca * 0.38, sa * 0.94, ca * 1.05) + vec3<f32>((n_fbm - 0.5) * 0.4, strata * 0.35, (r2 - 0.5) * 0.2));
+    let st_t = strata * 0.5 + 0.5;
+    col = mix(vec3<f32>(0.18, 0.14, 0.15), vec3<f32>(0.54, 0.32, 0.22), st_t);
+    col = mix(col, vec3<f32>(0.36, 0.33, 0.34), smoothstep(0.45, 0.85, n_fbm) * 0.45);
+    let moss = smoothstep(0.48, 0.82, wn.y) * smoothstep(2.0, 7.0, wp.y) * (1.0 - smoothstep(21.5, 25.0, wp.y));
+    col = mix(col, vec3<f32>(0.14, 0.32, 0.10), moss * 0.82);
+    let wet = 1.0 - smoothstep(0.0, 2.0, wp.y);
+    col = mix(col, vec3<f32>(0.08, 0.08, 0.10), wet * 0.72);
+    rough = mix(0.88 - st_t * 0.12, 0.09, wet);
+    ao = clamp(0.32 + wn.y * 0.36 + (wp.y * 0.015) + st_t * 0.18, 0.18, 1.0);
+    bend = 0.42;
+  } else if (id < 139264u) {
+    // Zone 1: Amphitheater Overhanging Rim Cliffs & Monolith Spires
+    pg_idx = 1u;
+    let ang = -2.75 + r0 * 5.50 - 1.5707963;
+    let cx = cos(ang);
+    let cz = sin(ang);
+    let n_wall = mote_fbm2(vec2<f32>(cx * 3.1 + 2.4, cz * 3.1 - 1.2));
+    let spire = pow(max(1e-5, abs(sin(ang * 5.0 + n_wall * 2.2))), 3.0) * 18.0;
+    let peak_h = 26.0 + n_wall * 24.0 + spire;
+    let t = r1;
+    let wy = -1.2 + t * peak_h;
+    // Outward overhang lip near upper 30% of cliff face.
+    let jut = pow(max(1e-5, t), 2.4) * 5.5;
+    let rad = 36.0 + n_wall * 24.0 - jut + (r2 - 0.5) * 4.2 + sin(wy * 0.85) * 0.8;
+    wp = vec3<f32>(cx * rad, wy, cz * rad - 8.0);
+    let n_dt = mote_fbm2(wp.xz * 0.16 + vec2<f32>(wy * 0.12, 0.0));
+    wn = normalize(vec3<f32>(-cx, 0.25 + (t - 0.65) * 0.8, -cz) + vec3<f32>((n_dt - 0.5) * 0.6, sin(wy * 1.1) * 0.28, (r2 - 0.5) * 0.4));
+    let strata = sin(wy * 0.95 + n_dt * 3.0) * 0.5 + 0.5;
+    col = mix(vec3<f32>(0.15, 0.13, 0.16), vec3<f32>(0.42, 0.27, 0.22), strata);
+    let snow = smoothstep(28.0, 38.0, wy) * smoothstep(0.25, 0.72, wn.y + t * 0.35);
+    col = mix(col, vec3<f32>(0.88, 0.90, 0.96), snow);
+    let wet = 1.0 - smoothstep(0.0, 1.9, wy);
+    col = mix(col, vec3<f32>(0.07, 0.08, 0.10), wet * 0.7);
+    rough = mix(mix(0.88, 0.38, snow), 0.10, wet);
+    ao = clamp(0.28 + t * 0.56 + strata * 0.16, 0.20, 1.0);
+    bend = 0.22;
+  } else if (id < 212992u) {
+    // Zone 2: Distant Snow-Capped Alpine Mountain Ring (r = 85..275m)
+    pg_idx = 2u;
+    let ang = r0 * 6.2831853;
+    let cx = cos(ang);
+    let cz = sin(ang);
+    let rad = 86.0 + r1 * 188.0;
+    let p2 = vec2<f32>(cx * rad * 0.018, cz * rad * 0.018);
+    let rid0 = 1.0 - abs(mote_fbm2(p2) * 2.0 - 1.0);
+    let rid1 = 1.0 - abs(mote_fbm2(p2 * 2.4 + vec2<f32>(5.1, -3.7)) * 2.0 - 1.0);
+    let crest = pow(max(1e-5, (rid0 * 0.65 + rid1 * 0.35)), 1.65);
+    let env = smoothstep(86.0, 145.0, rad) * (1.0 - smoothstep(230.0, 275.0, rad));
+    let wy = 4.0 + crest * 124.0 * (0.45 + env * 0.78) - 6.0;
+    wp = vec3<f32>(cx * rad, max(-1.0, wy), cz * rad - 10.0);
+    let e_x = 1.0 - abs(mote_fbm2(p2 + vec2<f32>(0.08, 0.0)) * 2.0 - 1.0);
+    let e_z = 1.0 - abs(mote_fbm2(p2 + vec2<f32>(0.0, 0.08)) * 2.0 - 1.0);
+    wn = normalize(vec3<f32>((rid0 - e_x) * 3.2 - cx * 0.25, 0.62, (rid0 - e_z) * 3.2 - cz * 0.25));
+    let snow = smoothstep(26.0, 46.0, wp.y) * smoothstep(0.28, 0.65, wn.y);
+    col = mix(vec3<f32>(0.18, 0.16, 0.22), vec3<f32>(0.90, 0.91, 0.96), snow);
+    rough = mix(0.86, 0.34, snow);
+    ao = clamp(0.45 + wp.y * 0.005, 0.35, 1.0);
+    bend = 0.12;
+  } else if (id < 245760u) {
+    // Zone 3: Foreground Glacial Boulders & Shoreline Scree (18 hero clusters!)
+    pg_idx = 3u;
+    let bi = id % 18u;
+    let bf = f32(bi);
+    let bang = bf * 0.36 - 1.45;
+    let bring = 10.0 + f32(bi % 5u) * 4.4;
+    let bx = sin(bang) * bring * 1.15 - 3.0;
+    let bz = cos(bang) * bring * 0.72 + 12.0;
+    let brad = 1.15 + f32((bi * 7u) % 5u) * 0.58;
+    let t = r0 * 2.0 - 1.0;
+    let phi = r1 * 6.2831853;
+    let ring = sqrt(max(0.0, 1.0 - t * t));
+    let d_n = vec3<f32>(cos(phi) * ring, t, sin(phi) * ring);
+    let lump = 0.84 + mote_fbm2(vec2<f32>(d_n.x * 2.3 + bf, d_n.z * 2.3 - d_n.y * 1.6)) * 0.34;
+    wp = vec3<f32>(bx, brad * 0.32, bz) + vec3<f32>(d_n.x * brad * lump, d_n.y * brad * 0.72 * lump, d_n.z * brad * lump);
+    wn = normalize(d_n + vec3<f32>(0.0, 0.12, 0.0));
+    let wet = 1.0 - smoothstep(0.0, 1.15, wp.y);
+    let moss = smoothstep(0.38, 0.75, wn.y) * smoothstep(0.85, 1.8, wp.y);
+    col = mix(vec3<f32>(0.24, 0.22, 0.21), vec3<f32>(0.14, 0.34, 0.11), moss * 0.85);
+    col = mix(col, vec3<f32>(0.07, 0.08, 0.10), wet * 0.78);
+    rough = mix(0.84, 0.08, wet);
+    ao = clamp(0.36 + wn.y * 0.45 + (wp.y * 0.08), 0.22, 1.0);
+    bend = 0.68;
+  } else {
+    // Zone 4: Shoreline Bank & Submerged Glacial Lake Pebbles
+    pg_idx = 4u;
+    let ang = r0 * 6.2831853;
+    let rad = 6.0 + r1 * 34.0;
+    let wx = cos(ang) * rad;
+    let wz = sin(ang) * rad + 2.0;
+    let nb = mote_fbm2(vec2<f32>(wx * 0.14, wz * 0.14));
+    let shore = smoothstep(19.0, 38.0, rad);
+    let wy = -0.85 + shore * (2.6 + nb * 3.8) + (nb - 0.5) * 0.9;
+    wp = vec3<f32>(wx, wy, wz);
+    wn = normalize(vec3<f32>(-cos(ang) * 0.35 * shore, 0.94, -sin(ang) * 0.35 * shore));
+    let wet = 1.0 - smoothstep(0.0, 1.4, wy);
+    col = mix(vec3<f32>(0.16, 0.30, 0.12), vec3<f32>(0.26, 0.24, 0.20), smoothstep(0.45, 0.85, nb));
+    col = mix(col, vec3<f32>(0.08, 0.11, 0.12), wet * 0.72);
+    rough = mix(0.82, 0.12, wet);
+    ao = clamp(0.48 + wy * 0.12, 0.25, 1.0);
+    bend = 0.18;
+  }
+
+  splats[id] = MoteSplat(
+    bitcast<u32>(wp.x),
+    mote_pack_oct_rough(wn, rough, rough),
+    mote_pack_col_bend(col, bend),
+    0u,
+    pg_idx,
+    u32(clamp(ao * 255.0 + 0.5, 0.0, 255.0)),
+    bitcast<u32>(wp.y),
+    bitcast<u32>(wp.z)
+  );
 }
 `;
 
@@ -1441,13 +1764,40 @@ fn cs_mote_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
   let ray_dir = normalize(u.ahead_near.xyz + u.right_width.xyz * nx_r + u.up_height.xyz * ny_r);
 
   if ((raw_id & MOTE_PUT) == 0u) {
-    hdr_buf[pidx] = vec4<f32>(mote_sky(ray_dir), 1e6);
+    let eye_w = vec3<f32>(u.eye_at_focal.xyz) * u.eye_rest_unit.w + u.eye_rest_unit.xyz;
+    let is_caldera = pages[0].spacing_slide_cnt.w == 0xCA1D0000u;
+    var bg_col = mote_sunset_sky(u, ray_dir);
+    var bg_depth: f32 = 1e6;
+    if (is_caldera && ray_dir.y < -0.002 && eye_w.y > 0.0) {
+      let t_lake = -eye_w.y * (1.0 / ray_dir.y);
+      if (t_lake > 0.2 && t_lake < 260.0) {
+        let lp = eye_w + ray_dir * t_lake;
+        let tm = u.prev_up_time.w;
+        let rw1 = sin(lp.x * 0.85 + tm * 1.45) * 0.018 + cos(lp.z * 1.15 - tm * 1.15) * 0.016;
+        let rw2 = sin((lp.x * 0.6 - lp.z * 0.9) * 1.9 + tm * 2.1) * 0.010;
+        let wn = normalize(vec3<f32>(rw1 + rw2, 1.0, rw2 - rw1 * 0.7));
+        let rdir = reflect(ray_dir, wn);
+        let sky_ref = mote_sunset_sky(u, vec3<f32>(rdir.x, max(0.01, rdir.y), rdir.z));
+        let fres = 0.03 + 0.94 * pow(max(1e-5, 1.0 - max(0.0, dot(-ray_dir, wn))), 5.0);
+        let sun_dir = normalize(u.sun_radius.xyz);
+        let lsh = mote_caldera_shadow(lp, sun_dir);
+        let water_base = vec3<f32>(0.012, 0.048, 0.056) * (0.45 + 0.55 * lsh);
+        let h_glit = normalize(sun_dir - ray_dir + vec3<f32>(0.0, 1e-5, 0.0));
+        let spec = pow(max(1e-5, dot(wn, h_glit)), 180.0) * 8.0 * lsh * vec3<f32>(1.15, 0.58, 0.28);
+        bg_col = mix(water_base, sky_ref * (0.58 + 0.42 * lsh), fres) + spec;
+        let hz = clamp(1.0 - exp(-t_lake * u.shift_blend_haze.w * 0.65), 0.0, 0.72);
+        bg_col = mix(bg_col, u.sky_horizon_sp.xyz * 0.55, hz);
+        bg_depth = t_lake;
+      }
+    }
+    hdr_buf[pidx] = vec4<f32>(bg_col, bg_depth);
     return;
   }
 
   let id = raw_id & MOTE_ID_MASK;
   let sp = splats[id];
   let pg = pages[sp.page_idx];
+  let is_caldera = pg.spacing_slide_cnt.w == 0xCA1D0000u;
   let p_rel = mote_splat_world_rel(u, pg, sp);
   let wpos = mote_world_pos(u, p_rel);
   let z_dist = max(u.ahead_near.w, 1.0 / max(bitcast<f32>(near_bits), 1e-6));
@@ -1455,12 +1805,15 @@ fn cs_mote_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
   var n = mote_unpack_normal(sp.normal_rough);
   let slide = bitcast<f32>(pg.spacing_slide_cnt.y);
   let lean = mote_unpack_elder_lean(sp.elder_look);
-  if ((u.counts.x & MOTE_FLAG_NO_SLIDING) == 0u) {
+  if (!is_caldera && (u.counts.x & MOTE_FLAG_NO_SLIDING) == 0u) {
     n = normalize(n + vec3<f32>(lean.x, 0.0, lean.y) * (slide * 0.45));
   }
-  var albedo = mote_unpack_colour(sp.colour_bend) + mote_unpack_elder_tint(sp.elder_look) * slide;
+  var albedo = mote_unpack_colour(sp.colour_bend);
+  if (!is_caldera) {
+    albedo = albedo + mote_unpack_elder_tint(sp.elder_look) * slide;
+  }
   albedo = clamp(albedo, vec3<f32>(0.01), vec3<f32>(1.0));
-  var rough = mix(mote_unpack_rough(sp.normal_rough), mote_unpack_elder_rough(sp.normal_rough), slide);
+  var rough = select(mix(mote_unpack_rough(sp.normal_rough), mote_unpack_elder_rough(sp.normal_rough), slide), mote_unpack_rough(sp.normal_rough), is_caldera);
   rough = clamp(rough, 0.06, 0.98);
 
   if ((u.counts.x & MOTE_FLAG_SHOW_PAGES) != 0u) {
@@ -1479,10 +1832,11 @@ fn cs_mote_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   if ((u.counts.x & MOTE_FLAG_PLAIN_LIGHT) == 0u) {
     let ndl = max(0.0, dot(n, sun_dir));
-    let shadow = select(0.28, mote_shadow(wpos, sun_dir), ndl > 0.01);
-    let sun_tint = mix(vec3<f32>(1.0, 0.56, 0.30), vec3<f32>(1.0, 0.96, 0.88), clamp(sun_dir.y * 2.2, 0.0, 1.0));
+    let sh_raw = select(mote_shadow(wpos, sun_dir), mote_caldera_shadow(wpos, sun_dir), is_caldera);
+    let shadow = select(0.22, sh_raw, ndl > 0.01);
+    let sun_tint = mix(vec3<f32>(1.25, 0.48, 0.22), vec3<f32>(1.05, 0.94, 0.80), clamp(sun_dir.y * 2.2, 0.0, 1.0));
 
-    // GGX microfacet specular lobe for glossy marbles & snow sparkle.
+    // GGX microfacet specular lobe + warm sunset rim highlight.
     let hvec = normalize(sun_dir + view_dir + vec3<f32>(0.0, 1e-5, 0.0));
     let ndh = max(0.0, dot(n, hvec));
     let ndv = max(0.001, dot(n, view_dir));
@@ -1491,28 +1845,29 @@ fn cs_mote_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
     let denom = ndh * ndh * (a2 - 1.0) + 1.0;
     let d_ggx = a2 * (1.0 / max(3.14159265 * denom * denom, 0.0001));
     let fres = 0.04 + 0.96 * pow(max(1e-5, 1.0 - max(0.0, dot(hvec, view_dir))), 5.0);
-    let spec = sun_tint * (d_ggx * fres * ndl * shadow * 0.25 * (1.0 / max(ndv, 0.25)));
+    let spec = sun_tint * (d_ggx * fres * ndl * shadow * 0.35 * (1.0 / max(ndv, 0.22)));
+    let rim = pow(max(1e-5, 1.0 - ndv), 3.0) * pow(max(1e-5, dot(sun_dir, ray_dir)), 2.0) * sun_tint * 0.42 * ao;
 
     let sky_f = clamp(0.5 + n.y * 0.5, 0.0, 1.0) * ao;
-    let sky_amb = mix(u.sky_horizon_sp.xyz, u.sky_zenith_hfar.xyz, sky_f) * (sky_f * 0.48);
+    let sky_amb = mix(vec3<f32>(0.24, 0.14, 0.28), u.sky_zenith_hfar.xyz * 2.2, sky_f) * (sky_f * 0.55);
 
-    var bounce_col = vec3<f32>(0.14);
+    var bounce_col = vec3<f32>(0.12, 0.10, 0.14);
     if ((u.counts.x & MOTE_FLAG_COLOURED_BOUNCE) != 0u) {
       let c_rgb = sample_chart_rgb(wpos.x, wpos.z);
-      bounce_col = c_rgb * (u.prev_right_bounce.w * 1.15);
+      bounce_col = select(c_rgb * (u.prev_right_bounce.w * 1.15), u.sky_horizon_sp.xyz * 0.22, is_caldera);
     }
     let ground_f = clamp(0.5 - n.y * 0.5, 0.0, 1.0) * ao;
-    let direct = sun_tint * (ndl * shadow * 1.65);
-    col = albedo * (direct + sky_amb + bounce_col * ground_f) + spec;
+    let direct = sun_tint * (ndl * shadow * 1.95);
+    col = albedo * (direct + sky_amb + bounce_col * ground_f) + spec + rim;
 
     // Aerial perspective Rayleigh/Mie haze.
     let haze_d = 1.0 - exp(-z_dist * u.shift_blend_haze.w);
-    let fog_col = mix(u.sky_horizon_sp.xyz * 0.78, sun_tint * 0.85, pow(max(1e-5, dot(ray_dir, sun_dir)), 6.0) * 0.35);
+    let fog_col = mix(u.sky_horizon_sp.xyz * 0.62, sun_tint * 0.85, pow(max(1e-5, dot(ray_dir, sun_dir)), 5.0) * 0.55);
     if ((u.counts.x & MOTE_FLAG_TWELVE_BANDS) != 0u) {
       let band = vec3<f32>(0.92, 1.0, 1.10);
-      col = mix(col, fog_col * band, clamp(haze_d, 0.0, 0.88));
+      col = mix(col, fog_col * band, clamp(haze_d, 0.0, 0.84));
     } else {
-      col = mix(col, fog_col, clamp(haze_d, 0.0, 0.88));
+      col = mix(col, fog_col, clamp(haze_d, 0.0, 0.84));
     }
   }
   hdr_buf[pidx] = vec4<f32>(col, z_dist);
@@ -1527,9 +1882,7 @@ fn cs_mote_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(0) @binding(4) var<storage, read_write> out_buf: array<u32>;
 
 fn mote_agx(c: vec3<f32>) -> vec3<f32> {
-  let x = max(c, vec3<f32>(0.0));
-  let mapped = (x * (2.51 * x + vec3<f32>(0.03))) * (vec3<f32>(1.0) / (x * (2.43 * x + vec3<f32>(0.59)) + vec3<f32>(0.14)));
-  return pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+  return mote_agx_real(c);
 }
 
 @compute @workgroup_size(8, 8)
@@ -2406,6 +2759,7 @@ void main() {
           splatCount: offsets.splatCount,
           hullCount: offsets.hullCount,
           chartRes: offsets.chartRes,
+          sceneKind: offsets.sceneKind || 0,
           sceneVersion: offsets.sceneVersion,
           frameIndex: offsets.frameIndex,
         };
@@ -2489,6 +2843,7 @@ void main() {
     const shaderUiRich = device.createShaderModule({ label: "vl_ui_rich", code: WGSL_UI_RICH });
     const shaderFont = device.createShaderModule({ label: "vl_font_sdf", code: WGSL_FONT_SDF });
     const shader2d = device.createShaderModule({ label: "vl_2d", code: WGSL_2D });
+    const shaderMoteGen = device.createShaderModule({ label: "vl_mote_gen", code: WGSL_MOTE_GEN });
     const shaderMoteClear = device.createShaderModule({ label: "vl_mote_clear", code: WGSL_MOTE_CLEAR });
     const shaderMoteHull = device.createShaderModule({ label: "vl_mote_hull", code: WGSL_MOTE_HULL });
     const shaderMoteSplat = device.createShaderModule({ label: "vl_mote_splat", code: WGSL_MOTE_SPLAT });
@@ -2502,7 +2857,7 @@ void main() {
       ["vl_inst", shaderInst], ["vl_compute", shaderCompute], ["vl_ssao", shaderSsao],
       ["vl_bloom_extract", shaderExtract], ["vl_bloom_blur", shaderBlur], ["vl_composite", shaderComp],
       ["vl_ui_rich", shaderUiRich], ["vl_font_sdf", shaderFont], ["vl_2d", shader2d],
-      ["vl_mote_clear", shaderMoteClear], ["vl_mote_hull", shaderMoteHull], ["vl_mote_splat", shaderMoteSplat],
+      ["vl_mote_gen", shaderMoteGen], ["vl_mote_clear", shaderMoteClear], ["vl_mote_hull", shaderMoteHull], ["vl_mote_splat", shaderMoteSplat],
       ["vl_mote_ties", shaderMoteTies], ["vl_mote_shade", shaderMoteShade], ["vl_mote_filter", shaderMoteFilter],
       ["vl_mote_present", shaderMotePresent],
     ];
@@ -2946,6 +3301,11 @@ void main() {
     const uboStage = (typeof GPUShaderStage !== "undefined" ? GPUShaderStage.COMPUTE | GPUShaderStage.FRAGMENT : 6);
     const fragStage = (typeof GPUShaderStage !== "undefined" ? GPUShaderStage.FRAGMENT : 2);
     const makeMoteBgl = (entries) => device.createBindGroupLayout({ entries });
+    const bglMoteGen = makeMoteBgl([
+      { binding: 0, visibility: computeStage, buffer: { type: "uniform" } },
+      { binding: 1, visibility: computeStage, buffer: { type: "storage" } },
+      { binding: 2, visibility: computeStage, buffer: { type: "storage" } },
+    ]);
     const bglMoteClear = makeMoteBgl([
       { binding: 0, visibility: computeStage, buffer: { type: "uniform" } },
       { binding: 1, visibility: computeStage, buffer: { type: "storage" } },
@@ -2993,6 +3353,7 @@ void main() {
       { binding: 1, visibility: fragStage, buffer: { type: "read-only-storage" } },
     ]);
 
+    const pipeMoteGen = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteGen] }), compute: { module: shaderMoteGen, entryPoint: "cs_mote_gen_world" } });
     const pipeMoteClear = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteClear] }), compute: { module: shaderMoteClear, entryPoint: "cs_mote_clear" } });
     const pipeMoteHull = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteHull] }), compute: { module: shaderMoteHull, entryPoint: "cs_mote_hull" } });
     const pipeMoteSplat = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteSplat] }), compute: { module: shaderMoteSplat, entryPoint: "cs_mote_splat" } });
@@ -3009,7 +3370,13 @@ void main() {
     const moteUboBuf = device.createBuffer({ size: MOTE_UNIFORMS_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const moteDimsBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const motePagesBuf = device.createBuffer({ size: 64 * MOTE_PAGE_SIZE, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    const moteSplatsBuf = device.createBuffer({ size: 16384 * MOTE_SPLAT_SIZE, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const moteSplatsBuf = device.createBuffer({ size: MOTE_CALDERA_SPLATS * MOTE_SPLAT_SIZE, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const bgMoteGen = device.createBindGroup({ layout: bglMoteGen, entries: [
+      { binding: 0, resource: { buffer: moteUboBuf } },
+      { binding: 1, resource: { buffer: motePagesBuf } },
+      { binding: 2, resource: { buffer: moteSplatsBuf } },
+    ]});
+    const moteUboScratch = new Uint32Array(MOTE_UNIFORMS_SIZE / 4);
     const moteHullsBuf = device.createBuffer({ size: 512 * MOTE_HULL_SIZE, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     const moteChartHBuf = device.createBuffer({ size: 4096 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     const moteChartABuf = device.createBuffer({ size: 4096 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
@@ -3122,12 +3489,26 @@ void main() {
         ensureMoteTargets(cw, ch);
         const swapView = swapTex.createView();
 
-        device.queue.writeBuffer(moteUboBuf, 0, mf.uniforms.buffer, mf.uniforms.byteOffset, MOTE_UNIFORMS_SIZE);
+        const isCaldera = mf.sceneKind === 0;
+        const activeSplats = isCaldera ? MOTE_CALDERA_SPLATS : mf.splatCount;
+        const activeHulls = isCaldera ? 0 : mf.hullCount;
+
+        // Patch UBO viewport size + active splat_count for GPU-generated Aether Caldera.
+        moteUboScratch.set(new Uint32Array(mf.uniforms.buffer, mf.uniforms.byteOffset, MOTE_UNIFORMS_SIZE / 4));
+        moteUboScratch[49] = activeSplats;
+        if (isCaldera) moteUboScratch[50] = 5;
+        device.queue.writeBuffer(moteUboBuf, 0, moteUboScratch.buffer, 0, MOTE_UNIFORMS_SIZE);
+
+        let needGen = false;
         if (mf.sceneVersion !== moteSceneVer) {
           moteSceneVer = mf.sceneVersion;
-          if (mf.pages.byteLength > 0) device.queue.writeBuffer(motePagesBuf, 0, mf.pages.buffer, mf.pages.byteOffset, mf.pages.byteLength);
-          if (mf.splats.byteLength > 0) device.queue.writeBuffer(moteSplatsBuf, 0, mf.splats.buffer, mf.splats.byteOffset, mf.splats.byteLength);
-          if (mf.hulls.byteLength > 0) device.queue.writeBuffer(moteHullsBuf, 0, mf.hulls.buffer, mf.hulls.byteOffset, mf.hulls.byteLength);
+          if (isCaldera) {
+            needGen = true;
+          } else {
+            if (mf.pages.byteLength > 0) device.queue.writeBuffer(motePagesBuf, 0, mf.pages.buffer, mf.pages.byteOffset, mf.pages.byteLength);
+            if (mf.splats.byteLength > 0) device.queue.writeBuffer(moteSplatsBuf, 0, mf.splats.buffer, mf.splats.byteOffset, mf.splats.byteLength);
+            if (mf.hulls.byteLength > 0) device.queue.writeBuffer(moteHullsBuf, 0, mf.hulls.buffer, mf.hulls.byteOffset, mf.hulls.byteLength);
+          }
           device.queue.writeBuffer(moteChartHBuf, 0, mf.chartHeight.buffer, mf.chartHeight.byteOffset, mf.chartHeight.byteLength);
           device.queue.writeBuffer(moteChartABuf, 0, mf.chartAlbedo.buffer, mf.chartAlbedo.byteOffset, mf.chartAlbedo.byteLength);
           moteHistParity = 0;
@@ -3136,15 +3517,19 @@ void main() {
         const enc = device.createCommandEncoder();
         const pxCount = moteW * moteH;
         const cp = enc.beginComputePass();
+        if (needGen) {
+          cp.setPipeline(pipeMoteGen); cp.setBindGroup(0, bgMoteGen);
+          cp.dispatchWorkgroups(Math.ceil(MOTE_CALDERA_SPLATS / 64), 1, 1);
+        }
         cp.setPipeline(pipeMoteClear); cp.setBindGroup(0, bgMoteClear);
         cp.dispatchWorkgroups(Math.ceil(pxCount / 64), 1, 1);
-        if (mf.hullCount > 0) {
+        if (activeHulls > 0) {
           cp.setPipeline(pipeMoteHull); cp.setBindGroup(0, bgMoteHull);
-          cp.dispatchWorkgroups(Math.ceil(mf.hullCount / 64), 1, 1);
+          cp.dispatchWorkgroups(Math.ceil(activeHulls / 64), 1, 1);
         }
-        if (mf.splatCount > 0) {
+        if (activeSplats > 0) {
           cp.setPipeline(pipeMoteSplat); cp.setBindGroup(0, bgMoteSplat);
-          cp.dispatchWorkgroups(Math.ceil(mf.splatCount / 64), 1, 1);
+          cp.dispatchWorkgroups(Math.ceil(activeSplats / 64), 1, 1);
         }
         cp.setPipeline(pipeMoteTies); cp.setBindGroup(0, bgMoteTies);
         cp.dispatchWorkgroups(Math.ceil(MOTE_MAX_TIES / 64), 1, 1);
@@ -3158,7 +3543,7 @@ void main() {
         const rp = enc.beginRenderPass({ colorAttachments: [{ view: swapView, loadOp: "clear", clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: "store" }] });
         rp.setPipeline(pipeMotePresent); rp.setBindGroup(0, bgMotePresent); rp.draw(3); rp.end();
         device.queue.submit([enc.finish()]);
-        return { draws: 7, tris: mf.splatCount };
+        return { draws: needGen ? 8 : 7, tris: activeSplats };
       },
       render(frame) {
         if (disposed || failed) return { draws: 0, tris: 0 };
@@ -3403,6 +3788,219 @@ void main() {
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
     return { tex, fbo };
+  }
+
+  // --- High-Speed Hardware WebGL2 GPU Splat Generator (185,000 ultra-fine splats) ---
+  function glMoteHash(n) {
+    let s = Math.imul(n, 747796405) + 2891336453 | 0;
+    let w = Math.imul(((s >>> ((s >>> 28) + 4)) ^ s), 277803737) | 0;
+    return ((w >>> 22) ^ w) >>> 0;
+  }
+  function glMoteHash2(ix, iy) {
+    const x = Math.sin(ix * 127.1 + iy * 311.7) * 43758.5453123;
+    return x - Math.floor(x);
+  }
+  function glMoteNoise2(px, py) {
+    const ix = Math.floor(px); const iy = Math.floor(py);
+    const fx = px - ix; const fy = py - iy;
+    const ux = fx * fx * (3.0 - 2.0 * fx);
+    const uy = fy * fy * (3.0 - 2.0 * fy);
+    const a = glMoteHash2(ix, iy);
+    const b = glMoteHash2(ix + 1, iy);
+    const c = glMoteHash2(ix, iy + 1);
+    const d = glMoteHash2(ix + 1, iy + 1);
+    return (a + (b - a) * ux) + ((c + (d - c) * ux) - (a + (b - a) * ux)) * uy;
+  }
+  function glMoteFbm2(px, py) {
+    let v = 0.0; let a = 0.5; let qx = px; let qy = py;
+    for (let i = 0; i < 4; i++) {
+      v += a * glMoteNoise2(qx, qy);
+      const nx = qx * 2.07 + 13.1;
+      qy = qy * 2.07 - 7.7;
+      qx = nx;
+      a *= 0.5;
+    }
+    return v;
+  }
+  function glClamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+  function glMix(a, b, t) { return a + (b - a) * t; }
+  function glSmooth(e0, e1, x) { const t = glClamp((x - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); }
+
+  function buildGlCalderaSplats(count) {
+    const out = new Float32Array(count * 12);
+    const z0 = Math.floor(count * 0.28);
+    const z1 = Math.floor(count * 0.53);
+    const z2 = Math.floor(count * 0.81);
+    const z3 = Math.floor(count * 0.935);
+    for (let id = 0; id < count; id++) {
+      const r0 = (glMoteHash(id * 3 + 11) & 0xFFFF) / 65535.0;
+      const r1 = (glMoteHash(id * 7 + 37) & 0xFFFF) / 65535.0;
+      const r2 = (glMoteHash(id * 13 + 97) & 0xFFFF) / 65535.0;
+      let wx = 0, wy = 0, wz = 0, rad = 0.42;
+      let nx = 0, ny = 1, nz = 0, rough = 0.84;
+      let cr = 0.35, cg = 0.30, cb = 0.26, ao = 0.85;
+
+      if (id < z0) {
+        // Cathedral Natural Stone Arch
+        const uN = r0 * 2.0 - 1.0;
+        const au = Math.abs(uN);
+        const ang = r1 * 6.2831853;
+        const sx = uN * 22.8;
+        const sy = 22.4 * (1.0 - Math.pow(Math.max(1e-5, au), 1.85) * 1.04) + Math.sin(uN * 3.1) * 0.85;
+        const sz = -4.0 + Math.sin(uN * 2.2) * 2.1;
+        const baseR = 2.15 + au * au * 3.35;
+        const ca = Math.cos(ang); const sa = Math.sin(ang);
+        const nFbm = glMoteFbm2(uN * 8.5 + ca * 1.4, ang * 2.2 + sy * 0.28);
+        const strata = Math.sin(sy * 1.45 + nFbm * 3.8);
+        const rArch = baseR + Math.sin(uN * 38.0 + ang * 5.0) * 0.28 + (nFbm - 0.5) * 1.35 + strata * 0.22;
+        wx = sx + ca * 0.30 * rArch;
+        wy = sy + sa * 0.96 * rArch;
+        wz = sz + ca * 1.18 * rArch;
+        nx = ca * 0.38 + (nFbm - 0.5) * 0.4;
+        ny = sa * 0.94 + strata * 0.35;
+        nz = ca * 1.05 + (r2 - 0.5) * 0.2;
+        const stT = strata * 0.5 + 0.5;
+        cr = glMix(0.18, 0.54, stT); cg = glMix(0.14, 0.32, stT); cb = glMix(0.15, 0.22, stT);
+        const gFac = glSmooth(0.45, 0.85, nFbm) * 0.45;
+        cr = glMix(cr, 0.36, gFac); cg = glMix(cg, 0.33, gFac); cb = glMix(cb, 0.34, gFac);
+        const moss = glSmooth(0.48, 0.82, ny) * glSmooth(2.0, 7.0, wy) * (1.0 - glSmooth(21.5, 25.0, wy)) * 0.82;
+        cr = glMix(cr, 0.14, moss); cg = glMix(cg, 0.32, moss); cb = glMix(cb, 0.10, moss);
+        const wet = (1.0 - glSmooth(0.0, 2.0, wy)) * 0.72;
+        cr = glMix(cr, 0.08, wet); cg = glMix(cg, 0.08, wet); cb = glMix(cb, 0.10, wet);
+        rough = glMix(0.88 - stT * 0.12, 0.09, wet);
+        ao = glClamp(0.32 + ny * 0.36 + wy * 0.015 + stT * 0.18, 0.18, 1.0);
+        rad = 0.52;
+      } else if (id < z1) {
+        // Amphitheater Overhanging Rim Cliffs & Monolith Spires
+        const ang = -2.75 + r0 * 5.50 - 1.5707963;
+        const cx = Math.cos(ang); const cz = Math.sin(ang);
+        const nWall = glMoteFbm2(cx * 3.1 + 2.4, cz * 3.1 - 1.2);
+        const spire = Math.pow(Math.max(1e-5, Math.abs(Math.sin(ang * 5.0 + nWall * 2.2))), 3.0) * 18.0;
+        const peakH = 26.0 + nWall * 24.0 + spire;
+        const t = r1;
+        wy = -1.2 + t * peakH;
+        const jut = Math.pow(Math.max(1e-5, t), 2.4) * 5.5;
+        const rWall = 36.0 + nWall * 24.0 - jut + (r2 - 0.5) * 4.2 + Math.sin(wy * 0.85) * 0.8;
+        wx = cx * rWall; wz = cz * rWall - 8.0;
+        const nDt = glMoteFbm2(wx * 0.16 + wy * 0.12, wz * 0.16);
+        nx = -cx + (nDt - 0.5) * 0.6;
+        ny = 0.25 + (t - 0.65) * 0.8 + Math.sin(wy * 1.1) * 0.28;
+        nz = -cz + (r2 - 0.5) * 0.4;
+        const strata = Math.sin(wy * 0.95 + nDt * 3.0) * 0.5 + 0.5;
+        cr = glMix(0.15, 0.42, strata); cg = glMix(0.13, 0.27, strata); cb = glMix(0.16, 0.22, strata);
+        const snow = glSmooth(28.0, 38.0, wy) * glSmooth(0.25, 0.72, ny + t * 0.35);
+        cr = glMix(cr, 0.88, snow); cg = glMix(cg, 0.90, snow); cb = glMix(cb, 0.96, snow);
+        const wet = (1.0 - glSmooth(0.0, 1.9, wy)) * 0.7;
+        cr = glMix(cr, 0.07, wet); cg = glMix(cg, 0.08, wet); cb = glMix(cb, 0.10, wet);
+        rough = glMix(glMix(0.88, 0.38, snow), 0.10, wet);
+        ao = glClamp(0.28 + t * 0.56 + strata * 0.16, 0.20, 1.0);
+        rad = 1.38;
+      } else if (id < z2) {
+        // Distant Snow-Capped Alpine Mountain Ring
+        const ang = r0 * 6.2831853;
+        const cx = Math.cos(ang); const cz = Math.sin(ang);
+        const rPk = 86.0 + r1 * 188.0;
+        const p2x = cx * rPk * 0.018; const p2z = cz * rPk * 0.018;
+        const rid0 = 1.0 - Math.abs(glMoteFbm2(p2x, p2z) * 2.0 - 1.0);
+        const rid1 = 1.0 - Math.abs(glMoteFbm2(p2x * 2.4 + 5.1, p2z * 2.4 - 3.7) * 2.0 - 1.0);
+        const crest = Math.pow(Math.max(1e-5, rid0 * 0.65 + rid1 * 0.35), 1.65);
+        const env = glSmooth(86.0, 145.0, rPk) * (1.0 - glSmooth(230.0, 275.0, rPk));
+        wy = Math.max(-1.0, 4.0 + crest * 124.0 * (0.45 + env * 0.78) - 6.0);
+        wx = cx * rPk; wz = cz * rPk - 10.0;
+        const ex = 1.0 - Math.abs(glMoteFbm2(p2x + 0.08, p2z) * 2.0 - 1.0);
+        const ez = 1.0 - Math.abs(glMoteFbm2(p2x, p2z + 0.08) * 2.0 - 1.0);
+        nx = (rid0 - ex) * 3.2 - cx * 0.25; ny = 0.62; nz = (rid0 - ez) * 3.2 - cz * 0.25;
+        const nl = Math.hypot(nx, ny, nz) || 1;
+        const snow = glSmooth(26.0, 46.0, wy) * glSmooth(0.28, 0.65, ny / nl);
+        cr = glMix(0.18, 0.90, snow); cg = glMix(0.16, 0.91, snow); cb = glMix(0.22, 0.96, snow);
+        rough = glMix(0.86, 0.34, snow);
+        ao = glClamp(0.45 + wy * 0.005, 0.35, 1.0);
+        rad = 3.85;
+      } else if (id < z3) {
+        // Foreground Glacial Boulders & Shoreline Scree
+        const bi = id % 18;
+        const bang = bi * 0.36 - 1.45;
+        const bring = 10.0 + (bi % 5) * 4.4;
+        const bx = Math.sin(bang) * bring * 1.15 - 3.0;
+        const bz = Math.cos(bang) * bring * 0.72 + 12.0;
+        const brad = 1.15 + ((bi * 7) % 5) * 0.58;
+        const t = r0 * 2.0 - 1.0;
+        const phi = r1 * 6.2831853;
+        const ring = Math.sqrt(Math.max(0.0, 1.0 - t * t));
+        const dx = Math.cos(phi) * ring; const dz = Math.sin(phi) * ring;
+        const lump = 0.84 + glMoteFbm2(dx * 2.3 + bi, dz * 2.3 - t * 1.6) * 0.34;
+        wx = bx + dx * brad * lump;
+        wy = brad * 0.32 + t * brad * 0.72 * lump;
+        wz = bz + dz * brad * lump;
+        nx = dx; ny = t + 0.12; nz = dz;
+        const wet = (1.0 - glSmooth(0.0, 1.15, wy)) * 0.78;
+        const moss = glSmooth(0.38, 0.75, ny) * glSmooth(0.85, 1.8, wy) * 0.85;
+        cr = glMix(0.24, 0.14, moss); cg = glMix(0.22, 0.34, moss); cb = glMix(0.21, 0.11, moss);
+        cr = glMix(cr, 0.07, wet); cg = glMix(cg, 0.08, wet); cb = glMix(cb, 0.10, wet);
+        rough = glMix(0.84, 0.08, wet);
+        ao = glClamp(0.36 + ny * 0.45 + wy * 0.08, 0.22, 1.0);
+        rad = 0.38;
+      } else {
+        // Shoreline Bank & Submerged Glacial Lake Pebbles
+        const ang = r0 * 6.2831853;
+        const rSh = 6.0 + r1 * 34.0;
+        wx = Math.cos(ang) * rSh; wz = Math.sin(ang) * rSh + 2.0;
+        const nb = glMoteFbm2(wx * 0.14, wz * 0.14);
+        const shore = glSmooth(19.0, 38.0, rSh);
+        wy = -0.85 + shore * (2.6 + nb * 3.8) + (nb - 0.5) * 0.9;
+        nx = -Math.cos(ang) * 0.35 * shore; ny = 0.94; nz = -Math.sin(ang) * 0.35 * shore;
+        const wet = (1.0 - glSmooth(0.0, 1.4, wy)) * 0.72;
+        const rockF = glSmooth(0.45, 0.85, nb);
+        cr = glMix(0.16, 0.26, rockF); cg = glMix(0.30, 0.24, rockF); cb = glMix(0.12, 0.20, rockF);
+        cr = glMix(cr, 0.08, wet); cg = glMix(cg, 0.11, wet); cb = glMix(cb, 0.12, wet);
+        rough = glMix(0.82, 0.12, wet);
+        ao = glClamp(0.48 + wy * 0.12, 0.25, 1.0);
+        rad = 0.88;
+      }
+      const nl = Math.hypot(nx, ny, nz) || 1.0;
+      const o = id * 12;
+      out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = rad;
+      out[o + 4] = nx / nl; out[o + 5] = ny / nl; out[o + 6] = nz / nl; out[o + 7] = rough;
+      out[o + 8] = cr; out[o + 9] = cg; out[o + 10] = cb; out[o + 11] = ao;
+    }
+    return out;
+  }
+
+  function unpackWasmSplatsForGl(mf) {
+    const sc = mf.splatCount;
+    const out = new Float32Array(sc * 12);
+    const pgI32 = new Int32Array(mf.pages.buffer, mf.pages.byteOffset, mf.pageCount * 16);
+    const pgF32 = new Float32Array(mf.pages.buffer, mf.pages.byteOffset, mf.pageCount * 16);
+    const spU32 = new Uint32Array(mf.splats.buffer, mf.splats.byteOffset, sc * 8);
+    const unit = 1.0 / 256.0;
+    for (let i = 0; i < sc; i++) {
+      const sb = i * 8;
+      const w0 = spU32[sb]; const w1 = spU32[sb + 1]; const w2 = spU32[sb + 2];
+      const pi = spU32[sb + 4]; const ao = (spU32[sb + 5] & 255) / 255.0;
+      const pb = pi * 16;
+      const sz = pgF32[pb + 3]; const sp = pgF32[pb + 12];
+      const wx = pgI32[pb] * unit + ((w0 & 255) / 255.0) * sz;
+      const wy = pgI32[pb + 1] * unit + (((w0 >>> 8) & 255) / 255.0) * sz;
+      const wz = pgI32[pb + 2] * unit + (((w0 >>> 16) & 255) / 255.0) * sz;
+      const ox = (w1 & 4095) / 4095.0 * 2.0 - 1.0;
+      const oy = ((w1 >>> 12) & 4095) / 4095.0 * 2.0 - 1.0;
+      const nz0 = 1.0 - Math.abs(ox) - Math.abs(oy);
+      let nx = ox; let ny = oy;
+      if (nz0 < 0.0) {
+        nx = (1.0 - Math.abs(oy)) * (ox >= 0.0 ? 1.0 : -1.0);
+        ny = (1.0 - Math.abs(ox)) * (oy >= 0.0 ? 1.0 : -1.0);
+      }
+      const nl = Math.hypot(nx, ny, nz0) || 1.0;
+      const rough = ((w1 >>> 24) & 15) / 15.0;
+      const sr = (w2 & 255) / 255.0;
+      const sg = ((w2 >>> 8) & 255) / 255.0;
+      const sbC = ((w2 >>> 16) & 255) / 255.0;
+      const o = i * 12;
+      out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = sp * 1.38;
+      out[o + 4] = nx / nl; out[o + 5] = ny / nl; out[o + 6] = nz0 / nl; out[o + 7] = rough;
+      out[o + 8] = sr * sr; out[o + 9] = sg * sg; out[o + 10] = sbC * sbC; out[o + 11] = ao;
+    }
+    return out;
   }
 
   function createWebGl2Backend(canvas, atlasData, atlasR2Data, fontSdfData) {
@@ -3671,26 +4269,270 @@ void main() {
 
     ensurePostTargets(canvas.width || 640, canvas.height || 360);
 
-    const progMoteBlit = compileGlProgram(
+    // Hardware WebGL2 GPU Splat Rasterizer (185,000 ultra-fine splats + sunset sky + mirror glacial lake + AgX!)
+    const GLSL_MOTE_SHARED = `
+float m_hash_f(vec2 p) {
+  vec2 q = fract(p * vec2(123.34, 456.21));
+  q += dot(q, q + vec2(45.32));
+  return fract(q.x * q.y);
+}
+float m_vnoise(vec2 p) {
+  vec2 i = floor(p); vec2 f = fract(p);
+  vec2 sf = f * f * (3.0 - 2.0 * f);
+  return mix(mix(m_hash_f(i), m_hash_f(i + vec2(1.0, 0.0)), sf.x), mix(m_hash_f(i + vec2(0.0, 1.0)), m_hash_f(i + vec2(1.0, 1.0)), sf.x), sf.y);
+}
+vec3 m_arch_spine(float uN) {
+  float au = abs(uN);
+  return vec3(uN * 22.8, 22.4 * (1.0 - pow(max(1e-5, au), 1.85) * 1.04) + sin(uN * 3.1) * 0.85, -4.0 + sin(uN * 2.2) * 2.1);
+}
+float m_arch_dist(vec3 p) {
+  float uN = clamp(p.x / 22.8, -1.0, 1.0);
+  float r = 2.15 + uN * uN * 3.35;
+  float warp = (m_vnoise(p.xz * 0.28 + vec2(p.y * 0.14, 1.7)) - 0.5) * 0.9;
+  return length(p - m_arch_spine(uN)) - (r + warp);
+}
+float m_caldera_shadow(vec3 wpos, vec3 sunDir) {
+  float occ = 0.0; float t = 0.8;
+  for (int i = 0; i < 12; i++) {
+    vec3 p = wpos + sunDir * t;
+    float dA = m_arch_dist(p);
+    if (dA < 1.8) occ = max(occ, clamp((1.8 - dA) * 0.58, 0.0, 1.0));
+    float pr = length(vec2(p.x, p.z + 8.0));
+    if (pr > 34.0 && pr < 74.0 && p.z < 22.0) {
+      float rimH = 26.0 + m_vnoise(vec2(atan(p.z, p.x) * 2.4, 1.3)) * 28.0;
+      if (p.y < rimH) occ = max(occ, clamp((rimH - p.y) * 0.16, 0.0, 0.9));
+    }
+    t += 2.8 + float(i) * 0.55;
+  }
+  return mix(1.0, 0.16, occ);
+}
+vec3 m_sunset_sky(vec3 dir, vec3 sunDir, vec3 skyZen, vec3 skyHor, float magenta) {
+  if (magenta > 0.5) return vec3(1.0, 0.0, 1.0);
+  float y = clamp(dir.y, -0.02, 1.0);
+  float hBand = pow(max(1e-5, 1.0 - max(0.0, y)), 3.2);
+  float mBand = smoothstep(0.02, 0.34, y) * (1.0 - smoothstep(0.32, 0.85, y));
+  vec3 midCol = mix(vec3(0.38, 0.14, 0.34), vec3(0.22, 0.42, 0.78), clamp(sunDir.y * 1.4, 0.0, 1.0));
+  vec3 col = mix(skyZen, midCol, mBand * 0.85);
+  col = mix(col, skyHor, hBand);
+  float sdot = max(1e-5, dot(dir, sunDir));
+  float mie = pow(sdot, 6.0) * 0.55 + pow(sdot, 36.0) * 1.9 + pow(sdot, 220.0) * 4.5;
+  float disc = smoothstep(0.9988, 0.9996, sdot) * 12.0;
+  vec3 sunTint = mix(vec3(1.15, 0.42, 0.16), vec3(1.05, 0.94, 0.78), clamp(sunDir.y * 2.0, 0.0, 1.0));
+  return col + sunTint * (mie + disc) * (0.45 + hBand * 0.85);
+}
+vec3 m_agx(vec3 color) {
+  vec3 c0 = max(color, vec3(0.0));
+  mat3 mIn = mat3(
+    vec3(0.84247906, 0.04232824, 0.04237565),
+    vec3(0.07843360, 0.87846864, 0.07843360),
+    vec3(0.07922375, 0.07916613, 0.87914297)
+  );
+  mat3 mOut = mat3(
+    vec3(1.19687901, -0.05289685, -0.05297164),
+    vec3(-0.09802088, 1.15190313, -0.09804345),
+    vec3(-0.09902974, -0.09896118, 1.15107367)
+  );
+  vec3 v = clamp((log2(max(mIn * c0, vec3(1e-10))) + 12.47393) / 16.5, 0.0, 1.0);
+  vec3 x2 = v * v; vec3 x4 = x2 * x2;
+  v = 15.5 * x4 * x2 - 40.14 * x4 * v + 31.96 * x4 - 6.868 * x2 * v + 0.4298 * x2 + 0.1191 * v - 0.00232;
+  return pow(clamp(mOut * v, 0.0, 1.0), vec3(1.0 / 2.2));
+}
+`;
+
+    const progMoteBg = compileGlProgram(
       gl,
       `#version 300 es
 out vec2 v_uv;
 void main() {
   float x = float((gl_VertexID & 1) << 2) - 1.0;
   float y = float((gl_VertexID & 2) << 1) - 1.0;
-  gl_Position = vec4(x, y, 0.0, 1.0);
+  gl_Position = vec4(x, y, 0.9999, 1.0);
   v_uv = vec2(x * 0.5 + 0.5, 0.5 - y * 0.5);
 }`,
       `#version 300 es
 precision highp float;
 in vec2 v_uv;
-uniform sampler2D u_tex;
+uniform vec3 u_eye;
+uniform vec3 u_right;
+uniform vec3 u_up;
+uniform vec3 u_ahead;
+uniform vec3 u_sun;
+uniform vec3 u_sky_zen;
+uniform vec3 u_sky_hor;
+uniform vec4 u_params; // x=focal, y=time, z=haze, w=exposure
+uniform vec4 u_dims;   // x=w, y=h, z=isCaldera, w=magenta
 out vec4 o_col;
-void main() { o_col = texture(u_tex, v_uv); }`
+${GLSL_MOTE_SHARED}
+void main() {
+  float nxR = (v_uv.x * u_dims.x - u_dims.x * 0.5) / max(1.0, u_params.x);
+  float nyR = (u_dims.y * 0.5 - v_uv.y * u_dims.y) / max(1.0, u_params.x);
+  vec3 rayDir = normalize(u_ahead + u_right * nxR + u_up * nyR);
+  vec3 sunDir = normalize(u_sun);
+  vec3 col = m_sunset_sky(rayDir, sunDir, u_sky_zen, u_sky_hor, u_dims.w);
+  float zOut = 1000.0;
+  if (u_dims.z > 0.5 && rayDir.y < -0.002 && u_eye.y > 0.0) {
+    float tLake = -u_eye.y / rayDir.y;
+    if (tLake > 0.2 && tLake < 260.0) {
+      vec3 lp = u_eye + rayDir * tLake;
+      float tm = u_params.y;
+      float rw1 = sin(lp.x * 0.85 + tm * 1.45) * 0.018 + cos(lp.z * 1.15 - tm * 1.15) * 0.016;
+      float rw2 = sin((lp.x * 0.6 - lp.z * 0.9) * 1.9 + tm * 2.1) * 0.010;
+      vec3 wn = normalize(vec3(rw1 + rw2, 1.0, rw2 - rw1 * 0.7));
+      vec3 rdir = reflect(rayDir, wn);
+      vec3 skyRef = m_sunset_sky(vec3(rdir.x, max(0.01, rdir.y), rdir.z), sunDir, u_sky_zen, u_sky_hor, u_dims.w);
+      float fres = 0.03 + 0.94 * pow(max(1e-5, 1.0 - max(0.0, dot(-rayDir, wn))), 5.0);
+      float lsh = m_caldera_shadow(lp, sunDir);
+      vec3 waterBase = vec3(0.012, 0.048, 0.056) * (0.45 + 0.55 * lsh);
+      vec3 hG = normalize(sunDir - rayDir + vec3(0.0, 1e-5, 0.0));
+      vec3 spec = pow(max(1e-5, dot(wn, hG)), 180.0) * 8.0 * lsh * vec3(1.15, 0.58, 0.28);
+      col = mix(waterBase, skyRef * (0.58 + 0.42 * lsh), fres) + spec;
+      float hz = clamp(1.0 - exp(-tLake * u_params.z * 0.65), 0.0, 0.72);
+      col = mix(col, u_sky_hor * 0.55, hz);
+      zOut = tLake * max(0.05, dot(rayDir, u_ahead));
+    }
+  }
+  float zNear = 0.15; float zFar = 360.0;
+  float ndcZ = (zOut >= 999.0) ? 0.9999 : clamp((zOut - zNear) / (zFar - zNear), 0.0, 0.9998);
+  gl_FragDepth = ndcZ;
+  o_col = vec4(m_agx(col * u_params.w), 1.0);
+}`
     );
-    const locMoteBlitTex = gl.getUniformLocation(progMoteBlit, "u_tex");
-    const moteTex = gl.createTexture();
-    let moteTexW = 0; let moteTexH = 0;
+
+    const progMoteSplat = compileGlProgram(
+      gl,
+      `#version 300 es
+precision highp float;
+layout(location = 0) in vec4 a_pos_rad;
+layout(location = 1) in vec4 a_nrm_rough;
+layout(location = 2) in vec4 a_col_ao;
+uniform vec3 u_eye;
+uniform vec3 u_right;
+uniform vec3 u_up;
+uniform vec3 u_ahead;
+uniform vec4 u_params; // x=focal, y=time, z=haze, w=exposure
+uniform vec4 u_dims;   // x=w, y=h, z=isCaldera, w=magenta
+out vec3 v_wpos;
+out vec3 v_nrm;
+out vec3 v_col;
+out float v_rough;
+out float v_ao;
+out float v_zc;
+out float v_rad;
+void main() {
+  vec3 rel = a_pos_rad.xyz - u_eye;
+  float zc = dot(rel, u_ahead);
+  float zNear = 0.15; float zFar = 360.0;
+  if (zc <= zNear || zc >= zFar || dot(a_nrm_rough.xyz, rel) > 0.28 * length(rel)) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+    return;
+  }
+  float invZ = 1.0 / zc;
+  float xc = dot(rel, u_right) * u_params.x * invZ;
+  float yc = dot(rel, u_up) * u_params.x * invZ;
+  float ndcX = xc / (u_dims.x * 0.5);
+  float ndcY = yc / (u_dims.y * 0.5);
+  if (abs(ndcX) > 1.2 || abs(ndcY) > 1.2) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+    return;
+  }
+  float ndcZ = (zc - zNear) / (zFar - zNear);
+  gl_Position = vec4(ndcX, ndcY, ndcZ * 2.0 - 1.0, 1.0);
+  gl_PointSize = clamp(a_pos_rad.w * 2.15 * u_params.x * invZ, 1.35, 30.0);
+  v_wpos = a_pos_rad.xyz;
+  v_nrm = a_nrm_rough.xyz;
+  v_rough = a_nrm_rough.w;
+  v_col = a_col_ao.rgb;
+  v_ao = a_col_ao.w;
+  v_zc = zc;
+  v_rad = a_pos_rad.w;
+}`,
+      `#version 300 es
+precision highp float;
+in vec3 v_wpos;
+in vec3 v_nrm;
+in vec3 v_col;
+in float v_rough;
+in float v_ao;
+in float v_zc;
+in float v_rad;
+uniform vec3 u_eye;
+uniform vec3 u_sun;
+uniform vec3 u_sky_zen;
+uniform vec3 u_sky_hor;
+uniform vec4 u_params;
+uniform vec4 u_dims;
+out vec4 o_col;
+${GLSL_MOTE_SHARED}
+void main() {
+  vec2 d = gl_PointCoord * 2.0 - 1.0;
+  float r2 = dot(d, d);
+  if (r2 > 1.0) discard;
+  float dome = sqrt(max(0.0, 1.0 - r2)) * v_rad * 0.30;
+  float zHit = max(0.15, v_zc - dome);
+  gl_FragDepth = clamp((zHit - 0.15) / (360.0 - 0.15), 0.0, 0.9997);
+
+  vec3 n = normalize(v_nrm + vec3(d.x * 0.14, -d.y * 0.14, 0.0));
+  vec3 sunDir = normalize(u_sun);
+  vec3 rayDir = normalize(v_wpos - u_eye);
+  vec3 viewDir = -rayDir;
+  float ndl = max(0.0, dot(n, sunDir));
+  float sh = (ndl > 0.01 && u_dims.z > 0.5) ? m_caldera_shadow(v_wpos, sunDir) : (ndl > 0.01 ? 1.0 : 0.25);
+  vec3 sunTint = mix(vec3(1.25, 0.48, 0.22), vec3(1.05, 0.94, 0.80), clamp(sunDir.y * 2.2, 0.0, 1.0));
+  vec3 hvec = normalize(sunDir + viewDir + vec3(0.0, 1e-5, 0.0));
+  float ndh = max(0.0, dot(n, hvec));
+  float ndv = max(0.001, dot(n, viewDir));
+  float a = v_rough * v_rough;
+  float a2 = a * a;
+  float den = ndh * ndh * (a2 - 1.0) + 1.0;
+  float dGgx = a2 / max(3.14159265 * den * den, 0.0001);
+  float fres = 0.04 + 0.96 * pow(max(1e-5, 1.0 - max(0.0, dot(hvec, viewDir))), 5.0);
+  vec3 spec = sunTint * (dGgx * fres * ndl * sh * 0.35 / max(ndv, 0.22));
+  vec3 rim = pow(max(1e-5, 1.0 - ndv), 3.0) * pow(max(1e-5, dot(sunDir, rayDir)), 2.0) * sunTint * 0.42 * v_ao;
+  float skyF = clamp(0.5 + n.y * 0.5, 0.0, 1.0) * v_ao;
+  vec3 skyAmb = mix(vec3(0.24, 0.14, 0.28), u_sky_zen * 2.2, skyF) * (skyF * 0.55);
+  vec3 bounce = u_sky_hor * (0.20 * clamp(0.5 - n.y * 0.5, 0.0, 1.0) * v_ao);
+  vec3 col = v_col * (sunTint * (ndl * sh * 1.95) + skyAmb + bounce) + spec + rim;
+  float hz = clamp(1.0 - exp(-v_zc * u_params.z), 0.0, 0.84);
+  vec3 fogCol = mix(u_sky_hor * 0.62, sunTint * 0.85, pow(max(1e-5, dot(rayDir, sunDir)), 5.0) * 0.55);
+  col = mix(col, fogCol, hz);
+  o_col = vec4(m_agx(col * u_params.w), 1.0);
+}`
+    );
+
+    const locMBg = {
+      eye: gl.getUniformLocation(progMoteBg, "u_eye"),
+      right: gl.getUniformLocation(progMoteBg, "u_right"),
+      up: gl.getUniformLocation(progMoteBg, "u_up"),
+      ahead: gl.getUniformLocation(progMoteBg, "u_ahead"),
+      sun: gl.getUniformLocation(progMoteBg, "u_sun"),
+      skyZen: gl.getUniformLocation(progMoteBg, "u_sky_zen"),
+      skyHor: gl.getUniformLocation(progMoteBg, "u_sky_hor"),
+      params: gl.getUniformLocation(progMoteBg, "u_params"),
+      dims: gl.getUniformLocation(progMoteBg, "u_dims"),
+    };
+    const locMSp = {
+      eye: gl.getUniformLocation(progMoteSplat, "u_eye"),
+      right: gl.getUniformLocation(progMoteSplat, "u_right"),
+      up: gl.getUniformLocation(progMoteSplat, "u_up"),
+      ahead: gl.getUniformLocation(progMoteSplat, "u_ahead"),
+      sun: gl.getUniformLocation(progMoteSplat, "u_sun"),
+      skyZen: gl.getUniformLocation(progMoteSplat, "u_sky_zen"),
+      skyHor: gl.getUniformLocation(progMoteSplat, "u_sky_hor"),
+      params: gl.getUniformLocation(progMoteSplat, "u_params"),
+      dims: gl.getUniformLocation(progMoteSplat, "u_dims"),
+    };
+    const vaoMoteSplat = gl.createVertexArray();
+    const vboMoteSplat = gl.createBuffer();
+    gl.bindVertexArray(vaoMoteSplat);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vboMoteSplat);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 48, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 48, 16);
+    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 48, 32);
+    gl.bindVertexArray(null);
+    let glMoteSceneVer = -1;
+    let glMoteSplatCount = 0;
 
     return {
       kind: "webgl2",
@@ -3698,32 +4540,67 @@ void main() { o_col = texture(u_tex, v_uv); }`
       label: isSoftware ? "WebGL2 (Software)" : "WebGL2 (Hardware)",
       adapterName,
       isSoftware,
-      features: hasPost ? `${hdrLabel} • 5-Map PBR • ${hasCsm ? "CSM3 • " : ""}${hasMsaa ? `MSAA${maxSamples} • ` : ""}SSAO • MBlur • SMAA` : "5-Map PBR • Inst",
-      getMoteSize() { return { width: 640, height: 360 }; },
+      features: hasPost ? `${hdrLabel} • 5-Map PBR • ${hasCsm ? "CSM3 • " : ""}${hasMsaa ? `MSAA${maxSamples} • ` : ""}Mote 185K` : "5-Map PBR • Mote 185K",
+      getMoteSize(w, h) {
+        return { width: Math.max(64, Math.min(MOTE_MAX_W, w)), height: Math.max(64, Math.min(MOTE_MAX_H, h)) };
+      },
       renderMote(mf) {
-        if (!mf || !mf.cpuRgba) return { draws: 0, tris: 0 };
-        const w = mf.width || 640; const h = mf.height || 360;
-        gl.bindTexture(gl.TEXTURE_2D, moteTex);
-        if (w !== moteTexW || h !== moteTexH) {
-          moteTexW = w; moteTexH = h;
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, mf.cpuRgba);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        } else {
-          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, mf.cpuRgba);
+        if (!mf || !mf.uniforms) return { draws: 0, tris: 0 };
+        const isCaldera = mf.sceneKind === 0;
+        if (mf.sceneVersion !== glMoteSceneVer) {
+          glMoteSceneVer = mf.sceneVersion;
+          const data = isCaldera ? buildGlCalderaSplats(MOTE_GL_CALDERA_SPLATS) : unpackWasmSplatsForGl(mf);
+          glMoteSplatCount = data.length / 12;
+          gl.bindBuffer(gl.ARRAY_BUFFER, vboMoteSplat);
+          gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
         }
+        const uI32 = new Int32Array(mf.uniforms.buffer, mf.uniforms.byteOffset, 64);
+        const uF32 = new Float32Array(mf.uniforms.buffer, mf.uniforms.byteOffset, 64);
+        const uU32 = new Uint32Array(mf.uniforms.buffer, mf.uniforms.byteOffset, 64);
+        const unit = uF32[7] || (1 / 256);
+        const eyeX = uI32[0] * unit + uF32[4];
+        const eyeY = uI32[1] * unit + uF32[5];
+        const eyeZ = uI32[2] * unit + uF32[6];
+        const focal = uF32[3] * (canvas.height / Math.max(1, uF32[15]));
+        const magenta = (uU32[48] & 32) !== 0 ? 1.0 : 0.0;
+
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         gl.viewport(0, 0, canvas.width, canvas.height);
-        gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
-        gl.useProgram(progMoteBlit);
-        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, moteTex);
-        gl.uniform1i(locMoteBlitTex, 0);
+        gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(true);
+        gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
+        gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+        // Pass 1: Sunset Sky + Mirror Glacial Lake
+        gl.useProgram(progMoteBg);
+        gl.uniform3f(locMBg.eye, eyeX, eyeY, eyeZ);
+        gl.uniform3f(locMBg.right, uF32[8], uF32[9], uF32[10]);
+        gl.uniform3f(locMBg.up, uF32[12], uF32[13], uF32[14]);
+        gl.uniform3f(locMBg.ahead, uF32[16], uF32[17], uF32[18]);
+        gl.uniform3f(locMBg.sun, uF32[20], uF32[21], uF32[22]);
+        gl.uniform3f(locMBg.skyZen, uF32[56], uF32[57], uF32[58]);
+        gl.uniform3f(locMBg.skyHor, uF32[60], uF32[61], uF32[62]);
+        gl.uniform4f(locMBg.params, focal, uF32[43], uF32[31], uF32[27]);
+        gl.uniform4f(locMBg.dims, canvas.width, canvas.height, isCaldera ? 1.0 : 0.0, magenta);
         gl.bindVertexArray(vaoEmpty);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        // Pass 2: Hardware Z-buffered Gaussian Point Splats
+        if (glMoteSplatCount > 0) {
+          gl.useProgram(progMoteSplat);
+          gl.uniform3f(locMSp.eye, eyeX, eyeY, eyeZ);
+          gl.uniform3f(locMSp.right, uF32[8], uF32[9], uF32[10]);
+          gl.uniform3f(locMSp.up, uF32[12], uF32[13], uF32[14]);
+          gl.uniform3f(locMSp.ahead, uF32[16], uF32[17], uF32[18]);
+          gl.uniform3f(locMSp.sun, uF32[20], uF32[21], uF32[22]);
+          gl.uniform3f(locMSp.skyZen, uF32[56], uF32[57], uF32[58]);
+          gl.uniform3f(locMSp.skyHor, uF32[60], uF32[61], uF32[62]);
+          gl.uniform4f(locMSp.params, focal, uF32[43], uF32[31], uF32[27]);
+          gl.uniform4f(locMSp.dims, canvas.width, canvas.height, isCaldera ? 1.0 : 0.0, magenta);
+          gl.bindVertexArray(vaoMoteSplat);
+          gl.drawArrays(gl.POINTS, 0, glMoteSplatCount);
+        }
         gl.bindVertexArray(null);
-        return { draws: 1, tris: mf.splatCount || 0 };
+        return { draws: 2, tris: glMoteSplatCount };
       },
       render(frame) {
         ensurePostTargets(canvas.width, canvas.height);
@@ -3951,11 +4828,11 @@ void main() { o_col = texture(u_tex, v_uv); }`
       },
       dispose() {
         destroyPostTargets();
-        gl.deleteFramebuffer(csmFbo); gl.deleteTexture(csmTex); gl.deleteTexture(moteTex);
+        gl.deleteFramebuffer(csmFbo); gl.deleteTexture(csmTex);
         [texAlbedo, texNormal, texMr, texAo, texEmissive, texFont].forEach((t) => gl.deleteTexture(t));
-        [vaoEmpty, vao3d, vao2d, instObj.vao, terrainObj.vao, vaoFont].forEach((v) => gl.deleteVertexArray(v));
-        [cubeVbo, cubeIbo, instObj.vbo, terrainObj.vbo, fontVbo, fontIbo, vbo3d, ibo3d, iboWire, vbo2d, ibo2d].forEach((b) => gl.deleteBuffer(b));
-        [progShadow, prog3d, progInst, progSsao, progExtract, progBlur, progComp, progUiRich, progFont, prog2d, progMoteBlit].forEach((p) => gl.deleteProgram(p));
+        [vaoEmpty, vao3d, vao2d, instObj.vao, terrainObj.vao, vaoFont, vaoMoteSplat].forEach((v) => gl.deleteVertexArray(v));
+        [cubeVbo, cubeIbo, instObj.vbo, terrainObj.vbo, fontVbo, fontIbo, vbo3d, ibo3d, iboWire, vbo2d, ibo2d, vboMoteSplat].forEach((b) => gl.deleteBuffer(b));
+        [progShadow, prog3d, progInst, progSsao, progExtract, progBlur, progComp, progUiRich, progFont, prog2d, progMoteBg, progMoteSplat].forEach((p) => gl.deleteProgram(p));
       },
     };
   }
