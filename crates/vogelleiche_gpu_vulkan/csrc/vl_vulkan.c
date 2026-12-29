@@ -287,12 +287,14 @@ typedef uint64_t VkDebugUtilsMessengerEXT;
 #define VK_BUFFER_USAGE_STORAGE_BUFFER_BIT    0x20u
 #define VK_BUFFER_USAGE_INDEX_BUFFER_BIT      0x40u
 #define VK_BUFFER_USAGE_VERTEX_BUFFER_BIT     0x80u
+#define VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT   0x100u
 
 #define VK_IMAGE_USAGE_TRANSFER_SRC_BIT             0x01u
 #define VK_IMAGE_USAGE_TRANSFER_DST_BIT             0x02u
 #define VK_IMAGE_USAGE_SAMPLED_BIT                  0x04u
 #define VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT         0x10u
 #define VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT 0x20u
+#define VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT     0x40u
 
 #define VK_IMAGE_TYPE_2D                   1
 #define VK_IMAGE_VIEW_TYPE_2D              1
@@ -307,6 +309,7 @@ typedef uint64_t VkDebugUtilsMessengerEXT;
 #define VK_IMAGE_ASPECT_COLOR_BIT          0x01u
 #define VK_IMAGE_ASPECT_DEPTH_BIT          0x02u
 #define VK_SAMPLE_COUNT_1_BIT              1u
+#define VK_SAMPLE_COUNT_4_BIT              4u
 #define VK_SHARING_MODE_EXCLUSIVE          0
 
 #define VK_ATTACHMENT_LOAD_OP_LOAD         0
@@ -324,6 +327,7 @@ typedef uint64_t VkDebugUtilsMessengerEXT;
 #define VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER 1
 #define VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER  6
 #define VK_DESCRIPTOR_TYPE_STORAGE_BUFFER  7
+#define VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC 8
 
 #define VK_FILTER_NEAREST                  0
 #define VK_FILTER_LINEAR                   1
@@ -356,6 +360,8 @@ typedef uint64_t VkDebugUtilsMessengerEXT;
 #define VK_FENCE_CREATE_SIGNALED_BIT        0x01u
 
 #define VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT        0x00000001u
+#define VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT      0x00000002u
+#define VK_PIPELINE_STAGE_VERTEX_SHADER_BIT      0x00000008u
 #define VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT    0x00000080u
 #define VK_PIPELINE_STAGE_EARLY_FRAG_TESTS_BIT   0x00000100u
 #define VK_PIPELINE_STAGE_LATE_FRAG_TESTS_BIT    0x00000200u
@@ -365,6 +371,7 @@ typedef uint64_t VkDebugUtilsMessengerEXT;
 #define VK_PIPELINE_STAGE_HOST_BIT               0x00004000u
 #define VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUT   0x00000400u
 
+#define VK_ACCESS_INDIRECT_COMMAND_READ_BIT      0x00000001u
 #define VK_ACCESS_SHADER_READ_BIT                0x00000020u
 #define VK_ACCESS_SHADER_WRITE_BIT               0x00000040u
 #define VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT     0x00000100u
@@ -1121,6 +1128,7 @@ typedef VkResult (*PFN_vkCreateDebugUtilsMessengerEXT)(VkInstance, const VkDebug
 typedef void (*PFN_vkDestroyDebugUtilsMessengerEXT)(VkInstance, VkDebugUtilsMessengerEXT, const void*);
 typedef VkResult (*PFN_vkEnumeratePhysicalDevices)(VkInstance, uint32_t*, VkPhysicalDevice*);
 typedef void (*PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VL_VkPhysicalDeviceProperties*);
+typedef void (*PFN_vkGetPhysicalDeviceFeatures)(VkPhysicalDevice, void*);
 typedef void (*PFN_vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*);
 typedef void (*PFN_vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, uint32_t*, VkQueueFamilyProperties*);
 typedef VkResult (*PFN_vkCreateDevice)(VkPhysicalDevice, const VkDeviceCreateInfo*, const void*, VkDevice*);
@@ -1178,6 +1186,7 @@ typedef void (*PFN_vkCmdBindDescriptorSets)(VkCommandBuffer, uint32_t, VkPipelin
 typedef void (*PFN_vkCmdPushConstants)(VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void*);
 typedef void (*PFN_vkCmdDraw)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
 typedef void (*PFN_vkCmdDrawIndexed)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
+typedef void (*PFN_vkCmdDrawIndexedIndirect)(VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
 typedef void (*PFN_vkCmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
 typedef void (*PFN_vkCmdPipelineBarrier)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const VkMemoryBarrier*, uint32_t, const void*, uint32_t, const VkImageMemoryBarrier*);
 typedef void (*PFN_vkCmdCopyImageToBuffer)(VkCommandBuffer, VkImage, uint32_t, VkBuffer, uint32_t, const VkBufferImageCopy*);
@@ -1367,6 +1376,7 @@ typedef struct {
     PFN_vkCmdBlitImage vkCmdBlitImage;
     PFN_vkEnumeratePhysicalDevices vkEnumeratePhysicalDevices;
     PFN_vkGetPhysicalDeviceProperties vkGetPhysicalDeviceProperties;
+    PFN_vkGetPhysicalDeviceFeatures vkGetPhysicalDeviceFeatures;
     PFN_vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceMemoryProperties;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties vkGetPhysicalDeviceQueueFamilyProperties;
     PFN_vkCreateDevice vkCreateDevice;
@@ -1424,6 +1434,7 @@ typedef struct {
     PFN_vkCmdPushConstants vkCmdPushConstants;
     PFN_vkCmdDraw vkCmdDraw;
     PFN_vkCmdDrawIndexed vkCmdDrawIndexed;
+    PFN_vkCmdDrawIndexedIndirect vkCmdDrawIndexedIndirect;
     PFN_vkCmdDispatch vkCmdDispatch;
     PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier;
     PFN_vkCmdCopyImageToBuffer vkCmdCopyImageToBuffer;
@@ -1529,6 +1540,10 @@ typedef struct {
     VkDebugUtilsMessengerEXT debug_messenger;
     PFN_vkDestroyDebugUtilsMessengerEXT vkDestroyDebugUtilsMessengerEXT;
     uint32_t              validation_errors;
+    int                   validation_active;
+    uint32_t              supports_msaa4;
+    uint64_t              min_ubo_align;
+    void*                 r2;
 
     /* Phase 2: Textures, Shadow Map, Textured PBR & 2D Sprite Pipelines */
     VLTexture             textures[VL_MAX_TEXTURES + 1]; /* index 0 = 1x1 white fallback */
@@ -1630,6 +1645,7 @@ typedef struct {
 int32_t vl_vk_window_destroy(uint64_t win_handle);
 static void vl_destroy_p3_targets(VLContext* c);
 static void vl_cleanup_p34_slot(VLContext* c);
+static void vl_cleanup_r2_slot(VLContext* c);
 
 typedef struct {
     int            in_use;
@@ -1832,6 +1848,7 @@ static int vl_load_vulkan(void) {
     LOAD_VK(vkCmdBlitImage);
     LOAD_VK(vkEnumeratePhysicalDevices);
     LOAD_VK(vkGetPhysicalDeviceProperties);
+    LOAD_VK(vkGetPhysicalDeviceFeatures);
     LOAD_VK(vkGetPhysicalDeviceMemoryProperties);
     LOAD_VK(vkGetPhysicalDeviceQueueFamilyProperties);
     LOAD_VK(vkCreateDevice);
@@ -1889,6 +1906,7 @@ static int vl_load_vulkan(void) {
     LOAD_VK(vkCmdPushConstants);
     LOAD_VK(vkCmdDraw);
     LOAD_VK(vkCmdDrawIndexed);
+    LOAD_VK(vkCmdDrawIndexedIndirect);
     LOAD_VK(vkCmdDispatch);
     LOAD_VK(vkCmdPipelineBarrier);
     LOAD_VK(vkCmdCopyImageToBuffer);
@@ -2069,11 +2087,21 @@ static int vl_find_queue_family(VkPhysicalDevice pd, uint32_t* out_idx) {
 }
 
 static VkBool32 vl_debug_callback(uint32_t sev, uint32_t types, const void* cb_data, void* user_data) {
-    (void)types; (void)cb_data;
+    (void)types;
     uint32_t* err_count = (uint32_t*)user_data;
     /* VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT = 0x1000 */
     if (err_count && (sev & 0x1000u)) {
         (*err_count)++;
+        if (cb_data) {
+            /* VkDebugUtilsMessengerCallbackDataEXT (LP64): sType(0), pNext(8), flags(16), pMessageIdName(24), messageIdNumber(32), pMessage(40) */
+            const uint8_t* raw = (const uint8_t*)cb_data;
+            const char* msg_id = NULL;
+            const char* msg = NULL;
+            memcpy(&msg_id, raw + 24, sizeof(msg_id));
+            memcpy(&msg, raw + 40, sizeof(msg));
+            fprintf(stderr, "[VK_VALIDATION_ERROR] %s: %s\n",
+                    msg_id ? msg_id : "(unknown)", msg ? msg : "(no message)");
+        }
     }
     return VK_FALSE;
 }
@@ -3183,7 +3211,8 @@ static void vl_cleanup_ctx_slot(VLContext* c) {
         if (c->staging_upload_buf)    g_vk.vkDestroyBuffer(c->device, c->staging_upload_buf, NULL);
         if (c->staging_upload_mem)    g_vk.vkFreeMemory(c->device, c->staging_upload_mem, NULL);
         vl_destroy_buffer(c->device, &c->shadow_ubo_buf);
-        /* Phase 3 & 4 cleanup */
+        /* Phase 3 & 4 + R2 cleanup */
+        vl_cleanup_r2_slot(c);
         vl_cleanup_p34_slot(c);
         /* Wave 1 cleanup */
         if (c->comp_pipe)      g_vk.vkDestroyPipeline(c->device, c->comp_pipe, NULL);
@@ -3276,6 +3305,9 @@ int32_t vl_vk_create_context_ex(uint32_t pref_mode, uint32_t width, uint32_t hei
             dci_m.pfnUserCallback = vl_debug_callback;
             dci_m.pUserData = &c->validation_errors;
             create_dbg(c->instance, &dci_m, NULL, &c->debug_messenger);
+            if (c->debug_messenger) {
+                c->validation_active = 1;
+            }
         }
     }
 
@@ -3322,6 +3354,20 @@ int32_t vl_vk_create_context_ex(uint32_t pref_mode, uint32_t width, uint32_t hei
     c->queue_family = best_qf;
     c->info = best_info;
     g_vk.vkGetPhysicalDeviceMemoryProperties(c->phys, &c->mem_props);
+    {
+        VL_VkPhysicalDeviceProperties props;
+        memset(&props, 0, sizeof(props));
+        g_vk.vkGetPhysicalDeviceProperties(c->phys, &props);
+        const uint8_t* pb = (const uint8_t*)&props;
+        uint32_t color_sc = 0, depth_sc = 0;
+        uint64_t ubo_align = 256;
+        /* Verified against vulkan_core.h LP64: minUniformBufferOffsetAlignment@616, color@672, depth@676 */
+        memcpy(&ubo_align, pb + 616, sizeof(ubo_align));
+        memcpy(&color_sc, pb + 672, sizeof(color_sc));
+        memcpy(&depth_sc, pb + 676, sizeof(depth_sc));
+        c->min_ubo_align = ubo_align > 0 ? ubo_align : 256;
+        c->supports_msaa4 = ((color_sc & depth_sc) & VK_SAMPLE_COUNT_4_BIT) ? 1u : 0u;
+    }
     c->depth_format = VK_FORMAT_D32_SFLOAT;
 
     const char* dev_exts[1] = { "VK_KHR_swapchain" };
@@ -3332,12 +3378,23 @@ int32_t vl_vk_create_context_ex(uint32_t pref_mode, uint32_t width, uint32_t hei
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
 
+    uint32_t enabled_feats[55]; /* VkPhysicalDeviceFeatures = 220B (55 * u32) */
+    uint32_t avail_feats[55];
+    memset(enabled_feats, 0, sizeof(enabled_feats));
+    memset(avail_feats, 0, sizeof(avail_feats));
+    g_vk.vkGetPhysicalDeviceFeatures(c->phys, avail_feats);
+    /* Verified against vulkan_core.h LP64: vertexPipelineStoresAndAtomics at offset 100 (index 25) */
+    if (avail_feats[25]) {
+        enabled_feats[25] = VK_TRUE;
+    }
+
     VkDeviceCreateInfo dci = {0};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = c->has_surface_ext ? 1u : 0u;
     dci.ppEnabledExtensionNames = c->has_surface_ext ? dev_exts : NULL;
+    dci.pEnabledFeatures = avail_feats[25] ? enabled_feats : NULL;
 
     VkResult r = g_vk.vkCreateDevice(c->phys, &dci, NULL, &c->device);
     if (r != VK_SUCCESS && c->has_surface_ext) {
@@ -3386,15 +3443,16 @@ int32_t vl_vk_create_context_ex(uint32_t pref_mode, uint32_t width, uint32_t hei
         return VL_VK_ERR_INTERNAL;
     }
 
-    VkDescriptorPoolSize dps[3] = {
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 64 },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32 },
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 256 },
+    VkDescriptorPoolSize dps[4] = {
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 128 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64 },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 16 },
     };
     VkDescriptorPoolCreateInfo dpci = {0};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 256;
-    dpci.poolSizeCount = 3;
+    dpci.maxSets = 384;
+    dpci.poolSizeCount = 4;
     dpci.pPoolSizes = dps;
     if (g_vk.vkCreateDescriptorPool(c->device, &dpci, NULL, &c->desc_pool) != VK_SUCCESS) {
         vl_cleanup_ctx_slot(c);
@@ -5416,3 +5474,4 @@ int32_t vl_vk_render_frame_p2(uint64_t handle,
 }
 
 #include "vl_vulkan_p34.inc"
+#include "vl_vulkan_r2.inc"
