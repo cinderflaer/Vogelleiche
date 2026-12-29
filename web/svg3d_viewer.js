@@ -1197,6 +1197,79 @@ void main() {
 `;
 
   // -------------------------------------------------------------------------
+  // Shader 1B: Nano-Dot G-Buffer Frag (exact per-pixel ray-tangent-plane depth!)
+  // Eliminates 2px flat-dot depth stepping on glossy obsidian pedestal & curves.
+  // -------------------------------------------------------------------------
+  const DOT_GBUF_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+
+uniform vec3 uCamPos;
+uniform mat4 uViewProj;
+uniform mat4 uInvViewProj;
+uniform vec2 uViewport;
+uniform int uOctNormal;
+uniform int uSliceActive;
+uniform vec3 uSliceNormal;
+uniform float uSliceDist;
+
+in vec3 vNormal;
+in vec3 vWorldPos;
+in float vSliceCut;
+in float vMatFlag;
+
+layout(location = 0) out vec4 outGbuf;
+
+${OCT_PACK_GLSL}
+
+void main() {
+  if (uSliceActive != 0 && vMatFlag > 0.9 && vSliceCut > 0.0) {
+    discard;
+  }
+  vec3 n = vNormal;
+  float l2 = dot(n, n);
+  n = l2 > 1e-10 ? n * inversesqrt(l2) : vec3(0.0, 1.0, 0.0);
+
+  vec3 viewDir = uCamPos - vWorldPos;
+  float matFlag = vMatFlag;
+  if (dot(n, viewDir) < 0.0) {
+    n = -n;
+    if (uSliceActive != 0 && matFlag > 0.9) matFlag = 0.5;
+  }
+
+  // Exact per-pixel ray-tangent-plane intersection for continuous depth across each dot
+  float depthOut = gl_FragCoord.z;
+  vec2 fragUv = gl_FragCoord.xy / max(uViewport, vec2(1.0));
+  vec4 farH = uInvViewProj * vec4(fragUv * 2.0 - 1.0, 1.0, 1.0);
+  vec3 farP = farH.xyz / max(farH.w, 1e-6);
+  vec3 rayDir = normalize(farP - uCamPos);
+  float denom = dot(n, rayDir);
+  if (abs(denom) > 0.06) {
+    float tCenter = max(length(viewDir), 0.02);
+    float tHit = dot(n, vWorldPos - uCamPos) / denom;
+    if (tHit > 0.0005) {
+      vec3 pExact = uCamPos + rayDir * tHit;
+      vec3 disp = pExact - vWorldPos;
+      float maxDisp = tCenter * 0.018;
+      if (dot(disp, disp) <= maxDisp * maxDisp) {
+        vec4 clipExact = uViewProj * vec4(pExact, 1.0);
+        if (clipExact.w > 0.0005) {
+          depthOut = clamp((clipExact.z / clipExact.w) * 0.5 + 0.5, 0.0, 1.0);
+        }
+      }
+    }
+  }
+  gl_FragDepth = depthOut;
+
+  if (uOctNormal != 0) {
+    outGbuf = vec4(octEncode(n), matFlag, 1.0);
+  } else {
+    outGbuf = vec4(n, matFlag);
+  }
+}
+`;
+
+  // -------------------------------------------------------------------------
   // Shader 2: Raw Blender Triangles G-Buffer Pass (Exact gl.TRIANGLES)
   // -------------------------------------------------------------------------
   const TRI_VERT_SRC = `#version 300 es
@@ -2390,9 +2463,9 @@ void main() {
       const hasHalf = Boolean(gl.getExtension("EXT_color_buffer_half_float"));
       useOctNormal = !(hasFloat || hasHalf);
 
-      dotProg = linkProgram(gl, DOT_VERT_SRC, GBUF_FRAG_SRC, [
-        "uPatchTex", "uViewProj", "uViewport", "uCamPos", "uSubdiv",
-        "uOctNormal", "uIsPoints", "uSliceActive", "uSliceNormal",
+      dotProg = linkProgram(gl, DOT_VERT_SRC, DOT_GBUF_FRAG_SRC, [
+        "uPatchTex", "uViewProj", "uInvViewProj", "uViewport", "uCamPos",
+        "uSubdiv", "uOctNormal", "uSliceActive", "uSliceNormal",
         "uSliceDist", "uMirrorMode", "uPedestalY", "uPointScale",
       ]);
 
@@ -2630,7 +2703,7 @@ void main() {
       gl.uniform1f(dotMirrorProg.u.uSliceDist, sliceDist);
       gl.uniform1i(dotMirrorProg.u.uMirrorMode, 1);
       gl.uniform1f(dotMirrorProg.u.uPedestalY, pedestalY);
-      gl.uniform1f(dotMirrorProg.u.uPointScale, 1.35 + tierShift * 0.25);
+      gl.uniform1f(dotMirrorProg.u.uPointScale, 1.55 + tierShift * 0.25);
 
       gl.bindVertexArray(dotVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, dotInstVbo);
@@ -2713,10 +2786,10 @@ void main() {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, patchTex);
       gl.uniformMatrix4fv(dotProg.u.uViewProj, false, matVP);
+      gl.uniformMatrix4fv(dotProg.u.uInvViewProj, false, matInvVP);
       gl.uniform2f(dotProg.u.uViewport, cw, ch);
       gl.uniform3fv(dotProg.u.uCamPos, cam.eye);
       gl.uniform1i(dotProg.u.uOctNormal, useOctNormal ? 1 : 0);
-      gl.uniform1i(dotProg.u.uIsPoints, 1);
       gl.uniform1i(dotProg.u.uSliceActive, sliceActive ? 1 : 0);
       gl.uniform3fv(dotProg.u.uSliceNormal, sliceNormal);
       gl.uniform1f(dotProg.u.uSliceDist, sliceDist);
