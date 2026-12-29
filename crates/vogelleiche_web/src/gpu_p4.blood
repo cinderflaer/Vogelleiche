@@ -1,0 +1,142 @@
+namespace vogelleiche_web
+
+/// Exact byte size of `GpuInstanceData` matching `[Contract-P4]` (80B LE `@repr(C)`).
+pub const GPU_INSTANCE_DATA_SIZE: u32 = 80
+
+/// Exact byte size of `GpuParticle` matching `[Contract-P4]` (64B LE `@repr(C)`).
+pub const GPU_PARTICLE_SIZE: u32 = 64
+
+/// Maximum hardware-instanced 3D cubes streamed per frame (`256 * 80B = 20,480B`).
+pub const MAX_GPU_INSTANCES: u64 = 256
+
+/// Font atlas dimensions: 64 ASCII glyphs (`32..95`) in a `64x1` grid of `8x8` cells (`512x8`).
+pub const GPU_FONT_ATLAS_W: u32 = 512
+pub const GPU_FONT_ATLAS_H: u32 = 8
+
+/// Per-instance transform + color tint (`model@0` col-major mat4, `color_tint@64`).
+@repr(C) @derive(Copy)
+pub struct GpuInstanceData {
+    pub model: [f32; 16]
+    pub color_tint: [f32; 4]
+}
+
+/// Zero-alloc linear-memory hardware instance batch (`16 + 256 * 80 = 20,496B`).
+@repr(C)
+pub struct GpuInstanceBatch {
+    pub count: u32
+    pub max_count: u32
+    pub flags: u32
+    pub pad: u32
+    pub instances: [GpuInstanceData; 256]
+}
+
+/// GPU compute particle layout (64B LE `@repr(C)` matching `[Contract-P4]`).
+@repr(C)
+pub struct GpuParticle {
+    pub pos_age: [f32; 4]
+    pub vel_life: [f32; 4]
+    pub color: [f32; 4]
+    pub size_flags: [f32; 4]
+}
+
+/// Pure-Blood `512x8` RGBA8 font atlas covering printable ASCII `32..95` (`8x8` cells).
+/// Header (16B) + `pixels` (`512 * 8 * 4 = 16,384B`) = `16,400B`.
+@repr(C)
+pub struct GpuFontAtlas {
+    pub width: u32
+    pub height: u32
+    pub cell_w: u32
+    pub cell_h: u32
+    pub pixels: [u8; 16384]
+}
+
+/// Reset instance batch counters in-place.
+pub fn gpu_instances_begin(mut batch: GpuInstanceBatch) {
+    batch.count = 0
+    batch.max_count = MAX_GPU_INSTANCES.to_u32()
+    batch.flags = 1
+    batch.pad = 0
+}
+
+/// Append a Y-rotated scaled box instance `(px, py, pz)`, scale `(sx, sy, sz)`, and `color_tint`.
+/// `color_a < 0.05` marks emissive HDR glow.
+pub fn gpu_push_instance_trs(
+    mut batch: GpuInstanceBatch,
+    px: f32, py: f32, pz: f32,
+    sx: f32, sy: f32, sz: f32,
+    yaw: f32,
+    r: f32, g: f32, b: f32, a: f32,
+) {
+    let idx = batch.count.to_u64()
+    if idx >= MAX_GPU_INSTANCES {
+        return
+    }
+    let c = cos_f32(yaw)
+    let s = sin_f32(yaw)
+    // Column-major T * R_y(yaw) * S
+    batch.instances[idx].model[0] = c * sx
+    batch.instances[idx].model[1] = 0.0
+    batch.instances[idx].model[2] = -s * sx
+    batch.instances[idx].model[3] = 0.0
+    batch.instances[idx].model[4] = 0.0
+    batch.instances[idx].model[5] = sy
+    batch.instances[idx].model[6] = 0.0
+    batch.instances[idx].model[7] = 0.0
+    batch.instances[idx].model[8] = s * sz
+    batch.instances[idx].model[9] = 0.0
+    batch.instances[idx].model[10] = c * sz
+    batch.instances[idx].model[11] = 0.0
+    batch.instances[idx].model[12] = px
+    batch.instances[idx].model[13] = py
+    batch.instances[idx].model[14] = pz
+    batch.instances[idx].model[15] = 1.0
+    batch.instances[idx].color_tint[0] = r
+    batch.instances[idx].color_tint[1] = g
+    batch.instances[idx].color_tint[2] = b
+    batch.instances[idx].color_tint[3] = a
+    batch.count += 1
+}
+
+/// Rasterize the crisp 5x7 font into a `512x8` RGBA8 atlas (`ASCII 32..95`, `8x8` cells).
+pub fn gpu_generate_font_atlas(mut atlas: GpuFontAtlas) {
+    atlas.width = GPU_FONT_ATLAS_W
+    atlas.height = GPU_FONT_ATLAS_H
+    atlas.cell_w = 8
+    atlas.cell_h = 8
+
+    let total: u64 = (GPU_FONT_ATLAS_W * GPU_FONT_ATLAS_H * 4).to_u64()
+    let k: u64 = 0
+    while k < total {
+        atlas.pixels[k] = 0
+        k += 1
+    }
+
+    let gi: u32 = 0
+    while gi < 64 {
+        let ch = (32 + gi).to_u8()
+        let bits = glyph_5x7(ch)
+        if bits != 0 {
+            let base_x = gi * 8 + 1
+            let row: i32 = 0
+            while row < 7 {
+                let row_bits = (bits >> (row * 5).to_u64()) & 31
+                let col: i32 = 0
+                while col < 5 {
+                    let mask: u64 = 1 << (4 - col).to_u64()
+                    if (row_bits & mask) != 0 {
+                        let px = base_x + col.to_u32()
+                        let py = row.to_u32()
+                        let idx = (py * GPU_FONT_ATLAS_W + px).to_u64() * 4
+                        atlas.pixels[idx] = 255
+                        atlas.pixels[idx + 1] = 255
+                        atlas.pixels[idx + 2] = 255
+                        atlas.pixels[idx + 3] = 255
+                    }
+                    col += 1
+                }
+                row += 1
+            }
+        }
+        gi += 1
+    }
+}

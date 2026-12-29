@@ -17,6 +17,15 @@
 
   const SHADOW_UNIFORMS_SIZE = 80;
   const POST_UNIFORMS_SIZE = 64;
+  const INSTANCE_HEADER_SIZE = 16;
+  const INSTANCE_SIZE = 80;
+  const MAX_INSTANCES = 256;
+  const PARTICLE_COUNT = 256;
+  const PARTICLE_SIZE = 64;
+  const FONT_HEADER_SIZE = 16;
+  const FONT_ATLAS_W = 512;
+  const FONT_ATLAS_H = 8;
+  const FONT_ATLAS_BYTES = FONT_ATLAS_W * FONT_ATLAS_H * 4;
   const SHADOW_MAP_SIZE = 1024;
   const ATLAS_HEADER_SIZE = 16;
   const ATLAS_SIZE = 256;
@@ -25,6 +34,93 @@
 
   const FLAG_3D = 1;
   const FLAG_2D = 2;
+
+  function makeUnitCube() {
+    const faces = [
+      [[ -1,-1, 1, 1,-1, 1, 1, 1, 1,-1, 1, 1], [ 0, 0, 1]],
+      [[  1,-1, 1, 1,-1,-1, 1, 1,-1, 1, 1, 1], [ 1, 0, 0]],
+      [[  1,-1,-1,-1,-1,-1,-1, 1,-1, 1, 1,-1], [ 0, 0,-1]],
+      [[ -1,-1,-1,-1,-1, 1,-1, 1, 1,-1, 1,-1], [-1, 0, 0]],
+      [[ -1, 1, 1, 1, 1, 1, 1, 1,-1,-1, 1,-1], [ 0, 1, 0]],
+      [[ -1,-1,-1, 1,-1,-1, 1,-1, 1,-1,-1, 1], [ 0,-1, 0]],
+    ];
+    const verts = new Float32Array(24 * 12);
+    const idx = new Uint32Array(36);
+    for (let f = 0; f < 6; f++) {
+      const [p, n] = faces[f];
+      const uvs = [0, 0, 1, 0, 1, 1, 0, 1];
+      for (let v = 0; v < 4; v++) {
+        const o = (f * 4 + v) * 12;
+        verts[o] = p[v * 3]; verts[o + 1] = p[v * 3 + 1]; verts[o + 2] = p[v * 3 + 2];
+        verts[o + 3] = n[0]; verts[o + 4] = n[1]; verts[o + 5] = n[2];
+        verts[o + 6] = uvs[v * 2]; verts[o + 7] = uvs[v * 2 + 1];
+        verts[o + 8] = 1; verts[o + 9] = 1; verts[o + 10] = 1; verts[o + 11] = 1;
+      }
+      const b = f * 4; const io = f * 6;
+      idx[io] = b; idx[io + 1] = b + 1; idx[io + 2] = b + 2;
+      idx[io + 3] = b; idx[io + 4] = b + 2; idx[io + 5] = b + 3;
+    }
+    return { verts, idx };
+  }
+  const UNIT_CUBE = makeUnitCube();
+
+  function buildFontBadgeQuads(text, xPx, yPx, scalePx, vpW, vpH, r, g, b, a) {
+    const verts = new Float32Array(text.length * 4 * 8);
+    const idx = new Uint32Array(text.length * 6);
+    let vo = 0; let io = 0;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      const gi = Math.max(0, Math.min(63, code - 32));
+      const u0 = (gi * 8) / FONT_ATLAS_W;
+      const u1 = ((gi + 1) * 8) / FONT_ATLAS_W;
+      const cw = 8 * scalePx; const ch = 8 * scalePx;
+      const px = xPx + i * (6 * scalePx);
+      const x0 = (px / vpW) * 2 - 1;
+      const x1 = ((px + cw) / vpW) * 2 - 1;
+      const y0 = 1 - (yPx / vpH) * 2;
+      const y1 = 1 - ((yPx + ch) / vpH) * 2;
+      const base = i * 4;
+      const pts = [
+        [x0, y1, u0, 1], [x1, y1, u1, 1],
+        [x1, y0, u1, 0], [x0, y0, u0, 0],
+      ];
+      for (let v = 0; v < 4; v++) {
+        verts[vo++] = pts[v][0]; verts[vo++] = pts[v][1];
+        verts[vo++] = pts[v][2]; verts[vo++] = pts[v][3];
+        verts[vo++] = r; verts[vo++] = g; verts[vo++] = b; verts[vo++] = a;
+      }
+      idx[io++] = base; idx[io++] = base + 1; idx[io++] = base + 2;
+      idx[io++] = base; idx[io++] = base + 2; idx[io++] = base + 3;
+    }
+    return { verts, idx, idxCount: io };
+  }
+
+  function makeInitialParticles(count) {
+    const data = new Float32Array(count * 16);
+    for (let i = 0; i < count; i++) {
+      const o = i * 16;
+      const ang = (i / count) * Math.PI * 2;
+      const rad = 1.6 + (i % 13) * 0.14;
+      data[o + 0] = Math.cos(ang) * rad;
+      data[o + 1] = ((i * 17) % 100) * 0.02 - 1.0;
+      data[o + 2] = Math.sin(ang) * rad;
+      data[o + 3] = (i % 60) * 0.05;
+      data[o + 4] = -Math.sin(ang) * 0.45;
+      data[o + 5] = 0.25 + (i % 5) * 0.08;
+      data[o + 6] = Math.cos(ang) * 0.45;
+      data[o + 7] = 3.0 + (i % 7) * 0.4;
+      const cyan = (i & 1) === 0;
+      data[o + 8] = cyan ? 0.22 : 0.96;
+      data[o + 9] = cyan ? 0.90 : 0.24;
+      data[o + 10] = cyan ? 1.0 : 0.38;
+      data[o + 11] = 0.0;
+      data[o + 12] = 0.032;
+      data[o + 13] = 0.0;
+      data[o + 14] = 0.0;
+      data[o + 15] = 0.0;
+    }
+    return data;
+  }
 
   const WGSL_SHADOW = /* wgsl */ `
 struct ShadowUniforms {
@@ -369,6 +465,121 @@ fn fs_composite(inp: FsOut) -> @location(0) vec4<f32> {
 
   let inv_gamma = 1.0 / max(pc.tone_params.y, 1.0);
   return vec4<f32>(pow(max(mapped, vec3<f32>(0.0)), vec3<f32>(inv_gamma)), 1.0);
+}
+`;
+
+  const WGSL_INST = /* wgsl */ `
+struct SceneUniforms {
+  view_proj: mat4x4<f32>,
+  camera_pos: vec4<f32>,
+  sun_dir_intensity: vec4<f32>,
+  sun_color_ambient: vec4<f32>,
+  point_light_pos_radius: vec4<f32>,
+  point_light_color_intensity: vec4<f32>,
+  fog_color_density: vec4<f32>,
+  render_params: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: SceneUniforms;
+
+struct InstVsIn {
+  @location(0) pos: vec3<f32>,
+  @location(1) normal: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) color: vec4<f32>,
+  @location(4) m0: vec4<f32>,
+  @location(5) m1: vec4<f32>,
+  @location(6) m2: vec4<f32>,
+  @location(7) m3: vec4<f32>,
+  @location(8) tint: vec4<f32>,
+};
+
+struct InstVsOut {
+  @builtin(position) clip_pos: vec4<f32>,
+  @location(0) world_pos: vec3<f32>,
+  @location(1) normal: vec3<f32>,
+  @location(2) color: vec4<f32>,
+};
+
+@vertex
+fn vs_inst(inp: InstVsIn) -> InstVsOut {
+  let model = mat4x4<f32>(inp.m0, inp.m1, inp.m2, inp.m3);
+  let wp = model * vec4<f32>(inp.pos, 1.0);
+  var out: InstVsOut;
+  out.clip_pos = u.view_proj * wp;
+  out.world_pos = wp.xyz;
+  out.normal = normalize((model * vec4<f32>(inp.normal, 0.0)).xyz);
+  out.color = inp.tint;
+  return out;
+}
+
+@fragment
+fn fs_inst(inp: InstVsOut) -> @location(0) vec4<f32> {
+  let base_lin = pow(max(inp.color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+  if (inp.color.a < 0.05) {
+    return vec4<f32>(base_lin * 2.1, 1.0);
+  }
+  let n = normalize(inp.normal);
+  let l = normalize(u.sun_dir_intensity.xyz);
+  let diff = max(dot(n, l), 0.0) * u.sun_dir_intensity.w;
+  let col = base_lin * (u.sun_color_ambient.w + diff * 0.85);
+  return vec4<f32>(col, 1.0);
+}
+`;
+
+  const WGSL_COMPUTE_PARTICLES = /* wgsl */ `
+struct GpuParticle {
+  pos_age: vec4<f32>,
+  vel_life: vec4<f32>,
+  color: vec4<f32>,
+  size_flags: vec4<f32>,
+};
+struct SimParams {
+  dt_count: vec4<f32>,
+};
+@group(0) @binding(0) var<storage, read_write> parts: array<GpuParticle>;
+@group(0) @binding(1) var<uniform> sim: SimParams;
+
+@compute @workgroup_size(64)
+fn cs_particles(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= u32(sim.dt_count.y)) { return; }
+  let dt = sim.dt_count.x;
+  var p = parts[i];
+  p.pos_age = vec4<f32>(p.pos_age.xyz + p.vel_life.xyz * dt, p.pos_age.w + dt);
+  if (p.pos_age.w >= p.vel_life.w) {
+    let ang = f32(i) * 0.392699 + sim.dt_count.z;
+    p.pos_age = vec4<f32>(cos(ang) * 2.0, -0.8, sin(ang) * 2.0, 0.0);
+    p.vel_life.y = 0.35 + f32(i % 5u) * 0.07;
+  }
+  parts[i] = p;
+}
+`;
+
+  const WGSL_FONT_2D = /* wgsl */ `
+@group(0) @binding(0) var t_font: texture_2d<f32>;
+@group(0) @binding(1) var s_font: sampler;
+struct VsInF {
+  @location(0) pos: vec2<f32>,
+  @location(1) uv: vec2<f32>,
+  @location(2) color: vec4<f32>,
+};
+struct VsOutF {
+  @builtin(position) clip_pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) color: vec4<f32>,
+};
+@vertex
+fn vs_font(inp: VsInF) -> VsOutF {
+  var out: VsOutF;
+  out.clip_pos = vec4<f32>(inp.pos, 0.0, 1.0);
+  out.uv = inp.uv;
+  out.color = inp.color;
+  return out;
+}
+@fragment
+fn fs_font(inp: VsOutF) -> @location(0) vec4<f32> {
+  let mask = textureSample(t_font, s_font, inp.uv).a;
+  return vec4<f32>(inp.color.rgb, inp.color.a * mask);
 }
 `;
 
@@ -719,6 +930,73 @@ void main() {
 }
 `;
 
+  const GLSL_INST_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+layout(location = 8) in vec4 a_tint;
+uniform mat4 u_view_proj;
+out vec3 v_normal;
+out vec4 v_color;
+void main() {
+  mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
+  vec4 clip = u_view_proj * (model * vec4(a_pos, 1.0));
+  clip.z = clip.z * 2.0 - clip.w;
+  gl_Position = clip;
+  v_normal = normalize((model * vec4(a_normal, 0.0)).xyz);
+  v_color = a_tint;
+}
+`;
+
+  const GLSL_INST_FS = `#version 300 es
+precision highp float;
+in vec3 v_normal;
+in vec4 v_color;
+uniform vec4 u_sun_dir_intensity;
+uniform vec4 u_sun_color_ambient;
+out vec4 frag_color;
+void main() {
+  vec3 base_lin = pow(max(v_color.rgb, vec3(0.0)), vec3(2.2));
+  if (v_color.a < 0.05) {
+    frag_color = vec4(base_lin * 2.1, 1.0);
+    return;
+  }
+  vec3 n = normalize(v_normal);
+  float diff = max(dot(n, normalize(u_sun_dir_intensity.xyz)), 0.0) * u_sun_dir_intensity.w;
+  frag_color = vec4(base_lin * (u_sun_color_ambient.w + diff * 0.85), 1.0);
+}
+`;
+
+  const GLSL_FONT_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_uv;
+layout(location = 2) in vec4 a_color;
+out vec2 v_uv;
+out vec4 v_color;
+void main() {
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+  v_uv = a_uv;
+  v_color = a_color;
+}
+`;
+
+  const GLSL_FONT_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+in vec4 v_color;
+uniform sampler2D u_font_tex;
+out vec4 frag_color;
+void main() {
+  float a = texture(u_font_tex, v_uv).a;
+  frag_color = vec4(v_color.rgb, v_color.a * a);
+}
+`;
+
   const GLSL_2D_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec2 a_pos;
@@ -789,13 +1067,15 @@ void main() {
     return out;
   }
 
-  function createStreamReader(wasmMemory, streamPtr, shadowPtr, atlasPtr, postPtr) {
+  function createStreamReader(wasmMemory, streamPtr, shadowPtr, atlasPtr, postPtr, instPtr, fontPtr) {
     let cachedBuf = null;
     let f32 = null; let u32 = null;
     let uniformsView = null; let verts3dView = null; let idx3dView = null;
     let verts2dView = null; let idx2dView = null;
     let shadowView = null; let postF32 = null; let postU32 = null;
     let atlasHeader = null; let albedoView = null; let mrView = null;
+    let instHeader = null; let instView = null;
+    let fontHeader = null; let fontPixels = null;
 
     function sync() {
       const buf = wasmMemory.buffer;
@@ -816,6 +1096,14 @@ void main() {
           albedoView = new Uint8Array(buf, atlasPtr + ATLAS_HEADER_SIZE, ATLAS_PLANE_BYTES);
           mrView = new Uint8Array(buf, atlasPtr + ATLAS_HEADER_SIZE + ATLAS_PLANE_BYTES, ATLAS_PLANE_BYTES);
         }
+        if (instPtr) {
+          instHeader = new Uint32Array(buf, instPtr, INSTANCE_HEADER_SIZE / 4);
+          instView = new Uint8Array(buf, instPtr + INSTANCE_HEADER_SIZE, MAX_INSTANCES * INSTANCE_SIZE);
+        }
+        if (fontPtr) {
+          fontHeader = new Uint32Array(buf, fontPtr, FONT_HEADER_SIZE / 4);
+          fontPixels = new Uint8Array(buf, fontPtr + FONT_HEADER_SIZE, FONT_ATLAS_BYTES);
+        }
       }
     }
 
@@ -829,6 +1117,8 @@ void main() {
           idx3dCount: Math.min(u32[9], MAX_INDICES_3D),
           vert2dCount: Math.min(u32[10], MAX_VERTS_2D),
           idx2dCount: Math.min(u32[11], MAX_INDICES_2D),
+          instanceCount: instHeader ? Math.min(instHeader[0], MAX_INSTANCES) : 0,
+          instances: instView,
           uniforms: uniformsView,
           shadowUniforms: shadowView,
           postUniforms: postF32,
@@ -844,6 +1134,15 @@ void main() {
           width: atlasHeader[0] || ATLAS_SIZE,
           height: atlasHeader[1] || ATLAS_SIZE,
           albedo: albedoView, mr: mrView,
+        };
+      },
+      readFontAtlas() {
+        sync();
+        if (!fontHeader || !fontPixels) return null;
+        return {
+          width: fontHeader[0] || FONT_ATLAS_W,
+          height: fontHeader[1] || FONT_ATLAS_H,
+          pixels: fontPixels,
         };
       },
     };
@@ -872,7 +1171,7 @@ void main() {
     return tex;
   }
 
-  async function createWebGpuBackend(canvas, onLost, atlasData) {
+  async function createWebGpuBackend(canvas, onLost, atlasData, fontAtlasData) {
     if (!navigator.gpu) throw new Error("navigator.gpu unavailable");
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
     if (!adapter) throw new Error("No WebGPU adapter found");
@@ -895,7 +1194,10 @@ void main() {
 
     const shaderShadow = device.createShaderModule({ code: WGSL_SHADOW });
     const shader3d = device.createShaderModule({ code: WGSL_3D });
+    const shaderInst = device.createShaderModule({ code: WGSL_INST });
+    const shaderCompute = device.createShaderModule({ code: WGSL_COMPUTE_PARTICLES });
     const shaderPost = device.createShaderModule({ code: WGSL_POST });
+    const shaderFont = device.createShaderModule({ code: WGSL_FONT_2D });
     const shader2d = device.createShaderModule({ code: WGSL_2D });
 
     const v3dLayout = {
@@ -945,6 +1247,74 @@ void main() {
       fragment: { module: shader3d, entryPoint: "fs_wire_hdr", targets: [{ format: hdrFmt }] },
       primitive: { topology: "line-list", cullMode: "none" },
       depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less-equal" },
+    });
+
+    const instLayout = {
+      arrayStride: INSTANCE_SIZE,
+      stepMode: "instance",
+      attributes: [
+        { shaderLocation: 4, offset: 0, format: "float32x4" },
+        { shaderLocation: 5, offset: 16, format: "float32x4" },
+        { shaderLocation: 6, offset: 32, format: "float32x4" },
+        { shaderLocation: 7, offset: 48, format: "float32x4" },
+        { shaderLocation: 8, offset: 64, format: "float32x4" },
+      ],
+    };
+    const bglInst = device.createBindGroupLayout({
+      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }],
+    });
+    const pipelineInst = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bglInst] }),
+      vertex: { module: shaderInst, entryPoint: "vs_inst", buffers: [v3dLayout, instLayout] },
+      fragment: { module: shaderInst, entryPoint: "fs_inst", targets: [{ format: hdrFmt }] },
+      primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
+      depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+    });
+
+    const computeStage = typeof GPUShaderStage !== "undefined" && GPUShaderStage.COMPUTE ? GPUShaderStage.COMPUTE : 4;
+    const bglCompute = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: computeStage, buffer: { type: "storage" } },
+        { binding: 1, visibility: computeStage, buffer: { type: "uniform" } },
+      ],
+    });
+    const pipelineCompute = typeof device.createComputePipeline === "function"
+      ? device.createComputePipeline({
+          layout: device.createPipelineLayout({ bindGroupLayouts: [bglCompute] }),
+          compute: { module: shaderCompute, entryPoint: "cs_particles" },
+        })
+      : null;
+
+    const bglFont = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+      ],
+    });
+    const pipelineFont = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bglFont] }),
+      vertex: {
+        module: shaderFont, entryPoint: "vs_font",
+        buffers: [{
+          arrayStride: VERT_2D_SIZE,
+          attributes: [
+            { shaderLocation: 0, offset: 0, format: "float32x2" },
+            { shaderLocation: 1, offset: 8, format: "float32x2" },
+            { shaderLocation: 2, offset: 16, format: "float32x4" },
+          ],
+        }],
+      },
+      fragment: {
+        module: shaderFont, entryPoint: "fs_font",
+        targets: [{
+          format,
+          blend: {
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+          },
+        }],
+      },
+      primitive: { topology: "triangle-list", cullMode: "none" },
     });
 
     const bglExtract = device.createBindGroupLayout({
@@ -1027,6 +1397,35 @@ void main() {
     const iboWire = device.createBuffer({ size: MAX_INDICES_3D * 2 * 4, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
     const vbo2d = device.createBuffer({ size: MAX_VERTS_2D * VERT_2D_SIZE, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     const ibo2d = device.createBuffer({ size: MAX_INDICES_2D * 4, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+    const cubeVbo = device.createBuffer({ size: UNIT_CUBE.verts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    const cubeIbo = device.createBuffer({ size: UNIT_CUBE.idx.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+    const instVbo = device.createBuffer({ size: MAX_INSTANCES * INSTANCE_SIZE, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(cubeVbo, 0, UNIT_CUBE.verts.buffer, UNIT_CUBE.verts.byteOffset, UNIT_CUBE.verts.byteLength);
+    device.queue.writeBuffer(cubeIbo, 0, UNIT_CUBE.idx.buffer, UNIT_CUBE.idx.byteOffset, UNIT_CUBE.idx.byteLength);
+
+    const storageUsage = typeof GPUBufferUsage.STORAGE === "number" ? GPUBufferUsage.STORAGE : 0x80;
+    const particleBuf = device.createBuffer({ size: PARTICLE_COUNT * PARTICLE_SIZE, usage: storageUsage | GPUBufferUsage.COPY_DST });
+    const initParticles = makeInitialParticles(PARTICLE_COUNT);
+    device.queue.writeBuffer(particleBuf, 0, initParticles.buffer, 0, initParticles.byteLength);
+    const simBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const simScratch = new Float32Array([0.016, PARTICLE_COUNT, 0.0, 0.0]);
+    const bgInst = device.createBindGroup({ layout: bglInst, entries: [{ binding: 0, resource: { buffer: uniformBuf } }] });
+    const bgCompute = pipelineCompute ? device.createBindGroup({
+      layout: bglCompute,
+      entries: [{ binding: 0, resource: { buffer: particleBuf } }, { binding: 1, resource: { buffer: simBuf } }],
+    }) : null;
+
+    const fontBadge = buildFontBadgeQuads("WGPU INST+CS", 268, 344, 1.5, 640, 360, 0.36, 0.90, 0.98, 0.85);
+    const fontVbo = device.createBuffer({ size: fontBadge.verts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    const fontIbo = device.createBuffer({ size: fontBadge.idx.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(fontVbo, 0, fontBadge.verts.buffer, fontBadge.verts.byteOffset, fontBadge.verts.byteLength);
+    device.queue.writeBuffer(fontIbo, 0, fontBadge.idx.buffer, fontBadge.idx.byteOffset, fontBadge.idx.byteLength);
+    const hasFont = Boolean(fontAtlasData && fontAtlasData.pixels);
+    const texFont = hasFont
+      ? uploadWebGpuTextureWithMips(device, fontAtlasData.pixels, fontAtlasData.width, fontAtlasData.height, 1)
+      : uploadWebGpuTextureWithMips(device, WHITE_1X1, 1, 1, 1);
+    const samplerFont = device.createSampler({ magFilter: "nearest", minFilter: "nearest", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" });
+    const bgFont = device.createBindGroup({ layout: bglFont, entries: [{ binding: 0, resource: texFont.createView() }, { binding: 1, resource: samplerFont }] });
     const wireScratch = new Uint32Array(MAX_INDICES_3D * 2);
 
     const hasAtlas = Boolean(atlasData && atlasData.albedo && atlasData.mr);
@@ -1100,7 +1499,7 @@ void main() {
       label: isSoftware ? "WebGPU (Software)" : "WebGPU (Hardware)",
       adapterName,
       isSoftware,
-      features: "HDR16F • PCF Shadows • Bloom • FXAA",
+      features: "HDR16F • PCF • Bloom • FXAA • Inst+CS",
       render(frame) {
         const w = Math.max(1, canvas.width); const h = Math.max(1, canvas.height);
         ensureTargets(w, h);
@@ -1111,6 +1510,7 @@ void main() {
 
         let draws = 0; let tris = 0;
         const has3d = (frame.flags & FLAG_3D) !== 0 && frame.idx3dCount >= 3 && frame.vert3dCount > 0;
+        const hasInst = Boolean(frame.instanceCount > 0 && frame.instances);
         const has2d = (frame.flags & FLAG_2D) !== 0 && frame.idx2dCount >= 3 && frame.vert2dCount > 0;
 
         device.queue.writeBuffer(postBuf, 0, pp.buffer, pp.byteOffset, POST_UNIFORMS_SIZE);
@@ -1127,12 +1527,24 @@ void main() {
             device.queue.writeBuffer(iboWire, 0, wireScratch.buffer, 0, wireCount * 4);
           }
         }
+        if (hasInst) {
+          device.queue.writeBuffer(instVbo, 0, frame.instances.buffer, frame.instances.byteOffset, frame.instanceCount * INSTANCE_SIZE);
+        }
         if (has2d) {
           device.queue.writeBuffer(vbo2d, 0, frame.verts2d.buffer, frame.verts2d.byteOffset, frame.vert2dCount * VERT_2D_SIZE);
           device.queue.writeBuffer(ibo2d, 0, frame.idx2d.buffer, frame.idx2d.byteOffset, frame.idx2dCount * 4);
         }
 
         const enc = device.createCommandEncoder();
+        if (pipelineCompute && bgCompute && typeof enc.beginComputePass === "function") {
+          simScratch[2] = frame.uniforms[43] || 0;
+          device.queue.writeBuffer(simBuf, 0, simScratch.buffer, 0, 16);
+          const cp = enc.beginComputePass();
+          cp.setPipeline(pipelineCompute);
+          cp.setBindGroup(0, bgCompute);
+          cp.dispatchWorkgroups(Math.ceil(PARTICLE_COUNT / 64), 1, 1);
+          cp.end();
+        }
         if (has3d && !frame.wireframe) {
           const sp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: shadowView, depthClearValue: 1.0, depthLoadOp: "clear", depthStoreOp: "store" } });
           sp.setPipeline(pipelineShadow);
@@ -1168,6 +1580,16 @@ void main() {
           tris += (frame.idx3dCount / 3) | 0;
           draws++;
         }
+        if (hasInst && !frame.wireframe) {
+          p3.setPipeline(pipelineInst);
+          p3.setBindGroup(0, bgInst);
+          p3.setVertexBuffer(0, cubeVbo);
+          p3.setVertexBuffer(1, instVbo);
+          p3.setIndexBuffer(cubeIbo, "uint32");
+          p3.drawIndexed(36, frame.instanceCount);
+          tris += frame.instanceCount * 12;
+          draws++;
+        }
         p3.end();
 
         if (bloomOn) {
@@ -1190,6 +1612,14 @@ void main() {
           p2.setVertexBuffer(0, vbo2d);
           p2.setIndexBuffer(ibo2d, "uint32");
           p2.drawIndexed(frame.idx2dCount);
+          if (hasFont) {
+            p2.setPipeline(pipelineFont);
+            p2.setBindGroup(0, bgFont);
+            p2.setVertexBuffer(0, fontVbo);
+            p2.setIndexBuffer(fontIbo, "uint32");
+            p2.drawIndexed(fontBadge.idxCount);
+            draws++;
+          }
           p2.end();
           draws++;
           tris += (frame.idx2dCount / 3) | 0;
@@ -1203,8 +1633,10 @@ void main() {
         if (hdrTex) hdrTex.destroy();
         if (bloomA) bloomA.destroy();
         if (bloomB) bloomB.destroy();
-        shadowTex.destroy(); texAlbedo.destroy(); texMr.destroy();
+        shadowTex.destroy(); texAlbedo.destroy(); texMr.destroy(); texFont.destroy();
         uniformBuf.destroy(); shadowBuf.destroy(); postBuf.destroy(); blurHBuf.destroy(); blurVBuf.destroy();
+        cubeVbo.destroy(); cubeIbo.destroy(); instVbo.destroy(); particleBuf.destroy(); simBuf.destroy();
+        fontVbo.destroy(); fontIbo.destroy();
         vbo3d.destroy(); ibo3d.destroy(); iboWire.destroy(); vbo2d.destroy(); ibo2d.destroy();
         device.destroy();
       },
@@ -1262,7 +1694,7 @@ void main() {
     return { tex, fbo };
   }
 
-  function createWebGl2Backend(canvas, atlasData) {
+  function createWebGl2Backend(canvas, atlasData, fontAtlasData) {
     const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, depth: true, preserveDrawingBuffer: true });
     if (!gl) throw new Error("WebGL2 unavailable");
 
@@ -1278,10 +1710,19 @@ void main() {
 
     const progShadow = compileGlProgram(gl, GLSL_SHADOW_VS, GLSL_SHADOW_FS);
     const prog3d = compileGlProgram(gl, GLSL_3D_VS, GLSL_3D_FS);
+    const progInst = compileGlProgram(gl, GLSL_INST_VS, GLSL_INST_FS);
     const progExtract = compileGlProgram(gl, GLSL_FULL_VS, GLSL_BLOOM_EXTRACT_FS);
     const progBlur = compileGlProgram(gl, GLSL_FULL_VS, GLSL_BLOOM_BLUR_FS);
     const progComp = compileGlProgram(gl, GLSL_FULL_VS, GLSL_COMPOSITE_FS);
+    const progFont = compileGlProgram(gl, GLSL_FONT_VS, GLSL_FONT_FS);
     const prog2d = compileGlProgram(gl, GLSL_2D_VS, GLSL_2D_FS);
+
+    const locInst = {
+      vp: gl.getUniformLocation(progInst, "u_view_proj"),
+      sunDir: gl.getUniformLocation(progInst, "u_sun_dir_intensity"),
+      sunCol: gl.getUniformLocation(progInst, "u_sun_color_ambient"),
+    };
+    const locFontTex = gl.getUniformLocation(progFont, "u_font_tex");
 
     const locShadowVp = gl.getUniformLocation(progShadow, "u_light_vp");
     const loc = {
@@ -1315,6 +1756,15 @@ void main() {
     const hasAtlas = Boolean(atlasData && atlasData.albedo && atlasData.mr);
     const texAlbedo = hasAtlas ? createGlTexture(gl, atlasData.albedo, atlasData.width, atlasData.height, true) : createGlTexture(gl, WHITE_1X1, 1, 1, false);
     const texMr = hasAtlas ? createGlTexture(gl, atlasData.mr, atlasData.width, atlasData.height, true) : createGlTexture(gl, WHITE_1X1, 1, 1, false);
+
+    const hasFont = Boolean(fontAtlasData && fontAtlasData.pixels);
+    const texFont = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texFont);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, hasFont ? fontAtlasData.width : 1, hasFont ? fontAtlasData.height : 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, hasFont ? fontAtlasData.pixels : WHITE_1X1);
 
     const shadowTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, shadowTex);
@@ -1415,6 +1865,41 @@ void main() {
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, MAX_INDICES_2D * 4, gl.DYNAMIC_DRAW);
     gl.bindVertexArray(null);
 
+    const vaoInst = gl.createVertexArray();
+    const cubeVbo = gl.createBuffer();
+    const cubeIbo = gl.createBuffer();
+    const instVbo = gl.createBuffer();
+    gl.bindVertexArray(vaoInst);
+    gl.bindBuffer(gl.ARRAY_BUFFER, cubeVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, UNIT_CUBE.verts, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, VERT_3D_SIZE, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, VERT_3D_SIZE, 12);
+    gl.bindBuffer(gl.ARRAY_BUFFER, instVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, MAX_INSTANCES * INSTANCE_SIZE, gl.DYNAMIC_DRAW);
+    for (let c = 0; c < 5; c++) {
+      const aLoc = 4 + c;
+      gl.enableVertexAttribArray(aLoc);
+      gl.vertexAttribPointer(aLoc, 4, gl.FLOAT, false, INSTANCE_SIZE, c * 16);
+      gl.vertexAttribDivisor(aLoc, 1);
+    }
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cubeIbo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, UNIT_CUBE.idx, gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+
+    const fontBadge = buildFontBadgeQuads("GL2 INSTANCED", 272, 344, 1.5, 640, 360, 0.36, 0.90, 0.98, 0.88);
+    const vaoFont = gl.createVertexArray();
+    const fontVbo = gl.createBuffer();
+    const fontIbo = gl.createBuffer();
+    gl.bindVertexArray(vaoFont);
+    gl.bindBuffer(gl.ARRAY_BUFFER, fontVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, fontBadge.verts, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, VERT_2D_SIZE, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, VERT_2D_SIZE, 8);
+    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, VERT_2D_SIZE, 16);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, fontIbo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, fontBadge.idx, gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+
     ensurePostTargets(canvas.width || 640, canvas.height || 360);
 
     return {
@@ -1423,7 +1908,7 @@ void main() {
       label: isSoftware ? "WebGL2 (Software)" : "WebGL2 (Hardware)",
       adapterName,
       isSoftware,
-      features: hasPost ? `${hdrLabel} • ${hasShadows ? "PCF Shadows • " : ""}Bloom • FXAA` : "PBR Atlas",
+      features: hasPost ? `${hdrLabel} • ${hasShadows ? "PCF • " : ""}Bloom • FXAA • Inst` : "PBR Atlas • Inst",
       render(frame) {
         ensurePostTargets(canvas.width, canvas.height);
         const pp = frame.postUniforms || DEFAULT_POST;
@@ -1504,6 +1989,22 @@ void main() {
           draws++;
         }
 
+        if (frame.instanceCount > 0 && frame.instances && !frame.wireframe) {
+          gl.useProgram(progInst);
+          gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.disable(gl.BLEND);
+          gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW);
+          const u = frame.uniforms;
+          gl.uniformMatrix4fv(locInst.vp, false, u.subarray(0, 16));
+          gl.uniform4fv(locInst.sunDir, u.subarray(20, 24));
+          gl.uniform4fv(locInst.sunCol, u.subarray(24, 28));
+          gl.bindVertexArray(vaoInst);
+          gl.bindBuffer(gl.ARRAY_BUFFER, instVbo);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, frame.instances.subarray(0, frame.instanceCount * INSTANCE_SIZE));
+          gl.drawElementsInstanced(gl.TRIANGLES, 36, gl.UNSIGNED_INT, 0, frame.instanceCount);
+          tris += frame.instanceCount * 12;
+          draws++;
+        }
+
         if (hasPost) {
           gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
           gl.bindVertexArray(vaoEmpty);
@@ -1555,6 +2056,14 @@ void main() {
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo2d);
           gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, frame.idx2d.subarray(0, frame.idx2dCount));
           gl.drawElements(gl.TRIANGLES, frame.idx2dCount, gl.UNSIGNED_INT, 0);
+          if (hasFont) {
+            gl.useProgram(progFont);
+            gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texFont);
+            gl.uniform1i(locFontTex, 0);
+            gl.bindVertexArray(vaoFont);
+            gl.drawElements(gl.TRIANGLES, fontBadge.idxCount, gl.UNSIGNED_INT, 0);
+            draws++;
+          }
           draws++;
           tris += (frame.idx2dCount / 3) | 0;
         }
@@ -1565,10 +2074,15 @@ void main() {
       dispose() {
         destroyPostTargets();
         gl.deleteFramebuffer(shadowFbo); gl.deleteTexture(shadowTex);
-        gl.deleteTexture(texAlbedo); gl.deleteTexture(texMr);
+        gl.deleteTexture(texAlbedo); gl.deleteTexture(texMr); gl.deleteTexture(texFont);
         gl.deleteVertexArray(vaoEmpty); gl.deleteVertexArray(vao3d); gl.deleteVertexArray(vao2d);
+        gl.deleteVertexArray(vaoInst); gl.deleteVertexArray(vaoFont);
+        gl.deleteBuffer(cubeVbo); gl.deleteBuffer(cubeIbo); gl.deleteBuffer(instVbo);
+        gl.deleteBuffer(fontVbo); gl.deleteBuffer(fontIbo);
         gl.deleteBuffer(vbo3d); gl.deleteBuffer(ibo3d); gl.deleteBuffer(iboWire); gl.deleteBuffer(vbo2d); gl.deleteBuffer(ibo2d);
-        gl.deleteProgram(progShadow); gl.deleteProgram(prog3d); gl.deleteProgram(progExtract); gl.deleteProgram(progBlur); gl.deleteProgram(progComp); gl.deleteProgram(prog2d);
+        gl.deleteProgram(progShadow); gl.deleteProgram(prog3d); gl.deleteProgram(progInst);
+        gl.deleteProgram(progExtract); gl.deleteProgram(progBlur); gl.deleteProgram(progComp);
+        gl.deleteProgram(progFont); gl.deleteProgram(prog2d);
       },
     };
   }

@@ -72,6 +72,8 @@
   let shadowPtr = 0;
   let atlasPtr = 0;
   let postPtr = 0;
+  let instPtr = 0;
+  let fontPtr = 0;
   let streamReader = null;
   let bloomEnabled = true;
   let fxaaEnabled = true;
@@ -309,9 +311,10 @@
       try {
         syncCanvasSize();
         const atlas = streamReader ? streamReader.readAtlas() : null;
+        const fontAtlas = streamReader ? streamReader.readFontAtlas() : null;
         const backend = await api.createWebGpuBackend(canvas, () => {
           if (seq === backendSwitchSeq) initBackend("webgl2");
-        }, atlas);
+        }, atlas, fontAtlas);
         if (seq !== backendSwitchSeq) {
           backend.dispose();
           return;
@@ -331,7 +334,8 @@
       try {
         syncCanvasSize();
         const atlas = streamReader ? streamReader.readAtlas() : null;
-        const backend = api.createWebGl2Backend(canvas, atlas);
+        const fontAtlas = streamReader ? streamReader.readFontAtlas() : null;
+        const backend = api.createWebGl2Backend(canvas, atlas, fontAtlas);
         if (seq !== backendSwitchSeq) {
           backend.dispose();
           return;
@@ -473,6 +477,7 @@
       syncCanvasSize();
       wasm.vl_tick_gpu(statePtr, streamPtr, dtMs, forward, right, dx, dy, btn);
       if (shadowPtr) wasm.vl_emit_shadow(statePtr, shadowPtr);
+      if (instPtr) wasm.vl_emit_instances(statePtr, instPtr);
       if (postPtr) wasm.vl_emit_post(statePtr, postPtr, canvas.width, canvas.height, bloomEnabled ? 1 : 0, fxaaEnabled ? 1 : 0, tonemapMode);
       const gpuFrame = streamReader.read();
       const stats = gpuBackend.render(gpuFrame);
@@ -689,14 +694,19 @@
       const shadowSize = wasm.vl_gpu_shadow_size() >>> 0;
       const atlasSize = wasm.vl_gpu_atlas_size() >>> 0;
       const postSize = wasm.vl_gpu_post_size() >>> 0;
+      const instSize = wasm.vl_gpu_instances_size() >>> 0;
+      const fontSize = wasm.vl_gpu_font_atlas_size() >>> 0;
       statePtr = wasm.blood_alloc(stateSize, 16) >>> 0;
       fbPtr = wasm.blood_alloc(WIDTH * HEIGHT * 4, 16) >>> 0;
       streamPtr = wasm.blood_alloc(streamSize, 16) >>> 0;
       shadowPtr = wasm.blood_alloc(shadowSize, 16) >>> 0;
       atlasPtr = wasm.blood_alloc(atlasSize, 16) >>> 0;
       postPtr = wasm.blood_alloc(postSize, 16) >>> 0;
+      instPtr = wasm.blood_alloc(instSize, 16) >>> 0;
+      fontPtr = wasm.blood_alloc(fontSize, 16) >>> 0;
       wasm.vl_gpu_generate_atlas(atlasPtr);
-      streamReader = window.VogelleicheGpu.createStreamReader(wasm.memory, streamPtr, shadowPtr, atlasPtr, postPtr);
+      wasm.vl_gpu_generate_font_atlas(fontPtr);
+      streamReader = window.VogelleicheGpu.createStreamReader(wasm.memory, streamPtr, shadowPtr, atlasPtr, postPtr, instPtr, fontPtr);
       cachedBuffer = null;
       imageData = null;
       lastTs = 0;
