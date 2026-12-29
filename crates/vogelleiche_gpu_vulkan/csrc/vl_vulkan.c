@@ -1542,8 +1542,10 @@ typedef struct {
     uint32_t              validation_errors;
     int                   validation_active;
     uint32_t              supports_msaa4;
+    uint32_t              supports_hw_rt;
     uint64_t              min_ubo_align;
     void*                 r2;
+    void*                 rt;
 
     /* Phase 2: Textures, Shadow Map, Textured PBR & 2D Sprite Pipelines */
     VLTexture             textures[VL_MAX_TEXTURES + 1]; /* index 0 = 1x1 white fallback */
@@ -1646,6 +1648,7 @@ int32_t vl_vk_window_destroy(uint64_t win_handle);
 static void vl_destroy_p3_targets(VLContext* c);
 static void vl_cleanup_p34_slot(VLContext* c);
 static void vl_cleanup_r2_slot(VLContext* c);
+static void vl_cleanup_rt_slot(VLContext* c);
 
 typedef struct {
     int            in_use;
@@ -3211,7 +3214,8 @@ static void vl_cleanup_ctx_slot(VLContext* c) {
         if (c->staging_upload_buf)    g_vk.vkDestroyBuffer(c->device, c->staging_upload_buf, NULL);
         if (c->staging_upload_mem)    g_vk.vkFreeMemory(c->device, c->staging_upload_mem, NULL);
         vl_destroy_buffer(c->device, &c->shadow_ubo_buf);
-        /* Phase 3 & 4 + R2 cleanup */
+        /* Phase 3 & 4 + R2 + RT cleanup */
+        vl_cleanup_rt_slot(c);
         vl_cleanup_r2_slot(c);
         vl_cleanup_p34_slot(c);
         /* Wave 1 cleanup */
@@ -3370,7 +3374,60 @@ int32_t vl_vk_create_context_ex(uint32_t pref_mode, uint32_t width, uint32_t hei
     }
     c->depth_format = VK_FORMAT_D32_SFLOAT;
 
-    const char* dev_exts[1] = { "VK_KHR_swapchain" };
+    const char* dev_exts[5];
+    uint32_t dev_ext_count = 0;
+    if (c->has_surface_ext) {
+        dev_exts[dev_ext_count++] = "VK_KHR_swapchain";
+    }
+
+    /* Probe hardware Ray Tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query) */
+    typedef VkResult (*PFN_vlEnumDevExt)(VkPhysicalDevice, const char*, uint32_t*, VkExtensionProperties*);
+    typedef void (*PFN_vlGetFeats2)(VkPhysicalDevice, void*);
+    typedef struct { uint32_t sType; void* pNext; uint32_t bda, bda_cr, bda_md; } VL_BdaF;
+    typedef struct { uint32_t sType; void* pNext; uint32_t as, as_cr, as_ind, as_host, as_uab; } VL_AsF;
+    typedef struct { uint32_t sType; void* pNext; uint32_t rq; } VL_RqF;
+    typedef struct { uint32_t sType; void* pNext; uint32_t feats[55]; } VL_F2;
+    int rt_ok = 0;
+    VL_BdaF bda_f = { 1000257000u, NULL, 0, 0, 0 };
+    VL_AsF  as_f  = { 1000150013u, NULL, 0, 0, 0, 0, 0 };
+    VL_RqF  rq_f  = { 1000348013u, NULL, 0 };
+    PFN_vlEnumDevExt enum_dev_ext = (PFN_vlEnumDevExt)g_vk.gipa(c->instance, "vkEnumerateDeviceExtensionProperties");
+    PFN_vlGetFeats2  get_feats2   = (PFN_vlGetFeats2)g_vk.gipa(c->instance, "vkGetPhysicalDeviceFeatures2");
+    if (enum_dev_ext && get_feats2 && best_info.api_version >= ((1u << 22) | (2u << 12))) {
+        uint32_t ec = 0;
+        if (enum_dev_ext(c->phys, NULL, &ec, NULL) == VK_SUCCESS && ec > 0) {
+            VkExtensionProperties* eps = (VkExtensionProperties*)calloc(ec, sizeof(VkExtensionProperties));
+            if (eps && enum_dev_ext(c->phys, NULL, &ec, eps) == VK_SUCCESS) {
+                int h_bda = 0, h_dho = 0, h_as = 0, h_rq = 0;
+                for (uint32_t ei = 0; ei < ec; ei++) {
+                    if (strcmp(eps[ei].extensionName, "VK_KHR_buffer_device_address") == 0) h_bda = 1;
+                    else if (strcmp(eps[ei].extensionName, "VK_KHR_deferred_host_operations") == 0) h_dho = 1;
+                    else if (strcmp(eps[ei].extensionName, "VK_KHR_acceleration_structure") == 0) h_as = 1;
+                    else if (strcmp(eps[ei].extensionName, "VK_KHR_ray_query") == 0) h_rq = 1;
+                }
+                if (h_bda && h_dho && h_as && h_rq) {
+                    VL_F2 f2;
+                    memset(&f2, 0, sizeof(f2));
+                    f2.sType = 1000059000u;
+                    f2.pNext = &bda_f;
+                    bda_f.pNext = &as_f;
+                    as_f.pNext = &rq_f;
+                    get_feats2(c->phys, &f2);
+                    if (bda_f.bda && as_f.as && rq_f.rq) {
+                        rt_ok = 1;
+                        bda_f.bda_cr = 0; bda_f.bda_md = 0;
+                        as_f.as_cr = 0; as_f.as_ind = 0; as_f.as_host = 0; as_f.as_uab = 0;
+                        dev_exts[dev_ext_count++] = "VK_KHR_buffer_device_address";
+                        dev_exts[dev_ext_count++] = "VK_KHR_deferred_host_operations";
+                        dev_exts[dev_ext_count++] = "VK_KHR_acceleration_structure";
+                        dev_exts[dev_ext_count++] = "VK_KHR_ray_query";
+                    }
+                }
+            }
+            free(eps);
+        }
+    }
+
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {0};
     qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -3390,13 +3447,23 @@ int32_t vl_vk_create_context_ex(uint32_t pref_mode, uint32_t width, uint32_t hei
 
     VkDeviceCreateInfo dci = {0};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.pNext = rt_ok ? &bda_f : NULL;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = c->has_surface_ext ? 1u : 0u;
-    dci.ppEnabledExtensionNames = c->has_surface_ext ? dev_exts : NULL;
+    dci.enabledExtensionCount = dev_ext_count;
+    dci.ppEnabledExtensionNames = dev_ext_count > 0 ? dev_exts : NULL;
     dci.pEnabledFeatures = avail_feats[25] ? enabled_feats : NULL;
 
     VkResult r = g_vk.vkCreateDevice(c->phys, &dci, NULL, &c->device);
+    if (r != VK_SUCCESS && rt_ok) {
+        /* Fallback without hardware ray tracing */
+        rt_ok = 0;
+        dev_ext_count = c->has_surface_ext ? 1u : 0u;
+        dci.pNext = NULL;
+        dci.enabledExtensionCount = dev_ext_count;
+        dci.ppEnabledExtensionNames = dev_ext_count > 0 ? dev_exts : NULL;
+        r = g_vk.vkCreateDevice(c->phys, &dci, NULL, &c->device);
+    }
     if (r != VK_SUCCESS && c->has_surface_ext) {
         /* Retry headless without swapchain extension */
         dci.enabledExtensionCount = 0;
@@ -3406,6 +3473,7 @@ int32_t vl_vk_create_context_ex(uint32_t pref_mode, uint32_t width, uint32_t hei
     } else if (r == VK_SUCCESS) {
         c->has_swapchain_ext = c->has_surface_ext;
     }
+    c->supports_hw_rt = rt_ok ? 1u : 0u;
     if (r != VK_SUCCESS) {
         vl_cleanup_ctx_slot(c);
         vl_set_err("vkCreateDevice failed");
@@ -5475,3 +5543,4 @@ int32_t vl_vk_render_frame_p2(uint64_t handle,
 
 #include "vl_vulkan_p34.inc"
 #include "vl_vulkan_r2.inc"
+#include "vl_vulkan_rt.inc"

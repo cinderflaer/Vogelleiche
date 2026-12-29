@@ -1,0 +1,119 @@
+namespace vogelleiche_gpu_vulkan
+
+/// Returns `true` when `VK_KHR_acceleration_structure`, `VK_KHR_ray_query`,
+/// `VK_KHR_buffer_device_address`, and `VK_KHR_deferred_host_operations` are all active.
+pub fn VulkanContext.supports_hardware_ray_tracing(ctx: VulkanContext) -> bool needs { VulkanFfi } {
+    VulkanFfi.supports_hardware_ray_tracing(ctx.handle) != 0
+}
+
+/// Builds a bottom-level acceleration structure (BLAS) from tightly packed XYZ vertices
+/// (`3 * vert_count` floats) and triangle indices (`3 * tri_count` `u32`s).
+pub fn VulkanContext.rt_create_blas(
+    mut ctx: VulkanContext,
+    verts_xyz: [f32],
+    indices: [u32],
+) -> u64 needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    if verts_xyz.len() < 9 || (verts_xyz.len() % 3) != 0 || indices.len() < 3 || (indices.len() % 3) != 0 {
+        fail map_rc(VL_VK_ERR_INVALID_ARG).to_gpu_error()
+    }
+    let vert_count = (verts_xyz.len() / 3).to_u32()
+    let index_count = indices.len().to_u32()
+    let blas_id: u64 = 0
+    let rc = VulkanFfi.rt_create_blas(ctx.handle, verts_xyz, vert_count, indices, index_count, mut blas_id)
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+    blas_id
+}
+
+/// Destroys a BLAS handle created by `rt_create_blas`.
+pub fn VulkanContext.rt_destroy_blas(
+    mut ctx: VulkanContext,
+    blas_id: u64,
+) needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let rc = VulkanFfi.rt_destroy_blas(ctx.handle, blas_id)
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+}
+
+/// Builds or rebuilds the top-level acceleration structure (TLAS) from packed 64-byte
+/// `VkAccelerationStructureInstanceKHR` records matching `vogelleiche_solari.TlasInstance`.
+pub fn VulkanContext.rt_build_tlas(
+    mut ctx: VulkanContext,
+    instances_64b: [u8],
+    inst_count: u32,
+) needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    if instances_64b.len() < inst_count.to_u64() * 64 {
+        fail map_rc(VL_VK_ERR_INVALID_ARG).to_gpu_error()
+    }
+    let rc = VulkanFfi.rt_build_tlas(ctx.handle, instances_64b, instances_64b.len().to_u32(), inst_count)
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+}
+
+/// Compiles and binds the SPIR-V 1.4 `SPV_KHR_ray_query` shadow ray compute pipeline.
+pub fn VulkanContext.rt_load_shadow_shader(
+    mut ctx: VulkanContext,
+) needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let spv = vogelleiche_shader.rt_ray_query_shadow_comp_spv()
+    let rc = VulkanFfi.rt_set_shadow_pipeline(ctx.handle, spv, spv.len().to_u32())
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+}
+
+/// Dispatches hardware `RayQueryKHR` shadow rays against the active TLAS.
+/// Returns `4 * ray_count` floats packed as `(hit_t, hit_flag, 0.0, 0.0)` per ray.
+pub fn VulkanContext.rt_dispatch_shadow_rays(
+    mut ctx: VulkanContext,
+    origins_tmin_v4: [f32],
+    dirs_tmax_v4: [f32],
+    ray_count: u32,
+) -> Vec<f32> needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let need = ray_count.to_u64() * 4
+    if origins_tmin_v4.len() < need || dirs_tmax_v4.len() < need {
+        fail map_rc(VL_VK_ERR_INVALID_ARG).to_gpu_error()
+    }
+    let out = Vec.filled<f32>(need, 0.0)
+    let rc = VulkanFfi.rt_dispatch_shadow_rays(ctx.handle, origins_tmin_v4, dirs_tmax_v4, ray_count, mut out.view_of_mut())
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+    out
+}
+
+/// Compiles and binds the SPIR-V 1.4 `SPV_KHR_ray_query` Solari GI visibility compute pipeline.
+pub fn VulkanContext.rt_load_gi_shader(
+    mut ctx: VulkanContext,
+) needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let spv = vogelleiche_shader.rt_ray_query_gi_comp_spv()
+    let rc = VulkanFfi.rt_set_gi_pipeline(ctx.handle, spv, spv.len().to_u32())
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+}
+
+/// Dispatches hardware `RayQueryKHR` direct-lighting visibility rays for Solari GI.
+/// Returns `4 * px_count` floats packed as `(r, g, b, visibility_sum)` per pixel.
+pub fn VulkanContext.rt_dispatch_gi_rays(
+    mut ctx: VulkanContext,
+    gbuf_pos_v4: [f32],
+    gbuf_nrm_v4: [f32],
+    px_count: u32,
+    lights_v4: [f32],
+    light_count: u32,
+) -> Vec<f32> needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let pneed = px_count.to_u64() * 4
+    let lneed = light_count.to_u64() * 4
+    if gbuf_pos_v4.len() < pneed || gbuf_nrm_v4.len() < pneed || lights_v4.len() < lneed {
+        fail map_rc(VL_VK_ERR_INVALID_ARG).to_gpu_error()
+    }
+    let out = Vec.filled<f32>(pneed, 0.0)
+    let rc = VulkanFfi.rt_dispatch_gi_rays(ctx.handle, gbuf_pos_v4, gbuf_nrm_v4, px_count, lights_v4, light_count, mut out.view_of_mut())
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+    out
+}

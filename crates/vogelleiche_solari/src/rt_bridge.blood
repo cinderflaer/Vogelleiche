@@ -1,0 +1,139 @@
+namespace vogelleiche_solari
+
+/// Selects hardware `SPV_KHR_ray_query` dispatch or deterministic software BVH fallback.
+@derive(Copy, Eq)
+pub enum RtBackendMode {
+    HardwareRayQuery
+    SoftwareFallback
+}
+
+/// Pure-Blood ray description matching Vulkan `RayOrigins`/`RayDirs` `vec4` buffers.
+@derive(Copy, Eq)
+pub struct RtShadowRay {
+    pub origin: vogelleiche_math.Vec3
+    pub t_min: f32
+    pub dir: vogelleiche_math.Vec3
+    pub t_max: f32
+}
+
+/// Result of tracing one shadow/occlusion ray (`hit_t` valid when `hit` is true).
+@derive(Copy, Eq)
+pub struct RtShadowHit {
+    pub hit: bool
+    pub hit_t: f32
+}
+
+/// Triangle used by the deterministic Pure-Blood software fallback tracer.
+@derive(Copy, Eq)
+pub struct RtTriangle {
+    pub v0: vogelleiche_math.Vec3
+    pub v1: vogelleiche_math.Vec3
+    pub v2: vogelleiche_math.Vec3
+}
+
+/// Selects `HardwareRayQuery` when the active GPU exposes `VK_KHR_ray_query` +
+/// `VK_KHR_acceleration_structure`, otherwise falls back cleanly to `SoftwareFallback`.
+pub fn select_rt_backend(hw_rt_supported: bool) -> RtBackendMode {
+    if hw_rt_supported {
+        .HardwareRayQuery
+    } else {
+        .SoftwareFallback
+    }
+}
+
+/// Packs visible `SolariSceneBindings` TLAS instances into tightly packed 64-byte
+/// `VkAccelerationStructureInstanceKHR`-compatible records, remapping each logical `blas_id`
+/// via `remap_fn` (or identity if no remapping is needed).
+pub fn pack_tlas_instances_for_rt(
+    bindings: SolariSceneBindings,
+    blas_gpu_ids: [u64],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(bindings.tlas_instances.len() * TLAS_INSTANCE_SIZE)
+    for i in 0..bindings.tlas_instances.len() {
+        let inst = bindings.tlas_instances[i]
+        if !inst.visible {
+            continue
+        }
+        let mapped = if inst.blas_id > 0 && inst.blas_id <= blas_gpu_ids.len() {
+            blas_gpu_ids[inst.blas_id - 1]
+        } else {
+            inst.blas_id
+        }
+        let tmp = TlasInstance {
+            blas_id: mapped
+            transform: inst.transform
+            custom_data: inst.custom_data
+            mask: inst.mask
+            material_id: inst.material_id
+            visible: true
+        }
+        let raw = tmp.to_gpu_bytes()
+        for b in 0..raw.len() {
+            out.push_byte(raw[b])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Packs shadow rays into `(origins_tmin_v4, dirs_tmax_v4)` flat float arrays for GPU dispatch.
+pub fn pack_shadow_rays(rays: [RtShadowRay]) -> (Vec<f32>, Vec<f32>) {
+    let origins: Vec<f32> = Vec.with_capacity(rays.len() * 4)
+    let dirs: Vec<f32> = Vec.with_capacity(rays.len() * 4)
+    for i in 0..rays.len() {
+        let r = rays[i]
+        let d = r.dir.normalize()
+        origins.push(r.origin.x)
+        origins.push(r.origin.y)
+        origins.push(r.origin.z)
+        origins.push(std.f32.max(r.t_min, 0.0001))
+        dirs.push(d.x)
+        dirs.push(d.y)
+        dirs.push(d.z)
+        dirs.push(std.f32.max(r.t_max, 0.0001))
+    }
+    (move origins, move dirs)
+}
+
+/// Deterministic Moller-Trumbore ray-triangle intersection (software fallback for non-RT devices).
+pub fn intersect_ray_triangle(ray: RtShadowRay, tri: RtTriangle) -> Option<f32> {
+    let dir = ray.dir.normalize()
+    let e1 = tri.v1.sub(tri.v0)
+    let e2 = tri.v2.sub(tri.v0)
+    let h = dir.cross(e2)
+    let a = e1.dot(h)
+    if a > -0.00001 && a < 0.00001 {
+        return .None
+    }
+    let f = 1.0 / a
+    let s = ray.origin.sub(tri.v0)
+    let u = f * s.dot(h)
+    if u < 0.0 || u > 1.0 {
+        return .None
+    }
+    let q = s.cross(e1)
+    let v = f * dir.dot(q)
+    if v < 0.0 || u + v > 1.0 {
+        return .None
+    }
+    let t = f * e2.dot(q)
+    if t >= ray.t_min && t <= ray.t_max {
+        .Some(t)
+    } else {
+        .None
+    }
+}
+
+/// Traces a shadow ray against `triangles` in pure Blood (used when `RtBackendMode == .SoftwareFallback`).
+pub fn trace_shadow_ray_software(ray: RtShadowRay, triangles: [RtTriangle]) -> RtShadowHit {
+    let best_t = ray.t_max
+    let found = false
+    for i in 0..triangles.len() {
+        if intersect_ray_triangle(ray, triangles[i]) is .Some(t) {
+            if t < best_t {
+                best_t = t
+                found = true
+            }
+        }
+    }
+    RtShadowHit { hit: found, hit_t: best_t }
+}

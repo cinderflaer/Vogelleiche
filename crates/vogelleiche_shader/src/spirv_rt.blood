@@ -1,0 +1,424 @@
+namespace vogelleiche_shader
+
+// Hardware Ray Tracing SPIR-V 1.4 emitters using SPV_KHR_ray_query (`OpCapability RayQueryKHR`).
+// Verified against spirv-as / spirv-val --target-env vulkan1.2:
+//   SPIRV_VERSION_1_4 = 0x00010400
+//   OP_EXTENSION = 10
+//   CAP_RAY_QUERY_KHR = 4472
+//   OP_TYPE_ACCELERATION_STRUCTURE_KHR = 5341
+//   OP_TYPE_RAY_QUERY_KHR = 4472
+//   OP_RAY_QUERY_INITIALIZE_KHR = 4473
+//   OP_RAY_QUERY_PROCEED_KHR = 4477
+//   OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR = 4479
+//   OP_RAY_QUERY_GET_INTERSECTION_T_KHR = 6018
+
+pub const SPIRV_VERSION_1_4: u32 = 0x00010400
+pub const RT_LOCAL_SIZE_X: u32 = 64
+
+priv const RT_OP_EXTENSION: u32 = 10
+priv const RT_CAP_RAY_QUERY_KHR: u32 = 4472
+priv const RT_OP_TYPE_ACCEL_STRUCT_KHR: u32 = 5341
+priv const RT_OP_TYPE_RAY_QUERY_KHR: u32 = 4472
+priv const RT_OP_RAY_QUERY_INIT_KHR: u32 = 4473
+priv const RT_OP_RAY_QUERY_PROCEED_KHR: u32 = 4477
+priv const RT_OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR: u32 = 4479
+priv const RT_OP_RAY_QUERY_GET_INTERSECTION_T_KHR: u32 = 6018
+
+// OpRayQuery flags & intersection types
+priv const RT_FLAG_OPAQUE_FIRST_HIT: u32 = 5   // RayFlagsOpaqueKHR (1) | RayFlagsTerminateOnFirstHitKHR (4)
+priv const RT_COMMITTED_INTERSECTION: u32 = 1
+priv const RT_INTERSECTION_NONE: u32 = 0
+
+priv fn rt_new_builder() -> SpirvBuilder {
+    let b = SpirvBuilder.new()
+    b.version = SPIRV_VERSION_1_4
+    b.capability(CAP_SHADER)
+    b.capability(RT_CAP_RAY_QUERY_KHR)
+    push_instr_str_after_prefix(mut b.cap_words, RT_OP_EXTENSION, [], "SPV_KHR_ray_query", [])
+    b
+}
+
+priv fn rt_type_accel_struct(mut b: SpirvBuilder) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.type_words, RT_OP_TYPE_ACCEL_STRUCT_KHR, [id])
+    id
+}
+
+priv fn rt_type_ray_query(mut b: SpirvBuilder) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.type_words, RT_OP_TYPE_RAY_QUERY_KHR, [id])
+    id
+}
+
+priv fn rt_declare_ssbo_vec4(mut b: SpirvBuilder, vec4_ty: u32, binding: u32, sname: str) -> u32 {
+    let arr_ty = b.type_runtime_array(vec4_ty)
+    b.decorate1(arr_ty, DECO_ARRAY_STRIDE, 16)
+    let st = b.type_struct([arr_ty])
+    b.name(st, sname)
+    b.decorate(st, DECO_BLOCK)
+    b.member_decorate1(st, 0, DECO_OFFSET, 0)
+    let ptr_st = b.type_ptr(SC_STORAGE_BUFFER, st)
+    let v = b.global_var(ptr_st, SC_STORAGE_BUFFER)
+    b.decorate1(v, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(v, DECO_BINDING, binding)
+    v
+}
+
+priv fn rt_vec3_from_vec4(mut b: SpirvBuilder, f32_ty: u32, vec3_ty: u32, v4: u32) -> u32 {
+    b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, v4, 0),
+        b.op_extract(f32_ty, v4, 1),
+        b.op_extract(f32_ty, v4, 2),
+    ])
+}
+
+/// Emits SPIR-V 1.4 GLCompute shader performing hardware `RayQueryKHR` shadow/occlusion rays.
+///
+/// LocalSize: `(64, 1, 1)`.
+/// Bindings (`set = 0`):
+/// - `0`: `RtShadowConfig` UBO (`uvec4(ray_count, 0, 0, 0)`)
+/// - `1`: `accelerationStructureEXT` TLAS (`u_tlas`)
+/// - `2`: `RayOrigins` SSBO (`vec4(origin.xyz, t_min)[]`)
+/// - `3`: `RayDirs` SSBO (`vec4(dir.xyz, t_max)[]`)
+/// - `4`: `RayHits` SSBO (`vec4(hit_t, hit_flag, 0.0, 0.0)[]`)
+pub fn rt_ray_query_shadow_comp_spv() -> Vec<u8> {
+    let b = rt_new_builder()
+    let ext = b.ext_inst_import("GLSL.std.450")
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let bool_ty = b.type_bool()
+    let fn_ty = b.type_fn_void(void_ty)
+    let u32_ty = b.type_int(32, 0)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+    let uvec3_ty = b.type_vec(u32_ty, 3)
+    let uvec4_ty = b.type_vec(u32_ty, 4)
+    let as_ty = rt_type_accel_struct(mut b)
+    let rq_ty = rt_type_ray_query(mut b)
+
+    let ubo_st = b.type_struct([uvec4_ty])
+    b.name(ubo_st, "RtShadowConfig")
+    b.decorate(ubo_st, DECO_BLOCK)
+    b.member_decorate1(ubo_st, 0, DECO_OFFSET, 0)
+    let ptr_ubo = b.type_ptr(SC_UNIFORM, ubo_st)
+    let ptr_ubo_u32 = b.type_ptr(SC_UNIFORM, u32_ty)
+    let ubo_var = b.global_var(ptr_ubo, SC_UNIFORM)
+    b.decorate1(ubo_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(ubo_var, DECO_BINDING, 0)
+
+    let ptr_as = b.type_ptr(SC_UNIFORM_CONSTANT, as_ty)
+    let tlas_var = b.global_var(ptr_as, SC_UNIFORM_CONSTANT)
+    b.name(tlas_var, "u_tlas")
+    b.decorate1(tlas_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(tlas_var, DECO_BINDING, 1)
+
+    let orig_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 2, "RtRayOrigins")
+    let dir_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 3, "RtRayDirs")
+    let hits_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 4, "RtRayHits")
+
+    let ptr_ssbo_vec4 = b.type_ptr(SC_STORAGE_BUFFER, vec4_ty)
+    let ptr_in_uvec3 = b.type_ptr(SC_INPUT, uvec3_ty)
+    let ptr_in_u32 = b.type_ptr(SC_INPUT, u32_ty)
+    let ptr_fn_rq = b.type_ptr(SC_FUNCTION, rq_ty)
+    let gl_gid = b.global_var(ptr_in_uvec3, SC_INPUT)
+    b.decorate1(gl_gid, DECO_BUILT_IN, BUILTIN_GLOBAL_INVOCATION_ID)
+
+    let c_u0 = b.const_u32(u32_ty, 0)
+    let c_u1 = b.const_u32(u32_ty, RT_COMMITTED_INTERSECTION)
+    let c_u_none = b.const_u32(u32_ty, RT_INTERSECTION_NONE)
+    let c_u_flags = b.const_u32(u32_ty, RT_FLAG_OPAQUE_FIRST_HIT)
+    let c_u_mask = b.const_u32(u32_ty, 0xFF)
+    let c_i0 = b.const_i32(i32_ty, 0)
+    let c_f0 = b.const_f32(f32_ty, 0.0)
+    let c_f1 = b.const_f32(f32_ty, 1.0)
+    let c_f_eps = b.const_f32(f32_ty, 0.0001)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    // SPIR-V 1.4 entry points list ALL referenced global interface variables
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [gl_gid, ubo_var, tlas_var, orig_var, dir_var, hits_var])
+    b.exec_mode_local_size(main_id, RT_LOCAL_SIZE_X, 1, 1)
+
+    let entry_lbl = b.alloc_id()
+    let active_lbl = b.alloc_id()
+    let loop_hdr = b.alloc_id()
+    let loop_body = b.alloc_id()
+    let loop_cont = b.alloc_id()
+    let loop_after = b.alloc_id()
+    let done_lbl = b.alloc_id()
+    let rq_var = b.alloc_id()
+
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_rq, rq_var)
+
+    let idx = b.op_load(u32_ty, b.op_access_chain(ptr_in_u32, gl_gid, [c_u0]))
+    let ray_count = b.op_load(u32_ty, b.op_access_chain(ptr_ubo_u32, ubo_var, [c_i0, c_i0]))
+    let in_bounds = b.op_ult(bool_ty, idx, ray_count)
+
+    b.op_selection_merge(done_lbl)
+    b.op_branch_cond(in_bounds, active_lbl, done_lbl)
+
+    b.label(active_lbl)
+    let o4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_vec4, orig_var, [c_i0, idx]))
+    let d4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_vec4, dir_var, [c_i0, idx]))
+    let origin = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, o4)
+    let t_min = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, o4, 3), c_f_eps)
+    let dir_raw = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, d4)
+    let dir_len = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_ext1(f32_ty, ext, GLSL_LENGTH, dir_raw), c_f_eps)
+    let dir = b.op_vec_scale(vec3_ty, dir_raw, b.op_fdiv(f32_ty, c_f1, dir_len))
+    let t_max = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, d4, 3), t_min)
+
+    let tlas = b.op_load(as_ty, tlas_var)
+    push_instr(mut b.fn_words, RT_OP_RAY_QUERY_INIT_KHR, [rq_var, tlas, c_u_flags, c_u_mask, origin, t_min, dir, t_max])
+    b.op_branch(loop_hdr)
+
+    b.label(loop_hdr)
+    let proceed_id = b.alloc_id()
+    push_instr(mut b.fn_words, RT_OP_RAY_QUERY_PROCEED_KHR, [bool_ty, proceed_id, rq_var])
+    b.op_loop_merge(loop_after, loop_cont)
+    b.op_branch_cond(proceed_id, loop_body, loop_after)
+
+    b.label(loop_body)
+    b.op_branch(loop_cont)
+
+    b.label(loop_cont)
+    b.op_branch(loop_hdr)
+
+    b.label(loop_after)
+    let hit_type = b.alloc_id()
+    push_instr(mut b.fn_words, RT_OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR, [u32_ty, hit_type, rq_var, c_u1])
+    let is_hit = b.op_ieq(bool_ty, hit_type, c_u_none)
+    let hit_t_raw = b.alloc_id()
+    push_instr(mut b.fn_words, RT_OP_RAY_QUERY_GET_INTERSECTION_T_KHR, [f32_ty, hit_t_raw, rq_var, c_u1])
+    let hit_flag = b.op_select(f32_ty, is_hit, c_f0, c_f1)
+    let out_t = b.op_select(f32_ty, is_hit, t_max, hit_t_raw)
+    b.op_store(
+        b.op_access_chain(ptr_ssbo_vec4, hits_var, [c_i0, idx]),
+        b.op_composite_construct(vec4_ty, [out_t, hit_flag, c_f0, c_f0]),
+    )
+    b.op_branch(done_lbl)
+
+    b.label(done_lbl)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits SPIR-V 1.4 GLCompute shader performing hardware `RayQueryKHR` direct-lighting visibility
+/// rays for Solari GI integration.
+///
+/// LocalSize: `(64, 1, 1)`.
+/// Bindings (`set = 0`):
+/// - `0`: `RtGiConfig` UBO (`uvec4(px_count, light_count, 0, 0)`)
+/// - `1`: `accelerationStructureEXT` TLAS (`u_tlas`)
+/// - `2`: `GbufPos` SSBO (`vec4(pos.xyz, valid)[]`)
+/// - `3`: `GbufNormal` SSBO (`vec4(normal.xyz, roughness)[]`)
+/// - `4`: `Lights` SSBO (`vec4(light_pos.xyz, intensity)[]`)
+/// - `5`: `OutRadiance` SSBO (`vec4(r, g, b, visibility_sum)[]`)
+pub fn rt_ray_query_gi_comp_spv() -> Vec<u8> {
+    let b = rt_new_builder()
+    let ext = b.ext_inst_import("GLSL.std.450")
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let bool_ty = b.type_bool()
+    let fn_ty = b.type_fn_void(void_ty)
+    let u32_ty = b.type_int(32, 0)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+    let uvec3_ty = b.type_vec(u32_ty, 3)
+    let uvec4_ty = b.type_vec(u32_ty, 4)
+    let as_ty = rt_type_accel_struct(mut b)
+    let rq_ty = rt_type_ray_query(mut b)
+
+    let ubo_st = b.type_struct([uvec4_ty])
+    b.name(ubo_st, "RtGiConfig")
+    b.decorate(ubo_st, DECO_BLOCK)
+    b.member_decorate1(ubo_st, 0, DECO_OFFSET, 0)
+    let ptr_ubo = b.type_ptr(SC_UNIFORM, ubo_st)
+    let ptr_ubo_u32 = b.type_ptr(SC_UNIFORM, u32_ty)
+    let ubo_var = b.global_var(ptr_ubo, SC_UNIFORM)
+    b.decorate1(ubo_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(ubo_var, DECO_BINDING, 0)
+
+    let ptr_as = b.type_ptr(SC_UNIFORM_CONSTANT, as_ty)
+    let tlas_var = b.global_var(ptr_as, SC_UNIFORM_CONSTANT)
+    b.name(tlas_var, "u_tlas")
+    b.decorate1(tlas_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(tlas_var, DECO_BINDING, 1)
+
+    let gpos_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 2, "RtGiGbufPos")
+    let gnrm_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 3, "RtGiGbufNormal")
+    let lights_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 4, "RtGiLights")
+    let out_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 5, "RtGiOutRadiance")
+
+    let ptr_ssbo_vec4 = b.type_ptr(SC_STORAGE_BUFFER, vec4_ty)
+    let ptr_in_uvec3 = b.type_ptr(SC_INPUT, uvec3_ty)
+    let ptr_in_u32 = b.type_ptr(SC_INPUT, u32_ty)
+    let ptr_fn_rq = b.type_ptr(SC_FUNCTION, rq_ty)
+    let ptr_fn_u32 = b.type_ptr(SC_FUNCTION, u32_ty)
+    let ptr_fn_f32 = b.type_ptr(SC_FUNCTION, f32_ty)
+    let gl_gid = b.global_var(ptr_in_uvec3, SC_INPUT)
+    b.decorate1(gl_gid, DECO_BUILT_IN, BUILTIN_GLOBAL_INVOCATION_ID)
+
+    let c_u0 = b.const_u32(u32_ty, 0)
+    let c_u1 = b.const_u32(u32_ty, 1)
+    let c_u_none = b.const_u32(u32_ty, RT_INTERSECTION_NONE)
+    let c_u_flags = b.const_u32(u32_ty, RT_FLAG_OPAQUE_FIRST_HIT)
+    let c_u_mask = b.const_u32(u32_ty, 0xFF)
+    let c_i0 = b.const_i32(i32_ty, 0)
+    let c_i1 = b.const_i32(i32_ty, 1)
+    let c_f0 = b.const_f32(f32_ty, 0.0)
+    let c_f1 = b.const_f32(f32_ty, 1.0)
+    let c_f_bias = b.const_f32(f32_ty, 0.002)
+    let c_f_eps = b.const_f32(f32_ty, 0.001)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [gl_gid, ubo_var, tlas_var, gpos_var, gnrm_var, lights_var, out_var])
+    b.exec_mode_local_size(main_id, RT_LOCAL_SIZE_X, 1, 1)
+
+    let entry_lbl = b.alloc_id()
+    let active_lbl = b.alloc_id()
+    let valid_lbl = b.alloc_id()
+    let valid_merge = b.alloc_id()
+    let lloop_hdr = b.alloc_id()
+    let lloop_body = b.alloc_id()
+    let lit_lbl = b.alloc_id()
+    let rq_hdr = b.alloc_id()
+    let rq_body = b.alloc_id()
+    let rq_cont = b.alloc_id()
+    let rq_after = b.alloc_id()
+    let lit_merge = b.alloc_id()
+    let lloop_cont = b.alloc_id()
+    let lloop_after = b.alloc_id()
+    let done_lbl = b.alloc_id()
+
+    let rq_var = b.alloc_id()
+    let li_var = b.alloc_id()
+    let acc_var = b.alloc_id()
+    let vis_var = b.alloc_id()
+
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_rq, rq_var)
+    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_u32, li_var)
+    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_f32, acc_var)
+    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_f32, vis_var)
+
+    let pid = b.op_load(u32_ty, b.op_access_chain(ptr_in_u32, gl_gid, [c_u0]))
+    let px_count = b.op_load(u32_ty, b.op_access_chain(ptr_ubo_u32, ubo_var, [c_i0, c_i0]))
+    let l_count = b.op_load(u32_ty, b.op_access_chain(ptr_ubo_u32, ubo_var, [c_i0, c_i1]))
+    let in_bounds = b.op_ult(bool_ty, pid, px_count)
+
+    b.op_selection_merge(done_lbl)
+    b.op_branch_cond(in_bounds, active_lbl, done_lbl)
+
+    b.label(active_lbl)
+    let gp4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_vec4, gpos_var, [c_i0, pid]))
+    let gn4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_vec4, gnrm_var, [c_i0, pid]))
+    let is_valid = b.op_ford_gt(bool_ty, b.op_extract(f32_ty, gp4, 3), c_f0)
+    b.op_store(acc_var, c_f0)
+    b.op_store(vis_var, c_f0)
+
+    b.op_selection_merge(valid_merge)
+    b.op_branch_cond(is_valid, valid_lbl, valid_merge)
+
+    b.label(valid_lbl)
+    let gpos = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, gp4)
+    let gnrm_raw = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, gn4)
+    let gn_len = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_ext1(f32_ty, ext, GLSL_LENGTH, gnrm_raw), c_f_eps)
+    let gnrm = b.op_vec_scale(vec3_ty, gnrm_raw, b.op_fdiv(f32_ty, c_f1, gn_len))
+    let ray_org = b.op_fadd(vec3_ty, gpos, b.op_vec_scale(vec3_ty, gnrm, c_f_bias))
+    let tlas = b.op_load(as_ty, tlas_var)
+
+    b.op_store(li_var, c_u0)
+    b.op_branch(lloop_hdr)
+
+    b.label(lloop_hdr)
+    let li = b.op_load(u32_ty, li_var)
+    let lcond = b.op_ult(bool_ty, li, l_count)
+    b.op_loop_merge(lloop_after, lloop_cont)
+    b.op_branch_cond(lcond, lloop_body, lloop_after)
+
+    b.label(lloop_body)
+    let lp4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_vec4, lights_var, [c_i0, li]))
+    let lpos = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, lp4)
+    let l_int = b.op_extract(f32_ty, lp4, 3)
+    let to_l = b.op_fsub(vec3_ty, lpos, ray_org)
+    let dist = b.op_ext1(f32_ty, ext, GLSL_LENGTH, to_l)
+    let safe_d = b.op_ext2(f32_ty, ext, GLSL_F_MAX, dist, c_f_eps)
+    let ldir = b.op_vec_scale(vec3_ty, to_l, b.op_fdiv(f32_ty, c_f1, safe_d))
+    let ndotl = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_dot(f32_ty, gnrm, ldir), c_f0)
+    let front_l = b.op_logical_and(bool_ty, b.op_ford_gt(bool_ty, ndotl, c_f0), b.op_ford_gt(bool_ty, dist, c_f_bias))
+
+    b.op_selection_merge(lit_merge)
+    b.op_branch_cond(front_l, lit_lbl, lit_merge)
+
+    b.label(lit_lbl)
+    let t_max = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_fsub(f32_ty, dist, c_f_bias), c_f_eps)
+    push_instr(mut b.fn_words, RT_OP_RAY_QUERY_INIT_KHR, [rq_var, tlas, c_u_flags, c_u_mask, ray_org, c_f_eps, ldir, t_max])
+    b.op_branch(rq_hdr)
+
+    b.label(rq_hdr)
+    let p_id = b.alloc_id()
+    push_instr(mut b.fn_words, RT_OP_RAY_QUERY_PROCEED_KHR, [bool_ty, p_id, rq_var])
+    b.op_loop_merge(rq_after, rq_cont)
+    b.op_branch_cond(p_id, rq_body, rq_after)
+
+    b.label(rq_body)
+    b.op_branch(rq_cont)
+
+    b.label(rq_cont)
+    b.op_branch(rq_hdr)
+
+    b.label(rq_after)
+    let ht = b.alloc_id()
+    push_instr(mut b.fn_words, RT_OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR, [u32_ty, ht, rq_var, c_u1])
+    let vis = b.op_select(f32_ty, b.op_ieq(bool_ty, ht, c_u_none), c_f1, c_f0)
+    let atten = b.op_fdiv(f32_ty, c_f1, b.op_fadd(f32_ty, c_f1, b.op_fmul(f32_ty, dist, dist)))
+    let contrib = b.op_fmul(f32_ty, b.op_fmul(f32_ty, l_int, ndotl), b.op_fmul(f32_ty, vis, atten))
+    b.op_store(acc_var, b.op_fadd(f32_ty, b.op_load(f32_ty, acc_var), contrib))
+    b.op_store(vis_var, b.op_fadd(f32_ty, b.op_load(f32_ty, vis_var), vis))
+    b.op_branch(lit_merge)
+
+    b.label(lit_merge)
+    b.op_branch(lloop_cont)
+
+    b.label(lloop_cont)
+    b.op_store(li_var, b.op_iadd(u32_ty, li, c_u1))
+    b.op_branch(lloop_hdr)
+
+    b.label(lloop_after)
+    b.op_branch(valid_merge)
+
+    b.label(valid_merge)
+    let acc = b.op_load(f32_ty, acc_var)
+    let vis_sum = b.op_load(f32_ty, vis_var)
+    b.op_store(
+        b.op_access_chain(ptr_ssbo_vec4, out_var, [c_i0, pid]),
+        b.op_composite_construct(vec4_ty, [acc, acc, acc, vis_sum]),
+    )
+    b.op_branch(done_lbl)
+
+    b.label(done_lbl)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Returns `rt_ray_query_shadow_comp_spv()` wrapped as a `Shader`.
+pub fn rt_ray_query_shadow_comp_shader() -> Shader {
+    Shader.from_spirv(rt_ray_query_shadow_comp_spv(), "shaders/builtin/rt_ray_query_shadow.comp.spv")
+}
+
+/// Returns `rt_ray_query_gi_comp_spv()` wrapped as a `Shader`.
+pub fn rt_ray_query_gi_comp_shader() -> Shader {
+    Shader.from_spirv(rt_ray_query_gi_comp_spv(), "shaders/builtin/rt_ray_query_gi.comp.spv")
+}

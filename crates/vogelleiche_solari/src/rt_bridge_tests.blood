@@ -1,0 +1,54 @@
+namespace vogelleiche_solari
+
+test "solari rt bridge selects backend, packs 64B tlas instances, and traces software fallback" {
+    assert(select_rt_backend(true) == .HardwareRayQuery)
+    assert(select_rt_backend(false) == .SoftwareFallback)
+
+    let bindings = SolariSceneBindings.new()
+    let mesh = vogelleiche_asset.handle.Handle.weak_from_id(
+        vogelleiche_asset.id.AssetId.from_index(vogelleiche_asset.id.AssetIndex.new(1, 0))
+    )
+    let blas = bindings.register_blas(mesh, 4, 6, BLAS_FLAG_PREFER_FAST_TRACE)
+    let inst = TlasInstance.from_affine(blas.id, vogelleiche_math.Affine3A.identity(), 42, 0xFF, 3)
+    bindings.add_tlas_instance(inst)
+
+    let gpu_ids: Vec<u64> = [0x1234000000000001]
+    let packed = pack_tlas_instances_for_rt(bindings, gpu_ids.view_of())
+    assert(packed.len() == TLAS_INSTANCE_SIZE)
+    assert(std.bytes.load_u64_le(packed.view_of(), 56) == 0x1234000000000001)
+
+    let tris: Vec<RtTriangle> = [
+        RtTriangle {
+            v0: vogelleiche_math.Vec3.new(-2.0, 1.0, -2.0)
+            v1: vogelleiche_math.Vec3.new(2.0, 1.0, -2.0)
+            v2: vogelleiche_math.Vec3.new(2.0, 1.0, 2.0)
+        },
+        RtTriangle {
+            v0: vogelleiche_math.Vec3.new(-2.0, 1.0, -2.0)
+            v1: vogelleiche_math.Vec3.new(2.0, 1.0, 2.0)
+            v2: vogelleiche_math.Vec3.new(-2.0, 1.0, 2.0)
+        },
+    ]
+
+    let ray_hit = RtShadowRay {
+        origin: vogelleiche_math.Vec3.new(0.0, 0.0, 0.0)
+        t_min: 0.001
+        dir: vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+        t_max: 10.0
+    }
+    let ray_miss = RtShadowRay {
+        origin: vogelleiche_math.Vec3.new(5.0, 0.0, 0.0)
+        t_min: 0.001
+        dir: vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+        t_max: 10.0
+    }
+
+    let h0 = trace_shadow_ray_software(ray_hit, tris.view_of())
+    assert(h0.hit && h0.hit_t > 0.99 && h0.hit_t < 1.01)
+    let h1 = trace_shadow_ray_software(ray_miss, tris.view_of())
+    assert(!h1.hit)
+
+    let rays: Vec<RtShadowRay> = [ray_hit, ray_miss]
+    let (orig, dirs) = pack_shadow_rays(rays.view_of())
+    assert(orig.len() == 8 && dirs.len() == 8)
+}
