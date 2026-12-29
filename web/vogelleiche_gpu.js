@@ -1275,13 +1275,17 @@ fn caldera_arch_pos(u_n: f32, ang: f32) -> vec3<f32> {
 fn caldera_cliff_pos(ang: f32, t: f32) -> vec3<f32> {
   let cx = cos(ang);
   let cz = sin(ang);
-  let n_wall = mote_fbm2(vec2<f32>(cx * 3.1 + 2.4, cz * 3.1 - 1.2));
-  let spire = pow(max(1e-5, abs(sin(ang * 5.0 + n_wall * 2.2))), 3.0) * 18.0;
-  let peak_h = 26.0 + n_wall * 24.0 + spire;
+  let n_wall = mote_fbm2(vec2<f32>(cx * 2.7 + 2.4, cz * 2.7 - 1.2));
+  let n_buttress = mote_fbm2(vec2<f32>(cx * 6.4 - 1.8, cz * 6.4 + 3.5));
+  let n_ridge = 1.0 - abs(mote_fbm2(vec2<f32>(cx * 4.2 + 5.1, cz * 4.2 - 4.0)) * 2.0 - 1.0);
+  let buttress = pow(max(1e-5, n_buttress), 1.8) * 20.0 + n_ridge * 12.0;
+  let peak_h = 24.0 + n_wall * 22.0 + buttress;
   let wy = -1.2 + t * peak_h;
-  let jut = pow(max(1e-5, t), 2.4) * 5.2;
-  let crag = (mote_fbm2(vec2<f32>(ang * 14.0, wy * 0.18)) - 0.5) * 2.1 + sin(wy * 1.05) * 0.55;
-  let rad = 36.0 + n_wall * 24.0 - jut + crag;
+  let jut = pow(max(1e-5, t), 2.3) * 4.6;
+  let ledge_p = wy * 0.24 + n_wall * 1.6;
+  let ledge = floor(ledge_p) * 0.45 + smoothstep(0.35, 0.85, fract(ledge_p)) * 1.15;
+  let crag = (mote_fbm2(vec2<f32>(cx * 12.0 + wy * 0.08, cz * 12.0 - wy * 0.06)) - 0.5) * 3.8;
+  let rad = 36.0 + n_wall * 22.0 - n_buttress * 6.5 - jut + crag - ledge * 0.85;
   return vec3<f32>(cx * rad, wy, cz * rad - 8.0);
 }
 
@@ -1304,9 +1308,9 @@ fn cs_mote_gen_world(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (id < 5u) {
     var sp_val: f32 = 0.105;
     if (id == 1u) { sp_val = 0.25; }
-    else if (id == 2u) { sp_val = 0.48; }
-    else if (id == 3u) { sp_val = 0.058; }
-    else if (id == 4u) { sp_val = 0.18; }
+    else if (id == 2u) { sp_val = 0.62; }
+    else if (id == 3u) { sp_val = 0.088; }
+    else if (id == 4u) { sp_val = 0.24; }
     pages[id] = MotePage(
       vec4<i32>(0, 0, 0, bitcast<i32>(600.0)),
       vec4<f32>(0.0, 0.0, 0.0, 600.0),
@@ -1327,6 +1331,7 @@ fn cs_mote_gen_world(@builtin(global_invocation_id) gid: vec3<u32>) {
   var bend: f32 = 0.0;
   var ao: f32 = 0.85;
   var pg_idx: u32 = 0u;
+  var sp_rad: f32 = 0.105;
 
   if (id < 131072u) {
     // Zone 0: Cathedral Natural Stone Arch — airtight 512x256 micro-splat surface grid
@@ -1355,6 +1360,7 @@ fn cs_mote_gen_world(@builtin(global_invocation_id) gid: vec3<u32>) {
   } else if (id < 458752u) {
     // Zone 1: Amphitheater Overhanging Rim Cliffs — airtight 1024x320 grid (ZERO random cloud!)
     pg_idx = 1u;
+    sp_rad = 0.27;
     let lid = id - 131072u;
     let ia = lid & 1023u;
     let it = lid >> 10u;
@@ -1379,6 +1385,7 @@ fn cs_mote_gen_world(@builtin(global_invocation_id) gid: vec3<u32>) {
   } else if (id < 1103872u) {
     // Zone 2: Distant Snow-Capped Alpine Mountain Ring — airtight 1440x448 micro-splat grid!
     pg_idx = 2u;
+    sp_rad = 0.62;
     let lid = id - 458752u;
     let ia = lid % 1440u;
     let ir = lid / 1440u;
@@ -1408,6 +1415,7 @@ fn cs_mote_gen_world(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bx = sin(bang) * bring * 1.15 - 3.0;
     let bz = cos(bang) * bring * 0.72 + 12.0;
     let brad = 1.15 + f32((bi * 7u) % 5u) * 0.56;
+    sp_rad = brad * 0.088;
     let t = 1.0 - 2.0 * ((f32(si) + 0.5) * (1.0 / 4096.0));
     let phi = f32(si) * 2.39996323;
     let ring = sqrt(max(0.0, 1.0 - t * t));
@@ -1429,6 +1437,7 @@ fn cs_mote_gen_world(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ir = lid >> 9u;
     let ang = ((f32(ia) + 0.5 + j0) * (1.0 / 512.0)) * 6.2831853;
     let rad = 5.0 + ((f32(ir) + 0.5 + j1) * (1.0 / 244.0)) * 36.0;
+    sp_rad = max(0.18, rad * 0.011);
     let wx = cos(ang) * rad;
     let wz = sin(ang) * rad + 2.0;
     let nb = mote_fbm2(vec2<f32>(wx * 0.14, wz * 0.14));
@@ -1447,7 +1456,7 @@ fn cs_mote_gen_world(@builtin(global_invocation_id) gid: vec3<u32>) {
     bitcast<u32>(wp.x),
     mote_pack_oct_rough(wn, rough, rough),
     mote_pack_col_bend(col, bend),
-    0u,
+    bitcast<u32>(sp_rad),
     pg_idx,
     u32(clamp(ao * 255.0 + 0.5, 0.0, 255.0)),
     bitcast<u32>(wp.y),
@@ -1588,9 +1597,28 @@ fn cs_mote_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
   let sx = wf * 0.5 + dot(p_rel, u.right_width.xyz) * focal * inv_z + u.shift_blend_haze.x;
   let sy = hf * 0.5 - dot(p_rel, u.up_height.xyz) * focal * inv_z + u.shift_blend_haze.y;
 
-  let spacing = bitcast<f32>(pg.spacing_slide_cnt.x);
-  let radius_w = spacing * u.sun_radius.w * 1.18;
-  let rad_px = clamp(radius_w * focal * inv_z, 0.72, 9.0);
+  let spacing = select(
+    bitcast<f32>(pg.spacing_slide_cnt.x),
+    bitcast<f32>(sp.elder_look),
+    pg.spacing_slide_cnt.w == 0xCA1D0000u && sp.elder_look != 0u
+  );
+  // Distance-adaptive deterministic LOD thinning (1/2 or 3/4 cull with radius boost for airtight coverage).
+  let cell_px = spacing * focal * inv_z;
+  let sid = id ^ (id >> 9u);
+  var lod_scale: f32 = 1.0;
+  if (cell_px < 0.45) {
+    if ((sid & 3u) != 0u) {
+      return;
+    }
+    lod_scale = 2.0;
+  } else if (cell_px < 0.75) {
+    if ((sid & 1u) != 0u) {
+      return;
+    }
+    lod_scale = 1.42;
+  }
+  let radius_w = spacing * u.sun_radius.w * 1.18 * lod_scale;
+  let rad_px = clamp(radius_w * focal * inv_z, 0.72, 20.0);
 
   let x0 = i32(clamp(floor(sx - rad_px), 0.0, wf - 1.0));
   let x1 = i32(clamp(ceil(sx + rad_px), 0.0, wf - 1.0));
@@ -1616,7 +1644,7 @@ fn cs_mote_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
         let sx_n = (f32(px) + 0.5 - wf * 0.5 - u.shift_blend_haze.x) * inv_focal;
         let ray = u.ahead_near.xyz + u.right_width.xyz * sx_n + u.up_height.xyz * sy_n;
         let slope = dot(n_w, ray);
-        if (slope < -0.05) {
+        if (slope < -0.14) {
           let t_plane = clamp(plane_d * (1.0 / slope), zc - radius_w, zc + radius_w);
           let off = ray * t_plane - p_rel;
           if (dot(off, off) > rad_w2) {
@@ -2690,6 +2718,737 @@ void main() {
     return out;
   }
 
+  // =========================================================================
+  // Bloodtide: 256x256 GPU 2.5D Virtual Pipe-Model SWE + 3D Heightfield Water
+  // (Strict WGSL 1.0: zero vec/scalar, zero vec-scalar, zero non-uniform sample)
+  // =========================================================================
+  const BT_GRID_W = 256;
+  const BT_GRID_H = 256;
+  const BT_CELLS = BT_GRID_W * BT_GRID_H;
+  const BT_UNIFORMS_SIZE = 64;
+  const BT_CAMERA_SIZE = 64;
+  const BT_MAX_BUOYS = 6;
+  const BT_BUOYS_SIZE = BT_MAX_BUOYS * 32;
+  const BT_WORLD_HALF = 16.0;
+  const BT_WORLD_SPAN = 32.0;
+
+  const WGSL_BT_COMMON = /* wgsl */ `
+struct BtUniforms {
+  dims_flags: vec4<u32>,   // width, height, boundary_mode, flags
+  sim_a: vec4<f32>,        // dt, dx, gravity, damping
+  sim_b: vec4<f32>,        // pipe_area, foam_decay, max_speed, evap_rate
+  brush: vec4<f32>,        // brush_x, brush_y, brush_radius, brush_strength
+};
+
+struct BtCamera {
+  eye_focal: vec4<f32>,
+  right_w: vec4<f32>,
+  up_h: vec4<f32>,
+  ahead_time: vec4<f32>,
+};
+
+struct BtBuoys {
+  data: array<vec4<f32>, 12>, // [i*2] = (x,y,z,radius), [i*2+1] = (vx,vy,vz,yaw)
+};
+
+struct BtSceneCfg {
+  cfg: vec4<u32>, // scene_kind, count, reset_flag, pad
+};
+
+fn bt_bed_height(scene: u32, wx: f32, wz: f32) -> f32 {
+  if (scene == 1u) {
+    // Coastal Cove: crescent volcanic cove sloping into deep bay with twin sea stacks.
+    let bay_t = (wz + 16.0) * (1.0 / 32.0);
+    let cove = 1.0 - smoothstep(-12.0, 13.0, wz + 0.045 * wx * wx - 3.0);
+    let shelf = -0.3 + cove * 4.4 - (1.0 - bay_t) * 0.4;
+    let bank_l = smoothstep(8.5, 15.5, abs(wx) + max(0.0, wz * 0.12)) * 3.8;
+    let st0_d = length(vec2<f32>(wx + 5.2, wz + 3.4));
+    let st1_d = length(vec2<f32>(wx - 6.0, wz + 5.8));
+    let stack0 = max(0.0, 1.0 - st0_d * (1.0 / 2.9)) * 3.6;
+    let stack1 = max(0.0, 1.0 - st1_d * (1.0 / 2.5)) * 3.1;
+    let dune = sin(wx * 0.42 + wz * 0.25) * 0.18 + cos(wx * 0.23 - wz * 0.48) * 0.14;
+    return max(0.0, shelf + bank_l + stack0 + stack1 + dune);
+  }
+  if (scene == 2u) {
+    // Dam Break: high-walled gorge reservoir with central breach sill & boulder pillars.
+    let canyon_w = abs(wx - sin(wz * 0.14) * 1.4);
+    let walls = smoothstep(8.0, 14.5, canyon_w) * 6.8;
+    let dam_z = abs(wz - 3.2);
+    let breach = smoothstep(1.8, 3.6, abs(wx));
+    let dam_wall = max(0.0, 1.0 - dam_z * (1.0 / 1.35)) * 4.6 * breach;
+    let slope = smoothstep(-14.0, 14.0, wz) * 1.2;
+    let p0 = max(0.0, 1.0 - length(vec2<f32>(wx + 3.4, wz + 4.2)) * (1.0 / 2.2)) * 3.5;
+    let p1 = max(0.0, 1.0 - length(vec2<f32>(wx - 3.8, wz + 6.4)) * (1.0 / 2.4)) * 3.9;
+    let p2 = max(0.0, 1.0 - length(vec2<f32>(wx, wz + 10.5)) * (1.0 / 2.0)) * 3.2;
+    return max(0.0, 0.25 + slope + walls + dam_wall + p0 + p1 + p2);
+  }
+  // Scene 0: Canyon Waterfall (upper basalt mesa -> plunge pool -> split-boulder gorge).
+  let channel = abs(wx - sin(wz * 0.18) * 1.5);
+  let cliff = smoothstep(4.2, 6.2, wz) * 4.2;
+  let upper_rim = smoothstep(4.8, 12.2, channel) * 2.8;
+  let walls = smoothstep(7.8, 15.0, channel) * 4.8;
+  let plunge_d = length(vec2<f32>(wx, wz - 1.2));
+  let plunge_bowl = -smoothstep(7.5, 1.0, plunge_d) * 0.55;
+  let b0 = max(0.0, 1.0 - length(vec2<f32>(wx + 2.8, wz + 3.8)) * (1.0 / 2.0)) * 2.4;
+  let b1 = max(0.0, 1.0 - length(vec2<f32>(wx - 3.1, wz + 5.6)) * (1.0 / 2.2)) * 2.7;
+  let rock_n = sin(wx * 0.55 + wz * 0.35) * 0.16 + cos(wx * 0.31 - wz * 0.62) * 0.12;
+  return max(0.0, 0.55 + cliff + upper_rim * smoothstep(3.0, 7.0, wz) + walls + plunge_bowl + b0 + b1 + rock_n);
+}
+
+fn bt_hash(p: vec2<f32>) -> f32 {
+  let h = dot(p, vec2<f32>(127.1, 311.7));
+  return fract(sin(h) * 43758.5453123);
+}
+
+fn bt_vnoise(p: vec2<f32>) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let u = f * f * (vec2<f32>(3.0, 3.0) - f * 2.0);
+  let a = bt_hash(i);
+  let b = bt_hash(i + vec2<f32>(1.0, 0.0));
+  let c = bt_hash(i + vec2<f32>(0.0, 1.0));
+  let d = bt_hash(i + vec2<f32>(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn bt_agx(color_in: vec3<f32>) -> vec3<f32> {
+  let m_in = mat3x3<f32>(
+    vec3<f32>(0.842479, 0.042328, 0.042376),
+    vec3<f32>(0.078434, 0.878469, 0.078434),
+    vec3<f32>(0.079224, 0.079166, 0.879143)
+  );
+  let m_out = mat3x3<f32>(
+    vec3<f32>(1.196879, -0.052897, -0.052972),
+    vec3<f32>(-0.098021, 1.151903, -0.098043),
+    vec3<f32>(-0.099029, -0.098961, 1.151074)
+  );
+  var c = max(m_in * max(color_in, vec3<f32>(0.0)), vec3<f32>(1e-6));
+  c = (log2(c) - vec3<f32>(-12.47393)) * (1.0 / (4.026069 - (-12.47393)));
+  c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+  let x2 = c * c;
+  let x4 = x2 * x2;
+  c = 15.5 * x4 * x2 - 40.14 * x4 * c + 31.96 * x4 - 6.868 * x2 * c + 0.4298 * x2 + 0.1191 * c - vec3<f32>(0.00232);
+  c = m_out * c;
+  c = pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.08));
+  return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+`;
+
+  const WGSL_BT_INIT = WGSL_BT_COMMON + /* wgsl */ `
+@group(0) @binding(0) var<uniform> sc: BtSceneCfg;
+@group(0) @binding(1) var<storage, read_write> terrain: array<f32>;
+@group(0) @binding(2) var<storage, read_write> state_a: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> state_b: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> flux_a: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> flux_b: array<vec4<f32>>;
+
+@compute @workgroup_size(8, 8)
+fn cs_bt_init(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= 256u || gid.y >= 256u) {
+    return;
+  }
+  let idx = gid.y * 256u + gid.x;
+  let wx = ((f32(gid.x) + 0.5) * (1.0 / 256.0) - 0.5) * 32.0;
+  let wz = ((f32(gid.y) + 0.5) * (1.0 / 256.0) - 0.5) * 32.0;
+  let scene = sc.cfg.x;
+  let bed = bt_bed_height(scene, wx, wz);
+  terrain[idx] = bed;
+  var water_lvl: f32 = 2.25;
+  if (scene == 1u) {
+    water_lvl = 2.05;
+  } else if (scene == 2u) {
+    water_lvl = select(1.15, 5.45, wz > 3.2);
+  } else {
+    water_lvl = select(2.25, 6.20, wz > 5.0);
+  }
+  let h0 = max(0.0, water_lvl - bed);
+  let st = vec4<f32>(h0, 0.0, 0.0, 0.0);
+  let fx = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+  state_a[idx] = st;
+  state_b[idx] = st;
+  flux_a[idx] = fx;
+  flux_b[idx] = fx;
+}
+`;
+
+  const WGSL_BT_FLUX = WGSL_BT_COMMON + /* wgsl */ `
+@group(0) @binding(0) var<uniform> u: BtUniforms;
+@group(0) @binding(1) var<storage, read> terrain: array<f32>;
+@group(0) @binding(2) var<storage, read> state_in: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> flux_in: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> flux_out: array<vec4<f32>>;
+
+@compute @workgroup_size(8, 8)
+fn cs_bt_flux(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = u.dims_flags.x;
+  let h_dim = u.dims_flags.y;
+  if (gid.x >= w || gid.y >= h_dim) {
+    return;
+  }
+  let idx = gid.y * w + gid.x;
+  let dt = u.sim_a.x;
+  let dx = u.sim_a.y;
+  let g = u.sim_a.z;
+  let damp = u.sim_a.w;
+  let area = dx * dx;
+  let pipe_k = dt * u.sim_b.x * (g / max(dx, 0.001));
+  let hc = state_in[idx].x;
+  let Hc = terrain[idx] + hc;
+  let prev = flux_in[idx];
+
+  let open_b = u.dims_flags.z != 0u;
+  var fl: f32 = 0.0;
+  var fr: f32 = 0.0;
+  var ft: f32 = 0.0;
+  var fb: f32 = 0.0;
+
+  if (gid.x > 0u) {
+    let nb = idx - 1u;
+    fl = max(0.0, prev.x * damp + pipe_k * (Hc - (terrain[nb] + state_in[nb].x)));
+  } else if (open_b) {
+    fl = max(0.0, prev.x * damp);
+  }
+  if (gid.x + 1u < w) {
+    let nb = idx + 1u;
+    fr = max(0.0, prev.y * damp + pipe_k * (Hc - (terrain[nb] + state_in[nb].x)));
+  } else if (open_b) {
+    fr = max(0.0, prev.y * damp);
+  }
+  if (gid.y > 0u) {
+    let nb = idx - w;
+    ft = max(0.0, prev.z * damp + pipe_k * (Hc - (terrain[nb] + state_in[nb].x)));
+  } else if (open_b) {
+    ft = max(0.0, prev.z * damp);
+  }
+  if (gid.y + 1u < h_dim) {
+    let nb = idx + w;
+    fb = max(0.0, prev.w * damp + pipe_k * (Hc - (terrain[nb] + state_in[nb].x)));
+  } else if (open_b) {
+    fb = max(0.0, prev.w * damp);
+  }
+
+  let out_sum = (fl + fr + ft + fb) * dt;
+  let k_scale = min(1.0, (hc * area) / max(out_sum, 1e-6));
+  flux_out[idx] = vec4<f32>(fl, fr, ft, fb) * k_scale;
+}
+`;
+
+  const WGSL_BT_DEPTH = WGSL_BT_COMMON + /* wgsl */ `
+@group(0) @binding(0) var<uniform> u: BtUniforms;
+@group(0) @binding(1) var<uniform> cam: BtCamera;
+@group(0) @binding(2) var<uniform> sc: BtSceneCfg;
+@group(0) @binding(3) var<storage, read> terrain: array<f32>;
+@group(0) @binding(4) var<storage, read> state_in: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> flux_in: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> state_out: array<vec4<f32>>;
+
+fn sample_foam_in(w: u32, h_dim: u32, fx: f32, fy: f32) -> f32 {
+  let x = clamp(i32(fx), 0, i32(w) - 1);
+  let y = clamp(i32(fy), 0, i32(h_dim) - 1);
+  return state_in[u32(y) * w + u32(x)].w;
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_bt_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = u.dims_flags.x;
+  let h_dim = u.dims_flags.y;
+  if (gid.x >= w || gid.y >= h_dim) {
+    return;
+  }
+  let idx = gid.y * w + gid.x;
+  let dt = u.sim_a.x;
+  let dx = u.sim_a.y;
+  let area = dx * dx;
+  let inv_area = 1.0 / area;
+  let f_cur = flux_in[idx];
+  var in_l: f32 = 0.0;
+  var in_r: f32 = 0.0;
+  var in_t: f32 = 0.0;
+  var in_b: f32 = 0.0;
+  if (gid.x > 0u) { in_l = flux_in[idx - 1u].y; }
+  if (gid.x + 1u < w) { in_r = flux_in[idx + 1u].x; }
+  if (gid.y > 0u) { in_t = flux_in[idx - w].w; }
+  if (gid.y + 1u < h_dim) { in_b = flux_in[idx + w].z; }
+  let inflow = in_l + in_r + in_t + in_b;
+  let outflow = f_cur.x + f_cur.y + f_cur.z + f_cur.w;
+
+  let st_old = state_in[idx];
+  let h_old = st_old.x;
+  var h_new = max(0.0, h_old + dt * (inflow - outflow) * inv_area - u.sim_b.w * dt);
+
+  let uv_x = (f32(gid.x) + 0.5) / f32(w);
+  let uv_z = (f32(gid.y) + 0.5) / f32(h_dim);
+  let scene = sc.cfg.x;
+  let wf_on = (u.dims_flags.w & 16u) != 0u;
+  let time = cam.ahead_time.w;
+  var src_foam: f32 = 0.0;
+
+  if (wf_on) {
+    if (scene == 0u) {
+      // Continuous upper canyon waterfall source jet + downstream outflow drain.
+      let d_src = length(vec2<f32>(uv_x - 0.5, uv_z - 0.80));
+      if (d_src < 0.095) {
+        let w_src = 1.0 - d_src * (1.0 / 0.095);
+        h_new = h_new + w_src * 2.25 * dt;
+        src_foam = src_foam + w_src * 0.65 * dt;
+      }
+      if (uv_z < 0.065) {
+        h_new = max(0.0, h_new - (0.065 - uv_z) * 18.0 * dt);
+      }
+      // Churning plunge-pool mist & whitewater foam right below cliff lip.
+      let plunge = exp(-pow(length(vec2<f32>(uv_x - 0.5, uv_z - 0.61)), 2.0) * 145.0);
+      src_foam = src_foam + plunge * 1.45 * dt;
+    } else if (scene == 1u && uv_z < 0.085) {
+      // Coastal Cove periodic ocean wave maker.
+      let wave = 2.05 + sin(time * 2.15) * 0.58 + sin(uv_x * 11.0 + time * 1.4) * 0.16;
+      let target_h = max(0.0, wave - terrain[idx]);
+      h_new = max(0.0, mix(h_new, target_h, clamp(dt * 5.2, 0.0, 1.0)));
+      src_foam = src_foam + max(0.0, sin(time * 2.15)) * 0.35 * dt;
+    }
+  }
+
+  // Interactive mouse-drag wake / splash brush.
+  if (abs(u.brush.w) > 0.01) {
+    let br = max(u.brush.z, 0.012);
+    let d_b = length(vec2<f32>(uv_x - u.brush.x, uv_z - u.brush.y));
+    if (d_b < br) {
+      let wb = 1.0 - d_b * (1.0 / br);
+      let wb2 = wb * wb;
+      h_new = max(0.0, h_new + u.brush.w * wb2 * dt * 2.4);
+      src_foam = src_foam + abs(u.brush.w) * wb2 * 0.18 * dt;
+    }
+  }
+
+  let qx = 0.5 * (in_l - f_cur.x + f_cur.y - in_r);
+  let qz = 0.5 * (in_t - f_cur.z + f_cur.w - in_b);
+  let h_avg = max(0.5 * (h_old + h_new), 0.025);
+  let max_v = u.sim_b.z;
+  let vx = clamp(qx / (dx * h_avg), -max_v, max_v);
+  let vz = clamp(qz / (dx * h_avg), -max_v, max_v);
+
+  // Semi-Lagrangian foam advection + hydraulic jump / high-speed crest foam generation.
+  let adv_x = f32(gid.x) - vx * dt / max(dx, 0.001);
+  let adv_y = f32(gid.y) - vz * dt / max(dx, 0.001);
+  let adv_foam = sample_foam_in(w, h_dim, adv_x, adv_y);
+  let spd = length(vec2<f32>(vx, vz));
+  var h_l: f32 = h_new;
+  var h_r: f32 = h_new;
+  var h_t: f32 = h_new;
+  var h_b: f32 = h_new;
+  if (gid.x > 0u) { h_l = state_in[idx - 1u].x; }
+  if (gid.x + 1u < w) { h_r = state_in[idx + 1u].x; }
+  if (gid.y > 0u) { h_t = state_in[idx - w].x; }
+  if (gid.y + 1u < h_dim) { h_b = state_in[idx + w].x; }
+  let lap = abs((h_l + h_r + h_t + h_b) - 4.0 * h_new);
+  let foam_on = (u.dims_flags.w & 4u) != 0u;
+  var foam_next: f32 = 0.0;
+  if (foam_on) {
+    let jump_spawn = select(0.0, clamp((spd - 1.35) * 0.42 + lap * 1.15, 0.0, 2.2) * dt, h_new > 0.03);
+    foam_next = clamp(adv_foam * exp(-u.sim_b.y * dt) + jump_spawn + src_foam, 0.0, 1.0);
+  }
+  state_out[idx] = vec4<f32>(h_new, vx, vz, foam_next);
+}
+`;
+
+  const WGSL_BT_RENDER = WGSL_FULLSCREEN_VS + WGSL_BT_COMMON + /* wgsl */ `
+@group(0) @binding(0) var<uniform> u: BtUniforms;
+@group(0) @binding(1) var<uniform> cam: BtCamera;
+@group(0) @binding(2) var<uniform> buoys: BtBuoys;
+@group(0) @binding(3) var<uniform> sc: BtSceneCfg;
+@group(0) @binding(4) var<storage, read> terrain: array<f32>;
+@group(0) @binding(5) var<storage, read> state: array<vec4<f32>>;
+
+fn bt_sample_bed_bilerp(wx: f32, wz: f32) -> f32 {
+  let gx = clamp((wx + 16.0) * (1.0 / 32.0) * 255.0, 0.0, 254.99);
+  let gz = clamp((wz + 16.0) * (1.0 / 32.0) * 255.0, 0.0, 254.99);
+  let ix = u32(gx);
+  let iz = u32(gz);
+  let fx = gx - f32(ix);
+  let fz = gz - f32(iz);
+  let i0 = iz * 256u + ix;
+  let a = terrain[i0];
+  let b = terrain[i0 + 1u];
+  let c = terrain[i0 + 256u];
+  let d = terrain[i0 + 257u];
+  return mix(mix(a, b, fx), mix(c, d, fx), fz);
+}
+
+fn bt_sample_state_bilerp(wx: f32, wz: f32) -> vec4<f32> {
+  let gx = clamp((wx + 16.0) * (1.0 / 32.0) * 255.0, 0.0, 254.99);
+  let gz = clamp((wz + 16.0) * (1.0 / 32.0) * 255.0, 0.0, 254.99);
+  let ix = u32(gx);
+  let iz = u32(gz);
+  let fx = gx - f32(ix);
+  let fz = gz - f32(iz);
+  let i0 = iz * 256u + ix;
+  let a = state[i0];
+  let b = state[i0 + 1u];
+  let c = state[i0 + 256u];
+  let d = state[i0 + 257u];
+  return mix(mix(a, b, fx), mix(c, d, fx), fz);
+}
+
+fn bt_sky(rd: vec3<f32>, sun_dir: vec3<f32>, time: f32) -> vec3<f32> {
+  let up = clamp(rd.y, 0.0, 1.0);
+  let zen = vec3<f32>(0.035, 0.095, 0.28);
+  let mid = vec3<f32>(0.24, 0.16, 0.34);
+  let hor = vec3<f32>(1.05, 0.48, 0.20);
+  var col = mix(hor, mid, smoothstep(0.0, 0.28, up));
+  col = mix(col, zen, smoothstep(0.18, 0.78, up));
+  let sd = max(0.0, dot(rd, sun_dir));
+  col = col + vec3<f32>(1.45, 0.78, 0.34) * pow(max(1e-5, sd), 12.0) * 0.42;
+  col = col + vec3<f32>(3.2, 2.3, 1.5) * smoothstep(0.997, 0.9994, sd);
+  if (rd.y > 0.02) {
+    let cuv = rd.xz * (2.6 / max(rd.y + 0.18, 0.18)) + vec2<f32>(time * 0.012, time * 0.004);
+    let cl = smoothstep(0.48, 0.80, bt_vnoise(cuv) * 0.65 + bt_vnoise(cuv * 2.4) * 0.35);
+    col = mix(col, mix(vec3<f32>(0.85, 0.62, 0.56), vec3<f32>(1.25, 0.88, 0.62), sd), cl * smoothstep(0.02, 0.22, rd.y) * 0.42);
+  }
+  return col;
+}
+
+fn bt_rock_color(wp: vec3<f32>, n: vec3<f32>, wet: f32, scene: u32) -> vec3<f32> {
+  let nz = bt_vnoise(wp.xz * 0.65) * 0.65 + bt_vnoise(wp.xz * 1.9 + vec2<f32>(wp.y * 0.5, 0.0)) * 0.35;
+  if (scene == 1u) {
+    let sand = smoothstep(0.65, 0.92, n.y) * (1.0 - smoothstep(1.8, 3.6, wp.y));
+    let rock = mix(vec3<f32>(0.14, 0.13, 0.16), vec3<f32>(0.29, 0.25, 0.22), nz);
+    var c = mix(rock, vec3<f32>(0.68, 0.56, 0.39), sand);
+    return mix(c, c * vec3<f32>(0.36, 0.40, 0.42), wet * 0.72);
+  }
+  let strata = sin(wp.y * 2.3 + nz * 3.8) * 0.5 + 0.5;
+  var c = mix(vec3<f32>(0.13, 0.11, 0.14), vec3<f32>(0.38, 0.26, 0.20), strata * 0.75 + nz * 0.25);
+  let moss = smoothstep(0.62, 0.88, n.y) * smoothstep(1.2, 4.2, wp.y) * 0.75;
+  c = mix(c, vec3<f32>(0.12, 0.27, 0.10), moss);
+  return mix(c, c * vec3<f32>(0.34, 0.38, 0.42), wet * 0.76);
+}
+
+fn bt_shadow(wp: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+  var t: f32 = 0.25;
+  var sh: f32 = 1.0;
+  for (var i: u32 = 0u; i < 16u; i = i + 1u) {
+    let p = wp + sun_dir * t;
+    if (abs(p.x) > 15.8 || abs(p.z) > 15.8 || p.y > 12.0) {
+      break;
+    }
+    let bh = bt_sample_bed_bilerp(p.x, p.z);
+    if (bh > p.y) {
+      return 0.18;
+    }
+    sh = min(sh, clamp((p.y - bh) * 2.4 / max(t, 0.2), 0.18, 1.0));
+    t = t + 0.45 + f32(i) * 0.08;
+  }
+  return sh;
+}
+
+fn bt_hit_box(ro: vec3<f32>, rd: vec3<f32>, center: vec3<f32>, half_e: f32, yaw: f32) -> vec4<f32> {
+  // Returns (t_hit, local_nx, local_ny, local_nz) or t_hit = -1.0 on miss.
+  let c = cos(-yaw);
+  let s = sin(-yaw);
+  let rp = ro - center;
+  let lro = vec3<f32>(c * rp.x - s * rp.z, rp.y, s * rp.x + c * rp.z);
+  let lrd = vec3<f32>(c * rd.x - s * rd.z, rd.y, s * rd.x + c * rd.z);
+  let inv = vec3<f32>(
+    1.0 / select(lrd.x, 1e-6, abs(lrd.x) < 1e-6),
+    1.0 / select(lrd.y, 1e-6, abs(lrd.y) < 1e-6),
+    1.0 / select(lrd.z, 1e-6, abs(lrd.z) < 1e-6)
+  );
+  let t1 = (vec3<f32>(-half_e) - lro) * inv;
+  let t2 = (vec3<f32>(half_e) - lro) * inv;
+  let tmin_v = min(t1, t2);
+  let tmax_v = max(t1, t2);
+  let tn = max(max(tmin_v.x, tmin_v.y), tmin_v.z);
+  let tf = min(min(tmax_v.x, tmax_v.y), tmax_v.z);
+  if (tf < max(tn, 0.0) || tn < 0.0) {
+    return vec4<f32>(-1.0, 0.0, 1.0, 0.0);
+  }
+  var ln = vec3<f32>(0.0, 1.0, 0.0);
+  if (tn == tmin_v.x) { ln = vec3<f32>(-sign(lrd.x), 0.0, 0.0); }
+  else if (tn == tmin_v.y) { ln = vec3<f32>(0.0, -sign(lrd.y), 0.0); }
+  else { ln = vec3<f32>(0.0, 0.0, -sign(lrd.z)); }
+  let cw = cos(yaw);
+  let sw = sin(yaw);
+  let wn = vec3<f32>(cw * ln.x - sw * ln.z, ln.y, sw * ln.x + cw * ln.z);
+  return vec4<f32>(tn, wn.x, wn.y, wn.z);
+}
+
+@fragment
+fn fs_bt_render(in: FsIn) -> @location(0) vec4<f32> {
+  let wf = max(cam.right_w.w, 1.0);
+  let hf = max(cam.up_h.w, 1.0);
+  let focal = max(cam.eye_focal.w, 1.0);
+  let inv_focal = 1.0 / focal;
+  let px_x = in.uv.x * wf;
+  let px_y = in.uv.y * hf;
+  let sx = (px_x - wf * 0.5) * inv_focal;
+  let sy = (hf * 0.5 - px_y) * inv_focal;
+  let ro = cam.eye_focal.xyz;
+  let rd = normalize(cam.ahead_time.xyz + cam.right_w.xyz * sx + cam.up_h.xyz * sy);
+  let time = cam.ahead_time.w;
+  let sun_dir = normalize(vec3<f32>(0.58, 0.44, -0.68));
+  let scene = sc.cfg.x;
+  let caust_on = (u.dims_flags.w & 2u) != 0u;
+  let foam_on = (u.dims_flags.w & 4u) != 0u;
+  let buoys_on = (u.dims_flags.w & 8u) != 0u;
+
+  // Check bounding box [-16, 16] x [-1, 14] x [-16, 16]
+  let bmin = vec3<f32>(-15.9, -1.0, -15.9);
+  let bmax = vec3<f32>(15.9, 14.0, 15.9);
+  let inv_rd = vec3<f32>(
+    1.0 / select(rd.x, 1e-6, abs(rd.x) < 1e-6),
+    1.0 / select(rd.y, 1e-6, abs(rd.y) < 1e-6),
+    1.0 / select(rd.z, 1e-6, abs(rd.z) < 1e-6)
+  );
+  let ta = (bmin - ro) * inv_rd;
+  let tb = (bmax - ro) * inv_rd;
+  let t0_v = min(ta, tb);
+  let t1_v = max(ta, tb);
+  let t_enter = max(max(max(t0_v.x, t0_v.y), t0_v.z), 0.05);
+  let t_exit = min(min(t1_v.x, t1_v.y), t1_v.z);
+
+  var col = bt_sky(rd, sun_dir, time);
+  var hit_t: f32 = 1e6;
+  var hit_any: bool = false;
+
+  if (t_exit > t_enter) {
+    let steps: u32 = 88u;
+    let dt_step = (t_exit - t_enter) * (1.0 / f32(steps));
+    var t_prev = t_enter;
+    var t_cur = t_enter;
+    var found: bool = false;
+    for (var i: u32 = 0u; i < 88u; i = i + 1u) {
+      let p = ro + rd * t_cur;
+      let bed = bt_sample_bed_bilerp(p.x, p.z);
+      let st = bt_sample_state_bilerp(p.x, p.z);
+      let surf = bed + st.x;
+      if (p.y <= surf) {
+        found = true;
+        break;
+      }
+      t_prev = t_cur;
+      t_cur = t_cur + dt_step;
+    }
+    if (found) {
+      // Binary refinement for razor-sharp water waves & canyon edges.
+      var lo = t_prev;
+      var hi = t_cur;
+      for (var bi: u32 = 0u; bi < 5u; bi = bi + 1u) {
+        let mid = (lo + hi) * 0.5;
+        let pm = ro + rd * mid;
+        let hm = bt_sample_bed_bilerp(pm.x, pm.z) + bt_sample_state_bilerp(pm.x, pm.z).x;
+        if (pm.y <= hm) { hi = mid; } else { lo = mid; }
+      }
+      hit_t = (lo + hi) * 0.5;
+      hit_any = true;
+      let wp = ro + rd * hit_t;
+      let eps: f32 = 0.16;
+      let bed_c = bt_sample_bed_bilerp(wp.x, wp.z);
+      let st_c = bt_sample_state_bilerp(wp.x, wp.z);
+      let bed_l = bt_sample_bed_bilerp(wp.x - eps, wp.z);
+      let bed_r = bt_sample_bed_bilerp(wp.x + eps, wp.z);
+      let bed_t = bt_sample_bed_bilerp(wp.x, wp.z - eps);
+      let bed_b = bt_sample_bed_bilerp(wp.x, wp.z + eps);
+      let n_bed = normalize(vec3<f32>(bed_l - bed_r, eps * 2.0, bed_t - bed_b));
+      let sun_tint = vec3<f32>(1.42, 0.92, 0.62);
+
+      if (st_c.x < 0.045) {
+        // Exposed rock / volcanic sand terrain.
+        let wet = 1.0 - smoothstep(0.0, 0.35, st_c.x * 8.0);
+        let ndl = max(0.0, dot(n_bed, sun_dir));
+        let sh = bt_shadow(wp + n_bed * 0.12, sun_dir);
+        let base_c = bt_rock_color(wp, n_bed, 1.0 - wet, scene);
+        let amb = mix(vec3<f32>(0.05, 0.07, 0.16), vec3<f32>(0.11, 0.17, 0.34), clamp(0.5 + n_bed.y * 0.5, 0.0, 1.0));
+        col = base_c * (sun_tint * (ndl * sh * 1.95) + amb);
+      } else {
+        // Live flowing water surface!
+        let hl = bed_l + bt_sample_state_bilerp(wp.x - eps, wp.z).x;
+        let hr = bed_r + bt_sample_state_bilerp(wp.x + eps, wp.z).x;
+        let ht = bed_t + bt_sample_state_bilerp(wp.x, wp.z - eps).x;
+        let hb = bed_b + bt_sample_state_bilerp(wp.x, wp.z + eps).x;
+        let n_base = normalize(vec3<f32>(hl - hr, eps * 2.0, ht - hb));
+        // Subtle animated capillary ripples riding on top of SWE flow velocity.
+        let rp = wp.xz * 2.2 - st_c.yz * time * 0.18 + vec2<f32>(time * 0.35, -time * 0.24);
+        let rip_x = (bt_vnoise(rp) - 0.5) * 0.09;
+        let rip_z = (bt_vnoise(rp * 1.45 + vec2<f32>(4.1, -2.3)) - 0.5) * 0.09;
+        let n_w = normalize(n_base + vec3<f32>(rip_x, 0.0, rip_z));
+
+        // Refracted underwater Beer-Lambert depth color + analytical curvature caustics!
+        let depth = st_c.x;
+        let refr_xy = wp.xz + n_w.xz * clamp(depth * 0.35, 0.0, 0.9);
+        let refr_bed_h = bt_sample_bed_bilerp(refr_xy.x, refr_xy.y);
+        let refr_bed_p = vec3<f32>(refr_xy.x, refr_bed_h, refr_xy.y);
+        let ndl_bed = max(0.08, dot(n_bed, sun_dir));
+        var bed_col = bt_rock_color(refr_bed_p, n_bed, 1.0, scene) * (sun_tint * (ndl_bed * 1.65) + vec3<f32>(0.05, 0.09, 0.18));
+
+        if (caust_on) {
+          let lap = (hl + hr + ht + hb) - 4.0 * (bed_c + depth);
+          let c_curv = clamp(abs(lap) * 6.5, 0.0, 1.0);
+          let c_pat = pow(max(1e-5, bt_vnoise(refr_xy * 2.6 + sun_dir.xz * depth + vec2<f32>(time * 0.7, -time * 0.5))), 2.8);
+          let c_val = (c_curv * 0.65 + c_pat * 0.85) * exp(-depth * 0.22);
+          bed_col = bed_col + vec3<f32>(0.42, 0.88, 0.98) * c_val * 0.78;
+        }
+        let transmit = exp(vec3<f32>(-0.46, -0.14, -0.07) * (depth * 1.45));
+        let deep_col = vec3<f32>(0.018, 0.11, 0.22);
+        let refr_col = mix(deep_col, bed_col, transmit);
+
+        // Schlick Fresnel sky reflection + blazing GGX sun sparkle.
+        let view_d = -rd;
+        let ndv = max(0.001, dot(n_w, view_d));
+        let fres = 0.03 + 0.97 * pow(max(1e-5, 1.0 - ndv), 4.6);
+        let refl_d = reflect(rd, n_w);
+        var refl_col = bt_sky(refl_d, sun_dir, time);
+        let hv = normalize(sun_dir + view_d);
+        let spec = pow(max(1e-5, dot(n_w, hv)), 240.0) * 3.8;
+        col = mix(refr_col, refl_col, clamp(fres * 0.88, 0.08, 0.92)) + sun_tint * spec;
+
+        // Waterfall aerated cyan-white curtain sheen + churning white foam crests.
+        let spd = length(st_c.yz);
+        let slope = 1.0 - n_base.y;
+        let waterfall = smoothstep(0.18, 0.52, slope) * smoothstep(0.45, 1.85, spd);
+        if (foam_on) {
+          let f_noise = bt_vnoise(wp.xz * 4.5 - st_c.yz * time * 0.35);
+          let shore_f = (1.0 - smoothstep(0.04, 0.34, depth)) * smoothstep(0.25, 0.85, spd + f_noise * 0.45) * 0.65;
+          let foam_amt = clamp(st_c.w * (0.72 + f_noise * 0.48) + waterfall * 0.85 + shore_f, 0.0, 1.0);
+          let foam_col = mix(vec3<f32>(0.76, 0.90, 0.98), vec3<f32>(1.15, 1.08, 1.02), clamp(dot(n_w, sun_dir) * 0.7 + 0.3, 0.0, 1.0));
+          col = mix(col, foam_col, foam_amt * 0.86);
+        }
+      }
+    }
+  }
+
+  // Render live ray-box intersected buoyant wooden crates driven by Pure-Blood WASM32 physics!
+  if (buoys_on) {
+    let buoy_count = min(sc.cfg.y, 6u);
+    for (var bi: u32 = 0u; bi < buoy_count; bi = bi + 1u) {
+      let p0 = buoys.data[bi * 2u];
+      let p1 = buoys.data[bi * 2u + 1u];
+      let bh = bt_hit_box(ro, rd, p0.xyz, p0.w * 0.92, p1.w);
+      if (bh.x > 0.0 && bh.x < hit_t) {
+        hit_t = bh.x;
+        hit_any = true;
+        let hp = ro + rd * hit_t;
+        let bn = bh.yzw;
+        let ndl = max(0.0, dot(bn, sun_dir));
+        let plank = abs(sin((hp.x + hp.z) * 14.0 + hp.y * 10.0));
+        var wood = mix(vec3<f32>(0.34, 0.19, 0.09), vec3<f32>(0.54, 0.34, 0.16), plank * 0.45 + 0.35);
+        // Dark iron crate border band near top/bottom.
+        let band = smoothstep(p0.w * 0.62, p0.w * 0.78, abs(hp.y - p0.y));
+        wood = mix(wood, vec3<f32>(0.12, 0.13, 0.16), band * 0.75);
+        let amb = vec3<f32>(0.10, 0.14, 0.24) * (0.55 + bn.y * 0.45);
+        col = wood * (vec3<f32>(1.38, 0.92, 0.62) * (ndl * 1.65) + amb);
+      }
+    }
+  }
+
+  // Subtle basin-edge dusk mist so domain blends seamlessly into horizon.
+  if (hit_any) {
+    let fog = clamp(1.0 - exp(-max(0.0, hit_t - 24.0) * 0.022), 0.0, 0.65);
+    col = mix(col, vec3<f32>(0.36, 0.22, 0.30), fog);
+  }
+  return vec4<f32>(bt_agx(col * 1.12), 1.0);
+}
+`;
+
+  // WebGL2 GLSL ES 3.00 Bloodtide ping-pong float FBO SWE + 3D heightfield renderer.
+  const GLSL_BT_SHARED = /* glsl */ `
+float btBedHeight(int scene, float wx, float wz) {
+  if (scene == 1) {
+    float bayT = (wz + 16.0) / 32.0;
+    float cove = 1.0 - smoothstep(-12.0, 13.0, wz + 0.045 * wx * wx - 3.0);
+    float shelf = -0.3 + cove * 4.4 - (1.0 - bayT) * 0.4;
+    float bankL = smoothstep(8.5, 15.5, abs(wx) + max(0.0, wz * 0.12)) * 3.8;
+    float s0 = max(0.0, 1.0 - length(vec2(wx + 5.2, wz + 3.4)) / 2.9) * 3.6;
+    float s1 = max(0.0, 1.0 - length(vec2(wx - 6.0, wz + 5.8)) / 2.5) * 3.1;
+    float dune = sin(wx * 0.42 + wz * 0.25) * 0.18 + cos(wx * 0.23 - wz * 0.48) * 0.14;
+    return max(0.0, shelf + bankL + s0 + s1 + dune);
+  }
+  if (scene == 2) {
+    float canyonW = abs(wx - sin(wz * 0.14) * 1.4);
+    float walls = smoothstep(8.0, 14.5, canyonW) * 6.8;
+    float damZ = abs(wz - 3.2);
+    float breach = smoothstep(1.8, 3.6, abs(wx));
+    float damWall = max(0.0, 1.0 - damZ / 1.35) * 4.6 * breach;
+    float slope = smoothstep(-14.0, 14.0, wz) * 1.2;
+    float p0 = max(0.0, 1.0 - length(vec2(wx + 3.4, wz + 4.2)) / 2.2) * 3.5;
+    float p1 = max(0.0, 1.0 - length(vec2(wx - 3.8, wz + 6.4)) / 2.4) * 3.9;
+    float p2 = max(0.0, 1.0 - length(vec2(wx, wz + 10.5)) / 2.0) * 3.2;
+    return max(0.0, 0.25 + slope + walls + damWall + p0 + p1 + p2);
+  }
+  float channel = abs(wx - sin(wz * 0.18) * 1.5);
+  float cliff = smoothstep(4.2, 6.2, wz) * 4.2;
+  float upperRim = smoothstep(4.8, 12.2, channel) * 2.8;
+  float walls = smoothstep(7.8, 15.0, channel) * 4.8;
+  float plungeBowl = -smoothstep(7.5, 1.0, length(vec2(wx, wz - 1.2))) * 0.55;
+  float b0 = max(0.0, 1.0 - length(vec2(wx + 2.8, wz + 3.8)) / 2.0) * 2.4;
+  float b1 = max(0.0, 1.0 - length(vec2(wx - 3.1, wz + 5.6)) / 2.2) * 2.7;
+  float rockN = sin(wx * 0.55 + wz * 0.35) * 0.16 + cos(wx * 0.31 - wz * 0.62) * 0.12;
+  return max(0.0, 0.55 + cliff + upperRim * smoothstep(3.0, 7.0, wz) + walls + plungeBowl + b0 + b1 + rockN);
+}
+float btHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
+float btNoise(vec2 p) {
+  vec2 i = floor(p); vec2 f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(btHash(i), btHash(i + vec2(1.0, 0.0)), u.x), mix(btHash(i + vec2(0.0, 1.0)), btHash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+vec3 btAgx(vec3 colorIn) {
+  mat3 mIn = mat3(vec3(0.842479, 0.042328, 0.042376), vec3(0.078434, 0.878469, 0.078434), vec3(0.079224, 0.079166, 0.879143));
+  mat3 mOut = mat3(vec3(1.196879, -0.052897, -0.052972), vec3(-0.098021, 1.151903, -0.098043), vec3(-0.099029, -0.098961, 1.151074));
+  vec3 c = max(mIn * max(colorIn, vec3(0.0)), vec3(1e-6));
+  c = clamp((log2(c) + 12.47393) / 16.5, 0.0, 1.0);
+  vec3 x2 = c * c; vec3 x4 = x2 * x2;
+  c = 15.5 * x4 * x2 - 40.14 * x4 * c + 31.96 * x4 - 6.868 * x2 * c + 0.4298 * x2 + 0.1191 * c - 0.00232;
+  return clamp(pow(max(mOut * c, vec3(0.0)), vec3(1.08)), 0.0, 1.0);
+}
+`;
+
+  function buildBloodtideBedTexture(scene) {
+    const data = new Float32Array(BT_CELLS);
+    const bedFn = (s, wx, wz) => {
+      const ss = (e0, e1, x) => { const t = Math.max(0, Math.min(1, (x - e0) / Math.max(e1 - e0, 1e-4))); return t * t * (3 - 2 * t); };
+      if (s === 1) {
+        const bayT = (wz + 16) / 32;
+        const cove = 1 - ss(-12, 13, wz + 0.045 * wx * wx - 3);
+        const shelf = -0.3 + cove * 4.4 - (1 - bayT) * 0.4;
+        const bankL = ss(8.5, 15.5, Math.abs(wx) + Math.max(0, wz * 0.12)) * 3.8;
+        const s0 = Math.max(0, 1 - Math.hypot(wx + 5.2, wz + 3.4) / 2.9) * 3.6;
+        const s1 = Math.max(0, 1 - Math.hypot(wx - 6.0, wz + 5.8) / 2.5) * 3.1;
+        const dune = Math.sin(wx * 0.42 + wz * 0.25) * 0.18 + Math.cos(wx * 0.23 - wz * 0.48) * 0.14;
+        return Math.max(0, shelf + bankL + s0 + s1 + dune);
+      }
+      if (s === 2) {
+        const canyonW = Math.abs(wx - Math.sin(wz * 0.14) * 1.4);
+        const walls = ss(8.0, 14.5, canyonW) * 6.8;
+        const damZ = Math.abs(wz - 3.2);
+        const breach = ss(1.8, 3.6, Math.abs(wx));
+        const damWall = Math.max(0, 1 - damZ / 1.35) * 4.6 * breach;
+        const slope = ss(-14, 14, wz) * 1.2;
+        const p0 = Math.max(0, 1 - Math.hypot(wx + 3.4, wz + 4.2) / 2.2) * 3.5;
+        const p1 = Math.max(0, 1 - Math.hypot(wx - 3.8, wz + 6.4) / 2.4) * 3.9;
+        const p2 = Math.max(0, 1 - Math.hypot(wx, wz + 10.5) / 2.0) * 3.2;
+        return Math.max(0, 0.25 + slope + walls + damWall + p0 + p1 + p2);
+      }
+      const channel = Math.abs(wx - Math.sin(wz * 0.18) * 1.5);
+      const cliff = ss(4.2, 6.2, wz) * 4.2;
+      const upperRim = ss(4.8, 12.2, channel) * 2.8;
+      const walls = ss(7.8, 15.0, channel) * 4.8;
+      const plungeBowl = -ss(7.5, 1.0, Math.hypot(wx, wz - 1.2)) * 0.55;
+      const b0 = Math.max(0, 1 - Math.hypot(wx + 2.8, wz + 3.8) / 2.0) * 2.4;
+      const b1 = Math.max(0, 1 - Math.hypot(wx - 3.1, wz + 5.6) / 2.2) * 2.7;
+      const rockN = Math.sin(wx * 0.55 + wz * 0.35) * 0.16 + Math.cos(wx * 0.31 - wz * 0.62) * 0.12;
+      return Math.max(0, 0.55 + cliff + upperRim * ss(3.0, 7.0, wz) + walls + plungeBowl + b0 + b1 + rockN);
+    };
+    const initState = new Float32Array(BT_CELLS * 4);
+    for (let y = 0; y < BT_GRID_H; y++) {
+      const wz = ((y + 0.5) / BT_GRID_H - 0.5) * BT_WORLD_SPAN;
+      for (let x = 0; x < BT_GRID_W; x++) {
+        const wx = ((x + 0.5) / BT_GRID_W - 0.5) * BT_WORLD_SPAN;
+        const i = y * BT_GRID_W + x;
+        const bed = bedFn(scene, wx, wz);
+        data[i] = bed;
+        const wl = scene === 1 ? 2.05 : scene === 2 ? (wz > 3.2 ? 5.45 : 1.15) : (wz > 5.0 ? 6.20 : 2.25);
+        initState[i * 4] = Math.max(0, wl - bed);
+      }
+    }
+    return { bed: data, state: initState };
+  }
+
   function createStreamReader(wasmMemory, ptrs) {
     const p = (typeof ptrs === "object" && ptrs !== null)
       ? ptrs
@@ -2821,6 +3580,21 @@ void main() {
           frameIndex: offsets.frameIndex,
         };
       },
+      readBloodtide(btPtr, offsets) {
+        const buf = wasmMemory.buffer;
+        const uniforms = new Uint8Array(buf, btPtr + offsets.uniforms, BT_UNIFORMS_SIZE);
+        const camera = new Float32Array(buf, btPtr + offsets.camera, 16);
+        const buoys = new Float32Array(buf, btPtr + offsets.buoys, BT_MAX_BUOYS * 8);
+        return {
+          uniforms, camera, buoys,
+          sceneKind: offsets.sceneKind || 0,
+          sceneVersion: offsets.sceneVersion || 0,
+          buoyCount: offsets.buoyCount || 0,
+          flags: offsets.flags || 0,
+          substeps: offsets.substeps || 3,
+          frameIndex: offsets.frameIndex || 0,
+        };
+      },
     };
   }
 
@@ -2908,6 +3682,10 @@ void main() {
     const shaderMoteShade = device.createShaderModule({ label: "vl_mote_shade", code: WGSL_MOTE_SHADE });
     const shaderMoteFilter = device.createShaderModule({ label: "vl_mote_filter", code: WGSL_MOTE_FILTER });
     const shaderMotePresent = device.createShaderModule({ label: "vl_mote_present", code: WGSL_MOTE_PRESENT });
+    const shaderBtInit = device.createShaderModule({ label: "vl_bt_init", code: WGSL_BT_INIT });
+    const shaderBtFlux = device.createShaderModule({ label: "vl_bt_flux", code: WGSL_BT_FLUX });
+    const shaderBtDepth = device.createShaderModule({ label: "vl_bt_depth", code: WGSL_BT_DEPTH });
+    const shaderBtRender = device.createShaderModule({ label: "vl_bt_render", code: WGSL_BT_RENDER });
 
     const allShaders = [
       ["vl_shadow", shaderShadow], ["vl_depth", shaderDepth], ["vl_3d", shader3d],
@@ -2917,6 +3695,7 @@ void main() {
       ["vl_mote_gen", shaderMoteGen], ["vl_mote_clear", shaderMoteClear], ["vl_mote_hull", shaderMoteHull], ["vl_mote_splat", shaderMoteSplat],
       ["vl_mote_ties", shaderMoteTies], ["vl_mote_shade", shaderMoteShade], ["vl_mote_filter", shaderMoteFilter],
       ["vl_mote_present", shaderMotePresent],
+      ["vl_bt_init", shaderBtInit], ["vl_bt_flux", shaderBtFlux], ["vl_bt_depth", shaderBtDepth], ["vl_bt_render", shaderBtRender],
     ];
     for (const [label, mod] of allShaders) {
       if (typeof mod.getCompilationInfo === "function") {
@@ -3528,15 +4307,197 @@ void main() {
       }
     }
 
+    // --- Bloodtide 256x256 Compute SWE + 3D Heightfield Water Renderer ---
+    if (hasErrorScope) device.pushErrorScope("validation");
+    const btUboBuf = device.createBuffer({ size: BT_UNIFORMS_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const btCamBuf = device.createBuffer({ size: BT_CAMERA_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const btBuoysBuf = device.createBuffer({ size: BT_BUOYS_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const btSceneBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const btTerrainBuf = device.createBuffer({ size: BT_CELLS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const btStateA = device.createBuffer({ size: BT_CELLS * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const btStateB = device.createBuffer({ size: BT_CELLS * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const btFluxA = device.createBuffer({ size: BT_CELLS * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const btFluxB = device.createBuffer({ size: BT_CELLS * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const btSceneScratch = new Uint32Array(4);
+
+    const bglBtInit = makeMoteBgl([
+      { binding: 0, visibility: computeStage, buffer: { type: "uniform" } },
+      { binding: 1, visibility: computeStage, buffer: { type: "storage" } },
+      { binding: 2, visibility: computeStage, buffer: { type: "storage" } },
+      { binding: 3, visibility: computeStage, buffer: { type: "storage" } },
+      { binding: 4, visibility: computeStage, buffer: { type: "storage" } },
+      { binding: 5, visibility: computeStage, buffer: { type: "storage" } },
+    ]);
+    const bglBtFlux = makeMoteBgl([
+      { binding: 0, visibility: computeStage, buffer: { type: "uniform" } },
+      { binding: 1, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 2, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 3, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 4, visibility: computeStage, buffer: { type: "storage" } },
+    ]);
+    const bglBtDepth = makeMoteBgl([
+      { binding: 0, visibility: computeStage, buffer: { type: "uniform" } },
+      { binding: 1, visibility: computeStage, buffer: { type: "uniform" } },
+      { binding: 2, visibility: computeStage, buffer: { type: "uniform" } },
+      { binding: 3, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 4, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 5, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 6, visibility: computeStage, buffer: { type: "storage" } },
+    ]);
+    const bglBtRender = makeMoteBgl([
+      { binding: 0, visibility: fragStage, buffer: { type: "uniform" } },
+      { binding: 1, visibility: fragStage, buffer: { type: "uniform" } },
+      { binding: 2, visibility: fragStage, buffer: { type: "uniform" } },
+      { binding: 3, visibility: fragStage, buffer: { type: "uniform" } },
+      { binding: 4, visibility: fragStage, buffer: { type: "read-only-storage" } },
+      { binding: 5, visibility: fragStage, buffer: { type: "read-only-storage" } },
+    ]);
+
+    const pipeBtInit = device.createComputePipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bglBtInit] }),
+      compute: { module: shaderBtInit, entryPoint: "cs_bt_init" },
+    });
+    const pipeBtFlux = device.createComputePipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bglBtFlux] }),
+      compute: { module: shaderBtFlux, entryPoint: "cs_bt_flux" },
+    });
+    const pipeBtDepth = device.createComputePipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bglBtDepth] }),
+      compute: { module: shaderBtDepth, entryPoint: "cs_bt_depth" },
+    });
+    const pipeBtRender = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bglBtRender] }),
+      vertex: { module: shaderBtRender, entryPoint: "vs_fs" },
+      fragment: { module: shaderBtRender, entryPoint: "fs_bt_render", targets: [{ format }] },
+      primitive: { topology: "triangle-list" },
+    });
+
+    const bgBtInit = device.createBindGroup({ layout: bglBtInit, entries: [
+      { binding: 0, resource: { buffer: btSceneBuf } },
+      { binding: 1, resource: { buffer: btTerrainBuf } },
+      { binding: 2, resource: { buffer: btStateA } },
+      { binding: 3, resource: { buffer: btStateB } },
+      { binding: 4, resource: { buffer: btFluxA } },
+      { binding: 5, resource: { buffer: btFluxB } },
+    ]});
+    const bgBtFlux0 = device.createBindGroup({ layout: bglBtFlux, entries: [
+      { binding: 0, resource: { buffer: btUboBuf } },
+      { binding: 1, resource: { buffer: btTerrainBuf } },
+      { binding: 2, resource: { buffer: btStateA } },
+      { binding: 3, resource: { buffer: btFluxA } },
+      { binding: 4, resource: { buffer: btFluxB } },
+    ]});
+    const bgBtFlux1 = device.createBindGroup({ layout: bglBtFlux, entries: [
+      { binding: 0, resource: { buffer: btUboBuf } },
+      { binding: 1, resource: { buffer: btTerrainBuf } },
+      { binding: 2, resource: { buffer: btStateB } },
+      { binding: 3, resource: { buffer: btFluxB } },
+      { binding: 4, resource: { buffer: btFluxA } },
+    ]});
+    const bgBtDepth0 = device.createBindGroup({ layout: bglBtDepth, entries: [
+      { binding: 0, resource: { buffer: btUboBuf } },
+      { binding: 1, resource: { buffer: btCamBuf } },
+      { binding: 2, resource: { buffer: btSceneBuf } },
+      { binding: 3, resource: { buffer: btTerrainBuf } },
+      { binding: 4, resource: { buffer: btStateA } },
+      { binding: 5, resource: { buffer: btFluxB } },
+      { binding: 6, resource: { buffer: btStateB } },
+    ]});
+    const bgBtDepth1 = device.createBindGroup({ layout: bglBtDepth, entries: [
+      { binding: 0, resource: { buffer: btUboBuf } },
+      { binding: 1, resource: { buffer: btCamBuf } },
+      { binding: 2, resource: { buffer: btSceneBuf } },
+      { binding: 3, resource: { buffer: btTerrainBuf } },
+      { binding: 4, resource: { buffer: btStateB } },
+      { binding: 5, resource: { buffer: btFluxA } },
+      { binding: 6, resource: { buffer: btStateA } },
+    ]});
+    const bgBtRender0 = device.createBindGroup({ layout: bglBtRender, entries: [
+      { binding: 0, resource: { buffer: btUboBuf } },
+      { binding: 1, resource: { buffer: btCamBuf } },
+      { binding: 2, resource: { buffer: btBuoysBuf } },
+      { binding: 3, resource: { buffer: btSceneBuf } },
+      { binding: 4, resource: { buffer: btTerrainBuf } },
+      { binding: 5, resource: { buffer: btStateA } },
+    ]});
+    const bgBtRender1 = device.createBindGroup({ layout: bglBtRender, entries: [
+      { binding: 0, resource: { buffer: btUboBuf } },
+      { binding: 1, resource: { buffer: btCamBuf } },
+      { binding: 2, resource: { buffer: btBuoysBuf } },
+      { binding: 3, resource: { buffer: btSceneBuf } },
+      { binding: 4, resource: { buffer: btTerrainBuf } },
+      { binding: 5, resource: { buffer: btStateB } },
+    ]});
+
+    let btSceneVer = -1;
+    let btParity = 0;
+
+    if (hasErrorScope) {
+      const btErr = await device.popErrorScope();
+      if (btErr) {
+        console.error("[Vogelleiche WebGPU] Bloodtide pipeline validation failed:", btErr.message);
+        disposed = true;
+        device.destroy();
+        throw new Error(`WebGPU Bloodtide validation: ${btErr.message}`);
+      }
+    }
+
     return {
       kind: "webgpu",
       shortLabel: "WebGPU",
       label: isSoftware ? "WebGPU (Software)" : "WebGPU (Hardware)",
       adapterName,
       isSoftware,
-      features: `5-Map PBR • CSM3 • ${scenePipes4x ? "MSAA4 • " : ""}SSAO • MBlur • SMAA • Mote 1.3M`,
+      features: `5-Map PBR • CSM3 • ${scenePipes4x ? "MSAA4 • " : ""}SSAO • MBlur • SMAA • Mote 1.3M • Bloodtide 256²`,
       getMoteSize(w, h) {
         return { width: Math.max(64, Math.min(MOTE_MAX_W, w)), height: Math.max(64, Math.min(MOTE_MAX_H, h)) };
+      },
+      getBloodtideSize(w, h) {
+        return { width: Math.max(64, Math.min(MOTE_MAX_W, w)), height: Math.max(64, Math.min(MOTE_MAX_H, h)) };
+      },
+      renderBloodtide(bf) {
+        if (disposed || failed || !bf) return { draws: 0, tris: 0 };
+        const swapTex = context.getCurrentTexture();
+        const swapView = swapTex.createView();
+        btSceneScratch[0] = bf.sceneKind >>> 0;
+        btSceneScratch[1] = bf.buoyCount >>> 0;
+        device.queue.writeBuffer(btSceneBuf, 0, btSceneScratch.buffer, 0, 16);
+        device.queue.writeBuffer(btUboBuf, 0, bf.uniforms.buffer, bf.uniforms.byteOffset, BT_UNIFORMS_SIZE);
+        device.queue.writeBuffer(btCamBuf, 0, bf.camera.buffer, bf.camera.byteOffset, BT_CAMERA_SIZE);
+        device.queue.writeBuffer(btBuoysBuf, 0, bf.buoys.buffer, bf.buoys.byteOffset, BT_BUOYS_SIZE);
+
+        const needInit = bf.sceneVersion !== btSceneVer;
+        if (needInit) {
+          btSceneVer = bf.sceneVersion;
+          btParity = 0;
+        }
+        const paused = (bf.flags & 1) !== 0;
+        const substeps = paused ? 0 : Math.max(1, Math.min(4, bf.substeps || 3));
+        const enc = device.createCommandEncoder();
+        const cp = enc.beginComputePass();
+        if (needInit) {
+          cp.setPipeline(pipeBtInit);
+          cp.setBindGroup(0, bgBtInit);
+          cp.dispatchWorkgroups(BT_GRID_W / 8, BT_GRID_H / 8, 1);
+        }
+        for (let s = 0; s < substeps; s++) {
+          cp.setPipeline(pipeBtFlux);
+          cp.setBindGroup(0, btParity === 0 ? bgBtFlux0 : bgBtFlux1);
+          cp.dispatchWorkgroups(BT_GRID_W / 8, BT_GRID_H / 8, 1);
+          cp.setPipeline(pipeBtDepth);
+          cp.setBindGroup(0, btParity === 0 ? bgBtDepth0 : bgBtDepth1);
+          cp.dispatchWorkgroups(BT_GRID_W / 8, BT_GRID_H / 8, 1);
+          btParity ^= 1;
+        }
+        cp.end();
+
+        const rp = enc.beginRenderPass({ colorAttachments: [{ view: swapView, loadOp: "clear", clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: "store" }] });
+        rp.setPipeline(pipeBtRender);
+        rp.setBindGroup(0, btParity === 0 ? bgBtRender0 : bgBtRender1);
+        rp.draw(3);
+        rp.end();
+        device.queue.submit([enc.finish()]);
+        return { draws: 1 + substeps * 2 + (needInit ? 1 : 0), tris: BT_CELLS };
       },
       renderMote(mf) {
         if (disposed || failed || !mf) return { draws: 0, tris: 0 };
@@ -3789,6 +4750,7 @@ void main() {
         [csmTex, texAlbedo, texNormal, texMr, texAo, texEmissive, texFont].forEach((t) => t.destroy());
         [uniformBuf, csmBuf, ssaoBuf, mblurBuf, postBuf, blurHBuf, blurVBuf, uiVpBuf, cubeVbo, cubeIbo, instVbo, terrainVbo, particleBuf, simBuf, fontVbo, fontIbo, vbo3d, ibo3d, iboWire, vbo2d, ibo2d].forEach((b) => b.destroy());
         [moteUboBuf, moteDimsBuf, motePagesBuf, moteSplatsBuf, moteHullsBuf, moteChartHBuf, moteChartABuf, moteTiesBuf, moteTieCountBuf, moteSeenBuf, moteHullDepthBuf, moteHdrBuf, moteHistA, moteHistB, moteOutBuf].forEach((b) => b && b.destroy());
+        [btUboBuf, btCamBuf, btBuoysBuf, btSceneBuf, btTerrainBuf, btStateA, btStateB, btFluxA, btFluxB].forEach((b) => b && b.destroy());
         csmTileBufs.forEach((b) => b.destroy());
         uiQuadBufs.forEach((b) => b.destroy());
         device.destroy();
@@ -3902,13 +4864,18 @@ void main() {
 
   function glCalderaCliffPos(ang, t, dst) {
     const cx = Math.cos(ang); const cz = Math.sin(ang);
-    const nWall = glMoteFbm2(cx * 3.1 + 2.4, cz * 3.1 - 1.2);
-    const spire = Math.pow(Math.max(1e-5, Math.abs(Math.sin(ang * 5.0 + nWall * 2.2))), 3.0) * 18.0;
-    const peakH = 26.0 + nWall * 24.0 + spire;
+    const nWall = glMoteFbm2(cx * 2.7 + 2.4, cz * 2.7 - 1.2);
+    const nButt = glMoteFbm2(cx * 6.4 - 1.8, cz * 6.4 + 3.5);
+    const nRidge = 1.0 - Math.abs(glMoteFbm2(cx * 4.2 + 5.1, cz * 4.2 - 4.0) * 2.0 - 1.0);
+    const buttress = Math.pow(Math.max(1e-5, nButt), 1.8) * 20.0 + nRidge * 12.0;
+    const peakH = 24.0 + nWall * 22.0 + buttress;
     const wy = -1.2 + t * peakH;
-    const jut = Math.pow(Math.max(1e-5, t), 2.4) * 5.2;
-    const crag = (glMoteFbm2(ang * 14.0, wy * 0.18) - 0.5) * 2.1 + Math.sin(wy * 1.05) * 0.55;
-    const rWall = 36.0 + nWall * 24.0 - jut + crag;
+    const jut = Math.pow(Math.max(1e-5, t), 2.3) * 4.6;
+    const ledgeP = wy * 0.24 + nWall * 1.6;
+    const ledgeFrac = ledgeP - Math.floor(ledgeP);
+    const ledge = Math.floor(ledgeP) * 0.45 + glSmooth(0.35, 0.85, ledgeFrac) * 1.15;
+    const crag = (glMoteFbm2(cx * 12.0 + wy * 0.08, cz * 12.0 - wy * 0.06) - 0.5) * 3.8;
+    const rWall = 36.0 + nWall * 22.0 - nButt * 6.5 - jut + crag - ledge * 0.85;
     dst[0] = cx * rWall; dst[1] = wy; dst[2] = cz * rWall - 8.0;
   }
 
@@ -4017,7 +4984,7 @@ void main() {
         nx /= nl; ny /= nl; nz /= nl;
         const snow = glSmooth(24.0, 44.0, wy) * glSmooth(0.28, 0.62, ny);
         const o = idx * 12;
-        out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = 0.54;
+        out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = 0.72;
         out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(0.86, 0.32, snow);
         out[o + 8] = glMix(0.15, 0.90, snow); out[o + 9] = glMix(0.14, 0.92, snow); out[o + 10] = glMix(0.21, 0.97, snow);
         out[o + 11] = glClamp(0.38 + wy * 0.0055, 0.28, 1.0);
@@ -4049,7 +5016,7 @@ void main() {
         let cr = glMix(0.21, 0.11, moss), cg = glMix(0.20, 0.31, moss), cb = glMix(0.20, 0.09, moss);
         cr = glMix(cr, 0.05, wet); cg = glMix(cg, 0.06, wet); cb = glMix(cb, 0.08, wet);
         const o = idx * 12;
-        out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = 0.062;
+        out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = brad * 0.095;
         out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(0.84, 0.08, wet);
         out[o + 8] = cr; out[o + 9] = cg; out[o + 10] = cb; out[o + 11] = glClamp(0.32 + ny * 0.48 + wy * 0.08, 0.20, 1.0);
         idx++;
@@ -4075,7 +5042,7 @@ void main() {
         let cr = glMix(0.12, 0.24, rockF), cg = glMix(0.27, 0.22, rockF), cb = glMix(0.10, 0.19, rockF);
         cr = glMix(cr, 0.06, wet); cg = glMix(cg, 0.09, wet); cb = glMix(cb, 0.11, wet);
         const o = idx * 12;
-        out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = 0.21;
+        out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = Math.max(0.24, rSh * 0.014);
         out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(0.82, 0.12, wet);
         out[o + 8] = cr; out[o + 9] = cg; out[o + 10] = cb; out[o + 11] = glClamp(0.42 + wy * 0.12, 0.22, 1.0);
         idx++;
@@ -4560,16 +5527,35 @@ void main() {
   }
   float ndcZ = (zc - zNear) / (zFar - zNear);
   gl_Position = vec4(ndcX, ndcY, ndcZ * 2.0 - 1.0, 1.0);
-  // Distance-adaptive LOD point diameter: tiny 1.1..9px flat surface micro-splats (zero bubble dots!)
-  float pxRad = a_pos_rad.w * 1.18 * u_params.x * invZ;
-  gl_PointSize = clamp(pxRad * 2.0 + 0.5, 1.25, 9.5);
+  // Distance-adaptive deterministic LOD thinning (1/2 or 3/4 cull with radius boost for airtight coverage).
+  float cellPx = a_pos_rad.w * u_params.x * invZ;
+  uint sid = uint(gl_VertexID) ^ (uint(gl_VertexID) >> 9u);
+  float lodScale = 1.0;
+  if (cellPx < 0.45) {
+    if ((sid & 3u) != 0u) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      return;
+    }
+    lodScale = 2.0;
+  } else if (cellPx < 0.75) {
+    if ((sid & 1u) != 0u) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      return;
+    }
+    lodScale = 1.42;
+  }
+  float radW = a_pos_rad.w * 1.18 * lodScale;
+  float pxRad = radW * u_params.x * invZ;
+  gl_PointSize = clamp(pxRad * 2.0 + 0.5, 1.25, 20.0);
   v_wpos = a_pos_rad.xyz;
   v_nrm = a_nrm_rough.xyz;
   v_rough = a_nrm_rough.w;
   v_col = a_col_ao.rgb;
   v_ao = a_col_ao.w;
   v_zc = zc;
-  v_rad = a_pos_rad.w * 1.18;
+  v_rad = radW;
 }`,
       `#version 300 es
 precision highp float;
@@ -4601,7 +5587,7 @@ void main() {
   float slope = dot(v_nrm, ray);
   float zHit = v_zc;
   vec3 wHit = v_wpos;
-  if (slope < -0.05) {
+  if (slope < -0.14) {
     float tPlane = clamp(dot(v_nrm, rel) / slope, v_zc - v_rad, v_zc + v_rad);
     vec3 off = ray * tPlane - rel;
     if (dot(off, off) > v_rad * v_rad) discard;
@@ -4685,15 +5671,477 @@ void main() {
     let glMoteSceneVer = -1;
     let glMoteSplatCount = 0;
 
+    // --- WebGL2 Bloodtide 256x256 Ping-Pong Float FBO SWE + 3D Heightfield Renderer ---
+    const extFloatFbo = gl.getExtension("EXT_color_buffer_float");
+    const extHalfFbo = gl.getExtension("EXT_color_buffer_half_float");
+    const btHasFloatFbo = Boolean(extFloatFbo || extHalfFbo);
+    let btGlReady = false;
+    let progBtFlux = null; let progBtDepth = null; let progBtRender = null;
+    let btTexBed = null; let btTexStateA = null; let btTexStateB = null;
+    let btTexFluxA = null; let btTexFluxB = null;
+    let btFboStateA = null; let btFboStateB = null;
+    let btFboFluxA = null; let btFboFluxB = null;
+    let btGlSceneVer = -1; let btGlParity = 0;
+    let locBtF = null; let locBtD = null; let locBtR = null;
+
+    if (btHasFloatFbo) {
+      const btIntFmt = extFloatFbo ? gl.RGBA32F : gl.RGBA16F;
+      const btPixType = extFloatFbo ? gl.FLOAT : gl.HALF_FLOAT;
+      const btBedIntFmt = extFloatFbo ? gl.R32F : gl.R16F;
+      const makeSimTex = (internalFmt, fmt, type, data) => {
+        const t = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, t);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, internalFmt, BT_GRID_W, BT_GRID_H, 0, fmt, type, data);
+        return t;
+      };
+      const makeSimFbo = (tex) => {
+        const fbo = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        return ok ? fbo : null;
+      };
+      const btFsVs = `#version 300 es
+precision highp float;
+out vec2 v_uv;
+void main() {
+  vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+  v_uv = p * 0.5 + 0.5;
+  gl_Position = vec4(p, 0.0, 1.0);
+}`;
+      try {
+        btTexBed = makeSimTex(btBedIntFmt, gl.RED, gl.FLOAT, extFloatFbo ? new Float32Array(BT_CELLS) : null);
+        btTexStateA = makeSimTex(btIntFmt, gl.RGBA, btPixType, null);
+        btTexStateB = makeSimTex(btIntFmt, gl.RGBA, btPixType, null);
+        btTexFluxA = makeSimTex(btIntFmt, gl.RGBA, btPixType, null);
+        btTexFluxB = makeSimTex(btIntFmt, gl.RGBA, btPixType, null);
+        btFboStateA = makeSimFbo(btTexStateA);
+        btFboStateB = makeSimFbo(btTexStateB);
+        btFboFluxA = makeSimFbo(btTexFluxA);
+        btFboFluxB = makeSimFbo(btTexFluxB);
+
+        if (btFboStateA && btFboStateB && btFboFluxA && btFboFluxB && extFloatFbo) {
+          progBtFlux = compileGlProgram(
+            gl, btFsVs,
+            `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_bed;
+uniform sampler2D u_state;
+uniform sampler2D u_flux;
+uniform vec4 u_simA; // dt, dx, g, damp
+uniform vec4 u_simB; // pipe_area, open_bound, 0, 0
+out vec4 o_flux;
+void main() {
+  ivec2 c = ivec2(gl_FragCoord.xy);
+  int w = ${BT_GRID_W};
+  int h = ${BT_GRID_H};
+  float dt = u_simA.x; float dx = u_simA.y; float g = u_simA.z; float damp = u_simA.w;
+  float area = dx * dx;
+  float pipeK = dt * u_simB.x * (g / max(dx, 0.001));
+  float hc = texelFetch(u_state, c, 0).x;
+  float Hc = texelFetch(u_bed, c, 0).x + hc;
+  vec4 prev = texelFetch(u_flux, c, 0);
+  bool openB = u_simB.y > 0.5;
+  float fl = (c.x > 0) ? max(0.0, prev.x * damp + pipeK * (Hc - (texelFetch(u_bed, c + ivec2(-1,0), 0).x + texelFetch(u_state, c + ivec2(-1,0), 0).x))) : (openB ? max(0.0, prev.x * damp) : 0.0);
+  float fr = (c.x + 1 < w) ? max(0.0, prev.y * damp + pipeK * (Hc - (texelFetch(u_bed, c + ivec2(1,0), 0).x + texelFetch(u_state, c + ivec2(1,0), 0).x))) : (openB ? max(0.0, prev.y * damp) : 0.0);
+  float ft = (c.y > 0) ? max(0.0, prev.z * damp + pipeK * (Hc - (texelFetch(u_bed, c + ivec2(0,-1), 0).x + texelFetch(u_state, c + ivec2(0,-1), 0).x))) : (openB ? max(0.0, prev.z * damp) : 0.0);
+  float fb = (c.y + 1 < h) ? max(0.0, prev.w * damp + pipeK * (Hc - (texelFetch(u_bed, c + ivec2(0,1), 0).x + texelFetch(u_state, c + ivec2(0,1), 0).x))) : (openB ? max(0.0, prev.w * damp) : 0.0);
+  float kScale = min(1.0, (hc * area) / max((fl + fr + ft + fb) * dt, 1e-6));
+  o_flux = vec4(fl, fr, ft, fb) * kScale;
+}`
+          );
+          progBtDepth = compileGlProgram(
+            gl, btFsVs,
+            `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_bed;
+uniform sampler2D u_state;
+uniform sampler2D u_flux;
+uniform vec4 u_simA;   // dt, dx, max_v, evap_rate
+uniform vec4 u_simB;   // foam_decay, time, scene, flags
+uniform vec4 u_brush;  // bx, by, br, bstr
+out vec4 o_state;
+void main() {
+  ivec2 c = ivec2(gl_FragCoord.xy);
+  int w = ${BT_GRID_W}; int h = ${BT_GRID_H};
+  float dt = u_simA.x; float dx = u_simA.y; float maxV = u_simA.z; float evap = u_simA.w;
+  float area = dx * dx;
+  vec4 fc = texelFetch(u_flux, c, 0);
+  float inL = (c.x > 0) ? texelFetch(u_flux, c + ivec2(-1,0), 0).y : 0.0;
+  float inR = (c.x + 1 < w) ? texelFetch(u_flux, c + ivec2(1,0), 0).x : 0.0;
+  float inT = (c.y > 0) ? texelFetch(u_flux, c + ivec2(0,-1), 0).w : 0.0;
+  float inB = (c.y + 1 < h) ? texelFetch(u_flux, c + ivec2(0,1), 0).z : 0.0;
+  float inflow = inL + inR + inT + inB;
+  float outflow = fc.x + fc.y + fc.z + fc.w;
+  vec4 stOld = texelFetch(u_state, c, 0);
+  float hOld = stOld.x;
+  float hNew = max(0.0, hOld + dt * (inflow - outflow) / area - evap * dt);
+  vec2 uv = (vec2(c) + 0.5) / float(w);
+  int scene = int(u_simB.z + 0.5);
+  int flags = int(u_simB.w + 0.5);
+  float time = u_simB.y;
+  float srcFoam = 0.0;
+  if ((flags & 16) != 0) {
+    if (scene == 0) {
+      float dSrc = length(uv - vec2(0.5, 0.80));
+      if (dSrc < 0.095) {
+        float ws = 1.0 - dSrc / 0.095;
+        hNew += ws * 2.25 * dt;
+        srcFoam += ws * 0.65 * dt;
+      }
+      if (uv.y < 0.065) hNew = max(0.0, hNew - (0.065 - uv.y) * 18.0 * dt);
+      srcFoam += exp(-pow(length(uv - vec2(0.5, 0.61)), 2.0) * 145.0) * 1.45 * dt;
+    } else if (scene == 1 && uv.y < 0.085) {
+      float wave = 2.05 + sin(time * 2.15) * 0.58 + sin(uv.x * 11.0 + time * 1.4) * 0.16;
+      float bed = texelFetch(u_bed, c, 0).x;
+      hNew = max(0.0, mix(hNew, max(0.0, wave - bed), clamp(dt * 5.2, 0.0, 1.0)));
+      srcFoam += max(0.0, sin(time * 2.15)) * 0.35 * dt;
+    }
+  }
+  if (abs(u_brush.w) > 0.01) {
+    float br = max(u_brush.z, 0.012);
+    float db = length(uv - u_brush.xy);
+    if (db < br) {
+      float wb = 1.0 - db / br;
+      float wb2 = wb * wb;
+      hNew = max(0.0, hNew + u_brush.w * wb2 * dt * 2.4);
+      srcFoam += abs(u_brush.w) * wb2 * 0.18 * dt;
+    }
+  }
+  float qx = 0.5 * (inL - fc.x + fc.y - inR);
+  float qz = 0.5 * (inT - fc.z + fc.w - inB);
+  float hAvg = max(0.5 * (hOld + hNew), 0.025);
+  float vx = clamp(qx / (dx * hAvg), -maxV, maxV);
+  float vz = clamp(qz / (dx * hAvg), -maxV, maxV);
+  ivec2 advC = clamp(ivec2(floor(vec2(c) - vec2(vx, vz) * dt / max(dx, 0.001))), ivec2(0), ivec2(w - 1, h - 1));
+  float advFoam = texelFetch(u_state, advC, 0).w;
+  float hL = (c.x > 0) ? texelFetch(u_state, c + ivec2(-1,0), 0).x : hNew;
+  float hR = (c.x + 1 < w) ? texelFetch(u_state, c + ivec2(1,0), 0).x : hNew;
+  float hT = (c.y > 0) ? texelFetch(u_state, c + ivec2(0,-1), 0).x : hNew;
+  float hB = (c.y + 1 < h) ? texelFetch(u_state, c + ivec2(0,1), 0).x : hNew;
+  float lap = abs((hL + hR + hT + hB) - 4.0 * hNew);
+  float spd = length(vec2(vx, vz));
+  float foamNext = 0.0;
+  if ((flags & 4) != 0) {
+    float spawn = (hNew > 0.03) ? clamp((spd - 1.35) * 0.42 + lap * 1.15, 0.0, 2.2) * dt : 0.0;
+    foamNext = clamp(advFoam * exp(-u_simB.x * dt) + spawn + srcFoam, 0.0, 1.0);
+  }
+  o_state = vec4(hNew, vx, vz, foamNext);
+}`
+          );
+          progBtRender = compileGlProgram(
+            gl, btFsVs,
+            `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_bed;
+uniform sampler2D u_state;
+uniform vec4 u_eye_focal;
+uniform vec4 u_right_w;
+uniform vec4 u_up_h;
+uniform vec4 u_ahead_time;
+uniform vec4 u_meta; // scene, buoyCount, flags, 0
+uniform vec4 u_buoys[12];
+out vec4 o_col;
+${GLSL_BT_SHARED}
+float sampleBed(float wx, float wz) {
+  float gx = clamp((wx + 16.0) / 32.0 * 255.0, 0.0, 254.99);
+  float gz = clamp((wz + 16.0) / 32.0 * 255.0, 0.0, 254.99);
+  ivec2 i = ivec2(int(gx), int(gz));
+  vec2 f = vec2(gx - float(i.x), gz - float(i.y));
+  float a = texelFetch(u_bed, i, 0).x;
+  float b = texelFetch(u_bed, i + ivec2(1, 0), 0).x;
+  float c = texelFetch(u_bed, i + ivec2(0, 1), 0).x;
+  float d = texelFetch(u_bed, i + ivec2(1, 1), 0).x;
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+vec4 sampleState(float wx, float wz) {
+  float gx = clamp((wx + 16.0) / 32.0 * 255.0, 0.0, 254.99);
+  float gz = clamp((wz + 16.0) / 32.0 * 255.0, 0.0, 254.99);
+  ivec2 i = ivec2(int(gx), int(gz));
+  vec2 f = vec2(gx - float(i.x), gz - float(i.y));
+  vec4 a = texelFetch(u_state, i, 0);
+  vec4 b = texelFetch(u_state, i + ivec2(1, 0), 0);
+  vec4 c = texelFetch(u_state, i + ivec2(0, 1), 0);
+  vec4 d = texelFetch(u_state, i + ivec2(1, 1), 0);
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+vec3 btSky(vec3 rd, vec3 sunDir, float time) {
+  float up = clamp(rd.y, 0.0, 1.0);
+  vec3 col = mix(vec3(1.05, 0.48, 0.20), vec3(0.24, 0.16, 0.34), smoothstep(0.0, 0.28, up));
+  col = mix(col, vec3(0.035, 0.095, 0.28), smoothstep(0.18, 0.78, up));
+  float sd = max(0.0, dot(rd, sunDir));
+  col += vec3(1.45, 0.78, 0.34) * pow(max(1e-5, sd), 12.0) * 0.42;
+  col += vec3(3.2, 2.3, 1.5) * smoothstep(0.997, 0.9994, sd);
+  if (rd.y > 0.02) {
+    vec2 cuv = rd.xz * (2.6 / max(rd.y + 0.18, 0.18)) + vec2(time * 0.012, time * 0.004);
+    float cl = smoothstep(0.48, 0.80, btNoise(cuv) * 0.65 + btNoise(cuv * 2.4) * 0.35);
+    col = mix(col, mix(vec3(0.85, 0.62, 0.56), vec3(1.25, 0.88, 0.62), sd), cl * smoothstep(0.02, 0.22, rd.y) * 0.42);
+  }
+  return col;
+}
+vec3 btRock(vec3 wp, vec3 n, float wet, int scene) {
+  float nz = btNoise(wp.xz * 0.65) * 0.65 + btNoise(wp.xz * 1.9 + vec2(wp.y * 0.5, 0.0)) * 0.35;
+  if (scene == 1) {
+    float sand = smoothstep(0.65, 0.92, n.y) * (1.0 - smoothstep(1.8, 3.6, wp.y));
+    vec3 c = mix(mix(vec3(0.14, 0.13, 0.16), vec3(0.29, 0.25, 0.22), nz), vec3(0.68, 0.56, 0.39), sand);
+    return mix(c, c * vec3(0.36, 0.40, 0.42), wet * 0.72);
+  }
+  float strata = sin(wp.y * 2.3 + nz * 3.8) * 0.5 + 0.5;
+  vec3 c = mix(vec3(0.13, 0.11, 0.14), vec3(0.38, 0.26, 0.20), strata * 0.75 + nz * 0.25);
+  c = mix(c, vec3(0.12, 0.27, 0.10), smoothstep(0.62, 0.88, n.y) * smoothstep(1.2, 4.2, wp.y) * 0.75);
+  return mix(c, c * vec3(0.34, 0.38, 0.42), wet * 0.76);
+}
+vec4 hitBox(vec3 ro, vec3 rd, vec3 cen, float halfE, float yaw) {
+  float c = cos(-yaw); float s = sin(-yaw);
+  vec3 rp = ro - cen;
+  vec3 lro = vec3(c * rp.x - s * rp.z, rp.y, s * rp.x + c * rp.z);
+  vec3 lrd = vec3(c * rd.x - s * rd.z, rd.y, s * rd.x + c * rd.z);
+  vec3 inv = 1.0 / mix(lrd, vec3(1e-6), vec3(lessThan(abs(lrd), vec3(1e-6))));
+  vec3 t1 = (vec3(-halfE) - lro) * inv;
+  vec3 t2 = (vec3(halfE) - lro) * inv;
+  vec3 mn = min(t1, t2); vec3 mx = max(t1, t2);
+  float tn = max(max(mn.x, mn.y), mn.z);
+  float tf = min(min(mx.x, mx.y), mx.z);
+  if (tf < max(tn, 0.0) || tn < 0.0) return vec4(-1.0, 0.0, 1.0, 0.0);
+  vec3 ln = (tn == mn.x) ? vec3(-sign(lrd.x), 0.0, 0.0) : (tn == mn.y) ? vec3(0.0, -sign(lrd.y), 0.0) : vec3(0.0, 0.0, -sign(lrd.z));
+  float cw = cos(yaw); float sw = sin(yaw);
+  return vec4(tn, cw * ln.x - sw * ln.z, ln.y, sw * ln.x + cw * ln.z);
+}
+void main() {
+  float wf = max(u_right_w.w, 1.0);
+  float hf = max(u_up_h.w, 1.0);
+  float invF = 1.0 / max(u_eye_focal.w, 1.0);
+  float sx = (gl_FragCoord.x - wf * 0.5) * invF;
+  float sy = (gl_FragCoord.y - hf * 0.5) * invF;
+  vec3 ro = u_eye_focal.xyz;
+  vec3 rd = normalize(u_ahead_time.xyz + u_right_w.xyz * sx + u_up_h.xyz * sy);
+  float time = u_ahead_time.w;
+  vec3 sunDir = normalize(vec3(0.58, 0.44, -0.68));
+  int scene = int(u_meta.x + 0.5);
+  int flags = int(u_meta.z + 0.5);
+  bool caustOn = (flags & 2) != 0;
+  bool foamOn = (flags & 4) != 0;
+  bool buoysOn = (flags & 8) != 0;
+
+  vec3 invRd = 1.0 / mix(rd, vec3(1e-6), vec3(lessThan(abs(rd), vec3(1e-6))));
+  vec3 ta = (vec3(-15.9, -1.0, -15.9) - ro) * invRd;
+  vec3 tb = (vec3(15.9, 14.0, 15.9) - ro) * invRd;
+  vec3 t0v = min(ta, tb); vec3 t1v = max(ta, tb);
+  float tEnter = max(max(max(t0v.x, t0v.y), t0v.z), 0.05);
+  float tExit = min(min(t1v.x, t1v.y), t1v.z);
+
+  vec3 col = btSky(rd, sunDir, time);
+  float hitT = 1e6;
+  bool hitAny = false;
+  if (tExit > tEnter) {
+    float dtS = (tExit - tEnter) / 80.0;
+    float tPrev = tEnter; float tCur = tEnter; bool found = false;
+    for (int i = 0; i < 80; i++) {
+      vec3 p = ro + rd * tCur;
+      if (p.y <= sampleBed(p.x, p.z) + sampleState(p.x, p.z).x) { found = true; break; }
+      tPrev = tCur; tCur += dtS;
+    }
+    if (found) {
+      float lo = tPrev; float hi = tCur;
+      for (int bi = 0; bi < 5; bi++) {
+        float mid = 0.5 * (lo + hi);
+        vec3 pm = ro + rd * mid;
+        if (pm.y <= sampleBed(pm.x, pm.z) + sampleState(pm.x, pm.z).x) hi = mid; else lo = mid;
+      }
+      hitT = 0.5 * (lo + hi); hitAny = true;
+      vec3 wp = ro + rd * hitT;
+      float eps = 0.16;
+      float bedC = sampleBed(wp.x, wp.z);
+      vec4 stC = sampleState(wp.x, wp.z);
+      float bedL = sampleBed(wp.x - eps, wp.z); float bedR = sampleBed(wp.x + eps, wp.z);
+      float bedT = sampleBed(wp.x, wp.z - eps); float bedB = sampleBed(wp.x, wp.z + eps);
+      vec3 nBed = normalize(vec3(bedL - bedR, eps * 2.0, bedT - bedB));
+      vec3 sunTint = vec3(1.42, 0.92, 0.62);
+      if (stC.x < 0.045) {
+        float ndl = max(0.0, dot(nBed, sunDir));
+        vec3 amb = mix(vec3(0.05, 0.07, 0.16), vec3(0.11, 0.17, 0.34), clamp(0.5 + nBed.y * 0.5, 0.0, 1.0));
+        col = btRock(wp, nBed, smoothstep(0.0, 0.35, stC.x * 8.0), scene) * (sunTint * (ndl * 1.9) + amb);
+      } else {
+        float hL = bedL + sampleState(wp.x - eps, wp.z).x;
+        float hR = bedR + sampleState(wp.x + eps, wp.z).x;
+        float hT = bedT + sampleState(wp.x, wp.z - eps).x;
+        float hB = bedB + sampleState(wp.x, wp.z + eps).x;
+        vec3 nBase = normalize(vec3(hL - hR, eps * 2.0, hT - hB));
+        vec2 rp = wp.xz * 2.2 - stC.yz * time * 0.18 + vec2(time * 0.35, -time * 0.24);
+        vec3 nW = normalize(nBase + vec3((btNoise(rp) - 0.5) * 0.09, 0.0, (btNoise(rp * 1.45 + vec2(4.1, -2.3)) - 0.5) * 0.09));
+        float depth = stC.x;
+        vec2 refrXY = wp.xz + nW.xz * clamp(depth * 0.35, 0.0, 0.9);
+        vec3 bedCol = btRock(vec3(refrXY.x, sampleBed(refrXY.x, refrXY.y), refrXY.y), nBed, 1.0, scene) * (sunTint * (max(0.08, dot(nBed, sunDir)) * 1.65) + vec3(0.05, 0.09, 0.18));
+        if (caustOn) {
+          float lap = (hL + hR + hT + hB) - 4.0 * (bedC + depth);
+          float cPat = pow(max(1e-5, btNoise(refrXY * 2.6 + sunDir.xz * depth + vec2(time * 0.7, -time * 0.5))), 2.8);
+          bedCol += vec3(0.42, 0.88, 0.98) * (clamp(abs(lap) * 6.5, 0.0, 1.0) * 0.65 + cPat * 0.85) * exp(-depth * 0.22) * 0.78;
+        }
+        vec3 refrCol = mix(vec3(0.018, 0.11, 0.22), bedCol, exp(vec3(-0.46, -0.14, -0.07) * (depth * 1.45)));
+        vec3 viewD = -rd;
+        float fres = 0.03 + 0.97 * pow(max(1e-5, 1.0 - max(0.001, dot(nW, viewD))), 4.6);
+        vec3 hv = normalize(sunDir + viewD);
+        float spec = pow(max(1e-5, dot(nW, hv)), 240.0) * 3.8;
+        col = mix(refrCol, btSky(reflect(rd, nW), sunDir, time), clamp(fres * 0.88, 0.08, 0.92)) + sunTint * spec;
+        if (foamOn) {
+          float spd = length(stC.yz);
+          float waterfall = smoothstep(0.18, 0.52, 1.0 - nBase.y) * smoothstep(0.45, 1.85, spd);
+          float fN = btNoise(wp.xz * 4.5 - stC.yz * time * 0.35);
+          float shoreF = (1.0 - smoothstep(0.04, 0.34, depth)) * smoothstep(0.25, 0.85, spd + fN * 0.45) * 0.65;
+          float foamA = clamp(stC.w * (0.72 + fN * 0.48) + waterfall * 0.85 + shoreF, 0.0, 1.0);
+          col = mix(col, mix(vec3(0.76, 0.90, 0.98), vec3(1.15, 1.08, 1.02), clamp(dot(nW, sunDir) * 0.7 + 0.3, 0.0, 1.0)), foamA * 0.86);
+        }
+      }
+    }
+  }
+  if (buoysOn) {
+    int bc = min(int(u_meta.y + 0.5), 6);
+    for (int bi = 0; bi < 6; bi++) {
+      if (bi >= bc) break;
+      vec4 p0 = u_buoys[bi * 2]; vec4 p1 = u_buoys[bi * 2 + 1];
+      vec4 bh = hitBox(ro, rd, p0.xyz, p0.w * 0.92, p1.w);
+      if (bh.x > 0.0 && bh.x < hitT) {
+        hitT = bh.x; hitAny = true;
+        vec3 hp = ro + rd * hitT;
+        float plank = abs(sin((hp.x + hp.z) * 14.0 + hp.y * 10.0));
+        vec3 wood = mix(vec3(0.34, 0.19, 0.09), vec3(0.54, 0.34, 0.16), plank * 0.45 + 0.35);
+        wood = mix(wood, vec3(0.12, 0.13, 0.16), smoothstep(p0.w * 0.62, p0.w * 0.78, abs(hp.y - p0.y)) * 0.75);
+        col = wood * (vec3(1.38, 0.92, 0.62) * (max(0.0, dot(bh.yzw, sunDir)) * 1.65) + vec3(0.10, 0.14, 0.24) * (0.55 + bh.z * 0.45));
+      }
+    }
+  }
+  if (hitAny) {
+    col = mix(col, vec3(0.36, 0.22, 0.30), clamp(1.0 - exp(-max(0.0, hitT - 24.0) * 0.022), 0.0, 0.65));
+  }
+  o_col = vec4(btAgx(col * 1.12), 1.0);
+}`
+          );
+          locBtF = {
+            bed: gl.getUniformLocation(progBtFlux, "u_bed"),
+            state: gl.getUniformLocation(progBtFlux, "u_state"),
+            flux: gl.getUniformLocation(progBtFlux, "u_flux"),
+            simA: gl.getUniformLocation(progBtFlux, "u_simA"),
+            simB: gl.getUniformLocation(progBtFlux, "u_simB"),
+          };
+          locBtD = {
+            bed: gl.getUniformLocation(progBtDepth, "u_bed"),
+            state: gl.getUniformLocation(progBtDepth, "u_state"),
+            flux: gl.getUniformLocation(progBtDepth, "u_flux"),
+            simA: gl.getUniformLocation(progBtDepth, "u_simA"),
+            simB: gl.getUniformLocation(progBtDepth, "u_simB"),
+            brush: gl.getUniformLocation(progBtDepth, "u_brush"),
+          };
+          locBtR = {
+            bed: gl.getUniformLocation(progBtRender, "u_bed"),
+            state: gl.getUniformLocation(progBtRender, "u_state"),
+            eyeFocal: gl.getUniformLocation(progBtRender, "u_eye_focal"),
+            rightW: gl.getUniformLocation(progBtRender, "u_right_w"),
+            upH: gl.getUniformLocation(progBtRender, "u_up_h"),
+            aheadTime: gl.getUniformLocation(progBtRender, "u_ahead_time"),
+            meta: gl.getUniformLocation(progBtRender, "u_meta"),
+            buoys: gl.getUniformLocation(progBtRender, "u_buoys"),
+          };
+          btGlReady = true;
+        }
+      } catch (err) {
+        console.warn("[Vogelleiche WebGL2] Bloodtide float FBO unavailable, falling back to CPU:", err.message);
+        btGlReady = false;
+      }
+    }
+
     return {
       kind: "webgl2",
       shortLabel: "WebGL2",
       label: isSoftware ? "WebGL2 (Software)" : "WebGL2 (Hardware)",
       adapterName,
       isSoftware,
-      features: hasPost ? `${hdrLabel} • 5-Map PBR • ${hasCsm ? "CSM3 • " : ""}${hasMsaa ? `MSAA${maxSamples} • ` : ""}Mote 920K` : "5-Map PBR • Mote 920K",
+      features: `${hasPost ? `${hdrLabel} • 5-Map PBR • ${hasCsm ? "CSM3 • " : ""}${hasMsaa ? `MSAA${maxSamples} • ` : ""}` : "5-Map PBR • "}Mote 920K${btGlReady ? " • Bloodtide 256²" : ""}`,
       getMoteSize(w, h) {
         return { width: Math.max(64, Math.min(MOTE_MAX_W, w)), height: Math.max(64, Math.min(MOTE_MAX_H, h)) };
+      },
+      getBloodtideSize(w, h) {
+        return { width: Math.max(64, Math.min(MOTE_MAX_W, w)), height: Math.max(64, Math.min(MOTE_MAX_H, h)) };
+      },
+      renderBloodtide(bf) {
+        if (!btGlReady || !bf) return null;
+        const uU32 = new Uint32Array(bf.uniforms.buffer, bf.uniforms.byteOffset, 16);
+        const uF32 = new Float32Array(bf.uniforms.buffer, bf.uniforms.byteOffset, 16);
+        if (bf.sceneVersion !== btGlSceneVer) {
+          btGlSceneVer = bf.sceneVersion;
+          btGlParity = 0;
+          const init = buildBloodtideBedTexture(bf.sceneKind);
+          gl.bindTexture(gl.TEXTURE_2D, btTexBed);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, BT_GRID_W, BT_GRID_H, gl.RED, gl.FLOAT, init.bed);
+          gl.bindTexture(gl.TEXTURE_2D, btTexStateA);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, BT_GRID_W, BT_GRID_H, gl.RGBA, gl.FLOAT, init.state);
+          gl.bindTexture(gl.TEXTURE_2D, btTexStateB);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, BT_GRID_W, BT_GRID_H, gl.RGBA, gl.FLOAT, init.state);
+          const zeros = new Float32Array(BT_CELLS * 4);
+          gl.bindTexture(gl.TEXTURE_2D, btTexFluxA);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, BT_GRID_W, BT_GRID_H, gl.RGBA, gl.FLOAT, zeros);
+          gl.bindTexture(gl.TEXTURE_2D, btTexFluxB);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, BT_GRID_W, BT_GRID_H, gl.RGBA, gl.FLOAT, zeros);
+        }
+        gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
+        gl.bindVertexArray(vaoEmpty);
+        const paused = (bf.flags & 1) !== 0;
+        const substeps = paused ? 0 : Math.max(1, Math.min(4, bf.substeps || 3));
+        const time = bf.camera[15];
+        if (substeps > 0) {
+          gl.viewport(0, 0, BT_GRID_W, BT_GRID_H);
+          for (let s = 0; s < substeps; s++) {
+            const stIn = btGlParity === 0 ? btTexStateA : btTexStateB;
+            const stOutFbo = btGlParity === 0 ? btFboStateB : btFboStateA;
+            const flIn = btGlParity === 0 ? btTexFluxA : btTexFluxB;
+            const flOutTex = btGlParity === 0 ? btTexFluxB : btTexFluxA;
+            const flOutFbo = btGlParity === 0 ? btFboFluxB : btFboFluxA;
+
+            // Pass 1: Flux update
+            gl.bindFramebuffer(gl.FRAMEBUFFER, flOutFbo);
+            gl.useProgram(progBtFlux);
+            gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, btTexBed); gl.uniform1i(locBtF.bed, 0);
+            gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, stIn); gl.uniform1i(locBtF.state, 1);
+            gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, flIn); gl.uniform1i(locBtF.flux, 2);
+            gl.uniform4f(locBtF.simA, uF32[4], uF32[5], uF32[6], uF32[7]);
+            gl.uniform4f(locBtF.simB, uF32[8], uU32[2] !== 0 ? 1.0 : 0.0, 0.0, 0.0);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+            // Pass 2: Depth, velocity & foam update
+            gl.bindFramebuffer(gl.FRAMEBUFFER, stOutFbo);
+            gl.useProgram(progBtDepth);
+            gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, btTexBed); gl.uniform1i(locBtD.bed, 0);
+            gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, stIn); gl.uniform1i(locBtD.state, 1);
+            gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, flOutTex); gl.uniform1i(locBtD.flux, 2);
+            gl.uniform4f(locBtD.simA, uF32[4], uF32[5], uF32[10], uF32[11]);
+            gl.uniform4f(locBtD.simB, uF32[9], time, bf.sceneKind, bf.flags);
+            gl.uniform4f(locBtD.brush, uF32[12], uF32[13], uF32[14], uF32[15]);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            btGlParity ^= 1;
+          }
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        gl.useProgram(progBtRender);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, btTexBed); gl.uniform1i(locBtR.bed, 0);
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, btGlParity === 0 ? btTexStateA : btTexStateB); gl.uniform1i(locBtR.state, 1);
+        const cam = bf.camera;
+        gl.uniform4f(locBtR.eyeFocal, cam[0], cam[1], cam[2], cam[3]);
+        gl.uniform4f(locBtR.rightW, cam[4], cam[5], cam[6], cam[7]);
+        gl.uniform4f(locBtR.upH, cam[8], cam[9], cam[10], cam[11]);
+        gl.uniform4f(locBtR.aheadTime, cam[12], cam[13], cam[14], cam[15]);
+        gl.uniform4f(locBtR.meta, bf.sceneKind, bf.buoyCount, bf.flags, 0.0);
+        gl.uniform4fv(locBtR.buoys, bf.buoys);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.bindVertexArray(null);
+        return { draws: 1 + substeps * 2, tris: BT_CELLS };
       },
       renderMote(mf) {
         if (!mf || !mf.uniforms) return { draws: 0, tris: 0 };
@@ -4984,6 +6432,9 @@ void main() {
         [vaoEmpty, vao3d, vao2d, instObj.vao, terrainObj.vao, vaoFont, vaoMoteSplat].forEach((v) => gl.deleteVertexArray(v));
         [cubeVbo, cubeIbo, instObj.vbo, terrainObj.vbo, fontVbo, fontIbo, vbo3d, ibo3d, iboWire, vbo2d, ibo2d, vboMoteSplat].forEach((b) => gl.deleteBuffer(b));
         [progShadow, prog3d, progInst, progSsao, progExtract, progBlur, progComp, progUiRich, progFont, prog2d, progMoteBg, progMoteSplat].forEach((p) => gl.deleteProgram(p));
+        [progBtFlux, progBtDepth, progBtRender].forEach((p) => p && gl.deleteProgram(p));
+        [btTexBed, btTexStateA, btTexStateB, btTexFluxA, btTexFluxB].forEach((t) => t && gl.deleteTexture(t));
+        [btFboStateA, btFboStateB, btFboFluxA, btFboFluxB].forEach((f) => f && gl.deleteFramebuffer(f));
       },
     };
   }

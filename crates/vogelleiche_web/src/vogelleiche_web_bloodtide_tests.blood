@@ -1,0 +1,106 @@
+namespace vogelleiche_web
+
+test "bloodtide uniforms exact 64B and buoy 32B ABI layout" {
+    assert(std.mem.size_of<BloodtideUniforms>() == 64)
+    assert(std.mem.size_of<BloodtideCamera>() == 64)
+    assert(std.mem.size_of<BloodtideBuoy>() == 32)
+}
+
+test "bloodtide closed basin SWE strictly conserves water mass" {
+    let sc = GpuBloodtideCpuScratch {
+        terrain: [0.0; 1600],
+        h: [0.0; 1600],
+        vx: [0.0; 1600],
+        vz: [0.0; 1600],
+        foam: [0.0; 1600],
+        fl: [0.0; 1600],
+        fr: [0.0; 1600],
+        ft: [0.0; 1600],
+        fb: [0.0; 1600],
+        initialized_ver: 1,
+    }
+    // Create a tall central dam column inside a flat closed basin.
+    for iy in 0..BT_CPU_GRID_H {
+        for ix in 0..BT_CPU_GRID_W {
+            let idx = iy * BT_CPU_GRID_W + ix
+            let dx = ix.to_f32() - 19.5
+            let dy = iy.to_f32() - 19.5
+            sc.h[idx] = if dx * dx + dy * dy < 36.0 { 3.2 } else { 0.8 }
+        }
+    }
+    let v0 = bloodtide_cpu_volume(sc)
+    assert(v0 > 100.0)
+    for _step in 0..60 {
+        bloodtide_cpu_step(mut sc, 0.015, false, 0.0, BT_SCENE_DAM_BREAK, 0.5, 0.5, 0.0)
+    }
+    let v1 = bloodtide_cpu_volume(sc)
+    let rel_err = abs_f32(v1 - v0) / v0
+    assert(rel_err < 0.0005)
+    // Confirm zero negative depths and non-zero wave velocity spread.
+    let min_h: f32 = 999.0
+    let max_spd: f32 = 0.0
+    for i in 0..BT_CPU_CELLS {
+        if sc.h[i] < min_h { min_h = sc.h[i] }
+        let s = sqrt_f32(sc.vx[i] * sc.vx[i] + sc.vz[i] * sc.vz[i])
+        if s > max_spd { max_spd = s }
+    }
+    assert(min_h >= 0.0)
+    assert(max_spd > 0.05)
+}
+
+test "bloodtide init, brush wake, pulse, buoyancy, and CPU fallback render" {
+    let st = GpuBloodtideState {
+        uniforms: BloodtideUniforms {
+            width: 0, height: 0, boundary_mode: 0, flags: 0,
+            dt: 0.0, dx: 0.0, gravity: 0.0, damping: 0.0,
+            pipe_area: 0.0, foam_decay: 0.0, max_speed: 0.0, evap_rate: 0.0,
+            brush_x: 0.0, brush_y: 0.0, brush_radius: 0.0, brush_strength: 0.0,
+        },
+        camera: BloodtideCamera {
+            eye_x: 0.0, eye_y: 0.0, eye_z: 0.0, focal: 0.0,
+            right_x: 0.0, right_y: 0.0, right_z: 0.0, width: 0.0,
+            up_x: 0.0, up_y: 0.0, up_z: 0.0, height: 0.0,
+            ahead_x: 0.0, ahead_y: 0.0, ahead_z: 0.0, time: 0.0,
+        },
+        buoys: [BloodtideBuoy { x: 0.0, y: 0.0, z: 0.0, radius: 0.5, vx: 0.0, vy: 0.0, vz: 0.0, yaw: 0.0 }; 6],
+        scene_kind: 0, scene_version: 0, frame_index: 0, buoy_count: 0, flags: 0,
+        orbit_yaw: 0.0, orbit_pitch: 0.0, orbit_dist: 0.0, time: 0.0, sun_angle: 0.0,
+        pulse_timer: 0.0, brush_uv_x: 0.0, brush_uv_z: 0.0, brush_active: 0,
+        brush_strength_in: 0.0, substeps: 0,
+    }
+    let sc = GpuBloodtideCpuScratch {
+        terrain: [0.0; 1600], h: [0.0; 1600], vx: [0.0; 1600], vz: [0.0; 1600],
+        foam: [0.0; 1600], fl: [0.0; 1600], fr: [0.0; 1600], ft: [0.0; 1600], fb: [0.0; 1600],
+        initialized_ver: 0,
+    }
+    bloodtide_init(mut st, BT_SCENE_WATERFALL)
+    assert(st.uniforms.width == 256)
+    assert(st.uniforms.height == 256)
+    assert(st.buoy_count == 6)
+
+    bloodtide_set_brush(mut st, 0.5, 0.5, 6.0, 1)
+    bloodtide_step(mut st, mut sc, 0.016, 0.0, 0.0, 0.0, 0.0, 0, 640, 360)
+    assert(st.frame_index == 1)
+    assert(st.uniforms.brush_strength > 5.0)
+    assert(sc.initialized_ver == st.scene_version)
+
+    bloodtide_trigger_pulse(mut st)
+    assert(st.pulse_timer > 0.1)
+    let _f = bloodtide_toggle_flag(mut st, BT_FLAG_PAUSED)
+    assert((st.flags & BT_FLAG_PAUSED) != 0)
+    let _f2 = bloodtide_toggle_flag(mut st, BT_FLAG_PAUSED)
+    assert((st.flags & BT_FLAG_PAUSED) == 0)
+
+    for _i in 0..8 {
+        bloodtide_step(mut st, mut sc, 0.016, 0.0, 0.0, 0.0, 0.0, 0, 640, 360)
+    }
+    // Render software fallback frame into a compact 320x180 test buffer.
+    let fb: Vec<u32> = Vec.filled(320 * 180, 0)
+    let _out = bloodtide_render_cpu(st, sc, mut fb.items.slice_mut(0, 320 * 180), 320, 180)
+    let non_bg: u64 = 0
+    let bg = pack_rgba(14, 18, 30)
+    for i in 0..fb.len() {
+        if fb[i] != bg { non_bg += 1 }
+    }
+    assert(non_bg > 5000)
+}

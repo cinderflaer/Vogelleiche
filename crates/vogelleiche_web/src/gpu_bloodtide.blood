@@ -1,0 +1,691 @@
+namespace vogelleiche_web
+
+/// Exact byte sizes matching `[Contract-Bloodtide]`.
+pub const GPU_BT_UNIFORMS_SIZE: u32 = 64
+pub const GPU_BT_CAMERA_SIZE: u32 = 64
+pub const GPU_BT_BUOY_SIZE: u32 = 32
+
+/// Exact byte offsets inside `GpuBloodtideState` for zero-copy JS/GPU reads.
+pub const BT_OFF_UNIFORMS: u32 = 0
+pub const BT_OFF_CAMERA: u32 = 64
+pub const BT_OFF_BUOYS: u32 = 128
+
+/// Scene presets for Bloodtide Fluid Flux demo.
+pub const BT_SCENE_WATERFALL: u32 = 0
+pub const BT_SCENE_COASTAL: u32 = 1
+pub const BT_SCENE_DAM_BREAK: u32 = 2
+pub const BT_SCENE_COUNT: u32 = 3
+
+/// GPU simulation grid dimensions and lightweight CPU fallback grid dimensions.
+pub const BT_GPU_GRID_W: u32 = 256
+pub const BT_GPU_GRID_H: u32 = 256
+pub const BT_CPU_GRID_W: u64 = 40
+pub const BT_CPU_GRID_H: u64 = 40
+pub const BT_CPU_CELLS: u64 = 1600
+pub const BT_WORLD_HALF: f32 = 16.0
+pub const BT_WORLD_SPAN: f32 = 32.0
+pub const BT_MAX_BUOYS: u64 = 6
+
+/// Feature & interaction flags packed into `BloodtideUniforms.flags`.
+pub const BT_FLAG_PAUSED: u32 = 1
+pub const BT_FLAG_CAUSTICS: u32 = 2
+pub const BT_FLAG_FOAM: u32 = 4
+pub const BT_FLAG_BUOYS: u32 = 8
+pub const BT_FLAG_WATERFALL_ON: u32 = 16
+pub const BT_FLAG_AUTO_ORBIT: u32 = 32
+
+/// Exact 64-byte std140/WGSL uniform block matching `[Contract-Bloodtide]`.
+@repr(C) @derive(Copy)
+pub struct BloodtideUniforms {
+    pub width: u32
+    pub height: u32
+    pub boundary_mode: u32
+    pub flags: u32
+    pub dt: f32
+    pub dx: f32
+    pub gravity: f32
+    pub damping: f32
+    pub pipe_area: f32
+    pub foam_decay: f32
+    pub max_speed: f32
+    pub evap_rate: f32
+    pub brush_x: f32
+    pub brush_y: f32
+    pub brush_radius: f32
+    pub brush_strength: f32
+}
+
+/// 64-byte camera basis block matching GPU renderer.
+@repr(C) @derive(Copy)
+pub struct BloodtideCamera {
+    pub eye_x: f32
+    pub eye_y: f32
+    pub eye_z: f32
+    pub focal: f32
+    pub right_x: f32
+    pub right_y: f32
+    pub right_z: f32
+    pub width: f32
+    pub up_x: f32
+    pub up_y: f32
+    pub up_z: f32
+    pub height: f32
+    pub ahead_x: f32
+    pub ahead_y: f32
+    pub ahead_z: f32
+    pub time: f32
+}
+
+/// 32-byte floating crate / buoy state shared between Pure-Blood physics and GPU renderer.
+@repr(C) @derive(Copy)
+pub struct BloodtideBuoy {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub radius: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub yaw: f32
+}
+
+/// Heap-allocated WASM32 controller state for the live Bloodtide browser tab.
+@repr(C)
+pub struct GpuBloodtideState {
+    pub uniforms: BloodtideUniforms
+    pub camera: BloodtideCamera
+    pub buoys: [BloodtideBuoy; 6]
+    pub scene_kind: u32
+    pub scene_version: u32
+    pub frame_index: u32
+    pub buoy_count: u32
+    pub flags: u32
+    pub orbit_yaw: f32
+    pub orbit_pitch: f32
+    pub orbit_dist: f32
+    pub time: f32
+    pub sun_angle: f32
+    pub pulse_timer: f32
+    pub brush_uv_x: f32
+    pub brush_uv_z: f32
+    pub brush_active: u32
+    pub brush_strength_in: f32
+    pub substeps: u32
+}
+
+/// Heap-allocated 40x40 CPU Virtual Pipe-Model SWE grid for software fallback & Archimedes buoyancy.
+@repr(C)
+pub struct GpuBloodtideCpuScratch {
+    pub terrain: [f32; 1600]
+    pub h: [f32; 1600]
+    pub vx: [f32; 1600]
+    pub vz: [f32; 1600]
+    pub foam: [f32; 1600]
+    pub fl: [f32; 1600]
+    pub fr: [f32; 1600]
+    pub ft: [f32; 1600]
+    pub fb: [f32; 1600]
+    pub initialized_ver: u32
+}
+
+priv fn smoothstep_bt(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = clamp_f32((x - e0) / max_f32(e1 - e0, 0.0001), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Shared procedural terrain bed height (meters) for all 3 Bloodtide presets (`wx, wz in [-16, 16]`).
+pub fn bloodtide_bed_height(scene: u32, wx: f32, wz: f32) -> f32 {
+    if scene == BT_SCENE_COASTAL {
+        // Crescent volcanic cove sloping into deep bay with twin sea stacks.
+        let bay_t = (wz + 16.0) / 32.0
+        let cove = 1.0 - smoothstep_bt(-12.0, 13.0, wz + 0.045 * wx * wx - 3.0)
+        let shelf = -0.3 + cove * 4.4 - (1.0 - bay_t) * 0.4
+        let bank_l = smoothstep_bt(8.5, 15.5, abs_f32(wx) + max_f32(0.0, wz * 0.12)) * 3.8
+        let st0_d = sqrt_f32((wx + 5.2) * (wx + 5.2) + (wz + 3.4) * (wz + 3.4))
+        let st1_d = sqrt_f32((wx - 6.0) * (wx - 6.0) + (wz + 5.8) * (wz + 5.8))
+        let stack0 = max_f32(0.0, 1.0 - st0_d / 2.9) * 3.6
+        let stack1 = max_f32(0.0, 1.0 - st1_d / 2.5) * 3.1
+        let dune = sin_f32(wx * 0.42 + wz * 0.25) * 0.18 + cos_f32(wx * 0.23 - wz * 0.48) * 0.14
+        return max_f32(0.0, shelf + bank_l + stack0 + stack1 + dune)
+    }
+    if scene == BT_SCENE_DAM_BREAK {
+        // High-walled gorge reservoir with central breach sill & boulder pillars downstream.
+        let canyon_w = abs_f32(wx - sin_f32(wz * 0.14) * 1.4)
+        let walls = smoothstep_bt(8.0, 14.5, canyon_w) * 6.8
+        let dam_z = abs_f32(wz - 3.2)
+        let breach = smoothstep_bt(1.8, 3.6, abs_f32(wx))
+        let dam_wall = max_f32(0.0, 1.0 - dam_z / 1.35) * 4.6 * breach
+        let slope = smoothstep_bt(-14.0, 14.0, wz) * 1.2
+        let p0 = max_f32(0.0, 1.0 - sqrt_f32((wx + 3.4) * (wx + 3.4) + (wz + 4.2) * (wz + 4.2)) / 2.2) * 3.5
+        let p1 = max_f32(0.0, 1.0 - sqrt_f32((wx - 3.8) * (wx - 3.8) + (wz + 6.4) * (wz + 6.4)) / 2.4) * 3.9
+        let p2 = max_f32(0.0, 1.0 - sqrt_f32(wx * wx + (wz + 10.5) * (wz + 10.5)) / 2.0) * 3.2
+        return max_f32(0.0, 0.25 + slope + walls + dam_wall + p0 + p1 + p2)
+    }
+    // Default Scene 0: Canyon Waterfall (upper basalt mesa -> plunge pool -> split-boulder gorge).
+    let channel = abs_f32(wx - sin_f32(wz * 0.18) * 1.5)
+    let cliff = smoothstep_bt(4.2, 6.2, wz) * 4.2
+    let upper_rim = smoothstep_bt(4.8, 12.2, channel) * 2.8
+    let walls = smoothstep_bt(7.8, 15.0, channel) * 4.8
+    let plunge_d = sqrt_f32(wx * wx + (wz - 1.2) * (wz - 1.2))
+    let plunge_bowl = -smoothstep_bt(7.5, 1.0, plunge_d) * 0.55
+    let b0 = max_f32(0.0, 1.0 - sqrt_f32((wx + 2.8) * (wx + 2.8) + (wz + 3.8) * (wz + 3.8)) / 2.0) * 2.4
+    let b1 = max_f32(0.0, 1.0 - sqrt_f32((wx - 3.1) * (wx - 3.1) + (wz + 5.6) * (wz + 5.6)) / 2.2) * 2.7
+    let rock_n = sin_f32(wx * 0.55 + wz * 0.35) * 0.16 + cos_f32(wx * 0.31 - wz * 0.62) * 0.12
+    return max_f32(0.0, 0.55 + cliff + upper_rim * smoothstep_bt(3.0, 7.0, wz) + walls + plunge_bowl + b0 + b1 + rock_n)
+}
+
+priv fn init_buoys_for_scene(mut st: GpuBloodtideState, scene: u32) {
+    let n: u64 = BT_MAX_BUOYS
+    st.buoy_count = n.to_u32()
+    for i in 0..n {
+        let fi = i.to_f32()
+        let bx: f32 = if scene == BT_SCENE_COASTAL {
+            -6.5 + fi * 2.6
+        } else if scene == BT_SCENE_DAM_BREAK {
+            -4.5 + (i % 3).to_f32() * 4.5
+        } else {
+            -3.2 + (i % 3).to_f32() * 3.1
+        }
+        let bz: f32 = if scene == BT_SCENE_COASTAL {
+            -6.5 + (i % 2).to_f32() * 2.8
+        } else if scene == BT_SCENE_DAM_BREAK {
+            -2.0 - (i / 3).to_f32() * 5.2
+        } else {
+            -1.0 - (i / 3).to_f32() * 6.0
+        }
+        let bed = bloodtide_bed_height(scene, bx, bz)
+        st.buoys[i].x = bx
+        st.buoys[i].y = bed + 1.8
+        st.buoys[i].z = bz
+        st.buoys[i].radius = if i % 2 == 0 { 0.72 } else { 0.58 }
+        st.buoys[i].vx = 0.0
+        st.buoys[i].vy = 0.0
+        st.buoys[i].vz = 0.0
+        st.buoys[i].yaw = fi * 0.65
+    }
+}
+
+priv fn update_camera_basis(mut st: GpuBloodtideState, vp_w: u32, vp_h: u32) {
+    let wf = if vp_w == 0 { 640.0 } else { vp_w.to_f32() }
+    let hf = if vp_h == 0 { 360.0 } else { vp_h.to_f32() }
+    let cp = cos_f32(st.orbit_pitch)
+    let sp = sin_f32(st.orbit_pitch)
+    let cy = cos_f32(st.orbit_yaw)
+    let sy = sin_f32(st.orbit_yaw)
+    let tgt_y: f32 = 1.6
+    let eye_x = sy * cp * st.orbit_dist
+    let eye_y = tgt_y + sp * st.orbit_dist
+    let eye_z = cy * cp * st.orbit_dist
+    // Look direction from eye to target (0, tgt_y, 0).
+    let lx = -eye_x
+    let ly = tgt_y - eye_y
+    let lz = -eye_z
+    let l_len = max_f32(sqrt_f32(lx * lx + ly * ly + lz * lz), 0.0001)
+    let ax = lx / l_len
+    let ay = ly / l_len
+    let az = lz / l_len
+    // right = normalize(cross(ahead, world_up=(0,1,0))) = normalize((-az, 0, ax))
+    let rx0 = -az
+    let rz0 = ax
+    let r_len = max_f32(sqrt_f32(rx0 * rx0 + rz0 * rz0), 0.0001)
+    let rx = rx0 / r_len
+    let rz = rz0 / r_len
+    // up = cross(right, ahead)
+    let ux = -rz * ay
+    let uy = rz * ax - rx * az
+    let uz = rx * ay
+    st.camera.eye_x = eye_x
+    st.camera.eye_y = eye_y
+    st.camera.eye_z = eye_z
+    st.camera.focal = hf * 1.05
+    st.camera.right_x = rx
+    st.camera.right_y = 0.0
+    st.camera.right_z = rz
+    st.camera.width = wf
+    st.camera.up_x = ux
+    st.camera.up_y = uy
+    st.camera.up_z = uz
+    st.camera.height = hf
+    st.camera.ahead_x = ax
+    st.camera.ahead_y = ay
+    st.camera.ahead_z = az
+    st.camera.time = st.time
+}
+
+/// Initialize the Bloodtide controller state for `scene_kind` (`0=Waterfall, 1=Coastal, 2=Dam Break`).
+pub fn bloodtide_init(mut st: GpuBloodtideState, scene_kind: u32) {
+    let sc = if scene_kind >= BT_SCENE_COUNT { BT_SCENE_WATERFALL } else { scene_kind }
+    st.scene_kind = sc
+    st.scene_version += 1
+    st.frame_index = 0
+    st.flags = BT_FLAG_CAUSTICS | BT_FLAG_FOAM | BT_FLAG_BUOYS | BT_FLAG_WATERFALL_ON
+    st.orbit_yaw = if sc == BT_SCENE_COASTAL { 0.42 } else { 0.56 }
+    st.orbit_pitch = 0.54
+    st.orbit_dist = 24.5
+    st.time = 0.0
+    st.sun_angle = 0.52
+    st.pulse_timer = 0.0
+    st.brush_uv_x = 0.5
+    st.brush_uv_z = 0.5
+    st.brush_active = 0
+    st.brush_strength_in = 0.0
+    st.substeps = 3
+
+    st.uniforms.width = BT_GPU_GRID_W
+    st.uniforms.height = BT_GPU_GRID_H
+    st.uniforms.boundary_mode = if sc == BT_SCENE_COASTAL { 1 } else { 0 }
+    st.uniforms.flags = st.flags
+    st.uniforms.dt = 0.016
+    st.uniforms.dx = BT_WORLD_SPAN / BT_GPU_GRID_W.to_f32()
+    st.uniforms.gravity = 9.81
+    st.uniforms.damping = 0.992
+    st.uniforms.pipe_area = 0.068
+    st.uniforms.foam_decay = 0.58
+    st.uniforms.max_speed = 9.5
+    st.uniforms.evap_rate = 0.002
+    st.uniforms.brush_x = 0.5
+    st.uniforms.brush_y = 0.5
+    st.uniforms.brush_radius = 0.045
+    st.uniforms.brush_strength = 0.0
+
+    init_buoys_for_scene(mut st, sc)
+    update_camera_basis(mut st, 640, 360)
+}
+
+/// Set interactive mouse-drag water wake/splash brush in normalized `[0, 1]` UV grid coords.
+pub fn bloodtide_set_brush(mut st: GpuBloodtideState, uv_x: f32, uv_z: f32, strength: f32, active: u32) {
+    st.brush_uv_x = clamp_f32(uv_x, 0.02, 0.98)
+    st.brush_uv_z = clamp_f32(uv_z, 0.02, 0.98)
+    st.brush_strength_in = clamp_f32(strength, -12.0, 12.0)
+    st.brush_active = active
+}
+
+/// Trigger a radial splash pulse right in the center of the active basin.
+pub fn bloodtide_trigger_pulse(mut st: GpuBloodtideState) {
+    st.pulse_timer = 0.24
+    st.brush_uv_x = 0.5
+    st.brush_uv_z = 0.42
+}
+
+/// Toggle a `BT_FLAG_*` bit and return the new flags mask.
+pub fn bloodtide_toggle_flag(mut st: GpuBloodtideState, bit: u32) -> u32 {
+    st.flags = st.flags ^ bit
+    st.uniforms.flags = st.flags
+    st.flags
+}
+
+/// Initialize the 40x40 CPU Virtual Pipe-Model SWE grid for fallback rendering & buoy coupling.
+pub fn bloodtide_cpu_init(mut sc: GpuBloodtideCpuScratch, scene: u32, scene_ver: u32) {
+    let gw = BT_CPU_GRID_W.to_f32()
+    let gh = BT_CPU_GRID_H.to_f32()
+    for iy in 0..BT_CPU_GRID_H {
+        let wz = ((iy.to_f32() + 0.5) / gh - 0.5) * BT_WORLD_SPAN
+        for ix in 0..BT_CPU_GRID_W {
+            let wx = ((ix.to_f32() + 0.5) / gw - 0.5) * BT_WORLD_SPAN
+            let idx = iy * BT_CPU_GRID_W + ix
+            let bed = bloodtide_bed_height(scene, wx, wz)
+            sc.terrain[idx] = bed
+            let water_lvl: f32 = if scene == BT_SCENE_COASTAL {
+                2.05
+            } else if scene == BT_SCENE_DAM_BREAK {
+                if wz > 3.2 { 5.4 } else { 1.15 }
+            } else {
+                if wz > 5.0 { 6.2 } else { 2.25 }
+            }
+            sc.h[idx] = max_f32(0.0, water_lvl - bed)
+            sc.vx[idx] = 0.0
+            sc.vz[idx] = 0.0
+            sc.foam[idx] = 0.0
+            sc.fl[idx] = 0.0
+            sc.fr[idx] = 0.0
+            sc.ft[idx] = 0.0
+            sc.fb[idx] = 0.0
+        }
+    }
+    sc.initialized_ver = scene_ver
+}
+
+/// Total water volume (m^3) currently stored in the CPU SWE grid (for mass-conservation checks).
+pub fn bloodtide_cpu_volume(sc: GpuBloodtideCpuScratch) -> f32 {
+    let dx = BT_WORLD_SPAN / BT_CPU_GRID_W.to_f32()
+    let area = dx * dx
+    let sum: f32 = 0.0
+    for i in 0..BT_CPU_CELLS {
+        sum += sc.h[i]
+    }
+    sum * area
+}
+
+/// Execute one exact 2-pass mass-conserving Virtual Pipe-Model SWE step on the 40x40 CPU grid.
+pub fn bloodtide_cpu_step(
+    mut sc: GpuBloodtideCpuScratch,
+    dt_in: f32,
+    apply_sources: bool,
+    time: f32,
+    scene: u32,
+    brush_x: f32,
+    brush_z: f32,
+    brush_strength: f32,
+) {
+    let dt = clamp_f32(dt_in, 0.002, 0.025)
+    let dx = BT_WORLD_SPAN / BT_CPU_GRID_W.to_f32()
+    let area = dx * dx
+    let pipe_k = dt * 0.42 * (9.81 / dx)
+    let damping: f32 = 0.992
+    let max_v: f32 = 9.0
+
+    // Pass 1: Outflow pipe flux update with exact mass-conservation scaling factor K.
+    for iy in 0..BT_CPU_GRID_H {
+        for ix in 0..BT_CPU_GRID_W {
+            let idx = iy * BT_CPU_GRID_W + ix
+            let h_c = sc.h[idx]
+            let H_c = sc.terrain[idx] + h_c
+            let f_l: f32 = if ix > 0 {
+                max_f32(0.0, sc.fl[idx] * damping + pipe_k * (H_c - (sc.terrain[idx - 1] + sc.h[idx - 1])))
+            } else { 0.0 }
+            let f_r: f32 = if ix + 1 < BT_CPU_GRID_W {
+                max_f32(0.0, sc.fr[idx] * damping + pipe_k * (H_c - (sc.terrain[idx + 1] + sc.h[idx + 1])))
+            } else { 0.0 }
+            let f_t: f32 = if iy > 0 {
+                let nb = idx - BT_CPU_GRID_W
+                max_f32(0.0, sc.ft[idx] * damping + pipe_k * (H_c - (sc.terrain[nb] + sc.h[nb])))
+            } else { 0.0 }
+            let f_b: f32 = if iy + 1 < BT_CPU_GRID_H {
+                let nb = idx + BT_CPU_GRID_W
+                max_f32(0.0, sc.fb[idx] * damping + pipe_k * (H_c - (sc.terrain[nb] + sc.h[nb])))
+            } else { 0.0 }
+            let out_sum = (f_l + f_r + f_t + f_b) * dt
+            let k_scale = if out_sum > 0.000001 {
+                min_f32(1.0, (h_c * area) / out_sum)
+            } else { 1.0 }
+            sc.fl[idx] = f_l * k_scale
+            sc.fr[idx] = f_r * k_scale
+            sc.ft[idx] = f_t * k_scale
+            sc.fb[idx] = f_b * k_scale
+        }
+    }
+
+    // Pass 2: Depth integration, velocity field, foam generation/decay, sources & brush.
+    let inv_area = 1.0 / area
+    let gw_f = BT_CPU_GRID_W.to_f32()
+    let gh_f = BT_CPU_GRID_H.to_f32()
+    let decay = clamp_f32(1.0 - 0.58 * dt, 0.0, 1.0)
+    for iy in 0..BT_CPU_GRID_H {
+        let uv_z = (iy.to_f32() + 0.5) / gh_f
+        for ix in 0..BT_CPU_GRID_W {
+            let uv_x = (ix.to_f32() + 0.5) / gw_f
+            let idx = iy * BT_CPU_GRID_W + ix
+            let inflow_l = if ix > 0 { sc.fr[idx - 1] } else { 0.0 }
+            let inflow_r = if ix + 1 < BT_CPU_GRID_W { sc.fl[idx + 1] } else { 0.0 }
+            let inflow_t = if iy > 0 { sc.fb[idx - BT_CPU_GRID_W] } else { 0.0 }
+            let inflow_b = if iy + 1 < BT_CPU_GRID_H { sc.ft[idx + BT_CPU_GRID_W] } else { 0.0 }
+            let inflow = inflow_l + inflow_r + inflow_t + inflow_b
+            let outflow = sc.fl[idx] + sc.fr[idx] + sc.ft[idx] + sc.fb[idx]
+            let h_old = sc.h[idx]
+            let h_new = max_f32(0.0, h_old + dt * (inflow - outflow) * inv_area)
+
+            if apply_sources {
+                if scene == BT_SCENE_WATERFALL {
+                    let dx_w = uv_x - 0.5
+                    let dz_w = uv_z - 0.80
+                    if dx_w * dx_w + dz_w * dz_w < 0.0085 {
+                        h_new += 1.65 * dt
+                    }
+                    // Gentle outflow drain at far downstream lip so pool stays balanced.
+                    if uv_z < 0.06 {
+                        h_new = max_f32(0.0, h_new - 1.45 * dt)
+                    }
+                } else if scene == BT_SCENE_COASTAL && uv_z < 0.09 {
+                    let wave = 2.05 + sin_f32(time * 2.2) * 0.55 + sin_f32(uv_x * 9.0 + time * 1.4) * 0.16
+                    h_new = max_f32(0.0, lerp_f32(h_new, max_f32(0.0, wave - sc.terrain[idx]), clamp_f32(dt * 4.5, 0.0, 1.0)))
+                }
+            }
+            if abs_f32(brush_strength) > 0.01 {
+                let dxb = uv_x - brush_x
+                let dzb = uv_z - brush_z
+                let d2 = dxb * dxb + dzb * dzb
+                if d2 < 0.0064 {
+                    let w = 1.0 - sqrt_f32(d2) / 0.08
+                    h_new = max_f32(0.0, h_new + brush_strength * w * dt * 1.5)
+                }
+            }
+
+            sc.h[idx] = h_new
+            let qx = 0.5 * (inflow_l - sc.fl[idx] + sc.fr[idx] - inflow_r)
+            let qz = 0.5 * (inflow_t - sc.ft[idx] + sc.fb[idx] - inflow_b)
+            let h_avg = max_f32(0.5 * (h_old + h_new), 0.04)
+            let vx = clamp_f32(qx / (dx * h_avg), -max_v, max_v)
+            let vz = clamp_f32(qz / (dx * h_avg), -max_v, max_v)
+            sc.vx[idx] = vx
+            sc.vz[idx] = vz
+            let spd = sqrt_f32(vx * vx + vz * vz)
+            let spawn: f32 = if h_new > 0.04 && spd > 1.35 {
+                clamp_f32((spd - 1.35) * 0.45 * dt, 0.0, 0.45)
+            } else { 0.0 }
+            sc.foam[idx] = clamp_f32(sc.foam[idx] * decay + spawn, 0.0, 1.0)
+        }
+    }
+}
+
+priv fn step_buoys_from_cpu_grid(mut st: GpuBloodtideState, mut sc: GpuBloodtideCpuScratch, dt: f32) {
+    if (st.flags & BT_FLAG_BUOYS) == 0 {
+        return
+    }
+    let gw_f = BT_CPU_GRID_W.to_f32()
+    let gh_f = BT_CPU_GRID_H.to_f32()
+    let n = st.buoy_count.to_u64()
+    let count = if n > BT_MAX_BUOYS { BT_MAX_BUOYS } else { n }
+    for i in 0..count {
+        let bx = st.buoys[i].x
+        let bz = st.buoys[i].z
+        let uv_x = clamp_f32((bx + BT_WORLD_HALF) / BT_WORLD_SPAN, 0.04, 0.96)
+        let uv_z = clamp_f32((bz + BT_WORLD_HALF) / BT_WORLD_SPAN, 0.04, 0.96)
+        let ix = clamp_f32(uv_x * (gw_f - 1.0), 0.0, gw_f - 1.0).to_u64()
+        let iz = clamp_f32(uv_z * (gh_f - 1.0), 0.0, gh_f - 1.0).to_u64()
+        let idx = iz * BT_CPU_GRID_W + ix
+        let bed = sc.terrain[idx]
+        let wd = sc.h[idx]
+        let surf_y = bed + wd
+        let r = st.buoys[i].radius
+
+        // Archimedes buoyancy + vertical damping + gravity.
+        let sub = clamp_f32((surf_y - (st.buoys[i].y - r * 0.65)) / max_f32(r * 1.3, 0.1), 0.0, 1.0)
+        let fy = sub * 21.5 - 9.81 - st.buoys[i].vy * (2.6 + sub * 2.4)
+        st.buoys[i].vy += fy * dt
+        st.buoys[i].y += st.buoys[i].vy * dt
+        if st.buoys[i].y < bed + r * 0.55 {
+            st.buoys[i].y = bed + r * 0.55
+            if st.buoys[i].vy < 0.0 { st.buoys[i].vy = -st.buoys[i].vy * 0.2 }
+        }
+
+        // Hydrodynamic flow drag coupling + wake foam feedback back into grid.
+        let fvx = sc.vx[idx]
+        let fvz = sc.vz[idx]
+        st.buoys[i].vx += (fvx - st.buoys[i].vx) * clamp_f32(dt * (0.4 + sub * 2.4), 0.0, 1.0)
+        st.buoys[i].vz += (fvz - st.buoys[i].vz) * clamp_f32(dt * (0.4 + sub * 2.4), 0.0, 1.0)
+        st.buoys[i].x += st.buoys[i].vx * dt
+        st.buoys[i].z += st.buoys[i].vz * dt
+        st.buoys[i].yaw += (fvx * 0.16 - fvz * 0.10) * dt
+
+        // Keep buoys inside playable basin bounds.
+        if st.buoys[i].x < -12.0 { st.buoys[i].x = -12.0; st.buoys[i].vx = abs_f32(st.buoys[i].vx) * 0.5 }
+        if st.buoys[i].x > 12.0 { st.buoys[i].x = 12.0; st.buoys[i].vx = -abs_f32(st.buoys[i].vx) * 0.5 }
+        if st.buoys[i].z < -12.5 {
+            if st.scene_kind == BT_SCENE_WATERFALL {
+                // Respawn crate near plunge pool for continuous waterfall rafting.
+                st.buoys[i].z = 1.6
+                st.buoys[i].x = ((i.to_f32() - 2.5) * 1.4)
+                st.buoys[i].y = bloodtide_bed_height(st.scene_kind, st.buoys[i].x, st.buoys[i].z) + 2.5
+                st.buoys[i].vz = 0.0
+            } else {
+                st.buoys[i].z = -12.5
+                st.buoys[i].vz = abs_f32(st.buoys[i].vz) * 0.5
+            }
+        }
+        if st.buoys[i].z > 12.0 { st.buoys[i].z = 12.0; st.buoys[i].vz = -abs_f32(st.buoys[i].vz) * 0.5 }
+
+        let bspd = sqrt_f32(st.buoys[i].vx * st.buoys[i].vx + st.buoys[i].vz * st.buoys[i].vz)
+        if sub > 0.15 && bspd > 0.25 {
+            sc.foam[idx] = min_f32(1.0, sc.foam[idx] + bspd * 0.22 * dt)
+        }
+    }
+}
+
+/// Step Bloodtide camera, uniforms, splash pulse, CPU SWE grid, and floating buoys.
+pub fn bloodtide_step(
+    mut st: GpuBloodtideState,
+    mut sc: GpuBloodtideCpuScratch,
+    dt_in: f32,
+    forward: f32,
+    right: f32,
+    mouse_dx: f32,
+    mouse_dy: f32,
+    buttons: u32,
+    vp_w: u32,
+    vp_h: u32,
+) {
+    let dt = clamp_f32(dt_in, 0.001, 0.05)
+    if sc.initialized_ver != st.scene_version {
+        bloodtide_cpu_init(mut sc, st.scene_kind, st.scene_version)
+    }
+
+    // Orbit camera controls (WASD / Q/E / right-drag).
+    if (buttons & BTN_TURN_L) != 0 { st.orbit_yaw -= 1.3 * dt }
+    if (buttons & BTN_TURN_R) != 0 { st.orbit_yaw += 1.3 * dt }
+    st.orbit_yaw += right * 1.15 * dt + mouse_dx * 0.006
+    st.orbit_pitch = clamp_f32(st.orbit_pitch + mouse_dy * 0.005, 0.22, 1.32)
+    st.orbit_dist = clamp_f32(st.orbit_dist - forward * 12.0 * dt, 10.5, 42.0)
+    if (st.flags & BT_FLAG_AUTO_ORBIT) != 0 {
+        st.orbit_yaw += 0.22 * dt
+    }
+
+    let paused = (st.flags & BT_FLAG_PAUSED) != 0
+    if !paused {
+        st.time += dt
+        st.frame_index += 1
+    }
+
+    // Resolve active brush impulse (mouse drag wake OR Space radial splash pulse).
+    let active_strength: f32 = 0.0
+    if st.pulse_timer > 0.0 {
+        st.pulse_timer = max_f32(0.0, st.pulse_timer - dt)
+        active_strength = 9.5
+    } else if st.brush_active != 0 {
+        active_strength = st.brush_strength_in
+    }
+
+    st.uniforms.dt = clamp_f32(dt * 0.65, 0.004, 0.018)
+    st.uniforms.flags = st.flags
+    st.uniforms.brush_x = st.brush_uv_x
+    st.uniforms.brush_y = st.brush_uv_z
+    st.uniforms.brush_radius = if st.pulse_timer > 0.0 { 0.068 } else { 0.042 }
+    st.uniforms.brush_strength = active_strength
+
+    if !paused {
+        bloodtide_cpu_step(
+            mut sc,
+            min_f32(dt, 0.022),
+            (st.flags & BT_FLAG_WATERFALL_ON) != 0,
+            st.time,
+            st.scene_kind,
+            st.brush_uv_x,
+            st.brush_uv_z,
+            active_strength,
+        )
+        step_buoys_from_cpu_grid(mut st, mut sc, dt)
+    }
+
+    update_camera_basis(mut st, vp_w, vp_h)
+}
+
+/// Pure-Blood software fallback renderer for Bloodtide (perspective/isometric shaded heightfield + caustics + foam + buoys).
+pub fn bloodtide_render_cpu(
+    st: GpuBloodtideState,
+    sc: GpuBloodtideCpuScratch,
+    mut fb: [u32],
+    width: u32,
+    height: u32,
+) -> u32 {
+    let w = if width == 0 { 640 } else { width }
+    let h = if height == 0 { 360 } else { height }
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    // Dark twilight backdrop.
+    clear(mut fb, pack_rgba(14, 18, 30))
+
+    // Render 40x40 heightfield centered in viewport with tilted 2.5D projection.
+    let tile_w: i32 = 12
+    let tile_h: i32 = 6
+    let cx = wi / 2
+    let cy = hi / 2 + 28
+    let gw = BT_CPU_GRID_W
+    let gh = BT_CPU_GRID_H
+    let sun_x: f32 = 0.56
+    let sun_y: f32 = 0.68
+    let sun_z: f32 = 0.47
+    for iy in 0..gh {
+        for ix in 0..gw {
+            let idx = iy * gw + ix
+            let bed = sc.terrain[idx]
+            let wd = sc.h[idx]
+            let surf = bed + wd
+            let foam = sc.foam[idx]
+            let ix_l = if ix > 0 { idx - 1 } else { idx }
+            let ix_r = if ix + 1 < gw { idx + 1 } else { idx }
+            let iy_t = if iy > 0 { idx - gw } else { idx }
+            let iy_b = if iy + 1 < gh { idx + gw } else { idx }
+            let h_l = sc.terrain[ix_l] + sc.h[ix_l]
+            let h_r = sc.terrain[ix_r] + sc.h[ix_r]
+            let h_t = sc.terrain[iy_t] + sc.h[iy_t]
+            let h_b = sc.terrain[iy_b] + sc.h[iy_b]
+            let nx = h_l - h_r
+            let nz = h_t - h_b
+            let ny: f32 = 1.6
+            let nl = max_f32(sqrt_f32(nx * nx + ny * ny + nz * nz), 0.0001)
+            let ndl = clamp_f32((nx * sun_x + ny * sun_y + nz * sun_z) / nl, 0.16, 1.0)
+
+            let r_f: f32 = 0.0
+            let g_f: f32 = 0.0
+            let b_f: f32 = 0.0
+            if wd > 0.04 {
+                let absorb = clamp_f32(wd * 0.24, 0.0, 0.85)
+                let lap = abs_f32((h_l + h_r + h_t + h_b) - 4.0 * surf)
+                let caust = clamp_f32(lap * 1.4, 0.0, 0.35) * (1.0 - absorb * 0.6)
+                r_f = lerp_f32(28.0, 12.0, absorb) * ndl + caust * 110.0 + foam * 220.0
+                g_f = lerp_f32(182.0, 62.0, absorb) * ndl + caust * 155.0 + foam * 230.0
+                b_f = lerp_f32(204.0, 128.0, absorb) * ndl + caust * 170.0 + foam * 240.0
+            } else {
+                let rock = clamp_f32(bed * 0.14, 0.0, 1.0)
+                r_f = lerp_f32(82.0, 138.0, rock) * ndl
+                g_f = lerp_f32(72.0, 108.0, rock) * ndl
+                b_f = lerp_f32(66.0, 96.0, rock) * ndl
+            }
+            let col = pack_rgba(
+                clamp_f32(r_f, 0.0, 255.0).to_u32(),
+                clamp_f32(g_f, 0.0, 255.0).to_u32(),
+                clamp_f32(b_f, 0.0, 255.0).to_u32(),
+            )
+            let fx = ix.to_f32() - 19.5
+            let fz = iy.to_f32() - 19.5
+            let sx = cx + ((fx - fz) * 6.5).to_i32()
+            let sy = cy + ((fx + fz) * 3.1 - surf * 10.5).to_i32()
+            fill_rect(mut fb, wi, hi, sx - tile_w / 2, sy - tile_h / 2, tile_w, tile_h + 2, col)
+        }
+    }
+
+    // Draw floating wooden crates on top of the surface.
+    if (st.flags & BT_FLAG_BUOYS) != 0 {
+        let nb = st.buoy_count.to_u64()
+        let count = if nb > BT_MAX_BUOYS { BT_MAX_BUOYS } else { nb }
+        for i in 0..count {
+            let bx = (st.buoys[i].x / BT_WORLD_SPAN) * 39.0
+            let bz = (st.buoys[i].z / BT_WORLD_SPAN) * 39.0
+            let sx = cx + ((bx - bz) * 6.5).to_i32()
+            let sy = cy + ((bx + bz) * 3.1 - st.buoys[i].y * 10.5).to_i32()
+            fill_rect(mut fb, wi, hi, sx - 5, sy - 6, 10, 8, pack_rgba(168, 108, 54))
+            stroke_rect(mut fb, wi, hi, sx - 5, sy - 6, 10, 8, pack_rgba(78, 48, 22))
+        }
+    }
+    draw_text_5x7(mut fb, wi, hi, 14, 14, "BLOODTIDE CPU FALLBACK (40X40 PIPE SWE)", pack_rgba(220, 240, 250), 1)
+    st.frame_index
+}
