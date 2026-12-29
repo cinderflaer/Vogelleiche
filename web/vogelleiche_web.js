@@ -60,6 +60,14 @@
       ["Q", "Preset: AAA-Ultra / 1K-Fast"],
       ["R / F11", "Reset hero shot or toggle fullscreen"],
     ],
+    6: [
+      ["Drag / Wheel", "Orbit sculpture & macro zoom (1x-80x onto bevels)"],
+      ["M / 1-5", "Material: Gold / Marble / Titanium / Porcelain / Zebra C2"],
+      ["C", "Compare: C2 Infinite / Voxel C0 / Split-Screen (Shift+move)"],
+      ["X / Z", "Volumetric SDF cross-section slicer / Step macro zoom"],
+      ["O", "Cinematic macro-zoom turntable showcase"],
+      ["Drop .obj", "Convert ANY Blender .obj live into C2 SVG-3D"],
+    ],
   };
 
   const MOTE_SCENES = ["Aether Caldera", "Planet Alpine", "Glass Marbles", "Overhang Cliff", "Mote World"];
@@ -150,11 +158,15 @@
 
   let cachedBuffer = null;
   let imageData = null;
-  let currentDemo = 5;
+  let currentDemo = 6;
   let aetherCtrl = null;
   let aetherReady = false;
   let aetherInitPromise = null;
   let aetherErr = "";
+  let svg3dCtrl = null;
+  let svg3dReady = false;
+  let svg3dInitPromise = null;
+  let svg3dErr = "";
   let audioEnabled = true;
   let audioCtx = null;
   let dragging = false;
@@ -499,8 +511,54 @@
     return aetherInitPromise;
   }
 
+  function ensureSvg3d() {
+    if (!window.VogelleicheSvg3d) {
+      svg3dErr = "svg3d_viewer.js missing";
+      return Promise.resolve();
+    }
+    if (!svg3dCtrl) {
+      svg3dCtrl = window.VogelleicheSvg3d.createController(viewportFrame);
+    }
+    const isActive = currentDemo === 6;
+    svg3dCtrl.setVisible(isActive);
+    if (isActive && canvas) canvas.style.display = "none";
+    if (aetherCtrl && isActive) aetherCtrl.setVisible(false);
+    svg3dReady = false;
+    svg3dErr = "";
+    svg3dInitPromise = svg3dCtrl.init().then((b) => {
+      svg3dReady = true;
+      const showNow = currentDemo === 6;
+      svg3dCtrl.setVisible(showNow);
+      if (showNow && canvas) canvas.style.display = "none";
+      if (showNow && b) {
+        updateBackendUi(b.shortLabel, `${b.label} — ${b.adapterName} [${b.features}]`, false);
+        syncButtonsUi();
+      }
+    }).catch((err) => {
+      svg3dErr = err.message;
+      if (currentDemo === 6) syncButtonsUi();
+    });
+    return svg3dInitPromise;
+  }
+
   function syncPostFxButtonsForDemo() {
-    if (currentDemo === 5 && aetherCtrl) {
+    if (currentDemo === 6 && svg3dCtrl) {
+      if (btnAa) {
+        btnAa.textContent = svg3dCtrl.getCompareShort();
+        btnAa.classList.toggle("is-toggled", true);
+        btnAa.setAttribute("aria-pressed", "true");
+      }
+      if (btnTonemap) {
+        btnTonemap.textContent = svg3dCtrl.getMaterialShort();
+        btnTonemap.classList.toggle("is-toggled", true);
+      }
+      if (btnBloom) {
+        const sOn = svg3dCtrl.isSliceActive();
+        btnBloom.textContent = sOn ? "Slice: On" : "Slice";
+        btnBloom.classList.toggle("is-toggled", sOn);
+        btnBloom.setAttribute("aria-pressed", String(sOn));
+      }
+    } else if (currentDemo === 5 && aetherCtrl) {
       if (btnAa) {
         const on = aetherCtrl.isTaa();
         btnAa.textContent = on ? "TAA" : "TAA Off";
@@ -573,7 +631,9 @@
     const fs = isFullscreen();
     viewportFrame.classList.toggle("is-fs-locked", fs && locked);
 
-    if (currentDemo === 5) {
+    if (currentDemo === 6) {
+      btnPlay.textContent = svg3dCtrl && svg3dCtrl.isShowcaseActive() ? "Stop Showcase (O)" : "Macro Showcase (O)";
+    } else if (currentDemo === 5) {
       btnPlay.textContent = aetherCtrl && aetherCtrl.isFlythrough() ? "Stop Flythrough (O)" : "Flythrough (O)";
     } else if (currentDemo === 0) {
       btnPlay.textContent = "Play & Lock Mouse";
@@ -595,6 +655,22 @@
     btnFullscreen.classList.toggle("is-toggled", fs);
     btnFullscreen.setAttribute("aria-pressed", String(fs));
     syncPostFxButtonsForDemo();
+
+    if (currentDemo === 6) {
+      if (svg3dErr) {
+        statusPill.textContent = `SVG-3D error: ${svg3dErr}`;
+        statusPill.classList.add("is-error");
+      } else if (!svg3dReady) {
+        statusPill.classList.remove("is-error");
+        statusPill.textContent = "Initializing SVG-3D B-Spline 3D texture...";
+      } else if (svg3dCtrl) {
+        statusPill.classList.remove("is-error");
+        const vi = svg3dCtrl.getVolumeInfo();
+        const label = vi ? vi.label : "SVG-3D";
+        statusPill.textContent = `${label} — Drag/wheel zoom, M mat, C compare, X slice, O orbit, drop .obj`;
+      }
+      return;
+    }
 
     if (currentDemo === 5) {
       if (aetherErr) {
@@ -645,9 +721,21 @@
     }
     renderControlsLegend(demoId);
 
+    const isSvg3d = demoId === 6;
     const isAether = demoId === 5;
-    if (canvas) canvas.style.display = isAether ? "none" : "block";
+    if (canvas) canvas.style.display = (isAether || isSvg3d) ? "none" : "block";
     if (aetherCtrl) aetherCtrl.setVisible(isAether);
+    if (svg3dCtrl) svg3dCtrl.setVisible(isSvg3d);
+    if (isSvg3d) {
+      errorOverlay.hidden = true;
+      if (!svg3dCtrl || (!svg3dReady && !svg3dInitPromise)) {
+        ensureSvg3d();
+      } else {
+        updateBackendUi("WebGL2", "WebGL2 R16F TEXTURE_3D — 8-Tap C\u00b2 Tricubic B-Spline", false);
+      }
+      syncButtonsUi();
+      return;
+    }
     if (isAether) {
       errorOverlay.hidden = true;
       if (!aetherCtrl || (!aetherReady && !aetherInitPromise)) {
@@ -664,7 +752,7 @@
       if (!wasmBackendInitDone) {
         wasmBackendInitDone = true;
         initBackend(preferredBackend || "auto").then(() => {
-          if (currentDemo !== 5) {
+          if (currentDemo !== 5 && currentDemo !== 6) {
             wasm.vl_init(statePtr, currentDemo, WIDTH, HEIGHT);
             hasPrevVp = false;
             syncButtonsUi();
@@ -715,6 +803,39 @@
     if (!lastTs) lastTs = ts;
     const dtMs = Math.min(50, Math.max(1, ts - lastTs));
     lastTs = ts;
+
+    if (currentDemo === 6) {
+      if (svg3dCtrl && svg3dReady) {
+        const dx = mouseDx;
+        const dy = mouseDy;
+        mouseDx = 0;
+        mouseDy = 0;
+        pulseButtons = 0;
+        const rect = viewportFrame.getBoundingClientRect();
+        const stats = svg3dCtrl.stepAndRender(dtMs, dx, dy, rect);
+        if (stats) {
+          fpsFrames++;
+          fpsAccum += dtMs;
+          if (fpsAccum >= 250) {
+            statFps.textContent = String(Math.round((fpsFrames * 1000) / fpsAccum));
+            statTris.textContent = "0";
+            statUps.textContent = `${stats.zoom.toFixed(1)}x`;
+            statScore.textContent = svg3dCtrl.getMaterialShort();
+            statWasm.textContent = stats.isProcedural
+              ? `Proc ${stats.res}\u00b3`
+              : `${(stats.byteLength / (1024 * 1024)).toFixed(1)} MB (.v3d)`;
+            const srcTxt = stats.srcTris > 0
+              ? `Src ${stats.srcTris.toLocaleString()} tris`
+              : `${stats.res}\u00b3 B-Spline`;
+            adapterDrawsEl.textContent = `${stats.cw}x${stats.ch}  ${srcTxt} \u2192 0 tris  ${stats.compareName}`;
+            fpsFrames = 0;
+            fpsAccum = 0;
+          }
+        }
+      }
+      rafId = requestAnimationFrame(frame);
+      return;
+    }
 
     if (currentDemo === 5) {
       if (aetherCtrl && aetherReady) {
@@ -915,7 +1036,10 @@
 
     ensureAudio();
     if (ev.code === "KeyR") {
-      if (currentDemo === 5 && aetherCtrl) {
+      if (currentDemo === 6 && svg3dCtrl) {
+        svg3dCtrl.resetView();
+        syncButtonsUi();
+      } else if (currentDemo === 5 && aetherCtrl) {
         aetherCtrl.resetScene();
         syncButtonsUi();
       } else if (currentDemo === 3 && motePtr) {
@@ -929,6 +1053,21 @@
       } else {
         pulseButtons |= BTN_RESTART;
       }
+      return;
+    }
+    if (currentDemo === 6 && svg3dCtrl) {
+      if (ev.code === "KeyM") { svg3dCtrl.cycleMaterial(); syncButtonsUi(); return; }
+      if (ev.code === "KeyC") { svg3dCtrl.cycleCompare(); syncButtonsUi(); return; }
+      if (ev.code === "KeyX") { svg3dCtrl.toggleSlice(); syncButtonsUi(); return; }
+      if (ev.code === "KeyZ") { svg3dCtrl.stepMacroZoom(); syncButtonsUi(); return; }
+      if (ev.code === "KeyO") { svg3dCtrl.toggleShowcase(); syncButtonsUi(); return; }
+      if (ev.code === "Equal" || ev.code === "NumpadAdd") { svg3dCtrl.adjustZoom(1.4); return; }
+      if (ev.code === "Minus" || ev.code === "NumpadSubtract") { svg3dCtrl.adjustZoom(1.0 / 1.4); return; }
+      if (ev.code === "Digit1") { svg3dCtrl.setMaterial(0); syncButtonsUi(); return; }
+      if (ev.code === "Digit2") { svg3dCtrl.setMaterial(1); syncButtonsUi(); return; }
+      if (ev.code === "Digit3") { svg3dCtrl.setMaterial(2); syncButtonsUi(); return; }
+      if (ev.code === "Digit4") { svg3dCtrl.setMaterial(3); syncButtonsUi(); return; }
+      if (ev.code === "Digit5") { svg3dCtrl.setMaterial(4); syncButtonsUi(); return; }
       return;
     }
     if (ev.code === "KeyM") {
@@ -1002,7 +1141,10 @@
 
   viewportFrame.addEventListener("contextmenu", (ev) => ev.preventDefault());
   viewportFrame.addEventListener("mousedown", (ev) => {
-    if (currentDemo === 5 && ev.button === 0) {
+    if (currentDemo === 6 && ev.button === 0) {
+      dragging = true;
+      if (svg3dCtrl) svg3dCtrl.getCanvas().focus();
+    } else if (currentDemo === 5 && ev.button === 0) {
       dragging = true;
       if (aetherCtrl) aetherCtrl.getCanvas().focus();
     }
@@ -1069,6 +1211,12 @@
 
   btnPlay.addEventListener("click", () => {
     ensureAudio();
+    if (currentDemo === 6 && svg3dCtrl) {
+      svg3dCtrl.toggleShowcase();
+      svg3dCtrl.getCanvas().focus();
+      syncButtonsUi();
+      return;
+    }
     if (currentDemo === 5 && aetherCtrl) {
       aetherCtrl.toggleFlythrough();
       aetherCtrl.getCanvas().focus();
@@ -1095,6 +1243,11 @@
 
   btnRestart.addEventListener("click", () => {
     ensureAudio();
+    if (currentDemo === 6 && svg3dCtrl) {
+      svg3dCtrl.resetView();
+      syncButtonsUi();
+      return;
+    }
     if (currentDemo === 5 && aetherCtrl) {
       aetherCtrl.resetScene();
       syncButtonsUi();
@@ -1137,6 +1290,11 @@
   }
   if (btnBloom) {
     btnBloom.addEventListener("click", () => {
+      if (currentDemo === 6 && svg3dCtrl) {
+        svg3dCtrl.toggleSlice();
+        syncPostFxButtonsForDemo();
+        return;
+      }
       if (currentDemo === 5 && aetherCtrl) {
         aetherCtrl.setGodRays(!aetherCtrl.isGodRays());
         syncPostFxButtonsForDemo();
@@ -1149,6 +1307,11 @@
   }
   if (btnAa) {
     btnAa.addEventListener("click", () => {
+      if (currentDemo === 6 && svg3dCtrl) {
+        svg3dCtrl.cycleCompare();
+        syncPostFxButtonsForDemo();
+        return;
+      }
       if (currentDemo === 5 && aetherCtrl) {
         aetherCtrl.toggleTaa();
         syncPostFxButtonsForDemo();
@@ -1162,6 +1325,11 @@
   }
   if (btnTonemap) {
     btnTonemap.addEventListener("click", () => {
+      if (currentDemo === 6 && svg3dCtrl) {
+        svg3dCtrl.cycleMaterial();
+        syncPostFxButtonsForDemo();
+        return;
+      }
       if (currentDemo === 5 && aetherCtrl) {
         aetherCtrl.setTonemap(aetherCtrl.getTonemap() === 0 ? 1 : 0);
         syncPostFxButtonsForDemo();
@@ -1200,12 +1368,17 @@
     const reqDemo = params.get("demo");
     if (reqDemo !== null) {
       const d = Number(reqDemo);
-      if (d >= 0 && d <= 5) currentDemo = d;
+      if (d >= 0 && d <= 6) currentDemo = d;
     }
     if (reqBackend) preferredBackend = reqBackend;
 
-    // Launch Aether AAA immediately with zero WASM stall!
-    if (currentDemo === 5) {
+    // Launch SVG-3D or Aether AAA immediately with zero WASM stall!
+    if (currentDemo === 6) {
+      statWasm.textContent = "0 KB (GPU)";
+      selectDemo(6);
+      ensureSvg3d();
+      rafId = requestAnimationFrame(frame);
+    } else if (currentDemo === 5) {
       statWasm.textContent = "0 KB (GPU)";
       selectDemo(5);
       ensureAether(preferredBackend === "cpu" ? "auto" : preferredBackend);
@@ -1286,14 +1459,14 @@
       imageData = null;
       lastTs = 0;
 
-      if (currentDemo !== 5) {
+      if (currentDemo !== 5 && currentDemo !== 6) {
         wasmBackendInitDone = true;
         await initBackend(preferredBackend || "auto");
         selectDemo(currentDemo);
       }
       if (!rafId) rafId = requestAnimationFrame(frame);
     } catch (err) {
-      if (currentDemo !== 5) {
+      if (currentDemo !== 5 && currentDemo !== 6) {
         statusPill.textContent = "WASM failed to load";
         statusPill.classList.add("is-error");
         errorDetail.textContent = err.message;
