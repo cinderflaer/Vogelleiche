@@ -390,7 +390,7 @@ vec2 mapCanyon(vec3 p, bool fast) {
   // Sweeping desert dune floor.
   float dune = sin(xz.x * 0.09 + noise2(xz * 0.04) * 3.0) * 1.15 + fbm2(xz * 0.035, oct) * 2.8;
   // Stepped Navajo canyon walls enclosing a central wash.
-  float corridor = abs(xz.x + sin(xz.z * 0.032) * 8.0);
+  float corridor = abs(xz.x + sin(xz.y * 0.032) * 8.0);
   float wall = smoothstep(14.0, 48.0, corridor);
   float terrRaw = wall * (32.0 + 18.0 * fbm2(xz * 0.02 + vec2(4.2, 1.1), oct));
   // Terraced flat-topped sandstone mesas!
@@ -483,14 +483,14 @@ vec2 mapFjord(vec3 p, bool fast) {
   int oct = fast ? 3 : 5;
   vec2 xz = p.xz;
   // Winding dramatic fjord channel around x = sin(z * 0.025) * 10.
-  float chan = abs(xz.x - sin(xz.z * 0.024) * 9.0);
+  float chan = abs(xz.x - sin(xz.y * 0.024) * 9.0);
   float wall = smoothstep(11.0, 28.0, chan);
   float cliffH = wall * (36.0 + 26.0 * ridged2(xz * 0.019 + vec2(5.1, -2.2), oct));
   // Distant misty interlocking headlands framing the horizon.
   float headland = smoothstep(35.0, 110.0, -p.z) * (28.0 + 22.0 * fbm2(xz * 0.025, oct));
   float h = -5.5 + cliffH + headland;
   // Subtle columnar vertical fluting along sheer basalt cliff walls.
-  float flute = fast ? 0.0 : sin(xz.x * 1.9 + xz.z * 0.9) * 0.38 * wall * (1.0 - smoothstep(26.0, 42.0, p.y));
+  float flute = fast ? 0.0 : sin(xz.x * 1.9 + xz.y * 0.9) * 0.38 * wall * (1.0 - smoothstep(26.0, 42.0, p.y));
   float d = (p.y - h) * 0.48 + flute * 0.35;
 
   // Dramatic volcanic sea stacks rising straight out of the dark fjord.
@@ -1517,7 +1517,7 @@ fn mapCanyon(p: vec3<f32>, fast: bool) -> vec2<f32> {
   let oct = select(5, 3, fast);
   let xz = p.xz;
   let dune = sin(xz.x * 0.09 + noise2(xz * 0.04) * 3.0) * 1.15 + fbm2(xz * 0.035, oct) * 2.8;
-  let corridor = abs(xz.x + sin(xz.z * 0.032) * 8.0);
+  let corridor = abs(xz.x + sin(xz.y * 0.032) * 8.0);
   let wall = smoothstep(14.0, 48.0, corridor);
   let terrRaw = wall * (32.0 + 18.0 * fbm2(xz * 0.02 + vec2<f32>(4.2, 1.1), oct));
   let fr = terrRaw / 6.5;
@@ -1577,12 +1577,12 @@ fn mapArchipelago(p: vec3<f32>, fast: bool) -> vec2<f32> {
 fn mapFjord(p: vec3<f32>, fast: bool) -> vec2<f32> {
   let oct = select(5, 3, fast);
   let xz = p.xz;
-  let chan = abs(xz.x - sin(xz.z * 0.024) * 9.0);
+  let chan = abs(xz.x - sin(xz.y * 0.024) * 9.0);
   let wall = smoothstep(11.0, 28.0, chan);
   let cliffH = wall * (36.0 + 26.0 * ridged2(xz * 0.019 + vec2<f32>(5.1, -2.2), oct));
   let headland = smoothstep(35.0, 110.0, -p.z) * (28.0 + 22.0 * fbm2(xz * 0.025, oct));
   let h = -5.5 + cliffH + headland;
-  let flute = select(sin(xz.x * 1.9 + xz.z * 0.9) * 0.38 * wall * (1.0 - smoothstep(26.0, 42.0, p.y)), 0.0, fast);
+  let flute = select(sin(xz.x * 1.9 + xz.y * 0.9) * 0.38 * wall * (1.0 - smoothstep(26.0, 42.0, p.y)), 0.0, fast);
   var d = (p.y - h) * 0.48 + flute * 0.35;
   let st1 = sdCapsule(p, vec3<f32>(-7.5, -2.0, -10.0), vec3<f32>(-7.0, 22.0, -10.5), 4.4);
   let st2 = sdCapsule(p, vec3<f32>(10.5, -2.0, -24.0), vec3<f32>(10.0, 27.0, -23.0), 5.2);
