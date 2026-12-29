@@ -1147,6 +1147,7 @@ void main() {
 
   const GBUF_FRAG_SRC = `#version 300 es
 precision highp float;
+precision highp int;
 
 uniform vec3 uCamPos;
 uniform int uOctNormal;
@@ -1200,6 +1201,7 @@ void main() {
   // -------------------------------------------------------------------------
   const TRI_VERT_SRC = `#version 300 es
 precision highp float;
+precision highp int;
 
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
@@ -1245,6 +1247,7 @@ void main() {
   // -------------------------------------------------------------------------
   const SHADOW_VERT_SRC = `#version 300 es
 precision highp float;
+precision highp int;
 
 layout(location = 0) in vec3 aPos;
 layout(location = 2) in float aMatFlag;
@@ -1269,6 +1272,7 @@ void main() {
 
   const SHADOW_FRAG_SRC = `#version 300 es
 precision highp float;
+precision highp int;
 
 uniform int uSliceActive;
 in float vSliceCut;
@@ -1283,6 +1287,7 @@ void main() {
   // -------------------------------------------------------------------------
   const MIRROR_FRAG_SRC = `#version 300 es
 precision highp float;
+precision highp int;
 
 uniform vec3 uCamPos;
 uniform int uMaterial;
@@ -1359,6 +1364,7 @@ void main() {
   // -------------------------------------------------------------------------
   const FULLSCREEN_VERT_SRC = `#version 300 es
 precision highp float;
+precision highp int;
 
 out vec2 vUv;
 
