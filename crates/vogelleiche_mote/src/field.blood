@@ -882,21 +882,24 @@ priv fn mote_mw_ledge(d: f32, bedded: f32, f1: f32, f2: f32, seed: u32) -> f32 {
 
 /// Evaluates the `MoteWorldField` 3D density (positive = solid, negative = air),
 /// capturing `field.wgsl`'s uplifted ridged mountains, 3D rock overhangs, faulted sedimentary beds, and micro-detail.
+/// Strictly air above the mountain surface envelope so zero disconnected rock pockets float in the sky.
 pub fn mote_world_density(p: vogelleiche_math.Vec3, level: u32, seed: u32) -> f32 {
-    let relief = mote_mw_relief(p, seed)
+    // Macro relief & rockiness use horizontal (x, 0, z) coordinates so h_base is a true single-valued heightfield.
+    let p_xz = vogelleiche_math.Vec3.new(p.x, 0.0, p.z)
+    let relief = mote_mw_relief(p_xz, seed)
     let rock = std.f32.smoothstep(
         -0.05,
         0.30,
-        mote_mw_wave(p, 16.0, seed + 91) + 0.4 * mote_mw_wave(p, 8.0, seed + 92) + 0.4 * (relief - 0.4),
+        mote_mw_wave(p_xz, 16.0, seed + 91) + 0.4 * mote_mw_wave(p_xz, 8.0, seed + 92) + 0.4 * (relief - 0.4),
     )
-    let (bedded, f1, f2) = mote_mw_rock_kind(p, seed)
+    let (bedded, f1, f2) = mote_mw_rock_kind(p_xz, seed)
 
     // Broad uplifted mountain ranges + smooth valley floor.
     let lift_h = 26.0 * relief * relief
-    let q0 = mote_mw_wave(vogelleiche_math.Vec3.new(p.x, 0.0, p.z), 128.0, seed + 20)
-    let q1 = mote_mw_wave(vogelleiche_math.Vec3.new(p.x, 0.0, p.z), 64.0, seed + 21)
-    let q2 = mote_mw_wave(vogelleiche_math.Vec3.new(p.x, 0.0, p.z), 32.0, seed + 22)
-    let q3 = mote_mw_wave(vogelleiche_math.Vec3.new(p.x, 0.0, p.z), 16.0, seed + 23)
+    let q0 = mote_mw_wave(p_xz, 128.0, seed + 20)
+    let q1 = mote_mw_wave(p_xz, 64.0, seed + 21)
+    let q2 = mote_mw_wave(p_xz, 32.0, seed + 22)
+    let q3 = mote_mw_wave(p_xz, 16.0, seed + 23)
     let r0 = 0.34 - std.f32.abs(q0) * 1.5
     let r1 = 0.34 - std.f32.abs(q1) * 1.5
     let r2 = 0.34 - std.f32.abs(q2) * 1.5
@@ -906,23 +909,26 @@ pub fn mote_world_density(p: vogelleiche_math.Vec3, level: u32, seed: u32) -> f3
         + (0.3 + relief * 1.1) * (13.0 * (q1 + (r1 - q1) * 0.75 * relief))
         + (0.25 + rock * 0.85) * (6.2 * (q2 + (r2 - q2) * 0.65 * rock))
         + (0.20 + rock * 0.65) * (2.6 * (q3 + (r3 - q3) * 0.65 * rock))
-    let ground_d = (h_base + 2.0) - p.y
+    let surf_y = h_base + 2.0
+    let ground_d = surf_y - p.y
+    let above = p.y - surf_y
 
-    // 3D overhanging strata deformation and faulted rock ledges.
+    // Fade 3D strata ledges & overhangs smoothly out above the surface so nothing ever floats detached.
+    let overhang_band = std.f32.smoothstep(-4.0, -0.5, above) * (1.0 - std.f32.smoothstep(0.0, 1.8, above))
+    let ledge_band = 1.0 - std.f32.smoothstep(0.2, 2.2, above)
     let fold = 6.5 * mote_mw_wave(p, 48.0, seed + 60) + 1.4 * mote_mw_wave(p, 14.0, seed + 61)
     let strata_d = p.y + fold + 0.3 * mote_mw_wave(p, 4.0, seed + 33)
-    let ledge_out = mote_mw_ledge(strata_d, bedded, f1, f2, seed)
-    let overhang = mote_mw_wave(p, 12.0, seed + 109) * (0.6 + 1.4 * rock)
-        * std.f32.smoothstep(-3.0, 2.5, p.y - h_base + 1.0)
-    let d = ground_d + ledge_out + overhang
+    let ledge_out = mote_mw_ledge(strata_d, bedded, f1, f2, seed) * ledge_band
+    let overhang = mote_mw_wave(p, 12.0, seed + 109) * (0.5 + 1.1 * rock) * overhang_band
+    let d = std.f32.min(ground_d + ledge_out + overhang, (surf_y + 1.5) - p.y)
 
-    // Scale-adaptive high-frequency rocky micro-octaves (mirrors `field.wgsl` pyramid).
+    // Scale-adaptive high-frequency rocky micro-octaves (clamped to surface envelope).
     if level >= 3 {
         let wave_m = std.f32.max(0.05, 8.0 / (1 << (level - 3)).to_f32())
         let amp = (0.04 + 0.06 * rock) * wave_m
         let mn = mote_mw_wave(p, wave_m, seed + 140 + level * 13)
         let mr = 0.34 - std.f32.abs(mn) * 1.5
-        return d + amp * (mn + (mr - mn) * 0.75 * rock)
+        return std.f32.min(d + amp * (mn + (mr - mn) * 0.75 * rock) * ledge_band, (surf_y + 1.5) - p.y)
     }
     d
 }
@@ -1104,58 +1110,44 @@ pub fn caldera_arch_density(p: vogelleiche_math.Vec3, seed: u32) -> f32 {
     let d_abutments = std.f32.min(std.f32.max(d_ped_l, d_ped_r), ped_cap)
     let d_arch_full = smooth_max(d_arch, d_abutments, 1.8)
 
-    // 3) Amphitheater overhanging rim cliffs & monolith spires (r in [32, 75] m).
-    // Leave front-left camera approach sector slightly open (az near +2.2 rad).
+    // 3) Amphitheater overhanging rim cliffs & monolith spires (smooth Lipschitz annulus, no -100 step!).
+    // Leave front-left camera approach sector slightly lower/open (az near +2.18 rad).
     let front_gap = 1.0 - std.f32.smoothstep(0.3, 0.95, std.f32.abs(std.f32.sin((az - 2.18) * 0.5)))
-    let rim_mask = std.f32.smoothstep(32.0, 56.0, r_xz) * (1.0 - std.f32.smoothstep(74.0, 90.0, r_xz)) * (1.0 - front_gap * 0.72)
-    let d_rim: f32 = -100.0
-    if rim_mask > 0.01 {
-        let spire_n = ridged_fbm2(p.x * 0.045, p.z * 0.045, seed + 131, 4)
-        let rim_h = (22.0 + spire_n * 34.0) * rim_mask
-        // Real 3D overhang bulge pushing inward at mid-upper cliff heights + undercut notch near water.
-        let overhang_bulge = std.f32.smoothstep(6.0, 22.0, p.y) * (1.0 - std.f32.smoothstep(24.0, 42.0, p.y)) * 5.2
-        let sea_cave = std.f32.smoothstep(0.2, 4.5, p.y) * (1.0 - std.f32.smoothstep(4.5, 9.0, p.y)) * 2.4
-        let eff_r = r_xz + overhang_bulge - sea_cave
-        let wall_in = (eff_r - 36.0) * rim_mask
-        let cliff_crag = strata_ridge * 1.1 + fbm3(p.mul_scalar(0.11), seed + 173, 3) * 2.8
-        d_rim = std.f32.min(rim_h - p.y + cliff_crag, wall_in + cliff_crag * 0.7)
-    }
+    let spire_n = ridged_fbm2(p.x * 0.045, p.z * 0.045, seed + 131, 4)
+    let rim_h = (22.0 + spire_n * 34.0) * (1.0 - front_gap * 0.72)
+    let overhang_bulge = std.f32.smoothstep(6.0, 22.0, p.y) * (1.0 - std.f32.smoothstep(24.0, 42.0, p.y)) * 4.2
+    let sea_cave = std.f32.smoothstep(0.2, 4.5, p.y) * (1.0 - std.f32.smoothstep(4.5, 9.0, p.y)) * 2.0
+    let rim_inner = 38.0 - overhang_bulge + sea_cave
+    let rim_outer = 78.0
+    let d_rim_ring = std.f32.min(r_xz - rim_inner, rim_outer - r_xz)
+    let cliff_crag = strata_ridge * 0.75 + fbm3(p.mul_scalar(0.11), seed + 173, 3) * 2.1
+    let d_rim = std.f32.min(rim_h - p.y + cliff_crag * 0.55, d_rim_ring + cliff_crag * 0.45)
 
-    // 4) Distant snow-capped alpine mountain ring (r in [85, 280] m, heights 45..135 m).
-    let d_alpine: f32 = -100.0
-    if r_xz > 72.0 {
-        let ring_in = std.f32.smoothstep(82.0, 128.0, r_xz)
-        let ring_out = 1.0 - std.f32.smoothstep(240.0, 300.0, r_xz)
-        let ridge = ridged_fbm2(p.x * 0.014, p.z * 0.014, seed + 257, 4)
-        let peaks = (42.0 + ridge * 98.0) * ring_in * ring_out
-        d_alpine = peaks - p.y
-    }
+    // 4) Distant snow-capped alpine mountain ring (smooth Lipschitz radial band, no -100 step!).
+    let ridge = ridged_fbm2(p.x * 0.014, p.z * 0.014, seed + 257, 4)
+    let peak_ring = std.f32.min(r_xz - 92.0, 290.0 - r_xz)
+    let d_alpine = std.f32.min((42.0 + ridge * 92.0) - p.y, peak_ring * 0.65)
 
-    // 5) Foreground glacial boulders & scree clusters along shoreline (r in [8, 30] m).
-    let d_boulder: f32 = -100.0
-    if r_xz > 6.5 && r_xz < 34.0 && p.y < 6.5 {
-        let cx = std.f32.floor(p.x * 0.22)
-        let cz = std.f32.floor(p.z * 0.22)
-        let bh = hash2(std.i32.cast_unsigned(cx.to_i32()) ^ (seed + 911), std.i32.cast_unsigned(cz.to_i32()))
-        if (bh & 0xFF) > 135 {
-            let bx = (cx + 0.25 + ((bh >> 8) & 0xFF).to_f32() * (0.5 / 255.0)) * 4.5454545
-            let bz = (cz + 0.25 + ((bh >> 16) & 0xFF).to_f32() * (0.5 / 255.0)) * 4.5454545
+    // 5) Foreground glacial boulders & scree clusters along shoreline (smoothly bounded).
+    let d_solid = smooth_max(d_floor, d_arch_full, 1.4)
+    let d_all = std.f32.max(std.f32.max(d_solid, d_rim), d_alpine)
+    let cx = std.f32.floor(p.x * 0.22)
+    let cz = std.f32.floor(p.z * 0.22)
+    let bh = hash2(std.i32.cast_unsigned(cx.to_i32()) ^ (seed + 911), std.i32.cast_unsigned(cz.to_i32()))
+    if (bh & 0xFF) > 135 {
+        let bx = (cx + 0.25 + ((bh >> 8) & 0xFF).to_f32() * (0.5 / 255.0)) * 4.5454545
+        let bz = (cz + 0.25 + ((bh >> 16) & 0xFF).to_f32() * (0.5 / 255.0)) * 4.5454545
+        let br_xz = std.f32.sqrt(bx * bx + bz * bz)
+        if br_xz > 8.5 && br_xz < 31.0 {
             let br = 0.7 + ((bh >> 24) & 0xFF).to_f32() * (1.5 / 255.0)
-            let br_xz = std.f32.sqrt(bx * bx + bz * bz)
             let b_basin = std.f32.smoothstep(12.0, 36.0, br_xz)
             let by = -3.4 + b_basin * 5.2 + br * 0.35
             let dist = p.sub(vogelleiche_math.Vec3.new(bx, by, bz)).length()
-            let shape = br - dist + value_noise3(p.mul_scalar(1.3), seed + 389) * 0.22 * br
-            if shape > d_boulder {
-                d_boulder = shape
-            }
+            let shape = br - dist + value_noise3(p.mul_scalar(1.3), seed + 389) * 0.20 * br
+            return std.f32.max(d_all, shape)
         }
     }
-
-    let d_solid = smooth_max(d_floor, d_arch_full, 1.4)
-    let d_with_rim = std.f32.max(d_solid, d_rim)
-    let d_with_peaks = std.f32.max(d_with_rim, d_alpine)
-    std.f32.max(d_with_peaks, d_boulder)
+    d_all
 }
 
 /// Evaluates rich geological linear RGB albedo and roughness `[0, 1]` for Aether Caldera.
