@@ -2964,7 +2964,7 @@ void main() {
       if (heroLoadAttempted) return;
       heroLoadAttempted = true;
       try {
-        const resp = await fetch("./assets/blender_hero.v3p");
+        const resp = await fetch("./assets/blender_hero.v3p?v=solaris2", { cache: "no-store" });
         if (!resp.ok) return;
         const buf = await resp.arrayBuffer();
         const set = parseV3P(buf, "Blender Hero (.v3p)");

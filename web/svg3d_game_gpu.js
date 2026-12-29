@@ -715,12 +715,20 @@ vec3 shadeArenaFloor(vec3 p, vec3 n, vec3 rd) {
   float pd = length(p.xz - uPlayerPos.xz);
   col += vec3(0.16, 0.72, 1.0) * exp(-pd * pd * 0.28) * 0.35;
 
-  // Diegetic glowing holographic aim reticle on the combat floor
+  // Diegetic glowing holographic aim reticle + targeting sightline on the combat floor
   if (uAimWorld.w > 0.5) {
     float ad = length(p.xz - uAimWorld.xz);
     float retRing = smoothstep(0.14, 0.03, abs(ad - 0.72));
     float retDot = smoothstep(0.18, 0.05, ad);
-    col += vec3(0.22, 0.96, 1.0) * (retRing * 0.85 + retDot * 1.1);
+    vec2 seg = uAimWorld.xz - uPlayerPos.xz;
+    float segLen = length(seg);
+    float lineGlow = 0.0;
+    if (segLen > 1.2) {
+      float tProj = clamp(dot(p.xz - uPlayerPos.xz, seg) / (segLen * segLen), 0.12, 0.96);
+      float distLine = length((p.xz - uPlayerPos.xz) - seg * tProj);
+      lineGlow = smoothstep(0.085, 0.015, distLine) * 0.35;
+    }
+    col += vec3(0.22, 0.96, 1.0) * (retRing * 0.85 + retDot * 1.1 + lineGlow);
   }
   return col;
 }
@@ -1070,11 +1078,12 @@ void main() {
     let aimNdcX = 0.0, aimNdcY = 0.0, pointerActive = 0;
     let lastFps = 0, fpsFrames = 0, fpsAccum = 0, lastHudMs = 0;
 
-    canvas.addEventListener("mousemove", (ev) => {
+    window.addEventListener("mousemove", (ev) => {
+      if (!visible) return;
       const rect = canvas.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
-      const nx = (ev.clientX - rect.left) / rect.width;
-      const ny = (ev.clientY - rect.top) / rect.height;
+      const nx = Math.max(0.0, Math.min(1.0, (ev.clientX - rect.left) / rect.width));
+      const ny = Math.max(0.0, Math.min(1.0, (ev.clientY - rect.top) / rect.height));
       aimNdcX = nx * 2.0 - 1.0;
       aimNdcY = 1.0 - ny * 2.0;
       pointerActive = 1;

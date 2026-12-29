@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const WASM_URL = "dist/vogelleiche_demos.wasm";
+  const WASM_URL = "dist/vogelleiche_demos.wasm?v=solaris2";
 
   const BTN_JUMP = 1;
   const BTN_FIRE = 2;
@@ -575,7 +575,7 @@
     rafId = requestAnimationFrame(frame);
 
     try {
-      const resp = await fetch(WASM_URL);
+      const resp = await fetch(WASM_URL, { cache: "no-store" });
       if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${WASM_URL}`);
       const bytes = await resp.arrayBuffer();
       wasmBytes = bytes.byteLength;
