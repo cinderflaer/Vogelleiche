@@ -1,0 +1,532 @@
+namespace solaris_vk
+
+// SOLARIS 3D — 100% Pure-Blood Native Vulkan 3D Nano-Dot Arena Combat Game
+// ZERO JavaScript, ZERO triangles on screen (pure GPU Cubic Bezier PN-Triangle Nano-Dots).
+
+pub struct SolarisConfig {
+    pub width: u32
+    pub height: u32
+    pub dot_density: f32
+    pub warmup: u32
+    pub frames: u32
+    pub bench: bool
+    pub save_path: str
+    pub uncapped: bool
+    pub validate: bool
+    pub preview_steps: u32
+}
+
+pub fn SolarisConfig.default() -> SolarisConfig {
+    SolarisConfig {
+        width: 1280
+        height: 720
+        dot_density: 1.18
+        warmup: 20
+        frames: 240
+        bench: false
+        save_path: ""
+        uncapped: true
+        validate: false
+        preview_steps: 45
+    }
+}
+
+priv fn parse_u32_or(s: str, fallback: u32, lo: u32, hi: u32) -> u32 {
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    let v = parsed ?? fallback.to_u64()
+    if v < lo.to_u64() { lo } else if v > hi.to_u64() { hi } else { v.to_u32() }
+}
+
+priv fn parse_f32_or(s: str, fallback: f32) -> f32 {
+    let parsed: Option<f64> = try std.num.parse_f64(s)
+    match parsed {
+        .Some(v) => v.to_f32()
+        .None => fallback
+    }
+}
+
+pub fn parse_args(args: [str]) -> SolarisConfig {
+    let cfg = SolarisConfig.default()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--width" && i + 1 < args.len() {
+            cfg.width = parse_u32_or(args[i + 1], cfg.width, 320, 3840)
+            i += 2
+        } else if a == "--height" && i + 1 < args.len() {
+            cfg.height = parse_u32_or(args[i + 1], cfg.height, 240, 2160)
+            i += 2
+        } else if a == "--density" && i + 1 < args.len() {
+            cfg.dot_density = parse_f32_or(args[i + 1], cfg.dot_density)
+            i += 2
+        } else if a == "--warmup" && i + 1 < args.len() {
+            cfg.warmup = parse_u32_or(args[i + 1], cfg.warmup, 0, 500)
+            i += 2
+        } else if a == "--frames" && i + 1 < args.len() {
+            cfg.frames = parse_u32_or(args[i + 1], cfg.frames, 1, 5000)
+            i += 2
+        } else if a == "--steps" && i + 1 < args.len() {
+            cfg.preview_steps = parse_u32_or(args[i + 1], cfg.preview_steps, 1, 600)
+            i += 2
+        } else if a == "--save" && i + 1 < args.len() {
+            cfg.save_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--bench" {
+            cfg.bench = true
+            i += 1
+        } else if a == "--vsync" {
+            cfg.uncapped = false
+            i += 1
+        } else if a == "--uncapped" {
+            cfg.uncapped = true
+            i += 1
+        } else if a == "--validate" {
+            cfg.validate = true
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    cfg
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) catch {
+        err => { std.sys.Stdio.eprintln("solaris_vk stdout error: ${err.path}") }
+    }
+}
+
+priv fn save_png(rgba: [u8], w: u32, h: u32, path: str) -> bool needs { std.sys.Fs } {
+    let data = Vec.with_capacity<u8>(rgba.len())
+    for i in 0..rgba.len() {
+        data.push(rgba[i])
+    }
+    let ext = vogelleiche_image.Extent3d { width: w, height: h, depth_or_array_layers: 1 }
+    let img = vogelleiche_image.Image.new(ext, .D2, move data, .Rgba8UnormSrgb)
+    let bytes: Vec<u8> = match try vogelleiche_image.encode_png(img) {
+        .Ok(b) => b
+        .Err(_) => []
+    }
+    if bytes.is_empty() { return false }
+    let wr = try std.sys.Fs.write(path, bytes)
+    wr.is_ok()
+}
+
+priv fn image_stats(rgba: [u8]) -> (u8, u8, u64) {
+    let mn: u8 = 255
+    let mx: u8 = 0
+    let sum: u64 = 0
+    let px = rgba.len() / 4
+    for i in 0..px {
+        let l = ((rgba[i * 4].to_u64() + rgba[i * 4 + 1].to_u64() + rgba[i * 4 + 2].to_u64()) / 3).to_u8()
+        if l < mn { mn = l }
+        if l > mx { mx = l }
+        sum += l.to_u64()
+    }
+    let avg = if px > 0 { sum / px } else { 0 }
+    (mn, mx, avg)
+}
+
+priv fn count_refl_entries(g: vogelleiche_web.GpuSvg3dGameState) -> u32 {
+    let total: u32 = 0
+    for t in 0..8 {
+        total += g.frame.refl_tier_counts[t]
+    }
+    total
+}
+
+priv fn pack_solaris_ubo(
+    g: vogelleiche_web.GpuSvg3dGameState,
+    w: u32,
+    h: u32,
+    draw_count: u32,
+    refl_count: u32,
+    dot_density: f32,
+) -> Vec<u8> {
+    let eye = vogelleiche_math.Vec3.new(g.frame.cam_pos[0], g.frame.cam_pos[1], g.frame.cam_pos[2])
+    let target = vogelleiche_math.Vec3.new(g.cam_tx, g.cam_ty, g.cam_tz)
+    let ahead = target.sub(eye).normalize()
+    let world_up = vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+    let right = ahead.cross(world_up).normalize()
+    let up = right.cross(ahead).normalize()
+
+    let fovy: f32 = (if g.cam_mode == 1 { 0.80 } else { 0.76 }) + g.fov_boost
+    let half = fovy * 0.5
+    let cs = std.f32.cos(half)
+    let fov_scale: f32 = if cs > 0.001 { std.f32.sin(half) / cs } else { 0.40 }
+    let aspect = if h > 0 { w.to_f32() / h.to_f32() } else { 16.0 / 9.0 }
+    let sun_dir = vogelleiche_math.Vec3.new(0.54, 0.78, 0.42).normalize()
+
+    let hp_frac: f32 = if g.max_hp > 0.001 { g.hp / g.max_hp } else { 0.0 }
+    let shield_frac: f32 = if g.max_shield > 0.001 { g.shield / g.max_shield } else { 0.0 }
+
+    let buf = std.bytes.Bytes.with_capacity(256)
+    // [0]: width, height, draw_count, refl_count
+    buf.push_u32_le(w)
+    buf.push_u32_le(h)
+    buf.push_u32_le(draw_count)
+    buf.push_u32_le(refl_count)
+    // [1]: eye.xyz, exposure
+    buf.push_u32_le(std.f32.to_bits(eye.x))
+    buf.push_u32_le(std.f32.to_bits(eye.y))
+    buf.push_u32_le(std.f32.to_bits(eye.z))
+    buf.push_u32_le(std.f32.to_bits(1.28))
+    // [2]: right.xyz, fov_scale
+    buf.push_u32_le(std.f32.to_bits(right.x))
+    buf.push_u32_le(std.f32.to_bits(right.y))
+    buf.push_u32_le(std.f32.to_bits(right.z))
+    buf.push_u32_le(std.f32.to_bits(fov_scale))
+    // [3]: up.xyz, aspect
+    buf.push_u32_le(std.f32.to_bits(up.x))
+    buf.push_u32_le(std.f32.to_bits(up.y))
+    buf.push_u32_le(std.f32.to_bits(up.z))
+    buf.push_u32_le(std.f32.to_bits(aspect))
+    // [4]: ahead.xyz, time
+    buf.push_u32_le(std.f32.to_bits(ahead.x))
+    buf.push_u32_le(std.f32.to_bits(ahead.y))
+    buf.push_u32_le(std.f32.to_bits(ahead.z))
+    buf.push_u32_le(std.f32.to_bits(g.time))
+    // [5]: sun_dir.xyz, dot_density
+    buf.push_u32_le(std.f32.to_bits(sun_dir.x))
+    buf.push_u32_le(std.f32.to_bits(sun_dir.y))
+    buf.push_u32_le(std.f32.to_bits(sun_dir.z))
+    buf.push_u32_le(std.f32.to_bits(dot_density))
+    // [6]: player_pos.xyz, hurt_flash
+    buf.push_u32_le(std.f32.to_bits(g.frame.player_pos[0]))
+    buf.push_u32_le(std.f32.to_bits(g.frame.player_pos[1]))
+    buf.push_u32_le(std.f32.to_bits(g.frame.player_pos[2]))
+    buf.push_u32_le(std.f32.to_bits(g.frame.hud_f[7]))
+    // [7]: aim_world.xyz, aim_active
+    buf.push_u32_le(std.f32.to_bits(g.frame.aim_world[0]))
+    buf.push_u32_le(std.f32.to_bits(g.frame.aim_world[1]))
+    buf.push_u32_le(std.f32.to_bits(g.frame.aim_world[2]))
+    buf.push_u32_le(std.f32.to_bits(g.frame.aim_world[3]))
+    // [8]: hp_frac, shield_frac, dash_frac, nova_frac
+    buf.push_u32_le(std.f32.to_bits(hp_frac))
+    buf.push_u32_le(std.f32.to_bits(shield_frac))
+    buf.push_u32_le(std.f32.to_bits(g.frame.hud_f[3]))
+    buf.push_u32_le(std.f32.to_bits(g.frame.hud_f[4]))
+    // [9]: boss_hp_frac, combo_frac, near_z, far_z
+    buf.push_u32_le(std.f32.to_bits(g.frame.hud_f[6]))
+    buf.push_u32_le(std.f32.to_bits(g.frame.hud_f[5]))
+    buf.push_u32_le(std.f32.to_bits(0.25))
+    buf.push_u32_le(std.f32.to_bits(110.0))
+    // [10]: score, wave, kills, game_over
+    buf.push_u32_le(g.frame.hud_u[0])
+    buf.push_u32_le(g.frame.hud_u[1])
+    buf.push_u32_le(g.frame.hud_u[2])
+    buf.push_u32_le(g.frame.hud_u[5])
+    // [11]: enemies_left, combo, compare_mode, flags
+    buf.push_u32_le(g.frame.hud_u[4])
+    buf.push_u32_le(g.frame.hud_u[3])
+    buf.push_u32_le(g.frame.hud_u[6])
+    buf.push_u32_le(0)
+    // [12..15]: reserved
+    for _ in 0..16 {
+        buf.push_u32_le(0)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+@derive(Copy)
+priv struct InputState {
+    k_w: bool
+    k_s: bool
+    k_a: bool
+    k_d: bool
+    k_q: bool
+    k_e: bool
+    k_space: bool
+    k_shift: bool
+    k_r: bool
+    mb_left: bool
+    mb_right: bool
+    pointer_active: bool
+    aim_ndc_x: f32
+    aim_ndc_y: f32
+}
+
+priv fn InputState.new() -> InputState {
+    InputState {
+        k_w: false
+        k_s: false
+        k_a: false
+        k_d: false
+        k_q: false
+        k_e: false
+        k_space: false
+        k_shift: false
+        k_r: false
+        mb_left: false
+        mb_right: false
+        pointer_active: false
+        aim_ndc_x: 0.0
+        aim_ndc_y: 0.0
+    }
+}
+
+priv fn run_solaris(cfg: SolarisConfig) -> u8 needs { vogelleiche_gpu_vulkan.VulkanFfi, std.sys.Stdio, std.sys.Fs } {
+    if !vogelleiche_gpu_vulkan.vulkan_is_available() {
+        write_stdout("solaris_vk: Vulkan unavailable\n")
+        return 1
+    }
+
+    let ctx = vogelleiche_gpu_vulkan.VulkanContext.create_with_validation(
+        .HighPerformance,
+        cfg.width,
+        cfg.height,
+        cfg.validate,
+    ) catch {
+        err => {
+            write_stdout("solaris_vk: VulkanContext.create failed: ${err.to_gpu_error().message()}\n")
+            return 1
+        }
+    }
+    defer { ctx.destroy() }
+
+    ctx.load_solaris_shaders() catch {
+        err => {
+            write_stdout("solaris_vk: load_solaris_shaders failed: ${err.message()}\n")
+            return 1
+        }
+    }
+
+    let g = vogelleiche_web.GpuSvg3dGameState.new()
+    vogelleiche_web.svg3d_game_init(mut g)
+    let linear_patches = vogelleiche_web.GpuSvg3dGameState.extract_linear_patches(g)
+    ctx.upload_solaris_patches(linear_patches.view_of()) catch {
+        err => {
+            write_stdout("solaris_vk: upload_solaris_patches failed: ${err.message()}\n")
+            return 1
+        }
+    }
+
+    let dev_name = ctx.device_info().name
+    write_stdout("SOLARIS 3D (Pure Blood Vulkan | 0 Tris | patches=${g.total_patches}) gpu=\"${dev_name}\"\n")
+
+    // Headless benchmark and/or PNG screenshot proof mode
+    if cfg.bench || !cfg.save_path.is_empty() {
+        for step_i in 0..cfg.preview_steps {
+            let btns: u32 = if step_i == 12 || step_i == 32 {
+                vogelleiche_web.BTN_FIRE | vogelleiche_web.BTN_GRAV_FLIP
+            } else if step_i % 6 == 0 {
+                vogelleiche_web.BTN_FIRE
+            } else {
+                0
+            }
+            let ang = step_i.to_f32() * 0.045
+            let ax = std.f32.sin(ang) * 0.32
+            let ay = std.f32.cos(ang) * 0.18
+            vogelleiche_web.svg3d_game_step(mut g, 16.0, 0.35, 0.18, ax, ay, 1, btns, cfg.width, cfg.height)
+        }
+        let draw_n = g.frame.stats[3]
+        let refl_n = count_refl_entries(g)
+        let ubo = pack_solaris_ubo(g, cfg.width, cfg.height, draw_n, refl_n, cfg.dot_density)
+
+        if cfg.bench {
+            let bs = ctx.bench_solaris(
+                ubo.view_of(),
+                g.instances,
+                g.draw_entries,
+                g.refl_entries,
+                cfg.warmup,
+                cfg.frames,
+            ) catch {
+                err => {
+                    write_stdout("solaris_vk: bench_solaris failed: ${err.message()}\n")
+                    return 1
+                }
+            }
+            let fps_w = bs.fps_x100 / 100
+            let fps_f = bs.fps_x100 % 100
+            let fps_fs = if fps_f < 10 { "0${fps_f}" } else { "${fps_f}" }
+            write_stdout("solaris_vk bench ${cfg.width}x${cfg.height} draw=${draw_n} refl=${refl_n} inst=${g.inst_count} gpu_avg=${bs.gpu_avg_us}us wall_avg=${bs.wall_avg_us}us fps=${fps_w}.${fps_fs}\n")
+        }
+
+        if !cfg.save_path.is_empty() {
+            let n_bytes = cfg.width.to_u64() * cfg.height.to_u64() * 4
+            let rgba: Vec<u8> = Vec.filled(n_bytes, 0)
+            let st = ctx.render_solaris_frame(
+                ubo.view_of(),
+                g.instances,
+                g.draw_entries,
+                g.refl_entries,
+                mut rgba.view_of_mut(),
+            ) catch {
+                err => {
+                    write_stdout("solaris_vk: render_solaris_frame failed: ${err.message()}\n")
+                    return 1
+                }
+            }
+            let (mn, mx, avg) = image_stats(rgba.view_of())
+            write_stdout("solaris_vk render ${cfg.width}x${cfg.height} draw=${draw_n} refl=${refl_n} gpu_us=${st.gpu_time_us} lum=${mn}..${mx} avg=${avg}\n")
+            if !save_png(rgba.view_of(), cfg.width, cfg.height, cfg.save_path) {
+                write_stdout("solaris_vk: failed to save ${cfg.save_path}\n")
+                return 1
+            }
+            write_stdout("saved ${cfg.save_path}\n")
+        }
+        return 0
+    }
+
+    // Interactive Native Vulkan Window Mode
+    let cur_w = cfg.width
+    let cur_h = cfg.height
+    let win = vogelleiche_gpu_vulkan.VulkanWindow.create(
+        ctx,
+        "SOLARIS 3D | Pure Blood Vulkan (0 Tris) | WASD Move | Mouse Aim | LMB Fire | RMB Nova | Shift Dash | C Cam | R Restart",
+        cur_w,
+        cur_h,
+        !cfg.uncapped,
+    ) catch {
+        err => {
+            write_stdout("solaris_vk: VulkanWindow.create failed: ${err.to_gpu_error().message()}\n")
+            return 1
+        }
+    }
+    defer { win.destroy() }
+
+    if cfg.uncapped {
+        win.set_prefer_immediate(true) catch {
+            err => { write_stdout("solaris_vk: immediate mode unavailable: ${err.message()}\n") }
+        }
+    }
+
+    let inp = InputState.new()
+    let running = true
+    let last_us = vogelleiche_gpu_vulkan.vulkan_now_us()
+    let fps_timer_us = last_us
+    let fps_frames: u64 = 0
+
+    while running {
+        let evs = win.poll_platform_events() catch {
+            err => {
+                write_stdout("solaris_vk: poll failed: ${err.to_gpu_error().message()}\n")
+                []
+            }
+        }
+        for ev in evs {
+            match ev {
+                .WindowCloseRequested { .. } => { running = false }
+                .WindowResized { physical_width, physical_height, .. } => {
+                    if physical_width >= 320 && physical_height >= 240 {
+                        cur_w = physical_width
+                        cur_h = physical_height
+                    }
+                }
+                .CursorMoved { physical_position, .. } => {
+                    let fw = if cur_w > 0 { cur_w.to_f32() } else { 1280.0 }
+                    let fh = if cur_h > 0 { cur_h.to_f32() } else { 720.0 }
+                    inp.aim_ndc_x = (physical_position.x / fw) * 2.0 - 1.0
+                    inp.aim_ndc_y = 1.0 - (physical_position.y / fh) * 2.0
+                    inp.pointer_active = true
+                }
+                .MouseInput { button, state, .. } => {
+                    let pressed = state == .Pressed
+                    match button {
+                        .Left => { inp.mb_left = pressed }
+                        .Right => { inp.mb_right = pressed }
+                        _ => {}
+                    }
+                }
+                .KeyboardInput { key_code, state, repeat, .. } => {
+                    let pressed = state == .Pressed
+                    match key_code {
+                        .Escape => { if pressed { running = false } }
+                        .KeyW => { inp.k_w = pressed }
+                        .ArrowUp => { inp.k_w = pressed }
+                        .KeyS => { inp.k_s = pressed }
+                        .ArrowDown => { inp.k_s = pressed }
+                        .KeyA => { inp.k_a = pressed }
+                        .ArrowLeft => { inp.k_a = pressed }
+                        .KeyD => { inp.k_d = pressed }
+                        .ArrowRight => { inp.k_d = pressed }
+                        .KeyQ => { inp.k_q = pressed }
+                        .KeyE => { inp.k_e = pressed }
+                        .Space => { inp.k_space = pressed }
+                        .ShiftLeft => { inp.k_shift = pressed }
+                        .ShiftRight => { inp.k_shift = pressed }
+                        .KeyR => { inp.k_r = pressed }
+                        .KeyC => {
+                            if pressed && !repeat {
+                                let _ = vogelleiche_web.svg3d_game_cycle_camera(mut g)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !running { break }
+
+        let now_us = vogelleiche_gpu_vulkan.vulkan_now_us()
+        let dt_us = if now_us > last_us { now_us - last_us } else { 1000 }
+        last_us = now_us
+        let dt_ms = dt_us.to_f32() * 0.001
+
+        let move_f: f32 = (if inp.k_w { 1.0 } else { 0.0 }) - (if inp.k_s { 1.0 } else { 0.0 })
+        let move_r: f32 = (if inp.k_d { 1.0 } else { 0.0 }) - (if inp.k_a { 1.0 } else { 0.0 })
+
+        let buttons: u32 = 0
+        if inp.mb_left || inp.k_space { buttons = buttons | vogelleiche_web.BTN_FIRE }
+        if inp.mb_right { buttons = buttons | vogelleiche_web.BTN_GRAV_FLIP }
+        if inp.k_shift { buttons = buttons | vogelleiche_web.BTN_DASH }
+        if inp.k_q { buttons = buttons | vogelleiche_web.BTN_TURN_L }
+        if inp.k_e { buttons = buttons | vogelleiche_web.BTN_TURN_R }
+        if inp.k_r { buttons = buttons | vogelleiche_web.BTN_RESTART }
+
+        vogelleiche_web.svg3d_game_step(
+            mut g,
+            dt_ms,
+            move_f,
+            move_r,
+            inp.aim_ndc_x,
+            inp.aim_ndc_y,
+            if inp.pointer_active { 1 } else { 0 },
+            buttons,
+            cur_w,
+            cur_h,
+        )
+
+        let draw_n = g.frame.stats[3]
+        let refl_n = count_refl_entries(g)
+        let ubo = pack_solaris_ubo(g, cur_w, cur_h, draw_n, refl_n, cfg.dot_density)
+        let _ = ctx.present_solaris_frame(
+            win,
+            ubo.view_of(),
+            g.instances,
+            g.draw_entries,
+            g.refl_entries,
+        ) catch {
+            err => {
+                write_stdout("solaris_vk: present failed: ${err.message()}\n")
+                break
+            }
+        }
+
+        fps_frames += 1
+        let elapsed_us = if now_us > fps_timer_us { now_us - fps_timer_us } else { 0 }
+        if elapsed_us >= 250000 {
+            let fps = (fps_frames * 1000000) / elapsed_us
+            let status = if g.game_over != 0 { "GAME OVER [R to Restart]" } else { "0 TRIS" }
+            let title = "SOLARIS 3D | Wave ${g.wave} | Score ${g.score} | Kills ${g.kills} | x${g.combo} | Hostiles ${g.frame.hud_u[4]} | ${fps} FPS | ${status}"
+            win.set_title(title) catch {
+                err => { write_stdout("solaris_vk: set_title failed: ${err.to_gpu_error().message()}\n") }
+            }
+            fps_frames = 0
+            fps_timer_us = now_us
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cfg = parse_args(args.view_of())
+        provide { vogelleiche_gpu_vulkan.VulkanFfi } {
+            run_solaris(cfg)
+        }
+    }
+}
