@@ -6,10 +6,10 @@ pub fn vl_state_size() -> u32 {
     std.mem.size_of<DemoEngine>().to_u32()
 }
 
-/// Initialize or switch the active demo (`0 = Blood Arena`, `1 = Space Arcade`, `2 = PBR 3D Orbit`).
+/// Initialize or switch the active demo (`0 = Blood Arena`, `1 = Space Arcade`, `2 = PBR 3D Orbit`, `3 = Mote Splats`).
 @export("vl_init")
 pub fn vl_init(mut s: DemoEngine, demo_id: u32, width: u32, height: u32) -> u32 {
-    s.demo_id = if demo_id > DEMO_PBR3D { DEMO_ARENA } else { demo_id }
+    s.demo_id = if demo_id > DEMO_MOTE { DEMO_ARENA } else { demo_id }
     s.width = if width == 0 { 640 } else { width }
     s.height = if height == 0 { 360 } else { height }
     s.time = 0.0
@@ -21,6 +21,8 @@ pub fn vl_init(mut s: DemoEngine, demo_id: u32, width: u32, height: u32) -> u32 
         arena_init(mut s)
     } else if s.demo_id == DEMO_SPACE {
         space_init(mut s)
+    } else if s.demo_id == DEMO_PBR3D {
+        pbr3d_init(mut s)
     } else {
         pbr3d_init(mut s)
     }
@@ -55,7 +57,7 @@ pub fn vl_tick(
     } else if s.demo_id == DEMO_SPACE {
         space_step(mut s, dt, right, buttons)
         space_render(s, mut fb, w, h)
-    } else {
+    } else if s.demo_id == DEMO_PBR3D {
         pbr3d_step(mut s, dt, forward, right, mouse_dx, mouse_dy, buttons)
         pbr3d_render(mut s, mut fb, w, h)
     }
@@ -117,11 +119,13 @@ pub fn vl_tick_gpu(
         arena_step(mut s, dt, forward, right, mouse_dx, mouse_dy, buttons)
     } else if s.demo_id == DEMO_SPACE {
         space_step(mut s, dt, right, buttons)
-    } else {
+    } else if s.demo_id == DEMO_PBR3D {
         pbr3d_step(mut s, dt, forward, right, mouse_dx, mouse_dy, buttons)
     }
 
-    emit_gpu_frame(s, mut st)
+    if s.demo_id != DEMO_MOTE {
+        emit_gpu_frame(s, mut st)
+    }
     s.prev_buttons = buttons
     1
 }
@@ -327,4 +331,102 @@ pub fn vl_emit_ui_rich(
 pub fn vl_emit_terrain_instances(s: DemoEngine, mut batch: vogelleiche_web.GpuInstanceBatch) -> u32 {
     emit_terrain_instances(s, mut batch)
     batch.count
+}
+
+/// Byte size of `GpuMoteState` (`577,920B` matching `[Contract-Mote]`) for one-time WASM allocation.
+@export("vl_mote_state_size")
+pub fn vl_mote_state_size() -> u32 {
+    std.mem.size_of<vogelleiche_web.GpuMoteState>().to_u32()
+}
+
+/// Byte size of `GpuMoteCpuScratch` (only allocated when using CPU/WebGL2 fallback on Mote demo).
+@export("vl_mote_cpu_scratch_size")
+pub fn vl_mote_cpu_scratch_size() -> u32 {
+    std.mem.size_of<vogelleiche_web.GpuMoteCpuScratch>().to_u32()
+}
+
+/// Initialize the procedural Mote Splats engine (`0=Planet, 1=Marbles, 2=Overhang`).
+@export("vl_mote_init")
+pub fn vl_mote_init(mut m: vogelleiche_web.GpuMoteState, scene_kind: u32) -> u32 {
+    vogelleiche_web.mote_init(mut m, scene_kind)
+    m.splat_count
+}
+
+/// Step Mote camera fly / orbit-dive / sun arc and update the 256B `MoteFrameUniform` block.
+@export("vl_mote_step")
+pub fn vl_mote_step(
+    mut m: vogelleiche_web.GpuMoteState,
+    dt_ms: f32,
+    forward: f32,
+    right: f32,
+    mouse_dx: f32,
+    mouse_dy: f32,
+    buttons: u32,
+    vp_w: u32,
+    vp_h: u32,
+) -> u32 {
+    vogelleiche_web.mote_step(mut m, dt_ms * 0.001, forward, right, mouse_dx, mouse_dy, buttons, vp_w, vp_h)
+    m.frame_index
+}
+
+/// Cycle procedural Mote scene (`Planet Terrain` -> `Marbles` -> `Overhang Cliff`).
+@export("vl_mote_switch_scene")
+pub fn vl_mote_switch_scene(mut m: vogelleiche_web.GpuMoteState) -> u32 {
+    let next = (m.scene_kind + 1) % vogelleiche_web.MOTE_SCENE_COUNT
+    vogelleiche_web.mote_rebuild_scene(mut m, next)
+    m.scene_kind
+}
+
+/// Toggle any `MOTE_FLAG_*` bit (`4=NO_CLOSING, 8=NO_FILTER, 32=MAGENTA_SKY, 64=SHOW_PAGES, 128=COLOURED_BOUNCE, 512=TEMPORAL_AA`).
+@export("vl_mote_toggle_flag")
+pub fn vl_mote_toggle_flag(mut m: vogelleiche_web.GpuMoteState, bit: u32) -> u32 {
+    vogelleiche_web.mote_toggle_flag(mut m, bit)
+}
+
+/// Trigger smooth orbit-to-ground dive camera swoop.
+@export("vl_mote_trigger_dive")
+pub fn vl_mote_trigger_dive(mut m: vogelleiche_web.GpuMoteState) -> u32 {
+    vogelleiche_web.mote_trigger_dive(mut m)
+    m.dive_active
+}
+
+/// Toggle sun arc animation.
+@export("vl_mote_toggle_sun")
+pub fn vl_mote_toggle_sun(mut m: vogelleiche_web.GpuMoteState) -> u32 {
+    vogelleiche_web.mote_toggle_sun(mut m)
+}
+
+/// Render Mote Splats via Pure-Blood CPU software fallback into packed RGBA `fb`.
+@export("vl_mote_render_cpu")
+pub fn vl_mote_render_cpu(
+    m: vogelleiche_web.GpuMoteState,
+    mut scratch: vogelleiche_web.GpuMoteCpuScratch,
+    mut fb: [u32],
+    width: u32,
+    height: u32,
+) -> u32 {
+    vogelleiche_web.mote_render_cpu(m, mut scratch, mut fb, width, height)
+}
+
+/// Query Mote telemetry & exact linear-memory byte offsets inside `GpuMoteState`.
+@export("vl_mote_stat")
+pub fn vl_mote_stat(m: vogelleiche_web.GpuMoteState, stat_id: u32) -> u32 {
+    match stat_id {
+        0 => m.splat_count,
+        1 => m.page_count,
+        2 => m.hull_count,
+        3 => m.scene_kind,
+        4 => m.scene_version,
+        5 => m.flags,
+        6 => m.sun_anim,
+        7 => m.dive_active,
+        8 => vogelleiche_web.MOTE_OFF_UNIFORMS,
+        9 => vogelleiche_web.MOTE_OFF_PAGES,
+        10 => vogelleiche_web.MOTE_OFF_SPLATS,
+        11 => vogelleiche_web.MOTE_OFF_HULLS,
+        12 => vogelleiche_web.MOTE_OFF_CHART_HEIGHT,
+        13 => vogelleiche_web.MOTE_OFF_CHART_ALBEDO,
+        14 => m.chart_res,
+        _ => 0,
+    }
 }

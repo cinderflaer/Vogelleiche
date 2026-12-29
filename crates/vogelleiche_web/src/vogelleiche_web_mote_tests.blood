@@ -1,0 +1,102 @@
+namespace vogelleiche_web
+
+test "mote contract struct sizes and offsets match spec" {
+    assert(std.mem.size_of<GpuMoteSplat>().to_u32() == GPU_MOTE_SPLAT_SIZE)
+    assert(std.mem.size_of<GpuMotePage>().to_u32() == GPU_MOTE_PAGE_SIZE)
+    assert(std.mem.size_of<GpuMoteHullBlock>().to_u32() == GPU_MOTE_HULL_SIZE)
+    assert(std.mem.size_of<GpuMoteUniforms>().to_u32() == GPU_MOTE_UNIFORMS_SIZE)
+    assert(std.mem.size_of<GpuMoteState>().to_u32() == 577920)
+}
+
+test "mote packing round-trips preserve position, slide, normal, rough, color, bend" {
+    let ps = mote_pack_place_slide(0.25, 0.5, 0.75, -1.25)
+    assert(abs_f32(mote_unpack_place_x(ps) - 0.25) < 0.01)
+    assert(abs_f32(mote_unpack_place_y(ps) - 0.5) < 0.01)
+    assert(abs_f32(mote_unpack_place_z(ps) - 0.75) < 0.01)
+    assert(abs_f32(mote_unpack_slide(ps) + 1.25) < 0.03)
+
+    let nr = mote_pack_normal_rough(0.0, 1.0, 0.0, 0.4, 0.6)
+    assert(abs_f32(mote_unpack_normal_y(nr) - 1.0) < 0.01)
+    assert(abs_f32(mote_unpack_rough(nr) - 0.4) < 0.08)
+
+    let nr2 = mote_pack_normal_rough(0.57735, -0.57735, -0.57735, 0.2, 0.5)
+    assert(abs_f32(mote_unpack_normal_x(nr2) - 0.57735) < 0.02)
+    assert(abs_f32(mote_unpack_normal_y(nr2) + 0.57735) < 0.02)
+    assert(abs_f32(mote_unpack_normal_z(nr2) + 0.57735) < 0.02)
+
+    let cb = mote_pack_colour_bend(0.25, 0.64, 0.81, 0.5, 0.25)
+    assert(abs_f32(mote_unpack_colour_r(cb) - 0.25) < 0.02)
+    assert(abs_f32(mote_unpack_colour_g(cb) - 0.64) < 0.02)
+    assert(abs_f32(mote_unpack_colour_b(cb) - 0.81) < 0.02)
+    assert(abs_f32(mote_unpack_bend(cb) - 0.5) < 0.08)
+}
+
+test "mote scenes build valid splats, pages, hulls, and render non-empty cpu frames" {
+    let st = GpuMoteState {
+        uniforms: GpuMoteUniforms {
+            eye_at: [0; 3], focal: 0.0, eye_rest: [0.0; 3], unit: MOTE_UNIT,
+            right: [1.0, 0.0, 0.0], width: 640.0, up: [0.0, 1.0, 0.0], height: 360.0,
+            ahead: [0.0, 0.0, -1.0], near: 0.12, sun: [0.0, 1.0, 0.0], radius: 1.38,
+            middle: [0.0; 3], exposure: 1.15, shift: [0.0; 2], blend: 1.0, haze: 0.02,
+            prev_right: [1.0, 0.0, 0.0], bounce: 0.42, prev_up: [0.0, 1.0, 0.0], time: 0.0,
+            prev_ahead: [0.0, 0.0, -1.0], detail: 1.0, eye_delta: [0.0; 3], planet_radius: 6371000.0,
+            flags: 0, splat_count: 0, page_count: 0, hull_count: 0,
+            frame_index: 0, chart_res: 64, chart_extent_bits: 0, sun_elevation_bits: 0,
+            sky_zenith: [0.14, 0.34, 0.76], haze_far: 96.0, sky_horizon: [0.64, 0.76, 0.92], spacing: 0.36,
+        },
+        scene_kind: 0, scene_version: 0, page_count: 0, splat_count: 0,
+        hull_count: 0, chart_res: 64, flags: 0, sun_anim: 0,
+        dive_t: 0.0, dive_active: 0, sun_angle: 0.62, frame_index: 0,
+        cam_x: 0.0, cam_y: 4.0, cam_z: 10.0, cam_yaw: 0.0, cam_pitch: -0.2,
+        prev_cam_x: 0.0, prev_cam_y: 4.0, prev_cam_z: 10.0,
+        prev_right: [1.0, 0.0, 0.0], pad_pr: 0.0, prev_up: [0.0, 1.0, 0.0], pad_pu: 0.0,
+        prev_ahead: [0.0, 0.0, -1.0], pad_pa: 0.0,
+        pages: [GpuMotePage {
+            origin_cell: [0; 3], size: 1.0, centre: [0.0; 3], reach: 1.0,
+            axis: [0.0, 1.0, 0.0], spread: 1.0, spacing: 0.25, slide: 0.0, count: 0, hull_lo: 0,
+        }; 64],
+        splats: [GpuMoteSplat {
+            place_slide: 0, normal_rough: 0, colour_bend: 0, elder_look: 0,
+            page_idx: 0, light_ao: 255, flags: 0, reserved: 0,
+        }; 16384],
+        hulls: [GpuMoteHullBlock { min_rel: [0.0; 3], pad0: 0.0, max_rel: [0.0; 3], page_idx: 0 }; 512],
+        chart_height: [0.0; 4096],
+        chart_albedo: [0; 4096],
+    }
+
+    let scratch = GpuMoteCpuScratch {
+        depth: [100000.0; 57600],
+        id_buf: [-1; 57600],
+    }
+    let fb_vec = std.Vec.with_capacity<u32>(320 * 180)
+    for _ in 0..(320 * 180) { fb_vec.push(0) }
+    let fb = fb_vec.view_of_mut()
+
+    for scene in 0..3 {
+        mote_init(mut st, scene.to_u32())
+        assert(st.page_count > 0 && st.page_count <= 64)
+        assert(st.splat_count > 5000 && st.splat_count <= 16384)
+        assert(st.hull_count > 0 && st.hull_count <= 512)
+        mote_step(mut st, 0.016, 0.0, 0.0, 0.0, 0.0, 0, 320, 180)
+        let drawn = mote_render_cpu(st, mut scratch, mut fb, 320, 180)
+        assert(drawn > 1000)
+        let first = fb[0]
+        let diff: u32 = 0
+        let i: u64 = 0
+        while i < fb.len() {
+            if fb[i] != first { diff += 1 }
+            i += 37
+        }
+        assert(diff > 100)
+    }
+
+    // Verify toggles flip cleanly.
+    let f0 = mote_toggle_flag(mut st, MOTE_FLAG_MAGENTA_SKY)
+    assert((f0 & MOTE_FLAG_MAGENTA_SKY) != 0)
+    assert(mote_toggle_sun(mut st) == 1)
+    mote_trigger_dive(mut st)
+    assert(st.dive_active == 1)
+    let px0 = st.cam_x
+    mote_step(mut st, 0.05, 0.0, 0.0, 0.0, 0.0, 0, 640, 360)
+    assert(abs_f32(st.cam_x - px0) > 0.01)
+}
