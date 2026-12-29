@@ -10,7 +10,7 @@
 Real, virtual, and fixed-timestep clocks, timers, and stopwatches.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `8` `.blood` files · `1,297` lines · `8/8` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_platform`](../vogelleiche_platform/README.md)
 

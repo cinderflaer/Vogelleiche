@@ -10,7 +10,7 @@
 Standalone Pure-Blood linear algebra, rotations, directions, isometries, rectangles, and interpolation math.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `16` `.blood` files · `4,732` lines · `15/15` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** None (`std` only)
 

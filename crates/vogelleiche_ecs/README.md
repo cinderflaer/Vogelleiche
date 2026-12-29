@@ -10,7 +10,7 @@
 Zero-unsafe Entity Component System kernel: generational entities, change ticks, byte-backed columnar storage, archetypes, world, queries, events, schedules, hierarchy, reactive observers, component lifecycle hooks, and conflict-free parallel wave execution.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `27` `.blood` files · `8,611` lines · `42/42` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_ptr`](../vogelleiche_ptr/README.md), [`vogelleiche_platform`](../vogelleiche_platform/README.md), [`vogelleiche_utils`](../vogelleiche_utils/README.md), [`vogelleiche_tasks`](../vogelleiche_tasks/README.md)
 

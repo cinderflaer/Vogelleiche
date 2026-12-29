@@ -10,7 +10,7 @@
 Pure-Blood UI layout engine (Flexbox, CSS Grid, Block, Absolute positioning), responsive units & geometry, visual components, z-ordered rounded-corner picking & focus, intrinsic leaf measurement, and multi-space color gradients.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `9` `.blood` files · `5,064` lines · `10/10` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** `vogelleiche_math`, `vogelleiche_color`, `vogelleiche_ecs`, `vogelleiche_app`, `vogelleiche_asset`, `vogelleiche_image`, `vogelleiche_text`, `vogelleiche_sprite`, `vogelleiche_picking`, `vogelleiche_input_focus`
 

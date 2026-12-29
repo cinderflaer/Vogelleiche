@@ -2,7 +2,11 @@
 
 All notable changes to **Vogelleiche** are recorded here.
 
-## `feat/gpu-roadmap-complete`: Complete GPU Roadmap (R2 Pipeline, Validation & Pure-Blood Bridges)
+## `v0.1.0`: Native Vulkan 1.2+ & Browser WebGPU/WebGL2 Hardware GPU Support (Blood `v0.0.26`)
+
+> Version reset to `v0.1.0` for the first hardware-GPU release on Blood `v0.0.26` (superseding the CPU-only `v0.20.0`/`v0.21.0` pre-GPU prototypes).
+
+### Round 2 — Complete GPU Roadmap (R2 Pipeline, Validation & Pure-Blood Bridges)
 
 - **Core GPU contracts & expanded SPIR-V 1.3 (`vogelleiche_render`, `vogelleiche_shader`, `caps: []`, 0 `std.Unsafe`)**:
   - Added `gpu_r2.blood` (`GpuCsmUniforms` 224B, `GpuSsaoUniforms` 48B, `GpuMotionBlurUniforms` 80B, `GpuMorphWeights` 32B, `GpuSolariReservoir` 48B, `GpuUiRichQuad` 128B), `RenderGraph.compile_gpu_plan()`, and procedural normal/AO/emissive maps.
@@ -28,7 +32,7 @@ All notable changes to **Vogelleiche** are recorded here.
   - Verified GitHub Actions `GPU CI` green on `main`.
 - **Verified workspace gate**: `73` library packages (`72/73` `caps: []`), `9` examples, `671` `.blood` files (`178,539` LOC), `168` `.wesl` shaders (`28,346` lines), `9,513` C11 lines, `0` `std.Unsafe` hits, **`645/645` tests passing** (`blood test --all-reaching`), `blood check` ok, `blood lint` exit 0 (0 warnings).
 
-## `feat/gpu-support`: Real Hardware GPU Support (Vulkan 1.2+ & WebGPU/WebGL2)
+### Round 1 — Real Hardware GPU Support (Vulkan 1.2+ & WebGPU/WebGL2)
 
 - **Pure-Blood GPU contracts, SPIR-V 1.3 emitter & WGSL→SPIR-V compiler (`caps: []`, 0 `std.Unsafe`)**:
   - `vogelleiche_render`: `gpu_frame.blood` (`GpuVertex3d` 48B, `GpuVertex2d` 32B, `GpuSceneUniforms` 176B std140, `GpuFramePacket`), `gpu_texture.blood` (`GpuTextureData`, `GpuSamplerDesc`, `GpuMaterialMaps`, `GpuShadowUniforms` 80B, procedural textures/atlases), `gpu_post.blood` (`Rgba16Float`, `GpuPostProcessUniforms` 64B, `GpuRenderGraphPlan`, `GpuUiQuad`, `GpuGlyphAtlasBridge`), and `gpu_compute.blood` (`GpuInstanceData` 80B, `GpuSkinVertex3d` 80B, `GpuBonePalette`, `GpuParticle` 64B, `GpuCullSphere`/`GpuCullUniforms`).

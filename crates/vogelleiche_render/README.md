@@ -10,7 +10,7 @@
 Core renderer architecture for Vogelleiche: backend settings and MSAA configuration, render graph DAG scheduling with typed slot routing and sub-graphs, sorted and binned render phases with batch merging, CPU-side GPU staging buffers and coalescing slab allocator, queued pipeline cache with shader invalidation cascades, transient texture pooling and eviction, view targets with A/B ping-pong post-processing swaps, and bundled core WESL shaders.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `9` `.blood` files · `3,389` lines · `11` `.wesl` shaders · `11/11` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_color`](../vogelleiche_color/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_app`](../vogelleiche_app/README.md), [`vogelleiche_image`](../vogelleiche_image/README.md), [`vogelleiche_mesh`](../vogelleiche_mesh/README.md), [`vogelleiche_shader`](../vogelleiche_shader/README.md), [`vogelleiche_camera`](../vogelleiche_camera/README.md), [`vogelleiche_extract`](../vogelleiche_extract/README.md), [`vogelleiche_window`](../vogelleiche_window/README.md), [`vogelleiche_transform`](../vogelleiche_transform/README.md)
 

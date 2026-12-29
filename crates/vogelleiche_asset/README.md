@@ -10,7 +10,7 @@
 Zero-unsafe asset management pipeline: generational asset IDs, virtual asset path parsing and resolution, reference-counted handles with drop notifications, typed generational asset storage with lifecycle events, in-memory and capability-based filesystem readers, metadata sidecars, and an extension-dispatching asset server with recursive dependency tracking and hot-reload queues.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `14` `.blood` files · `2,965` lines · `15/15` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** none (`std` only)
 

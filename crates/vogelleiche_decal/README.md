@@ -8,7 +8,7 @@
 3D OBB-projected decals with angle/lifetime fade, bounded ring-buffer pooling, exact frustum/layer culling, and `decal/forward.wesl`-compatible extraction buffers.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_shape`](../vogelleiche_shape/README.md), [`vogelleiche_color`](../vogelleiche_color/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_transform`](../vogelleiche_transform/README.md), [`vogelleiche_camera`](../vogelleiche_camera/README.md), [`vogelleiche_time`](../vogelleiche_time/README.md), [`vogelleiche_app`](../vogelleiche_app/README.md)
 
 ## Modules

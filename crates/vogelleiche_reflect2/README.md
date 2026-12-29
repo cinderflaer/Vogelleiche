@@ -10,7 +10,7 @@
 Reflection v2 type metadata, safe runtime reflection handles (`Reflect2Value` / `Reflect2Ref` / `Reflect2Mut`), type registry with default factories and custom `TypeData`, path navigation, structural diff/patching, and schema-guided JSON serialization.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `6` `.blood` files · `3,613` lines · `8/8` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_annotations`](../vogelleiche_annotations/README.md), [`vogelleiche_platform`](../vogelleiche_platform/README.md), [`vogelleiche_ptr`](../vogelleiche_ptr/README.md), [`vogelleiche_reflect`](../vogelleiche_reflect/README.md), [`vogelleiche_utils`](../vogelleiche_utils/README.md)
 

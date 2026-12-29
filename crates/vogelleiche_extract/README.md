@@ -10,7 +10,7 @@
 Main-world to render-world entity synchronization and frame-boundary component/resource extraction pipeline.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `3` source `.blood` files · `1,237` lines · `3/3` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_ecs`](../vogelleiche_ecs/README.md)
 

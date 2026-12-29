@@ -10,7 +10,7 @@
 Zero-dependency standard reflection metadata annotations shared across Vogelleiche tools and inspectors.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `3` `.blood` files · `168` lines · `3/3` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** None (`std` only)
 

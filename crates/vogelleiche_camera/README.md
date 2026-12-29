@@ -10,7 +10,7 @@
 Camera components, reverse-Z perspective and orthographic projections, bounding primitives, frustum culling, render layers, and ECS visibility propagation.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `6` `.blood` files · `3,575` lines · `13/13` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_shape`](../vogelleiche_shape/README.md), [`vogelleiche_color`](../vogelleiche_color/README.md), [`vogelleiche_transform`](../vogelleiche_transform/README.md), [`vogelleiche_window`](../vogelleiche_window/README.md), [`vogelleiche_asset`](../vogelleiche_asset/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_mesh`](../vogelleiche_mesh/README.md)
 

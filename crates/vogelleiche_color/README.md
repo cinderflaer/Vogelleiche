@@ -10,7 +10,7 @@
 All 13 perceptual and display color spaces, exact gamut conversions, color operations, and 434 palette constants.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `24` `.blood` files · `5,445` lines · `12/12` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** None (`std` only)
 

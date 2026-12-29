@@ -10,7 +10,7 @@
 Pure-Blood RON (Rusty Object Notation) parser/pretty-printer, reflected `WorldFilter`, filtered `DynamicWorldBuilder`, `WorldAsset` (`.scn.ron` / `.scn.json`) serialization, `AssetServer` loader integration, and hot-reload `WorldAssetSpawner`.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `6` `.blood` files · `3,216` lines · `7/7` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_asset`](../vogelleiche_asset/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_platform`](../vogelleiche_platform/README.md), [`vogelleiche_reflect`](../vogelleiche_reflect/README.md), [`vogelleiche_scene`](../vogelleiche_scene/README.md), [`vogelleiche_utils`](../vogelleiche_utils/README.md)
 

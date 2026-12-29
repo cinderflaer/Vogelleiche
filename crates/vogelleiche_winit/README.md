@@ -10,7 +10,7 @@
 Platform-agnostic winit event-loop configuration, bidirectional window ID/entity mapping, raw platform event translation, reactive wait-deadline scheduling, and `App` runner plugin.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `6` `.blood` files · `1,288` lines · `6/6` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_app`](../vogelleiche_app/README.md), [`vogelleiche_input`](../vogelleiche_input/README.md), [`vogelleiche_window`](../vogelleiche_window/README.md), [`vogelleiche_platform`](../vogelleiche_platform/README.md)
 

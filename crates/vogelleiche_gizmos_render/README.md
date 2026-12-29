@@ -10,7 +10,7 @@
 2D and 3D debug line gizmo rendering for Vogelleiche: 80-byte std140 `LineGizmoUniform` and 32-byte `LineGizmoVertex` GPU packing, `LineGizmoPipelineKey` 2D/3D shader-def specialization, `GizmoLineJoint` corner geometry modes, `GizmoRenderBatch` extraction from `vogelleiche_gizmos.GizmoBuffer` with miter, bevel, and round joint tessellation, `GizmoRenderPlugin`, and both bundled gizmo WESL shader modules (`lines.wesl`, `line_joints.wesl`).
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `5` `.blood` files · `738` lines · `2` `.wesl` shaders · `4/4` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_color`](../vogelleiche_color/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_app`](../vogelleiche_app/README.md), [`vogelleiche_asset`](../vogelleiche_asset/README.md), [`vogelleiche_mesh`](../vogelleiche_mesh/README.md), [`vogelleiche_shader`](../vogelleiche_shader/README.md), [`vogelleiche_camera`](../vogelleiche_camera/README.md), [`vogelleiche_transform`](../vogelleiche_transform/README.md), [`vogelleiche_gizmos`](../vogelleiche_gizmos/README.md), [`vogelleiche_render`](../vogelleiche_render/README.md), [`vogelleiche_core_pipeline`](../vogelleiche_core_pipeline/README.md), [`vogelleiche_pbr`](../vogelleiche_pbr/README.md), [`vogelleiche_sprite_render`](../vogelleiche_sprite_render/README.md)
 

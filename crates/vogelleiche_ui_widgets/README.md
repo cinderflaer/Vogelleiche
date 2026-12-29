@@ -10,7 +10,7 @@
 Headless, accessible UI widgets for Vogelleiche following controlled external state management: `Activate` and `ValueChange<T>` events, `InteractionDisabled`/`Checked`/`Pressed` state components, `Button`, `Checkbox`, `RadioButton`/`RadioGroup`, `Slider` (range clamping, precision rounding, stepping, track click & drag), `Scrollbar` (`CoreScrollbarThumb`, thumb layout & drag-to-scroll mapping), `MenuPopup`/`MenuItem`/`MenuAction`, `Popover` (anchor-relative positioning with viewport flip & clamping), and `UiWidgetsPlugins`.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `10` `.blood` files · `2,217` lines · `8/8` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_color`](../vogelleiche_color/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_app`](../vogelleiche_app/README.md), [`vogelleiche_input_focus`](../vogelleiche_input_focus/README.md), [`vogelleiche_a11y`](../vogelleiche_a11y/README.md), [`vogelleiche_ui`](../vogelleiche_ui/README.md)
 

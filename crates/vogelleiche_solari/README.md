@@ -10,7 +10,7 @@
 Raytraced realtime direct/indirect lighting and progressive reference pathtracing for Vogelleiche: `SolariPlugins`, `RaytracingMesh3d` / `RaytracingMaterial3d`, `SolariLighting` (48-byte uniform packing), `Pathtracer`, `PresampleLightSample` (16-byte GPU packing), ReSTIR DI/GI `Reservoir` (48-byte GPU packing) with streaming RIS `ReservoirBuilder` and confidence-capped `merge_reservoirs`, `WorldCacheKey` PCG/Jenkins spatial hashing and `WorldCacheTable` EMA radiance cache, `BlasHandle` / `TlasInstance` / `SolariSceneBindings` acceleration structure descriptors, and all 19 bundled Solari WESL shader modules.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `6` `.blood` files · `1,082` lines · `19` `.wesl` shaders · `5/5` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_color`](../vogelleiche_color/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_app`](../vogelleiche_app/README.md), [`vogelleiche_asset`](../vogelleiche_asset/README.md), [`vogelleiche_mesh`](../vogelleiche_mesh/README.md), [`vogelleiche_shader`](../vogelleiche_shader/README.md), [`vogelleiche_camera`](../vogelleiche_camera/README.md), [`vogelleiche_light`](../vogelleiche_light/README.md), [`vogelleiche_transform`](../vogelleiche_transform/README.md), [`vogelleiche_render`](../vogelleiche_render/README.md), [`vogelleiche_core_pipeline`](../vogelleiche_core_pipeline/README.md), [`vogelleiche_pbr`](../vogelleiche_pbr/README.md)
 

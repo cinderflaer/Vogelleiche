@@ -3,7 +3,7 @@
 2D and 3D spatial indexing (`QuadTree`, `Octree`, `Bvh2d`, `Bvh3d`) and 2D/3D ear-clipping polygon triangulation (`Triangulator`).
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_shape`](../vogelleiche_shape/README.md)
 
 ## Modules

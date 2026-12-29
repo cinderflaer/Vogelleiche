@@ -9,7 +9,7 @@
 Internal Vogelleiche engine integration layer providing `DefaultPlugins`, `MinimalPlugins`, `PluginGroupBuilder`, engine capability metadata, and `EngineContext` presets wiring core subsystems together.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Workspace Dependencies:** [`vogelleiche_app`](../vogelleiche_app/README.md), [`vogelleiche_asset`](../vogelleiche_asset/README.md), [`vogelleiche_color`](../vogelleiche_color/README.md), [`vogelleiche_dev_tools`](../vogelleiche_dev_tools/README.md), [`vogelleiche_diagnostic`](../vogelleiche_diagnostic/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_platform`](../vogelleiche_platform/README.md), [`vogelleiche_reflect`](../vogelleiche_reflect/README.md), [`vogelleiche_reflect2`](../vogelleiche_reflect2/README.md), [`vogelleiche_remote`](../vogelleiche_remote/README.md), [`vogelleiche_render`](../vogelleiche_render/README.md), [`vogelleiche_state`](../vogelleiche_state/README.md), [`vogelleiche_tasks`](../vogelleiche_tasks/README.md), [`vogelleiche_time`](../vogelleiche_time/README.md), [`vogelleiche_transform`](../vogelleiche_transform/README.md), [`vogelleiche_ui`](../vogelleiche_ui/README.md)
 
 ## Modules

@@ -10,7 +10,7 @@
 Vertex/index mesh storage, geometry processing (AABB, flat/smooth normals, tangents, merge, transform, interleaved vertex packing), procedural 2D/3D primitive builders, skinning, and morph weights.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `6` `.blood` files · `2,319` lines · `7/7` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_shape`](../vogelleiche_shape/README.md), [`vogelleiche_transform`](../vogelleiche_transform/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md)
 

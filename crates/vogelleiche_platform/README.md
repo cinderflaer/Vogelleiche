@@ -10,7 +10,7 @@
 Platform abstractions for monotonic time, deterministic hashing, collections, sync primitives, and XDG directories.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `11` `.blood` files · `1,530` lines · `22/22` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** None (`std` only)
 

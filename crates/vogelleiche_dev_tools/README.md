@@ -10,7 +10,7 @@
 Developer diagnostics, FPS & frame-time graph overlays, state transition logging, picking debug logging, screenshot/screen-recording helpers, deterministic frame-scripted CI testing, render-layer & UI debug overlays, and bundled WESL debug shaders.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `8` `.blood` files · `3` `.wesl` shaders · `2,046` lines · `7/7` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** [`vogelleiche_app`](../vogelleiche_app/README.md), [`vogelleiche_camera`](../vogelleiche_camera/README.md), [`vogelleiche_color`](../vogelleiche_color/README.md), [`vogelleiche_diagnostic`](../vogelleiche_diagnostic/README.md), [`vogelleiche_ecs`](../vogelleiche_ecs/README.md), [`vogelleiche_input`](../vogelleiche_input/README.md), [`vogelleiche_math`](../vogelleiche_math/README.md), [`vogelleiche_picking`](../vogelleiche_picking/README.md), [`vogelleiche_platform`](../vogelleiche_platform/README.md), [`vogelleiche_shader`](../vogelleiche_shader/README.md), [`vogelleiche_state`](../vogelleiche_state/README.md), [`vogelleiche_text`](../vogelleiche_text/README.md), [`vogelleiche_time`](../vogelleiche_time/README.md), [`vogelleiche_ui`](../vogelleiche_ui/README.md)
 

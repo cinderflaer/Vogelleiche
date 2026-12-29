@@ -26,7 +26,7 @@
 
 **Vogelleiche** is a code-first, data-driven game engine and ECS library written in Pure Blood `v0.0.26` with hardware-accelerated **Vulkan 1.2+** (native Linux) and **WebGPU / WebGL2** (browser WASM32) rendering & compute support. Zero Rust/Cargo toolchain, zero UI editor, and zero `std.Unsafe` across all `671` `.blood` files; native GPU/windowing FFI is isolated inside a single backend crate (`vogelleiche_gpu_vulkan`, `9,513` LOC C11).
 
-Play the three Pure-Blood WebAssembly (`wasm32`, 640×360, `160.7 KB` / `164,521` bytes on `feat/gpu-roadmap-complete`, pending GitHub Pages deploy) demos in your browser: **Blood Arena**, **Space Arcade**, and **PBR 3D Orbit** — backed by WebGPU (WGSL 5-map PBR + 3-cascade CSM + 4× MSAA resolve + SSAO + motion blur + SMAA/FXAA + rich SDF UI + instanced terrain/tilemaps) with automatic WebGL2 (GLSL ES 3.00) and CPU Canvas fallbacks (live site at **[cinderflaer.github.io/Vogelleiche](https://cinderflaer.github.io/Vogelleiche/)** serves `main` until merged/deployed).
+Play the three Pure-Blood WebAssembly (`wasm32`, 640×360, `160.7 KB` / `164,521` bytes) demos live in your browser at **[cinderflaer.github.io/Vogelleiche](https://cinderflaer.github.io/Vogelleiche/)**: **Blood Arena**, **Space Arcade**, and **PBR 3D Orbit** — backed by WebGPU (WGSL 5-map PBR + 3-cascade CSM + 4× MSAA resolve + SSAO + motion blur + SMAA/FXAA + rich SDF UI + instanced terrain/tilemaps) with automatic WebGL2 (GLSL ES 3.00) and CPU Canvas fallbacks.
 
 ### What Ships in the Workspace
 

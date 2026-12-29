@@ -10,7 +10,7 @@
 Lightweight Android platform handle and target availability probe for Vogelleiche.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `2` `.blood` files · `27` lines · `1/1` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** None (`std` only)
 

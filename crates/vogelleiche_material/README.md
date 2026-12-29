@@ -10,7 +10,7 @@
 Material pipeline core: alpha blending modes, render phase routing, declarative bind group layouts with validation, hashable pipeline cache keys, material descriptors with specialization hooks, and a dirty-tracking material registry.
 
 - **Workspace:** [`/workspace.blood`](../../workspace.blood) · **Index:** [`/README.md`](../../README.md)
-- **Manifest:** [`package.blood`](package.blood) (`version: "0.21.0"`, `caps: []`)
+- **Manifest:** [`package.blood`](package.blood) (`version: "0.1.0"`, `caps: []`)
 - **Stats:** `7` `.blood` files · `1,382` lines · `5/5` passing tests · `0` `std.Unsafe`
 - **Workspace Dependencies:** `vogelleiche_asset`, `vogelleiche_shader`
 
