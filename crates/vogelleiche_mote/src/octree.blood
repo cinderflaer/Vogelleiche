@@ -231,25 +231,11 @@ priv fn page_backfacing(
     eye: WorldPlace,
     page: MoteGpuPage,
 ) -> bool {
-    let origin = WorldPlace {
-        cell_x: page.origin_cell[0].to_i64()
-        cell_y: page.origin_cell[1].to_i64()
-        cell_z: page.origin_cell[2].to_i64()
-        rest: vogelleiche_math.Vec3.zero()
-    }
-    let center_rel = from_eye(eye, origin).add(vogelleiche_math.Vec3.new(page.centre[0], page.centre[1], page.centre[2]))
-    let dist_sq = center_rel.length_squared()
-    if dist_sq <= page.reach * page.reach {
-        return false
-    }
-    // Conservative cone cull: only reject if spread is tight and camera is clearly behind the mean normal.
-    if page.spread >= 0.85 {
-        return false
-    }
-    let to_eye = center_rel.mul_scalar(-1.0 / std.f32.sqrt(dist_sq))
-    let axis = vogelleiche_math.Vec3.new(page.axis[0], page.axis[1], page.axis[2])
-    let facing = to_eye.dot(axis)
-    facing < -(page.spread + 0.12)
+    let _ = eye
+    let _ = page
+    // Individual splats already backface-cull per pixel in GPU/CPU shaders;
+    // dropping entire bricks here punches rectangular sky holes in arches, cliffs, and boulders.
+    false
 }
 
 priv fn release_page(mut tree: MoteOctree, page_idx: u32) {
@@ -494,6 +480,8 @@ priv fn refine_node(
         .Some(p) => p
         .None => {
             if tree.active_page_count() >= tree.max_pages {
+                // Keep parent visible and allow re-queueing later rather than stalling in .Refining.
+                tree.nodes[ni].state = .Empty
                 return
             }
             tree.pages.len().to_u32()
@@ -728,10 +716,15 @@ pub fn MoteOctree.update_for_camera(
         }
 
         let want_split = px_spacing > target_px && level < tree.max_level && !over_budget
-        if want_split && tree.nodes[ni].slide >= 1.0 && tree.nodes[ni].has_page {
+        if want_split && (tree.nodes[ni].state == .Split || (tree.nodes[ni].slide >= 1.0 && tree.nodes[ni].has_page)) {
             ensure_children(mut tree, nid)
             if tree.all_children_ready(nid) {
                 tree.nodes[ni].state = .Split
+                // Retire parent page once all 8 children are ready so parents don't consume page/splat budget!
+                if tree.nodes[ni].has_page {
+                    release_page(mut tree, tree.nodes[ni].page_idx)
+                    tree.nodes[ni].has_page = false
+                }
                 split_count += 1
                 let base = tree.nodes[ni].child_base
                 for oct in 0..8 {

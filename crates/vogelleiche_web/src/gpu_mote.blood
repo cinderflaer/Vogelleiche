@@ -1167,10 +1167,13 @@ priv fn oct_refine_node(mut st: GpuMoteState, nid: u32) -> u32 {
     let node_err = oct_node_err(st, nid)
     let slot = oct_alloc_slot_for_err(mut st, node_err)
     if slot == MOTE_NO_ID || slot.to_u64() >= MAX_MOTE_PAGES {
+        // Reset state so node doesn't stay stuck in OCT_REFINING forever.
+        st.oct_nodes[ni].state = OCT_EMPTY
         return 0
     }
     let write_base = st.splat_count.to_u64()
     if write_base + 128 > MAX_MOTE_SPLATS {
+        st.oct_nodes[ni].state = OCT_EMPTY
         return 0
     }
     let inv_sz = 1.0 / max_f32(size, 0.0001)
@@ -1178,6 +1181,26 @@ priv fn oct_refine_node(mut st: GpuMoteState, nid: u32) -> u32 {
     let mn_x: f32 = 0.0
     let mn_y: f32 = 0.0
     let mn_z: f32 = 0.0
+    // Pass 1: count crossings so bricks > MAX_MOTE_SPLATS_PER_PAGE subsample uniformly (zero half-brick cut!).
+    let total_cross: u64 = 0
+    let pz0: u64 = 0
+    while pz0 < MOTE_BRICK_CELLS {
+        let py0: u64 = 0
+        while py0 < MOTE_BRICK_CELLS {
+            let px0: u64 = 0
+            while px0 < MOTE_BRICK_CELLS {
+                let ii = (pz0 * side + py0) * side + px0
+                let ss = dens[ii] > 0.0
+                if ss != (dens[ii + 1] > 0.0) || ss != (dens[ii + side] > 0.0) || ss != (dens[ii + side * side] > 0.0) {
+                    total_cross += 1
+                }
+                px0 += 1
+            }
+            py0 += 1
+        }
+        pz0 += 1
+    }
+    let bres_acc: u64 = 0
     let cz: u64 = 0
     while cz < MOTE_BRICK_CELLS && emitted < MAX_MOTE_SPLATS_PER_PAGE && (write_base + emitted) < MAX_MOTE_SPLATS {
         let cy: u64 = 0
@@ -1194,6 +1217,16 @@ priv fn oct_refine_node(mut st: GpuMoteState, nid: u32) -> u32 {
                 let cry = s0 != (dy > 0.0)
                 let crz = s0 != (dz > 0.0)
                 if crx || cry || crz {
+                    let take = true
+                    if total_cross > MAX_MOTE_SPLATS_PER_PAGE {
+                        bres_acc += MAX_MOTE_SPLATS_PER_PAGE
+                        if bres_acc < total_cross {
+                            take = false
+                        } else {
+                            bres_acc -= total_cross
+                        }
+                    }
+                    if take {
                     let fx = cx.to_f32() + (if crx && abs_f32(d0 - dx) > 1e-6 { clamp_f32(d0 / (d0 - dx), 0.0, 1.0) } else { 0.5 })
                     let fy = cy.to_f32() + (if cry && abs_f32(d0 - dy) > 1e-6 { clamp_f32(d0 / (d0 - dy), 0.0, 1.0) } else { 0.5 })
                     let fz = cz.to_f32() + (if crz && abs_f32(d0 - dz) > 1e-6 { clamp_f32(d0 / (d0 - dz), 0.0, 1.0) } else { 0.5 })
@@ -1244,6 +1277,7 @@ priv fn oct_refine_node(mut st: GpuMoteState, nid: u32) -> u32 {
                     mn_y += nny
                     mn_z += nnz
                     emitted += 1
+                    }
                 }
                 cx += 1
             }
