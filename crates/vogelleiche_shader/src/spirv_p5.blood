@@ -1,0 +1,309 @@
+namespace vogelleiche_shader
+
+/// Emits the SPIR-V 1.3 skeletal-skinning PBR vertex shader (`GpuSkinVertex3d` + `GpuBonePalette`).
+///
+/// Vertex inputs (80B stride): `loc0=pos(vec3)`, `loc1=normal(vec3)`, `loc2=uv(vec2)`,
+/// `loc3=color(vec4)`, `loc4=joints(uvec4)`, `loc5=weights(vec4)`.
+/// Bindings (`set=0`): `0` = `GpuSceneUniforms` UBO (176B), `1` = `mat4[]` BonePalette SSBO.
+pub fn pbr_3d_skinned_vert_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let fn_ty = b.type_fn_void(void_ty)
+    let u32_ty = b.type_int(32, 0)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+    let uvec4_ty = b.type_vec(u32_ty, 4)
+
+    let ptr_in_vec2 = b.type_ptr(SC_INPUT, vec2_ty)
+    let ptr_in_vec3 = b.type_ptr(SC_INPUT, vec3_ty)
+    let ptr_in_vec4 = b.type_ptr(SC_INPUT, vec4_ty)
+    let ptr_in_uvec4 = b.type_ptr(SC_INPUT, uvec4_ty)
+    let ptr_out_vec2 = b.type_ptr(SC_OUTPUT, vec2_ty)
+    let ptr_out_vec3 = b.type_ptr(SC_OUTPUT, vec3_ty)
+    let ptr_out_vec4 = b.type_ptr(SC_OUTPUT, vec4_ty)
+
+    let (ubo_var, mat4_ty, _) = emit_scene_uniforms_block(mut b, f32_ty, vec4_ty)
+    let ptr_ubo_mat4 = b.type_ptr(SC_UNIFORM, mat4_ty)
+
+    let bone_arr_ty = b.type_runtime_array(mat4_ty)
+    b.decorate1(bone_arr_ty, DECO_ARRAY_STRIDE, 64)
+    let bone_struct = b.type_struct([bone_arr_ty])
+    b.name(bone_struct, "GpuBonePalette")
+    b.decorate(bone_struct, DECO_BLOCK)
+    b.member_decorate(bone_struct, 0, DECO_COL_MAJOR)
+    b.member_decorate1(bone_struct, 0, DECO_MATRIX_STRIDE, 16)
+    b.member_decorate1(bone_struct, 0, DECO_OFFSET, 0)
+    let ptr_ssbo_bones = b.type_ptr(SC_STORAGE_BUFFER, bone_struct)
+    let ptr_ssbo_mat4 = b.type_ptr(SC_STORAGE_BUFFER, mat4_ty)
+    let bone_var = b.global_var(ptr_ssbo_bones, SC_STORAGE_BUFFER)
+    b.name(bone_var, "u_bones")
+    b.decorate1(bone_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(bone_var, DECO_BINDING, 1)
+
+    let c_i0 = b.const_i32(i32_ty, 0)
+    let c_f0 = b.const_f32(f32_ty, 0.0)
+    let c_f1 = b.const_f32(f32_ty, 1.0)
+    let c_vec4_zero = b.const_composite(vec4_ty, [c_f0, c_f0, c_f0, c_f0])
+
+    let in_pos = b.global_var(ptr_in_vec3, SC_INPUT)
+    b.decorate1(in_pos, DECO_LOCATION, 0)
+    let in_normal = b.global_var(ptr_in_vec3, SC_INPUT)
+    b.decorate1(in_normal, DECO_LOCATION, 1)
+    let in_uv = b.global_var(ptr_in_vec2, SC_INPUT)
+    b.decorate1(in_uv, DECO_LOCATION, 2)
+    let in_color = b.global_var(ptr_in_vec4, SC_INPUT)
+    b.decorate1(in_color, DECO_LOCATION, 3)
+    let in_joints = b.global_var(ptr_in_uvec4, SC_INPUT)
+    b.decorate1(in_joints, DECO_LOCATION, 4)
+    let in_weights = b.global_var(ptr_in_vec4, SC_INPUT)
+    b.decorate1(in_weights, DECO_LOCATION, 5)
+
+    let gl_pos = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(gl_pos, DECO_BUILT_IN, BUILTIN_POSITION)
+    let out_world_pos = b.global_var(ptr_out_vec3, SC_OUTPUT)
+    b.decorate1(out_world_pos, DECO_LOCATION, 0)
+    let out_normal = b.global_var(ptr_out_vec3, SC_OUTPUT)
+    b.decorate1(out_normal, DECO_LOCATION, 1)
+    let out_uv = b.global_var(ptr_out_vec2, SC_OUTPUT)
+    b.decorate1(out_uv, DECO_LOCATION, 2)
+    let out_color = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(out_color, DECO_LOCATION, 3)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(
+        EXEC_MODEL_VERTEX,
+        main_id,
+        "main",
+        [in_pos, in_normal, in_uv, in_color, in_joints, in_weights, gl_pos, out_world_pos, out_normal, out_uv, out_color],
+    )
+
+    let entry_lbl = b.alloc_id()
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let pos = b.op_load(vec3_ty, in_pos)
+    let normal = b.op_load(vec3_ty, in_normal)
+    let uv = b.op_load(vec2_ty, in_uv)
+    let color = b.op_load(vec4_ty, in_color)
+    let joints = b.op_load(uvec4_ty, in_joints)
+    let weights = b.op_load(vec4_ty, in_weights)
+
+    let p4 = b.op_composite_construct(vec4_ty, [
+        b.op_extract(f32_ty, pos, 0),
+        b.op_extract(f32_ty, pos, 1),
+        b.op_extract(f32_ty, pos, 2),
+        c_f1,
+    ])
+    let n4 = b.op_composite_construct(vec4_ty, [
+        b.op_extract(f32_ty, normal, 0),
+        b.op_extract(f32_ty, normal, 1),
+        b.op_extract(f32_ty, normal, 2),
+        c_f0,
+    ])
+
+    let skinned_p = c_vec4_zero
+    let skinned_n = c_vec4_zero
+    for k in 0..4 {
+        let j = b.op_extract(u32_ty, joints, k.to_u32())
+        let w = b.op_extract(f32_ty, weights, k.to_u32())
+        let bm = b.op_load(mat4_ty, b.op_access_chain(ptr_ssbo_mat4, bone_var, [c_i0, j]))
+        let bp = b.op_vec_scale(vec4_ty, b.op_mat_mul_vec(vec4_ty, bm, p4), w)
+        let bn = b.op_vec_scale(vec4_ty, b.op_mat_mul_vec(vec4_ty, bm, n4), w)
+        skinned_p = b.op_fadd(vec4_ty, skinned_p, bp)
+        skinned_n = b.op_fadd(vec4_ty, skinned_n, bn)
+    }
+
+    let vp = b.op_load(mat4_ty, b.op_access_chain(ptr_ubo_mat4, ubo_var, [c_i0]))
+    let clip = b.op_mat_mul_vec(vec4_ty, vp, skinned_p)
+
+    let wp3 = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, skinned_p, 0),
+        b.op_extract(f32_ty, skinned_p, 1),
+        b.op_extract(f32_ty, skinned_p, 2),
+    ])
+    let wn3 = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, skinned_n, 0),
+        b.op_extract(f32_ty, skinned_n, 1),
+        b.op_extract(f32_ty, skinned_n, 2),
+    ])
+
+    b.op_store(gl_pos, clip)
+    b.op_store(out_world_pos, wp3)
+    b.op_store(out_normal, wn3)
+    b.op_store(out_uv, uv)
+    b.op_store(out_color, color)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits the SPIR-V 1.3 GLCompute shader assigning point lights into a 3D cluster bitmask grid.
+///
+/// LocalSize: `(64, 1, 1)`.
+/// Bindings (`set=0`):
+/// - `0`: `ClusterConfig` UBO `{ counts: uvec4(cluster_count, light_count, 0, 0) @ 0 }`
+/// - `1`: `ClusterCenters` SSBO (`vec4(center.xyz, radius)[]` for each cluster)
+/// - `2`: `PointLights` SSBO (`vec4(pos.xyz, radius)[]` for each light)
+/// - `3`: `ClusterMasks` SSBO (`u32[]` output light bitmask per cluster, up to 32 lights)
+pub fn compute_cluster_lights_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    let ext = b.ext_inst_import("GLSL.std.450")
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let bool_ty = b.type_bool()
+    let fn_ty = b.type_fn_void(void_ty)
+    let u32_ty = b.type_int(32, 0)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+    let uvec3_ty = b.type_vec(u32_ty, 3)
+    let uvec4_ty = b.type_vec(u32_ty, 4)
+
+    let ubo_struct = b.type_struct([uvec4_ty])
+    b.name(ubo_struct, "ClusterConfig")
+    b.decorate(ubo_struct, DECO_BLOCK)
+    b.member_decorate1(ubo_struct, 0, DECO_OFFSET, 0)
+    let ptr_ubo = b.type_ptr(SC_UNIFORM, ubo_struct)
+    let ptr_ubo_u32 = b.type_ptr(SC_UNIFORM, u32_ty)
+    let ubo_var = b.global_var(ptr_ubo, SC_UNIFORM)
+    b.decorate1(ubo_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(ubo_var, DECO_BINDING, 0)
+
+    let v4_arr_ty = b.type_runtime_array(vec4_ty)
+    b.decorate1(v4_arr_ty, DECO_ARRAY_STRIDE, 16)
+    let clusters_struct = b.type_struct([v4_arr_ty])
+    b.decorate(clusters_struct, DECO_BLOCK)
+    b.member_decorate1(clusters_struct, 0, DECO_OFFSET, 0)
+    let ptr_ssbo_clusters = b.type_ptr(SC_STORAGE_BUFFER, clusters_struct)
+    let ptr_ssbo_vec4 = b.type_ptr(SC_STORAGE_BUFFER, vec4_ty)
+    let clusters_var = b.global_var(ptr_ssbo_clusters, SC_STORAGE_BUFFER)
+    b.decorate1(clusters_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(clusters_var, DECO_BINDING, 1)
+
+    let lights_var = b.global_var(ptr_ssbo_clusters, SC_STORAGE_BUFFER)
+    b.decorate1(lights_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(lights_var, DECO_BINDING, 2)
+
+    let u32_arr_ty = b.type_runtime_array(u32_ty)
+    b.decorate1(u32_arr_ty, DECO_ARRAY_STRIDE, 4)
+    let masks_struct = b.type_struct([u32_arr_ty])
+    b.decorate(masks_struct, DECO_BLOCK)
+    b.member_decorate1(masks_struct, 0, DECO_OFFSET, 0)
+    let ptr_ssbo_masks = b.type_ptr(SC_STORAGE_BUFFER, masks_struct)
+    let ptr_ssbo_u32 = b.type_ptr(SC_STORAGE_BUFFER, u32_ty)
+    let masks_var = b.global_var(ptr_ssbo_masks, SC_STORAGE_BUFFER)
+    b.decorate1(masks_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(masks_var, DECO_BINDING, 3)
+
+    let ptr_in_uvec3 = b.type_ptr(SC_INPUT, uvec3_ty)
+    let ptr_in_u32 = b.type_ptr(SC_INPUT, u32_ty)
+    let ptr_fn_u32 = b.type_ptr(SC_FUNCTION, u32_ty)
+    let gl_gid = b.global_var(ptr_in_uvec3, SC_INPUT)
+    b.decorate1(gl_gid, DECO_BUILT_IN, BUILTIN_GLOBAL_INVOCATION_ID)
+
+    let c_u0 = b.const_u32(u32_ty, 0)
+    let c_u1 = b.const_u32(u32_ty, 1)
+    let c_u31 = b.const_u32(u32_ty, 31)
+    let c_i0 = b.const_i32(i32_ty, 0)
+    let c_i1 = b.const_i32(i32_ty, 1)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [gl_gid])
+    b.exec_mode_local_size(main_id, 64, 1, 1)
+
+    let entry_lbl = b.alloc_id()
+    let then_lbl = b.alloc_id()
+    let loop_hdr = b.alloc_id()
+    let loop_body = b.alloc_id()
+    let loop_cont = b.alloc_id()
+    let loop_after = b.alloc_id()
+    let merge_lbl = b.alloc_id()
+
+    let i_var = b.alloc_id()
+    let mask_var = b.alloc_id()
+
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_u32, i_var)
+    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_u32, mask_var)
+
+    let cid = b.op_load(u32_ty, b.op_access_chain(ptr_in_u32, gl_gid, [c_u0]))
+    let c_count = b.op_load(u32_ty, b.op_access_chain(ptr_ubo_u32, ubo_var, [c_i0, c_i0]))
+    let l_count = b.op_load(u32_ty, b.op_access_chain(ptr_ubo_u32, ubo_var, [c_i0, c_i1]))
+    let in_bounds = b.op_ult(bool_ty, cid, c_count)
+
+    b.op_selection_merge(merge_lbl)
+    b.op_branch_cond(in_bounds, then_lbl, merge_lbl)
+
+    b.label(then_lbl)
+    let cluster = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_vec4, clusters_var, [c_i0, cid]))
+    let c_pos = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, cluster, 0),
+        b.op_extract(f32_ty, cluster, 1),
+        b.op_extract(f32_ty, cluster, 2),
+    ])
+    let c_rad = b.op_extract(f32_ty, cluster, 3)
+    b.op_store(i_var, c_u0)
+    b.op_store(mask_var, c_u0)
+    b.op_branch(loop_hdr)
+
+    b.label(loop_hdr)
+    let li = b.op_load(u32_ty, i_var)
+    let lcond = b.op_ult(bool_ty, li, l_count)
+    b.op_loop_merge(loop_after, loop_cont)
+    b.op_branch_cond(lcond, loop_body, loop_after)
+
+    b.label(loop_body)
+    let light = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_vec4, lights_var, [c_i0, li]))
+    let l_pos = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, light, 0),
+        b.op_extract(f32_ty, light, 1),
+        b.op_extract(f32_ty, light, 2),
+    ])
+    let l_rad = b.op_extract(f32_ty, light, 3)
+    let diff = b.op_fsub(vec3_ty, l_pos, c_pos)
+    let dist = b.op_ext1(f32_ty, ext, GLSL_LENGTH, diff)
+    let sum_rad = b.op_fadd(f32_ty, c_rad, l_rad)
+    let hits = b.op_ford_lte(bool_ty, dist, sum_rad)
+    let cur_mask = b.op_load(u32_ty, mask_var)
+    let bit = b.op_shl(u32_ty, c_u1, b.op_bit_and(u32_ty, li, c_u31))
+    let set_mask = b.op_bit_or(u32_ty, cur_mask, bit)
+    let next_mask = b.op_select(u32_ty, hits, set_mask, cur_mask)
+    b.op_store(mask_var, next_mask)
+    b.op_branch(loop_cont)
+
+    b.label(loop_cont)
+    b.op_store(i_var, b.op_iadd(u32_ty, li, c_u1))
+    b.op_branch(loop_hdr)
+
+    b.label(loop_after)
+    let final_mask = b.op_load(u32_ty, mask_var)
+    b.op_store(b.op_access_chain(ptr_ssbo_u32, masks_var, [c_i0, cid]), final_mask)
+    b.op_branch(merge_lbl)
+
+    b.label(merge_lbl)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Returns `pbr_3d_skinned_vert_spv()` wrapped as a `Shader`.
+pub fn pbr_3d_skinned_vert_shader() -> Shader {
+    Shader.from_spirv(pbr_3d_skinned_vert_spv(), "shaders/builtin/pbr_3d_skinned.vert.spv")
+}
+
+/// Returns `compute_cluster_lights_spv()` wrapped as a `Shader`.
+pub fn compute_cluster_lights_shader() -> Shader {
+    Shader.from_spirv(compute_cluster_lights_spv(), "shaders/builtin/compute_cluster_lights.comp.spv")
+}
