@@ -1,0 +1,515 @@
+namespace vogelleiche_shader
+
+// Helper: declare the 64-byte std140 GpuPostProcessUniforms struct and uniform variable.
+priv fn emit_post_uniforms_block(
+    mut b: SpirvBuilder,
+    vec4_ty: u32,
+    uvec4_ty: u32,
+    binding: u32,
+) -> (u32, u32) {
+    let pp_struct = b.type_struct([vec4_ty, vec4_ty, vec4_ty, uvec4_ty])
+    b.name(pp_struct, "GpuPostProcessUniforms")
+    b.decorate(pp_struct, DECO_BLOCK)
+    b.member_decorate1(pp_struct, 0, DECO_OFFSET, 0)
+    b.member_decorate1(pp_struct, 1, DECO_OFFSET, 16)
+    b.member_decorate1(pp_struct, 2, DECO_OFFSET, 32)
+    b.member_decorate1(pp_struct, 3, DECO_OFFSET, 48)
+    let ptr_pp = b.type_ptr(SC_UNIFORM, pp_struct)
+    let pp_var = b.global_var(ptr_pp, SC_UNIFORM)
+    b.name(pp_var, "u_post")
+    b.decorate1(pp_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(pp_var, DECO_BINDING, binding)
+    (pp_var, pp_struct)
+}
+
+/// Emits a vertex-less SPIR-V 1.3 fullscreen triangle vertex shader (`BuiltIn VertexIndex`).
+///
+/// Entry point: `"main"`. Outputs `gl_Position` covering NDC `[-1, 1]` and `loc0 = uv (vec2)`.
+pub fn fullscreen_tri_vert_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let fn_ty = b.type_fn_void(void_ty)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+
+    let ptr_in_i32 = b.type_ptr(SC_INPUT, i32_ty)
+    let ptr_out_vec2 = b.type_ptr(SC_OUTPUT, vec2_ty)
+    let ptr_out_vec4 = b.type_ptr(SC_OUTPUT, vec4_ty)
+
+    let c_i1 = b.const_i32(i32_ty, 1)
+    let c_i2 = b.const_i32(i32_ty, 2)
+    let c_f0 = b.const_f32(f32_ty, 0.0)
+    let c_f1 = b.const_f32(f32_ty, 1.0)
+    let c_f2 = b.const_f32(f32_ty, 2.0)
+
+    let gl_vid = b.global_var(ptr_in_i32, SC_INPUT)
+    b.decorate1(gl_vid, DECO_BUILT_IN, BUILTIN_VERTEX_INDEX)
+    b.name(gl_vid, "gl_VertexIndex")
+
+    let gl_pos = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(gl_pos, DECO_BUILT_IN, BUILTIN_POSITION)
+    let out_uv = b.global_var(ptr_out_vec2, SC_OUTPUT)
+    b.decorate1(out_uv, DECO_LOCATION, 0)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_VERTEX, main_id, "main", [gl_vid, gl_pos, out_uv])
+
+    let entry_lbl = b.alloc_id()
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let vid = b.op_load(i32_ty, gl_vid)
+    let ix = b.op_bit_and(i32_ty, b.op_shl(i32_ty, vid, c_i1), c_i2)
+    let iy = b.op_bit_and(i32_ty, vid, c_i2)
+    let u = b.op_convert_s_to_f(f32_ty, ix)
+    let v = b.op_convert_s_to_f(f32_ty, iy)
+    let ndc_x = b.op_fsub(f32_ty, b.op_fmul(f32_ty, u, c_f2), c_f1)
+    let ndc_y = b.op_fsub(f32_ty, b.op_fmul(f32_ty, v, c_f2), c_f1)
+    let uv = b.op_composite_construct(vec2_ty, [u, v])
+    let pos = b.op_composite_construct(vec4_ty, [ndc_x, ndc_y, c_f0, c_f1])
+    b.op_store(out_uv, uv)
+    b.op_store(gl_pos, pos)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits the SPIR-V 1.3 HDR bright-pass bloom extraction fragment shader.
+///
+/// Bindings (`set=0`): `0` = HDR scene `sampler2D`, `1` = `GpuPostProcessUniforms` UBO (64B).
+pub fn bloom_extract_frag_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    let ext = b.ext_inst_import("GLSL.std.450")
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let fn_ty = b.type_fn_void(void_ty)
+    let u32_ty = b.type_int(32, 0)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+    let uvec4_ty = b.type_vec(u32_ty, 4)
+
+    let img_2d_ty = b.type_image_2d(f32_ty)
+    let sampled_img_ty = b.type_sampled_image(img_2d_ty)
+    let ptr_sampled_img = b.type_ptr(SC_UNIFORM_CONSTANT, sampled_img_ty)
+    let ptr_ubo_vec4 = b.type_ptr(SC_UNIFORM, vec4_ty)
+    let ptr_in_vec2 = b.type_ptr(SC_INPUT, vec2_ty)
+    let ptr_out_vec4 = b.type_ptr(SC_OUTPUT, vec4_ty)
+
+    let tex_hdr = emit_sampler2d(mut b, ptr_sampled_img, 0, "u_hdr_scene")
+    let (pp_var, _) = emit_post_uniforms_block(mut b, vec4_ty, uvec4_ty, 1)
+
+    let in_uv = b.global_var(ptr_in_vec2, SC_INPUT)
+    b.decorate1(in_uv, DECO_LOCATION, 0)
+    let out_color = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(out_color, DECO_LOCATION, 0)
+
+    let c_i0 = b.const_i32(i32_ty, 0)
+    let c0 = b.const_f32(f32_ty, 0.0)
+    let c1 = b.const_f32(f32_ty, 1.0)
+    let c_eps = b.const_f32(f32_ty, 0.0001)
+    let c_luma = b.const_composite(vec3_ty, [
+        b.const_f32(f32_ty, 0.2126),
+        b.const_f32(f32_ty, 0.7152),
+        b.const_f32(f32_ty, 0.0722),
+    ])
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_FRAGMENT, main_id, "main", [in_uv, out_color])
+    b.exec_mode(main_id, EXEC_MODE_ORIGIN_UPPER_LEFT)
+
+    let entry_lbl = b.alloc_id()
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let uv = b.op_load(vec2_ty, in_uv)
+    let hdr_s = b.op_load(sampled_img_ty, tex_hdr)
+    let sample = b.op_image_sample_implicit_lod(vec4_ty, hdr_s, uv)
+    let rgb = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, sample, 0),
+        b.op_extract(f32_ty, sample, 1),
+        b.op_extract(f32_ty, sample, 2),
+    ])
+    let sp = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, pp_var, [c_i0]))
+    let thresh = b.op_extract(f32_ty, sp, 2)
+    let luma = b.op_dot(f32_ty, rgb, c_luma)
+    let excess = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_fsub(f32_ty, luma, thresh), c0)
+    let denom = b.op_ext2(f32_ty, ext, GLSL_F_MAX, luma, c_eps)
+    let scale = b.op_fdiv(f32_ty, excess, denom)
+    let bright = b.op_vec_scale(vec3_ty, rgb, scale)
+
+    let out_rgba = b.op_composite_construct(vec4_ty, [
+        b.op_extract(f32_ty, bright, 0),
+        b.op_extract(f32_ty, bright, 1),
+        b.op_extract(f32_ty, bright, 2),
+        c1,
+    ])
+    b.op_store(out_color, out_rgba)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits the SPIR-V 1.3 5-tap separable Gaussian bloom blur fragment shader.
+///
+/// Steps along `screen_params.xy` (`(inv_w, 0)` for horizontal, `(0, inv_h)` for vertical).
+/// Bindings (`set=0`): `0` = input `sampler2D`, `1` = `GpuPostProcessUniforms` UBO (64B).
+pub fn bloom_blur_frag_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let fn_ty = b.type_fn_void(void_ty)
+    let u32_ty = b.type_int(32, 0)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+    let uvec4_ty = b.type_vec(u32_ty, 4)
+
+    let img_2d_ty = b.type_image_2d(f32_ty)
+    let sampled_img_ty = b.type_sampled_image(img_2d_ty)
+    let ptr_sampled_img = b.type_ptr(SC_UNIFORM_CONSTANT, sampled_img_ty)
+    let ptr_ubo_vec4 = b.type_ptr(SC_UNIFORM, vec4_ty)
+    let ptr_in_vec2 = b.type_ptr(SC_INPUT, vec2_ty)
+    let ptr_out_vec4 = b.type_ptr(SC_OUTPUT, vec4_ty)
+
+    let tex_in = emit_sampler2d(mut b, ptr_sampled_img, 0, "u_bloom_src")
+    let (pp_var, _) = emit_post_uniforms_block(mut b, vec4_ty, uvec4_ty, 1)
+
+    let in_uv = b.global_var(ptr_in_vec2, SC_INPUT)
+    b.decorate1(in_uv, DECO_LOCATION, 0)
+    let out_color = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(out_color, DECO_LOCATION, 0)
+
+    let c_i0 = b.const_i32(i32_ty, 0)
+    let c_w0 = b.const_f32(f32_ty, 0.227027)
+    let c_w1 = b.const_f32(f32_ty, 0.316216)
+    let c_w2 = b.const_f32(f32_ty, 0.070270)
+    let c_f2 = b.const_f32(f32_ty, 2.0)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_FRAGMENT, main_id, "main", [in_uv, out_color])
+    b.exec_mode(main_id, EXEC_MODE_ORIGIN_UPPER_LEFT)
+
+    let entry_lbl = b.alloc_id()
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let uv = b.op_load(vec2_ty, in_uv)
+    let s_img = b.op_load(sampled_img_ty, tex_in)
+    let sp = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, pp_var, [c_i0]))
+    let step = b.op_composite_construct(vec2_ty, [
+        b.op_extract(f32_ty, sp, 0),
+        b.op_extract(f32_ty, sp, 1),
+    ])
+    let step2 = b.op_vec_scale(vec2_ty, step, c_f2)
+
+    let t0 = b.op_vec_scale(vec4_ty, b.op_image_sample_implicit_lod(vec4_ty, s_img, uv), c_w0)
+    let tp1 = b.op_vec_scale(vec4_ty, b.op_image_sample_implicit_lod(vec4_ty, s_img, b.op_fadd(vec2_ty, uv, step)), c_w1)
+    let tm1 = b.op_vec_scale(vec4_ty, b.op_image_sample_implicit_lod(vec4_ty, s_img, b.op_fsub(vec2_ty, uv, step)), c_w1)
+    let tp2 = b.op_vec_scale(vec4_ty, b.op_image_sample_implicit_lod(vec4_ty, s_img, b.op_fadd(vec2_ty, uv, step2)), c_w2)
+    let tm2 = b.op_vec_scale(vec4_ty, b.op_image_sample_implicit_lod(vec4_ty, s_img, b.op_fsub(vec2_ty, uv, step2)), c_w2)
+
+    let acc = b.op_fadd(vec4_ty, t0, b.op_fadd(vec4_ty, b.op_fadd(vec4_ty, tp1, tm1), b.op_fadd(vec4_ty, tp2, tm2)))
+    b.op_store(out_color, acc)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits the SPIR-V 1.3 composite + FXAA + ACES/AgX tonemapping + vignette + sRGB fragment shader.
+///
+/// Bindings (`set=0`): `0` = HDR scene `sampler2D`, `1` = Bloom `sampler2D`,
+/// `2` = `GpuPostProcessUniforms` UBO (64B).
+pub fn composite_fxaa_frag_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    let ext = b.ext_inst_import("GLSL.std.450")
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let bool_ty = b.type_bool()
+    let fn_ty = b.type_fn_void(void_ty)
+    let u32_ty = b.type_int(32, 0)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+    let bvec3_ty = b.type_vec(bool_ty, 3)
+    let uvec4_ty = b.type_vec(u32_ty, 4)
+
+    let img_2d_ty = b.type_image_2d(f32_ty)
+    let sampled_img_ty = b.type_sampled_image(img_2d_ty)
+    let ptr_sampled_img = b.type_ptr(SC_UNIFORM_CONSTANT, sampled_img_ty)
+    let ptr_ubo_vec4 = b.type_ptr(SC_UNIFORM, vec4_ty)
+    let ptr_ubo_uvec4 = b.type_ptr(SC_UNIFORM, uvec4_ty)
+    let ptr_in_vec2 = b.type_ptr(SC_INPUT, vec2_ty)
+    let ptr_out_vec4 = b.type_ptr(SC_OUTPUT, vec4_ty)
+
+    let tex_hdr = emit_sampler2d(mut b, ptr_sampled_img, 0, "u_hdr_scene")
+    let tex_bloom = emit_sampler2d(mut b, ptr_sampled_img, 1, "u_bloom")
+    let (pp_var, _) = emit_post_uniforms_block(mut b, vec4_ty, uvec4_ty, 2)
+
+    let in_uv = b.global_var(ptr_in_vec2, SC_INPUT)
+    b.decorate1(in_uv, DECO_LOCATION, 0)
+    let out_color = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(out_color, DECO_LOCATION, 0)
+
+    let c_i0 = b.const_i32(i32_ty, 0)
+    let c_i1 = b.const_i32(i32_ty, 1)
+    let c_i2 = b.const_i32(i32_ty, 2)
+    let c_i3 = b.const_i32(i32_ty, 3)
+    let c_u0 = b.const_u32(u32_ty, 0)
+    let c_u1 = b.const_u32(u32_ty, 1)
+
+    let c0 = b.const_f32(f32_ty, 0.0)
+    let c_half = b.const_f32(f32_ty, 0.5)
+    let c_q = b.const_f32(f32_ty, 0.25)
+    let c1 = b.const_f32(f32_ty, 1.0)
+    let c_eps = b.const_f32(f32_ty, 0.0001)
+    let c_agx_bias = b.const_f32(f32_ty, 0.8)
+    let c_luma = b.const_composite(vec3_ty, [
+        b.const_f32(f32_ty, 0.2126),
+        b.const_f32(f32_ty, 0.7152),
+        b.const_f32(f32_ty, 0.0722),
+    ])
+    let c_vec0 = b.const_composite(vec3_ty, [c0, c0, c0])
+    let c_vec1 = b.const_composite(vec3_ty, [c1, c1, c1])
+    let c_vec_eps = b.const_composite(vec3_ty, [c_eps, c_eps, c_eps])
+    let c_vec_half = b.const_composite(vec2_ty, [c_half, c_half])
+    let c_aces_a = b.const_composite(vec3_ty, [b.const_f32(f32_ty, 2.51), b.const_f32(f32_ty, 2.51), b.const_f32(f32_ty, 2.51)])
+    let c_aces_b = b.const_composite(vec3_ty, [b.const_f32(f32_ty, 0.03), b.const_f32(f32_ty, 0.03), b.const_f32(f32_ty, 0.03)])
+    let c_aces_c = b.const_composite(vec3_ty, [b.const_f32(f32_ty, 2.43), b.const_f32(f32_ty, 2.43), b.const_f32(f32_ty, 2.43)])
+    let c_aces_d = b.const_composite(vec3_ty, [b.const_f32(f32_ty, 0.59), b.const_f32(f32_ty, 0.59), b.const_f32(f32_ty, 0.59)])
+    let c_aces_e = b.const_composite(vec3_ty, [b.const_f32(f32_ty, 0.14), b.const_f32(f32_ty, 0.14), b.const_f32(f32_ty, 0.14)])
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_FRAGMENT, main_id, "main", [in_uv, out_color])
+    b.exec_mode(main_id, EXEC_MODE_ORIGIN_UPPER_LEFT)
+
+    let entry_lbl = b.alloc_id()
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let uv = b.op_load(vec2_ty, in_uv)
+    let hdr_s = b.op_load(sampled_img_ty, tex_hdr)
+    let bloom_s = b.op_load(sampled_img_ty, tex_bloom)
+
+    let sp = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, pp_var, [c_i0]))
+    let tp = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, pp_var, [c_i1]))
+    let va = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, pp_var, [c_i2]))
+    let fl = b.op_load(uvec4_ty, b.op_access_chain(ptr_ubo_uvec4, pp_var, [c_i3]))
+
+    let inv_w = b.op_extract(f32_ty, sp, 0)
+    let inv_h = b.op_extract(f32_ty, sp, 1)
+    let bloom_intensity = b.op_extract(f32_ty, sp, 3)
+    let exposure = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, tp, 0), c_eps)
+    let gamma = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, tp, 1), c_half)
+    let vig_strength = b.op_extract(f32_ty, va, 0)
+    let vig_radius = b.op_extract(f32_ty, va, 1)
+    let en_bloom = b.op_ine(bool_ty, b.op_extract(u32_ty, fl, 0), c_u0)
+    let en_fxaa = b.op_ine(bool_ty, b.op_extract(u32_ty, fl, 1), c_u0)
+    let is_agx = b.op_ieq(bool_ty, b.op_extract(u32_ty, fl, 2), c_u1)
+
+    let c_sample = b.op_image_sample_implicit_lod(vec4_ty, hdr_s, uv)
+    let rgb_c = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, c_sample, 0),
+        b.op_extract(f32_ty, c_sample, 1),
+        b.op_extract(f32_ty, c_sample, 2),
+    ])
+
+    // 5-tap edge-aware FXAA smoothing along high-contrast luminance boundaries.
+    let dx = b.op_composite_construct(vec2_ty, [inv_w, c0])
+    let dy = b.op_composite_construct(vec2_ty, [c0, inv_h])
+    let s_e = b.op_image_sample_implicit_lod(vec4_ty, hdr_s, b.op_fadd(vec2_ty, uv, dx))
+    let s_w = b.op_image_sample_implicit_lod(vec4_ty, hdr_s, b.op_fsub(vec2_ty, uv, dx))
+    let s_n = b.op_image_sample_implicit_lod(vec4_ty, hdr_s, b.op_fadd(vec2_ty, uv, dy))
+    let s_s = b.op_image_sample_implicit_lod(vec4_ty, hdr_s, b.op_fsub(vec2_ty, uv, dy))
+    let rgb_e = b.op_composite_construct(vec3_ty, [b.op_extract(f32_ty, s_e, 0), b.op_extract(f32_ty, s_e, 1), b.op_extract(f32_ty, s_e, 2)])
+    let rgb_w = b.op_composite_construct(vec3_ty, [b.op_extract(f32_ty, s_w, 0), b.op_extract(f32_ty, s_w, 1), b.op_extract(f32_ty, s_w, 2)])
+    let rgb_n = b.op_composite_construct(vec3_ty, [b.op_extract(f32_ty, s_n, 0), b.op_extract(f32_ty, s_n, 1), b.op_extract(f32_ty, s_n, 2)])
+    let rgb_s = b.op_composite_construct(vec3_ty, [b.op_extract(f32_ty, s_s, 0), b.op_extract(f32_ty, s_s, 1), b.op_extract(f32_ty, s_s, 2)])
+    let l_c = b.op_dot(f32_ty, rgb_c, c_luma)
+    let l_e = b.op_dot(f32_ty, rgb_e, c_luma)
+    let l_w = b.op_dot(f32_ty, rgb_w, c_luma)
+    let l_n = b.op_dot(f32_ty, rgb_n, c_luma)
+    let l_s = b.op_dot(f32_ty, rgb_s, c_luma)
+    let edge_h = b.op_ext1(f32_ty, ext, GLSL_F_ABS, b.op_fsub(f32_ty, l_e, l_w))
+    let edge_v = b.op_ext1(f32_ty, ext, GLSL_F_ABS, b.op_fsub(f32_ty, l_n, l_s))
+    let contrast = b.op_ext2(f32_ty, ext, GLSL_F_MAX, edge_h, edge_v)
+    let aa_avg = b.op_vec_scale(vec3_ty, b.op_fadd(vec3_ty, b.op_fadd(vec3_ty, rgb_e, rgb_w), b.op_fadd(vec3_ty, rgb_n, rgb_s)), c_q)
+    let aa_weight = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_fsub(f32_ty, contrast, b.op_fmul(f32_ty, l_c, c_q)), c0, c_half)
+    let aa_wv = b.op_composite_construct(vec3_ty, [aa_weight, aa_weight, aa_weight])
+    let rgb_aa = b.op_ext3(vec3_ty, ext, GLSL_F_MIX, rgb_c, aa_avg, aa_wv)
+    let en_fxaa_v = b.op_composite_construct(bvec3_ty, [en_fxaa, en_fxaa, en_fxaa])
+    let base_rgb = b.op_select(vec3_ty, en_fxaa_v, rgb_aa, rgb_c)
+
+    let bloom_sample = b.op_image_sample_implicit_lod(vec4_ty, bloom_s, uv)
+    let bloom_rgb = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, bloom_sample, 0),
+        b.op_extract(f32_ty, bloom_sample, 1),
+        b.op_extract(f32_ty, bloom_sample, 2),
+    ])
+    let with_bloom = b.op_fadd(vec3_ty, base_rgb, b.op_vec_scale(vec3_ty, bloom_rgb, bloom_intensity))
+    let en_bloom_v = b.op_composite_construct(bvec3_ty, [en_bloom, en_bloom, en_bloom])
+    let hdr = b.op_vec_scale(vec3_ty, b.op_select(vec3_ty, en_bloom_v, with_bloom, base_rgb), exposure)
+
+    // ACES filmic tonemap
+    let num = b.op_fmul(vec3_ty, hdr, b.op_fadd(vec3_ty, b.op_fmul(vec3_ty, c_aces_a, hdr), c_aces_b))
+    let den = b.op_fadd(vec3_ty, b.op_fmul(vec3_ty, hdr, b.op_fadd(vec3_ty, b.op_fmul(vec3_ty, c_aces_c, hdr), c_aces_d)), c_aces_e)
+    let aces = b.op_ext3(vec3_ty, ext, GLSL_F_CLAMP, b.op_fdiv(vec3_ty, num, den), c_vec0, c_vec1)
+
+    // Soft AgX-style shoulder curve
+    let agx_vec = b.op_composite_construct(vec3_ty, [c_agx_bias, c_agx_bias, c_agx_bias])
+    let agx_raw = b.op_fdiv(vec3_ty, hdr, b.op_fadd(vec3_ty, hdr, agx_vec))
+    let agx = b.op_ext3(vec3_ty, ext, GLSL_F_CLAMP, agx_raw, c_vec0, c_vec1)
+    let is_agx_v = b.op_composite_construct(bvec3_ty, [is_agx, is_agx, is_agx])
+    let mapped = b.op_select(vec3_ty, is_agx_v, agx, aces)
+
+    // Vignette
+    let centered = b.op_fsub(vec2_ty, uv, c_vec_half)
+    let dist = b.op_ext1(f32_ty, ext, GLSL_LENGTH, centered)
+    let vig_t = b.op_ext3(f32_ty, ext, GLSL_SMOOTHSTEP, vig_radius, c1, dist)
+    let vig = b.op_fsub(f32_ty, c1, b.op_fmul(f32_ty, vig_t, vig_strength))
+    let vigged = b.op_vec_scale(vec3_ty, mapped, vig)
+
+    // Safe gamma encode
+    let inv_gamma = b.op_fdiv(f32_ty, c1, gamma)
+    let inv_gv = b.op_composite_construct(vec3_ty, [inv_gamma, inv_gamma, inv_gamma])
+    let safe = b.op_ext2(vec3_ty, ext, GLSL_F_MAX, vigged, c_vec_eps)
+    let srgb = b.op_ext2(vec3_ty, ext, GLSL_POW, safe, inv_gv)
+
+    let out_rgba = b.op_composite_construct(vec4_ty, [
+        b.op_extract(f32_ty, srgb, 0),
+        b.op_extract(f32_ty, srgb, 1),
+        b.op_extract(f32_ty, srgb, 2),
+        c1,
+    ])
+    b.op_store(out_color, out_rgba)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits the SPIR-V 1.3 vertex shader for SDF UI quads & glyph atlas quads (`GpuVertex2d`, 32B).
+pub fn ui_sdf_vert_spv() -> Vec<u8> {
+    quad_2d_vert_spv()
+}
+
+/// Emits the SPIR-V 1.3 fragment shader for SDF UI quads & R8/RGBA8 glyph atlas text.
+///
+/// Samples `sampler2D` at `set=0, binding=0`, applies subtle SDF rounded-edge AA on unit quads,
+/// and modulates by vertex `color`.
+pub fn ui_sdf_frag_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    let ext = b.ext_inst_import("GLSL.std.450")
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let fn_ty = b.type_fn_void(void_ty)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+
+    let img_2d_ty = b.type_image_2d(f32_ty)
+    let sampled_img_ty = b.type_sampled_image(img_2d_ty)
+    let ptr_sampled_img = b.type_ptr(SC_UNIFORM_CONSTANT, sampled_img_ty)
+    let ptr_in_vec2 = b.type_ptr(SC_INPUT, vec2_ty)
+    let ptr_in_vec4 = b.type_ptr(SC_INPUT, vec4_ty)
+    let ptr_out_vec4 = b.type_ptr(SC_OUTPUT, vec4_ty)
+
+    let tex_ui = emit_sampler2d(mut b, ptr_sampled_img, 0, "u_ui_atlas")
+
+    let in_uv = b.global_var(ptr_in_vec2, SC_INPUT)
+    b.decorate1(in_uv, DECO_LOCATION, 0)
+    let in_color = b.global_var(ptr_in_vec4, SC_INPUT)
+    b.decorate1(in_color, DECO_LOCATION, 1)
+    let out_color = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(out_color, DECO_LOCATION, 0)
+
+    let c0 = b.const_f32(f32_ty, 0.0)
+    let c1 = b.const_f32(f32_ty, 1.0)
+    let c_half = b.const_f32(f32_ty, 0.5)
+    let c_edge_lo = b.const_f32(f32_ty, 0.48)
+    let c_edge_hi = b.const_f32(f32_ty, 0.52)
+    let c_vec_half = b.const_composite(vec2_ty, [c_half, c_half])
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_FRAGMENT, main_id, "main", [in_uv, in_color, out_color])
+    b.exec_mode(main_id, EXEC_MODE_ORIGIN_UPPER_LEFT)
+
+    let entry_lbl = b.alloc_id()
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let uv = b.op_load(vec2_ty, in_uv)
+    let color = b.op_load(vec4_ty, in_color)
+    let s_img = b.op_load(sampled_img_ty, tex_ui)
+    let texel = b.op_image_sample_implicit_lod(vec4_ty, s_img, uv)
+
+    // Smooth SDF box edge falloff around UV bounds (keeps interior crisp & feathers exact rim).
+    let d_vec = b.op_ext1(vec2_ty, ext, GLSL_F_ABS, b.op_fsub(vec2_ty, uv, c_vec_half))
+    let edge_d = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, d_vec, 0), b.op_extract(f32_ty, d_vec, 1))
+    let rim_aa = b.op_fsub(f32_ty, c1, b.op_ext3(f32_ty, ext, GLSL_SMOOTHSTEP, c_edge_lo, c_edge_hi, edge_d))
+    let aa_safe = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, rim_aa, c0, c1)
+
+    let modulated = b.op_fmul(vec4_ty, texel, color)
+    let out_rgba = b.op_composite_construct(vec4_ty, [
+        b.op_extract(f32_ty, modulated, 0),
+        b.op_extract(f32_ty, modulated, 1),
+        b.op_extract(f32_ty, modulated, 2),
+        b.op_fmul(f32_ty, b.op_extract(f32_ty, modulated, 3), aa_safe),
+    ])
+    b.op_store(out_color, out_rgba)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Returns `fullscreen_tri_vert_spv()` wrapped as a `Shader`.
+pub fn fullscreen_tri_vert_shader() -> Shader {
+    Shader.from_spirv(fullscreen_tri_vert_spv(), "shaders/builtin/fullscreen_tri.vert.spv")
+}
+
+/// Returns `bloom_extract_frag_spv()` wrapped as a `Shader`.
+pub fn bloom_extract_frag_shader() -> Shader {
+    Shader.from_spirv(bloom_extract_frag_spv(), "shaders/builtin/bloom_extract.frag.spv")
+}
+
+/// Returns `bloom_blur_frag_spv()` wrapped as a `Shader`.
+pub fn bloom_blur_frag_shader() -> Shader {
+    Shader.from_spirv(bloom_blur_frag_spv(), "shaders/builtin/bloom_blur.frag.spv")
+}
+
+/// Returns `composite_fxaa_frag_spv()` wrapped as a `Shader`.
+pub fn composite_fxaa_frag_shader() -> Shader {
+    Shader.from_spirv(composite_fxaa_frag_spv(), "shaders/builtin/composite_fxaa.frag.spv")
+}
+
+/// Returns `ui_sdf_vert_spv()` wrapped as a `Shader`.
+pub fn ui_sdf_vert_shader() -> Shader {
+    Shader.from_spirv(ui_sdf_vert_spv(), "shaders/builtin/ui_sdf.vert.spv")
+}
+
+/// Returns `ui_sdf_frag_spv()` wrapped as a `Shader`.
+pub fn ui_sdf_frag_shader() -> Shader {
+    Shader.from_spirv(ui_sdf_frag_spv(), "shaders/builtin/ui_sdf.frag.spv")
+}

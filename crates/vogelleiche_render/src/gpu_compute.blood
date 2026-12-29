@@ -1,0 +1,287 @@
+namespace vogelleiche_render
+
+/// Byte stride of `GpuInstanceData` (`mat4 + vec4`).
+pub const GPU_INSTANCE_DATA_SIZE: u64 = 80
+
+/// Byte size of `GpuDrawIndexedIndirectCmd` (matches `VkDrawIndexedIndirectCommand`).
+pub const GPU_DRAW_INDIRECT_CMD_SIZE: u64 = 20
+
+/// Byte stride of `GpuSkinVertex3d` (`GpuVertex3d + uvec4 + vec4`).
+pub const GPU_SKIN_VERTEX_3D_SIZE: u64 = 80
+
+/// Maximum bone matrices stored in a `GpuBonePalette`.
+pub const GPU_MAX_BONES: u64 = 64
+
+/// Byte stride of `GpuParticle` (`std430`, 4 x vec4).
+pub const GPU_PARTICLE_SIZE: u64 = 64
+
+/// Byte stride of `GpuCullSphere` (`center.xyz, radius`).
+pub const GPU_CULL_SPHERE_SIZE: u64 = 16
+
+/// Byte size of `GpuCullUniforms` (`std140`, 6 frustum planes + uvec4 params).
+pub const GPU_CULL_UNIFORMS_SIZE: u64 = 112
+
+/// Push-constant byte size for `compute_particles_spv` (`{ count, dt, gravity, drag }`).
+pub const COMPUTE_PARTICLES_PUSH_SIZE: u64 = 16
+
+/// Per-instance transform and color tint (`80` bytes LE, `@repr(C)`).
+///
+/// Vertex attribute locations: `model` columns -> `4..7`, `color_tint` -> `8`.
+@repr(C) @derive(Eq)
+pub struct GpuInstanceData {
+    pub model: [f32; 16]
+    pub color_tint: [f32; 4]
+}
+
+/// Constructs a `GpuInstanceData` from a transform matrix and RGBA tint.
+pub fn GpuInstanceData.new(
+    model: vogelleiche_math.Mat4,
+    color_tint: vogelleiche_color.LinearRgba,
+) -> GpuInstanceData {
+    GpuInstanceData {
+        model: mat4_to_col_major_array(model)
+        color_tint: [color_tint.red, color_tint.green, color_tint.blue, color_tint.alpha]
+    }
+}
+
+/// Appends the 80-byte little-endian layout of `inst` into `buf`.
+pub fn GpuInstanceData.write_bytes(inst: GpuInstanceData, mut buf: std.bytes.Bytes) {
+    for i in 0..16 { buf.push_u32_le(std.f32.to_bits(inst.model[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(inst.color_tint[i])) }
+}
+
+/// Encodes `inst` into an 80-byte little-endian `Vec<u8>`.
+pub fn GpuInstanceData.to_bytes(inst: GpuInstanceData) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_INSTANCE_DATA_SIZE)
+    inst.write_bytes(mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes `GpuInstanceData` from `bytes` at `offset`.
+pub fn GpuInstanceData.from_bytes(bytes: [u8], offset: u64) -> Option<GpuInstanceData> {
+    if offset + GPU_INSTANCE_DATA_SIZE > bytes.len() {
+        return .None
+    }
+    let m: [f32; 16] = [
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 0)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 4)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 8)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 12)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 16)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 20)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 24)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 28)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 32)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 36)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 40)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 44)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 48)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 52)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 56)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 60)),
+    ]
+    .Some(GpuInstanceData {
+        model: m
+        color_tint: read_vec4_le(bytes, offset + 64)
+    })
+}
+
+/// GPU indirect draw arguments (`20` bytes LE, matches `VkDrawIndexedIndirectCommand`).
+@repr(C) @derive(Copy, Eq)
+pub struct GpuDrawIndexedIndirectCmd {
+    pub index_count: u32
+    pub instance_count: u32
+    pub first_index: u32
+    pub vertex_offset: i32
+    pub first_instance: u32
+}
+
+/// Encodes `cmd` into a 20-byte little-endian `Vec<u8>`.
+pub fn GpuDrawIndexedIndirectCmd.to_bytes(cmd: GpuDrawIndexedIndirectCmd) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_DRAW_INDIRECT_CMD_SIZE)
+    buf.push_u32_le(cmd.index_count)
+    buf.push_u32_le(cmd.instance_count)
+    buf.push_u32_le(cmd.first_index)
+    buf.push_u32_le(cmd.vertex_offset.to_u32())
+    buf.push_u32_le(cmd.first_instance)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes `GpuDrawIndexedIndirectCmd` from `bytes` at `offset`.
+pub fn GpuDrawIndexedIndirectCmd.from_bytes(bytes: [u8], offset: u64) -> Option<GpuDrawIndexedIndirectCmd> {
+    if offset + GPU_DRAW_INDIRECT_CMD_SIZE > bytes.len() {
+        return .None
+    }
+    .Some(GpuDrawIndexedIndirectCmd {
+        index_count: std.bytes.load_u32_le(bytes, offset + 0)
+        instance_count: std.bytes.load_u32_le(bytes, offset + 4)
+        first_index: std.bytes.load_u32_le(bytes, offset + 8)
+        vertex_offset: std.bytes.load_u32_le(bytes, offset + 12).to_i32()
+        first_instance: std.bytes.load_u32_le(bytes, offset + 16)
+    })
+}
+
+/// Skinned 3D vertex (`80` bytes LE, `@repr(C)`): `GpuVertex3d` (48B) + 4 joint indices + 4 weights.
+@repr(C) @derive(Eq)
+pub struct GpuSkinVertex3d {
+    pub base: GpuVertex3d
+    pub joints: [u32; 4]
+    pub weights: [f32; 4]
+}
+
+/// Encodes `v` into an 80-byte little-endian `Vec<u8>`.
+pub fn GpuSkinVertex3d.to_bytes(v: GpuSkinVertex3d) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_SKIN_VERTEX_3D_SIZE)
+    v.base.write_bytes(mut buf)
+    for i in 0..4 { buf.push_u32_le(v.joints[i]) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(v.weights[i])) }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes `GpuSkinVertex3d` from `bytes` at `offset`.
+pub fn GpuSkinVertex3d.from_bytes(bytes: [u8], offset: u64) -> Option<GpuSkinVertex3d> {
+    if offset + GPU_SKIN_VERTEX_3D_SIZE > bytes.len() {
+        return .None
+    }
+    let .Some(base) = GpuVertex3d.from_bytes(bytes, offset) else {
+        return .None
+    }
+    .Some(GpuSkinVertex3d {
+        base
+        joints: [
+            std.bytes.load_u32_le(bytes, offset + 48),
+            std.bytes.load_u32_le(bytes, offset + 52),
+            std.bytes.load_u32_le(bytes, offset + 56),
+            std.bytes.load_u32_le(bytes, offset + 60),
+        ]
+        weights: read_vec4_le(bytes, offset + 64)
+    })
+}
+
+/// Skinning bone matrix palette (up to `GPU_MAX_BONES = 64` column-major `Mat4` matrices).
+@derive(Eq)
+pub struct GpuBonePalette {
+    pub bones: Vec<vogelleiche_math.Mat4>
+}
+
+/// Creates an empty `GpuBonePalette`.
+pub fn GpuBonePalette.new() -> GpuBonePalette {
+    GpuBonePalette { bones: [] }
+}
+
+/// Appends a bone matrix if below `GPU_MAX_BONES`; returns `true` if inserted.
+pub fn GpuBonePalette.push_bone(mut p: GpuBonePalette, m: vogelleiche_math.Mat4) -> bool {
+    if p.bones.len() >= GPU_MAX_BONES {
+        return false
+    }
+    p.bones.push(m)
+    true
+}
+
+/// Serializes all bone matrices into a tightly packed std430 little-endian `Vec<u8>`.
+pub fn GpuBonePalette.to_bytes(p: GpuBonePalette) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(p.bones.len() * 64)
+    for m in p.bones {
+        let arr = mat4_to_col_major_array(m)
+        for i in 0..16 {
+            buf.push_u32_le(std.f32.to_bits(arr[i]))
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// GPU compute particle record (`64` bytes LE, `std430`, `@repr(C)`).
+@repr(C) @derive(Copy, Eq)
+pub struct GpuParticle {
+    pub pos_age: [f32; 4]
+    pub vel_life: [f32; 4]
+    pub color: [f32; 4]
+    pub size_flags: [f32; 4]
+}
+
+/// Encodes `p` into a 64-byte little-endian `Vec<u8>`.
+pub fn GpuParticle.to_bytes(p: GpuParticle) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_PARTICLE_SIZE)
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(p.pos_age[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(p.vel_life[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(p.color[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(p.size_flags[i])) }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes `GpuParticle` from `bytes` at `offset`.
+pub fn GpuParticle.from_bytes(bytes: [u8], offset: u64) -> Option<GpuParticle> {
+    if offset + GPU_PARTICLE_SIZE > bytes.len() {
+        return .None
+    }
+    .Some(GpuParticle {
+        pos_age: read_vec4_le(bytes, offset + 0)
+        vel_life: read_vec4_le(bytes, offset + 16)
+        color: read_vec4_le(bytes, offset + 32)
+        size_flags: read_vec4_le(bytes, offset + 48)
+    })
+}
+
+/// Bounding sphere input for GPU compute frustum culling (`16` bytes LE, `@repr(C)`).
+@repr(C) @derive(Copy, Eq)
+pub struct GpuCullSphere {
+    pub center_radius: [f32; 4]
+}
+
+/// Encodes `s` into a 16-byte little-endian `Vec<u8>`.
+pub fn GpuCullSphere.to_bytes(s: GpuCullSphere) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_CULL_SPHERE_SIZE)
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(s.center_radius[i])) }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes `GpuCullSphere` from `bytes` at `offset`.
+pub fn GpuCullSphere.from_bytes(bytes: [u8], offset: u64) -> Option<GpuCullSphere> {
+    if offset + GPU_CULL_SPHERE_SIZE > bytes.len() {
+        return .None
+    }
+    .Some(GpuCullSphere { center_radius: read_vec4_le(bytes, offset) })
+}
+
+/// std140 frustum-culling uniform block (`112` bytes LE, 6 normalized planes + `params`).
+@repr(C) @derive(Eq)
+pub struct GpuCullUniforms {
+    pub planes: [[f32; 4]; 6]
+    pub params: [u32; 4]
+}
+
+/// Encodes `u` into a 112-byte little-endian `Vec<u8>`.
+pub fn GpuCullUniforms.to_bytes(u: GpuCullUniforms) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_CULL_UNIFORMS_SIZE)
+    for p in 0..6 {
+        for i in 0..4 {
+            buf.push_u32_le(std.f32.to_bits(u.planes[p][i]))
+        }
+    }
+    for i in 0..4 { buf.push_u32_le(u.params[i]) }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes `GpuCullUniforms` from `bytes` at `offset`.
+pub fn GpuCullUniforms.from_bytes(bytes: [u8], offset: u64) -> Option<GpuCullUniforms> {
+    if offset + GPU_CULL_UNIFORMS_SIZE > bytes.len() {
+        return .None
+    }
+    let planes: [[f32; 4]; 6] = [
+        read_vec4_le(bytes, offset + 0),
+        read_vec4_le(bytes, offset + 16),
+        read_vec4_le(bytes, offset + 32),
+        read_vec4_le(bytes, offset + 48),
+        read_vec4_le(bytes, offset + 64),
+        read_vec4_le(bytes, offset + 80),
+    ]
+    .Some(GpuCullUniforms {
+        planes
+        params: [
+            std.bytes.load_u32_le(bytes, offset + 96),
+            std.bytes.load_u32_le(bytes, offset + 100),
+            std.bytes.load_u32_le(bytes, offset + 104),
+            std.bytes.load_u32_le(bytes, offset + 108),
+        ]
+    })
+}

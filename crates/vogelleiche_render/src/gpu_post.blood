@@ -1,0 +1,252 @@
+namespace vogelleiche_render
+
+/// Byte size of `GpuPostProcessUniforms` (`std140`, 64 bytes, 16-byte aligned).
+pub const GPU_POST_PROCESS_UNIFORMS_SIZE: u64 = 64
+
+/// Byte size of `GpuUiQuad` (`@repr(C)`, 64 bytes).
+pub const GPU_UI_QUAD_SIZE: u64 = 64
+
+/// std140 post-processing uniform block (`64` bytes LE, 16-byte aligned).
+///
+/// Field byte offsets:
+/// - `screen_params` @ 0: `(inv_w, inv_h, bloom_threshold, bloom_intensity)`
+/// - `tone_params` @ 16: `(exposure, gamma, fxaa_span_max, fxaa_reduce_mul)`
+/// - `vignette_aberration` @ 32: `(vignette_strength, vignette_radius, chromatic_aberration, time)`
+/// - `flags` @ 48: `(enable_bloom, enable_fxaa, tonemap_mode [0=ACES, 1=AgX], msaa_samples)`
+@repr(C) @derive(Copy, Eq)
+pub struct GpuPostProcessUniforms {
+    pub screen_params: [f32; 4]
+    pub tone_params: [f32; 4]
+    pub vignette_aberration: [f32; 4]
+    pub flags: [u32; 4]
+}
+
+/// Returns default HDR post-processing uniforms (bloom + FXAA + ACES enabled).
+pub fn GpuPostProcessUniforms.default(width: u32, height: u32) -> GpuPostProcessUniforms {
+    let inv_w = if width > 0 { 1.0 / width.to_f32() } else { 0.0 }
+    let inv_h = if height > 0 { 1.0 / height.to_f32() } else { 0.0 }
+    GpuPostProcessUniforms {
+        screen_params: [inv_w, inv_h, 1.0, 0.35]
+        tone_params: [1.0, 2.2, 8.0, 0.125]
+        vignette_aberration: [0.18, 0.72, 0.0, 0.0]
+        flags: [1, 1, 0, 1]
+    }
+}
+
+/// Returns `u` configured for a horizontal or vertical Gaussian bloom blur pass.
+pub fn GpuPostProcessUniforms.with_blur_dir(
+    move u: GpuPostProcessUniforms,
+    inv_w: f32,
+    inv_h: f32,
+    horizontal: bool,
+) -> GpuPostProcessUniforms {
+    let thresh = u.screen_params[2]
+    let intensity = u.screen_params[3]
+    u.screen_params = if horizontal {
+        [inv_w, 0.0, thresh, intensity]
+    } else {
+        [0.0, inv_h, thresh, intensity]
+    }
+    u
+}
+
+/// Appends the 64-byte little-endian std140 layout of `u` into `buf`.
+pub fn GpuPostProcessUniforms.write_bytes(u: GpuPostProcessUniforms, mut buf: std.bytes.Bytes) {
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(u.screen_params[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(u.tone_params[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(u.vignette_aberration[i])) }
+    for i in 0..4 { buf.push_u32_le(u.flags[i]) }
+}
+
+/// Encodes `u` into a 64-byte little-endian `Vec<u8>`.
+pub fn GpuPostProcessUniforms.to_bytes(u: GpuPostProcessUniforms) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_POST_PROCESS_UNIFORMS_SIZE)
+    u.write_bytes(mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes `GpuPostProcessUniforms` from `bytes` at `offset`.
+pub fn GpuPostProcessUniforms.from_bytes(bytes: [u8], offset: u64) -> Option<GpuPostProcessUniforms> {
+    if offset + GPU_POST_PROCESS_UNIFORMS_SIZE > bytes.len() {
+        return .None
+    }
+    .Some(GpuPostProcessUniforms {
+        screen_params: read_vec4_le(bytes, offset + 0)
+        tone_params: read_vec4_le(bytes, offset + 16)
+        vignette_aberration: read_vec4_le(bytes, offset + 32)
+        flags: [
+            std.bytes.load_u32_le(bytes, offset + 48),
+            std.bytes.load_u32_le(bytes, offset + 52),
+            std.bytes.load_u32_le(bytes, offset + 56),
+            std.bytes.load_u32_le(bytes, offset + 60),
+        ]
+    })
+}
+
+/// Ordered HDR frame pass identifiers produced by `GpuRenderGraphPlan`.
+@derive(Copy, Eq, Hash)
+pub enum GpuPassKind {
+    ShadowPass
+    SceneHdrPass { msaa: u32 }
+    BloomExtractPass
+    BloomBlurPass { horizontal: bool }
+    CompositeFxaaPass
+    UiOverlayPass
+}
+
+/// Returns a canonical human-readable name for `pass`.
+pub fn GpuPassKind.name(pass: GpuPassKind) -> str {
+    match pass {
+        .ShadowPass => "ShadowPass"
+        .SceneHdrPass { msaa } => "SceneHdrPass(${msaa}x)"
+        .BloomExtractPass => "BloomExtractPass"
+        .BloomBlurPass { horizontal } => if horizontal { "BloomBlurH" } else { "BloomBlurV" }
+        .CompositeFxaaPass => "CompositeFxaaPass"
+        .UiOverlayPass => "UiOverlayPass"
+    }
+}
+
+/// Deterministic pass execution plan mapping the engine's `RenderGraph` onto hardware GPU passes.
+@derive(Eq)
+pub struct GpuRenderGraphPlan {
+    pub passes: Vec<GpuPassKind>
+}
+
+/// Builds the default HDR rendering plan (optional shadows, MSAA scene, optional bloom, FXAA composite, UI).
+pub fn GpuRenderGraphPlan.default_hdr(
+    msaa: u32,
+    shadows: bool,
+    bloom: bool,
+) -> GpuRenderGraphPlan {
+    let passes: Vec<GpuPassKind> = []
+    if shadows {
+        passes.push(.ShadowPass)
+    }
+    let clamped_msaa = if msaa >= 1 { msaa } else { 1 }
+    passes.push(.SceneHdrPass { msaa: clamped_msaa })
+    if bloom {
+        passes.push(.BloomExtractPass)
+        passes.push(.BloomBlurPass { horizontal: true })
+        passes.push(.BloomBlurPass { horizontal: false })
+    }
+    passes.push(.CompositeFxaaPass)
+    passes.push(.UiOverlayPass)
+    GpuRenderGraphPlan { passes }
+}
+
+/// GPU UI / SDF quad descriptor (`64` bytes LE, `@repr(C)`).
+///
+/// `border_radius_flags`: `(radius_px, border_w_px, kind [0=solid,1=textured,2=glyph,3=shadow], tex_id)`.
+@repr(C) @derive(Copy, Eq)
+pub struct GpuUiQuad {
+    pub rect: [f32; 4]
+    pub uv_rect: [f32; 4]
+    pub color: [f32; 4]
+    pub border_radius_flags: [f32; 4]
+}
+
+/// Creates a solid rounded-rectangle `GpuUiQuad`.
+pub fn GpuUiQuad.solid(x: f32, y: f32, w: f32, h: f32, color: [f32; 4], radius: f32) -> GpuUiQuad {
+    GpuUiQuad {
+        rect: [x, y, w, h]
+        uv_rect: [0.0, 0.0, 1.0, 1.0]
+        color
+        border_radius_flags: [radius, 0.0, 0.0, 0.0]
+    }
+}
+
+/// Creates a textured or glyph-atlas `GpuUiQuad`.
+pub fn GpuUiQuad.glyph(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    uv_rect: [f32; 4],
+    color: [f32; 4],
+    tex_id: u32,
+) -> GpuUiQuad {
+    GpuUiQuad {
+        rect: [x, y, w, h]
+        uv_rect
+        color
+        border_radius_flags: [0.0, 0.0, 2.0, tex_id.to_f32()]
+    }
+}
+
+/// Appends the 64-byte little-endian layout of `q` into `buf`.
+pub fn GpuUiQuad.write_bytes(q: GpuUiQuad, mut buf: std.bytes.Bytes) {
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(q.rect[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(q.uv_rect[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(q.color[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(q.border_radius_flags[i])) }
+}
+
+/// Encodes `q` into a 64-byte little-endian `Vec<u8>`.
+pub fn GpuUiQuad.to_bytes(q: GpuUiQuad) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_UI_QUAD_SIZE)
+    q.write_bytes(mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes `GpuUiQuad` from `bytes` at `offset`.
+pub fn GpuUiQuad.from_bytes(bytes: [u8], offset: u64) -> Option<GpuUiQuad> {
+    if offset + GPU_UI_QUAD_SIZE > bytes.len() {
+        return .None
+    }
+    .Some(GpuUiQuad {
+        rect: read_vec4_le(bytes, offset + 0)
+        uv_rect: read_vec4_le(bytes, offset + 16)
+        color: read_vec4_le(bytes, offset + 32)
+        border_radius_flags: read_vec4_le(bytes, offset + 48)
+    })
+}
+
+/// Rasterized glyph metrics and UV rectangle inside a `GpuGlyphAtlasBridge`.
+@derive(Copy, Eq)
+pub struct GpuGlyphEntry {
+    pub codepoint: u32
+    pub uv_rect: [f32; 4]
+    pub size: [f32; 2]
+    pub bearing: [f32; 2]
+    pub advance: f32
+}
+
+/// Pure-Blood bridge packaging an R8/RGBA8 rasterized font glyph atlas for GPU upload.
+@derive(Eq)
+pub struct GpuGlyphAtlasBridge {
+    pub width: u32
+    pub height: u32
+    pub format: GpuTextureFormat
+    pub pixels: Vec<u8>
+    pub entries: Vec<GpuGlyphEntry>
+}
+
+/// Creates a `GpuGlyphAtlasBridge` from rasterized pixels and glyph entries.
+pub fn GpuGlyphAtlasBridge.new(
+    width: u32,
+    height: u32,
+    format: GpuTextureFormat,
+    move pixels: Vec<u8>,
+    move entries: Vec<GpuGlyphEntry>,
+) -> GpuGlyphAtlasBridge {
+    GpuGlyphAtlasBridge { width, height, format, pixels, entries }
+}
+
+/// Looks up glyph metrics and UVs for Unicode `codepoint`.
+pub fn GpuGlyphAtlasBridge.lookup(atlas: GpuGlyphAtlasBridge, codepoint: u32) -> Option<GpuGlyphEntry> {
+    for entry in atlas.entries {
+        if entry.codepoint == codepoint {
+            return .Some(entry)
+        }
+    }
+    .None
+}
+
+/// Converts the glyph atlas pixels into a `GpuTextureData` ready for GPU upload.
+pub fn GpuGlyphAtlasBridge.to_texture_data(atlas: GpuGlyphAtlasBridge) -> GpuTextureData {
+    let copied: Vec<u8> = Vec.with_capacity(atlas.pixels.len())
+    for b in atlas.pixels {
+        copied.push(b)
+    }
+    GpuTextureData.new(atlas.width, atlas.height, atlas.format, false, move copied)
+}

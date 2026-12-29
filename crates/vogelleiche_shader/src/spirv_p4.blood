@@ -1,0 +1,392 @@
+namespace vogelleiche_shader
+
+/// Push-constant byte size for `compute_particles_spv` (`{ count, dt, gravity, drag }`).
+pub const COMPUTE_PARTICLES_PUSH_SIZE: u64 = 16
+
+/// Emits the SPIR-V 1.3 instanced PBR vertex shader.
+///
+/// Per-vertex (`GpuVertex3d`, 48B): `loc0=pos`, `loc1=normal`, `loc2=uv`, `loc3=color`.
+/// Per-instance (`GpuInstanceData`, 80B): `loc4..7=model` columns, `loc8=color_tint`.
+/// Uniform: `set=0, binding=0` `GpuSceneUniforms` (176B).
+pub fn pbr_3d_instanced_vert_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let fn_ty = b.type_fn_void(void_ty)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+
+    let ptr_in_vec2 = b.type_ptr(SC_INPUT, vec2_ty)
+    let ptr_in_vec3 = b.type_ptr(SC_INPUT, vec3_ty)
+    let ptr_in_vec4 = b.type_ptr(SC_INPUT, vec4_ty)
+    let ptr_out_vec2 = b.type_ptr(SC_OUTPUT, vec2_ty)
+    let ptr_out_vec3 = b.type_ptr(SC_OUTPUT, vec3_ty)
+    let ptr_out_vec4 = b.type_ptr(SC_OUTPUT, vec4_ty)
+
+    let (ubo_var, mat4_ty, _) = emit_scene_uniforms_block(mut b, f32_ty, vec4_ty)
+    let ptr_ubo_mat4 = b.type_ptr(SC_UNIFORM, mat4_ty)
+    let c_i0 = b.const_i32(i32_ty, 0)
+    let c_f0 = b.const_f32(f32_ty, 0.0)
+    let c_f1 = b.const_f32(f32_ty, 1.0)
+
+    let in_pos = b.global_var(ptr_in_vec3, SC_INPUT)
+    b.decorate1(in_pos, DECO_LOCATION, 0)
+    let in_normal = b.global_var(ptr_in_vec3, SC_INPUT)
+    b.decorate1(in_normal, DECO_LOCATION, 1)
+    let in_uv = b.global_var(ptr_in_vec2, SC_INPUT)
+    b.decorate1(in_uv, DECO_LOCATION, 2)
+    let in_color = b.global_var(ptr_in_vec4, SC_INPUT)
+    b.decorate1(in_color, DECO_LOCATION, 3)
+
+    let in_m0 = b.global_var(ptr_in_vec4, SC_INPUT)
+    b.decorate1(in_m0, DECO_LOCATION, 4)
+    let in_m1 = b.global_var(ptr_in_vec4, SC_INPUT)
+    b.decorate1(in_m1, DECO_LOCATION, 5)
+    let in_m2 = b.global_var(ptr_in_vec4, SC_INPUT)
+    b.decorate1(in_m2, DECO_LOCATION, 6)
+    let in_m3 = b.global_var(ptr_in_vec4, SC_INPUT)
+    b.decorate1(in_m3, DECO_LOCATION, 7)
+    let in_tint = b.global_var(ptr_in_vec4, SC_INPUT)
+    b.decorate1(in_tint, DECO_LOCATION, 8)
+
+    let gl_pos = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(gl_pos, DECO_BUILT_IN, BUILTIN_POSITION)
+    let out_world_pos = b.global_var(ptr_out_vec3, SC_OUTPUT)
+    b.decorate1(out_world_pos, DECO_LOCATION, 0)
+    let out_normal = b.global_var(ptr_out_vec3, SC_OUTPUT)
+    b.decorate1(out_normal, DECO_LOCATION, 1)
+    let out_uv = b.global_var(ptr_out_vec2, SC_OUTPUT)
+    b.decorate1(out_uv, DECO_LOCATION, 2)
+    let out_color = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(out_color, DECO_LOCATION, 3)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(
+        EXEC_MODEL_VERTEX,
+        main_id,
+        "main",
+        [in_pos, in_normal, in_uv, in_color, in_m0, in_m1, in_m2, in_m3, in_tint, gl_pos, out_world_pos, out_normal, out_uv, out_color],
+    )
+
+    let entry_lbl = b.alloc_id()
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let pos = b.op_load(vec3_ty, in_pos)
+    let normal = b.op_load(vec3_ty, in_normal)
+    let uv = b.op_load(vec2_ty, in_uv)
+    let color = b.op_load(vec4_ty, in_color)
+    let tint = b.op_load(vec4_ty, in_tint)
+    let model = b.op_composite_construct(mat4_ty, [
+        b.op_load(vec4_ty, in_m0),
+        b.op_load(vec4_ty, in_m1),
+        b.op_load(vec4_ty, in_m2),
+        b.op_load(vec4_ty, in_m3),
+    ])
+
+    let pos4 = b.op_composite_construct(vec4_ty, [
+        b.op_extract(f32_ty, pos, 0),
+        b.op_extract(f32_ty, pos, 1),
+        b.op_extract(f32_ty, pos, 2),
+        c_f1,
+    ])
+    let n4 = b.op_composite_construct(vec4_ty, [
+        b.op_extract(f32_ty, normal, 0),
+        b.op_extract(f32_ty, normal, 1),
+        b.op_extract(f32_ty, normal, 2),
+        c_f0,
+    ])
+    let wp4 = b.op_mat_mul_vec(vec4_ty, model, pos4)
+    let wn4 = b.op_mat_mul_vec(vec4_ty, model, n4)
+    let vp = b.op_load(mat4_ty, b.op_access_chain(ptr_ubo_mat4, ubo_var, [c_i0]))
+    let clip = b.op_mat_mul_vec(vec4_ty, vp, wp4)
+
+    let wp3 = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, wp4, 0),
+        b.op_extract(f32_ty, wp4, 1),
+        b.op_extract(f32_ty, wp4, 2),
+    ])
+    let wn3 = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, wn4, 0),
+        b.op_extract(f32_ty, wn4, 1),
+        b.op_extract(f32_ty, wn4, 2),
+    ])
+
+    b.op_store(gl_pos, clip)
+    b.op_store(out_world_pos, wp3)
+    b.op_store(out_normal, wn3)
+    b.op_store(out_uv, uv)
+    b.op_store(out_color, b.op_fmul(vec4_ty, color, tint))
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits the SPIR-V 1.3 GLCompute shader integrating `GpuParticle[]` (64B stride).
+///
+/// LocalSize: `(64, 1, 1)`. StorageBuffer `0:0`: `GpuParticle[]`.
+/// PushConstant (16B): `{ count: u32 @ 0, dt: f32 @ 4, gravity: f32 @ 8, drag: f32 @ 12 }`.
+pub fn compute_particles_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    let ext = b.ext_inst_import("GLSL.std.450")
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let bool_ty = b.type_bool()
+    let fn_ty = b.type_fn_void(void_ty)
+    let u32_ty = b.type_int(32, 0)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+    let uvec3_ty = b.type_vec(u32_ty, 3)
+
+    let part_struct = b.type_struct([vec4_ty, vec4_ty, vec4_ty, vec4_ty])
+    b.name(part_struct, "GpuParticle")
+    b.member_decorate1(part_struct, 0, DECO_OFFSET, 0)
+    b.member_decorate1(part_struct, 1, DECO_OFFSET, 16)
+    b.member_decorate1(part_struct, 2, DECO_OFFSET, 32)
+    b.member_decorate1(part_struct, 3, DECO_OFFSET, 48)
+
+    let rt_arr_ty = b.type_runtime_array(part_struct)
+    b.decorate1(rt_arr_ty, DECO_ARRAY_STRIDE, 64)
+
+    let buf_struct = b.type_struct([rt_arr_ty])
+    b.name(buf_struct, "ParticleBuffer")
+    b.decorate(buf_struct, DECO_BLOCK)
+    b.member_decorate1(buf_struct, 0, DECO_OFFSET, 0)
+    let ptr_ssbo_buf = b.type_ptr(SC_STORAGE_BUFFER, buf_struct)
+    let ptr_ssbo_vec4 = b.type_ptr(SC_STORAGE_BUFFER, vec4_ty)
+    let buf_var = b.global_var(ptr_ssbo_buf, SC_STORAGE_BUFFER)
+    b.decorate1(buf_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(buf_var, DECO_BINDING, 0)
+
+    let push_struct = b.type_struct([u32_ty, f32_ty, f32_ty, f32_ty])
+    b.decorate(push_struct, DECO_BLOCK)
+    b.member_decorate1(push_struct, 0, DECO_OFFSET, 0)
+    b.member_decorate1(push_struct, 1, DECO_OFFSET, 4)
+    b.member_decorate1(push_struct, 2, DECO_OFFSET, 8)
+    b.member_decorate1(push_struct, 3, DECO_OFFSET, 12)
+    let ptr_pc_struct = b.type_ptr(SC_PUSH_CONSTANT, push_struct)
+    let ptr_pc_u32 = b.type_ptr(SC_PUSH_CONSTANT, u32_ty)
+    let ptr_pc_f32 = b.type_ptr(SC_PUSH_CONSTANT, f32_ty)
+    let push_var = b.global_var(ptr_pc_struct, SC_PUSH_CONSTANT)
+
+    let ptr_in_uvec3 = b.type_ptr(SC_INPUT, uvec3_ty)
+    let ptr_in_u32 = b.type_ptr(SC_INPUT, u32_ty)
+    let gl_gid = b.global_var(ptr_in_uvec3, SC_INPUT)
+    b.decorate1(gl_gid, DECO_BUILT_IN, BUILTIN_GLOBAL_INVOCATION_ID)
+
+    let c_u0 = b.const_u32(u32_ty, 0)
+    let c_i0 = b.const_i32(i32_ty, 0)
+    let c_i1 = b.const_i32(i32_ty, 1)
+    let c_i2 = b.const_i32(i32_ty, 2)
+    let c_i3 = b.const_i32(i32_ty, 3)
+    let c0 = b.const_f32(f32_ty, 0.0)
+    let c1 = b.const_f32(f32_ty, 1.0)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [gl_gid])
+    b.exec_mode_local_size(main_id, 64, 1, 1)
+
+    let entry_lbl = b.alloc_id()
+    let then_lbl = b.alloc_id()
+    let merge_lbl = b.alloc_id()
+
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let idx = b.op_load(u32_ty, b.op_access_chain(ptr_in_u32, gl_gid, [c_u0]))
+    let count = b.op_load(u32_ty, b.op_access_chain(ptr_pc_u32, push_var, [c_i0]))
+    let in_bounds = b.op_ult(bool_ty, idx, count)
+
+    b.op_selection_merge(merge_lbl)
+    b.op_branch_cond(in_bounds, then_lbl, merge_lbl)
+
+    b.label(then_lbl)
+    let dt = b.op_load(f32_ty, b.op_access_chain(ptr_pc_f32, push_var, [c_i1]))
+    let grav = b.op_load(f32_ty, b.op_access_chain(ptr_pc_f32, push_var, [c_i2]))
+    let drag = b.op_load(f32_ty, b.op_access_chain(ptr_pc_f32, push_var, [c_i3]))
+
+    let pa_ptr = b.op_access_chain(ptr_ssbo_vec4, buf_var, [c_i0, idx, c_i0])
+    let vl_ptr = b.op_access_chain(ptr_ssbo_vec4, buf_var, [c_i0, idx, c_i1])
+    let pa = b.op_load(vec4_ty, pa_ptr)
+    let vl = b.op_load(vec4_ty, vl_ptr)
+
+    let damp = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_fsub(f32_ty, c1, b.op_fmul(f32_ty, drag, dt)), c0)
+    let vx = b.op_fmul(f32_ty, b.op_extract(f32_ty, vl, 0), damp)
+    let vy = b.op_fmul(f32_ty, b.op_fadd(f32_ty, b.op_extract(f32_ty, vl, 1), b.op_fmul(f32_ty, grav, dt)), damp)
+    let vz = b.op_fmul(f32_ty, b.op_extract(f32_ty, vl, 2), damp)
+    let vel = b.op_composite_construct(vec3_ty, [vx, vy, vz])
+
+    let pos = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, pa, 0),
+        b.op_extract(f32_ty, pa, 1),
+        b.op_extract(f32_ty, pa, 2),
+    ])
+    let new_pos = b.op_fadd(vec3_ty, pos, b.op_vec_scale(vec3_ty, vel, dt))
+    let new_age = b.op_fadd(f32_ty, b.op_extract(f32_ty, pa, 3), dt)
+
+    let new_pa = b.op_composite_construct(vec4_ty, [
+        b.op_extract(f32_ty, new_pos, 0),
+        b.op_extract(f32_ty, new_pos, 1),
+        b.op_extract(f32_ty, new_pos, 2),
+        new_age,
+    ])
+    let new_vl = b.op_composite_construct(vec4_ty, [vx, vy, vz, b.op_extract(f32_ty, vl, 3)])
+    b.op_store(pa_ptr, new_pa)
+    b.op_store(vl_ptr, new_vl)
+    b.op_branch(merge_lbl)
+
+    b.label(merge_lbl)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits the SPIR-V 1.3 GLCompute shader performing sphere-vs-6-plane frustum culling.
+///
+/// LocalSize: `(64, 1, 1)`.
+/// Bindings (`set=0`): `0` = `GpuCullUniforms` UBO (112B), `1` = `GpuCullSphere[]` SSBO, `2` = `u32[]` SSBO.
+pub fn compute_frustum_cull_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let bool_ty = b.type_bool()
+    let fn_ty = b.type_fn_void(void_ty)
+    let u32_ty = b.type_int(32, 0)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+    let uvec3_ty = b.type_vec(u32_ty, 3)
+    let uvec4_ty = b.type_vec(u32_ty, 4)
+
+    let c_u0 = b.const_u32(u32_ty, 0)
+    let c_u1 = b.const_u32(u32_ty, 1)
+    let c_u6 = b.const_u32(u32_ty, 6)
+    let c_i0 = b.const_i32(i32_ty, 0)
+    let c_i1 = b.const_i32(i32_ty, 1)
+    let c_i2 = b.const_i32(i32_ty, 2)
+    let c_i3 = b.const_i32(i32_ty, 3)
+    let c_i4 = b.const_i32(i32_ty, 4)
+    let c_i5 = b.const_i32(i32_ty, 5)
+    let c_true = b.const_bool(bool_ty, true)
+
+    let planes_arr_ty = b.type_array(vec4_ty, c_u6)
+    b.decorate1(planes_arr_ty, DECO_ARRAY_STRIDE, 16)
+    let ubo_struct = b.type_struct([planes_arr_ty, uvec4_ty])
+    b.name(ubo_struct, "GpuCullUniforms")
+    b.decorate(ubo_struct, DECO_BLOCK)
+    b.member_decorate1(ubo_struct, 0, DECO_OFFSET, 0)
+    b.member_decorate1(ubo_struct, 1, DECO_OFFSET, 96)
+    let ptr_ubo = b.type_ptr(SC_UNIFORM, ubo_struct)
+    let ptr_ubo_vec4 = b.type_ptr(SC_UNIFORM, vec4_ty)
+    let ptr_ubo_u32 = b.type_ptr(SC_UNIFORM, u32_ty)
+    let ubo_var = b.global_var(ptr_ubo, SC_UNIFORM)
+    b.decorate1(ubo_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(ubo_var, DECO_BINDING, 0)
+
+    let sph_arr_ty = b.type_runtime_array(vec4_ty)
+    b.decorate1(sph_arr_ty, DECO_ARRAY_STRIDE, 16)
+    let sph_buf_struct = b.type_struct([sph_arr_ty])
+    b.decorate(sph_buf_struct, DECO_BLOCK)
+    b.member_decorate1(sph_buf_struct, 0, DECO_OFFSET, 0)
+    let ptr_ssbo_sph_buf = b.type_ptr(SC_STORAGE_BUFFER, sph_buf_struct)
+    let ptr_ssbo_vec4 = b.type_ptr(SC_STORAGE_BUFFER, vec4_ty)
+    let sph_var = b.global_var(ptr_ssbo_sph_buf, SC_STORAGE_BUFFER)
+    b.decorate1(sph_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(sph_var, DECO_BINDING, 1)
+
+    let vis_arr_ty = b.type_runtime_array(u32_ty)
+    b.decorate1(vis_arr_ty, DECO_ARRAY_STRIDE, 4)
+    let vis_buf_struct = b.type_struct([vis_arr_ty])
+    b.decorate(vis_buf_struct, DECO_BLOCK)
+    b.member_decorate1(vis_buf_struct, 0, DECO_OFFSET, 0)
+    let ptr_ssbo_vis_buf = b.type_ptr(SC_STORAGE_BUFFER, vis_buf_struct)
+    let ptr_ssbo_u32 = b.type_ptr(SC_STORAGE_BUFFER, u32_ty)
+    let vis_var = b.global_var(ptr_ssbo_vis_buf, SC_STORAGE_BUFFER)
+    b.decorate1(vis_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(vis_var, DECO_BINDING, 2)
+
+    let ptr_in_uvec3 = b.type_ptr(SC_INPUT, uvec3_ty)
+    let ptr_in_u32 = b.type_ptr(SC_INPUT, u32_ty)
+    let gl_gid = b.global_var(ptr_in_uvec3, SC_INPUT)
+    b.decorate1(gl_gid, DECO_BUILT_IN, BUILTIN_GLOBAL_INVOCATION_ID)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [gl_gid])
+    b.exec_mode_local_size(main_id, 64, 1, 1)
+
+    let entry_lbl = b.alloc_id()
+    let then_lbl = b.alloc_id()
+    let merge_lbl = b.alloc_id()
+
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let idx = b.op_load(u32_ty, b.op_access_chain(ptr_in_u32, gl_gid, [c_u0]))
+    let count = b.op_load(u32_ty, b.op_access_chain(ptr_ubo_u32, ubo_var, [c_i1, c_i0]))
+    let in_bounds = b.op_ult(bool_ty, idx, count)
+
+    b.op_selection_merge(merge_lbl)
+    b.op_branch_cond(in_bounds, then_lbl, merge_lbl)
+
+    b.label(then_lbl)
+    let sph = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_vec4, sph_var, [c_i0, idx]))
+    let center = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, sph, 0),
+        b.op_extract(f32_ty, sph, 1),
+        b.op_extract(f32_ty, sph, 2),
+    ])
+    let neg_rad = b.op_fneg(f32_ty, b.op_extract(f32_ty, sph, 3))
+
+    let plane_idx: [u32; 6] = [c_i0, c_i1, c_i2, c_i3, c_i4, c_i5]
+    let visible = c_true
+    for p in 0..6 {
+        let pl = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i0, plane_idx[p]]))
+        let pn = b.op_composite_construct(vec3_ty, [
+            b.op_extract(f32_ty, pl, 0),
+            b.op_extract(f32_ty, pl, 1),
+            b.op_extract(f32_ty, pl, 2),
+        ])
+        let dist = b.op_fadd(f32_ty, b.op_dot(f32_ty, pn, center), b.op_extract(f32_ty, pl, 3))
+        let inside = b.op_ford_gte(bool_ty, dist, neg_rad)
+        visible = b.op_logical_and(bool_ty, visible, inside)
+    }
+
+    let flag = b.op_select(u32_ty, visible, c_u1, c_u0)
+    b.op_store(b.op_access_chain(ptr_ssbo_u32, vis_var, [c_i0, idx]), flag)
+    b.op_branch(merge_lbl)
+
+    b.label(merge_lbl)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Returns `pbr_3d_instanced_vert_spv()` wrapped as a `Shader`.
+pub fn pbr_3d_instanced_vert_shader() -> Shader {
+    Shader.from_spirv(pbr_3d_instanced_vert_spv(), "shaders/builtin/pbr_3d_instanced.vert.spv")
+}
+
+/// Returns `compute_particles_spv()` wrapped as a `Shader`.
+pub fn compute_particles_shader() -> Shader {
+    Shader.from_spirv(compute_particles_spv(), "shaders/builtin/compute_particles.comp.spv")
+}
+
+/// Returns `compute_frustum_cull_spv()` wrapped as a `Shader`.
+pub fn compute_frustum_cull_shader() -> Shader {
+    Shader.from_spirv(compute_frustum_cull_spv(), "shaders/builtin/compute_frustum_cull.comp.spv")
+}
