@@ -59,6 +59,9 @@
   const btnRestart = document.getElementById("btn-restart");
   const btnFullscreen = document.getElementById("btn-fullscreen");
   const btnExitFs = document.getElementById("btn-exit-fs");
+  const btnBloom = document.getElementById("btn-bloom");
+  const btnFxaa = document.getElementById("btn-fxaa");
+  const btnTonemap = document.getElementById("btn-tonemap");
   const tabButtons = Array.from(document.querySelectorAll(".tab-btn"));
   const backendButtons = Array.from(document.querySelectorAll(".backend-btn"));
 
@@ -68,7 +71,11 @@
   let streamPtr = 0;
   let shadowPtr = 0;
   let atlasPtr = 0;
+  let postPtr = 0;
   let streamReader = null;
+  let bloomEnabled = true;
+  let fxaaEnabled = true;
+  let tonemapMode = 0;
   let gpuBackend = null;
   let preferredBackend = "auto";
   let activeBackendKind = "cpu";
@@ -466,6 +473,7 @@
       syncCanvasSize();
       wasm.vl_tick_gpu(statePtr, streamPtr, dtMs, forward, right, dx, dy, btn);
       if (shadowPtr) wasm.vl_emit_shadow(statePtr, shadowPtr);
+      if (postPtr) wasm.vl_emit_post(statePtr, postPtr, canvas.width, canvas.height, bloomEnabled ? 1 : 0, fxaaEnabled ? 1 : 0, tonemapMode);
       const gpuFrame = streamReader.read();
       const stats = gpuBackend.render(gpuFrame);
       lastTris = stats.tris;
@@ -622,6 +630,28 @@
     });
   }
 
+  if (btnBloom) {
+    btnBloom.addEventListener("click", () => {
+      bloomEnabled = !bloomEnabled;
+      btnBloom.classList.toggle("is-toggled", bloomEnabled);
+      btnBloom.setAttribute("aria-pressed", String(bloomEnabled));
+    });
+  }
+  if (btnFxaa) {
+    btnFxaa.addEventListener("click", () => {
+      fxaaEnabled = !fxaaEnabled;
+      btnFxaa.classList.toggle("is-toggled", fxaaEnabled);
+      btnFxaa.setAttribute("aria-pressed", String(fxaaEnabled));
+    });
+  }
+  if (btnTonemap) {
+    btnTonemap.addEventListener("click", () => {
+      tonemapMode = tonemapMode === 0 ? 1 : 0;
+      btnTonemap.textContent = tonemapMode === 1 ? "AgX" : "ACES";
+      btnTonemap.classList.toggle("is-toggled", tonemapMode === 1);
+    });
+  }
+
   if (btnRetry) {
     btnRetry.addEventListener("click", () => {
       boot();
@@ -658,13 +688,15 @@
       const streamSize = wasm.vl_gpu_stream_size() >>> 0;
       const shadowSize = wasm.vl_gpu_shadow_size() >>> 0;
       const atlasSize = wasm.vl_gpu_atlas_size() >>> 0;
+      const postSize = wasm.vl_gpu_post_size() >>> 0;
       statePtr = wasm.blood_alloc(stateSize, 16) >>> 0;
       fbPtr = wasm.blood_alloc(WIDTH * HEIGHT * 4, 16) >>> 0;
       streamPtr = wasm.blood_alloc(streamSize, 16) >>> 0;
       shadowPtr = wasm.blood_alloc(shadowSize, 16) >>> 0;
       atlasPtr = wasm.blood_alloc(atlasSize, 16) >>> 0;
+      postPtr = wasm.blood_alloc(postSize, 16) >>> 0;
       wasm.vl_gpu_generate_atlas(atlasPtr);
-      streamReader = window.VogelleicheGpu.createStreamReader(wasm.memory, streamPtr, shadowPtr, atlasPtr);
+      streamReader = window.VogelleicheGpu.createStreamReader(wasm.memory, streamPtr, shadowPtr, atlasPtr, postPtr);
       cachedBuffer = null;
       imageData = null;
       lastTs = 0;
