@@ -1,0 +1,301 @@
+namespace vogelleiche_gpu_vulkan
+
+priv fn p2_push_box(
+    mut pkt: vogelleiche_render.GpuFramePacket,
+    cx: f32, cy: f32, cz: f32,
+    hx: f32, hy: f32, hz: f32,
+    uv_scale: f32,
+    color: vogelleiche_color.LinearRgba,
+) {
+    let rgba: [f32; 4] = [color.red, color.green, color.blue, color.alpha]
+    let faces: Vec<([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3])> = [
+        ([0.0, 0.0, 1.0], [cx-hx, cy-hy, cz+hz], [cx+hx, cy-hy, cz+hz], [cx+hx, cy+hy, cz+hz], [cx-hx, cy+hy, cz+hz]),
+        ([0.0, 0.0, -1.0], [cx+hx, cy-hy, cz-hz], [cx-hx, cy-hy, cz-hz], [cx-hx, cy+hy, cz-hz], [cx+hx, cy+hy, cz-hz]),
+        ([1.0, 0.0, 0.0], [cx+hx, cy-hy, cz+hz], [cx+hx, cy-hy, cz-hz], [cx+hx, cy+hy, cz-hz], [cx+hx, cy+hy, cz+hz]),
+        ([-1.0, 0.0, 0.0], [cx-hx, cy-hy, cz-hz], [cx-hx, cy-hy, cz+hz], [cx-hx, cy+hy, cz+hz], [cx-hx, cy+hy, cz-hz]),
+        ([0.0, 1.0, 0.0], [cx-hx, cy+hy, cz+hz], [cx+hx, cy+hy, cz+hz], [cx+hx, cy+hy, cz-hz], [cx-hx, cy+hy, cz-hz]),
+        ([0.0, -1.0, 0.0], [cx-hx, cy-hy, cz-hz], [cx+hx, cy-hy, cz-hz], [cx+hx, cy-hy, cz+hz], [cx-hx, cy-hy, cz+hz]),
+    ]
+    let verts: Vec<vogelleiche_render.GpuVertex3d> = []
+    let indices: Vec<u32> = []
+    let vi: u32 = 0
+    for f in faces {
+        let (n, p0, p1, p2, p3) = f
+        verts.push(vogelleiche_render.GpuVertex3d.new(p0, n, [0.0, 0.0], rgba))
+        verts.push(vogelleiche_render.GpuVertex3d.new(p1, n, [uv_scale, 0.0], rgba))
+        verts.push(vogelleiche_render.GpuVertex3d.new(p2, n, [uv_scale, uv_scale], rgba))
+        verts.push(vogelleiche_render.GpuVertex3d.new(p3, n, [0.0, uv_scale], rgba))
+        indices.push(vi + 0)
+        indices.push(vi + 1)
+        indices.push(vi + 2)
+        indices.push(vi + 0)
+        indices.push(vi + 2)
+        indices.push(vi + 3)
+        vi += 4
+    }
+    pkt.push_indexed_3d(verts.view_of(), indices.view_of(), 0)
+}
+
+test "vulkan p2 texture upload mipmaps and validation" {
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            return
+        }
+        let ctx = VulkanContext.create_with_validation(.HighPerformance, 128, 128, true) catch {
+            other => {
+                let _m = other.to_gpu_error().message()
+                assert(false)
+                return
+            }
+        }
+        let checker = vogelleiche_render.procedural_checkerboard(64, 8, [220, 120, 80, 255], [40, 48, 64, 255])
+        let tex_id = ctx.upload_texture(checker, vogelleiche_render.GpuSamplerDesc.default_linear()) catch {
+            other => {
+                let _m = other.to_gpu_error().message()
+                ctx.destroy()
+                assert(false)
+                return
+            }
+        }
+        assert(tex_id > 0)
+        ctx.destroy_texture(tex_id) catch {
+            other => {
+                let _m = other.to_gpu_error().message()
+                ctx.destroy()
+                assert(false)
+                return
+            }
+        }
+        let bad_destroy = false
+        ctx.destroy_texture(0) catch {
+            VulkanError.InvalidArg(_) => { bad_destroy = true }
+            other => {
+                let _m = other.to_gpu_error().message()
+                assert(false)
+            }
+        }
+        assert(bad_destroy)
+        assert(ctx.validation_error_count() == 0)
+        ctx.destroy()
+    }
+}
+
+test "vulkan p2 shadow map pcf darkening and textured sprite scissor" {
+    let png_opt: Option<Vec<u8>> = provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            .None
+        } else {
+            let w: u32 = 256
+            let h: u32 = 256
+            let ctx = VulkanContext.create_with_validation(.HighPerformance, w, h, true) catch {
+                _ => { assert(false); return }
+            }
+            ctx.load_p2_shaders(1024) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+
+            let sun_dir = vogelleiche_math.Vec3.new(0.65, 0.72, 0.25).normalize_or_zero()
+            let l_eye = sun_dir.mul_scalar(9.0)
+            let l_view = vogelleiche_math.Mat4.look_at_rh(l_eye, vogelleiche_math.Vec3.zero(), vogelleiche_math.Vec3.new(0.0, 1.0, 0.0))
+            let l_proj = vogelleiche_math.Mat4.orthographic_rh(-5.0, 5.0, -5.0, 5.0, 0.5, 22.0)
+            let light_vp = l_proj.mul_mat4(l_view)
+
+            let cam_eye = vogelleiche_math.Vec3.new(-3.8, 3.8, 4.4)
+            let c_view = vogelleiche_math.Mat4.look_at_rh(cam_eye, vogelleiche_math.Vec3.new(0.0, 0.3, 0.0), vogelleiche_math.Vec3.new(0.0, 1.0, 0.0))
+            let c_proj = vogelleiche_math.Mat4.perspective_rh(0.85, 1.0, 0.1, 40.0)
+            let flip = vogelleiche_math.Mat4.from_scale(vogelleiche_math.Vec3.new(1.0, -1.0, 1.0))
+            let vp = flip.mul_mat4(c_proj).mul_mat4(c_view)
+
+            let pkt = vogelleiche_render.GpuFramePacket.new(w, h)
+            pkt.set_clear_color(vogelleiche_color.LinearRgba.new(0.05, 0.06, 0.10, 1.0))
+            pkt.uniforms = vogelleiche_render.GpuSceneUniforms.default()
+                .with_view_proj(vp)
+                .with_camera_pos(cam_eye)
+                .with_sun(sun_dir, 4.0, vogelleiche_color.LinearRgba.new(1.0, 1.0, 1.0, 1.0), 0.12)
+                .with_point_light(vogelleiche_math.Vec3.new(0.0, 10.0, 0.0), 1.0, vogelleiche_color.LinearRgba.new(0.0, 0.0, 0.0, 1.0), 0.0)
+                .with_fog(vogelleiche_color.LinearRgba.new(0.0, 0.0, 0.0, 1.0), 0.0)
+                .with_params(0.0, 0.7, 1.0, 0.0)
+
+            p2_push_box(mut pkt, 0.0, -0.5, 0.0, 6.0, 0.5, 6.0, 1.0, vogelleiche_color.LinearRgba.new(0.85, 0.85, 0.85, 1.0))
+            p2_push_box(mut pkt, 0.0, 1.4, -0.8, 1.0, 0.3, 1.0, 1.0, vogelleiche_color.LinearRgba.new(0.85, 0.35, 0.2, 1.0))
+
+            let sh_off = vogelleiche_render.GpuShadowUniforms.new(light_vp, 0.005, 1024, 1024, 0.0)
+            let sh_on = vogelleiche_render.GpuShadowUniforms.new(light_vp, 0.005, 1024, 1024, 1.0)
+            let empty_spr: Vec<vogelleiche_render.GpuSpriteDraw> = []
+
+            let (img_off, _) = ctx.render_packet_p2(pkt, sh_off, 0, 0, empty_spr.view_of()) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            let (img_on, _) = ctx.render_packet_p2(pkt, sh_on, 0, 0, empty_spr.view_of()) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            let .Some(p_off) = img_off.data else { ctx.destroy(); assert(false); return }
+            let .Some(p_on) = img_on.data else { ctx.destroy(); assert(false); return }
+            let darkened: u32 = 0
+            for i in 0..(256 * 256) {
+                let o: u64 = i * 4
+                if p_off[o].to_u32() > p_on[o].to_u32() + 15 {
+                    darkened += 1
+                }
+            }
+            assert(darkened > 100)
+
+            let spr_tex_data = vogelleiche_render.GpuTextureData.new(
+                2, 2, .Rgba8Unorm, false,
+                [0, 255, 255, 255,  0, 255, 255, 255,  0, 255, 255, 255,  0, 255, 255, 255],
+            )
+            let spr_tex = ctx.upload_texture(spr_tex_data, vogelleiche_render.GpuSamplerDesc.nearest_clamp()) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            let spkt = vogelleiche_render.GpuFramePacket.new(w, h)
+            spkt.set_clear_color(vogelleiche_color.LinearRgba.new(0.02, 0.02, 0.02, 1.0))
+            spkt.uniforms = pkt.uniforms.clone()
+            spkt.push_quad_2d_ndc(-1.0, -1.0, 1.0, 1.0, vogelleiche_color.LinearRgba.new(1.0, 1.0, 1.0, 1.0))
+            let spr_draws: Vec<vogelleiche_render.GpuSpriteDraw> = [
+                vogelleiche_render.GpuSpriteDraw {
+                    tex_id: spr_tex
+                    index_offset: 0
+                    index_count: 6
+                    scissor: .Some([20, 20, 60, 60])
+                },
+            ]
+            let (img_spr, _) = ctx.render_packet_p2(spkt, sh_off, 0, 0, spr_draws.view_of()) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            let .Some(ps) = img_spr.data else { ctx.destroy(); assert(false); return }
+            let inside: u64 = (50 * 256 + 50) * 4
+            let outside: u64 = (150 * 256 + 150) * 4
+            assert(ps[inside + 1] > 200)
+            assert(ps[inside + 2] > 200)
+            assert(ps[outside + 1] < 20)
+            assert(ps[outside + 2] < 20)
+
+            ctx.resize(640, 480) catch { _ => { ctx.destroy(); assert(false); return } }
+            let brick_albedo = vogelleiche_render.procedural_brick_albedo(128)
+            let brick_mr = vogelleiche_render.procedural_metallic_grid(128)
+            let albedo_id = ctx.upload_texture(brick_albedo, vogelleiche_render.GpuSamplerDesc.default_linear()) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            let mr_id = ctx.upload_texture(brick_mr, vogelleiche_render.GpuSamplerDesc.default_linear()) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            let r_sun = vogelleiche_math.Vec3.new(0.55, 0.80, 0.45).normalize_or_zero()
+            let r_lview = vogelleiche_math.Mat4.look_at_rh(r_sun.mul_scalar(9.0), vogelleiche_math.Vec3.zero(), vogelleiche_math.Vec3.new(0.0, 1.0, 0.0))
+            let r_lproj = vogelleiche_math.Mat4.orthographic_rh(-6.0, 6.0, -6.0, 6.0, 0.5, 24.0)
+            let r_sh = vogelleiche_render.GpuShadowUniforms.new(r_lproj.mul_mat4(r_lview), 0.004, 1024, 1024, 0.85)
+            let r_eye = vogelleiche_math.Vec3.new(4.8, 3.3, 5.4)
+            let r_view = vogelleiche_math.Mat4.look_at_rh(r_eye, vogelleiche_math.Vec3.new(0.0, 0.7, 0.0), vogelleiche_math.Vec3.new(0.0, 1.0, 0.0))
+            let r_proj = vogelleiche_math.Mat4.perspective_rh(0.85, 640.0 / 480.0, 0.1, 60.0)
+            let r_pkt = vogelleiche_render.GpuFramePacket.new(640, 480)
+            r_pkt.set_clear_color(vogelleiche_color.LinearRgba.new(0.06, 0.07, 0.11, 1.0))
+            r_pkt.uniforms = vogelleiche_render.GpuSceneUniforms.default()
+                .with_view_proj(flip.mul_mat4(r_proj).mul_mat4(r_view))
+                .with_camera_pos(r_eye)
+                .with_sun(r_sun, 4.2, vogelleiche_color.LinearRgba.new(1.0, 0.95, 0.86, 1.0), 0.22)
+                .with_point_light(vogelleiche_math.Vec3.new(-2.8, 2.5, 2.0), 14.0, vogelleiche_color.LinearRgba.new(1.0, 0.55, 0.25, 1.0), 3.2)
+                .with_fog(vogelleiche_color.LinearRgba.new(0.06, 0.08, 0.12, 1.0), 0.025)
+                .with_params(0.45, 0.55, 1.15, 0.0)
+
+            p2_push_box(mut r_pkt, 0.0, -0.15, 0.0, 5.0, 0.15, 5.0, 4.0, vogelleiche_color.LinearRgba.new(0.80, 0.82, 0.88, 1.0))
+            p2_push_box(mut r_pkt, 0.0, 1.0, 0.0, 0.9, 1.0, 0.9, 1.0, vogelleiche_color.LinearRgba.new(1.0, 0.65, 0.45, 1.0))
+            p2_push_box(mut r_pkt, -2.0, 0.65, 0.8, 0.65, 0.65, 0.65, 1.0, vogelleiche_color.LinearRgba.new(0.45, 0.85, 1.0, 1.0))
+            p2_push_box(mut r_pkt, 1.9, 0.75, -0.8, 0.65, 0.75, 0.65, 1.0, vogelleiche_color.LinearRgba.new(0.55, 0.95, 0.62, 1.0))
+
+            let atlas_data = vogelleiche_render.procedural_sprite_atlas(64)
+            let atlas_id = ctx.upload_texture(atlas_data, vogelleiche_render.GpuSamplerDesc.nearest_clamp()) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            r_pkt.push_rect_2d_px(20.0, 20.0, 56.0, 56.0, vogelleiche_color.LinearRgba.new(1.0, 1.0, 1.0, 0.95))
+            let r_spr: Vec<vogelleiche_render.GpuSpriteDraw> = [
+                vogelleiche_render.GpuSpriteDraw {
+                    tex_id: atlas_id
+                    index_offset: 0
+                    index_count: 6
+                    scissor: .Some([16, 16, 64, 64])
+                },
+            ]
+            let (img_scene, _) = ctx.render_packet_p2(r_pkt, r_sh, albedo_id, mr_id, r_spr.view_of()) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            let png = vogelleiche_image.encode_png(img_scene) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            assert(png.len() > 2000)
+            assert(ctx.validation_error_count() == 0)
+            ctx.destroy()
+            .Some(move png)
+        }
+    }
+    let ok_png = match png_opt {
+        .Some(png) => { assert(png.len() > 2000); true }
+        .None => true
+    }
+    assert(ok_png)
+    if png_opt is .Some(png) {
+        let out_path = provide { std.sys.Host } { std.sys.Env.var("VL_VULKAN_P2_PNG") }
+        if out_path is .Some(p) {
+            provide { std.sys.Host } {
+                std.sys.Fs.write(p, png) catch {
+                    _ => { assert(false) }
+                }
+            }
+        }
+    }
+}
+
+test "vulkan ffi rejects truncated ubo and oob index" {
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            return
+        }
+        let ctx = VulkanContext.create(.HighPerformance, 64, 64) catch {
+            _ => { assert(false); return }
+        }
+        ctx.load_default_shaders() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        let clear: Vec<f32> = [0.0, 0.0, 0.0, 1.0]
+        let v3d = Vec.filled<u8>(48, 0)
+        let good_i3d: Vec<u32> = [0]
+        let oob_i3d: Vec<u32> = [99]
+        let good_ubo = Vec.filled<u8>(176, 0)
+        let short_ubo = Vec.filled<u8>(64, 0)
+        let empty_v2d: Vec<u8> = []
+        let empty_i2d: Vec<u32> = []
+        let empty_d: Vec<vogelleiche_render.GpuDrawRange> = []
+        let rgba = Vec.filled<u8>(64 * 64 * 4, 0)
+
+        let zero_st = VulkanRenderStats { draw_calls: 0, triangles: 0, vertices_3d: 0, vertices_2d: 0, gpu_time_us: 0 }
+        // Truncated UBO (< 176B) with 3D vertices must be rejected
+        let rej_ubo = false
+        let _ = ctx.render_frame_raw(
+            clear, short_ubo, v3d, good_i3d, empty_d,
+            empty_v2d, empty_i2d, empty_d, mut rgba.view_of_mut(),
+        ) catch {
+            VulkanError.InvalidArg(_) => { rej_ubo = true; zero_st }
+            other => {
+                let _m = other.to_gpu_error().message()
+                assert(false)
+                zero_st
+            }
+        }
+        assert(rej_ubo)
+
+        // Out-of-bounds index must be rejected
+        let rej_oob = false
+        let _ = ctx.render_frame_raw(
+            clear, good_ubo, v3d, oob_i3d, empty_d,
+            empty_v2d, empty_i2d, empty_d, mut rgba.view_of_mut(),
+        ) catch {
+            VulkanError.InvalidArg(_) => { rej_oob = true; zero_st }
+            other => {
+                let _m = other.to_gpu_error().message()
+                assert(false)
+                zero_st
+            }
+        }
+        assert(rej_oob)
+
+        ctx.destroy()
+    }
+}
