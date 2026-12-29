@@ -34,6 +34,7 @@ pub const MOTE_LOCAL_SIZE_SHADE_Y: u32 = 8
 pub const MOTE_SPLAT_PUSH_SIZE: u64 = 8
 
 priv const MOTE_GLSL_LOG2: u32 = 30
+priv const MOTE_GLSL_SQRT: u32 = 31
 
 // Verified SPIR-V 1.3 opcodes not exposed in spirv.blood
 priv const MOTE_OP_CONVERT_F_TO_U: u32 = 109
@@ -807,8 +808,10 @@ pub fn mote_splat_comp_spv() -> Vec<u8> {
     let c_u4 = b.const_u32(t.u32_ty, 4)
     let c_u8 = b.const_u32(t.u32_ty, 8)
     let c_u12 = b.const_u32(t.u32_ty, 12)
+    let c_u15 = b.const_u32(t.u32_ty, 15)
     let c_u16 = b.const_u32(t.u32_ty, 16)
     let c_u24 = b.const_u32(t.u32_ty, 24)
+    let c_u28 = b.const_u32(t.u32_ty, 28)
     let c_u255 = b.const_u32(t.u32_ty, 255)
     let c_u4095 = b.const_u32(t.u32_ty, 4095)
     let c_u_put = b.const_u32(t.u32_ty, MOTE_PUT_BIT)
@@ -829,12 +832,16 @@ pub fn mote_splat_comp_spv() -> Vec<u8> {
     let c_f1p25 = b.const_f32(t.f32_ty, 1.25)
     let c_f2 = b.const_f32(t.f32_ty, 2.0)
     let c_f2p5 = b.const_f32(t.f32_ty, 2.5)
+    let c_f4 = b.const_f32(t.f32_ty, 4.0)
+    let c_f15 = b.const_f32(t.f32_ty, 15.0)
     let c_f16 = b.const_f32(t.f32_ty, 48.0)
     let c_f127 = b.const_f32(t.f32_ty, 127.0)
     let c_f256 = b.const_f32(t.f32_ty, 256.0)
     let c_f4095 = b.const_f32(t.f32_ty, 4095.0)
     let c_fn1 = b.const_f32(t.f32_ty, -1.0)
     let c_f_eps = b.const_f32(t.f32_ty, 0.001)
+    let c_f_bend_eps = b.const_f32(t.f32_ty, 0.0001)
+    let c_f_q_eps = b.const_f32(t.f32_ty, 0.000001)
     let c_scope = b.const_u32(t.u32_ty, MOTE_SCOPE_DEVICE)
     let c_sem = b.const_u32(t.u32_ty, MOTE_SEM_RELAXED)
 
@@ -920,12 +927,20 @@ pub fn mote_splat_comp_spv() -> Vec<u8> {
     let half_w = b.op_fmul(t.f32_ty, width_f, c_f05)
     let half_h = b.op_fmul(t.f32_ty, height_f, c_f05)
 
-    let (pos_rel, splat_n, _s0, _s1, _page_idx, spacing, _page_slide) = mote_unpack_splat_pos(
+    let (pos_rel, splat_n, s0, _s1, _page_idx, spacing, page_slide) = mote_unpack_splat_pos(
         mut b, ext, t, sid, eye_at, eye_rest, unit, flags,
         c_i0, c_i1, c_i2, c_i3, c_u0, c_u1, c_u2, c_u4, c_u8, c_u12, c_u16, c_u24,
         c_u255, c_u4095, c_i24, c_f0, c_f05, c_f1, c_f2, c_f256, c_f4095, c_f127, c_f2p5, c_fn1, c_flag_no_slide,
     )
     let splat_plane_d = b.op_dot(t.f32_ty, pos_rel, splat_n)
+    let cb_s = b.op_extract(t.u32_ty, s0, 2)
+    let own_bend_s = b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, b.op_bit_and(t.u32_ty, b.op_shr(t.u32_ty, cb_s, c_u24), c_u15)), c_f15)
+    let eld_bend_s = b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, b.op_shr(t.u32_ty, cb_s, c_u28)), c_f15)
+    let no_slide_s = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, c_flag_no_slide), c_u0)
+    let slide_t_s = b.op_select(t.f32_ty, no_slide_s, c_f1, page_slide)
+    let bend_cells = b.op_ext3(t.f32_ty, ext, GLSL_F_MIX, eld_bend_s, own_bend_s, slide_t_s)
+    let safe_spacing = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, spacing, c_f_bend_eps)
+    let bend_w = b.op_fdiv(t.f32_ty, bend_cells, safe_spacing)
 
     let z = b.op_dot(t.f32_ty, pos_rel, ahead)
     let in_front = b.op_ford_gt(t.bool_ty, z, near_f)
@@ -1007,13 +1022,40 @@ pub fn mote_splat_comp_spv() -> Vec<u8> {
         b.op_ford_gt(t.bool_ty, abs_d, b.const_f32(t.f32_ty, 0.15)),
         b.op_ford_gt(t.bool_ty, z_plane, near_f),
     )
-    let z_clamped = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, z_plane, b.op_fsub(t.f32_ty, z, max_dz), b.op_fadd(t.f32_ty, z, max_dz))
+    // Citardauq curved sphere-cap meet_splat (zero cancellation as bend -> 0).
+    let bend_eff = b.op_select(
+        t.f32_ty,
+        b.op_logical_and(t.bool_ty, use_plane, b.op_ford_lt(t.bool_ty, denom, c_f0)),
+        bend_w,
+        c_f0,
+    )
+    let has_bend = b.op_ford_gt(t.bool_ty, bend_eff, c_f_bend_eps)
+    let p_plane_off = b.op_fsub(t.vec3_ty, b.op_vec_scale(t.vec3_ty, view_ray, z_plane), pos_rel)
+    let r2_plane = b.op_dot(t.f32_ty, p_plane_off, p_plane_off)
+    let ray_len2 = b.op_dot(t.f32_ty, view_ray, view_ray)
+    let qa = b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, c_f05, bend_eff), ray_len2)
+    let qb = b.op_fneg(t.f32_ty, b.op_fadd(t.f32_ty, denom, b.op_fmul(t.f32_ty, bend_eff, b.op_dot(t.f32_ty, p_plane_off, view_ray))))
+    let qc = b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, c_f05, bend_eff), r2_plane)
+    let sph_disc = b.op_fsub(t.f32_ty, b.op_fmul(t.f32_ty, qb, qb), b.op_fmul(t.f32_ty, c_f4, b.op_fmul(t.f32_ty, qa, qc)))
+    let sph_hit = b.op_logical_or(t.bool_ty, b.op_logical_not(t.bool_ty, has_bend), b.op_ford_gte(t.bool_ty, sph_disc, c_f0))
+    let sqrt_disc = b.op_ext1(t.f32_ty, ext, MOTE_GLSL_SQRT, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, sph_disc, c_f0))
+    let qb_sgn = b.op_select(t.f32_ty, b.op_ford_gte(t.bool_ty, qb, c_f0), c_f1, c_fn1)
+    let q_den = b.op_fadd(t.f32_ty, qb, b.op_fmul(t.f32_ty, qb_sgn, sqrt_disc))
+    let q_abs = b.op_ext1(t.f32_ty, ext, GLSL_F_ABS, q_den)
+    let safe_q = b.op_select(t.f32_ty, b.op_ford_gt(t.bool_ty, q_abs, c_f_q_eps), q_den, b.op_fmul(t.f32_ty, qb_sgn, c_f_q_eps))
+    let dt_sph = b.op_fdiv(t.f32_ty, b.op_fmul(t.f32_ty, c_f2, qc), safe_q)
+    let z_cand = b.op_select(t.f32_ty, has_bend, b.op_fadd(t.f32_ty, z_plane, dt_sph), z_plane)
+    let z_clamped = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, z_cand, b.op_fsub(t.f32_ty, z, max_dz), b.op_fadd(t.f32_ty, z, max_dz))
     let z_hit = b.op_select(t.f32_ty, use_plane, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, z_clamped, near_f), z)
-    // Clip to true 3D tangent-plane disc (turns flat coins into perspective-correct 3D ellipses!)
+    // Clip to true 3D sphere-cap/tangent-plane disc.
     let hit_pos = b.op_vec_scale(t.vec3_ty, view_ray, z_hit)
     let hit_off = b.op_fsub(t.vec3_ty, hit_pos, pos_rel)
     let hit_r2 = b.op_dot(t.f32_ty, hit_off, hit_off)
-    let hit_in_disc = b.op_logical_or(t.bool_ty, b.op_logical_not(t.bool_ty, use_plane), b.op_ford_lte(t.bool_ty, hit_r2, b.op_fmul(t.f32_ty, max_dz, max_dz)))
+    let hit_in_disc = b.op_logical_and(
+        t.bool_ty,
+        sph_hit,
+        b.op_logical_or(t.bool_ty, b.op_logical_not(t.bool_ty, use_plane), b.op_ford_lte(t.bool_ty, hit_r2, b.op_fmul(t.f32_ty, max_dz, max_dz))),
+    )
     let hit_inv_z = b.op_fdiv(t.f32_ty, c_f1, z_hit)
     let hit_key = mote_op_bitcast(mut b, t.u32_ty, hit_inv_z)
     let _ = key
@@ -1138,10 +1180,12 @@ pub fn mote_shade_filter_comp_spv() -> Vec<u8> {
     let c_u8 = b.const_u32(t.u32_ty, 8)
     let c_u12 = b.const_u32(t.u32_ty, 12)
     let c_u14 = b.const_u32(t.u32_ty, 14)
+    let c_u15 = b.const_u32(t.u32_ty, 15)
     let c_u16 = b.const_u32(t.u32_ty, 16)
     let c_u20 = b.const_u32(t.u32_ty, 20)
     let c_u24 = b.const_u32(t.u32_ty, 24)
     let c_u26 = b.const_u32(t.u32_ty, 26)
+    let c_u28 = b.const_u32(t.u32_ty, 28)
     let c_u7 = b.const_u32(t.u32_ty, 7)
     let c_u63 = b.const_u32(t.u32_ty, 63)
     let c_u127 = b.const_u32(t.u32_ty, 127)
@@ -1192,6 +1236,7 @@ pub fn mote_shade_filter_comp_spv() -> Vec<u8> {
     let c_f2 = b.const_f32(t.f32_ty, 2.0)
     let c_f2p5 = b.const_f32(t.f32_ty, 2.5)
     let c_f3 = b.const_f32(t.f32_ty, 3.0)
+    let c_f15 = b.const_f32(t.f32_ty, 15.0)
     let c_f16 = b.const_f32(t.f32_ty, 16.0)
     let c_f31 = b.const_f32(t.f32_ty, 31.0)
     let c_f63 = b.const_f32(t.f32_ty, 63.0)
@@ -1550,7 +1595,7 @@ pub fn mote_shade_filter_comp_spv() -> Vec<u8> {
 
     b.label(splat_lbl)
     let splat_id = b.op_bit_and(t.u32_ty, final_id, c_u_id_mask)
-    let (pos_rel, n_own, s0, s1, page_idx, _spacing, page_slide) = mote_unpack_splat_pos(
+    let (pos_rel, n_own, s0, s1, page_idx, spacing, page_slide) = mote_unpack_splat_pos(
         mut b, ext, t, splat_id, eye_at, eye_rest, unit, flags,
         c_i0, c_i1, c_i2, c_i3, c_u0, c_u1, c_u2, c_u4, c_u8, c_u12, c_u16, c_u24,
         c_u255, c_u4095, c_i24, c_f0, c_f05, c_f1, c_f2, c_f256, c_f4095, c_f127, c_f2p5, c_fn1, c_flag_no_slide,
@@ -1582,7 +1627,20 @@ pub fn mote_shade_filter_comp_spv() -> Vec<u8> {
     let lean_y = b.op_fsub(t.f32_ty, b.op_fmul(t.f32_ty, b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, ly_u), c_f127), c_f2), c_f1)
     let n_shift = b.op_fadd(t.vec3_ty, n_own, b.op_vec_scale(t.vec3_ty, b.op_composite_construct(t.vec3_ty, [lean_x, lean_y, c_f0]), b.op_fmul(t.f32_ty, el_w, c_f025)))
     let n_len = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_ext1(t.f32_ty, ext, GLSL_LENGTH, n_shift), c_f_eps)
-    let n_world = b.op_vec_scale(t.vec3_ty, n_shift, b.op_fdiv(t.f32_ty, c_f1, n_len))
+    let n_base = b.op_vec_scale(t.vec3_ty, n_shift, b.op_fdiv(t.f32_ty, c_f1, n_len))
+
+    // Curve shading normal across bent sphere-cap splats: n' = normalize(n + bend * (hit - center)).
+    let own_bend_sh = b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, b.op_bit_and(t.u32_ty, b.op_shr(t.u32_ty, cb, c_u24), c_u15)), c_f15)
+    let eld_bend_sh = b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, b.op_shr(t.u32_ty, cb, c_u28)), c_f15)
+    let slide_t_sh = b.op_select(t.f32_ty, no_slide, c_f1, page_slide)
+    let bend_sh_cells = b.op_ext3(t.f32_ty, ext, GLSL_F_MIX, eld_bend_sh, own_bend_sh, slide_t_sh)
+    let bend_sh = b.op_fdiv(t.f32_ty, bend_sh_cells, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, spacing, c_f_eps))
+    let nr_f = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, mote_op_bitcast(mut b, t.f32_ty, b.op_load(t.u32_ty, nr_v)), c_f_eps)
+    let dist = b.op_fdiv(t.f32_ty, c_f1, nr_f)
+    let hit_rel_sh = b.op_vec_scale(t.vec3_ty, rd_raw, dist)
+    let n_curved = b.op_fadd(t.vec3_ty, n_base, b.op_vec_scale(t.vec3_ty, b.op_fsub(t.vec3_ty, hit_rel_sh, pos_rel), bend_sh))
+    let nc_len = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_ext1(t.f32_ty, ext, GLSL_LENGTH, n_curved), c_f_eps)
+    let n_world = b.op_vec_scale(t.vec3_ty, n_curved, b.op_fdiv(t.f32_ty, c_f1, nc_len))
 
     let tint_delta = b.op_composite_construct(t.vec3_ty, [
         b.op_fsub(t.f32_ty, b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, tr_u), c_f63), c_f05),
@@ -1652,8 +1710,6 @@ pub fn mote_shade_filter_comp_spv() -> Vec<u8> {
     let lit = b.op_fmul(t.vec3_ty, alb, irr)
 
     // Aerial perspective haze matching AtmosphereModel.apply_aerial_haze: 1 - exp(-dist * haze / max(haze_far, 10))
-    let nr_f = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, mote_op_bitcast(mut b, t.f32_ty, b.op_load(t.u32_ty, nr_v)), c_f_eps)
-    let dist = b.op_fdiv(t.f32_ty, c_f1, nr_f)
     let haze_arg = b.op_fdiv(t.f32_ty, b.op_fmul(t.f32_ty, dist, haze), haze_far)
     let fog = b.op_select(
         t.f32_ty,

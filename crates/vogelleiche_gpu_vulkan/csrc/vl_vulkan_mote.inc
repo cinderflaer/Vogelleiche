@@ -45,6 +45,25 @@ typedef struct {
     uint32_t              chart_len;
     int                   has_scene;
 
+    /* Host-RAM shadows for 4 KB dirty-chunk incremental SSBO uploads */
+    uint8_t*              pages_shadow;
+    size_t                pages_shadow_cap;
+    size_t                pages_synced_bytes;
+    uint8_t*              splats_shadow;
+    size_t                splats_shadow_cap;
+    size_t                splats_synced_bytes;
+    uint8_t*              hulls_shadow;
+    size_t                hulls_shadow_cap;
+    size_t                hulls_synced_bytes;
+    uint8_t*              chart_shadow;
+    size_t                chart_shadow_cap;
+    size_t                chart_synced_bytes;
+
+    /* Descriptor set cache (re-written only on buffer realloc or target resize) */
+    int                   desc_dirty;
+    uint32_t              desc_w;
+    uint32_t              desc_h;
+
     /* Screen-sized transient + temporal ping-pong buffers */
     uint32_t              target_w;
     uint32_t              target_h;
@@ -111,8 +130,81 @@ static void vl_cleanup_mote_slot(VLContext* c) {
     if (m->layout)     g_vk.vkDestroyPipelineLayout(c->device, m->layout, NULL);
     if (m->dsl)        g_vk.vkDestroyDescriptorSetLayout(c->device, m->dsl, NULL);
     if (m->desc_pool)  g_vk.vkDestroyDescriptorPool(c->device, m->desc_pool, NULL);
+    free(m->pages_shadow);
+    free(m->splats_shadow);
+    free(m->hulls_shadow);
+    free(m->chart_shadow);
     free(m);
     c->mote = NULL;
+}
+
+static VkDeviceSize vl_mote_grow_cap(VkDeviceSize cur_size, VkDeviceSize needed, VkDeviceSize min_cap) {
+    if (cur_size >= needed) return needed;
+    VkDeviceSize cap = cur_size ? cur_size : min_cap;
+    if (cap < min_cap) cap = min_cap;
+    while (cap < needed) {
+        VkDeviceSize next = cap + (cap >> 1);
+        if (next <= cap) { cap = needed; break; }
+        cap = next;
+    }
+    cap = (cap + 4095u) & ~(VkDeviceSize)4095u;
+    if (cap > (VkDeviceSize)INT32_MAX) cap = (VkDeviceSize)INT32_MAX;
+    if (cap < needed) cap = needed;
+    return cap;
+}
+
+static int vl_mote_sync_dirty_4k(VLBuffer* dst,
+                                 uint8_t** shadow, size_t* shadow_cap, size_t* synced_bytes,
+                                 const void* src, size_t new_bytes, size_t min_zero_bytes) {
+    if (new_bytes == 0u) {
+        if (*synced_bytes != 0u || !dst->mapped) {
+            if (dst->mapped && min_zero_bytes > 0u) {
+                memset(dst->mapped, 0, min_zero_bytes);
+            }
+            if (*shadow && *shadow_cap >= min_zero_bytes && min_zero_bytes > 0u) {
+                memset(*shadow, 0, min_zero_bytes);
+            }
+            *synced_bytes = 0u;
+        }
+        return VL_VK_OK;
+    }
+    if (*shadow_cap < new_bytes) {
+        size_t new_cap = (size_t)vl_mote_grow_cap((VkDeviceSize)*shadow_cap, (VkDeviceSize)new_bytes, 4096u);
+        uint8_t* p = (uint8_t*)realloc(*shadow, new_cap);
+        if (!p) {
+            vl_set_err("out of host memory for mote shadow buffer");
+            return VL_VK_ERR_OUT_OF_MEMORY;
+        }
+        if (new_cap > *shadow_cap) {
+            memset(p + *shadow_cap, 0, new_cap - *shadow_cap);
+        }
+        *shadow = p;
+        *shadow_cap = new_cap;
+    }
+    const uint8_t* src_b = (const uint8_t*)src;
+    uint8_t* dst_b = (uint8_t*)dst->mapped;
+    uint8_t* sh_b = *shadow;
+    if (*synced_bytes == 0u) {
+        memcpy(dst_b, src_b, new_bytes);
+        memcpy(sh_b, src_b, new_bytes);
+    } else {
+        const size_t chunk = 4096u;
+        size_t common = new_bytes < *synced_bytes ? new_bytes : *synced_bytes;
+        for (size_t off = 0u; off < common; off += chunk) {
+            size_t len = (common - off < chunk) ? (common - off) : chunk;
+            if (memcmp(sh_b + off, src_b + off, len) != 0) {
+                memcpy(dst_b + off, src_b + off, len);
+                memcpy(sh_b + off, src_b + off, len);
+            }
+        }
+        if (new_bytes > common) {
+            size_t tail = new_bytes - common;
+            memcpy(dst_b + common, src_b + common, tail);
+            memcpy(sh_b + common, src_b + common, tail);
+        }
+    }
+    *synced_bytes = new_bytes;
+    return VL_VK_OK;
 }
 
 static void vl_mote_cmd_barrier(VkCommandBuffer cmd, VkFlags src_stage, VkFlags dst_stage,
@@ -263,12 +355,22 @@ fail:
 
 static int vl_mote_ensure_scene_dummies(VLContext* c, VLMoteState* m) {
     int rc;
+    VkBuffer prev_ubo = m->ubo_buf.buf;
+    VkBuffer prev_p = m->pages_buf.buf;
+    VkBuffer prev_s = m->splats_buf.buf;
+    VkBuffer prev_h = m->hulls_buf.buf;
+    VkBuffer prev_c = m->chart_buf.buf;
+    VkBuffer prev_t = m->ties_buf.buf;
     if ((rc = vl_ensure_buffer(c, &m->ubo_buf, VL_MOTE_UBO_SIZE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) != VL_VK_OK) return rc;
     if ((rc = vl_ensure_buffer(c, &m->pages_buf, m->pages_buf.size ? m->pages_buf.size : VL_MOTE_PAGE_STRIDE, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
     if ((rc = vl_ensure_buffer(c, &m->splats_buf, m->splats_buf.size ? m->splats_buf.size : VL_MOTE_SPLAT_STRIDE, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
     if ((rc = vl_ensure_buffer(c, &m->hulls_buf, m->hulls_buf.size ? m->hulls_buf.size : VL_MOTE_HULL_STRIDE, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
     if ((rc = vl_ensure_buffer(c, &m->chart_buf, m->chart_buf.size ? m->chart_buf.size : 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
     if ((rc = vl_ensure_buffer(c, &m->ties_buf, VL_MOTE_TIES_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
+    if (prev_ubo != m->ubo_buf.buf || prev_p != m->pages_buf.buf || prev_s != m->splats_buf.buf ||
+        prev_h != m->hulls_buf.buf || prev_c != m->chart_buf.buf || prev_t != m->ties_buf.buf) {
+        m->desc_dirty = 1;
+    }
     return VL_VK_OK;
 }
 
@@ -284,12 +386,21 @@ static int vl_mote_ensure_targets(VLContext* c, VLMoteState* m, uint32_t w, uint
     VkDeviceSize hd_bytes   = (VkDeviceSize)(px * 4ULL);
     VkDeviceSize hist_bytes = (VkDeviceSize)(px * 16ULL);
     VkDeviceSize out_bytes  = (VkDeviceSize)(px * 4ULL);
+    VkBuffer prev_seen = m->seen_buf.buf;
+    VkBuffer prev_hd = m->hull_depth_buf.buf;
+    VkBuffer prev_h0 = m->hist_buf[0].buf;
+    VkBuffer prev_h1 = m->hist_buf[1].buf;
+    VkBuffer prev_out = m->out_rgba_buf.buf;
     int rc;
     if ((rc = vl_ensure_buffer(c, &m->seen_buf, seen_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
     if ((rc = vl_ensure_buffer(c, &m->hull_depth_buf, hd_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
     if ((rc = vl_ensure_buffer(c, &m->hist_buf[0], hist_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
     if ((rc = vl_ensure_buffer(c, &m->hist_buf[1], hist_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
     if ((rc = vl_ensure_buffer(c, &m->out_rgba_buf, out_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) != VL_VK_OK) return rc;
+    if (need_zero || prev_seen != m->seen_buf.buf || prev_hd != m->hull_depth_buf.buf ||
+        prev_h0 != m->hist_buf[0].buf || prev_h1 != m->hist_buf[1].buf || prev_out != m->out_rgba_buf.buf) {
+        m->desc_dirty = 1;
+    }
     if (need_zero) {
         memset(m->hist_buf[0].mapped, 0, (size_t)hist_bytes);
         memset(m->hist_buf[1].mapped, 0, (size_t)hist_bytes);
@@ -301,15 +412,18 @@ static int vl_mote_ensure_targets(VLContext* c, VLMoteState* m, uint32_t w, uint
 }
 
 static void vl_mote_update_desc_sets(VLContext* c, VLMoteState* m) {
+    if (!m->desc_dirty && m->desc_w == m->target_w && m->desc_h == m->target_h) {
+        return;
+    }
     uint64_t px = (uint64_t)m->target_w * (uint64_t)m->target_h;
     VkDeviceSize seen_bytes = (VkDeviceSize)(px * 8ULL);
     VkDeviceSize hd_bytes   = (VkDeviceSize)(px * 4ULL);
     VkDeviceSize hist_bytes = (VkDeviceSize)(px * 16ULL);
     VkDeviceSize out_bytes  = (VkDeviceSize)(px * 4ULL);
-    VkDeviceSize page_bytes = m->page_count ? (VkDeviceSize)m->page_count * VL_MOTE_PAGE_STRIDE : VL_MOTE_PAGE_STRIDE;
-    VkDeviceSize splat_bytes = m->splat_count ? (VkDeviceSize)m->splat_count * VL_MOTE_SPLAT_STRIDE : VL_MOTE_SPLAT_STRIDE;
-    VkDeviceSize hull_bytes = m->hull_count ? (VkDeviceSize)m->hull_count * VL_MOTE_HULL_STRIDE : VL_MOTE_HULL_STRIDE;
-    VkDeviceSize chart_bytes = m->chart_len ? (VkDeviceSize)m->chart_len * 4ULL : 16u;
+    VkDeviceSize page_bytes = m->pages_buf.size ? m->pages_buf.size : VL_MOTE_PAGE_STRIDE;
+    VkDeviceSize splat_bytes = m->splats_buf.size ? m->splats_buf.size : VL_MOTE_SPLAT_STRIDE;
+    VkDeviceSize hull_bytes = m->hulls_buf.size ? m->hulls_buf.size : VL_MOTE_HULL_STRIDE;
+    VkDeviceSize chart_bytes = m->chart_buf.size ? m->chart_buf.size : 16u;
 
     for (uint32_t s = 0u; s < 2u; s++) {
         uint32_t prev_i = s;
@@ -339,6 +453,9 @@ static void vl_mote_update_desc_sets(VLContext* c, VLMoteState* m) {
         }
         g_vk.vkUpdateDescriptorSets(c->device, 11u, ws, 0u, NULL);
     }
+    m->desc_dirty = 0;
+    m->desc_w = m->target_w;
+    m->desc_h = m->target_h;
 }
 
 int32_t vl_vk_upload_mote_scene(uint64_t handle,
@@ -376,33 +493,57 @@ int32_t vl_vk_upload_mote_scene(uint64_t handle,
     VkDeviceSize hbytes = hull_count ? (VkDeviceSize)hull_count * VL_MOTE_HULL_STRIDE : VL_MOTE_HULL_STRIDE;
     VkDeviceSize cbytes = chart_len ? (VkDeviceSize)chart_len * 4ULL : 16u;
 
+    VkDeviceSize p_alloc = vl_mote_grow_cap(m->pages_buf.size, pbytes, 64u * 1024u);
+    VkDeviceSize s_alloc = vl_mote_grow_cap(m->splats_buf.size, sbytes, 256u * 1024u);
+    VkDeviceSize h_alloc = vl_mote_grow_cap(m->hulls_buf.size, hbytes, 32u * 1024u);
+    VkDeviceSize c_alloc = vl_mote_grow_cap(m->chart_buf.size, cbytes, 16u * 1024u);
+
+    int p_grow = (m->pages_buf.buf == VK_NULL_HANDLE || m->pages_buf.size < pbytes);
+    int s_grow = (m->splats_buf.buf == VK_NULL_HANDLE || m->splats_buf.size < sbytes);
+    int h_grow = (m->hulls_buf.buf == VK_NULL_HANDLE || m->hulls_buf.size < hbytes);
+    int c_grow = (m->chart_buf.buf == VK_NULL_HANDLE || m->chart_buf.size < cbytes);
+
+    VkBuffer prev_ubo = m->ubo_buf.buf;
+    VkBuffer prev_p = m->pages_buf.buf;
+    VkBuffer prev_s = m->splats_buf.buf;
+    VkBuffer prev_h = m->hulls_buf.buf;
+    VkBuffer prev_c = m->chart_buf.buf;
+    VkBuffer prev_t = m->ties_buf.buf;
     int rc;
     if ((rc = vl_ensure_buffer(c, &m->ubo_buf, VL_MOTE_UBO_SIZE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) != VL_VK_OK) return rc;
-    if ((rc = vl_ensure_buffer(c, &m->pages_buf, pbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
-    if ((rc = vl_ensure_buffer(c, &m->splats_buf, sbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
-    if ((rc = vl_ensure_buffer(c, &m->hulls_buf, hbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
-    if ((rc = vl_ensure_buffer(c, &m->chart_buf, cbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
+    if ((rc = vl_ensure_buffer(c, &m->pages_buf, p_grow ? p_alloc : pbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
+    if (prev_p != m->pages_buf.buf) { m->pages_synced_bytes = 0u; m->desc_dirty = 1; }
+    if ((rc = vl_ensure_buffer(c, &m->splats_buf, s_grow ? s_alloc : sbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
+    if (prev_s != m->splats_buf.buf) { m->splats_synced_bytes = 0u; m->desc_dirty = 1; }
+    if ((rc = vl_ensure_buffer(c, &m->hulls_buf, h_grow ? h_alloc : hbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
+    if (prev_h != m->hulls_buf.buf) { m->hulls_synced_bytes = 0u; m->desc_dirty = 1; }
+    if ((rc = vl_ensure_buffer(c, &m->chart_buf, c_grow ? c_alloc : cbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
+    if (prev_c != m->chart_buf.buf) { m->chart_synced_bytes = 0u; m->desc_dirty = 1; }
     if ((rc = vl_ensure_buffer(c, &m->ties_buf, VL_MOTE_TIES_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) != VL_VK_OK) return rc;
+    if (prev_ubo != m->ubo_buf.buf || prev_t != m->ties_buf.buf || !m->has_scene) m->desc_dirty = 1;
 
-    if (page_count > 0) memcpy(m->pages_buf.mapped, pages, (size_t)pbytes);
-    else memset(m->pages_buf.mapped, 0, (size_t)pbytes);
-    if (splat_count > 0) memcpy(m->splats_buf.mapped, splats, (size_t)sbytes);
-    else memset(m->splats_buf.mapped, 0, (size_t)sbytes);
-    if (hull_count > 0) memcpy(m->hulls_buf.mapped, hull_blocks, (size_t)hbytes);
-    else memset(m->hulls_buf.mapped, 0, (size_t)hbytes);
-    if (chart_len > 0) memcpy(m->chart_buf.mapped, chart_f32, (size_t)cbytes);
-    else memset(m->chart_buf.mapped, 0, (size_t)cbytes);
+    if ((rc = vl_mote_sync_dirty_4k(&m->pages_buf, &m->pages_shadow, &m->pages_shadow_cap, &m->pages_synced_bytes,
+                                    pages, (size_t)page_count * VL_MOTE_PAGE_STRIDE, VL_MOTE_PAGE_STRIDE)) != VL_VK_OK) return rc;
+    if ((rc = vl_mote_sync_dirty_4k(&m->splats_buf, &m->splats_shadow, &m->splats_shadow_cap, &m->splats_synced_bytes,
+                                    splats, (size_t)splat_count * VL_MOTE_SPLAT_STRIDE, VL_MOTE_SPLAT_STRIDE)) != VL_VK_OK) return rc;
+    if ((rc = vl_mote_sync_dirty_4k(&m->hulls_buf, &m->hulls_shadow, &m->hulls_shadow_cap, &m->hulls_synced_bytes,
+                                    hull_blocks, (size_t)hull_count * VL_MOTE_HULL_STRIDE, VL_MOTE_HULL_STRIDE)) != VL_VK_OK) return rc;
+    if ((rc = vl_mote_sync_dirty_4k(&m->chart_buf, &m->chart_shadow, &m->chart_shadow_cap, &m->chart_synced_bytes,
+                                    chart_f32, (size_t)chart_len * 4u, 16u)) != VL_VK_OK) return rc;
 
-    if (m->target_w > 0 && m->target_h > 0) {
-        size_t hist_bytes = (size_t)((uint64_t)m->target_w * (uint64_t)m->target_h * 16ULL);
-        if (m->hist_buf[0].mapped) memset(m->hist_buf[0].mapped, 0, hist_bytes);
-        if (m->hist_buf[1].mapped) memset(m->hist_buf[1].mapped, 0, hist_bytes);
+    /* Reset temporal history only on initial upload or empty scene reset; keep TAA smooth during incremental LOD updates. */
+    if (!m->has_scene || page_count == 0u || splat_count == 0u) {
+        if (m->target_w > 0 && m->target_h > 0) {
+            size_t hist_bytes = (size_t)((uint64_t)m->target_w * (uint64_t)m->target_h * 16ULL);
+            if (m->hist_buf[0].mapped) memset(m->hist_buf[0].mapped, 0, hist_bytes);
+            if (m->hist_buf[1].mapped) memset(m->hist_buf[1].mapped, 0, hist_bytes);
+        }
+        m->ping_pong = 0u;
     }
     m->page_count = page_count;
     m->splat_count = splat_count;
     m->hull_count = hull_count;
     m->chart_len = chart_len;
-    m->ping_pong = 0u;
     m->has_scene = 1;
     return VL_VK_OK;
 }
