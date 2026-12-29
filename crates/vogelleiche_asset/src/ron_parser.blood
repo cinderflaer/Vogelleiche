@@ -1,0 +1,542 @@
+namespace vogelleiche_asset.ron
+
+/// Error returned while parsing a RON (Rusty Object Notation) document.
+@derive(Eq)
+pub struct RonError {
+    pub message: str
+    pub offset: u64
+}
+
+/// Named field entry inside a RON struct.
+@derive(Eq)
+pub struct RonField {
+    pub key: str
+    pub value: RonValue
+}
+
+/// Key/value entry inside a RON map `{ k: v }`.
+@derive(Eq)
+pub struct RonMapEntry {
+    pub key: RonValue
+    pub value: RonValue
+}
+
+/// Dynamically-typed AST node produced by `parse_ron`.
+@derive(Eq)
+pub enum RonValue {
+    Unit
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Char(str)
+    String(str)
+    OptionVal(Option<Box<RonValue>>)
+    Seq(Vec<RonValue>)
+    Tuple(Vec<RonValue>)
+    Map(Vec<RonMapEntry>)
+    Struct {
+        name: Option<str>
+        fields: Vec<RonField>
+    }
+    Enum {
+        name: str
+        fields: Vec<RonField>
+        tuple: Vec<RonValue>
+    }
+}
+
+/// Looks up a named field inside a `RonValue.Struct` or `RonValue.Enum`.
+pub fn RonValue.get_field(v: RonValue, field: str) -> Option<RonValue> {
+    match v {
+        .Struct { fields, .. } => {
+            for i in 0..fields.len() {
+                if fields[i].key == field {
+                    return .Some(fields[i].value.clone())
+                }
+            }
+            .None
+        }
+        .Enum { fields, .. } => {
+            for i in 0..fields.len() {
+                if fields[i].key == field {
+                    return .Some(fields[i].value.clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn RonValue.as_str(v: RonValue) -> Option<str> {
+    match v {
+        .String(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn RonValue.as_i64(v: RonValue) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn RonValue.as_f64(v: RonValue) -> Option<f64> {
+    match v {
+        .Float(x) => .Some(x)
+        .Int(n) => .Some(n.to_f64())
+        _ => .None
+    }
+}
+
+pub fn RonValue.as_bool(v: RonValue) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+priv struct RonParser {
+    priv src: str
+    priv pos: u64
+    priv len: u64
+}
+
+priv fn ron_err(msg: str, off: u64) -> RonError {
+    RonError { message: msg.clone(), offset: off }
+}
+
+priv fn RonParser.peek(p: RonParser) -> u8 {
+    if p.pos < p.len { p.src.byte(p.pos) } else { 0 }
+}
+
+priv fn RonParser.peek_at(p: RonParser, delta: u64) -> u8 {
+    let idx = p.pos + delta
+    if idx < p.len { p.src.byte(idx) } else { 0 }
+}
+
+priv fn RonParser.skip_ws(mut p: RonParser) fails { RonError } {
+    while p.pos < p.len {
+        let b = p.peek()
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            p.pos += 1
+        } else if b == '/' && p.peek_at(1) == '/' {
+            p.pos += 2
+            while p.pos < p.len && p.peek() != '\n' {
+                p.pos += 1
+            }
+        } else if b == '/' && p.peek_at(1) == '*' {
+            let start = p.pos
+            p.pos += 2
+            let depth: u32 = 1
+            while p.pos + 1 < p.len && depth > 0 {
+                if p.peek() == '/' && p.peek_at(1) == '*' {
+                    depth += 1
+                    p.pos += 2
+                } else if p.peek() == '*' && p.peek_at(1) == '/' {
+                    depth -= 1
+                    p.pos += 2
+                } else {
+                    p.pos += 1
+                }
+            }
+            if depth != 0 {
+                fail ron_err("unterminated block comment", start)
+            }
+        } else if b == '#' && p.peek_at(1) == '!' {
+            // Skip RON `#![enable(...)]` extensions cleanly
+            p.pos += 2
+            let depth: u32 = 0
+            while p.pos < p.len {
+                let c = p.peek()
+                p.pos += 1
+                if c == '[' {
+                    depth += 1
+                } else if c == ']' {
+                    if depth <= 1 {
+                        break
+                    }
+                    depth -= 1
+                }
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn RonParser.parse_ident(mut p: RonParser) -> str fails { RonError } {
+    let start = p.pos
+    if p.peek() == 'r' && p.peek_at(1) == '#' {
+        p.pos += 2
+        let rstart = p.pos
+        while p.pos < p.len && is_ident_cont(p.peek()) {
+            p.pos += 1
+        }
+        return p.src[rstart..p.pos].clone()
+    }
+    if !is_ident_start(p.peek()) {
+        fail ron_err("expected identifier", start)
+    }
+    while p.pos < p.len && is_ident_cont(p.peek()) {
+        p.pos += 1
+    }
+    p.src[start..p.pos].clone()
+}
+
+priv fn RonParser.parse_string(mut p: RonParser) -> str fails { RonError } {
+    let start = p.pos
+    // Raw string r#"..."#
+    if p.peek() == 'r' && (p.peek_at(1) == '"' || p.peek_at(1) == '#') {
+        p.pos += 1
+        let hashes: u64 = 0
+        while p.pos < p.len && p.peek() == '#' {
+            hashes += 1
+            p.pos += 1
+        }
+        if p.peek() != '"' {
+            fail ron_err("expected '\"' in raw string", p.pos)
+        }
+        p.pos += 1
+        let body_start = p.pos
+        while p.pos < p.len {
+            if p.peek() == '"' {
+                let ok = for h in 0..hashes {
+                    if p.peek_at(1 + h) != '#' {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if ok {
+                    let s = p.src[body_start..p.pos].clone()
+                    p.pos += 1 + hashes
+                    return s
+                }
+            }
+            p.pos += 1
+        }
+        fail ron_err("unterminated raw string", start)
+    }
+
+    if p.peek() != '"' {
+        fail ron_err("expected '\"'", p.pos)
+    }
+    p.pos += 1
+    let out = std.bytes.Bytes.new()
+    while p.pos < p.len {
+        let b = p.peek()
+        p.pos += 1
+        if b == '"' {
+            return out.to_str() catch { _ => fail ron_err("invalid utf-8 in string", start) }
+        }
+        if b == '\\' {
+            if p.pos >= p.len {
+                fail ron_err("unterminated escape", p.pos)
+            }
+            let esc = p.peek()
+            p.pos += 1
+            match esc {
+                'n' => out.push_byte('\n')
+                'r' => out.push_byte('\r')
+                't' => out.push_byte('\t')
+                '\\' => out.push_byte('\\')
+                '"' => out.push_byte('"')
+                '\'' => out.push_byte('\'')
+                '0' => out.push_byte(0)
+                other => out.push_byte(other)
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail ron_err("unterminated string", start)
+}
+
+priv fn RonParser.parse_number(mut p: RonParser) -> RonValue fails { RonError } {
+    let start = p.pos
+    let clean = std.bytes.Bytes.new()
+    if p.peek() == '-' || p.peek() == '+' {
+        clean.push_byte(p.peek())
+        p.pos += 1
+    }
+    // Hexadecimal integer 0x...
+    if p.peek() == '0' && (p.peek_at(1) == 'x' || p.peek_at(1) == 'X') {
+        p.pos += 2
+        let val: i64 = 0
+        let digits: u64 = 0
+        while p.pos < p.len {
+            let b = p.peek()
+            if b == '_' {
+                p.pos += 1
+                continue
+            }
+            let d: i64 = if b >= '0' && b <= '9' {
+                (b - '0').to_i64()
+            } else if b >= 'a' && b <= 'f' {
+                10 + (b - 'a').to_i64()
+            } else if b >= 'A' && b <= 'F' {
+                10 + (b - 'A').to_i64()
+            } else {
+                break
+            }
+            val = val * 16 + d
+            digits += 1
+            p.pos += 1
+        }
+        if digits == 0 {
+            fail ron_err("invalid hex literal", start)
+        }
+        return .Int(if p.src.byte(start) == '-' { -val } else { val })
+    }
+    let is_float = false
+    while p.pos < p.len {
+        let b = p.peek()
+        if b == '_' {
+            p.pos += 1
+            continue
+        }
+        if b >= '0' && b <= '9' {
+            clean.push_byte(b)
+            p.pos += 1
+        } else if b == '.' && p.peek_at(1) != '.' {
+            is_float = true
+            clean.push_byte(b)
+            p.pos += 1
+        } else if b == 'e' || b == 'E' {
+            is_float = true
+            clean.push_byte(b)
+            p.pos += 1
+            if p.peek() == '+' || p.peek() == '-' {
+                clean.push_byte(p.peek())
+                p.pos += 1
+            }
+        } else {
+            break
+        }
+    }
+    let s = clean.to_str() catch { _ => fail ron_err("invalid number", start) }
+    if is_float {
+        let v = try std.num.parse_f64(s)
+        let .Ok(fv) = v else {
+            fail ron_err("invalid float literal", start)
+        }
+        .Float(fv)
+    } else {
+        let v: Option<i64> = try std.num.parse_i64(s)
+        let .Some(iv) = v else {
+            fail ron_err("invalid int literal", start)
+        }
+        .Int(iv)
+    }
+}
+
+priv fn RonParser.parse_paren_body(
+    mut p: RonParser,
+    move type_name: Option<str>,
+) -> RonValue fails { RonError } {
+    p.pos += 1 // consume '('
+    p.skip_ws()?
+    if p.peek() == ')' {
+        p.pos += 1
+        return match type_name {
+            .Some(n) => .Enum { name: n, fields: [], tuple: [] }
+            .None => .Unit
+        }
+    }
+    // Lookahead to distinguish named struct fields `ident:` vs positional tuple items.
+    let saved = p.pos
+    let is_named = false
+    if is_ident_start(p.peek()) {
+        let _ = p.parse_ident()?
+        p.skip_ws()?
+        if p.peek() == ':' {
+            is_named = true
+        }
+    }
+    p.pos = saved
+
+    if is_named {
+        let fields: Vec<RonField> = []
+        while p.pos < p.len {
+            p.skip_ws()?
+            if p.peek() == ')' {
+                p.pos += 1
+                break
+            }
+            let key = p.parse_ident()?
+            p.skip_ws()?
+            if p.peek() != ':' {
+                fail ron_err("expected ':' after struct field name", p.pos)
+            }
+            p.pos += 1
+            let val = p.parse_value()?
+            fields.push(RonField { key, value: move val })
+            p.skip_ws()?
+            if p.peek() == ',' {
+                p.pos += 1
+            } else if p.peek() == ')' {
+                p.pos += 1
+                break
+            } else {
+                fail ron_err("expected ',' or ')' in struct", p.pos)
+            }
+        }
+        return .Struct { name: type_name, fields: move fields }
+    }
+
+    let items: Vec<RonValue> = []
+    while p.pos < p.len {
+        p.skip_ws()?
+        if p.peek() == ')' {
+            p.pos += 1
+            break
+        }
+        items.push(p.parse_value()?)
+        p.skip_ws()?
+        if p.peek() == ',' {
+            p.pos += 1
+        } else if p.peek() == ')' {
+            p.pos += 1
+            break
+        } else {
+            fail ron_err("expected ',' or ')' in tuple", p.pos)
+        }
+    }
+    match type_name {
+        .Some(n) => {
+            if n == "Some" && items.len() == 1 {
+                let inner = items[0].clone()
+                return .OptionVal(.Some(Box.new(move inner)))
+            }
+            .Enum { name: n, fields: [], tuple: move items }
+        }
+        .None => .Tuple(move items)
+    }
+}
+
+priv fn RonParser.parse_value(mut p: RonParser) -> RonValue fails { RonError } {
+    p.skip_ws()?
+    if p.pos >= p.len {
+        fail ron_err("unexpected end of RON input", p.pos)
+    }
+    let b = p.peek()
+    if b == '"' || (b == 'r' && (p.peek_at(1) == '"' || p.peek_at(1) == '#')) {
+        return .String(p.parse_string()?)
+    }
+    if b == '\'' {
+        let start = p.pos
+        p.pos += 1
+        let ch_start = p.pos
+        if p.peek() == '\\' {
+            p.pos += 2
+        } else {
+            p.pos += 1
+        }
+        let ch = p.src[ch_start..p.pos].clone()
+        if p.peek() != '\'' {
+            fail ron_err("expected closing quote for char", start)
+        }
+        p.pos += 1
+        return .Char(ch)
+    }
+    if b == '[' {
+        p.pos += 1
+        let items: Vec<RonValue> = []
+        while p.pos < p.len {
+            p.skip_ws()?
+            if p.peek() == ']' {
+                p.pos += 1
+                break
+            }
+            items.push(p.parse_value()?)
+            p.skip_ws()?
+            if p.peek() == ',' {
+                p.pos += 1
+            } else if p.peek() == ']' {
+                p.pos += 1
+                break
+            } else {
+                fail ron_err("expected ',' or ']' in list", p.pos)
+            }
+        }
+        return .Seq(move items)
+    }
+    if b == '{' {
+        p.pos += 1
+        let entries: Vec<RonMapEntry> = []
+        while p.pos < p.len {
+            p.skip_ws()?
+            if p.peek() == '}' {
+                p.pos += 1
+                break
+            }
+            let k = p.parse_value()?
+            p.skip_ws()?
+            if p.peek() != ':' {
+                fail ron_err("expected ':' in RON map", p.pos)
+            }
+            p.pos += 1
+            let v = p.parse_value()?
+            entries.push(RonMapEntry { key: move k, value: move v })
+            p.skip_ws()?
+            if p.peek() == ',' {
+                p.pos += 1
+            } else if p.peek() == '}' {
+                p.pos += 1
+                break
+            } else {
+                fail ron_err("expected ',' or '}' in map", p.pos)
+            }
+        }
+        return .Map(move entries)
+    }
+    if b == '(' {
+        return p.parse_paren_body(move .None)?
+    }
+    if (b >= '0' && b <= '9') || b == '-' || b == '+' {
+        return p.parse_number()?
+    }
+    if is_ident_start(b) {
+        let ident = p.parse_ident()?
+        if ident == "true" {
+            return .Bool(true)
+        }
+        if ident == "false" {
+            return .Bool(false)
+        }
+        if ident == "None" {
+            return .OptionVal(.None)
+        }
+        p.skip_ws()?
+        if p.peek() == '(' {
+            return p.parse_paren_body(move .Some(ident))?
+        }
+        return .Enum { name: ident, fields: [], tuple: [] }
+    }
+    fail ron_err("unexpected character in RON", p.pos)
+}
+
+/// Parses a complete RON document string into a `RonValue`.
+pub fn parse_ron(source: str) -> RonValue fails { RonError } {
+    let p = RonParser {
+        src: source.clone()
+        pos: 0
+        len: source.len()
+    }
+    let val = p.parse_value()?
+    p.skip_ws()?
+    if p.pos < p.len {
+        fail ron_err("trailing characters after RON value", p.pos)
+    }
+    val
+}

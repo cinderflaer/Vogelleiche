@@ -1,0 +1,166 @@
+namespace vogelleiche_image
+
+/// Decodes raw image file bytes by sniffing their magic header (PNG, JPEG, PPM, BMP, TGA).
+pub fn decode_image(bytes: [u8]) -> Image fails { CodecError } {
+    let .Some(fmt) = ImageFormat.from_magic_bytes(bytes) else {
+        // Fallback: try TGA (which may omit the optional v2 footer).
+        return decode_tga(bytes)?
+    }
+    match fmt {
+        .Png => decode_png(bytes)?
+        .Jpeg => decode_jpeg(bytes)?
+        .Pnm => decode_ppm(bytes)?
+        .Bmp => decode_bmp(bytes)?
+        .Tga => decode_tga(bytes)?
+        _ => fail .UnsupportedFormat
+    }
+}
+
+/// Computes the full mipmap chain level count for a `(width, height)` texture.
+pub fn mip_level_count_2d(width: u32, height: u32) -> u32 {
+    let m = if width > height { width } else { height }
+    if m == 0 {
+        return 0
+    }
+    let levels: u32 = 1
+    let cur = m
+    while cur > 1 {
+        cur = cur >> 1
+        levels += 1
+    }
+    levels
+}
+
+priv fn srgb_u8_to_linear(v: u8) -> f32 {
+    let x = v.to_f32() / 255.0
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        std.f32.pow((x + 0.055) / 1.055, 2.4)
+    }
+}
+
+priv fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = std.f32.clamp(v, 0.0, 1.0)
+    let s = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055
+    }
+    (std.f32.clamp(s, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+}
+
+/// Generates one 2x2 box-downsampled mip level from a 2D `Image` (sRGB-aware for sRGB formats).
+pub fn downsample_mip_2d(img: Image) -> Image fails { ImageError } {
+    let w = img.width()
+    let h = img.height()
+    if w == 0 || h == 0 {
+        fail .InvalidDimensions
+    }
+    let .Some(src) = img.data else {
+        fail .Access(.Uninitialized)
+    }
+    let nw = if w > 1 { w / 2 } else { 1 }
+    let nh = if h > 1 { h / 2 } else { 1 }
+    let fmt = img.texture_descriptor.format
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let nw64 = nw.to_u64()
+    let nh64 = nh.to_u64()
+
+    match fmt {
+        .Rgba8UnormSrgb => {
+            let dst = Vec.with_capacity<u8>(nw64 * nh64 * 4)
+            for y in 0..nh64 {
+                let sy0 = y * 2
+                let sy1 = if sy0 + 1 < h64 { sy0 + 1 } else { sy0 }
+                for x in 0..nw64 {
+                    let sx0 = x * 2
+                    let sx1 = if sx0 + 1 < w64 { sx0 + 1 } else { sx0 }
+                    let i00 = (sy0 * w64 + sx0) * 4
+                    let i10 = (sy0 * w64 + sx1) * 4
+                    let i01 = (sy1 * w64 + sx0) * 4
+                    let i11 = (sy1 * w64 + sx1) * 4
+                    let r = 0.25 * (srgb_u8_to_linear(src[i00]) + srgb_u8_to_linear(src[i10]) + srgb_u8_to_linear(src[i01]) + srgb_u8_to_linear(src[i11]))
+                    let g = 0.25 * (srgb_u8_to_linear(src[i00 + 1]) + srgb_u8_to_linear(src[i10 + 1]) + srgb_u8_to_linear(src[i01 + 1]) + srgb_u8_to_linear(src[i11 + 1]))
+                    let b = 0.25 * (srgb_u8_to_linear(src[i00 + 2]) + srgb_u8_to_linear(src[i10 + 2]) + srgb_u8_to_linear(src[i01 + 2]) + srgb_u8_to_linear(src[i11 + 2]))
+                    let a = ((src[i00 + 3].to_u32() + src[i10 + 3].to_u32() + src[i01 + 3].to_u32() + src[i11 + 3].to_u32() + 2) / 4).to_u8()
+                    dst.push(linear_to_srgb_u8(r))
+                    dst.push(linear_to_srgb_u8(g))
+                    dst.push(linear_to_srgb_u8(b))
+                    dst.push(a)
+                }
+            }
+            Image.new(Extent3d.new_2d(nw, nh), .D2, move dst, fmt)
+        }
+        .Rgba8Unorm => {
+            let dst = Vec.with_capacity<u8>(nw64 * nh64 * 4)
+            for y in 0..nh64 {
+                let sy0 = y * 2
+                let sy1 = if sy0 + 1 < h64 { sy0 + 1 } else { sy0 }
+                for x in 0..nw64 {
+                    let sx0 = x * 2
+                    let sx1 = if sx0 + 1 < w64 { sx0 + 1 } else { sx0 }
+                    let i00 = (sy0 * w64 + sx0) * 4
+                    let i10 = (sy0 * w64 + sx1) * 4
+                    let i01 = (sy1 * w64 + sx0) * 4
+                    let i11 = (sy1 * w64 + sx1) * 4
+                    for ch in 0..4 {
+                        let avg = (src[i00 + ch].to_u32() + src[i10 + ch].to_u32() + src[i01 + ch].to_u32() + src[i11 + ch].to_u32() + 2) / 4
+                        dst.push(avg.to_u8())
+                    }
+                }
+            }
+            Image.new(Extent3d.new_2d(nw, nh), .D2, move dst, fmt)
+        }
+        .R8Unorm => {
+            let dst = Vec.with_capacity<u8>(nw64 * nh64)
+            for y in 0..nh64 {
+                let sy0 = y * 2
+                let sy1 = if sy0 + 1 < h64 { sy0 + 1 } else { sy0 }
+                for x in 0..nw64 {
+                    let sx0 = x * 2
+                    let sx1 = if sx0 + 1 < w64 { sx0 + 1 } else { sx0 }
+                    let avg = (src[sy0 * w64 + sx0].to_u32() + src[sy0 * w64 + sx1].to_u32() + src[sy1 * w64 + sx0].to_u32() + src[sy1 * w64 + sx1].to_u32() + 2) / 4
+                    dst.push(avg.to_u8())
+                }
+            }
+            Image.new(Extent3d.new_2d(nw, nh), .D2, move dst, fmt)
+        }
+        .R16Unorm => {
+            let dst = Vec.with_capacity<u8>(nw64 * nh64 * 2)
+            for y in 0..nh64 {
+                let sy0 = y * 2
+                let sy1 = if sy0 + 1 < h64 { sy0 + 1 } else { sy0 }
+                for x in 0..nw64 {
+                    let sx0 = x * 2
+                    let sx1 = if sx0 + 1 < w64 { sx0 + 1 } else { sx0 }
+                    let v00 = std.bytes.load_u16_le(src, (sy0 * w64 + sx0) * 2).to_u32()
+                    let v10 = std.bytes.load_u16_le(src, (sy0 * w64 + sx1) * 2).to_u32()
+                    let v01 = std.bytes.load_u16_le(src, (sy1 * w64 + sx0) * 2).to_u32()
+                    let v11 = std.bytes.load_u16_le(src, (sy1 * w64 + sx1) * 2).to_u32()
+                    let avg = ((v00 + v10 + v01 + v11 + 2) / 4).to_u16()
+                    dst.push((avg & 0xFF).to_u8())
+                    dst.push(((avg >> 8) & 0xFF).to_u8())
+                }
+            }
+            Image.new(Extent3d.new_2d(nw, nh), .D2, move dst, fmt)
+        }
+        _ => fail .Access(.UnsupportedTextureFormat(fmt))
+    }
+}
+
+/// Generates a complete mipmap chain `[mip0, mip1, ..., 1x1]` for a 2D `Image`.
+pub fn generate_mipmaps_2d(base: Image) -> Vec<Image> fails { ImageError } {
+    if base.width() == 0 || base.height() == 0 {
+        fail .InvalidDimensions
+    }
+    let chain: Vec<Image> = []
+    let cur = base.clone()
+    chain.push(cur.clone())
+    while cur.width() > 1 || cur.height() > 1 {
+        cur = downsample_mip_2d(cur)?
+        chain.push(cur.clone())
+    }
+    chain
+}

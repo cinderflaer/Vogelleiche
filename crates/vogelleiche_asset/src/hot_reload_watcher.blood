@@ -1,0 +1,125 @@
+namespace vogelleiche_asset
+
+/// Named sub-asset payload stored under a labeled `AssetPath` (e.g. `models/tree.glb#Scene0`).
+@derive(Eq)
+pub struct SubAssetRecord {
+    pub parent_path: str
+    pub label: str
+    pub type_tag: str
+    pub payload: Vec<u8>
+}
+
+/// Registry storing extracted sub-assets keyed by `"<path>#<label>"` for GLTF scenes, meshes,
+/// materials, and animations loaded from a single container asset.
+pub struct SubAssetRegistry {
+    priv entries: Map<str, SubAssetRecord>
+}
+
+pub fn SubAssetRegistry.new() -> SubAssetRegistry {
+    SubAssetRegistry { entries: Map.new() }
+}
+
+pub fn SubAssetRegistry.insert(
+    mut reg: SubAssetRegistry,
+    parent_path: str,
+    label: str,
+    type_tag: str,
+    move payload: Vec<u8>,
+) {
+    let norm = vogelleiche_asset.path.normalize_asset_path(parent_path)
+    let full_key = "${norm}#${label}"
+    reg.entries.insert(
+        full_key,
+        SubAssetRecord {
+            parent_path: norm
+            label: label.clone()
+            type_tag: type_tag.clone()
+            payload: move payload
+        },
+    )
+}
+
+pub fn SubAssetRegistry.get(reg: SubAssetRegistry, full_path: str) -> Option<SubAssetRecord> {
+    reg.entries.lookup(full_path)
+}
+
+pub fn SubAssetRegistry.labels_for(reg: SubAssetRegistry, parent_path: str) -> Vec<str> {
+    let norm = vogelleiche_asset.path.normalize_asset_path(parent_path)
+    let out: Vec<str> = []
+    let keys = reg.entries.keys_view()
+    for i in 0..keys.len() {
+        if reg.entries.get_view(keys[i]) is .Some(rec) {
+            if rec.parent_path == norm {
+                out.push(rec.label.clone())
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn SubAssetRegistry.len(reg: SubAssetRegistry) -> u64 {
+    reg.entries.len()
+}
+
+@overflow(wrap)
+priv fn fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    let prime: u64 = 0x100000001B3
+    for i in 0..bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * prime
+    }
+    h
+}
+
+/// Live filesystem hot-reload watcher tracking content fingerprints of loaded assets under
+/// a root directory and dispatching change events directly into `AssetServer`.
+pub struct AssetFileWatcher {
+    priv root: str
+    priv fingerprints: Map<str, u64>
+}
+
+pub fn AssetFileWatcher.new(root: str) -> AssetFileWatcher {
+    AssetFileWatcher {
+        root: root.clone()
+        fingerprints: Map.new()
+    }
+}
+
+/// Registers a relative asset path for live change tracking and snapshots its current hash.
+pub fn AssetFileWatcher.watch_path(
+    mut watcher: AssetFileWatcher,
+    rel_path: str,
+) needs { std.sys.Fs } {
+    let norm = vogelleiche_asset.path.normalize_asset_path(rel_path)
+    let full = std.path.join(watcher.root, norm)
+    if (try std.sys.Fs.read(full)) is .Ok(bytes) {
+        watcher.fingerprints.insert(norm, fnv1a_64(bytes.view_of()))
+    }
+}
+
+/// Polls all watched paths on disk, notifies `server` of any modified files, and triggers
+/// `server.process_hot_reloads()`. Returns the list of reloaded `AssetId`s.
+pub fn AssetFileWatcher.poll_and_reload(
+    mut watcher: AssetFileWatcher,
+    mut server: vogelleiche_asset.server.AssetServer,
+) -> Vec<vogelleiche_asset.id.AssetId> needs { std.sys.Fs } {
+    let keys = watcher.fingerprints.keys_view()
+    let tracked: Vec<str> = []
+    for i in 0..keys.len() {
+        tracked.push(keys[i].clone())
+    }
+    for i in 0..tracked.len() {
+        let rel = tracked[i].clone()
+        let full = std.path.join(watcher.root, rel)
+        if (try std.sys.Fs.read(full)) is .Ok(bytes) {
+            let new_hash = fnv1a_64(bytes.view_of())
+            let old_hash = watcher.fingerprints.lookup(rel) ?? 0
+            if new_hash != old_hash {
+                watcher.fingerprints.insert(rel.clone(), new_hash)
+                server.notify_file_changed(vogelleiche_asset.path.AssetPath.from_path(rel))
+            }
+        }
+    }
+    server.process_hot_reloads()
+}

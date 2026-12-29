@@ -1,0 +1,115 @@
+namespace vogelleiche_image
+
+// Minimal valid 2x2 baseline JPEG (grayscale, all-128 neutral gray, DC-only).
+priv fn minimal_valid_gray_jpeg_2x2() -> Vec<u8> {
+    [
+        // SOI
+        0xFF, 0xD8,
+        // DQT (length=67, table 0, all 1s)
+        0xFF, 0xDB, 0x00, 0x43, 0x00,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        // SOF0 (length=11, 8-bit, 2x2, 1 comp: id=1, 1x1, qt=0)
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x02, 0x00, 0x02, 0x01, 0x01, 0x11, 0x00,
+        // DHT DC table 0: 1 code of length 1 -> symbol 0 (DC diff=0)
+        0xFF, 0xC4, 0x00, 0x14, 0x00,
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x00,
+        // DHT AC table 0: 1 code of length 1 -> symbol 0x00 (EOB)
+        0xFF, 0xC4, 0x00, 0x14, 0x10,
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x00,
+        // SOS (length=8, 1 comp id=1 dc=0/ac=0, ss=0 se=63 ahal=0)
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
+        // Scan data: bit 0 (DC=0), bit 0 (AC=EOB), padded with 0s
+        0x00,
+        // EOI
+        0xFF, 0xD9,
+    ]
+}
+
+// Helper: build a valid 16-bit grayscale PNG (2x1, pixels 0x0000 and 0xFFFF) using raw zlib stored block.
+priv fn minimal_16bit_gray_png_2x1() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // PNG signature
+    out.push_bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    // IHDR: 2x1, bit_depth=16, color_type=0 (grayscale)
+    let ihdr: Vec<u8> = [
+        'I', 'H', 'D', 'R',
+        0, 0, 0, 2,
+        0, 0, 0, 1,
+        16, 0, 0, 0, 0,
+    ]
+    out.push_u32_be(13)
+    out.push_bytes(ihdr.view_of())
+    out.push_u32_be(crc32(ihdr.view_of()))
+    // Raw scanline: filter=0, px0=0x0000 (BE), px1=0x8040 (BE) -> 5 bytes
+    let raw: Vec<u8> = [0x00, 0x00, 0x00, 0x80, 0x40]
+    let ad = adler32(raw.view_of())
+    // Zlib stored block (CMF=0x78, FLG=0x01, final=1 type=0, len=5, nlen=~5)
+    let idat = std.bytes.Bytes.new()
+    idat.push_bytes(['I', 'D', 'A', 'T'])
+    idat.push_bytes([0x78, 0x01, 0x01, 0x05, 0x00, 0xFA, 0xFF])
+    idat.push_bytes(raw.view_of())
+    idat.push_u32_be(ad)
+    let idat_v = std.bytes.Bytes.into_vec(move idat)
+    out.push_u32_be((idat_v.len() - 4).to_u32())
+    out.push_bytes(idat_v.view_of())
+    out.push_u32_be(crc32(idat_v.view_of()))
+    // IEND
+    let iend: Vec<u8> = ['I', 'E', 'N', 'D']
+    out.push_u32_be(0)
+    out.push_bytes(iend.view_of())
+    out.push_u32_be(crc32(iend.view_of()))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "decode_jpeg decodes baseline jpeg via decode_image auto-dispatch" {
+    let jpg = minimal_valid_gray_jpeg_2x2()
+    assert(ImageFormat.from_magic_bytes(jpg.view_of()) == .Some(.Jpeg))
+    let img = decode_image(jpg.view_of())?
+    assert(img.width() == 2)
+    assert(img.height() == 2)
+    assert(img.format() == .Rgba8UnormSrgb)
+    let .Some(px) = img.pixel_bytes(0, 0) else {
+        assert(false)
+        return
+    }
+    assert(px[0] == 128)
+    assert(px[1] == 128)
+    assert(px[2] == 128)
+    assert(px[3] == 255)
+}
+
+test "decode_png supports 16-bit grayscale heightmap PNG to R16Unorm" {
+    let png = minimal_16bit_gray_png_2x1()
+    let img = decode_image(png.view_of())?
+    assert(img.width() == 2)
+    assert(img.height() == 1)
+    assert(img.format() == .R16Unorm)
+    let .Some(data) = img.data else {
+        assert(false)
+        return
+    }
+    assert(std.bytes.load_u16_le(data, 0) == 0x0000)
+    assert(std.bytes.load_u16_le(data, 2) == 0x8040)
+}
+
+test "generate_mipmaps_2d builds full srgb mip chain down to 1x1" {
+    let px: Vec<u8> = [200, 100, 50, 255]
+    let img = Image.new_fill(Extent3d.new_2d(8, 4), .D2, px.view_of(), .Rgba8UnormSrgb)
+    assert(mip_level_count_2d(8, 4) == 4)
+    let chain = generate_mipmaps_2d(img)?
+    assert(chain.len() == 4)
+    assert(chain[0].width() == 8 && chain[0].height() == 4)
+    assert(chain[1].width() == 4 && chain[1].height() == 2)
+    assert(chain[2].width() == 2 && chain[2].height() == 1)
+    assert(chain[3].width() == 1 && chain[3].height() == 1)
+    let .Some(top) = chain[3].pixel_bytes(0, 0) else {
+        assert(false)
+        return
+    }
+    assert(top[0] == 200 && top[1] == 100 && top[2] == 50 && top[3] == 255)
+}

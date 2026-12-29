@@ -1,0 +1,113 @@
+namespace vogelleiche_asset
+
+test "ron parser handles alagaesia-style species struct, nested maps, lists, options and comments" {
+    let src = """
+    // Species descriptor
+    /* nested /* block */ comment */
+    SpeciesDef(
+        name: "Human",
+        height_m: 1.78,
+        max_hp: 100,
+        can_fly: false,
+        title: Some("Rider"),
+        fallback: None,
+        tags: ["mortal", "alagaesia"],
+        bonuses: {
+            "strength": 12,
+            "stamina": 15,
+        },
+    )
+    """
+    let val = vogelleiche_asset.ron.parse_ron(src)?
+    assert(val.get_field("name") == .Some(.String("Human")))
+    assert(val.get_field("max_hp") == .Some(.Int(100)))
+    assert(val.get_field("can_fly") == .Some(.Bool(false)))
+    assert(val.get_field("fallback") == .Some(.OptionVal(.None)))
+    let .Some(h) = val.get_field("height_m") else {
+        assert(false)
+        return
+    }
+    let .Some(hf) = h.as_f64() else {
+        assert(false)
+        return
+    }
+    assert(hf > 1.77 && hf < 1.79)
+}
+
+test "toml parser handles world_config tables, dotted keys, arrays and inline tables" {
+    let src = """
+    # World configuration
+    title = "Alagaesia: World"
+    sea_level_m = 42.5
+    enable_fog = true
+
+    [world.sun]
+    latitude_deg = 45.0
+    cascades = [12, 48, 180, 640]
+    tint = { r = 1.0, g = 0.95, b = 0.88 }
+
+    [[biomes]]
+    name = "Palancar Valley"
+    id = 0
+
+    [[biomes]]
+    name = "Du Weldenvarden"
+    id = 1
+    """
+    let doc = vogelleiche_asset.toml.parse_toml(src)?
+    let .Some(t) = doc.get_path("title") else {
+        assert(false)
+        return
+    }
+    assert(t.as_str() == .Some("Alagaesia: World"))
+    let .Some(lat) = doc.get_path("world.sun.latitude_deg") else {
+        assert(false)
+        return
+    }
+    assert(lat.as_f64() == .Some(45.0))
+    let .Some(tint_g) = doc.get_path("world.sun.tint.g") else {
+        assert(false)
+        return
+    }
+    assert(tint_g.as_f64() == .Some(0.95))
+}
+
+test "sub-asset registry and live file watcher detect modifications and hot-reload" {
+    let sub = SubAssetRegistry.new()
+    sub.insert("models/human.glb", "Scene0", "Scene", [1, 2, 3])
+    sub.insert("models/human.glb", "Animation0", "AnimationClip", [4, 5])
+    assert(sub.len() == 2)
+    let labels = sub.labels_for("models/human.glb")
+    assert(labels.len() == 2)
+    assert(labels[0] == "Animation0")
+    assert(labels[1] == "Scene0")
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("assets/shaders")?
+        std.sys.write_text("assets/shaders/terrain.wgsl", "// v1")?
+
+        let server = vogelleiche_asset.server.AssetServer.new()
+        let fs_reader = vogelleiche_asset.io.FsAssetReader.new("assets")
+        server.register_source(vogelleiche_asset.io.AssetSource.fs(.Default, move fs_reader))
+        server.register_loader(vogelleiche_asset.server.AssetLoaderEntry.new(
+            "wgsl",
+            ["wgsl"],
+            { b, _p => .Ok(b.clone()) },
+        ))
+        let h = server.load_from_reader(vogelleiche_asset.path.AssetPath.from_path("shaders/terrain.wgsl"))?
+        assert(server.reload_count(h.id()) == 0)
+
+        let watcher = AssetFileWatcher.new("assets")
+        watcher.watch_path("shaders/terrain.wgsl")
+        // Unchanged -> 0 reloads
+        let r0 = watcher.poll_and_reload(mut server)
+        assert(r0.is_empty())
+
+        // Mutate file on disk -> triggers hot-reload!
+        std.sys.write_text("assets/shaders/terrain.wgsl", "// v2 updated")?
+        let r1 = watcher.poll_and_reload(mut server)
+        assert(r1.len() == 1)
+        assert(r1[0] == h.id())
+        assert(server.reload_count(h.id()) == 1)
+    }
+}
