@@ -5,6 +5,9 @@ Native Pure-Blood procedural density-field Gaussian splatting showcase powered b
 ## Usage
 
 ```sh
+# Render Aether Caldera hero scene (default) on Vulkan compute and save PNG
+blood run --release mote_showcase.main -- --scene caldera --gpu --detail 2 --width 960 --height 540 --save caldera_gpu.png
+
 # Render Planet Terrain on Vulkan compute and save PNG
 blood run --release mote_showcase.main -- --scene planet --gpu --save planet_gpu.png
 
@@ -23,10 +26,11 @@ blood run --release mote_showcase.main -- --scene planet --gpu --bench
 
 ## Flags
 
-- `--scene planet|marbles|overhang` — procedural density-field scene (default: `planet`)
-- `--gpu` — Vulkan 1.2 / SPIR-V 1.3 compute pipeline (`clear` -> `hull` -> 2-phase `nearest32` `splat` -> `shade_filter` + TAA + AgX)
+- `--scene caldera|planet|marbles|overhang` — procedural density-field scene (default: `caldera`)
+- `--detail <0|1|2|3>` — Caldera brick density level (default: `1`; `2` for ultra-dense hero shot)
+- `--gpu` — Vulkan 1.2 / SPIR-V 1.3 compute pipeline (`clear` -> `hull` -> 2-phase `nearest32` `splat` -> `shade_filter` + glacial lake reflection + TAA + AgX)
 - `--cpu` — Pure-Blood CPU reference rasterizer (`vogelleiche_mote`)
-- `--window` — live Wayland/X11 swapchain presentation (interactive WASD/mouse/ESC)
+- `--window` — live Wayland/X11 swapchain presentation (interactive WASD/Q/E/O/H/P/ESC)
 - `--save <path>` — write rendered image (`.png`, `.ppm`, or `.bmp`)
-- `--width <N>` / `--height <N>` — viewport dimensions (default: `640` x `480`)
+- `--width <N>` / `--height <N>` — viewport dimensions (default: `960` x `540`)
 - `--bench` — run 12 frames and report frame time & splat/page/hull/tie/gap metrics

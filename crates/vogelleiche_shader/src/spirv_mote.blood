@@ -1508,7 +1508,43 @@ pub fn mote_shade_filter_comp_spv() -> Vec<u8> {
     let sdot = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_dot(t.f32_ty, rd, sun_dir), c_f0)
     let mie = b.op_fmul(t.f32_ty, b.op_ext2(t.f32_ty, ext, GLSL_POW, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, sdot, c_f_eps), c_f16), c_f045)
     let disc = b.op_fmul(t.f32_ty, b.op_ext3(t.f32_ty, ext, GLSL_SMOOTHSTEP, c_f_sun_min, c_f_sun_max, sdot), c_f_sun_pow)
-    let sky_col = b.op_fadd(t.vec3_ty, sky_base, b.op_vec_scale(t.vec3_ty, c_f_sun_col, b.op_fadd(t.f32_ty, mie, disc)))
+    let sky_col_base = b.op_fadd(t.vec3_ty, sky_base, b.op_vec_scale(t.vec3_ty, c_f_sun_col, b.op_fadd(t.f32_ty, mie, disc)))
+    // Downward sky rays over glacial lake (y=0 when eye is elevated & planet_radius==0): Fresnel sunset mirror + sun path!
+    let eye_wy = b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, b.op_convert_s_to_f(t.f32_ty, mote_op_bitcast(mut b, t.i32_ty, b.op_extract(t.u32_ty, u0, 1))), unit), b.op_extract(t.f32_ty, eye_rest, 1))
+    let is_lake = b.op_logical_and(
+        t.bool_ty,
+        b.op_logical_and(t.bool_ty, b.op_ford_lt(t.bool_ty, b.op_dot(t.f32_ty, rd, world_up), b.const_f32(t.f32_ty, -0.002)), b.op_ford_lte(t.bool_ty, planet_r, c_f0)),
+        b.op_ford_gt(t.bool_ty, eye_wy, c_f05),
+    )
+    let rdy = b.op_dot(t.f32_ty, rd, world_up)
+    let t_lake = b.op_fdiv(t.f32_ty, b.op_fneg(t.f32_ty, eye_wy), b.op_ext2(t.f32_ty, ext, GLSL_F_MIN, rdy, b.const_f32(t.f32_ty, -0.002)))
+    let rdx = b.op_extract(t.f32_ty, rd, 0)
+    let rdz = b.op_extract(t.f32_ty, rd, 2)
+    let wx = b.op_fmul(t.f32_ty, rdx, t_lake)
+    let wz = b.op_fmul(t.f32_ty, rdz, t_lake)
+    let w1 = b.op_ext1(t.f32_ty, ext, GLSL_SIN, b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, wx, b.const_f32(t.f32_ty, 1.15)), b.op_fmul(t.f32_ty, wz, b.const_f32(t.f32_ty, 0.72))))
+    let w2 = b.op_ext1(t.f32_ty, ext, GLSL_COS, b.op_fsub(t.f32_ty, b.op_fmul(t.f32_ty, wz, b.const_f32(t.f32_ty, 1.85)), b.op_fmul(t.f32_ty, wx, b.const_f32(t.f32_ty, 0.92))))
+    let rip = b.op_fmul(t.f32_ty, b.op_fadd(t.f32_ty, w1, w2), b.const_f32(t.f32_ty, 0.018))
+    let ref_raw = b.op_composite_construct(t.vec3_ty, [
+        b.op_fadd(t.f32_ty, rdx, rip),
+        b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fneg(t.f32_ty, rdy), b.const_f32(t.f32_ty, 0.004)),
+        b.op_fsub(t.f32_ty, rdz, rip),
+    ])
+    let ref_len = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_ext1(t.f32_ty, ext, GLSL_LENGTH, ref_raw), c_f_eps)
+    let ref_dir = b.op_vec_scale(t.vec3_ty, ref_raw, b.op_fdiv(t.f32_ty, c_f1, ref_len))
+    let ref_elev = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_dot(t.f32_ty, ref_dir, world_up), c_f0, c_f1)
+    let ref_t = b.op_ext2(t.f32_ty, ext, GLSL_POW, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, ref_elev, c_f_eps), c_f055)
+    let ref_sky = b.op_ext3(t.vec3_ty, ext, GLSL_F_MIX, sky_horizon, sky_zenith, b.op_composite_construct(t.vec3_ty, [ref_t, ref_t, ref_t]))
+    let ref_sdot = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_dot(t.f32_ty, ref_dir, sun_dir), c_f0)
+    let sun_path = b.op_fmul(t.f32_ty, b.op_ext2(t.f32_ty, ext, GLSL_POW, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, ref_sdot, c_f_eps), b.const_f32(t.f32_ty, 64.0)), b.const_f32(t.f32_ty, 2.2))
+    let ref_col = b.op_fadd(t.vec3_ty, ref_sky, b.op_vec_scale(t.vec3_ty, c_f_sun_col, sun_path))
+    let ndotv = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fneg(t.f32_ty, rdy), c_f0, c_f1)
+    let fresnel = b.op_fadd(t.f32_ty, b.const_f32(t.f32_ty, 0.10), b.op_fmul(t.f32_ty, b.const_f32(t.f32_ty, 0.90), b.op_ext2(t.f32_ty, ext, GLSL_POW, b.op_fsub(t.f32_ty, c_f1, ndotv), b.const_f32(t.f32_ty, 5.0))))
+    let water_tint = b.const_composite(t.vec3_ty, [b.const_f32(t.f32_ty, 0.03), b.const_f32(t.f32_ty, 0.13), b.const_f32(t.f32_ty, 0.20)])
+    let lake_col = b.op_ext3(t.vec3_ty, ext, GLSL_F_MIX, water_tint, ref_col, b.op_composite_construct(t.vec3_ty, [fresnel, fresnel, fresnel]))
+    let lake_fog = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fsub(t.f32_ty, c_f1, b.op_ext1(t.f32_ty, ext, GLSL_EXP, b.op_fneg(t.f32_ty, b.op_fdiv(t.f32_ty, b.op_fmul(t.f32_ty, t_lake, haze), haze_far)))), c_f0, c_f065)
+    let lake_hazed = b.op_ext3(t.vec3_ty, ext, GLSL_F_MIX, lake_col, sky_horizon, b.op_composite_construct(t.vec3_ty, [lake_fog, lake_fog, lake_fog]))
+    let sky_col = mote_select_vec3(mut b, bvec3_ty, t.vec3_ty, is_lake, lake_hazed, sky_col_base)
     b.op_store(rgb_v, mote_select_vec3(mut b, bvec3_ty, t.vec3_ty, mag_on, c_f_magenta, sky_col))
     b.op_branch(shade_done_lbl)
 
@@ -1598,7 +1634,17 @@ pub fn mote_shade_filter_comp_spv() -> Vec<u8> {
     let plain_on = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, c_flag_plain), c_u0)
     let bounce_on = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, c_flag_bounce), c_u0)
     let b_fac = b.op_select(t.f32_ty, bounce_on, b.op_fmul(t.f32_ty, b.op_fsub(t.f32_ty, c_f1, hemi), b.op_fadd(t.f32_ty, c_f025, bounce_amt)), c_f0)
-    let sun_lit = b.op_vec_scale(t.vec3_ty, c_f_sun_col, b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, ndotl, sh), b.op_fadd(t.f32_ty, c_f085, c_f085)))
+    // Match sunset/golden-hour warmth when horizon is warmer than blue
+    let is_sunset = b.op_ford_gt(t.bool_ty, b.op_extract(t.f32_ty, sky_horizon, 0), b.op_extract(t.f32_ty, sky_horizon, 2))
+    let sun_tint = mote_select_vec3(
+        mut b,
+        bvec3_ty,
+        t.vec3_ty,
+        is_sunset,
+        b.const_composite(t.vec3_ty, [b.const_f32(t.f32_ty, 1.55), b.const_f32(t.f32_ty, 0.92), b.const_f32(t.f32_ty, 0.54)]),
+        c_f_sun_col,
+    )
+    let sun_lit = b.op_vec_scale(t.vec3_ty, sun_tint, b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, ndotl, sh), b.op_fadd(t.f32_ty, c_f085, c_f085)))
     let bounce_lit = b.op_vec_scale(t.vec3_ty, c_f_earth_bounce, b.op_fmul(t.f32_ty, b_fac, ao))
     let full_irr = b.op_fadd(t.vec3_ty, b.op_fadd(t.vec3_ty, sun_lit, sky_irr), bounce_lit)
     let plain_s = b.op_fadd(t.f32_ty, c_f025, b.op_fmul(t.f32_ty, c_f085, ndotl))
