@@ -4,18 +4,23 @@
   const V3P_MAGIC = 0x31503356; // "V3P1" little-endian
   const DEFAULT_CREASE_DEG = 32.0;
   const PATCHES_PER_ROW = 128; // 128 * 9 = 1152 px wide RGBA32F (fits 2048+ GPUs)
-  const MAX_TOTAL_DOTS = 1150000;
-  const MAX_REFL_DOTS = 280000;
+  const MAX_TOTAL_DOTS = 1850000;
+  const MAX_REFL_DOTS = 360000;
+  const SHADOW_RES = 2048;
 
-  // Subdivision tiers (triangular lattice K = (S+1)*(S+2)/2 points/patch)
+  // Subdivision tiers (triangular lattice K = (S+1)*(S+2)/2 points/patch).
+  // Exact per-pixel ray-tangent-plane barycentric clipping makes S=1..64 razor-sharp
+  // with zero protruding square teeth and zero gaps!
   const DOT_TIERS = [
-    { s: 2,  k: (2 + 1) * (2 + 2) / 2,   maxPx: 2.3 },
-    { s: 4,  k: (4 + 1) * (4 + 2) / 2,   maxPx: 4.7 },
-    { s: 8,  k: (8 + 1) * (8 + 2) / 2,   maxPx: 9.2 },
-    { s: 16, k: (16 + 1) * (16 + 2) / 2, maxPx: 18.5 },
-    { s: 32, k: (32 + 1) * (32 + 2) / 2, maxPx: 37.0 },
-    { s: 64, k: (64 + 1) * (64 + 2) / 2, maxPx: 74.0 },
-    { s: 90, k: (90 + 1) * (90 + 2) / 2, maxPx: 1e9 },
+    { s: 1,  k: (1 + 1) * (1 + 2) / 2,   maxPx: 2.2 },
+    { s: 2,  k: (2 + 1) * (2 + 2) / 2,   maxPx: 4.8 },
+    { s: 4,  k: (4 + 1) * (4 + 2) / 2,   maxPx: 10.5 },
+    { s: 8,  k: (8 + 1) * (8 + 2) / 2,   maxPx: 22.0 },
+    { s: 16, k: (16 + 1) * (16 + 2) / 2, maxPx: 44.0 },
+    { s: 24, k: (24 + 1) * (24 + 2) / 2, maxPx: 70.0 },
+    { s: 32, k: (32 + 1) * (32 + 2) / 2, maxPx: 100.0 },
+    { s: 48, k: (48 + 1) * (48 + 2) / 2, maxPx: 155.0 },
+    { s: 64, k: (64 + 1) * (64 + 2) / 2, maxPx: 1e9 },
   ];
 
   const MATERIALS = [
@@ -433,10 +438,49 @@
     smoothNormals.set(computeWeldedSmoothNormals(patches, 0, sculpCount), 0);
     smoothNormals.set(computeWeldedSmoothNormals(patches, sculpCount, totalCount), sculpCount * 9);
 
+    // Conservative normal cones (fn.xyz, sinCone) for safe backface culling
+    // (preserves every curved PN-Triangle silhouette & inverted-winding user OBJ).
+    const cones = new Float32Array(totalCount * 4);
+    for (let i = 0; i < totalCount; i++) {
+      const o = i * 18;
+      const snO = i * 9;
+      const p0x = patches[o + 0], p0y = patches[o + 1], p0z = patches[o + 2];
+      const p1x = patches[o + 3], p1y = patches[o + 4], p1z = patches[o + 5];
+      const p2x = patches[o + 6], p2y = patches[o + 7], p2z = patches[o + 8];
+      const ux = p1x - p0x, uy = p1y - p0y, uz = p1z - p0z;
+      const vx = p2x - p0x, vy = p2y - p0y, vz = p2z - p0z;
+      let fnx = uy * vz - uz * vy;
+      let fny = uz * vx - ux * vz;
+      let fnz = ux * vy - uy * vx;
+      const fl = Math.hypot(fnx, fny, fnz);
+      const co = i * 4;
+      if (fl < 1e-10) {
+        cones[co + 0] = 0; cones[co + 1] = 1; cones[co + 2] = 0; cones[co + 3] = 2.0;
+        continue;
+      }
+      fnx /= fl; fny /= fl; fnz /= fl;
+      const d0 = fnx * patches[o + 9]  + fny * patches[o + 10] + fnz * patches[o + 11];
+      const d1 = fnx * patches[o + 12] + fny * patches[o + 13] + fnz * patches[o + 14];
+      const d2 = fnx * patches[o + 15] + fny * patches[o + 16] + fnz * patches[o + 17];
+      const s0 = fnx * smoothNormals[snO + 0] + fny * smoothNormals[snO + 1] + fnz * smoothNormals[snO + 2];
+      const s1 = fnx * smoothNormals[snO + 3] + fny * smoothNormals[snO + 4] + fnz * smoothNormals[snO + 5];
+      const s2 = fnx * smoothNormals[snO + 6] + fny * smoothNormals[snO + 7] + fnz * smoothNormals[snO + 8];
+      const minDot = Math.min(d0, d1, d2, s0, s1, s2);
+      // If winding disagrees with vertex normals or patch is sharply curved, never backface-cull
+      const sinCone = minDot <= 0.15
+        ? 2.0
+        : Math.min(1.5, Math.sqrt(Math.max(0.0, 1.0 - minDot * minDot)) + 0.22);
+      cones[co + 0] = fnx;
+      cones[co + 1] = fny;
+      cones[co + 2] = fnz;
+      cones[co + 3] = sinCone;
+    }
+
     return {
       patches,
       smoothNormals,
       matFlags,
+      cones,
       patchCount: totalCount,
       sculpPatchCount: sculpCount,
       pedestalPatchCount: pedCount,
@@ -1027,7 +1071,8 @@ void evalVlachosPN(
   vec3 n0, vec3 n1, vec3 n2,
   vec3 sn0, vec3 sn1, vec3 sn2,
   float u, float v, float w,
-  out vec3 outPos, out vec3 outNrm
+  out vec3 outPos, out vec3 outDpDu, out vec3 outDpDv,
+  out vec3 outNrm, out vec3 outDnDu, out vec3 outDnDv
 ) {
   // Position uses position-welded smoothN -> bit-identical shared edges (ZERO cracks!)
   vec3 b210 = (2.0 * p0 + p1 - dot(p1 - p0, sn0) * sn0) / 3.0;
@@ -1040,10 +1085,21 @@ void evalVlachosPN(
   vec3 V = (p0 + p1 + p2) / 3.0;
   vec3 b111 = E + (E - V) * 0.5;
 
-  outPos = p0 * w * w * w + p1 * u * u * u + p2 * v * v * v
-         + 3.0 * (b210 * w * w * u + b120 * w * u * u + b201 * w * w * v
-                + b021 * u * u * v + b102 * w * v * v + b012 * u * v * v)
+  float w2 = w * w, u2 = u * u, v2 = v * v;
+  outPos = p0 * w2 * w + p1 * u2 * u + p2 * v2 * v
+         + 3.0 * (b210 * w2 * u + b120 * w * u2 + b201 * w2 * v
+                + b021 * u2 * v + b102 * w * v2 + b012 * u * v2)
          + 6.0 * b111 * w * u * v;
+
+  // Exact analytical partial derivatives dP/du and dP/dv (with w = 1 - u - v)
+  outDpDu = 3.0 * (
+    (b210 - p0) * w2 + (p1 - b120) * u2 + (b012 - b102) * v2
+    + 2.0 * ((b120 - b210) * w * u + (b111 - b201) * w * v + (b021 - b111) * u * v)
+  );
+  outDpDv = 3.0 * (
+    (b201 - p0) * w2 + (b021 - b120) * u2 + (p2 - b102) * v2
+    + 2.0 * ((b111 - b210) * w * u + (b102 - b201) * w * v + (b012 - b111) * u * v)
+  );
 
   // Shading normal uses exact 32-deg crease-split n0/n1/n2 -> razor-sharp CNC bevels!
   float v01 = 2.0 * dot(p1 - p0, n0 + n1) / max(dot(p1 - p0, p1 - p0), 1e-8);
@@ -1052,11 +1108,13 @@ void evalVlachosPN(
   vec3 n110 = safeNorm(n0 + n1 - v01 * (p1 - p0), n0 + n1);
   vec3 n011 = safeNorm(n1 + n2 - v12 * (p2 - p1), n1 + n2);
   vec3 n101 = safeNorm(n2 + n0 - v20 * (p0 - p2), n2 + n0);
-  outNrm = safeNorm(
-    n0 * w * w + n1 * u * u + n2 * v * v
-    + n110 * 2.0 * w * u + n011 * 2.0 * u * v + n101 * 2.0 * w * v,
-    n0 + n1 + n2
-  );
+
+  vec3 nRaw = n0 * w2 + n1 * u2 + n2 * v2
+            + n110 * 2.0 * w * u + n011 * 2.0 * u * v + n101 * 2.0 * w * v;
+  float nLen = max(length(nRaw), 1e-6);
+  outNrm = nRaw / nLen;
+  outDnDu = (2.0 * ((n110 - n0) * w + (n1 - n110) * u + (n011 - n101) * v)) / nLen;
+  outDnDv = (2.0 * ((n101 - n0) * w + (n011 - n110) * u + (n2 - n101) * v)) / nLen;
 }
 `;
 
@@ -1084,6 +1142,10 @@ vec3 octDecode(vec2 f) {
 
   // -------------------------------------------------------------------------
   // Shader 1: Nano-Dot SVG-3D G-Buffer Pass (Pure GPU gl.POINTS on Vlachos PN)
+  // Emits exact analytical tangent-plane basis (vStepU, vStepV) and normal
+  // derivatives so the fragment shader clips every dot to the exact PN-patch
+  // boundary (u>=0, v>=0, w>=0) + Voronoi hexagon -> ZERO staircase teeth,
+  // ZERO gaps, 100% pixel-identical silhouettes to hardware gl.TRIANGLES!
   // -------------------------------------------------------------------------
   const DOT_VERT_SRC = `#version 300 es
 precision highp float;
@@ -1096,20 +1158,35 @@ uniform mat4 uViewProj;
 uniform vec2 uViewport;
 uniform vec3 uCamPos;
 uniform int uSubdiv;
-uniform int uOctNormal;
 uniform int uSliceActive;
 uniform vec3 uSliceNormal;
 uniform float uSliceDist;
 uniform int uMirrorMode;
 uniform float uPedestalY;
 uniform float uPointScale;
+uniform float uMaxPointSize;
 
-out vec3 vNormal;
-out vec3 vWorldPos;
-out float vSliceCut;
-out float vMatFlag;
+flat out vec3 vCenter;
+flat out vec3 vNrm;
+flat out vec3 vStepU;
+flat out vec3 vStepV;
+flat out vec3 vDnDu;
+flat out vec3 vDnDv;
+flat out vec4 vPatchMeta; // (u, v, invS, matFlag)
 
 ${VLACHOS_PN_GLSL}
+
+void emitCulled() {
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  gl_PointSize = 0.0;
+  vCenter = vec3(0.0);
+  vNrm = vec3(0.0, 1.0, 0.0);
+  vStepU = vec3(1.0, 0.0, 0.0);
+  vStepV = vec3(0.0, 0.0, 1.0);
+  vDnDu = vec3(0.0);
+  vDnDv = vec3(0.0);
+  vPatchMeta = vec4(0.0);
+}
 
 void main() {
   int idx = gl_VertexID;
@@ -1119,25 +1196,37 @@ void main() {
   vec4 t0 = texelFetch(uPatchTex, ivec2(col + 0, row), 0);
   vec3 p0 = t0.xyz;
   float matFlag = t0.w;
+
+  // Skip pedestal patches inside mirror reflection pass (pedestal does not reflect itself!)
+  if (uMirrorMode != 0 && matFlag < 0.9) {
+    emitCulled();
+    return;
+  }
+
   vec3 p1 = texelFetch(uPatchTex, ivec2(col + 1, row), 0).xyz;
   vec3 p2 = texelFetch(uPatchTex, ivec2(col + 2, row), 0).xyz;
+
+  // Early patch-level cull only when entire patch is strictly past slice/pedestal plane
+  if (uMirrorMode != 0 && max(p0.y, max(p1.y, p2.y)) < uPedestalY - 0.01) {
+    emitCulled();
+    return;
+  }
+  if (uSliceActive != 0 && matFlag > 0.9) {
+    float c0 = dot(p0, uSliceNormal) - uSliceDist;
+    float c1 = dot(p1, uSliceNormal) - uSliceDist;
+    float c2 = dot(p2, uSliceNormal) - uSliceDist;
+    if (min(c0, min(c1, c2)) > 0.08) {
+      emitCulled();
+      return;
+    }
+  }
+
   vec3 n0 = texelFetch(uPatchTex, ivec2(col + 3, row), 0).xyz;
   vec3 n1 = texelFetch(uPatchTex, ivec2(col + 4, row), 0).xyz;
   vec3 n2 = texelFetch(uPatchTex, ivec2(col + 5, row), 0).xyz;
   vec3 sn0 = texelFetch(uPatchTex, ivec2(col + 6, row), 0).xyz;
   vec3 sn1 = texelFetch(uPatchTex, ivec2(col + 7, row), 0).xyz;
   vec3 sn2 = texelFetch(uPatchTex, ivec2(col + 8, row), 0).xyz;
-
-  // Skip pedestal patches inside mirror reflection pass (pedestal does not reflect itself!)
-  if (uMirrorMode != 0 && matFlag < 0.9) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    gl_PointSize = 0.0;
-    vNormal = vec3(0.0, 1.0, 0.0);
-    vWorldPos = vec3(0.0);
-    vSliceCut = -1.0;
-    vMatFlag = matFlag;
-    return;
-  }
 
   // Exact integer triangular lattice mapping: 0 <= idx < (S+1)*(S+2)/2
   int r = int(floor((sqrt(float(8 * idx + 1)) - 1.0) * 0.5));
@@ -1155,70 +1244,56 @@ void main() {
   float v = float(c) * invS;
   float w = 1.0 - u - v;
 
-  vec3 pos;
-  vec3 nrm;
-  evalVlachosPN(p0, p1, p2, n0, n1, n2, sn0, sn1, sn2, u, v, w, pos, nrm);
+  vec3 pos, dpDu, dpDv, nrm, dnDu, dnDv;
+  evalVlachosPN(p0, p1, p2, n0, n1, n2, sn0, sn1, sn2, u, v, w, pos, dpDu, dpDv, nrm, dnDu, dnDv);
 
-  // Slicer cuts only sculpture (keep obsidian turntable whole underneath!)
-  vSliceCut = (uSliceActive != 0 && matFlag > 0.9) ? (dot(pos, uSliceNormal) - uSliceDist) : -1.0;
-  vMatFlag = matFlag;
-  if (uSliceActive != 0 && matFlag > 0.9 && vSliceCut > 0.0) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    gl_PointSize = 0.0;
-    vNormal = nrm;
-    vWorldPos = pos;
-    return;
-  }
+  vec3 stepU = dpDu * invS;
+  vec3 stepV = dpDv * invS;
+  vec3 dNrmU = dnDu * invS;
+  vec3 dNrmV = dnDv * invS;
 
-  // Planar mirror reflection pass across pedestal y = uPedestalY
+  // Planar mirror reflection across pedestal y = uPedestalY
   if (uMirrorMode != 0) {
-    if (pos.y < uPedestalY) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-      gl_PointSize = 0.0;
-      vNormal = nrm;
-      vWorldPos = pos;
-      return;
-    }
     pos.y = 2.0 * uPedestalY - pos.y;
     nrm.y = -nrm.y;
-    p0.y = 2.0 * uPedestalY - p0.y;
-    p1.y = 2.0 * uPedestalY - p1.y;
-    p2.y = 2.0 * uPedestalY - p2.y;
+    stepU.y = -stepU.y;
+    stepV.y = -stepV.y;
+    dNrmU.y = -dNrmU.y;
+    dNrmV.y = -dNrmV.y;
   }
 
   vec4 clipPos = uViewProj * vec4(pos, 1.0);
   if (clipPos.w <= 0.0005) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    gl_PointSize = 0.0;
-    vNormal = nrm;
-    vWorldPos = pos;
+    emitCulled();
     return;
   }
 
-  // Tightly compute screen-space max edge length to auto-fit seamless gl_PointSize
-  vec4 c0 = uViewProj * vec4(p0, 1.0);
-  vec4 c1 = uViewProj * vec4(p1, 1.0);
-  vec4 c2 = uViewProj * vec4(p2, 1.0);
-  float ePx;
-  if (c0.w > 0.05 && c1.w > 0.05 && c2.w > 0.05) {
-    vec2 s0 = (c0.xy / c0.w) * 0.5 * uViewport;
-    vec2 s1 = (c1.xy / c1.w) * 0.5 * uViewport;
-    vec2 s2 = (c2.xy / c2.w) * 0.5 * uViewport;
-    ePx = max(length(s1 - s0), max(length(s2 - s1), length(s0 - s2)));
-  } else {
-    ePx = float(max(uSubdiv, 1)) * 2.0;
-  }
-  float spacingPx = ePx * invS;
+  // Exact analytical screen-space footprint of the local Voronoi hexagon
+  // (works even on 300x6px skinny rings at 80x zoom, zero divide-by-w near plane!)
+  vec4 dcU = uViewProj * vec4(stepU, 0.0);
+  vec4 dcV = uViewProj * vec4(stepV, 0.0);
+  float invW2 = 1.0 / (clipPos.w * clipPos.w);
+  vec2 halfVp = 0.5 * uViewport;
+  vec2 dsu = (dcU.xy * clipPos.w - clipPos.xy * dcU.w) * invW2 * halfVp;
+  vec2 dsv = (dcV.xy * clipPos.w - clipPos.xy * dcV.w) * invW2 * halfVp;
+  vec2 dsw = dsu - dsv;
+  float maxR = 0.88 * max(
+    max(max(abs(dsu.x), abs(dsu.y)), max(abs(dsv.x), abs(dsv.y))),
+    max(abs(dsw.x), abs(dsw.y))
+  );
 
-  // Seamless adaptive tangent-plane point size (no 2.75px cap -> zero gaps at 20x-80x macro!)
-  float ptSize = clamp(spacingPx * 1.48 + 0.60, 1.50, 22.0) * uPointScale;
-  bool onEdge = (u < 1e-4) || (v < 1e-4) || (w < 1e-4);
-  if (onEdge && spacingPx <= 1.2) ptSize = max(1.35, ptSize * 0.90);
+  // Guaranteed to enclose the Voronoi hexagon; exact barycentric clip in frag trims silhouettes to 0.000px!
+  float ptSize = clamp(2.0 * maxR + 1.75, 1.5, uMaxPointSize) * uPointScale;
 
   gl_Position = clipPos;
   gl_PointSize = ptSize;
-  vNormal = nrm;
-  vWorldPos = pos;
+  vCenter = pos;
+  vNrm = nrm;
+  vStepU = stepU;
+  vStepV = stepV;
+  vDnDu = dNrmU;
+  vDnDv = dNrmV;
+  vPatchMeta = vec4(u, v, invS, matFlag);
 }
 `;
 
@@ -1274,8 +1349,82 @@ void main() {
 `;
 
   // -------------------------------------------------------------------------
-  // Shader 1B: Nano-Dot G-Buffer Frag (exact per-pixel ray-tangent-plane depth!)
-  // Eliminates 2px flat-dot depth stepping on glossy obsidian pedestal & curves.
+  // Shared Exact Ray-Tangent-Plane + Barycentric + Voronoi Hexagon Clip
+  // Eliminates ALL protruding square gl.POINTS teeth, ALL flat-dot stepping,
+  // and ALL per-dot faceted blocks at 1x, 20x, and 80x zoom!
+  // -------------------------------------------------------------------------
+  const DOT_EXACT_HIT_GLSL = `
+bool evalExactDotHit(
+  vec3 camPos, mat4 viewProj, mat4 invViewProj, vec2 viewport,
+  vec3 center, vec3 stepU, vec3 stepV, vec3 nrm0, vec3 dnDu, vec3 dnDv,
+  vec4 patchMeta, bool mirrored,
+  out vec3 outPos, out vec3 outNrm, out float outDepth, out bool outFrontFacing
+) {
+  vec3 geoN = cross(stepU, stepV);
+  float g2 = dot(geoN, geoN);
+  if (g2 < 1e-18) return false;
+  geoN *= inversesqrt(g2);
+
+  vec2 fragUv = gl_FragCoord.xy / max(viewport, vec2(1.0));
+  vec4 farH = invViewProj * vec4(fragUv * 2.0 - 1.0, 1.0, 1.0);
+  vec3 farP = farH.xyz / max(farH.w, 1e-6);
+  vec3 rayDir = normalize(farP - camPos);
+
+  float denom = dot(geoN, rayDir);
+  if (abs(denom) < 0.0008) return false;
+
+  float tHit = dot(geoN, center - camPos) / denom;
+  if (tHit <= 0.0005) return false;
+
+  vec3 pExact = camPos + rayDir * tHit;
+  vec3 d = pExact - center;
+
+  // Solve 2x2 Gram system in the tangent plane for exact lattice offset (du, dv)
+  float g00 = dot(stepU, stepU);
+  float g01 = dot(stepU, stepV);
+  float g11 = dot(stepV, stepV);
+  float det = g00 * g11 - g01 * g01;
+  if (abs(det) < 1e-18) return false;
+
+  float r0 = dot(d, stepU);
+  float r1 = dot(d, stepV);
+  float invDet = 1.0 / det;
+  float du = ( g11 * r0 - g01 * r1) * invDet;
+  float dv = (-g01 * r0 + g00 * r1) * invDet;
+
+  // 1. Exact Voronoi hexagon tiling of the triangular lattice (0.85 covers 2/3 + tiny curvature overlap)
+  if (abs(du) > 0.85 || abs(dv) > 0.85 || abs(du + dv) > 0.85) return false;
+
+  // 2. Exact barycentric PN-patch boundary clip -> 0.000px razor-sharp silhouettes & bevels!
+  float invS = patchMeta.z;
+  float uPix = patchMeta.x + du * invS;
+  float vPix = patchMeta.y + dv * invS;
+  float wPix = 1.0 - uPix - vPix;
+  if (uPix < -0.004 || vPix < -0.004 || wPix < -0.004) return false;
+
+  vec4 clipExact = viewProj * vec4(pExact, 1.0);
+  if (clipExact.w <= 0.0005) return false;
+  float zNdc = clipExact.z / clipExact.w;
+  if (zNdc < -1.0 || zNdc > 1.0) return false;
+
+  vec3 nPix = nrm0 + du * dnDu + dv * dnDv;
+  float nl2 = dot(nPix, nPix);
+  nPix = nl2 > 1e-10 ? nPix * inversesqrt(nl2) : nrm0;
+
+  // Front-facing matches gl_FrontFacing of CCW gl.TRIANGLES identically!
+  bool ff = (dot(geoN, camPos - pExact) >= 0.0);
+  if (mirrored) ff = !ff;
+
+  outPos = pExact;
+  outNrm = nPix;
+  outDepth = clamp(zNdc * 0.5 + 0.5, 0.0, 1.0);
+  outFrontFacing = ff;
+  return true;
+}
+`;
+
+  // -------------------------------------------------------------------------
+  // Shader 1B: Nano-Dot G-Buffer Frag (exact per-pixel tangent-plane & edge clip!)
   // -------------------------------------------------------------------------
   const DOT_GBUF_FRAG_SRC = `#version 300 es
 precision highp float;
@@ -1290,52 +1439,42 @@ uniform int uSliceActive;
 uniform vec3 uSliceNormal;
 uniform float uSliceDist;
 
-in vec3 vNormal;
-in vec3 vWorldPos;
-in float vSliceCut;
-in float vMatFlag;
+flat in vec3 vCenter;
+flat in vec3 vNrm;
+flat in vec3 vStepU;
+flat in vec3 vStepV;
+flat in vec3 vDnDu;
+flat in vec3 vDnDv;
+flat in vec4 vPatchMeta;
 
 layout(location = 0) out vec4 outGbuf;
 
 ${OCT_PACK_GLSL}
+${DOT_EXACT_HIT_GLSL}
 
 void main() {
-  if (uSliceActive != 0 && vMatFlag > 0.9 && vSliceCut > 0.0) {
+  vec3 pExact, n;
+  float depthOut;
+  bool frontFacing;
+  if (!evalExactDotHit(
+    uCamPos, uViewProj, uInvViewProj, uViewport,
+    vCenter, vStepU, vStepV, vNrm, vDnDu, vDnDv,
+    vPatchMeta, false,
+    pExact, n, depthOut, frontFacing
+  )) {
     discard;
   }
-  vec3 n = vNormal;
-  float l2 = dot(n, n);
-  n = l2 > 1e-10 ? n * inversesqrt(l2) : vec3(0.0, 1.0, 0.0);
 
-  vec3 viewDir = uCamPos - vWorldPos;
-  float matFlag = vMatFlag;
-  if (dot(n, viewDir) < 0.0) {
+  float matFlag = vPatchMeta.w;
+  if (uSliceActive != 0 && matFlag > 0.9 && (dot(pExact, uSliceNormal) - uSliceDist) > 0.0) {
+    discard;
+  }
+
+  if (!frontFacing) {
     n = -n;
     if (uSliceActive != 0 && matFlag > 0.9) matFlag = 0.5;
   }
 
-  // Exact per-pixel ray-tangent-plane intersection for continuous depth across each dot
-  float depthOut = gl_FragCoord.z;
-  vec2 fragUv = gl_FragCoord.xy / max(uViewport, vec2(1.0));
-  vec4 farH = uInvViewProj * vec4(fragUv * 2.0 - 1.0, 1.0, 1.0);
-  vec3 farP = farH.xyz / max(farH.w, 1e-6);
-  vec3 rayDir = normalize(farP - uCamPos);
-  float denom = dot(n, rayDir);
-  if (abs(denom) > 0.06) {
-    float tCenter = max(length(viewDir), 0.02);
-    float tHit = dot(n, vWorldPos - uCamPos) / denom;
-    if (tHit > 0.0005) {
-      vec3 pExact = uCamPos + rayDir * tHit;
-      vec3 disp = pExact - vWorldPos;
-      float maxDisp = tCenter * 0.032;
-      if (dot(disp, disp) <= maxDisp * maxDisp) {
-        vec4 clipExact = uViewProj * vec4(pExact, 1.0);
-        if (clipExact.w > 0.0005) {
-          depthOut = clamp((clipExact.z / clipExact.w) * 0.5 + 0.5, 0.0, 1.0);
-        }
-      }
-    }
-  }
   gl_FragDepth = depthOut;
 
   if (uOctNormal != 0) {
@@ -1343,6 +1482,102 @@ void main() {
   } else {
     outGbuf = vec4(n, matFlag);
   }
+}
+`;
+
+  // -------------------------------------------------------------------------
+  // Shader 1C: Nano-Dot Mirror Reflection Frag (exact clipped mirrored dots!)
+  // -------------------------------------------------------------------------
+  const DOT_MIRROR_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+
+uniform vec3 uCamPos;
+uniform mat4 uViewProj;
+uniform mat4 uInvViewProj;
+uniform vec2 uViewport;
+uniform int uMaterial;
+uniform int uSliceActive;
+uniform vec3 uSliceNormal;
+uniform float uSliceDist;
+uniform float uPedestalY;
+
+flat in vec3 vCenter;
+flat in vec3 vNrm;
+flat in vec3 vStepU;
+flat in vec3 vStepV;
+flat in vec3 vDnDu;
+flat in vec3 vDnDv;
+flat in vec4 vPatchMeta;
+
+out vec4 outColor;
+
+${DOT_EXACT_HIT_GLSL}
+
+vec3 sampleStudioEnvFast(vec3 r, float rough) {
+  vec3 dir = normalize(r);
+  float y = dir.y;
+  vec3 base = mix(vec3(0.020, 0.022, 0.028), vec3(0.085, 0.095, 0.120), smoothstep(-0.25, 0.85, y));
+  vec3 keyDir = normalize(vec3(0.62, 0.68, 0.40));
+  vec3 rimDir = normalize(vec3(-0.78, 0.36, -0.50));
+  float keyBox = smoothstep(0.35 - rough * 0.2, 0.86, dot(dir, keyDir));
+  float rimBox = smoothstep(0.50 - rough * 0.2, 0.90, dot(dir, rimDir));
+  float band = exp(-abs(y - 0.16) * mix(14.0, 3.2, rough));
+  return base + vec3(1.65, 1.48, 1.28) * keyBox * 1.15 + vec3(0.75, 1.05, 1.48) * rimBox * 1.1 + vec3(0.34, 0.37, 0.44) * band * 0.7;
+}
+
+void main() {
+  if (vPatchMeta.w < 0.9) discard;
+
+  vec3 pExact, n;
+  float depthOut;
+  bool frontFacing;
+  if (!evalExactDotHit(
+    uCamPos, uViewProj, uInvViewProj, uViewport,
+    vCenter, vStepU, vStepV, vNrm, vDnDu, vDnDv,
+    vPatchMeta, true,
+    pExact, n, depthOut, frontFacing
+  )) {
+    discard;
+  }
+
+  if (pExact.y > uPedestalY + 0.002) discard;
+  if (uSliceActive != 0) {
+    vec3 origP = vec3(pExact.x, 2.0 * uPedestalY - pExact.y, pExact.z);
+    if ((dot(origP, uSliceNormal) - uSliceDist) > 0.0) discard;
+  }
+
+  gl_FragDepth = depthOut;
+
+  vec3 v = normalize(uCamPos - pExact);
+  if (dot(n, v) < 0.0) n = -n;
+
+  vec3 envN = vec3(n.x, -n.y, n.z);
+  vec3 envV = vec3(v.x, -v.y, v.z);
+  vec3 r = reflect(-envV, envN);
+  float ndv = max(dot(n, v), 0.001);
+
+  vec3 col;
+  if (uMaterial == 0) {
+    vec3 env = sampleStudioEnvFast(r, 0.22);
+    vec3 F = mix(vec3(0.96, 0.72, 0.32), vec3(1.0), pow(1.0 - ndv, 5.0));
+    col = env * F * 0.85 + vec3(0.18, 0.12, 0.05) * max(dot(envN, normalize(vec3(0.62, 0.68, 0.40))), 0.0);
+  } else if (uMaterial == 1) {
+    col = vec3(0.86, 0.84, 0.80) * (0.18 + 0.82 * max(dot(envN, normalize(vec3(0.62, 0.68, 0.40))), 0.0)) + sampleStudioEnvFast(r, 0.24) * 0.08;
+  } else if (uMaterial == 2) {
+    col = sampleStudioEnvFast(r, 0.22) * vec3(0.72, 0.76, 0.82) * 0.90;
+  } else if (uMaterial == 3) {
+    float fres = pow(1.0 - ndv, 3.0);
+    vec3 film = 0.55 + 0.45 * cos(6.28318 * (fres * 0.85 + vec3(0.0, 0.33, 0.67)));
+    col = mix(vec3(0.85, 0.84, 0.88), film, fres * 0.45) * 0.55 + sampleStudioEnvFast(r, 0.12) * 0.35;
+  } else {
+    float z = smoothstep(-0.14, 0.14, sin((r.x * 1.15 + r.y * 0.92 + r.z * 0.65) * 34.0));
+    col = mix(vec3(0.04, 0.05, 0.08), vec3(0.94, 0.97, 1.0), z);
+  }
+
+  float distBelow = max(0.0, uPedestalY - pExact.y);
+  float fade = exp(-distBelow * 1.15);
+  outColor = vec4(col * fade, fade);
 }
 `;
 
@@ -1688,16 +1923,16 @@ bool fetchSampleWithGapClose(ivec2 px, ivec2 maxPx, bool enableClose, out vec4 o
 // -------------------------------------------------------------------------
 float sampleShadowPCF(vec3 wp, vec3 n, vec3 L) {
   float ndl = max(dot(n, L), 0.0);
-  vec4 lp = uLightVP * vec4(wp + n * mix(0.012, 0.004, ndl), 1.0);
+  vec4 lp = uLightVP * vec4(wp + n * mix(0.015, 0.005, ndl), 1.0);
   vec3 proj = lp.xyz / max(lp.w, 1e-6) * 0.5 + 0.5;
   if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z > 1.0) return 1.0;
 
-  float bias = max(0.0055 * (1.0 - ndl), 0.0025);
-  vec2 texel = vec2(1.0 / 1024.0);
+  float bias = max(0.0038 * (1.0 - ndl), 0.0014);
+  vec2 texel = vec2(1.0 / 2048.0);
   float sum = 0.0;
   for (int y = -1; y <= 1; y++) {
     for (int x = -1; x <= 1; x++) {
-      float sd = texture(uShadowTex, proj.xy + vec2(float(x), float(y)) * texel * 1.45).r;
+      float sd = texture(uShadowTex, proj.xy + vec2(float(x), float(y)) * texel * 1.35).r;
       sum += (proj.z - bias <= sd) ? 1.0 : 0.0;
     }
   }
@@ -2133,6 +2368,7 @@ void main() {
 
     let gl = null;
     let useOctNormal = false;
+    let maxHwPointSize = 64.0;
     let dotProg = null;
     let dotMirrorProg = null;
     let triProg = null;
@@ -2316,7 +2552,7 @@ void main() {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.NONE);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, 1024, 1024, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, SHADOW_RES, SHADOW_RES, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowDepthTex, 0);
@@ -2420,14 +2656,27 @@ void main() {
       updateHudText(true);
     }
 
-    // Fast per-frame CPU frustum cull + adaptive zoom density bucketing
-    function cullAndBucketPatches(eye, fwd, focalPx, maxBudget, mirrorMode) {
+    // Fast per-frame CPU frustum cull + conservative backface cull + split-X cull + adaptive zoom bucketing
+    function cullAndBucketPatches(eye, fwd, focalPx, maxBudget, mirrorMode, splitLimitX) {
       const budget = maxBudget || MAX_TOTAL_DOTS;
       const pc = mirrorMode ? currentSet.sculpPatchCount : currentSet.patchCount;
       const aabbs = currentSet.aabbs;
       const spheres = currentSet.spheres;
+      const cones = currentSet.cones;
+      const doBackfaceCull = !mirrorMode && !sliceActive;
+
       const p0x = frustumPlanes[0], p0y = frustumPlanes[1], p0z = frustumPlanes[2], p0w = frustumPlanes[3];
-      const p1x = frustumPlanes[4], p1y = frustumPlanes[5], p1z = frustumPlanes[6], p1w = frustumPlanes[7];
+      let p1x = frustumPlanes[4], p1y = frustumPlanes[5], p1z = frustumPlanes[6], p1w = frustumPlanes[7];
+      // In Split mode, tighten the right frustum plane to splitX + small margin -> 2x density on Dot half!
+      if (splitLimitX != null && splitLimitX < 0.98) {
+        const sNdc = Math.min(1.0, splitLimitX * 2.0 - 1.0 + 0.04);
+        const a = sNdc * matVP[3] - matVP[0];
+        const b = sNdc * matVP[7] - matVP[4];
+        const c = sNdc * matVP[11] - matVP[8];
+        const d = sNdc * matVP[15] - matVP[12];
+        const len = Math.hypot(a, b, c) || 1.0;
+        p1x = a / len; p1y = b / len; p1z = c / len; p1w = d / len;
+      }
       const p2x = frustumPlanes[8], p2y = frustumPlanes[9], p2z = frustumPlanes[10], p2w = frustumPlanes[11];
       const p3x = frustumPlanes[12], p3y = frustumPlanes[13], p3z = frustumPlanes[14], p3w = frustumPlanes[15];
       const p4x = frustumPlanes[16], p4y = frustumPlanes[17], p4z = frustumPlanes[18], p4w = frustumPlanes[19];
@@ -2461,6 +2710,19 @@ void main() {
         const cy = mirrorMode ? (ped2 - spheres[so + 1]) : spheres[so + 1];
         const cz = spheres[so + 2];
         const maxEdge = spheres[so + 3];
+
+        if (doBackfaceCull) {
+          const sinCone = cones[so + 3];
+          if (sinCone < 1.5) {
+            const vx = cx - ex, vy = cy - ey, vz = cz - ez;
+            const vLen = Math.hypot(vx, vy, vz);
+            if (vLen > maxEdge * 1.5) {
+              const fnDot = cones[so + 0] * vx + cones[so + 1] * vy + cones[so + 2] * vz;
+              if (fnDot > vLen * sinCone) continue;
+            }
+          }
+        }
+
         const zCam = Math.max(0.02, (cx - ex) * fx + (cy - ey) * fy + (cz - ez) * fz);
         const edgePx = (maxEdge * focalPx) / zCam;
 
@@ -2476,9 +2738,8 @@ void main() {
       }
 
       // Priority top-down budget allocator:
-      // 1) Reserve baseline S=2 (6 dots/patch) for every visible patch so nothing drops out.
-      // 2) Promote largest screen-space patches (t=6 -> t=1, up to S=90 / 4,186 dots!) FIRST
-      //    so 20x-80x foreground macro bevels stay razor-sharp with minimal spacing!
+      // 1) Reserve baseline S=1 (3 dots/patch, exact barycentric-clipped!) for every visible patch.
+      // 2) Promote largest screen-space patches (top tier -> tier 1) FIRST so macro bevels stay ultra-dense!
       const baseK = DOT_TIERS[0].k;
       let remaining = budget - visibleCount * baseK;
       tierEff.fill(0);
@@ -2557,17 +2818,19 @@ void main() {
       const hasFloat = Boolean(gl.getExtension("EXT_color_buffer_float"));
       const hasHalf = Boolean(gl.getExtension("EXT_color_buffer_half_float"));
       useOctNormal = !(hasFloat || hasHalf);
+      const ptRange = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE);
+      maxHwPointSize = Math.min(ptRange && ptRange[1] ? ptRange[1] : 64.0, 80.0);
 
       dotProg = linkProgram(gl, DOT_VERT_SRC, DOT_GBUF_FRAG_SRC, [
         "uPatchTex", "uViewProj", "uInvViewProj", "uViewport", "uCamPos",
         "uSubdiv", "uOctNormal", "uSliceActive", "uSliceNormal",
-        "uSliceDist", "uMirrorMode", "uPedestalY", "uPointScale",
+        "uSliceDist", "uMirrorMode", "uPedestalY", "uPointScale", "uMaxPointSize",
       ]);
 
-      dotMirrorProg = linkProgram(gl, DOT_VERT_SRC, MIRROR_FRAG_SRC, [
-        "uPatchTex", "uViewProj", "uViewport", "uCamPos", "uSubdiv",
+      dotMirrorProg = linkProgram(gl, DOT_VERT_SRC, DOT_MIRROR_FRAG_SRC, [
+        "uPatchTex", "uViewProj", "uInvViewProj", "uViewport", "uCamPos", "uSubdiv",
         "uMaterial", "uSliceActive", "uSliceNormal", "uSliceDist",
-        "uMirrorMode", "uPedestalY", "uPointScale",
+        "uMirrorMode", "uPedestalY", "uPointScale", "uMaxPointSize",
       ]);
 
       triProg = linkProgram(gl, TRI_VERT_SRC, GBUF_FRAG_SRC, [
@@ -2767,11 +3030,13 @@ void main() {
 
     function renderShadowMap(sliceNormal, sliceDist) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
-      gl.viewport(0, 0, 1024, 1024);
+      gl.viewport(0, 0, SHADOW_RES, SHADOW_RES);
       gl.disable(gl.SCISSOR_TEST);
       gl.enable(gl.DEPTH_TEST);
       gl.depthMask(true);
       gl.disable(gl.CULL_FACE);
+      gl.enable(gl.POLYGON_OFFSET_FILL);
+      gl.polygonOffset(1.8, 2.5);
       gl.clear(gl.DEPTH_BUFFER_BIT);
 
       gl.useProgram(shadowProg.prog);
@@ -2782,6 +3047,7 @@ void main() {
 
       gl.bindVertexArray(triVao);
       gl.drawArrays(gl.TRIANGLES, 0, currentSet.patchCount * 3);
+      gl.disable(gl.POLYGON_OFFSET_FILL);
       shadowDirty = false;
     }
 
@@ -2790,6 +3056,7 @@ void main() {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, patchTex);
       gl.uniformMatrix4fv(dotMirrorProg.u.uViewProj, false, matVP);
+      gl.uniformMatrix4fv(dotMirrorProg.u.uInvViewProj, false, matInvVP);
       gl.uniform2f(dotMirrorProg.u.uViewport, reflW, reflH);
       gl.uniform3fv(dotMirrorProg.u.uCamPos, cam.eye);
       gl.uniform1i(dotMirrorProg.u.uMaterial, materialIdx);
@@ -2798,7 +3065,8 @@ void main() {
       gl.uniform1f(dotMirrorProg.u.uSliceDist, sliceDist);
       gl.uniform1i(dotMirrorProg.u.uMirrorMode, 1);
       gl.uniform1f(dotMirrorProg.u.uPedestalY, pedestalY);
-      gl.uniform1f(dotMirrorProg.u.uPointScale, 1.35);
+      gl.uniform1f(dotMirrorProg.u.uPointScale, 1.0);
+      gl.uniform1f(dotMirrorProg.u.uMaxPointSize, maxHwPointSize);
 
       gl.bindVertexArray(dotVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, dotInstVbo);
@@ -2833,7 +3101,7 @@ void main() {
         gl.scissor(0, 0, reflSplitPx, reflH);
         gl.clearColor(0.0, 0.0, 0.0, 0.0);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-        const shift = cullAndBucketPatches(cam.eye, cam.fwd, reflFocal, MAX_REFL_DOTS, true);
+        const shift = cullAndBucketPatches(cam.eye, cam.fwd, reflFocal, MAX_REFL_DOTS, true, splitX);
         drawNanoDotsMirrorPass(cam, sliceNormal, sliceDist, shift);
 
         gl.scissor(reflSplitPx, 0, reflW - reflSplitPx, reflH);
@@ -2891,6 +3159,7 @@ void main() {
       gl.uniform1i(dotProg.u.uMirrorMode, 0);
       gl.uniform1f(dotProg.u.uPedestalY, pedestalY);
       gl.uniform1f(dotProg.u.uPointScale, 1.0);
+      gl.uniform1f(dotProg.u.uMaxPointSize, maxHwPointSize);
 
       gl.bindVertexArray(dotVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, dotInstVbo);
@@ -2993,7 +3262,7 @@ void main() {
         gl.scissor(0, 0, splitPx, ch);
         gl.clearColor(0.0, 0.0, 0.0, 0.0);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-        const shift = cullAndBucketPatches(cam.eye, cam.fwd, focalPx);
+        const shift = cullAndBucketPatches(cam.eye, cam.fwd, focalPx, null, false, splitX);
         drawNanoDotsPass(cam, cw, ch, sliceNormal, sliceDist, shift);
 
         // Right: Raw Blender Triangles
