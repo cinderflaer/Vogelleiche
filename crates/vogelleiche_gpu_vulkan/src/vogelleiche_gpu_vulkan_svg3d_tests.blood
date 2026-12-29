@@ -1,0 +1,83 @@
+namespace vogelleiche_gpu_vulkan
+
+priv fn s3d_test_require_val() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("VL_VK_REQUIRE_VALIDATION") is .Some(v) {
+        return v == "1" || v == "true"
+    }
+    false
+}
+
+priv fn svg3d_mean_lum(rgba: [u8]) -> (u8, u8, u64) {
+    let min_l: u8 = 255
+    let max_l: u8 = 0
+    let sum: u64 = 0
+    let px = rgba.len() / 4
+    for i in 0..px {
+        let r = rgba[i * 4].to_u64()
+        let g = rgba[i * 4 + 1].to_u64()
+        let b = rgba[i * 4 + 2].to_u64()
+        let l = ((r + g + b) / 3).to_u8()
+        if l < min_l { min_l = l }
+        if l > max_l { max_l = l }
+        sum += l.to_u64()
+    }
+    let avg = if px > 0 { sum / px } else { 0 }
+    (min_l, max_l, avg)
+}
+
+test "svg3d sigg-hadwiger 3d r16f compute pipeline renders cleanly with 0 validation errors" {
+    let require_val = provide { std.sys.Host } { s3d_test_require_val() }
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            assert(!require_val)
+            return
+        }
+        let ctx = VulkanContext.create_with_validation(.HighPerformance, 160, 90, true) catch {
+            _ => {
+                assert(!require_val)
+                return
+            }
+        }
+        defer { ctx.destroy() }
+
+        let loaded = try ctx.load_svg3d_shader()
+        assert(loaded.is_ok())
+
+        let .Ok(meta) = (try ctx.upload_svg3d_procedural(64)) else { assert(false); return }
+        assert(meta.res_x == 64 && meta.res_y == 64 && meta.res_z == 64)
+
+        let rgba: Vec<u8> = Vec.filled(160 * 90 * 4, 0)
+        // Exercise SVG-3D B-Spline, Trilinear, and Split-Screen modes
+        for mode in 0..3 {
+            let p = Svg3dFrameParams.hero(meta, 160, 90, 0.45, 0.28, 1.0)
+            p.mode = mode.to_u32()
+            p.mat_id = mode.to_u32()
+            let ubo = p.to_bytes()
+            assert(ubo.len() == 256)
+            let st = try ctx.render_svg3d_frame(ubo.view_of(), mut rgba.view_of_mut())
+            assert(st.is_ok())
+            let (mn, mx, avg) = svg3d_mean_lum(rgba.view_of())
+            assert(mx > mn)
+            assert(avg > 5 && avg < 240)
+        }
+
+        // Exercise macro zoom (16x) and cross-section slicer
+        let pm = Svg3dFrameParams.hero(meta, 160, 90, 0.35, 0.24, 16.0)
+        pm.flags = vogelleiche_shader.SVG3D_FLAG_SLICE
+        pm.slice_x = 0.1
+        let ubom = pm.to_bytes()
+        let stm = try ctx.render_svg3d_frame(ubom.view_of(), mut rgba.view_of_mut())
+        assert(stm.is_ok())
+
+        // Zero-readback bench path
+        let pb = Svg3dFrameParams.hero(meta, 160, 90, 0.45, 0.28, 1.0)
+        let ubob = pb.to_bytes()
+        let bench = try ctx.bench_svg3d(ubob.view_of(), 2, 4)
+        assert(bench.is_ok())
+
+        if require_val {
+            assert(ctx.validation_layer_active())
+        }
+        assert(ctx.validation_error_count() == 0)
+    }
+}

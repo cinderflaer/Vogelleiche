@@ -1,0 +1,1271 @@
+namespace vogelleiche_shader
+
+// Vogelleiche SVG-3D — Sigg & Hadwiger 8-Tap Fast C² Tricubic B-Spline Compute Engine
+// (SPIR-V 1.3, Vulkan 1.2, single-pass direct-to-storage-image for 1,000+ FPS)
+//
+// Descriptor Set 0:
+//   0: UNIFORM_BUFFER          Svg3dFrameUniform (256B = 16 x uvec4)
+//        [0]:  (width: u32, height: u32, mat_id: u32, mode: u32)
+//              mode: 0 = SVG-3D (C² 8-tap B-Spline), 1 = Trilinear (C⁰ 1-tap), 2 = Split-Screen
+//        [1]:  (eye.x, eye.y, eye.z, zoom)
+//        [2]:  (right.x, right.y, right.z, fov_scale)
+//        [3]:  (up.x, up.y, up.z, aspect)
+//        [4]:  (ahead.x, ahead.y, ahead.z, exposure)
+//        [5]:  (sun_dir.x, sun_dir.y, sun_dir.z, time)
+//        [6]:  (bbox_min.x, bbox_min.y, bbox_min.z, floor_y)
+//        [7]:  (bbox_max.x, bbox_max.y, bbox_max.z, slice_x)
+//        [8]:  (res_x_f32, res_y_f32, res_z_f32, band_scale)
+//        [9]:  (max_steps: u32, shadow_steps: u32, flags: u32, frame_idx: u32)
+//        [10]: (ao_strength, step_scale, ref_strength, eps_scale)
+//        [11]: (split_pos, focus_y, cam_dist, reserved)
+//        [12..15]: reserved
+//   1: COMBINED_IMAGE_SAMPLER  sampler3D (VK_FORMAT_R16_SFLOAT, VK_FILTER_LINEAR)
+//   2: STORAGE_IMAGE           image2D (rgba8, write-only, VK_IMAGE_LAYOUT_GENERAL)
+
+pub const SVG3D_LOCAL_SIZE_X: u32 = 8
+pub const SVG3D_LOCAL_SIZE_Y: u32 = 8
+pub const SVG3D_UBO_SIZE: u64 = 256
+
+pub const SVG3D_FLAG_NO_SHADOWS: u32 = 1
+pub const SVG3D_FLAG_NO_FLOOR_REFL: u32 = 2
+pub const SVG3D_FLAG_SLICE: u32 = 4
+pub const SVG3D_FLAG_CONTOURS: u32 = 8
+
+pub const SVG3D_MODE_BSPLINE: u32 = 0
+pub const SVG3D_MODE_TRILINEAR: u32 = 1
+pub const SVG3D_MODE_SPLIT: u32 = 2
+
+pub const SVG3D_MAT_GOLD: u32 = 0
+pub const SVG3D_MAT_MARBLE: u32 = 1
+pub const SVG3D_MAT_TITANIUM: u32 = 2
+pub const SVG3D_MAT_CERAMIC: u32 = 3
+pub const SVG3D_MAT_ZEBRA: u32 = 4
+
+// GLSL.std.450 extra opcodes not exposed in spirv.blood
+priv const S3_GLSL_LOG2: u32 = 30
+priv const S3_GLSL_INV_SQRT: u32 = 32
+priv const S3_GLSL_ATAN2: u32 = 25
+priv const S3_GLSL_REFLECT: u32 = 71
+
+// SPIR-V 1.3 opcodes not exposed on SpirvBuilder
+priv const S3_OP_TYPE_FN: u32 = 33
+priv const S3_OP_FN_PARAM: u32 = 55
+priv const S3_OP_FN_CALL: u32 = 57
+priv const S3_OP_IMAGE_SAMPLE_EXPLICIT_LOD: u32 = 88
+priv const S3_OP_IMAGE_WRITE: u32 = 99
+priv const S3_OP_BITCAST: u32 = 124
+priv const S3_OP_U_GTE: u32 = 174
+priv const S3_OP_U_GT: u32 = 172
+priv const S3_OP_RETURN_VAL: u32 = 254
+
+priv const S3_DECO_NON_READABLE: u32 = 25
+priv const S3_IMAGE_FORMAT_RGBA8: u32 = 4
+priv const S3_IMAGE_OPERAND_LOD: u32 = 2
+
+priv struct S3Types {
+    ext: u32
+    void_ty: u32
+    bool_ty: u32
+    fn_void_ty: u32
+    u32_ty: u32
+    i32_ty: u32
+    f32_ty: u32
+    vec2_ty: u32
+    vec3_ty: u32
+    vec4_ty: u32
+    ivec2_ty: u32
+    uvec3_ty: u32
+    uvec4_ty: u32
+    img_3d_ty: u32
+    sampled_3d_ty: u32
+    img_2d_rw_ty: u32
+    ptr_ubo_u32: u32
+    ptr_in_uvec3: u32
+    ptr_fn_u32: u32
+    ptr_fn_f32: u32
+    ptr_fn_vec3: u32
+    ubo_var: u32
+    vol_var: u32
+    out_img_var: u32
+    gl_gid: u32
+    // Common constants
+    c0: u32
+    c1: u32
+    c2: u32
+    c3: u32
+    c0i: u32
+    c1i: u32
+    f0: u32
+    f1: u32
+    f2: u32
+    f3: u32
+    f05: u32
+    fm1: u32
+    feps: u32
+    f_sixth: u32
+    v3_zero: u32
+    v3_one: u32
+    v3_up: u32
+    // Helper function IDs
+    fn_bspline: u32
+    fn_trilinear: u32
+}
+
+priv fn s3_fn_var(mut b: SpirvBuilder, ptr_ty: u32) -> u32 {
+    let id = b.alloc_id()
+    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_ty, id)
+    id
+}
+
+priv fn s3_bitcast(mut b: SpirvBuilder, ty: u32, val: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, S3_OP_BITCAST, [ty, id, val])
+    id
+}
+
+priv fn s3_ugte(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, S3_OP_U_GTE, [t.bool_ty, id, a, c])
+    id
+}
+
+priv fn s3_ugt(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, S3_OP_U_GT, [t.bool_ty, id, a, c])
+    id
+}
+
+priv fn s3_cf(mut b: SpirvBuilder, t: S3Types, v: f32) -> u32 {
+    b.const_f32(t.f32_ty, v)
+}
+
+priv fn s3_cu(mut b: SpirvBuilder, t: S3Types, v: u32) -> u32 {
+    b.const_u32(t.u32_ty, v)
+}
+
+priv fn s3_v3(mut b: SpirvBuilder, t: S3Types, x: u32, y: u32, z: u32) -> u32 {
+    b.op_composite_construct(t.vec3_ty, [x, y, z])
+}
+
+priv fn s3_v3s(mut b: SpirvBuilder, t: S3Types, s: u32) -> u32 {
+    b.op_composite_construct(t.vec3_ty, [s, s, s])
+}
+
+priv fn s3_v3c(mut b: SpirvBuilder, t: S3Types, x: f32, y: f32, z: f32) -> u32 {
+    let cx = s3_cf(mut b, t, x)
+    let cy = s3_cf(mut b, t, y)
+    let cz = s3_cf(mut b, t, z)
+    b.const_composite(t.vec3_ty, [cx, cy, cz])
+}
+
+priv fn s3_v4(mut b: SpirvBuilder, t: S3Types, x: u32, y: u32, z: u32, w: u32) -> u32 {
+    b.op_composite_construct(t.vec4_ty, [x, y, z, w])
+}
+
+priv fn s3_x(mut b: SpirvBuilder, t: S3Types, v: u32) -> u32 { b.op_extract(t.f32_ty, v, 0) }
+priv fn s3_y(mut b: SpirvBuilder, t: S3Types, v: u32) -> u32 { b.op_extract(t.f32_ty, v, 1) }
+priv fn s3_z(mut b: SpirvBuilder, t: S3Types, v: u32) -> u32 { b.op_extract(t.f32_ty, v, 2) }
+
+priv fn s3_fa(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32) -> u32 { b.op_fadd(t.f32_ty, a, c) }
+priv fn s3_fs(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32) -> u32 { b.op_fsub(t.f32_ty, a, c) }
+priv fn s3_fm(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32) -> u32 { b.op_fmul(t.f32_ty, a, c) }
+priv fn s3_fd(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32) -> u32 { b.op_fdiv(t.f32_ty, a, c) }
+priv fn s3_fn(mut b: SpirvBuilder, t: S3Types, a: u32) -> u32 { b.op_fneg(t.f32_ty, a) }
+
+priv fn s3_va(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32) -> u32 { b.op_fadd(t.vec3_ty, a, c) }
+priv fn s3_vs(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32) -> u32 { b.op_fsub(t.vec3_ty, a, c) }
+priv fn s3_vm(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32) -> u32 { b.op_fmul(t.vec3_ty, a, c) }
+priv fn s3_vd(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32) -> u32 { b.op_fdiv(t.vec3_ty, a, c) }
+priv fn s3_vsc(mut b: SpirvBuilder, t: S3Types, v: u32, s: u32) -> u32 { b.op_vec_scale(t.vec3_ty, v, s) }
+priv fn s3_dot(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32) -> u32 { b.op_dot(t.f32_ty, a, c) }
+priv fn s3_reflect(mut b: SpirvBuilder, t: S3Types, i_v: u32, n_v: u32) -> u32 {
+    b.op_ext2(t.vec3_ty, t.ext, S3_GLSL_REFLECT, i_v, n_v)
+}
+priv fn s3_norm(mut b: SpirvBuilder, t: S3Types, v: u32) -> u32 {
+    let l2 = s3_dot(mut b, t, v, v)
+    let safe = s3_fmax(mut b, t, l2, s3_cf(mut b, t, 1.0e-10))
+    let inv = b.op_ext1(t.f32_ty, t.ext, S3_GLSL_INV_SQRT, safe)
+    s3_vsc(mut b, t, v, inv)
+}
+
+priv fn s3_abs(mut b: SpirvBuilder, t: S3Types, a: u32) -> u32 { b.op_ext1(t.f32_ty, t.ext, GLSL_F_ABS, a) }
+priv fn s3_sin(mut b: SpirvBuilder, t: S3Types, a: u32) -> u32 { b.op_ext1(t.f32_ty, t.ext, GLSL_SIN, a) }
+priv fn s3_cos(mut b: SpirvBuilder, t: S3Types, a: u32) -> u32 { b.op_ext1(t.f32_ty, t.ext, GLSL_COS, a) }
+priv fn s3_exp(mut b: SpirvBuilder, t: S3Types, a: u32) -> u32 { b.op_ext1(t.f32_ty, t.ext, GLSL_EXP, a) }
+priv fn s3_log2(mut b: SpirvBuilder, t: S3Types, a: u32) -> u32 { b.op_ext1(t.f32_ty, t.ext, S3_GLSL_LOG2, a) }
+priv fn s3_sqrt(mut b: SpirvBuilder, t: S3Types, a: u32) -> u32 { b.op_ext1(t.f32_ty, t.ext, GLSL_SQRT, s3_fmax(mut b, t, a, t.f0)) }
+priv fn s3_pow(mut b: SpirvBuilder, t: S3Types, a: u32, p: u32) -> u32 { b.op_ext2(t.f32_ty, t.ext, GLSL_POW, s3_fmax(mut b, t, a, s3_cf(mut b, t, 1.0e-5)), p) }
+priv fn s3_fmin(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32) -> u32 { b.op_ext2(t.f32_ty, t.ext, GLSL_F_MIN, a, c) }
+priv fn s3_fmax(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32) -> u32 { b.op_ext2(t.f32_ty, t.ext, GLSL_F_MAX, a, c) }
+priv fn s3_clamp(mut b: SpirvBuilder, t: S3Types, x: u32, lo: u32, hi: u32) -> u32 { b.op_ext3(t.f32_ty, t.ext, GLSL_F_CLAMP, x, lo, hi) }
+priv fn s3_sat(mut b: SpirvBuilder, t: S3Types, x: u32) -> u32 { s3_clamp(mut b, t, x, t.f0, t.f1) }
+priv fn s3_mix(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32, k: u32) -> u32 { b.op_ext3(t.f32_ty, t.ext, GLSL_F_MIX, a, c, k) }
+priv fn s3_smooth(mut b: SpirvBuilder, t: S3Types, e0: u32, e1: u32, x: u32) -> u32 { b.op_ext3(t.f32_ty, t.ext, GLSL_SMOOTHSTEP, e0, e1, x) }
+priv fn s3_atan2(mut b: SpirvBuilder, t: S3Types, y: u32, x: u32) -> u32 { b.op_ext2(t.f32_ty, t.ext, S3_GLSL_ATAN2, y, x) }
+
+priv fn s3_vfloor(mut b: SpirvBuilder, t: S3Types, v: u32) -> u32 { b.op_ext1(t.vec3_ty, t.ext, GLSL_FLOOR, v) }
+priv fn s3_vmin(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32) -> u32 { b.op_ext2(t.vec3_ty, t.ext, GLSL_F_MIN, a, c) }
+priv fn s3_vmax(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32) -> u32 { b.op_ext2(t.vec3_ty, t.ext, GLSL_F_MAX, a, c) }
+priv fn s3_vclamp(mut b: SpirvBuilder, t: S3Types, x: u32, lo: u32, hi: u32) -> u32 { b.op_ext3(t.vec3_ty, t.ext, GLSL_F_CLAMP, x, lo, hi) }
+priv fn s3_vmix(mut b: SpirvBuilder, t: S3Types, a: u32, c: u32, k: u32) -> u32 {
+    b.op_ext3(t.vec3_ty, t.ext, GLSL_F_MIX, a, c, s3_v3s(mut b, t, k))
+}
+priv fn s3_vpow(mut b: SpirvBuilder, t: S3Types, v: u32, p: u32) -> u32 {
+    let fl = s3_vmax(mut b, t, v, s3_v3c(mut b, t, 1.0e-5, 1.0e-5, 1.0e-5))
+    b.op_ext2(t.vec3_ty, t.ext, GLSL_POW, fl, s3_v3s(mut b, t, p))
+}
+priv fn s3_select_v3(mut b: SpirvBuilder, t: S3Types, cond: u32, a: u32, c: u32) -> u32 {
+    let x = b.op_select(t.f32_ty, cond, s3_x(mut b, t, a), s3_x(mut b, t, c))
+    let y = b.op_select(t.f32_ty, cond, s3_y(mut b, t, a), s3_y(mut b, t, c))
+    let z = b.op_select(t.f32_ty, cond, s3_z(mut b, t, a), s3_z(mut b, t, c))
+    s3_v3(mut b, t, x, y, z)
+}
+
+priv fn s3_ubo_u32(mut b: SpirvBuilder, t: S3Types, vec_idx: u32, lane: u32) -> u32 {
+    let vi = b.const_i32(t.i32_ty, vec_idx.to_i32())
+    let li = b.const_i32(t.i32_ty, lane.to_i32())
+    let ptr = b.op_access_chain(t.ptr_ubo_u32, t.ubo_var, [vi, li])
+    b.op_load(t.u32_ty, ptr)
+}
+
+priv fn s3_ubo_f32(mut b: SpirvBuilder, t: S3Types, vec_idx: u32, lane: u32) -> u32 {
+    let u = s3_ubo_u32(mut b, t, vec_idx, lane)
+    s3_bitcast(mut b, t.f32_ty, u)
+}
+
+priv fn s3_ubo_v3(mut b: SpirvBuilder, t: S3Types, vec_idx: u32) -> u32 {
+    let x = s3_ubo_f32(mut b, t, vec_idx, 0)
+    let y = s3_ubo_f32(mut b, t, vec_idx, 1)
+    let z = s3_ubo_f32(mut b, t, vec_idx, 2)
+    s3_v3(mut b, t, x, y, z)
+}
+
+priv fn s3_sample_3d(mut b: SpirvBuilder, t: S3Types, tex3d: u32, uvw: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, S3_OP_IMAGE_SAMPLE_EXPLICIT_LOD, [t.vec4_ty, id, tex3d, uvw, S3_IMAGE_OPERAND_LOD, t.f0])
+    b.op_extract(t.f32_ty, id, 0)
+}
+
+priv fn s3_image_write(mut b: SpirvBuilder, t: S3Types, img_val: u32, coord: u32, color: u32) {
+    push_instr(mut b.fn_words, S3_OP_IMAGE_WRITE, [img_val, coord, color])
+}
+
+// Emits OpFunction float s3d_eval_bspline(vec3 p_world)
+// Exact Sigg & Hadwiger 8-tap fast hardware-trilinear C² Tricubic B-Spline!
+priv fn s3_emit_bspline_fn(mut b: SpirvBuilder, t: S3Types, fn_eval_ty: u32) {
+    b.begin_fn(t.f32_ty, fn_eval_ty, t.fn_bspline)
+    let p_param = b.alloc_id()
+    push_instr(mut b.fn_words, S3_OP_FN_PARAM, [t.vec3_ty, p_param])
+    let lbl = b.alloc_id()
+    b.label(lbl)
+
+    let bmin = s3_ubo_v3(mut b, t, 6)
+    let bmax = s3_ubo_v3(mut b, t, 7)
+    let res = s3_ubo_v3(mut b, t, 8)
+    let size = s3_vmax(mut b, t, s3_vs(mut b, t, bmax, bmin), s3_v3c(mut b, t, 1.0e-5, 1.0e-5, 1.0e-5))
+    let uvw = s3_vd(mut b, t, s3_vs(mut b, t, p_param, bmin), size)
+
+    // coord = uvw * res - 0.5
+    let coord = s3_vs(mut b, t, s3_vm(mut b, t, uvw, res), s3_v3s(mut b, t, t.f05))
+    let idx = s3_vfloor(mut b, t, coord)
+    let f = s3_vs(mut b, t, coord, idx)
+    let f2 = s3_vm(mut b, t, f, f)
+    let f3 = s3_vm(mut b, t, f2, f)
+
+    let v3_1 = t.v3_one
+    let v3_3 = s3_v3s(mut b, t, t.f3)
+    let v3_4 = s3_v3s(mut b, t, s3_cf(mut b, t, 4.0))
+    let v3_6 = s3_v3s(mut b, t, s3_cf(mut b, t, 6.0))
+    let v3_sixth = s3_v3s(mut b, t, t.f_sixth)
+
+    // w0 = (1/6) * (-f3 + 3*f2 - 3*f + 1)
+    let nf3 = s3_vsc(mut b, t, f3, t.fm1)
+    let w0 = s3_vm(mut b, t, v3_sixth, s3_va(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, nf3, s3_vm(mut b, t, v3_3, f2)), s3_vm(mut b, t, v3_3, f)), v3_1))
+    // w1 = (1/6) * (3*f3 - 6*f2 + 4)
+    let w1 = s3_vm(mut b, t, v3_sixth, s3_va(mut b, t, s3_vs(mut b, t, s3_vm(mut b, t, v3_3, f3), s3_vm(mut b, t, v3_6, f2)), v3_4))
+    // w2 = (1/6) * (-3*f3 + 3*f2 + 3*f + 1)
+    let w2 = s3_vm(mut b, t, v3_sixth, s3_va(mut b, t, s3_va(mut b, t, s3_va(mut b, t, s3_vm(mut b, t, s3_v3s(mut b, t, s3_cf(mut b, t, -3.0)), f3), s3_vm(mut b, t, v3_3, f2)), s3_vm(mut b, t, v3_3, f)), v3_1))
+    // w3 = (1/6) * f3
+    let w3 = s3_vm(mut b, t, v3_sixth, f3)
+
+    let g0 = s3_va(mut b, t, w0, w1)
+    let g1 = s3_va(mut b, t, w2, w3)
+    let eps_v = s3_v3c(mut b, t, 1.0e-6, 1.0e-6, 1.0e-6)
+    let h0 = s3_vd(mut b, t, s3_va(mut b, t, s3_vs(mut b, t, s3_vd(mut b, t, w1, s3_vmax(mut b, t, g0, eps_v)), s3_v3s(mut b, t, t.f05)), idx), res)
+    let h1 = s3_vd(mut b, t, s3_va(mut b, t, s3_va(mut b, t, s3_vd(mut b, t, w3, s3_vmax(mut b, t, g1, eps_v)), s3_v3s(mut b, t, s3_cf(mut b, t, 1.5))), idx), res)
+
+    let h0x = s3_x(mut b, t, h0)
+    let h0y = s3_y(mut b, t, h0)
+    let h0z = s3_z(mut b, t, h0)
+    let h1x = s3_x(mut b, t, h1)
+    let h1y = s3_y(mut b, t, h1)
+    let h1z = s3_z(mut b, t, h1)
+    let g0x = s3_x(mut b, t, g0)
+    let g0y = s3_y(mut b, t, g0)
+    let g0z = s3_z(mut b, t, g0)
+
+    let tex3d = b.op_load(t.sampled_3d_ty, t.vol_var)
+    let t000 = s3_sample_3d(mut b, t, tex3d, s3_v3(mut b, t, h0x, h0y, h0z))
+    let t100 = s3_sample_3d(mut b, t, tex3d, s3_v3(mut b, t, h1x, h0y, h0z))
+    let t010 = s3_sample_3d(mut b, t, tex3d, s3_v3(mut b, t, h0x, h1y, h0z))
+    let t110 = s3_sample_3d(mut b, t, tex3d, s3_v3(mut b, t, h1x, h1y, h0z))
+    let t001 = s3_sample_3d(mut b, t, tex3d, s3_v3(mut b, t, h0x, h0y, h1z))
+    let t101 = s3_sample_3d(mut b, t, tex3d, s3_v3(mut b, t, h1x, h0y, h1z))
+    let t011 = s3_sample_3d(mut b, t, tex3d, s3_v3(mut b, t, h0x, h1y, h1z))
+    let t111 = s3_sample_3d(mut b, t, tex3d, s3_v3(mut b, t, h1x, h1y, h1z))
+
+    let sx00 = s3_mix(mut b, t, t100, t000, g0x)
+    let sx10 = s3_mix(mut b, t, t110, t010, g0x)
+    let sx01 = s3_mix(mut b, t, t101, t001, g0x)
+    let sx11 = s3_mix(mut b, t, t111, t011, g0x)
+    let sy0 = s3_mix(mut b, t, sx10, sx00, g0y)
+    let sy1 = s3_mix(mut b, t, sx11, sx01, g0y)
+    let res_d = s3_mix(mut b, t, sy1, sy0, g0z)
+
+    push_instr(mut b.fn_words, S3_OP_RETURN_VAL, [res_d])
+    b.end_fn()
+}
+
+// Emits OpFunction float s3d_eval_trilinear(vec3 p_world)
+// 1-tap hardware VK_FILTER_LINEAR (C⁰ comparison mode)
+priv fn s3_emit_trilinear_fn(mut b: SpirvBuilder, t: S3Types, fn_eval_ty: u32) {
+    b.begin_fn(t.f32_ty, fn_eval_ty, t.fn_trilinear)
+    let p_param = b.alloc_id()
+    push_instr(mut b.fn_words, S3_OP_FN_PARAM, [t.vec3_ty, p_param])
+    let lbl = b.alloc_id()
+    b.label(lbl)
+
+    let bmin = s3_ubo_v3(mut b, t, 6)
+    let bmax = s3_ubo_v3(mut b, t, 7)
+    let size = s3_vmax(mut b, t, s3_vs(mut b, t, bmax, bmin), s3_v3c(mut b, t, 1.0e-5, 1.0e-5, 1.0e-5))
+    let uvw = s3_vd(mut b, t, s3_vs(mut b, t, p_param, bmin), size)
+    let tex3d = b.op_load(t.sampled_3d_ty, t.vol_var)
+    let d = s3_sample_3d(mut b, t, tex3d, uvw)
+
+    push_instr(mut b.fn_words, S3_OP_RETURN_VAL, [d])
+    b.end_fn()
+}
+
+// Call either s3d_eval_bspline or s3d_eval_trilinear cleanly with OpSelectionMerge
+priv fn s3_eval_vol(mut b: SpirvBuilder, t: S3Types, p: u32, use_tri_bool: u32, tmp_f: u32) -> u32 {
+    let l_tri = b.alloc_id()
+    let l_bsp = b.alloc_id()
+    let l_end = b.alloc_id()
+    b.op_selection_merge(l_end)
+    b.op_branch_cond(use_tri_bool, l_tri, l_bsp)
+
+    b.label(l_tri)
+    let d_tri = b.alloc_id()
+    push_instr(mut b.fn_words, S3_OP_FN_CALL, [t.f32_ty, d_tri, t.fn_trilinear, p])
+    b.op_store(tmp_f, d_tri)
+    b.op_branch(l_end)
+
+    b.label(l_bsp)
+    let d_bsp = b.alloc_id()
+    push_instr(mut b.fn_words, S3_OP_FN_CALL, [t.f32_ty, d_bsp, t.fn_bspline, p])
+    b.op_store(tmp_f, d_bsp)
+    b.op_branch(l_end)
+
+    b.label(l_end)
+    b.op_load(t.f32_ty, tmp_f)
+}
+
+// Call volume SDF with optional cross-section slicer plane (p.x - slice_x)
+priv fn s3_eval_sdf(
+    mut b: SpirvBuilder,
+    t: S3Types,
+    p: u32,
+    use_tri_bool: u32,
+    slice_on: u32,
+    slice_x: u32,
+    tmp_f: u32,
+) -> u32 {
+    let d_vol = s3_eval_vol(mut b, t, p, use_tri_bool, tmp_f)
+    let d_cut = s3_fmax(mut b, t, d_vol, s3_fs(mut b, t, s3_x(mut b, t, p), slice_x))
+    b.op_select(t.f32_ty, slice_on, d_cut, d_vol)
+}
+
+// 4-tap tetrahedral B-Spline surface normal (super fast & razor sharp!)
+priv fn s3_calc_normal(
+    mut b: SpirvBuilder,
+    t: S3Types,
+    p: u32,
+    e: u32,
+    use_tri_bool: u32,
+    slice_on: u32,
+    slice_x: u32,
+    tmp_f: u32,
+) -> u32 {
+    let ne = s3_fn(mut b, t, e)
+    let k0 = s3_v3(mut b, t, e, ne, ne)
+    let k1 = s3_v3(mut b, t, ne, ne, e)
+    let k2 = s3_v3(mut b, t, ne, e, ne)
+    let k3 = s3_v3(mut b, t, e, e, e)
+
+    let d0 = s3_eval_sdf(mut b, t, s3_va(mut b, t, p, k0), use_tri_bool, slice_on, slice_x, tmp_f)
+    let d1 = s3_eval_sdf(mut b, t, s3_va(mut b, t, p, k1), use_tri_bool, slice_on, slice_x, tmp_f)
+    let d2 = s3_eval_sdf(mut b, t, s3_va(mut b, t, p, k2), use_tri_bool, slice_on, slice_x, tmp_f)
+    let d3 = s3_eval_sdf(mut b, t, s3_va(mut b, t, p, k3), use_tri_bool, slice_on, slice_x, tmp_f)
+
+    let g = s3_va(
+        mut b, t,
+        s3_va(mut b, t, s3_vsc(mut b, t, k0, d0), s3_vsc(mut b, t, k1, d1)),
+        s3_va(mut b, t, s3_vsc(mut b, t, k2, d2), s3_vsc(mut b, t, k3, d3)),
+    )
+    s3_norm(mut b, t, g)
+}
+
+// Smooth studio HDRI environment map (dual softboxes + warm/cool bounce + subtle dome)
+priv fn s3_studio_env(mut b: SpirvBuilder, t: S3Types, r: u32) -> u32 {
+    let ry = s3_y(mut b, t, r)
+    let base_lo = s3_v3c(mut b, t, 0.014, 0.016, 0.024)
+    let base_hi = s3_v3c(mut b, t, 0.085, 0.105, 0.145)
+    let col = s3_vmix(mut b, t, base_lo, base_hi, s3_smooth(mut b, t, s3_cf(mut b, t, -0.35), s3_cf(mut b, t, 0.80), ry))
+
+    // Overhead warm studio softbox
+    let top_d = s3_norm(mut b, t, s3_v3c(mut b, t, 0.25, 0.92, 0.28))
+    let top_s = s3_pow(mut b, t, s3_fmax(mut b, t, s3_dot(mut b, t, r, top_d), t.f0), s3_cf(mut b, t, 18.0))
+    let col1 = s3_va(mut b, t, col, s3_vsc(mut b, t, s3_v3c(mut b, t, 1.95, 1.78, 1.48), top_s))
+
+    // Crisp side warm key strip light (razor-sharp specular ribbons on curved C² bevels!)
+    let key_d = s3_norm(mut b, t, s3_v3c(mut b, t, 0.76, 0.42, 0.49))
+    let key_s = s3_pow(mut b, t, s3_fmax(mut b, t, s3_dot(mut b, t, r, key_d), t.f0), s3_cf(mut b, t, 42.0))
+    let col2 = s3_va(mut b, t, col1, s3_vsc(mut b, t, s3_v3c(mut b, t, 3.40, 2.72, 1.85), key_s))
+
+    // Cool cobalt rim softbox on opposite side for dramatic warm-vs-cool contrast
+    let rim_d = s3_norm(mut b, t, s3_v3c(mut b, t, -0.78, 0.36, -0.51))
+    let rim_s = s3_pow(mut b, t, s3_fmax(mut b, t, s3_dot(mut b, t, r, rim_d), t.f0), s3_cf(mut b, t, 22.0))
+    let col3 = s3_va(mut b, t, col2, s3_vsc(mut b, t, s3_v3c(mut b, t, 0.55, 0.95, 1.85), rim_s))
+
+    // Horizon specular ribbon for dramatic metallic chrome/gold curves
+    let band = s3_exp(mut b, t, s3_fm(mut b, t, s3_abs(mut b, t, s3_fs(mut b, t, ry, s3_cf(mut b, t, 0.14))), s3_cf(mut b, t, -22.0)))
+    let warm_side = s3_smooth(mut b, t, s3_cf(mut b, t, -0.5), s3_cf(mut b, t, 0.7), s3_x(mut b, t, r))
+    let band_col = s3_vmix(mut b, t, s3_v3c(mut b, t, 0.14, 0.24, 0.42), s3_v3c(mut b, t, 0.68, 0.48, 0.28), warm_side)
+    s3_va(mut b, t, col3, s3_vsc(mut b, t, band_col, band))
+}
+
+// Studio radial cyclorama backdrop (deep luxury obsidian-charcoal, zero mauve wash!)
+priv fn s3_backdrop(mut b: SpirvBuilder, t: S3Types, rd: u32, px_n_x: u32, px_n_y: u32) -> u32 {
+    let r2 = s3_fa(mut b, t, s3_fm(mut b, t, px_n_x, px_n_x), s3_fm(mut b, t, px_n_y, px_n_y))
+    let glow = s3_exp(mut b, t, s3_fm(mut b, t, r2, s3_cf(mut b, t, -2.1)))
+    let vert = s3_sat(mut b, t, s3_fa(mut b, t, s3_fm(mut b, t, s3_y(mut b, t, rd), s3_cf(mut b, t, 1.2)), s3_cf(mut b, t, 0.30)))
+    let dark = s3_v3c(mut b, t, 0.0025, 0.003, 0.005)
+    let mid = s3_v3c(mut b, t, 0.014, 0.015, 0.021)
+    let warm_halo = s3_v3c(mut b, t, 0.036, 0.022, 0.012)
+    let bg = s3_vmix(mut b, t, mid, dark, vert)
+    s3_va(mut b, t, bg, s3_vsc(mut b, t, warm_halo, glow))
+}
+
+// AgX filmic tonemapping -> sRGB [0, 1] (proven Blender AgX matrix & curve)
+priv fn s3_agx_tonemap(mut b: SpirvBuilder, t: S3Types, lin_rgb: u32, exposure: u32) -> u32 {
+    let x = s3_vmax(mut b, t, s3_vsc(mut b, t, lin_rgb, exposure), t.v3_zero)
+    let r = s3_x(mut b, t, x)
+    let g = s3_y(mut b, t, x)
+    let bl = s3_z(mut b, t, x)
+
+    // AgX inset matrix
+    let ir = s3_fa(mut b, t, s3_fa(mut b, t, s3_fm(mut b, t, r, s3_cf(mut b, t, 0.84247906)), s3_fm(mut b, t, g, s3_cf(mut b, t, 0.07843360))), s3_fm(mut b, t, bl, s3_cf(mut b, t, 0.07922375)))
+    let ig = s3_fa(mut b, t, s3_fa(mut b, t, s3_fm(mut b, t, r, s3_cf(mut b, t, 0.04232824)), s3_fm(mut b, t, g, s3_cf(mut b, t, 0.87846864))), s3_fm(mut b, t, bl, s3_cf(mut b, t, 0.07916613)))
+    let ib = s3_fa(mut b, t, s3_fa(mut b, t, s3_fm(mut b, t, r, s3_cf(mut b, t, 0.04237565)), s3_fm(mut b, t, g, s3_cf(mut b, t, 0.07843360))), s3_fm(mut b, t, bl, s3_cf(mut b, t, 0.87914297)))
+
+    // Log2 encoding [-12.47393, 4.026069]
+    let min_ev = s3_cf(mut b, t, -12.47393)
+    let inv_span = s3_cf(mut b, t, 0.06060606)
+    let floor_v = s3_cf(mut b, t, 1.0e-5)
+    let lr = s3_sat(mut b, t, s3_fm(mut b, t, s3_fs(mut b, t, s3_log2(mut b, t, s3_fmax(mut b, t, ir, floor_v)), min_ev), inv_span))
+    let lg = s3_sat(mut b, t, s3_fm(mut b, t, s3_fs(mut b, t, s3_log2(mut b, t, s3_fmax(mut b, t, ig, floor_v)), min_ev), inv_span))
+    let lb = s3_sat(mut b, t, s3_fm(mut b, t, s3_fs(mut b, t, s3_log2(mut b, t, s3_fmax(mut b, t, ib, floor_v)), min_ev), inv_span))
+
+    // AgX default contrast approximation sigmoid
+    let v = s3_v3(mut b, t, lr, lg, lb)
+    let v2 = s3_vm(mut b, t, v, v)
+    let v4 = s3_vm(mut b, t, v2, v2)
+    let p0 = s3_vsc(mut b, t, s3_vm(mut b, t, v4, v2), s3_cf(mut b, t, 15.5))
+    let p1 = s3_vsc(mut b, t, s3_vm(mut b, t, v4, v), s3_cf(mut b, t, -40.14))
+    let p2 = s3_vsc(mut b, t, v4, s3_cf(mut b, t, 31.96))
+    let p3 = s3_vsc(mut b, t, s3_vm(mut b, t, v2, v), s3_cf(mut b, t, -6.868))
+    let p4 = s3_vsc(mut b, t, v2, s3_cf(mut b, t, 0.4298))
+    let p5 = s3_vsc(mut b, t, v, s3_cf(mut b, t, 0.1191))
+    let p6 = s3_v3s(mut b, t, s3_cf(mut b, t, -0.00232))
+    let c = s3_va(mut b, t, s3_va(mut b, t, s3_va(mut b, t, p0, p1), s3_va(mut b, t, p2, p3)), s3_va(mut b, t, s3_va(mut b, t, p4, p5), p6))
+
+    // AgX outset matrix
+    let cr = s3_x(mut b, t, c)
+    let cg = s3_y(mut b, t, c)
+    let cb = s3_z(mut b, t, c)
+    let out_r = s3_fa(mut b, t, s3_fa(mut b, t, s3_fm(mut b, t, cr, s3_cf(mut b, t, 1.1968790)), s3_fm(mut b, t, cg, s3_cf(mut b, t, -0.05289685))), s3_fm(mut b, t, cb, s3_cf(mut b, t, -0.05297164)))
+    let out_g = s3_fa(mut b, t, s3_fa(mut b, t, s3_fm(mut b, t, cr, s3_cf(mut b, t, -0.09802088)), s3_fm(mut b, t, cg, s3_cf(mut b, t, 1.15190313))), s3_fm(mut b, t, cb, s3_cf(mut b, t, -0.09804345)))
+    let out_b = s3_fa(mut b, t, s3_fa(mut b, t, s3_fm(mut b, t, cr, s3_cf(mut b, t, -0.09902974)), s3_fm(mut b, t, cg, s3_cf(mut b, t, -0.09896118))), s3_fm(mut b, t, cb, s3_cf(mut b, t, 1.15107367)))
+    // AgX outset matrix + crisp display curve (deep obsidian shadows, luminous 24k gold!)
+    let disp = s3_vclamp(mut b, t, s3_v3(mut b, t, out_r, out_g, out_b), t.v3_zero, t.v3_one)
+    s3_vclamp(mut b, t, s3_vpow(mut b, t, disp, s3_cf(mut b, t, 1.55)), t.v3_zero, t.v3_one)
+}
+
+// Fast ray-AABB slab intersection returning (t_enter, t_exit)
+priv fn s3_ray_aabb(mut b: SpirvBuilder, t: S3Types, ro: u32, rd: u32, bmin: u32, bmax: u32) -> (u32, u32) {
+    let rd_x = s3_x(mut b, t, rd)
+    let rd_y = s3_y(mut b, t, rd)
+    let rd_z = s3_z(mut b, t, rd)
+    let tiny = s3_cf(mut b, t, 1.0e-7)
+    let sx = b.op_select(t.f32_ty, b.op_ford_lt(t.bool_ty, s3_abs(mut b, t, rd_x), tiny), b.op_select(t.f32_ty, b.op_ford_lt(t.bool_ty, rd_x, t.f0), s3_fn(mut b, t, tiny), tiny), rd_x)
+    let sy = b.op_select(t.f32_ty, b.op_ford_lt(t.bool_ty, s3_abs(mut b, t, rd_y), tiny), b.op_select(t.f32_ty, b.op_ford_lt(t.bool_ty, rd_y, t.f0), s3_fn(mut b, t, tiny), tiny), rd_y)
+    let sz = b.op_select(t.f32_ty, b.op_ford_lt(t.bool_ty, s3_abs(mut b, t, rd_z), tiny), b.op_select(t.f32_ty, b.op_ford_lt(t.bool_ty, rd_z, t.f0), s3_fn(mut b, t, tiny), tiny), rd_z)
+    let inv_rd = s3_vd(mut b, t, t.v3_one, s3_v3(mut b, t, sx, sy, sz))
+    let t0 = s3_vm(mut b, t, s3_vs(mut b, t, bmin, ro), inv_rd)
+    let t1 = s3_vm(mut b, t, s3_vs(mut b, t, bmax, ro), inv_rd)
+    let tmn = s3_vmin(mut b, t, t0, t1)
+    let tmx = s3_vmax(mut b, t, t0, t1)
+    let t_enter = s3_fmax(mut b, t, s3_fmax(mut b, t, s3_x(mut b, t, tmn), s3_y(mut b, t, tmn)), s3_z(mut b, t, tmn))
+    let t_exit = s3_fmin(mut b, t, s3_fmin(mut b, t, s3_x(mut b, t, tmx), s3_y(mut b, t, tmx)), s3_z(mut b, t, tmx))
+    (t_enter, t_exit)
+}
+
+// Compute GGX microfacet specular term (Cook-Torrance)
+priv fn s3_ggx(mut b: SpirvBuilder, t: S3Types, ndh: u32, ndv: u32, ndl: u32, rough: u32) -> u32 {
+    let a = s3_fm(mut b, t, rough, rough)
+    let a2 = s3_fmax(mut b, t, s3_fm(mut b, t, a, a), s3_cf(mut b, t, 0.0008))
+    let denom_d = s3_fa(mut b, t, s3_fm(mut b, t, s3_fm(mut b, t, ndh, ndh), s3_fs(mut b, t, a2, t.f1)), t.f1)
+    let d_term = s3_fd(mut b, t, a2, s3_fmax(mut b, t, s3_fm(mut b, t, s3_cf(mut b, t, 3.14159265), s3_fm(mut b, t, denom_d, denom_d)), s3_cf(mut b, t, 1.0e-5)))
+    let k = s3_fm(mut b, t, s3_fa(mut b, t, rough, t.f1), s3_fa(mut b, t, rough, t.f1))
+    let k8 = s3_fm(mut b, t, k, s3_cf(mut b, t, 0.125))
+    let gv = s3_fd(mut b, t, ndv, s3_fa(mut b, t, s3_fm(mut b, t, ndv, s3_fs(mut b, t, t.f1, k8)), k8))
+    let gl = s3_fd(mut b, t, ndl, s3_fa(mut b, t, s3_fm(mut b, t, ndl, s3_fs(mut b, t, t.f1, k8)), k8))
+    let spec = s3_fd(mut b, t, s3_fm(mut b, t, d_term, s3_fm(mut b, t, gv, gl)), s3_fmax(mut b, t, s3_fm(mut b, t, s3_cf(mut b, t, 4.0), s3_fm(mut b, t, ndv, ndl)), s3_cf(mut b, t, 0.001)))
+    s3_fmin(mut b, t, spec, s3_cf(mut b, t, 28.0))
+}
+
+// Emits the SPIR-V 1.3 compute shader implementing Sigg & Hadwiger 8-tap C² Tricubic B-Spline
+// sphere tracing with AAA studio PBR, soft shadows, cavity AO, reflective obsidian floor, and AgX.
+pub fn svg3d_trace_comp_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    let ext = b.ext_inst_import("GLSL.std.450")
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let bool_ty = b.type_bool()
+    let fn_void_ty = b.type_fn_void(void_ty)
+    let u32_ty = b.type_int(32, 0)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+    let ivec2_ty = b.type_vec(i32_ty, 2)
+    let uvec3_ty = b.type_vec(u32_ty, 3)
+    let uvec4_ty = b.type_vec(u32_ty, 4)
+
+    // OpTypeImage for sampler3D (Dim=3D(2), Depth=0, Arrayed=0, MS=0, Sampled=1, Format=Unknown(0))
+    let img_3d_ty = b.alloc_id()
+    push_instr(mut b.type_words, OP_TYPE_IMAGE, [img_3d_ty, f32_ty, 2, 0, 0, 0, 1, 0])
+    let sampled_3d_ty = b.type_sampled_image(img_3d_ty)
+    let ptr_sampled_3d = b.type_ptr(SC_UNIFORM_CONSTANT, sampled_3d_ty)
+
+    // OpTypeImage for write-only storage image2D rgba8 (Dim=2D(1), Sampled=2, Format=Rgba8(4))
+    let img_2d_rw_ty = b.alloc_id()
+    push_instr(mut b.type_words, OP_TYPE_IMAGE, [img_2d_rw_ty, f32_ty, 1, 0, 0, 0, 2, S3_IMAGE_FORMAT_RGBA8])
+    let ptr_img_2d_rw = b.type_ptr(SC_UNIFORM_CONSTANT, img_2d_rw_ty)
+
+    // binding 0: Svg3dFrameUniform (256B = 16 x uvec4)
+    let ubo_members = [
+        uvec4_ty, uvec4_ty, uvec4_ty, uvec4_ty,
+        uvec4_ty, uvec4_ty, uvec4_ty, uvec4_ty,
+        uvec4_ty, uvec4_ty, uvec4_ty, uvec4_ty,
+        uvec4_ty, uvec4_ty, uvec4_ty, uvec4_ty,
+    ]
+    let ubo_st = b.type_struct(ubo_members)
+    b.name(ubo_st, "Svg3dFrameUniform")
+    b.decorate(ubo_st, DECO_BLOCK)
+    for m in 0..16 {
+        b.member_decorate1(ubo_st, m.to_u32(), DECO_OFFSET, (m * 16).to_u32())
+    }
+    let ptr_ubo_st = b.type_ptr(SC_UNIFORM, ubo_st)
+    let ptr_ubo_u32 = b.type_ptr(SC_UNIFORM, u32_ty)
+    let ubo_var = b.global_var(ptr_ubo_st, SC_UNIFORM)
+    b.name(ubo_var, "u_svg3d")
+    b.decorate1(ubo_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(ubo_var, DECO_BINDING, 0)
+
+    // binding 1: sampler3D volume (R16_SFLOAT, VK_FILTER_LINEAR)
+    let vol_var = b.global_var(ptr_sampled_3d, SC_UNIFORM_CONSTANT)
+    b.name(vol_var, "u_bspline_vol")
+    b.decorate1(vol_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(vol_var, DECO_BINDING, 1)
+
+    // binding 2: write-only storage image2D (rgba8)
+    let out_img_var = b.global_var(ptr_img_2d_rw, SC_UNIFORM_CONSTANT)
+    b.name(out_img_var, "u_out_img")
+    b.decorate1(out_img_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(out_img_var, DECO_BINDING, 2)
+    b.decorate(out_img_var, S3_DECO_NON_READABLE)
+
+    let ptr_in_uvec3 = b.type_ptr(SC_INPUT, uvec3_ty)
+    let ptr_fn_u32 = b.type_ptr(SC_FUNCTION, u32_ty)
+    let ptr_fn_f32 = b.type_ptr(SC_FUNCTION, f32_ty)
+    let ptr_fn_vec3 = b.type_ptr(SC_FUNCTION, vec3_ty)
+
+    let fn_eval_ty = b.alloc_id()
+    push_instr(mut b.type_words, S3_OP_TYPE_FN, [fn_eval_ty, f32_ty, vec3_ty])
+
+    let gl_gid = b.global_var(ptr_in_uvec3, SC_INPUT)
+    b.decorate1(gl_gid, DECO_BUILT_IN, BUILTIN_GLOBAL_INVOCATION_ID)
+
+    let c0 = b.const_u32(u32_ty, 0)
+    let c1 = b.const_u32(u32_ty, 1)
+    let c2 = b.const_u32(u32_ty, 2)
+    let c3 = b.const_u32(u32_ty, 3)
+    let c0i = b.const_i32(i32_ty, 0)
+    let c1i = b.const_i32(i32_ty, 1)
+    let f0 = b.const_f32(f32_ty, 0.0)
+    let f1 = b.const_f32(f32_ty, 1.0)
+    let f2 = b.const_f32(f32_ty, 2.0)
+    let f3 = b.const_f32(f32_ty, 3.0)
+    let f05 = b.const_f32(f32_ty, 0.5)
+    let fm1 = b.const_f32(f32_ty, -1.0)
+    let feps = b.const_f32(f32_ty, 1.0e-5)
+    let f_sixth = b.const_f32(f32_ty, 0.16666667)
+    let v3_zero = b.const_composite(vec3_ty, [f0, f0, f0])
+    let v3_one = b.const_composite(vec3_ty, [f1, f1, f1])
+    let v3_up = b.const_composite(vec3_ty, [f0, f1, f0])
+
+    let main_id = b.alloc_id()
+    let fn_bspline = b.alloc_id()
+    let fn_trilinear = b.alloc_id()
+    b.name(main_id, "main")
+    b.name(fn_bspline, "s3d_eval_bspline")
+    b.name(fn_trilinear, "s3d_eval_trilinear")
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [gl_gid])
+    b.exec_mode_local_size(main_id, SVG3D_LOCAL_SIZE_X, SVG3D_LOCAL_SIZE_Y, 1)
+
+    let t = S3Types {
+        ext
+        void_ty
+        bool_ty
+        fn_void_ty
+        u32_ty
+        i32_ty
+        f32_ty
+        vec2_ty
+        vec3_ty
+        vec4_ty
+        ivec2_ty
+        uvec3_ty
+        uvec4_ty
+        img_3d_ty
+        sampled_3d_ty
+        img_2d_rw_ty
+        ptr_ubo_u32
+        ptr_in_uvec3
+        ptr_fn_u32
+        ptr_fn_f32
+        ptr_fn_vec3
+        ubo_var
+        vol_var
+        out_img_var
+        gl_gid
+        c0
+        c1
+        c2
+        c3
+        c0i
+        c1i
+        f0
+        f1
+        f2
+        f3
+        f05
+        fm1
+        feps
+        f_sixth
+        v3_zero
+        v3_one
+        v3_up
+        fn_bspline
+        fn_trilinear
+    }
+
+    // Helper OpFunctions (emitted ONCE -> tiny module, fast GPU I-cache!)
+    s3_emit_bspline_fn(mut b, t, fn_eval_ty)
+    s3_emit_trilinear_fn(mut b, t, fn_eval_ty)
+
+    // Entry point: main()
+    b.begin_fn(t.void_ty, t.fn_void_ty, main_id)
+    let entry_lbl = b.alloc_id()
+    b.label(entry_lbl)
+
+    // Function-scope locals (MUST be in entry block!)
+    let tmp_f = s3_fn_var(mut b, t.ptr_fn_f32)
+    let v_t = s3_fn_var(mut b, t.ptr_fn_f32)
+    let v_t_prev = s3_fn_var(mut b, t.ptr_fn_f32)
+    let v_step = s3_fn_var(mut b, t.ptr_fn_u32)
+    let v_hit = s3_fn_var(mut b, t.ptr_fn_u32)
+    let v_lo = s3_fn_var(mut b, t.ptr_fn_f32)
+    let v_hi = s3_fn_var(mut b, t.ptr_fn_f32)
+    let v_bi = s3_fn_var(mut b, t.ptr_fn_u32)
+    let v_sh = s3_fn_var(mut b, t.ptr_fn_f32)
+    let v_sh_t = s3_fn_var(mut b, t.ptr_fn_f32)
+    let v_sh_i = s3_fn_var(mut b, t.ptr_fn_u32)
+    let v_ao = s3_fn_var(mut b, t.ptr_fn_f32)
+    let v_refl_hit = s3_fn_var(mut b, t.ptr_fn_u32)
+    let v_refl_t = s3_fn_var(mut b, t.ptr_fn_f32)
+    let v_refl_i = s3_fn_var(mut b, t.ptr_fn_u32)
+    let v_color = s3_fn_var(mut b, t.ptr_fn_vec3)
+
+    let gid = b.op_load(t.uvec3_ty, t.gl_gid)
+    let px = b.op_extract(t.u32_ty, gid, 0)
+    let py = b.op_extract(t.u32_ty, gid, 1)
+    let w = s3_ubo_u32(mut b, t, 0, 0)
+    let h = s3_ubo_u32(mut b, t, 0, 1)
+    let mat_id = s3_ubo_u32(mut b, t, 0, 2)
+    let mode = s3_ubo_u32(mut b, t, 0, 3)
+
+    let in_bounds = b.op_logical_and(
+        t.bool_ty,
+        b.op_ult(t.bool_ty, px, w),
+        b.op_ult(t.bool_ty, py, h),
+    )
+    let l_run = b.alloc_id()
+    let l_exit = b.alloc_id()
+    b.op_selection_merge(l_exit)
+    b.op_branch_cond(in_bounds, l_run, l_exit)
+
+    b.label(l_run)
+    let eye = s3_ubo_v3(mut b, t, 1)
+    let zoom = s3_fmax(mut b, t, s3_ubo_f32(mut b, t, 1, 3), s3_cf(mut b, t, 0.25))
+    let right = s3_ubo_v3(mut b, t, 2)
+    let fov_scale = s3_ubo_f32(mut b, t, 2, 3)
+    let up = s3_ubo_v3(mut b, t, 3)
+    let aspect = s3_ubo_f32(mut b, t, 3, 3)
+    let ahead = s3_ubo_v3(mut b, t, 4)
+    let exposure = s3_ubo_f32(mut b, t, 4, 3)
+    let sun_dir = s3_norm(mut b, t, s3_ubo_v3(mut b, t, 5))
+    let bmin = s3_ubo_v3(mut b, t, 6)
+    let floor_y = s3_ubo_f32(mut b, t, 6, 3)
+    let bmax = s3_ubo_v3(mut b, t, 7)
+    let slice_x = s3_ubo_f32(mut b, t, 7, 3)
+    let max_steps = s3_ubo_u32(mut b, t, 9, 0)
+    let shadow_steps = s3_ubo_u32(mut b, t, 9, 1)
+    let flags = s3_ubo_u32(mut b, t, 9, 2)
+    let ao_strength = s3_ubo_f32(mut b, t, 10, 0)
+    let step_scale = s3_clamp(mut b, t, s3_ubo_f32(mut b, t, 10, 1), s3_cf(mut b, t, 0.45), s3_cf(mut b, t, 0.98))
+    let ref_strength = s3_ubo_f32(mut b, t, 10, 2)
+    let eps_scale = s3_fmax(mut b, t, s3_ubo_f32(mut b, t, 10, 3), s3_cf(mut b, t, 0.5))
+    let split_pos = s3_ubo_f32(mut b, t, 11, 0)
+
+    let fx = b.op_convert_u_to_f(t.f32_ty, px)
+    let fy = b.op_convert_u_to_f(t.f32_ty, py)
+    let fw = s3_fmax(mut b, t, b.op_convert_u_to_f(t.f32_ty, w), t.f1)
+    let fh = s3_fmax(mut b, t, b.op_convert_u_to_f(t.f32_ty, h), t.f1)
+    let uv_x = s3_fd(mut b, t, s3_fa(mut b, t, fx, t.f05), fw)
+    let uv_y = s3_fd(mut b, t, s3_fa(mut b, t, fy, t.f05), fh)
+    let ndc_x = s3_fs(mut b, t, s3_fm(mut b, t, uv_x, t.f2), t.f1)
+    let ndc_y = s3_fs(mut b, t, t.f1, s3_fm(mut b, t, uv_y, t.f2))
+
+    // Comparison mode: 0 = SVG-3D (C²), 1 = Trilinear (C⁰), 2 = Split-Screen
+    let is_tri_mode = b.op_ieq(t.bool_ty, mode, s3_cu(mut b, t, SVG3D_MODE_TRILINEAR))
+    let is_split_mode = b.op_ieq(t.bool_ty, mode, s3_cu(mut b, t, SVG3D_MODE_SPLIT))
+    let on_right_half = b.op_ford_gt(t.bool_ty, uv_x, split_pos)
+    let use_tri_bool = b.op_logical_or(t.bool_ty, is_tri_mode, b.op_logical_and(t.bool_ty, is_split_mode, on_right_half))
+
+    let no_shadows = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, s3_cu(mut b, t, SVG3D_FLAG_NO_SHADOWS)), t.c0)
+    let no_floor_refl = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, s3_cu(mut b, t, SVG3D_FLAG_NO_FLOOR_REFL)), t.c0)
+    let slice_on = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, s3_cu(mut b, t, SVG3D_FLAG_SLICE)), t.c0)
+    let contours_on = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, s3_cu(mut b, t, SVG3D_FLAG_CONTOURS)), t.c0)
+
+    // Primary ray
+    let rx = s3_vsc(mut b, t, right, s3_fm(mut b, t, ndc_x, s3_fm(mut b, t, aspect, fov_scale)))
+    let ry = s3_vsc(mut b, t, up, s3_fm(mut b, t, ndc_y, fov_scale))
+    let rd = s3_norm(mut b, t, s3_va(mut b, t, ahead, s3_va(mut b, t, rx, ry)))
+
+    // Default backdrop color
+    let bg_col = s3_backdrop(mut b, t, rd, ndc_x, ndc_y)
+    b.op_store(v_color, bg_col)
+
+    // Analytic floor plane intersection (y = floor_y)
+    let rd_y = s3_y(mut b, t, rd)
+    let hit_floor_dir = b.op_ford_lt(t.bool_ty, rd_y, s3_cf(mut b, t, -1.0e-4))
+    let safe_rdy = b.op_select(t.f32_ty, hit_floor_dir, rd_y, s3_cf(mut b, t, -1.0))
+    let t_floor_raw = s3_fd(mut b, t, s3_fs(mut b, t, floor_y, s3_y(mut b, t, eye)), safe_rdy)
+    let has_floor = b.op_logical_and(
+        t.bool_ty,
+        hit_floor_dir,
+        b.op_logical_and(t.bool_ty, b.op_ford_gt(t.bool_ty, t_floor_raw, t.f0), b.op_ford_lt(t.bool_ty, t_floor_raw, s3_cf(mut b, t, 22.0))),
+    )
+    let t_floor_max = b.op_select(t.f32_ty, has_floor, t_floor_raw, s3_cf(mut b, t, 30.0))
+
+    // Slight inner inset of volume AABB avoids border texel clamp streak
+    let pad = s3_v3c(mut b, t, 0.015, 0.015, 0.015)
+    let box_min = s3_va(mut b, t, bmin, pad)
+    let box_max = s3_vs(mut b, t, bmax, pad)
+    let (t_enter_raw, t_exit_raw) = s3_ray_aabb(mut b, t, eye, rd, box_min, box_max)
+    let t_start = s3_fmax(mut b, t, t_enter_raw, s3_cf(mut b, t, 0.002))
+    let t_end = s3_fmin(mut b, t, t_exit_raw, t_floor_max)
+    let hits_box = b.op_ford_lt(t.bool_ty, t_start, t_end)
+
+    // Surface convergence epsilon (tighter on macro zoom!)
+    let surf_eps = s3_fd(mut b, t, s3_cf(mut b, t, 0.00055), s3_fmax(mut b, t, s3_sqrt(mut b, t, zoom), t.f1))
+
+    // Sphere-trace volume inside [t_start, t_end]
+    b.op_store(v_hit, t.c0)
+    b.op_store(v_t, t_start)
+    b.op_store(v_t_prev, t_start)
+    b.op_store(v_step, t.c0)
+
+    let l_march_check = b.alloc_id()
+    let l_march_e = b.alloc_id()
+    b.op_selection_merge(l_march_e)
+    b.op_branch_cond(hits_box, l_march_check, l_march_e)
+    b.label(l_march_check)
+    {
+        let l_mh = b.alloc_id()
+        let l_mb = b.alloc_id()
+        let l_mc = b.alloc_id()
+        let l_me = b.alloc_id()
+        b.op_branch(l_mh)
+        b.label(l_mh)
+        b.op_loop_merge(l_me, l_mc)
+        let l_mb_go = b.alloc_id()
+        b.op_branch(l_mb_go)
+        b.label(l_mb_go)
+        let cur_i = b.op_load(t.u32_ty, v_step)
+        let cur_t = b.op_load(t.f32_ty, v_t)
+        let cont = b.op_logical_and(
+            t.bool_ty,
+            b.op_ult(t.bool_ty, cur_i, max_steps),
+            b.op_ford_lte(t.bool_ty, cur_t, t_end),
+        )
+        b.op_branch_cond(cont, l_mb, l_me)
+
+        b.label(l_mb)
+        let p = s3_va(mut b, t, eye, s3_vsc(mut b, t, rd, cur_t))
+        let d = s3_eval_sdf(mut b, t, p, use_tri_bool, slice_on, slice_x, tmp_f)
+        let is_close = b.op_ford_lt(t.bool_ty, d, surf_eps)
+        let l_hit_br = b.alloc_id()
+        let l_adv_br = b.alloc_id()
+        let l_hit_e = b.alloc_id()
+        b.op_selection_merge(l_hit_e)
+        b.op_branch_cond(is_close, l_hit_br, l_adv_br)
+
+        b.label(l_hit_br)
+        // 3-iteration binary refinement on negative crossing for exact zero-isosurface!
+        let is_neg = b.op_ford_lt(t.bool_ty, d, t.f0)
+        b.op_store(v_lo, b.op_load(t.f32_ty, v_t_prev))
+        b.op_store(v_hi, cur_t)
+        b.op_store(v_bi, t.c0)
+        let l_bin_go = b.alloc_id()
+        let l_bin_e = b.alloc_id()
+        b.op_selection_merge(l_bin_e)
+        b.op_branch_cond(is_neg, l_bin_go, l_bin_e)
+        b.label(l_bin_go)
+        {
+            let l_bh = b.alloc_id()
+            let l_bb = b.alloc_id()
+            let l_bc = b.alloc_id()
+            let l_be = b.alloc_id()
+            b.op_branch(l_bh)
+            b.label(l_bh)
+            b.op_loop_merge(l_be, l_bc)
+            let l_bg2 = b.alloc_id()
+            b.op_branch(l_bg2)
+            b.label(l_bg2)
+            let bi = b.op_load(t.u32_ty, v_bi)
+            b.op_branch_cond(b.op_ult(t.bool_ty, bi, s3_cu(mut b, t, 4)), l_bb, l_be)
+            b.label(l_bb)
+            let lo = b.op_load(t.f32_ty, v_lo)
+            let hi = b.op_load(t.f32_ty, v_hi)
+            let mid = s3_fm(mut b, t, s3_fa(mut b, t, lo, hi), t.f05)
+            let pm = s3_va(mut b, t, eye, s3_vsc(mut b, t, rd, mid))
+            let dm = s3_eval_sdf(mut b, t, pm, use_tri_bool, slice_on, slice_x, tmp_f)
+            let m_neg = b.op_ford_lt(t.bool_ty, dm, t.f0)
+            b.op_store(v_hi, b.op_select(t.f32_ty, m_neg, mid, hi))
+            b.op_store(v_lo, b.op_select(t.f32_ty, m_neg, lo, mid))
+            b.op_branch(l_bc)
+            b.label(l_bc)
+            b.op_store(v_bi, b.op_iadd(t.u32_ty, bi, t.c1))
+            b.op_branch(l_bh)
+            b.label(l_be)
+            b.op_store(v_t, b.op_load(t.f32_ty, v_hi))
+            b.op_branch(l_bin_e)
+        }
+        b.label(l_bin_e)
+        b.op_store(v_hit, t.c1)
+        b.op_store(v_step, max_steps)
+        b.op_branch(l_hit_e)
+
+        b.label(l_adv_br)
+        b.op_store(v_t_prev, cur_t)
+        let advance = s3_fmax(mut b, t, s3_fm(mut b, t, d, step_scale), surf_eps)
+        b.op_store(v_t, s3_fa(mut b, t, cur_t, advance))
+        b.op_branch(l_hit_e)
+
+        b.label(l_hit_e)
+        b.op_branch(l_mc)
+        b.label(l_mc)
+        b.op_store(v_step, b.op_iadd(t.u32_ty, b.op_load(t.u32_ty, v_step), t.c1))
+        b.op_branch(l_mh)
+        b.label(l_me)
+        b.op_branch(l_march_e)
+    }
+    b.label(l_march_e)
+
+    let did_hit = b.op_ieq(t.bool_ty, b.op_load(t.u32_ty, v_hit), t.c1)
+    let l_shade_obj = b.alloc_id()
+    let l_miss_obj = b.alloc_id()
+    let l_shade_done = b.alloc_id()
+    b.op_selection_merge(l_shade_done)
+    b.op_branch_cond(did_hit, l_shade_obj, l_miss_obj)
+
+    // ================= SHADE SCULPTURE HIT =================
+    b.label(l_shade_obj)
+    {
+        let th = b.op_load(t.f32_ty, v_t)
+        let hp = s3_va(mut b, t, eye, s3_vsc(mut b, t, rd, th))
+        // Smooth B-Spline normal epsilon (avoids f16 rounding jitter at 18x macro zoom!)
+        let norm_e = s3_fm(mut b, t, s3_cf(mut b, t, 0.0022), eps_scale)
+        let n = s3_calc_normal(mut b, t, hp, norm_e, use_tri_bool, slice_on, slice_x, tmp_f)
+        let v = s3_vsc(mut b, t, rd, t.fm1)
+        let r_dir = s3_reflect(mut b, t, rd, n)
+        let ndv = s3_fmax(mut b, t, s3_dot(mut b, t, n, v), s3_cf(mut b, t, 0.001))
+
+        // Detect cross-section slice cut face for SDF isoline highlight
+        let d_raw_vol = s3_eval_vol(mut b, t, hp, use_tri_bool, tmp_f)
+        let on_cut_plane = b.op_logical_and(
+            t.bool_ty,
+            slice_on,
+            b.op_ford_lt(t.bool_ty, s3_abs(mut b, t, s3_fs(mut b, t, s3_x(mut b, t, hp), slice_x)), s3_cf(mut b, t, 0.0045)),
+        )
+
+        // Multi-tap cavity AO (4 taps along normal inside the 8-tap B-Spline volume)
+        b.op_store(v_ao, t.f1)
+        let ao_h0 = s3_cf(mut b, t, 0.020)
+        let ao_h1 = s3_cf(mut b, t, 0.055)
+        let ao_h2 = s3_cf(mut b, t, 0.115)
+        let ao_h3 = s3_cf(mut b, t, 0.210)
+        let ad0 = s3_eval_sdf(mut b, t, s3_va(mut b, t, hp, s3_vsc(mut b, t, n, ao_h0)), use_tri_bool, slice_on, slice_x, tmp_f)
+        let ad1 = s3_eval_sdf(mut b, t, s3_va(mut b, t, hp, s3_vsc(mut b, t, n, ao_h1)), use_tri_bool, slice_on, slice_x, tmp_f)
+        let ad2 = s3_eval_sdf(mut b, t, s3_va(mut b, t, hp, s3_vsc(mut b, t, n, ao_h2)), use_tri_bool, slice_on, slice_x, tmp_f)
+        let ad3 = s3_eval_sdf(mut b, t, s3_va(mut b, t, hp, s3_vsc(mut b, t, n, ao_h3)), use_tri_bool, slice_on, slice_x, tmp_f)
+        let occ0 = s3_fm(mut b, t, s3_fmax(mut b, t, s3_fs(mut b, t, ao_h0, ad0), t.f0), s3_cf(mut b, t, 1.0))
+        let occ1 = s3_fm(mut b, t, s3_fmax(mut b, t, s3_fs(mut b, t, ao_h1, ad1), t.f0), s3_cf(mut b, t, 0.50))
+        let occ2 = s3_fm(mut b, t, s3_fmax(mut b, t, s3_fs(mut b, t, ao_h2, ad2), t.f0), s3_cf(mut b, t, 0.25))
+        let occ3 = s3_fm(mut b, t, s3_fmax(mut b, t, s3_fs(mut b, t, ao_h3, ad3), t.f0), s3_cf(mut b, t, 0.125))
+        let occ_sum = s3_fa(mut b, t, s3_fa(mut b, t, occ0, occ1), s3_fa(mut b, t, occ2, occ3))
+        let ao = s3_sat(mut b, t, s3_fs(mut b, t, t.f1, s3_fm(mut b, t, occ_sum, s3_fm(mut b, t, ao_strength, s3_cf(mut b, t, 1.75)))))
+        let ao_sculpt = s3_fa(mut b, t, s3_cf(mut b, t, 0.16), s3_fm(mut b, t, ao, s3_cf(mut b, t, 0.84)))
+
+        // Soft raymarched key shadow through the 8-tap B-Spline volume
+        b.op_store(v_sh, t.f1)
+        let do_sh = b.op_logical_not(t.bool_ty, no_shadows)
+        let l_sh_go = b.alloc_id()
+        let l_sh_e = b.alloc_id()
+        b.op_selection_merge(l_sh_e)
+        b.op_branch_cond(do_sh, l_sh_go, l_sh_e)
+        b.label(l_sh_go)
+        {
+            let sh_ro = s3_va(mut b, t, hp, s3_vsc(mut b, t, n, s3_cf(mut b, t, 0.008)))
+            let (_, sh_exit) = s3_ray_aabb(mut b, t, sh_ro, sun_dir, box_min, box_max)
+            let sh_max = s3_fmin(mut b, t, sh_exit, s3_cf(mut b, t, 2.2))
+            b.op_store(v_sh_t, s3_cf(mut b, t, 0.015))
+            b.op_store(v_sh_i, t.c0)
+            let l_shh = b.alloc_id()
+            let l_shb = b.alloc_id()
+            let l_shc = b.alloc_id()
+            let l_she = b.alloc_id()
+            b.op_branch(l_shh)
+            b.label(l_shh)
+            b.op_loop_merge(l_she, l_shc)
+            let l_shg = b.alloc_id()
+            b.op_branch(l_shg)
+            b.label(l_shg)
+            let si = b.op_load(t.u32_ty, v_sh_i)
+            let st = b.op_load(t.f32_ty, v_sh_t)
+            let scol = b.op_load(t.f32_ty, v_sh)
+            let sh_cont = b.op_logical_and(
+                t.bool_ty,
+                b.op_logical_and(t.bool_ty, b.op_ult(t.bool_ty, si, shadow_steps), b.op_ford_lt(t.bool_ty, st, sh_max)),
+                b.op_ford_gt(t.bool_ty, scol, s3_cf(mut b, t, 0.02)),
+            )
+            b.op_branch_cond(sh_cont, l_shb, l_she)
+            b.label(l_shb)
+            let sp = s3_va(mut b, t, sh_ro, s3_vsc(mut b, t, sun_dir, st))
+            let sd = s3_eval_sdf(mut b, t, sp, use_tri_bool, slice_on, slice_x, tmp_f)
+            let pen = s3_fd(mut b, t, s3_fm(mut b, t, s3_cf(mut b, t, 10.0), sd), s3_fmax(mut b, t, st, s3_cf(mut b, t, 0.02)))
+            b.op_store(v_sh, s3_fmin(mut b, t, scol, s3_sat(mut b, t, pen)))
+            let sadv = s3_clamp(mut b, t, s3_fm(mut b, t, sd, s3_cf(mut b, t, 0.90)), s3_cf(mut b, t, 0.012), s3_cf(mut b, t, 0.14))
+            b.op_store(v_sh_t, s3_fa(mut b, t, st, sadv))
+            b.op_branch(l_shc)
+            b.label(l_shc)
+            b.op_store(v_sh_i, b.op_iadd(t.u32_ty, si, t.c1))
+            b.op_branch(l_shh)
+            b.label(l_she)
+            b.op_branch(l_sh_e)
+        }
+        b.label(l_sh_e)
+        let shadow = b.op_load(t.f32_ty, v_sh)
+
+        // Material parameters (default 0 = Forged Gold & Obsidian!)
+        let is_marble = b.op_ieq(t.bool_ty, mat_id, s3_cu(mut b, t, SVG3D_MAT_MARBLE))
+        let is_ti = b.op_ieq(t.bool_ty, mat_id, s3_cu(mut b, t, SVG3D_MAT_TITANIUM))
+        let is_cer = b.op_ieq(t.bool_ty, mat_id, s3_cu(mut b, t, SVG3D_MAT_CERAMIC))
+        let is_zebra = b.op_ieq(t.bool_ty, mat_id, s3_cu(mut b, t, SVG3D_MAT_ZEBRA))
+
+        // Gold & Obsidian: deep cavities transition smoothly into satin obsidian!
+        let gold_mask = s3_smooth(mut b, t, s3_cf(mut b, t, 0.42), s3_cf(mut b, t, 0.72), ao)
+        let gold_col = s3_vmix(mut b, t, s3_v3c(mut b, t, 0.025, 0.026, 0.034), s3_v3c(mut b, t, 1.0, 0.68, 0.21), gold_mask)
+        let gold_metal = s3_mix(mut b, t, s3_cf(mut b, t, 0.18), s3_cf(mut b, t, 1.0), gold_mask)
+        let gold_rough = s3_mix(mut b, t, s3_cf(mut b, t, 0.36), s3_cf(mut b, t, 0.13), gold_mask)
+
+        // Carrara Marble: creamy alabaster with gentle sinusoidal mineral veins
+        let vein_p = s3_fa(mut b, t, s3_fm(mut b, t, s3_x(mut b, t, hp), s3_cf(mut b, t, 7.5)), s3_fm(mut b, t, s3_sin(mut b, t, s3_fa(mut b, t, s3_fm(mut b, t, s3_y(mut b, t, hp), s3_cf(mut b, t, 9.0)), s3_fm(mut b, t, s3_z(mut b, t, hp), s3_cf(mut b, t, 6.0)))), s3_cf(mut b, t, 0.85)))
+        let vein = s3_pow(mut b, t, s3_abs(mut b, t, s3_sin(mut b, t, vein_p)), s3_cf(mut b, t, 0.35))
+        let marble_col = s3_vmix(mut b, t, s3_v3c(mut b, t, 0.42, 0.44, 0.48), s3_v3c(mut b, t, 0.92, 0.90, 0.86), vein)
+
+        // Machined Brushed Titanium
+        let ti_col = s3_v3c(mut b, t, 0.64, 0.68, 0.74)
+
+        // Iridescent Ceramic Porcelain
+        let phase = s3_fm(mut b, t, s3_fs(mut b, t, t.f1, ndv), s3_cf(mut b, t, 6.28318))
+        let irid = s3_v3(
+            mut b, t,
+            s3_fa(mut b, t, s3_cf(mut b, t, 0.78), s3_fm(mut b, t, s3_cf(mut b, t, 0.22), s3_cos(mut b, t, phase))),
+            s3_fa(mut b, t, s3_cf(mut b, t, 0.78), s3_fm(mut b, t, s3_cf(mut b, t, 0.22), s3_cos(mut b, t, s3_fa(mut b, t, phase, s3_cf(mut b, t, 2.094))))),
+            s3_fa(mut b, t, s3_cf(mut b, t, 0.82), s3_fm(mut b, t, s3_cf(mut b, t, 0.18), s3_cos(mut b, t, s3_fa(mut b, t, phase, s3_cf(mut b, t, 4.188))))),
+        )
+
+        let base0 = s3_select_v3(mut b, t, is_marble, marble_col, gold_col)
+        let base1 = s3_select_v3(mut b, t, is_ti, ti_col, base0)
+        let albedo = s3_select_v3(mut b, t, is_cer, irid, base1)
+
+        let m0 = b.op_select(t.f32_ty, is_marble, s3_cf(mut b, t, 0.0), gold_metal)
+        let m1 = b.op_select(t.f32_ty, is_ti, s3_cf(mut b, t, 0.96), m0)
+        let metal = b.op_select(t.f32_ty, is_cer, s3_cf(mut b, t, 0.08), m1)
+
+        let r0 = b.op_select(t.f32_ty, is_marble, s3_cf(mut b, t, 0.26), gold_rough)
+        let r1 = b.op_select(t.f32_ty, is_ti, s3_cf(mut b, t, 0.22), r0)
+        let rough = b.op_select(t.f32_ty, is_cer, s3_cf(mut b, t, 0.09), r1)
+
+        // Physically based direct + studio IBL lighting
+        let f0_col = s3_vmix(mut b, t, s3_v3c(mut b, t, 0.04, 0.04, 0.04), albedo, metal)
+        let om_ndv = s3_fs(mut b, t, t.f1, ndv)
+        let fres = s3_pow(mut b, t, om_ndv, s3_cf(mut b, t, 5.0))
+        let f_term = s3_va(mut b, t, f0_col, s3_vsc(mut b, t, s3_vs(mut b, t, t.v3_one, f0_col), s3_fm(mut b, t, fres, s3_fs(mut b, t, t.f1, s3_fm(mut b, t, rough, s3_cf(mut b, t, 0.55))))))
+
+        // Key light (warm studio spotlight)
+        let ndl_key = s3_fmax(mut b, t, s3_dot(mut b, t, n, sun_dir), t.f0)
+        let h_key = s3_norm(mut b, t, s3_va(mut b, t, sun_dir, v))
+        let ndh_key = s3_fmax(mut b, t, s3_dot(mut b, t, n, h_key), t.f0)
+        let spec_key = s3_ggx(mut b, t, ndh_key, ndv, s3_fmax(mut b, t, ndl_key, s3_cf(mut b, t, 0.01)), rough)
+        let key_rad = s3_v3c(mut b, t, 3.10, 2.76, 2.28)
+        let diff_k = s3_vsc(mut b, t, albedo, s3_fm(mut b, t, s3_fs(mut b, t, t.f1, metal), s3_cf(mut b, t, 0.3183099)))
+        let key_lit = s3_vsc(mut b, t, s3_vm(mut b, t, s3_va(mut b, t, diff_k, s3_vsc(mut b, t, f_term, spec_key)), key_rad), s3_fm(mut b, t, ndl_key, shadow))
+
+        // Cool fill softbox
+        let fill_dir = s3_norm(mut b, t, s3_v3c(mut b, t, -0.78, 0.42, 0.46))
+        let ndl_fill = s3_fmax(mut b, t, s3_dot(mut b, t, n, fill_dir), t.f0)
+        let fill_lit = s3_vsc(mut b, t, s3_vm(mut b, t, diff_k, s3_v3c(mut b, t, 0.55, 0.72, 1.05)), s3_fm(mut b, t, ndl_fill, ao_sculpt))
+
+        // Back rim accent light
+        let rim_dir = s3_norm(mut b, t, s3_v3c(mut b, t, -0.25, 0.55, -0.80))
+        let rim_pow = s3_pow(mut b, t, s3_fmax(mut b, t, s3_dot(mut b, t, n, rim_dir), t.f0), s3_cf(mut b, t, 2.0))
+        let rim_lit = s3_vsc(mut b, t, s3_v3c(mut b, t, 0.95, 0.80, 0.65), s3_fm(mut b, t, rim_pow, s3_fm(mut b, t, fres, s3_cf(mut b, t, 1.2))))
+
+        // Studio HDRI reflections (scaled strongly by metallic Fresnel + AO)
+        let env_r = s3_studio_env(mut b, t, r_dir)
+        let env_mix = s3_va(mut b, t, s3_vsc(mut b, t, s3_v3c(mut b, t, 0.08, 0.09, 0.11), s3_fm(mut b, t, s3_fs(mut b, t, t.f1, metal), ao_sculpt)), s3_vsc(mut b, t, f_term, s3_fm(mut b, t, ao_sculpt, ref_strength)))
+        let ibl_lit = s3_vm(mut b, t, env_r, env_mix)
+
+        // Subsurface wrap glow for Carrara marble
+        let sss_k = b.op_select(t.f32_ty, is_marble, s3_fm(mut b, t, s3_sat(mut b, t, s3_fa(mut b, t, s3_dot(mut b, t, n, sun_dir), s3_cf(mut b, t, 0.5))), s3_cf(mut b, t, 0.22)), t.f0)
+        let sss_lit = s3_vsc(mut b, t, s3_v3c(mut b, t, 1.0, 0.84, 0.68), s3_fm(mut b, t, sss_k, ao_sculpt))
+
+        let pbr_col = s3_va(mut b, t, s3_va(mut b, t, key_lit, fill_lit), s3_va(mut b, t, s3_va(mut b, t, rim_lit, ibl_lit), sss_lit))
+
+        // Class-A C² Curvature Zebra reflection proof mode (smooth automotive studio ribbons)
+        let z_ang = s3_atan2(mut b, t, s3_z(mut b, t, r_dir), s3_x(mut b, t, r_dir))
+        let z_wave = s3_sin(mut b, t, s3_fa(mut b, t, s3_fm(mut b, t, s3_y(mut b, t, r_dir), s3_cf(mut b, t, 16.0)), s3_fm(mut b, t, z_ang, s3_cf(mut b, t, 3.0))))
+        let z_band = s3_smooth(mut b, t, s3_cf(mut b, t, -0.14), s3_cf(mut b, t, 0.14), z_wave)
+        let zebra_col = s3_vsc(mut b, t, s3_vmix(mut b, t, s3_v3c(mut b, t, 0.015, 0.018, 0.028), s3_v3c(mut b, t, 1.25, 1.12, 0.94), z_band), s3_fa(mut b, t, s3_cf(mut b, t, 0.30), s3_fm(mut b, t, ao, s3_cf(mut b, t, 0.70))))
+        let obj_col = s3_select_v3(mut b, t, is_zebra, zebra_col, pbr_col)
+
+        // Optional SDF iso-contours / cross-section cut plane lines
+        let iso_wave = s3_smooth(mut b, t, s3_cf(mut b, t, 0.72), s3_cf(mut b, t, 0.96), s3_abs(mut b, t, s3_sin(mut b, t, s3_fm(mut b, t, d_raw_vol, s3_cf(mut b, t, 160.0)))))
+        let cut_col = s3_vmix(mut b, t, s3_v3c(mut b, t, 0.07, 0.06, 0.065), s3_v3c(mut b, t, 1.95, 0.68, 0.32), iso_wave)
+        let final_obj = s3_select_v3(mut b, t, on_cut_plane, cut_col, obj_col)
+
+        // Optional faint world contour proof overlay when flag bit 3 set
+        let w_iso = s3_smooth(mut b, t, s3_cf(mut b, t, 0.90), s3_cf(mut b, t, 0.99), s3_abs(mut b, t, s3_sin(mut b, t, s3_fm(mut b, t, s3_y(mut b, t, hp), s3_cf(mut b, t, 90.0)))))
+        let final_obj2 = s3_select_v3(mut b, t, contours_on, s3_va(mut b, t, final_obj, s3_vsc(mut b, t, s3_v3c(mut b, t, 0.85, 0.42, 0.18), w_iso)), final_obj)
+
+        b.op_store(v_color, final_obj2)
+        b.op_branch(l_shade_done)
+    }
+
+    // ================= MISS SCULPTURE -> REFLECTIVE OBSIDIAN PEDESTAL FLOOR =================
+    b.label(l_miss_obj)
+    {
+        let l_flr = b.alloc_id()
+        let l_flr_e = b.alloc_id()
+        b.op_selection_merge(l_flr_e)
+        b.op_branch_cond(has_floor, l_flr, l_flr_e)
+        b.label(l_flr)
+        {
+            let fp = s3_va(mut b, t, eye, s3_vsc(mut b, t, rd, t_floor_raw))
+            let fr = s3_sqrt(mut b, t, s3_fa(mut b, t, s3_fm(mut b, t, s3_x(mut b, t, fp), s3_x(mut b, t, fp)), s3_fm(mut b, t, s3_z(mut b, t, fp), s3_z(mut b, t, fp))))
+            let ring_glow = s3_exp(mut b, t, s3_fm(mut b, t, s3_abs(mut b, t, s3_fs(mut b, t, fr, s3_cf(mut b, t, 1.02))), s3_cf(mut b, t, -68.0)))
+            let ring_in = s3_exp(mut b, t, s3_fm(mut b, t, s3_abs(mut b, t, s3_fs(mut b, t, fr, s3_cf(mut b, t, 0.72))), s3_cf(mut b, t, -85.0)))
+            let fade = s3_exp(mut b, t, s3_fm(mut b, t, s3_fm(mut b, t, fr, fr), s3_cf(mut b, t, -0.18)))
+
+            let flr_base = s3_va(mut b, t, s3_v3c(mut b, t, 0.005, 0.006, 0.009), s3_vsc(mut b, t, s3_v3c(mut b, t, 0.38, 0.22, 0.09), s3_fa(mut b, t, s3_fm(mut b, t, ring_glow, s3_cf(mut b, t, 0.85)), s3_fm(mut b, t, ring_in, s3_cf(mut b, t, 0.35)))))
+
+            // Floor reflection ray (1 fast bounce into the 3D B-Spline volume!)
+            let fr_rd = s3_norm(mut b, t, s3_v3(mut b, t, s3_x(mut b, t, rd), s3_fn(mut b, t, s3_y(mut b, t, rd)), s3_z(mut b, t, rd)))
+            let fr_env = s3_studio_env(mut b, t, fr_rd)
+            let flr_fres = s3_fa(mut b, t, s3_cf(mut b, t, 0.08), s3_fm(mut b, t, s3_pow(mut b, t, s3_fs(mut b, t, t.f1, s3_sat(mut b, t, s3_fn(mut b, t, rd_y))), s3_cf(mut b, t, 4.0)), s3_cf(mut b, t, 0.55)))
+
+            b.op_store(v_refl_hit, t.c0)
+            let do_refl = b.op_logical_and(t.bool_ty, b.op_logical_not(t.bool_ty, no_floor_refl), b.op_ford_lt(t.bool_ty, fr, s3_cf(mut b, t, 3.2)))
+            let l_rf_go = b.alloc_id()
+            let l_rf_e = b.alloc_id()
+            b.op_selection_merge(l_rf_e)
+            b.op_branch_cond(do_refl, l_rf_go, l_rf_e)
+            b.label(l_rf_go)
+            {
+                let (rf_en, rf_ex) = s3_ray_aabb(mut b, t, fp, fr_rd, box_min, box_max)
+                let rf_start = s3_fmax(mut b, t, rf_en, s3_cf(mut b, t, 0.01))
+                let rf_hit_box = b.op_ford_lt(t.bool_ty, rf_start, rf_ex)
+                b.op_store(v_refl_t, rf_start)
+                b.op_store(v_refl_i, t.c0)
+                let l_rfb_go = b.alloc_id()
+                let l_rfb_e = b.alloc_id()
+                b.op_selection_merge(l_rfb_e)
+                b.op_branch_cond(rf_hit_box, l_rfb_go, l_rfb_e)
+                b.label(l_rfb_go)
+                {
+                    let l_rh = b.alloc_id()
+                    let l_rb = b.alloc_id()
+                    let l_rc = b.alloc_id()
+                    let l_re = b.alloc_id()
+                    b.op_branch(l_rh)
+                    b.label(l_rh)
+                    b.op_loop_merge(l_re, l_rc)
+                    let l_rg = b.alloc_id()
+                    b.op_branch(l_rg)
+                    b.label(l_rg)
+                    let ri = b.op_load(t.u32_ty, v_refl_i)
+                    let rt = b.op_load(t.f32_ty, v_refl_t)
+                    let r_cont = b.op_logical_and(t.bool_ty, b.op_ult(t.bool_ty, ri, s3_cu(mut b, t, 28)), b.op_ford_lt(t.bool_ty, rt, rf_ex))
+                    b.op_branch_cond(r_cont, l_rb, l_re)
+                    b.label(l_rb)
+                    let rp = s3_va(mut b, t, fp, s3_vsc(mut b, t, fr_rd, rt))
+                    let rd_v = s3_eval_sdf(mut b, t, rp, use_tri_bool, slice_on, slice_x, tmp_f)
+                    let r_hit = b.op_ford_lt(t.bool_ty, rd_v, s3_cf(mut b, t, 0.008))
+                    b.op_store(v_refl_hit, b.op_select(t.u32_ty, r_hit, t.c1, b.op_load(t.u32_ty, v_refl_hit)))
+                    b.op_store(v_refl_i, b.op_select(t.u32_ty, r_hit, s3_cu(mut b, t, 28), ri))
+                    b.op_store(v_refl_t, s3_fa(mut b, t, rt, s3_fmax(mut b, t, s3_fm(mut b, t, rd_v, s3_cf(mut b, t, 0.90)), s3_cf(mut b, t, 0.015))))
+                    b.op_branch(l_rc)
+                    b.label(l_rc)
+                    b.op_store(v_refl_i, b.op_iadd(t.u32_ty, b.op_load(t.u32_ty, v_refl_i), t.c1))
+                    b.op_branch(l_rh)
+                    b.label(l_re)
+                    b.op_branch(l_rfb_e)
+                }
+                b.label(l_rfb_e)
+                b.op_branch(l_rf_e)
+            }
+            b.label(l_rf_e)
+
+            // Contact soft shadow on the floor from the sculpture
+            let fsh_ro = s3_va(mut b, t, fp, s3_vsc(mut b, t, t.v3_up, s3_cf(mut b, t, 0.015)))
+            let (fsh_en, fsh_ex) = s3_ray_aabb(mut b, t, fsh_ro, sun_dir, box_min, box_max)
+            b.op_store(v_sh, t.f1)
+            let do_fsh = b.op_logical_and(t.bool_ty, b.op_logical_not(t.bool_ty, no_shadows), b.op_ford_lt(t.bool_ty, s3_fmax(mut b, t, fsh_en, t.f0), fsh_ex))
+            let l_fs_go = b.alloc_id()
+            let l_fs_e = b.alloc_id()
+            b.op_selection_merge(l_fs_e)
+            b.op_branch_cond(do_fsh, l_fs_go, l_fs_e)
+            b.label(l_fs_go)
+            {
+                b.op_store(v_sh_t, s3_fmax(mut b, t, fsh_en, s3_cf(mut b, t, 0.02)))
+                b.op_store(v_sh_i, t.c0)
+                let l_fh = b.alloc_id()
+                let l_fb = b.alloc_id()
+                let l_fc = b.alloc_id()
+                let l_fe = b.alloc_id()
+                b.op_branch(l_fh)
+                b.label(l_fh)
+                b.op_loop_merge(l_fe, l_fc)
+                let l_fg = b.alloc_id()
+                b.op_branch(l_fg)
+                b.label(l_fg)
+                let fi = b.op_load(t.u32_ty, v_sh_i)
+                let ft = b.op_load(t.f32_ty, v_sh_t)
+                let fsc = b.op_load(t.f32_ty, v_sh)
+                let fcont = b.op_logical_and(
+                    t.bool_ty,
+                    b.op_logical_and(t.bool_ty, b.op_ult(t.bool_ty, fi, s3_cu(mut b, t, 20)), b.op_ford_lt(t.bool_ty, ft, fsh_ex)),
+                    b.op_ford_gt(t.bool_ty, fsc, s3_cf(mut b, t, 0.04)),
+                )
+                b.op_branch_cond(fcont, l_fb, l_fe)
+                b.label(l_fb)
+                let fsp = s3_va(mut b, t, fsh_ro, s3_vsc(mut b, t, sun_dir, ft))
+                let fsd = s3_eval_sdf(mut b, t, fsp, use_tri_bool, slice_on, slice_x, tmp_f)
+                let fpen = s3_fd(mut b, t, s3_fm(mut b, t, s3_cf(mut b, t, 8.0), fsd), s3_fmax(mut b, t, ft, s3_cf(mut b, t, 0.04)))
+                b.op_store(v_sh, s3_fmin(mut b, t, fsc, s3_sat(mut b, t, fpen)))
+                b.op_store(v_sh_t, s3_fa(mut b, t, ft, s3_clamp(mut b, t, fsd, s3_cf(mut b, t, 0.025), s3_cf(mut b, t, 0.16))))
+                b.op_branch(l_fc)
+                b.label(l_fc)
+                b.op_store(v_sh_i, b.op_iadd(t.u32_ty, fi, t.c1))
+                b.op_branch(l_fh)
+                b.label(l_fe)
+                b.op_branch(l_fs_e)
+            }
+            b.label(l_fs_e)
+
+            let f_sh = b.op_load(t.f32_ty, v_sh)
+            let refl_tint = s3_select_v3(mut b, t, b.op_ieq(t.bool_ty, b.op_load(t.u32_ty, v_refl_hit), t.c1), s3_v3c(mut b, t, 0.56, 0.43, 0.21), fr_env)
+            let flr_lit = s3_va(
+                mut b, t,
+                s3_vsc(mut b, t, flr_base, s3_fa(mut b, t, s3_cf(mut b, t, 0.28), s3_fm(mut b, t, f_sh, s3_cf(mut b, t, 0.92)))),
+                s3_vsc(mut b, t, refl_tint, s3_fm(mut b, t, flr_fres, s3_cf(mut b, t, 0.48))),
+            )
+            // Soft contact AO directly beneath sculpture center
+            let c_ao = s3_smooth(mut b, t, s3_cf(mut b, t, 0.05), s3_cf(mut b, t, 0.95), fr)
+            let flr_ao = s3_vsc(mut b, t, flr_lit, s3_fa(mut b, t, s3_cf(mut b, t, 0.36), s3_fm(mut b, t, c_ao, s3_cf(mut b, t, 0.64))))
+            b.op_store(v_color, s3_vmix(mut b, t, bg_col, flr_ao, fade))
+            b.op_branch(l_flr_e)
+        }
+        b.label(l_flr_e)
+        b.op_branch(l_shade_done)
+    }
+
+    b.label(l_shade_done)
+    let hdr_col = b.op_load(t.vec3_ty, v_color)
+    let ldr_raw = s3_agx_tonemap(mut b, t, hdr_col, exposure)
+
+    // Subtle studio vignette
+    let vig_r2 = s3_fa(mut b, t, s3_fm(mut b, t, ndc_x, ndc_x), s3_fm(mut b, t, ndc_y, ndc_y))
+    let vig = s3_sat(mut b, t, s3_fs(mut b, t, t.f1, s3_fm(mut b, t, vig_r2, s3_cf(mut b, t, 0.14))))
+    let ldr = s3_vsc(mut b, t, ldr_raw, s3_fa(mut b, t, s3_cf(mut b, t, 0.72), s3_fm(mut b, t, vig, s3_cf(mut b, t, 0.28))))
+
+    // Crisp terracotta/gold split-screen divider line in mode == 2
+    let on_split = b.op_logical_and(
+        t.bool_ty,
+        is_split_mode,
+        b.op_ford_lt(t.bool_ty, s3_abs(mut b, t, s3_fs(mut b, t, uv_x, split_pos)), s3_fd(mut b, t, s3_cf(mut b, t, 1.5), fw)),
+    )
+    let out_rgb = s3_select_v3(mut b, t, on_split, s3_v3c(mut b, t, 0.96, 0.62, 0.28), ldr)
+
+    // Write directly to rgba8 storage image (zero intermediate SSBO!)
+    let out_img = b.op_load(t.img_2d_rw_ty, t.out_img_var)
+    let ix = s3_bitcast(mut b, t.i32_ty, px)
+    let iy = s3_bitcast(mut b, t.i32_ty, py)
+    let icoord = b.op_composite_construct(t.ivec2_ty, [ix, iy])
+    let rgba4 = s3_v4(mut b, t, s3_x(mut b, t, out_rgb), s3_y(mut b, t, out_rgb), s3_z(mut b, t, out_rgb), t.f1)
+    s3_image_write(mut b, t, out_img, icoord, rgba4)
+    b.op_branch(l_exit)
+
+    b.label(l_exit)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
