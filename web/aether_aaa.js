@@ -5,30 +5,30 @@
     {
       id: 0,
       name: "Aether Caldera",
-      eye: [-8.5, 6.4, 26.5],
-      target: [0.5, 8.6, -6.0],
-      sunDir: [0.58, 0.56, 0.59],
-      exposure: 1.15,
-      fovDeg: 52,
+      eye: [-12.0, 5.4, 34.0],
+      target: [1.5, 10.2, -14.0],
+      sunDir: [0.80, 0.24, 0.55],
+      exposure: 1.08,
+      fovDeg: 48,
       waterLevel: 0.0,
       hasWater: true,
       hasCloudSea: false,
       coneK: 0.012,
-      farDist: 320.0,
+      farDist: 420.0,
     },
     {
       id: 1,
       name: "Matterhorn Glacier",
-      eye: [-16.0, 16.5, 70.0],
-      target: [2.0, 26.0, -24.0],
-      sunDir: [0.78, 0.42, 0.46],
-      exposure: 1.05,
-      fovDeg: 50,
-      waterLevel: 1.6,
+      eye: [-7.0, 7.6, 58.0],
+      target: [3.0, 20.5, -24.0],
+      sunDir: [0.82, 0.25, 0.51],
+      exposure: 1.04,
+      fovDeg: 48,
+      waterLevel: 2.2,
       hasWater: true,
       hasCloudSea: false,
       coneK: 0.014,
-      farDist: 380.0,
+      farDist: 400.0,
     },
     {
       id: 2,
@@ -284,55 +284,48 @@ float sdCapsule(vec3 p, vec3 a, vec3 b, float r) {
 vec2 mapCaldera(vec3 p, bool fast, bool conePad) {
   int oct = fast ? 3 : 5;
   vec2 xz = p.xz;
-  float r = length(xz);
 
-  // Glacial lagoon floor rising cleanly into amphitheater caldera walls.
-  float basin = smoothstep(24.0, 56.0, r) * 24.0;
-  float rimPeak = smoothstep(48.0, 120.0, r) * (34.0 + 30.0 * ridged2(xz * 0.015 + vec2(3.1, 1.7), oct));
-  float backRange = smoothstep(28.0, 135.0, -p.z) * (46.0 * ridged2(xz * 0.018 + vec2(7.4, -2.3), oct) + 12.0);
-  // Keep front camera corridor & front-right sun notch open so golden sunlight pours onto the arch & lagoon.
-  float sunNotch = smoothstep(0.0, 28.0, p.x) * smoothstep(-4.0, 32.0, p.z) * 0.88;
-  float frontOpen = 1.0 - max(0.80 * smoothstep(20.0, 48.0, p.z) * exp(-(p.x * p.x) * 0.0009), sunNotch);
-  float baseH = -3.8 + (basin + rimPeak) * frontOpen + backRange;
-  // Soft undulating hills & shoreline ledges.
-  baseH += (fbm2(xz * 0.045 + vec2(1.2, 4.1), oct) - 0.35) * (4.0 + 0.14 * r);
-  float dTerr = (p.y - baseH) * 0.54;
+  // Open glacial fjord floor (no closed bathtub!) with left coastal headland & distant alpine mountain horizon.
+  float leftCoast = smoothstep(-14.0, -56.0, p.x + sin(p.z * 0.032) * 10.0) * smoothstep(38.0, -35.0, p.z) * 28.0;
+  float farAlps = smoothstep(-105.0, -240.0, p.z) * (58.0 * ridged2(xz * 0.0085 + vec2(4.2, -1.7), oct) + 14.0);
+  float midHeadland = smoothstep(52.0, 130.0, p.x) * smoothstep(-25.0, -140.0, p.z) * (32.0 * ridged2(xz * 0.014 + vec2(-2.1, 5.3), oct) + 8.0);
+  float coastCrag = ridged2(xz * 0.035 + vec2(1.4, 3.8), oct) * (2.2 + (leftCoast + midHeadland) * 0.34);
+  float baseH = -5.2 + leftCoast + farAlps + midHeadland + coastCrag;
+  float dTerr = (p.y - baseH) * 0.52;
 
-  // Monumental cathedral stone arch spanning the turquoise lagoon at z = -6.
-  vec3 ap = p - vec3(0.0, 0.8, -6.0);
-  float warp = fast ? 0.0 : (fbm3(ap * 0.11, 3) - 0.5) * 3.1 + sin(ap.y * 0.72) * 0.42;
-  vec3 arcP = vec3(ap.x * 0.88, (ap.y - 1.5) * 0.82, ap.z * 1.15);
-  float dArch = sdTorus(vec3(arcP.x, arcP.z, arcP.y), vec2(16.2, 5.4));
-  // Cut arch lower feet below water and sculpt ragged vaulted underside.
-  float dUnder = 1.0 - smoothstep(-10.0, 12.0, ap.y);
-  float archStrata = fast ? 0.0 : (sin(ap.y * 1.65 + noise2(ap.xz * 0.16) * 2.2) * 0.28);
-  dArch = dArch * 0.72 + warp * 0.55 + archStrata;
-  // Conservative lower bound ONLY in conePad mode so Pass 1 never misses arch displacement.
-  if (conePad) dArch -= 2.4;
-  // Anchor twin rocky buttresses dipping cleanly into the lagoon.
-  vec3 bpL = p - vec3(-17.8, 3.0, -6.5);
-  vec3 bpR = p - vec3(17.8, 3.5, -5.5);
-  float buttL = sdEllipsoid(bpL, vec3(7.5, 11.0, 7.2)) * 0.78;
-  float buttR = sdEllipsoid(bpR, vec3(8.0, 12.0, 7.5)) * 0.78;
-  float dHero = smin(dArch, smin(buttL, buttR, 3.5), 2.8);
-  dHero = max(dHero, -sdEllipsoid(p - vec3(0.0, 3.2, -6.0), vec3(11.8, 10.6, 12.0)) + (conePad ? -1.4 : (fast ? 0.0 : warp * 0.28)));
-  if (conePad) dHero -= 0.4 * dUnder;
-
-  // Foreground weathered mossy boulders for depth parallax & lagoon reflections.
-  float b1 = sdEllipsoid(p - vec3(-12.5, 0.35, 18.5), vec3(4.2, 2.35, 3.3)) * 0.75;
-  float b2 = sdEllipsoid(p - vec3(10.8, 0.5, 16.5), vec3(5.0, 2.8, 3.8)) * 0.75;
-  float b3 = sdEllipsoid(p - vec3(15.5, 1.0, 6.0), vec3(6.2, 4.2, 5.0)) * 0.75;
-  float b4 = sdEllipsoid(p - vec3(-16.0, 0.1, 10.5), vec3(3.4, 1.65, 2.8)) * 0.75;
-  float dBoulders = min(min(b1, b2), min(b3, b4));
+  // Monumental asymmetric natural coastal sea-arch (Icelandic Dyrholaey style) — 4 smoothly blended rock spans, ZERO pinhole!
+  float s0 = sdCapsule(p, vec3(-26.0, -4.0, -12.0), vec3(-16.5, 13.8, -11.0), 6.4);
+  float s1 = sdCapsule(p, vec3(-16.5, 13.8, -11.0), vec3(-2.5, 18.6, -11.8), 4.3);
+  float s2 = sdCapsule(p, vec3(-2.5, 18.6, -11.8), vec3(11.5, 13.6, -10.2), 3.9);
+  float s3 = sdCapsule(p, vec3(11.5, 13.6, -10.2), vec3(16.2, -4.5, -9.2), 5.6);
+  float pinnacle = sdCapsule(p, vec3(-21.0, 9.0, -13.0), vec3(-18.5, 24.5, -14.5), 4.6);
+  float dArch = smin(smin(s0, s1, 3.6), smin(s2, s3, 3.2), 3.4);
+  dArch = smin(dArch, pinnacle, 3.0);
   if (!fast) {
-    dBoulders += (fbm3(p * 0.35, 2) - 0.5) * 0.95;
-  } else if (conePad) {
-    dBoulders -= 0.85;
+    float erode = (fbm3(p * 0.14, 3) - 0.5) * 2.8 + (ridged2(p.xz * 0.18 + vec2(0.0, p.y * 0.12), 3) - 0.4) * 1.1;
+    float strata = sin(p.y * 1.45 + noise2(p.xz * 0.18) * 2.4) * 0.24;
+    dArch = dArch * 0.72 + erode * 0.52 + strata;
+  } else {
+    dArch = dArch * 0.72 - (conePad ? 2.6 : 0.0);
   }
 
-  float d = smin(dTerr, dHero, 2.6);
-  float mat = (dBoulders < d) ? 1.0 : 0.0;
-  d = smin(d, dBoulders, 1.0);
+  // Two low angular fractured basalt skerries emerging organically from the shallows (zero smooth round domes!).
+  vec3 k1p = p - vec3(-18.5, -0.9, 17.5);
+  k1p.xz = ROT2 * k1p.xz;
+  float sk1 = sdRoundBox(k1p, vec3(5.6, 1.4, 2.8), 0.7) * 0.76;
+  vec3 k2p = p - vec3(16.8, -1.1, 14.2);
+  k2p.xz = ROT2 * (ROT2 * k2p.xz);
+  float sk2 = sdRoundBox(k2p, vec3(6.2, 1.6, 2.6), 0.7) * 0.76;
+  float dSkerry = min(sk1, sk2);
+  if (!fast) {
+    dSkerry += (ridged2(p.xz * 0.34, 3) - 0.5) * 1.15 + (fbm3(p * 0.42, 2) - 0.5) * 0.65;
+  } else if (conePad) {
+    dSkerry -= 1.25;
+  }
+
+  float d = smin(dTerr, dArch, 3.0);
+  float mat = (dSkerry < d) ? 1.0 : 0.0;
+  d = smin(d, dSkerry, 1.2);
   if (conePad) d -= 1.35;
   return vec2(d, mat);
 }
@@ -341,20 +334,18 @@ vec2 mapMatterhorn(vec3 p, bool fast, bool conePad) {
   int oct = fast ? 3 : 6;
   vec2 xz = p.xz;
 
-  // Alpine tarn basin in front foreground.
-  float tarn = exp(-dot(xz - vec2(-4.0, 32.0), xz - vec2(-4.0, 32.0)) * 0.0014);
-  float valley = smoothstep(10.0, 88.0, abs(xz.x)) * 22.0;
-  float base = 4.0 - tarn * 7.8 + valley * 0.85;
+  // Wide mirror alpine tarn right in the foreground reflecting the snow-capped Matterhorn!
+  float tarn = exp(-dot(xz - vec2(-4.0, 26.0), xz - vec2(-4.0, 26.0)) * 0.00072);
+  float valley = smoothstep(16.0, 96.0, abs(xz.x)) * 22.0;
+  float base = 4.2 - tarn * 8.8 + valley * 0.85;
 
   // Iconic pyramidal Matterhorn centerpiece at (3, 0, -24).
   vec2 hp = xz - vec2(3.0, -24.0);
   float hd = length(hp);
-  // 4 sculpted sharp arête ridges rotated slightly for dramatic silhouette.
   float ang = atan(hp.y, hp.x) + 0.38;
   float ridgeStar = 0.78 + 0.24 * pow(abs(cos(ang * 2.0)), 1.35);
-  float hornH = max(0.0, 72.0 - hd * 1.18 * ridgeStar);
-  hornH = pow(max(hornH / 72.0, 0.0), 1.32) * 72.0;
-  // Subtle dramatic curved horn hook at summit.
+  float hornH = max(0.0, 74.0 - hd * 1.16 * ridgeStar);
+  hornH = pow(max(hornH / 74.0, 0.0), 1.32) * 74.0;
   float hook = smoothstep(28.0, 68.0, hornH) * 10.0;
   hornH += hook * 0.28 * sin(hp.x * 0.07 + 0.5);
 
@@ -364,24 +355,13 @@ vec2 mapMatterhorn(vec3 p, bool fast, bool conePad) {
   float pFar = max(0.0, 64.0 - length(xz - vec2(-22.0, -118.0)) * 0.65);
 
   float peaks = max(max(hornH, pFar), max(pL, pR));
-  float crag = ridged2(xz * 0.024 + vec2(2.7, -4.1), oct) * (4.0 + peaks * 0.26);
-  float micro = fast ? 0.0 : (fbm2(xz * 0.09, 3) - 0.5) * 3.8;
-  float h = base + peaks + crag * (1.0 - tarn * 0.7) + micro * (1.0 - tarn * 0.8);
+  float crag = ridged2(xz * 0.024 + vec2(2.7, -4.1), oct) * (3.8 + peaks * 0.26);
+  float micro = fast ? 0.0 : (fbm2(xz * 0.09, 3) - 0.5) * 3.4;
+  float h = base + peaks + crag * (1.0 - tarn * 0.82) + micro * (1.0 - tarn * 0.85);
 
   float d = (p.y - h) * 0.44;
-  // Glacial shoreline boulders.
-  float b1 = sdEllipsoid(p - vec3(-16.0, 1.8, 38.0), vec3(4.5, 2.1, 3.4)) * 0.72;
-  float b2 = sdEllipsoid(p - vec3(14.0, 1.7, 30.0), vec3(5.2, 2.4, 3.8)) * 0.72;
-  float dB = min(b1, b2);
-  if (!fast) {
-    dB += (fbm3(p * 0.36, 2) - 0.5) * 0.85;
-  } else if (conePad) {
-    dB -= 1.65;
-  }
-  float mat = (dB < d) ? 1.0 : 3.0;
-  d = smin(d, dB, 0.9);
-  if (conePad) d -= 1.1;
-  return vec2(d, mat);
+  if (conePad) d -= 1.25;
+  return vec2(d, 3.0);
 }
 
 vec2 mapCanyon(vec3 p, bool fast, bool conePad) {
@@ -812,40 +792,36 @@ vec3 calcNormal(vec3 p, float t) {
   return normalize(n + vec3(1e-7));
 }
 
-// Organic geological surface detail: domain-warped fault veins + 70% ridged crags/strata, strictly masked to exposed rock.
+// Photorealistic geological micro-relief: rotated ridged granite facets + layered sedimentary strata + mineral grain (ZERO Voronoi cobblestone tiles!).
 vec2 surfaceDetail(vec3 p, int sc, float rockMask) {
-  float freq = (sc == 2) ? 0.85 : 1.05;
-  vec3 warp = (vec3(
-    fbm2(p.yz * 0.45, 2),
-    fbm2(p.zx * 0.45 + vec2(3.1, 1.7), 2),
-    fbm2(p.xy * 0.45 + vec2(7.4, 2.3), 2)
-  ) - 0.5) * 1.45;
-  float vc = voronoiCracks((p + warp) * freq);
-  float crack = (1.0 - smoothstep(0.0, 0.16, vc)) * 0.30;
-  float crag = ridged2(p.xz * 0.92 + vec2(p.y * 0.35, -p.y * 0.25), 3);
-  float strata = sin(p.y * ((sc == 2) ? 5.8 : 4.1) + noise2(p.xz * 0.38) * 2.4) * 0.18;
-  float rockH = (crag * 0.52 + strata) * 0.70 - crack;
-  // Soft organic meadow / wind-sculpted snow micro-drift (zero cracks on vegetation or snow!).
-  float softH = (noise2(p.xz * 1.85 + warp.xz * 0.6) - 0.5) * 0.06;
-  return vec2(mix(softH, rockH, rockMask), vc);
+  vec2 w = (vec2(fbm2(p.xz * 0.28, 2), fbm2(p.zy * 0.28 + vec2(4.1, 2.7), 2)) - 0.5) * 1.1;
+  float cragA = ridged2(p.xz * 0.78 + w + vec2(p.y * 0.38, -p.y * 0.24), 4);
+  float cragB = ridged2(p.xy * 1.35 + w * 0.7 + vec2(0.0, p.z * 0.55), 3);
+  float strata = sin(p.y * ((sc == 2) ? 5.6 : 3.6) + cragA * 2.6 + noise2(p.xz * 0.22) * 2.2) * 0.16;
+  float fineGrit = (noise2(p.xz * 3.8 + vec2(p.y * 2.1, -p.y * 1.4)) - 0.5) * 0.08;
+  float rockH = cragA * 0.42 + cragB * 0.24 + strata + fineGrit;
+  // Soft organic meadow / wind-sculpted snow micro-drift.
+  float softH = (noise2(p.xz * 1.75 + w * 0.5) - 0.5) * 0.055;
+  float crevice = clamp(cragA * 0.55 + cragB * 0.45, 0.0, 1.0);
+  return vec2(mix(softH, rockH, rockMask), crevice);
 }
 
-// Distance-attenuated geological normal perturbation (rock veins ONLY on exposed rock!).
+// Distance-attenuated photorealistic rock normal perturbation (ZERO cartoon dark tile borders!).
 vec3 microBump(vec3 p, vec3 n, float t, int sc, float rockMask, out float crackAO) {
-  float att = 1.0 - smoothstep(14.0, 90.0, t);
+  float att = 1.0 - smoothstep(18.0, 110.0, t);
   if (att <= 0.01) {
     crackAO = 1.0;
     return n;
   }
-  float e = 0.032 + 0.0005 * t;
+  float e = 0.036 + 0.0005 * t;
   vec2 s0 = surfaceDetail(p, sc, rockMask);
-  float subtleCrack = smoothstep(0.0, 0.14, s0.y) * 0.34 + 0.66;
-  crackAO = mix(1.0, subtleCrack, clamp(rockMask * att, 0.0, 1.0));
+  float subtleCrev = 0.80 + 0.20 * s0.y;
+  crackAO = mix(1.0, subtleCrev, clamp(rockMask * att, 0.0, 1.0));
   float hx = surfaceDetail(p + vec3(e, 0.0, 0.0), sc, rockMask).x;
   float hy = surfaceDetail(p + vec3(0.0, e, 0.0), sc, rockMask).x;
   float hz = surfaceDetail(p + vec3(0.0, 0.0, e), sc, rockMask).x;
   vec3 g = (vec3(hx, hy, hz) - s0.x) / e;
-  float strength = mix(0.16, (sc == 2) ? 0.42 : 0.38, rockMask);
+  float strength = mix(0.14, (sc == 2) ? 0.44 : 0.36, rockMask);
   return normalize(n - (g - n * dot(g, n)) * (strength * att));
 }
 
@@ -967,21 +943,21 @@ MatInfo evalMaterial(vec3 p, vec3 geomN, float matId, int sc, float waterY) {
     m.spec = 0.03;
     m.rockMask = 1.0 - topMask;
   } else {
-    // Aether Caldera: matte fractured granite/sandstone + soft alpine moss + smooth snow peaks.
-    vec3 darkGranite = vec3(0.11, 0.105, 0.11);
-    vec3 warmRock = mix(vec3(0.28, 0.21, 0.15), vec3(0.46, 0.34, 0.24), strata);
-    vec3 rock = mix(darkGranite, warmRock, 0.36 + 0.64 * fineStrata);
-    rock *= (0.68 + 0.38 * cracks) * (0.88 + 0.20 * speckle);
-    float mNoise = noise2(p.xz * 0.85);
-    vec3 moss = mix(vec3(0.075, 0.20, 0.055), vec3(0.185, 0.29, 0.08), mNoise);
-    float mossMask = smoothstep(0.56, 0.84, upDot) * (1.0 - smoothstep(18.0, 34.0, p.y)) * smoothstep(0.45, 1.5, p.y - waterY);
-    if (matId > 0.5) mossMask = max(mossMask, smoothstep(0.46, 0.76, upDot) * 0.86);
+    // Aether Caldera: Icelandic dark volcanic basalt + warm weathered slate strata + subtle moss + crisp distant alpine snow.
+    vec3 darkBasalt = vec3(0.065, 0.070, 0.080);
+    vec3 warmSlate = mix(vec3(0.18, 0.15, 0.13), vec3(0.32, 0.25, 0.19), strata);
+    vec3 rock = mix(darkBasalt, warmSlate, 0.34 + 0.66 * fineStrata);
+    rock *= (0.72 + 0.34 * cracks) * (0.90 + 0.18 * speckle);
+    float mNoise = fbm2(p.xz * 0.22, 3);
+    vec3 moss = mix(vec3(0.06, 0.15, 0.045), vec3(0.16, 0.24, 0.07), mNoise);
+    float mossMask = smoothstep(0.66, 0.88, upDot + (mNoise - 0.5) * 0.22) * (1.0 - smoothstep(20.0, 32.0, p.y)) * smoothstep(2.2, 5.5, p.y - waterY);
+    if (matId > 0.5) mossMask *= 0.25;
     vec3 col = mix(rock, moss, mossMask);
-    float snow = smoothstep(32.0, 50.0, p.y + (grain - 0.5) * 10.0) * smoothstep(0.26, 0.60, upDot);
+    float snow = smoothstep(30.0, 48.0, p.y + (grain - 0.5) * 8.0) * smoothstep(0.42, 0.72, upDot + (mNoise - 0.45) * 0.18);
     col = mix(col, vec3(0.90, 0.93, 0.98) * (0.95 + 0.06 * mNoise), snow);
     m.albedo = col;
-    m.roughness = mix(mix(0.86, 0.94, mossMask), 0.52, snow);
-    m.spec = mix(0.028, 0.08, snow);
+    m.roughness = mix(mix(0.84, 0.93, mossMask), 0.50, snow);
+    m.spec = mix(0.032, 0.08, snow);
     m.snowMask = snow;
     m.rockMask = (1.0 - snow) * (1.0 - mossMask);
   }
@@ -1043,19 +1019,19 @@ vec3 shadeSolid(vec3 p, vec3 rd, float t, float matId, vec3 sunDir, int sc, floa
   return diff + spec + ambient;
 }
 
-// Smooth rotated FBM wave height (zero periodic grid Moire!).
+// Smooth rotated FBM wave height (lively wind ripples, zero periodic grid Moire!).
 float waterHeight(vec2 p, float time, int sc, float dist) {
-  float amp = (sc == 4) ? 0.119 : 0.073;
+  float amp = (sc == 4) ? 0.165 : 0.135;
   float h = 0.0;
-  float f = 0.24;
+  float f = 0.34;
   float a = amp;
   vec2 q = p;
   for (int i = 0; i < 4; i++) {
-    float fade = exp(-dist * 0.014 * float(i));
-    vec2 drift = vec2(time * (0.38 + float(i) * 0.14), -time * (0.22 + float(i) * 0.09));
+    float fade = exp(-dist * 0.012 * float(i));
+    vec2 drift = vec2(time * (0.48 + float(i) * 0.18), -time * (0.28 + float(i) * 0.11));
     h += (noise2(q * f + drift) - 0.5) * a * fade;
-    q = ROT2 * q * 1.92;
-    a *= 0.48;
+    q = ROT2 * q * 1.94;
+    a *= 0.50;
   }
   return h;
 }
@@ -1080,8 +1056,8 @@ vec3 shadeWater(vec3 wp, vec3 rd, vec3 sunDir, float time, int sc, float waterY,
   // Beer-Lambert exponential absorption (turquoise shallows -> deep alpine sapphire).
   vec3 absorb = (sc == 4) ? vec3(0.32, 0.14, 0.09) : vec3(0.45, 0.11, 0.05);
   vec3 trans = exp(-absorb * depth * 0.72);
-  vec3 shallowCol = (sc == 4) ? vec3(0.03, 0.10, 0.14) : vec3(0.05, 0.30, 0.36);
-  vec3 deepCol = (sc == 4) ? vec3(0.01, 0.03, 0.06) : vec3(0.01, 0.055, 0.13);
+  vec3 shallowCol = (sc == 4) ? vec3(0.018, 0.075, 0.105) : vec3(0.022, 0.135, 0.165);
+  vec3 deepCol = (sc == 4) ? vec3(0.005, 0.016, 0.034) : vec3(0.005, 0.018, 0.042);
   vec3 waterBody = mix(deepCol, shallowCol, trans.g);
 
   // Subtle shoreline caustics/foam edge where SDF touches water.
@@ -1574,71 +1550,70 @@ fn sdCapsule(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f32) -> f32 {
 fn mapCaldera(p: vec3<f32>, fast: bool, conePad: bool) -> vec2<f32> {
   let oct = select(5, 3, fast);
   let xz = p.xz;
-  let r = length(xz);
-  let basin = smoothstep(24.0, 56.0, r) * 24.0;
-  let rimPeak = smoothstep(48.0, 120.0, r) * (34.0 + 30.0 * ridged2(xz * 0.015 + vec2<f32>(3.1, 1.7), oct));
-  let backRange = smoothstep(28.0, 135.0, -p.z) * (46.0 * ridged2(xz * 0.018 + vec2<f32>(7.4, -2.3), oct) + 12.0);
-  let sunNotch = smoothstep(0.0, 28.0, p.x) * smoothstep(-4.0, 32.0, p.z) * 0.88;
-  let frontOpen = 1.0 - max(0.80 * smoothstep(20.0, 48.0, p.z) * exp(-(p.x * p.x) * 0.0009), sunNotch);
-  var baseH = -3.8 + (basin + rimPeak) * frontOpen + backRange;
-  baseH = baseH + (fbm2(xz * 0.045 + vec2<f32>(1.2, 4.1), oct) - 0.35) * (4.0 + 0.14 * r);
-  let dTerr = (p.y - baseH) * 0.54;
+  let leftCoast = smoothstep(-14.0, -56.0, p.x + sin(p.z * 0.032) * 10.0) * smoothstep(38.0, -35.0, p.z) * 28.0;
+  let farAlps = smoothstep(-105.0, -240.0, p.z) * (58.0 * ridged2(xz * 0.0085 + vec2<f32>(4.2, -1.7), oct) + 14.0);
+  let midHeadland = smoothstep(52.0, 130.0, p.x) * smoothstep(-25.0, -140.0, p.z) * (32.0 * ridged2(xz * 0.014 + vec2<f32>(-2.1, 5.3), oct) + 8.0);
+  let coastCrag = ridged2(xz * 0.035 + vec2<f32>(1.4, 3.8), oct) * (2.2 + (leftCoast + midHeadland) * 0.34);
+  let baseH = -5.2 + leftCoast + farAlps + midHeadland + coastCrag;
+  let dTerr = (p.y - baseH) * 0.52;
 
-  let ap = p - vec3<f32>(0.0, 0.8, -6.0);
-  let warp = select((fbm3(ap * 0.11, 3) - 0.5) * 3.1 + sin(ap.y * 0.72) * 0.42, 0.0, fast);
-  let arcP = vec3<f32>(ap.x * 0.88, (ap.y - 1.5) * 0.82, ap.z * 1.15);
-  var dArch = sdTorus(vec3<f32>(arcP.x, arcP.z, arcP.y), vec2<f32>(16.2, 5.4));
-  let dUnder = 1.0 - smoothstep(-10.0, 12.0, ap.y);
-  let archStrata = select(sin(ap.y * 1.65 + noise2(ap.xz * 0.16) * 2.2) * 0.28, 0.0, fast);
-  dArch = dArch * 0.72 + warp * 0.55 + archStrata - select(0.0, 2.4, conePad);
-  let buttL = sdEllipsoid(p - vec3<f32>(-17.8, 3.0, -6.5), vec3<f32>(7.5, 11.0, 7.2)) * 0.78;
-  let buttR = sdEllipsoid(p - vec3<f32>(17.8, 3.5, -5.5), vec3<f32>(8.0, 12.0, 7.5)) * 0.78;
-  var dHero = smin(dArch, smin(buttL, buttR, 3.5), 2.8);
-  let cutPad = select(select(warp * 0.28, 0.0, fast), -1.4, conePad);
-  dHero = max(dHero, -sdEllipsoid(p - vec3<f32>(0.0, 3.2, -6.0), vec3<f32>(11.8, 10.6, 12.0)) + cutPad);
-  if (conePad) { dHero = dHero - 0.4 * dUnder; }
+  let s0 = sdCapsule(p, vec3<f32>(-26.0, -4.0, -12.0), vec3<f32>(-16.5, 13.8, -11.0), 6.4);
+  let s1 = sdCapsule(p, vec3<f32>(-16.5, 13.8, -11.0), vec3<f32>(-2.5, 18.6, -11.8), 4.3);
+  let s2 = sdCapsule(p, vec3<f32>(-2.5, 18.6, -11.8), vec3<f32>(11.5, 13.6, -10.2), 3.9);
+  let s3 = sdCapsule(p, vec3<f32>(11.5, 13.6, -10.2), vec3<f32>(16.2, -4.5, -9.2), 5.6);
+  let pinnacle = sdCapsule(p, vec3<f32>(-21.0, 9.0, -13.0), vec3<f32>(-18.5, 24.5, -14.5), 4.6);
+  var dArch = smin(smin(s0, s1, 3.6), smin(s2, s3, 3.2), 3.4);
+  dArch = smin(dArch, pinnacle, 3.0);
+  if (!fast) {
+    let erode = (fbm3(p * 0.14, 3) - 0.5) * 2.8 + (ridged2(p.xz * 0.18 + vec2<f32>(0.0, p.y * 0.12), 3) - 0.4) * 1.1;
+    let strata = sin(p.y * 1.45 + noise2(p.xz * 0.18) * 2.4) * 0.24;
+    dArch = dArch * 0.72 + erode * 0.52 + strata;
+  } else {
+    dArch = dArch * 0.72 - select(0.0, 2.6, conePad);
+  }
 
-  let b1 = sdEllipsoid(p - vec3<f32>(-12.5, 0.35, 18.5), vec3<f32>(4.2, 2.35, 3.3)) * 0.75;
-  let b2 = sdEllipsoid(p - vec3<f32>(10.8, 0.5, 16.5), vec3<f32>(5.0, 2.8, 3.8)) * 0.75;
-  let b3 = sdEllipsoid(p - vec3<f32>(15.5, 1.0, 6.0), vec3<f32>(6.2, 4.2, 5.0)) * 0.75;
-  let b4 = sdEllipsoid(p - vec3<f32>(-16.0, 0.1, 10.5), vec3<f32>(3.4, 1.65, 2.8)) * 0.75;
-  var dBoulders = min(min(b1, b2), min(b3, b4));
-  dBoulders = dBoulders + select(select((fbm3(p * 0.35, 2) - 0.5) * 0.95, 0.0, fast), -0.85, conePad);
+  let k1raw = p - vec3<f32>(-18.5, -0.9, 17.5);
+  let k1xz = rot2(k1raw.xz);
+  let sk1 = sdRoundBox(vec3<f32>(k1xz.x, k1raw.y, k1xz.y), vec3<f32>(5.6, 1.4, 2.8), 0.7) * 0.76;
+  let k2raw = p - vec3<f32>(16.8, -1.1, 14.2);
+  let k2xz = rot2(rot2(k2raw.xz));
+  let sk2 = sdRoundBox(vec3<f32>(k2xz.x, k2raw.y, k2xz.y), vec3<f32>(6.2, 1.6, 2.6), 0.7) * 0.76;
+  var dSkerry = min(sk1, sk2);
+  if (!fast) {
+    dSkerry = dSkerry + (ridged2(p.xz * 0.34, 3) - 0.5) * 1.15 + (fbm3(p * 0.42, 2) - 0.5) * 0.65;
+  } else if (conePad) {
+    dSkerry = dSkerry - 1.25;
+  }
 
-  var d = smin(dTerr, dHero, 2.6);
-  let mat = select(0.0, 1.0, dBoulders < d);
-  d = smin(d, dBoulders, 1.0) - select(0.0, 1.35, conePad);
+  var d = smin(dTerr, dArch, 3.0);
+  let mat = select(0.0, 1.0, dSkerry < d);
+  d = smin(d, dSkerry, 1.2) - select(0.0, 1.35, conePad);
   return vec2<f32>(d, mat);
 }
 
 fn mapMatterhorn(p: vec3<f32>, fast: bool, conePad: bool) -> vec2<f32> {
   let oct = select(6, 3, fast);
   let xz = p.xz;
-  let dv = xz - vec2<f32>(-4.0, 32.0);
-  let tarn = exp(-dot(dv, dv) * 0.0014);
-  let valley = smoothstep(10.0, 88.0, abs(xz.x)) * 22.0;
-  let base = 4.0 - tarn * 7.8 + valley * 0.85;
+  let dv = xz - vec2<f32>(-4.0, 26.0);
+  let tarn = exp(-dot(dv, dv) * 0.00072);
+  let valley = smoothstep(16.0, 96.0, abs(xz.x)) * 22.0;
+  let base = 4.2 - tarn * 8.8 + valley * 0.85;
   let hp = xz - vec2<f32>(3.0, -24.0);
   let hd = length(hp);
   let ang = atan2(hp.y, hp.x) + 0.38;
   let ridgeStar = 0.78 + 0.24 * pow(abs(cos(ang * 2.0)), 1.35);
-  var hornH = max(0.0, 72.0 - hd * 1.18 * ridgeStar);
-  hornH = pow(max(hornH / 72.0, 0.0), 1.32) * 72.0;
+  var hornH = max(0.0, 74.0 - hd * 1.16 * ridgeStar);
+  hornH = pow(max(hornH / 74.0, 0.0), 1.32) * 74.0;
   hornH = hornH + smoothstep(28.0, 68.0, hornH) * 2.8 * sin(hp.x * 0.07 + 0.5);
   let pL = max(0.0, 56.0 - length(xz - vec2<f32>(-58.0, -56.0)) * 0.88);
   let pR = max(0.0, 52.0 - length(xz - vec2<f32>(62.0, -64.0)) * 0.86);
   let pFar = max(0.0, 64.0 - length(xz - vec2<f32>(-22.0, -118.0)) * 0.65);
   let peaks = max(max(hornH, pFar), max(pL, pR));
-  let crag = ridged2(xz * 0.024 + vec2<f32>(2.7, -4.1), oct) * (4.0 + peaks * 0.26);
-  let micro = select((fbm2(xz * 0.09, 3) - 0.5) * 3.8, 0.0, fast);
-  let h = base + peaks + crag * (1.0 - tarn * 0.7) + micro * (1.0 - tarn * 0.8);
-  var d = (p.y - h) * 0.44;
-  let b1 = sdEllipsoid(p - vec3<f32>(-16.0, 1.8, 38.0), vec3<f32>(4.5, 2.1, 3.4)) * 0.72;
-  let b2 = sdEllipsoid(p - vec3<f32>(14.0, 1.7, 30.0), vec3<f32>(5.2, 2.4, 3.8)) * 0.72;
-  var dB = min(b1, b2) + select(select((fbm3(p * 0.36, 2) - 0.5) * 0.85, 0.0, fast), -1.65, conePad);
-  let mat = select(3.0, 1.0, dB < d);
-  d = smin(d, dB, 0.9) - select(0.0, 1.1, conePad);
-  return vec2<f32>(d, mat);
+  let crag = ridged2(xz * 0.024 + vec2<f32>(2.7, -4.1), oct) * (3.8 + peaks * 0.26);
+  let micro = select((fbm2(xz * 0.09, 3) - 0.5) * 3.4, 0.0, fast);
+  let h = base + peaks + crag * (1.0 - tarn * 0.82) + micro * (1.0 - tarn * 0.85);
+  let d = (p.y - h) * 0.44 - select(0.0, 1.25, conePad);
+  return vec2<f32>(d, 3.0);
 }
 
 fn mapCanyon(p: vec3<f32>, fast: bool, conePad: bool) -> vec2<f32> {
@@ -1966,34 +1941,30 @@ fn calcNormal(p: vec3<f32>, t: f32) -> vec3<f32> {
 }
 
 fn surfaceDetail(p: vec3<f32>, sc: i32, rockMask: f32) -> vec2<f32> {
-  let freq = select(1.05, 0.85, sc == 2);
-  let warp = (vec3<f32>(
-    fbm2(p.yz * 0.45, 2),
-    fbm2(p.zx * 0.45 + vec2<f32>(3.1, 1.7), 2),
-    fbm2(p.xy * 0.45 + vec2<f32>(7.4, 2.3), 2)
-  ) - 0.5) * 1.45;
-  let vc = voronoiCracks((p + warp) * freq);
-  let crack = (1.0 - smoothstep(0.0, 0.16, vc)) * 0.30;
-  let crag = ridged2(p.xz * 0.92 + vec2<f32>(p.y * 0.35, -p.y * 0.25), 3);
-  let sf = select(4.1, 5.8, sc == 2);
-  let strata = sin(p.y * sf + noise2(p.xz * 0.38) * 2.4) * 0.18;
-  let rockH = (crag * 0.52 + strata) * 0.70 - crack;
-  let softH = (noise2(p.xz * 1.85 + warp.xz * 0.6) - 0.5) * 0.06;
-  return vec2<f32>(mix(softH, rockH, rockMask), vc);
+  let w = (vec2<f32>(fbm2(p.xz * 0.28, 2), fbm2(p.zy * 0.28 + vec2<f32>(4.1, 2.7), 2)) - 0.5) * 1.1;
+  let cragA = ridged2(p.xz * 0.78 + w + vec2<f32>(p.y * 0.38, -p.y * 0.24), 4);
+  let cragB = ridged2(p.xy * 1.35 + w * 0.7 + vec2<f32>(0.0, p.z * 0.55), 3);
+  let sf = select(3.6, 5.6, sc == 2);
+  let strata = sin(p.y * sf + cragA * 2.6 + noise2(p.xz * 0.22) * 2.2) * 0.16;
+  let fineGrit = (noise2(p.xz * 3.8 + vec2<f32>(p.y * 2.1, -p.y * 1.4)) - 0.5) * 0.08;
+  let rockH = cragA * 0.42 + cragB * 0.24 + strata + fineGrit;
+  let softH = (noise2(p.xz * 1.75 + w * 0.5) - 0.5) * 0.055;
+  let crevice = clamp(cragA * 0.55 + cragB * 0.45, 0.0, 1.0);
+  return vec2<f32>(mix(softH, rockH, rockMask), crevice);
 }
 
 fn microBump(p: vec3<f32>, n: vec3<f32>, t: f32, sc: i32, rockMask: f32) -> vec4<f32> {
-  let att = 1.0 - smoothstep(14.0, 90.0, t);
+  let att = 1.0 - smoothstep(18.0, 110.0, t);
   if (att <= 0.01) { return vec4<f32>(n, 1.0); }
-  let e = 0.032 + 0.0005 * t;
+  let e = 0.036 + 0.0005 * t;
   let s0 = surfaceDetail(p, sc, rockMask);
-  let subtleCrack = smoothstep(0.0, 0.14, s0.y) * 0.34 + 0.66;
-  let crackAO = mix(1.0, subtleCrack, clamp(rockMask * att, 0.0, 1.0));
+  let subtleCrev = 0.80 + 0.20 * s0.y;
+  let crackAO = mix(1.0, subtleCrev, clamp(rockMask * att, 0.0, 1.0));
   let hx = surfaceDetail(p + vec3<f32>(e, 0.0, 0.0), sc, rockMask).x;
   let hy = surfaceDetail(p + vec3<f32>(0.0, e, 0.0), sc, rockMask).x;
   let hz = surfaceDetail(p + vec3<f32>(0.0, 0.0, e), sc, rockMask).x;
   let g = (vec3<f32>(hx, hy, hz) - s0.x) / e;
-  let strength = mix(0.16, select(0.38, 0.42, sc == 2), rockMask);
+  let strength = mix(0.14, select(0.36, 0.44, sc == 2), rockMask);
   return vec4<f32>(normalize(n - (g - n * dot(g, n)) * (strength * att)), crackAO);
 }
 
@@ -2092,16 +2063,16 @@ fn evalMaterial(p: vec3<f32>, geomN: vec3<f32>, matId: f32, sc: i32, waterY: f32
     m.spec = 0.03;
     m.rockMask = 1.0 - tm;
   } else {
-    let warmRock = mix(vec3<f32>(0.28, 0.21, 0.15), vec3<f32>(0.46, 0.34, 0.24), strata);
-    let rock = mix(vec3<f32>(0.11, 0.105, 0.11), warmRock, 0.36 + 0.64 * fineStrata) * (0.68 + 0.38 * cracks) * (0.88 + 0.20 * speckle);
-    let mNoise = noise2(p.xz * 0.85);
-    let moss = mix(vec3<f32>(0.075, 0.20, 0.055), vec3<f32>(0.185, 0.29, 0.08), mNoise);
-    var mm = smoothstep(0.56, 0.84, upDot) * (1.0 - smoothstep(18.0, 34.0, p.y)) * smoothstep(0.45, 1.5, p.y - waterY);
-    if (matId > 0.5) { mm = max(mm, smoothstep(0.46, 0.76, upDot) * 0.86); }
-    let snow = smoothstep(32.0, 50.0, p.y + (grain - 0.5) * 10.0) * smoothstep(0.26, 0.60, upDot);
+    let warmSlate = mix(vec3<f32>(0.18, 0.15, 0.13), vec3<f32>(0.32, 0.25, 0.19), strata);
+    let rock = mix(vec3<f32>(0.065, 0.070, 0.080), warmSlate, 0.34 + 0.66 * fineStrata) * (0.72 + 0.34 * cracks) * (0.90 + 0.18 * speckle);
+    let mNoise = fbm2(p.xz * 0.22, 3);
+    let moss = mix(vec3<f32>(0.06, 0.15, 0.045), vec3<f32>(0.16, 0.24, 0.07), mNoise);
+    var mm = smoothstep(0.66, 0.88, upDot + (mNoise - 0.5) * 0.22) * (1.0 - smoothstep(20.0, 32.0, p.y)) * smoothstep(2.2, 5.5, p.y - waterY);
+    if (matId > 0.5) { mm = mm * 0.25; }
+    let snow = smoothstep(30.0, 48.0, p.y + (grain - 0.5) * 8.0) * smoothstep(0.42, 0.72, upDot + (mNoise - 0.45) * 0.18);
     m.albedo = mix(mix(rock, moss, mm), vec3<f32>(0.90, 0.93, 0.98) * (0.95 + 0.06 * mNoise), snow);
-    m.roughness = mix(mix(0.86, 0.94, mm), 0.52, snow);
-    m.spec = mix(0.028, 0.08, snow);
+    m.roughness = mix(mix(0.84, 0.93, mm), 0.50, snow);
+    m.spec = mix(0.032, 0.08, snow);
     m.snowMask = snow;
     m.rockMask = (1.0 - snow) * (1.0 - mm);
   }
@@ -2155,18 +2126,18 @@ fn shadeSolid(p: vec3<f32>, rd: vec3<f32>, t: f32, matId: f32, sunDir: vec3<f32>
 }
 
 fn waterHeight(p_in: vec2<f32>, time: f32, sc: i32, dist: f32) -> f32 {
-  let amp = select(0.073, 0.119, sc == 4);
+  let amp = select(0.135, 0.165, sc == 4);
   var h: f32 = 0.0;
-  let f: f32 = 0.24;
+  let f: f32 = 0.34;
   var a: f32 = amp;
   var q = p_in;
   for (var i: i32 = 0; i < 4; i = i + 1) {
     let fi = f32(i);
-    let fade = exp(-dist * 0.014 * fi);
-    let drift = vec2<f32>(time * (0.38 + fi * 0.14), -time * (0.22 + fi * 0.09));
+    let fade = exp(-dist * 0.012 * fi);
+    let drift = vec2<f32>(time * (0.48 + fi * 0.18), -time * (0.28 + fi * 0.11));
     h = h + (noise2(q * f + drift) - 0.5) * a * fade;
-    q = rot2(q) * 1.92;
-    a = a * 0.48;
+    q = rot2(q) * 1.94;
+    a = a * 0.50;
   }
   return h;
 }
@@ -2187,8 +2158,8 @@ fn shadeWater(wp: vec3<f32>, rd: vec3<f32>, sunDir: vec3<f32>, time: f32, sc: i3
   let depth = clamp(bedDist * 1.4, 0.0, 14.0);
   let absorb = select(vec3<f32>(0.45, 0.11, 0.05), vec3<f32>(0.32, 0.14, 0.09), sc == 4);
   let trans = exp(-absorb * depth * 0.72);
-  let shallowCol = select(vec3<f32>(0.05, 0.30, 0.36), vec3<f32>(0.03, 0.10, 0.14), sc == 4);
-  let deepCol = select(vec3<f32>(0.01, 0.055, 0.13), vec3<f32>(0.01, 0.03, 0.06), sc == 4);
+  let shallowCol = select(vec3<f32>(0.022, 0.135, 0.165), vec3<f32>(0.018, 0.075, 0.105), sc == 4);
+  let deepCol = select(vec3<f32>(0.005, 0.018, 0.042), vec3<f32>(0.005, 0.016, 0.034), sc == 4);
   var waterBody = mix(deepCol, shallowCol, trans.g);
   let foamEdge = (1.0 - smoothstep(0.05, 0.65, bedDist)) * (0.45 + 0.55 * noise2(wp.xz * 2.1 + time * 0.35));
   waterBody = mix(waterBody, vec3<f32>(0.75, 0.85, 0.90), foamEdge * 0.28);
