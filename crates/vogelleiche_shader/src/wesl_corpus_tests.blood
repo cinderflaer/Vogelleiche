@@ -1,0 +1,96 @@
+namespace vogelleiche_shader
+
+priv fn collect_wesl_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(dir))
+    let .Ok(list) = entries else { return }
+    for e in list {
+        let name = e.name
+        if name == "." || name == ".." {
+            continue
+        }
+        let full = "$dir/$name"
+        if e.kind == .Dir {
+            collect_wesl_files(full, mut out)
+        } else if name.ends_with(".wesl") {
+            out.push(full)
+        }
+    }
+}
+
+test "wesl corpus scans all 168 bundled shaders and compiles expanded wgsl features" {
+    provide { std.sys.Host } {
+        let paths: Vec<str> = []
+        collect_wesl_files("crates", mut paths)
+        if paths.is_empty() {
+            collect_wesl_files("../../crates", mut paths)
+        }
+        assert(paths.len() == 168)
+
+        let preprocessed_ok: u64 = 0
+        let tokenized_ok: u64 = 0
+        let with_entry: u64 = 0
+        let pp = ShaderPreprocessor.new()
+        for p in paths {
+            let src_opt: Option<str> = try std.sys.Fs.read_text(p)
+            let .Some(src) = src_opt else { continue }
+            if src.contains("@vertex") || src.contains("@fragment") || src.contains("@compute") {
+                with_entry += 1
+            }
+            // Strip #import lines for standalone directive balance verification.
+            let stripped_lines: Vec<str> = []
+            for line in src.lines() {
+                if !line.trim().starts_with("#import ") {
+                    stripped_lines.push(line.clone())
+                }
+            }
+            let stripped = std.text.join(stripped_lines, "\n")
+            if (try pp.process(stripped, [])) is .Ok(out) {
+                preprocessed_ok += 1
+                if (try tokenize_wgsl(out)) is .Ok(toks) {
+                    if toks.len() > 0 {
+                        tokenized_ok += 1
+                    }
+                }
+            }
+        }
+        assert(preprocessed_ok >= 100)
+        assert(tokenized_ok >= 10)
+        assert(with_entry >= 40)
+    }
+
+    // Expanded WGSL feature test: #import, var<private>, mat3x3, textureSample, for, switch.
+    let pp2 = ShaderPreprocessor.new()
+    pp2.add_module("vl::common", "var<private> g_bias: f32 = 0.05;\n")
+    let frag_src = """
+#import vl::common
+@group(0) @binding(0) var u_tex: texture_2d<f32>;
+@group(0) @binding(1) var u_samp: sampler;
+
+@fragment
+fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let basis = mat3x3<f32>(
+        vec3<f32>(1.0, 0.0, 0.0),
+        vec3<f32>(0.0, 1.0, 0.0),
+        vec3<f32>(0.0, 0.0, 1.0),
+    );
+    let n = basis * vec3<f32>(uv.x, uv.y, 1.0);
+    let texel = textureSample(u_tex, u_samp, uv);
+    var acc: f32 = g_bias;
+    for (var i: i32 = 0; i < 4; i += 1) {
+        switch (i) {
+            case 0, 2: {
+                acc += 0.1;
+            }
+            default: {
+                acc += 0.05;
+            }
+        }
+    }
+    let shade = clamp(floor(n.z) + fract(acc), 0.0, 1.0);
+    return vec4<f32>(texel.rgb * shade, texel.a);
+}
+"""
+    let .Ok(spv) = (try compile_wgsl_with_preprocessor(frag_src, pp2, [])) else { assert(false); return }
+    let .Ok(h) = (try validate_spirv(spv.view_of())) else { assert(false); return }
+    assert(h.magic == SPIRV_MAGIC && h.version == SPIRV_VERSION_1_3 && h.has_entry_point)
+}

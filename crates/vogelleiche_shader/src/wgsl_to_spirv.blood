@@ -212,7 +212,10 @@ priv enum WgslType {
     Vec3F
     Vec4F
     Vec3U
+    Mat3F
     Mat4F
+    Texture2DF
+    Sampler
     RuntimeArray(str)
     Struct(str)
 }
@@ -221,6 +224,7 @@ priv enum WgslType {
 priv enum WgslAddrSpace {
     Uniform
     Storage
+    Private
 }
 
 @derive(Copy, Eq)
@@ -249,6 +253,7 @@ priv struct WgslGlobal {
     group: u32
     binding: u32
     ty: WgslType
+    init: Option<WgslExpr>
 }
 
 priv struct WgslParam {
@@ -279,6 +284,8 @@ priv enum WgslStmt {
     Assign { target: WgslExpr, value: WgslExpr }
     CompoundAssign { op: str, target: WgslExpr, value: WgslExpr }
     If { cond: WgslExpr, then_body: Vec<WgslStmt>, else_body: Vec<WgslStmt> }
+    For { init: Option<Box<WgslStmt>>, cond: Option<WgslExpr>, update: Option<Box<WgslStmt>>, body: Vec<WgslStmt> }
+    Switch { expr: WgslExpr, cases: Vec<(Vec<i32>, Vec<WgslStmt>)>, default_body: Vec<WgslStmt> }
     Return(Option<WgslExpr>)
     Expr(WgslExpr)
 }
@@ -400,8 +407,10 @@ priv fn WgslParser.parse_type(mut p: WgslParser) -> WgslType fails { WgslCompile
     if name == "vec3f" { return .Vec3F }
     if name == "vec4f" { return .Vec4F }
     if name == "vec3u" { return .Vec3U }
+    if name == "mat3x3f" { return .Mat3F }
     if name == "mat4x4f" { return .Mat4F }
-    if name == "vec2" || name == "vec3" || name == "vec4" || name == "mat4x4" || name == "array" {
+    if name == "sampler" { return .Sampler }
+    if name == "vec2" || name == "vec3" || name == "vec4" || name == "mat3x3" || name == "mat4x4" || name == "texture_2d" || name == "array" {
         if p.peek() == .Lt {
             let _ = p.advance()
             let inner = p.expect_ident()?
@@ -410,7 +419,9 @@ priv fn WgslParser.parse_type(mut p: WgslParser) -> WgslType fails { WgslCompile
             if name == "vec3" && inner == "f32" { return .Vec3F }
             if name == "vec4" && inner == "f32" { return .Vec4F }
             if name == "vec3" && inner == "u32" { return .Vec3U }
+            if name == "mat3x3" && inner == "f32" { return .Mat3F }
             if name == "mat4x4" && inner == "f32" { return .Mat4F }
+            if name == "texture_2d" && inner == "f32" { return .Texture2DF }
             if name == "array" { return .RuntimeArray(inner) }
             fail wgsl_err("unsupported generic type $name<$inner>", p.cur_pos())
         }
@@ -515,7 +526,7 @@ priv fn WgslParser.parse_primary(mut p: WgslParser) -> WgslExpr fails { WgslComp
             if name == "false" { return .BoolLit(false) }
             // Handle generic constructor like vec3<f32>(...) or vec4<f32>(...)
             let call_name = name.clone()
-            if (name == "vec2" || name == "vec3" || name == "vec4" || name == "mat4x4") && p.peek() == .Lt {
+            if (name == "vec2" || name == "vec3" || name == "vec4" || name == "mat3x3" || name == "mat4x4") && p.peek() == .Lt {
                 let _ = p.advance()
                 let inner = p.expect_ident()?
                 p.expect(.Gt)?
@@ -684,6 +695,106 @@ priv fn WgslParser.parse_stmt(mut p: WgslParser) -> WgslStmt fails { WgslCompile
         }
         return .If { cond, then_body, else_body }
     }
+    if p.peek() == .Ident("for") {
+        let _ = p.advance()
+        p.expect(.LParen)?
+        let init: Option<Box<WgslStmt>> = .None
+        if p.peek() == .Semi {
+            let _ = p.advance()
+        } else {
+            init = .Some(Box.new(p.parse_stmt()?))
+        }
+        let cond: Option<WgslExpr> = .None
+        if p.peek() != .Semi {
+            cond = .Some(p.parse_expr()?)
+        }
+        p.expect(.Semi)?
+        let update: Option<Box<WgslStmt>> = .None
+        if p.peek() != .RParen {
+            let ulhs = p.parse_expr()?
+            let upd: WgslStmt = match p.peek() {
+                .Eq => {
+                    let _ = p.advance()
+                    let rhs = p.parse_expr()?
+                    .Assign { target: move ulhs, value: move rhs }
+                }
+                .PlusEq => {
+                    let _ = p.advance()
+                    let rhs = p.parse_expr()?
+                    .CompoundAssign { op: "+", target: move ulhs, value: move rhs }
+                }
+                .MinusEq => {
+                    let _ = p.advance()
+                    let rhs = p.parse_expr()?
+                    .CompoundAssign { op: "-", target: move ulhs, value: move rhs }
+                }
+                .StarEq => {
+                    let _ = p.advance()
+                    let rhs = p.parse_expr()?
+                    .CompoundAssign { op: "*", target: move ulhs, value: move rhs }
+                }
+                .SlashEq => {
+                    let _ = p.advance()
+                    let rhs = p.parse_expr()?
+                    .CompoundAssign { op: "/", target: move ulhs, value: move rhs }
+                }
+                _ => .Expr(move ulhs)
+            }
+            update = .Some(Box.new(move upd))
+        }
+        p.expect(.RParen)?
+        let body = p.parse_block()?
+        return .For { init, cond, update, body }
+    }
+    if p.peek() == .Ident("switch") {
+        let _ = p.advance()
+        let has_paren = false
+        if p.peek() == .LParen {
+            has_paren = true
+            let _ = p.advance()
+        }
+        let expr = p.parse_expr()?
+        if has_paren { p.expect(.RParen)? }
+        p.expect(.LBrace)?
+        let cases: Vec<(Vec<i32>, Vec<WgslStmt>)> = []
+        let default_body: Vec<WgslStmt> = []
+        while p.peek() != .RBrace && p.peek() != .Eof {
+            if p.peek() == .Ident("case") {
+                let _ = p.advance()
+                let vals: Vec<i32> = []
+                loop {
+                    let neg = false
+                    if p.peek() == .Minus {
+                        neg = true
+                        let _ = p.advance()
+                    }
+                    let tok = p.advance()
+                    let v: i32 = match tok {
+                        .Int(iv) => iv
+                        .Uint(uv) => uv.to_i32()
+                        _ => fail wgsl_err("expected integer case selector", p.cur_pos())
+                    }
+                    vals.push(if neg { -v } else { v })
+                    if p.peek() == .Comma {
+                        let _ = p.advance()
+                    } else {
+                        break
+                    }
+                }
+                if p.peek() == .Colon { let _ = p.advance() }
+                let cbody = p.parse_block()?
+                cases.push((vals, cbody))
+            } else if p.peek() == .Ident("default") {
+                let _ = p.advance()
+                if p.peek() == .Colon { let _ = p.advance() }
+                default_body = p.parse_block()?
+            } else {
+                fail wgsl_err("expected case or default in switch", p.cur_pos())
+            }
+        }
+        p.expect(.RBrace)?
+        return .Switch { expr, cases, default_body }
+    }
 
     let lhs = p.parse_expr()?
     match p.peek() {
@@ -764,6 +875,8 @@ priv fn parse_wgsl_module(src: str) -> WgslModule fails { WgslCompileError } {
                 let sp = p.expect_ident()?
                 if sp == "storage" {
                     addr = .Storage
+                } else if sp == "private" {
+                    addr = .Private
                 }
                 if p.peek() == .Comma {
                     let _ = p.advance()
@@ -774,6 +887,11 @@ priv fn parse_wgsl_module(src: str) -> WgslModule fails { WgslCompileError } {
             let gname = p.expect_ident()?
             p.expect(.Colon)?
             let gty = p.parse_type()?
+            let ginit: Option<WgslExpr> = .None
+            if p.peek() == .Eq {
+                let _ = p.advance()
+                ginit = .Some(p.parse_expr()?)
+            }
             p.expect(.Semi)?
             mod_ast.globals.push(WgslGlobal {
                 name: gname
@@ -781,6 +899,7 @@ priv fn parse_wgsl_module(src: str) -> WgslModule fails { WgslCompileError } {
                 group: attrs.group.unwrap_or(0)
                 binding: attrs.binding.unwrap_or(0)
                 ty: gty
+                init: ginit
             })
             continue
         }
@@ -881,7 +1000,11 @@ priv struct WgslCodegen {
     vec3f_ty: u32
     vec4f_ty: u32
     vec3u_ty: u32
+    mat3f_ty: u32
     mat4f_ty: u32
+    img2d_ty: u32
+    sampler_ty: u32
+    sampled_img_ty: u32
     ptr_cache: Vec<TypeEntry>
     const_cache: Vec<ConstEntry>
     struct_ids: Vec<StructIdEntry>
@@ -922,7 +1045,10 @@ priv fn wgsl_type_size_align(ast: WgslModule, ty: WgslType) -> (u32, u32) {
         .Vec3F => (12, 16)
         .Vec4F => (16, 16)
         .Vec3U => (12, 16)
+        .Mat3F => (48, 16)
         .Mat4F => (64, 16)
+        .Texture2DF => (0, 4)
+        .Sampler => (0, 4)
         .RuntimeArray(_) => (0, 16)
         .Struct(name) => {
             if find_struct_def(ast, name) is .Some(sd) {
@@ -1007,7 +1133,10 @@ priv fn WgslCodegen.spv_ty(mut cg: WgslCodegen, ty: WgslType) -> u32 fails { Wgs
         .Vec3F => cg.vec3f_ty
         .Vec4F => cg.vec4f_ty
         .Vec3U => cg.vec3u_ty
+        .Mat3F => cg.mat3f_ty
         .Mat4F => cg.mat4f_ty
+        .Texture2DF => cg.img2d_ty
+        .Sampler => cg.sampler_ty
         .RuntimeArray(elem_name) => {
             if find_type_entry(cg.rt_arr_cache.view_of(), elem_name) is .Some(id) {
                 return id
@@ -1056,7 +1185,7 @@ priv fn WgslCodegen.emit_struct_ty(mut cg: WgslCodegen, name: str, as_block: boo
         let align = if al > 0 { al } else { 4 }
         let rem = off % align
         if rem != 0 { off += align - rem }
-        if field_types[i] == .Mat4F {
+        if field_types[i] == .Mat4F || field_types[i] == .Mat3F {
             cg.b.member_decorate(sid, i.to_u32(), DECO_COL_MAJOR)
             cg.b.member_decorate1(sid, i.to_u32(), DECO_MATRIX_STRIDE, 16)
         }
@@ -1078,7 +1207,10 @@ priv fn clone_wgsl_type(ty: WgslType) -> WgslType {
         .Vec3F => .Vec3F
         .Vec4F => .Vec4F
         .Vec3U => .Vec3U
+        .Mat3F => .Mat3F
         .Mat4F => .Mat4F
+        .Texture2DF => .Texture2DF
+        .Sampler => .Sampler
         .RuntimeArray(s) => .RuntimeArray(s.clone())
         .Struct(s) => .Struct(s.clone())
     }
@@ -1325,6 +1457,9 @@ priv fn WgslCodegen.emit_bin(
     if op == "*" && lty == .Mat4F && rty == .Vec4F {
         return (cg.b.op_mat_mul_vec(cg.vec4f_ty, lid, rid), .Vec4F)
     }
+    if op == "*" && lty == .Mat3F && rty == .Vec3F {
+        return (cg.b.op_mat_mul_vec(cg.vec3f_ty, lid, rid), .Vec3F)
+    }
     if op == "*" && is_float_vec_or_scalar(lty) && lty != .F32 && rty == .F32 {
         let tid = cg.spv_ty(lty)?
         return (cg.b.op_vec_scale(tid, lid, rid), clone_wgsl_type(lty))
@@ -1378,6 +1513,34 @@ priv fn WgslCodegen.emit_call(
     // Struct return constructor (e.g. VsOut(pos, color))
     if find_struct_def(cg.ast, name).is_some() {
         return (0, .Struct(name.clone()))
+    }
+    // mat3x3<f32>(c0, c1, c2) constructor
+    if (name == "mat3x3_f32" || name == "mat3x3f") && args.len() == 3 {
+        let (c0, _) = cg.eval_expr(args[0])?
+        let (c1, _) = cg.eval_expr(args[1])?
+        let (c2, _) = cg.eval_expr(args[2])?
+        return (cg.b.op_composite_construct(cg.mat3f_ty, [c0, c1, c2]), .Mat3F)
+    }
+    // textureSample(tex, samp, uv)
+    if name == "textureSample" && args.len() == 3 {
+        let (img_id, _) = cg.eval_expr(args[0])?
+        let (samp_id, _) = cg.eval_expr(args[1])?
+        let (uv_id, _) = cg.eval_expr(args[2])?
+        let si = cg.b.op_sampled_image(cg.sampled_img_ty, img_id, samp_id)
+        return (cg.b.op_image_sample_implicit_lod(cg.vec4f_ty, si, uv_id), .Vec4F)
+    }
+    if name == "cross" && args.len() == 2 {
+        let (a, _) = cg.eval_expr(args[0])?
+        let (c, _) = cg.eval_expr(args[1])?
+        return (cg.b.op_ext2(cg.vec3f_ty, cg.ext, GLSL_CROSS, a, c), .Vec3F)
+    }
+    if name == "floor" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_FLOOR, a), ty)
+    }
+    if name == "fract" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_FRACT, a), ty)
     }
     // Vector constructors
     let target_len: u32 = if name == "vec2_f32" || name == "vec2f" { 2 }
@@ -1582,6 +1745,84 @@ priv fn WgslCodegen.emit_stmt(mut cg: WgslCodegen, stmt: WgslStmt) fails { WgslC
             cg.b.label(merge_lbl)
             cg.terminated = false
         }
+        .For { init, cond, update, body } => {
+            if init is .Some(init_box) {
+                cg.emit_stmt(init_box.view())?
+            }
+            let hdr_lbl = cg.b.alloc_id()
+            let body_lbl = cg.b.alloc_id()
+            let cont_lbl = cg.b.alloc_id()
+            let after_lbl = cg.b.alloc_id()
+            cg.b.op_branch(hdr_lbl)
+            cg.b.label(hdr_lbl)
+            let cond_id = if cond is .Some(c_expr) {
+                let (cid, _) = cg.eval_expr(c_expr)?
+                cid
+            } else {
+                cg.const_bool(true)
+            }
+            cg.b.op_loop_merge(after_lbl, cont_lbl)
+            cg.b.op_branch_cond(cond_id, body_lbl, after_lbl)
+
+            cg.b.label(body_lbl)
+            cg.terminated = false
+            for s in body {
+                cg.emit_stmt(s)?
+            }
+            if !cg.terminated {
+                cg.b.op_branch(cont_lbl)
+            }
+
+            cg.b.label(cont_lbl)
+            cg.terminated = false
+            if update is .Some(u_box) {
+                cg.emit_stmt(u_box.view())?
+            }
+            cg.b.op_branch(hdr_lbl)
+
+            cg.b.label(after_lbl)
+            cg.terminated = false
+        }
+        .Switch { expr, cases, default_body } => {
+            let (sel_id, _) = cg.eval_expr(expr)?
+            let merge_lbl = cg.b.alloc_id()
+            let default_lbl = cg.b.alloc_id()
+            let targets: Vec<u32> = []
+            let case_lbls: Vec<u32> = []
+            for c in cases {
+                let clbl = cg.b.alloc_id()
+                case_lbls.push(clbl)
+                for v in c.0 {
+                    targets.push(v.to_u32())
+                    targets.push(clbl)
+                }
+            }
+            cg.b.op_selection_merge(merge_lbl)
+            cg.b.op_switch(sel_id, default_lbl, targets.view_of())
+
+            for i in 0..cases.len() {
+                cg.b.label(case_lbls[i])
+                cg.terminated = false
+                for s in cases[i].1 {
+                    cg.emit_stmt(s)?
+                }
+                if !cg.terminated {
+                    cg.b.op_branch(merge_lbl)
+                }
+            }
+
+            cg.b.label(default_lbl)
+            cg.terminated = false
+            for s in default_body {
+                cg.emit_stmt(s)?
+            }
+            if !cg.terminated {
+                cg.b.op_branch(merge_lbl)
+            }
+
+            cg.b.label(merge_lbl)
+            cg.terminated = false
+        }
         .Return(opt_e) => {
             if opt_e is .Some(e) {
                 match e {
@@ -1649,7 +1890,11 @@ pub fn compile_wgsl_to_spirv(source: str) -> Vec<u8> fails { WgslCompileError } 
     let vec3f_ty = b.type_vec(f32_ty, 3)
     let vec4f_ty = b.type_vec(f32_ty, 4)
     let vec3u_ty = b.type_vec(u32_ty, 3)
+    let mat3f_ty = b.type_mat(vec3f_ty, 3)
     let mat4f_ty = b.type_mat(vec4f_ty, 4)
+    let img2d_ty = b.type_image_2d(f32_ty)
+    let sampler_ty = b.type_sampler()
+    let sampled_img_ty = b.type_sampled_image(img2d_ty)
     let fn_ty = b.type_fn_void(void_ty)
 
     let cg = WgslCodegen {
@@ -1665,7 +1910,11 @@ pub fn compile_wgsl_to_spirv(source: str) -> Vec<u8> fails { WgslCompileError } 
         vec3f_ty
         vec4f_ty
         vec3u_ty
+        mat3f_ty
         mat4f_ty
+        img2d_ty
+        sampler_ty
+        sampled_img_ty
         ptr_cache: []
         const_cache: []
         struct_ids: []
@@ -1677,23 +1926,58 @@ pub fn compile_wgsl_to_spirv(source: str) -> Vec<u8> fails { WgslCompileError } 
         terminated: false
     }
 
-    // Emit global uniform / storage bindings
-    let globals: Vec<WgslGlobal> = []
-    for g in cg.ast.globals {
-        globals.push(WgslGlobal {
-            name: g.name.clone()
-            addr: g.addr
-            group: g.group
-            binding: g.binding
-            ty: clone_wgsl_type(g.ty)
-        })
-    }
-    for g in globals {
-        let sc: u32 = match g.addr {
+    // Emit global uniform / storage / private / texture / sampler bindings
+    let globals = std.mem.take(mut cg.ast.globals)
+    let private_inits: Vec<(u32, WgslExpr)> = []
+    for gi in 0..globals.len() {
+        let g_name = globals[gi].name.clone()
+        let g_addr = globals[gi].addr
+        let g_group = globals[gi].group
+        let g_binding = globals[gi].binding
+        let g_ty = clone_wgsl_type(globals[gi].ty)
+        if g_ty == .Texture2DF || g_ty == .Sampler {
+            let inner = cg.spv_ty(clone_wgsl_type(g_ty))?
+            let ptr_t = cg.ptr_ty(SC_UNIFORM_CONSTANT, inner)
+            let gv = cg.b.global_var(ptr_t, SC_UNIFORM_CONSTANT)
+            cg.b.name(gv, g_name)
+            cg.b.decorate1(gv, DECO_DESCRIPTOR_SET, g_group)
+            cg.b.decorate1(gv, DECO_BINDING, g_binding)
+            cg.symbols.push(SymBinding {
+                name: g_name.clone()
+                ty: g_ty
+                spv_id: gv
+                is_ptr: true
+                storage_class: SC_UNIFORM_CONSTANT
+                struct_param_name: ""
+                field_name: ""
+            })
+            continue
+        }
+        if g_addr == .Private {
+            let inner = cg.spv_ty(clone_wgsl_type(g_ty))?
+            let ptr_t = cg.ptr_ty(SC_PRIVATE, inner)
+            let gv = cg.b.global_var(ptr_t, SC_PRIVATE)
+            cg.b.name(gv, g_name)
+            if std.mem.replace(mut globals[gi].init, .None) is .Some(ie) {
+                private_inits.push((gv, move ie))
+            }
+            cg.symbols.push(SymBinding {
+                name: g_name.clone()
+                ty: g_ty
+                spv_id: gv
+                is_ptr: true
+                storage_class: SC_PRIVATE
+                struct_param_name: ""
+                field_name: ""
+            })
+            continue
+        }
+        let sc: u32 = match g_addr {
             .Uniform => SC_UNIFORM
             .Storage => SC_STORAGE_BUFFER
+            .Private => SC_PRIVATE
         }
-        let gty_id = match g.ty {
+        let gty_id = match g_ty {
             .Struct(sname) => cg.emit_struct_ty(sname, true)?
             .RuntimeArray(elem) => {
                 let arr_id = cg.spv_ty(.RuntimeArray(elem.clone()))?
@@ -1703,7 +1987,7 @@ pub fn compile_wgsl_to_spirv(source: str) -> Vec<u8> fails { WgslCompileError } 
                 wrap
             }
             _ => {
-                let inner = cg.spv_ty(clone_wgsl_type(g.ty))?
+                let inner = cg.spv_ty(clone_wgsl_type(g_ty))?
                 let wrap = cg.b.type_struct([inner])
                 cg.b.decorate(wrap, DECO_BLOCK)
                 cg.b.member_decorate1(wrap, 0, DECO_OFFSET, 0)
@@ -1712,12 +1996,12 @@ pub fn compile_wgsl_to_spirv(source: str) -> Vec<u8> fails { WgslCompileError } 
         }
         let ptr_t = cg.ptr_ty(sc, gty_id)
         let gv = cg.b.global_var(ptr_t, sc)
-        cg.b.name(gv, g.name)
-        cg.b.decorate1(gv, DECO_DESCRIPTOR_SET, g.group)
-        cg.b.decorate1(gv, DECO_BINDING, g.binding)
+        cg.b.name(gv, g_name)
+        cg.b.decorate1(gv, DECO_DESCRIPTOR_SET, g_group)
+        cg.b.decorate1(gv, DECO_BINDING, g_binding)
         cg.symbols.push(SymBinding {
-            name: g.name.clone()
-            ty: clone_wgsl_type(g.ty)
+            name: g_name.clone()
+            ty: g_ty
             spv_id: gv
             is_ptr: true
             storage_class: sc
@@ -1829,6 +2113,10 @@ pub fn compile_wgsl_to_spirv(source: str) -> Vec<u8> fails { WgslCompileError } 
     // Emit function body into temporary words, then prepend hoisted Function variables at entry top.
     let saved_body = std.mem.take(mut cg.b.fn_words)
     let _ = saved_body
+    for pi in private_inits {
+        let (init_val, _) = cg.eval_expr(pi.1)?
+        cg.b.op_store(pi.0, init_val)
+    }
     for stmt in entry.body {
         cg.emit_stmt(stmt)?
     }
@@ -1852,6 +2140,15 @@ pub fn compile_wgsl_to_spirv(source: str) -> Vec<u8> fails { WgslCompileError } 
 /// Runs `ShaderPreprocessor` with `defs`, then compiles the resulting WGSL/WESL into SPIR-V 1.3.
 pub fn compile_wgsl_with_defs(source: str, defs: [ShaderDefVal]) -> Vec<u8> fails { WgslCompileError } {
     let pp = ShaderPreprocessor.new()
+    compile_wgsl_with_preprocessor(source, pp, defs)?
+}
+
+/// Runs a caller-configured `ShaderPreprocessor` (with `#import` modules) and compiles to SPIR-V 1.3.
+pub fn compile_wgsl_with_preprocessor(
+    source: str,
+    pp: ShaderPreprocessor,
+    defs: [ShaderDefVal],
+) -> Vec<u8> fails { WgslCompileError } {
     let processed = (try pp.process(source, defs))
     let .Ok(wgsl) = processed else {
         fail wgsl_err("shader preprocessing failed", 0)
