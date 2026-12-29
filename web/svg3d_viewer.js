@@ -4,7 +4,7 @@
   const V3P_MAGIC = 0x31503356; // "V3P1" little-endian
   const DEFAULT_CREASE_DEG = 32.0;
   const PATCHES_PER_ROW = 256; // 256 * 6 = 1536 px wide RGBA32F (fits 2048+ GPUs)
-  const MAX_TOTAL_DOTS = 2600000;
+  const MAX_TOTAL_DOTS = 2800000;
   const MAX_REFL_DOTS = 420000;
 
   // Subdivision tiers (triangular lattice K = (S+1)*(S+2)/2 points/patch)
@@ -1123,20 +1123,25 @@ void main() {
     return;
   }
 
-  // Tightly compute screen-space max edge length to auto-fit sub-pixel gl_PointSize
+  // Tightly compute screen-space max edge length to auto-fit seamless gl_PointSize
   vec4 c0 = uViewProj * vec4(p0, 1.0);
   vec4 c1 = uViewProj * vec4(p1, 1.0);
   vec4 c2 = uViewProj * vec4(p2, 1.0);
-  vec2 s0 = (c0.xy / max(c0.w, 0.001)) * 0.5 * uViewport;
-  vec2 s1 = (c1.xy / max(c1.w, 0.001)) * 0.5 * uViewport;
-  vec2 s2 = (c2.xy / max(c2.w, 0.001)) * 0.5 * uViewport;
-  float ePx = max(length(s1 - s0), max(length(s2 - s1), length(s0 - s2)));
+  float ePx;
+  if (c0.w > 0.05 && c1.w > 0.05 && c2.w > 0.05) {
+    vec2 s0 = (c0.xy / c0.w) * 0.5 * uViewport;
+    vec2 s1 = (c1.xy / c1.w) * 0.5 * uViewport;
+    vec2 s2 = (c2.xy / c2.w) * 0.5 * uViewport;
+    ePx = max(length(s1 - s0), max(length(s2 - s1), length(s0 - s2)));
+  } else {
+    ePx = float(max(uSubdiv, 1)) * 2.0;
+  }
   float spacingPx = ePx * invS;
 
-  // Keep points razor-sharp (1.35 - 2.75 px at normal density; zero gaps, zero blobs!)
-  float ptSize = clamp(spacingPx * 1.32 + 0.52, 1.36, 2.75) * uPointScale;
+  // Seamless adaptive tangent-plane point size (no 2.75px cap -> zero gaps at 20x-80x macro!)
+  float ptSize = clamp(spacingPx * 1.48 + 0.60, 1.50, 22.0) * uPointScale;
   bool onEdge = (u < 1e-4) || (v < 1e-4) || (w < 1e-4);
-  if (onEdge) ptSize = max(1.18, ptSize * 0.86);
+  if (onEdge && spacingPx <= 1.2) ptSize = max(1.35, ptSize * 0.90);
 
   gl_Position = clipPos;
   gl_PointSize = ptSize;
@@ -1250,7 +1255,7 @@ void main() {
     if (tHit > 0.0005) {
       vec3 pExact = uCamPos + rayDir * tHit;
       vec3 disp = pExact - vWorldPos;
-      float maxDisp = tCenter * 0.018;
+      float maxDisp = tCenter * 0.032;
       if (dot(disp, disp) <= maxDisp * maxDisp) {
         vec4 clipExact = uViewProj * vec4(pExact, 1.0);
         if (clipExact.w > 0.0005) {
@@ -2089,6 +2094,7 @@ void main() {
     let currentSet = null;
     let tierBuckets = [];
     let tierCounts = new Int32Array(DOT_TIERS.length);
+    const tierEff = new Int32Array(DOT_TIERS.length);
     let ready = false;
     let initPromise = null;
     let visible = false;
@@ -2386,21 +2392,27 @@ void main() {
         visibleCount++;
       }
 
-      let totalDots = 0;
-      for (let t = 0; t < DOT_TIERS.length; t++) {
-        totalDots += tierCounts[t] * DOT_TIERS[t].k;
-      }
-      let tierShift = 0;
-      while (totalDots > budget && tierShift < 4) {
-        tierShift++;
-        totalDots = 0;
-        for (let t = 0; t < DOT_TIERS.length; t++) {
-          const eff = Math.max(0, t - tierShift);
-          totalDots += tierCounts[t] * DOT_TIERS[eff].k;
+      // Priority top-down budget allocator:
+      // 1) Reserve baseline S=2 (6 dots/patch) for every visible patch so nothing drops out.
+      // 2) Promote largest screen-space patches (t=6 -> t=1, up to S=90 / 4,186 dots!) FIRST
+      //    so 20x-80x foreground macro bevels stay razor-sharp with minimal spacing!
+      const baseK = DOT_TIERS[0].k;
+      let remaining = budget - visibleCount * baseK;
+      tierEff.fill(0);
+      for (let t = DOT_TIERS.length - 1; t >= 1; t--) {
+        const cnt = tierCounts[t];
+        if (cnt === 0) continue;
+        for (let cand = t; cand >= 1; cand--) {
+          const extra = cnt * (DOT_TIERS[cand].k - baseK);
+          if (extra <= remaining) {
+            tierEff[t] = cand;
+            remaining -= extra;
+            break;
+          }
         }
       }
       if (!maxBudget) lastVisiblePatches = visibleCount;
-      return tierShift;
+      return tierEff;
     }
 
     function updateHudText(force) {
@@ -2690,7 +2702,7 @@ void main() {
       shadowDirty = false;
     }
 
-    function drawNanoDotsMirrorPass(cam, sliceNormal, sliceDist, tierShift) {
+    function drawNanoDotsMirrorPass(cam, sliceNormal, sliceDist, effMap) {
       gl.useProgram(dotMirrorProg.prog);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, patchTex);
@@ -2703,7 +2715,7 @@ void main() {
       gl.uniform1f(dotMirrorProg.u.uSliceDist, sliceDist);
       gl.uniform1i(dotMirrorProg.u.uMirrorMode, 1);
       gl.uniform1f(dotMirrorProg.u.uPedestalY, pedestalY);
-      gl.uniform1f(dotMirrorProg.u.uPointScale, 1.55 + tierShift * 0.25);
+      gl.uniform1f(dotMirrorProg.u.uPointScale, 1.35);
 
       gl.bindVertexArray(dotVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, dotInstVbo);
@@ -2711,7 +2723,7 @@ void main() {
       for (let t = 0; t < DOT_TIERS.length; t++) {
         const count = tierCounts[t];
         if (count === 0) continue;
-        const effTier = Math.max(0, t - tierShift);
+        const effTier = effMap[t];
         const s = DOT_TIERS[effTier].s;
         const k = DOT_TIERS[effTier].k;
         gl.uniform1i(dotMirrorProg.u.uSubdiv, s);
@@ -2781,7 +2793,7 @@ void main() {
       }
     }
 
-    function drawNanoDotsPass(cam, cw, ch, sliceNormal, sliceDist, tierShift) {
+    function drawNanoDotsPass(cam, cw, ch, sliceNormal, sliceDist, effMap) {
       gl.useProgram(dotProg.prog);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, patchTex);
@@ -2795,7 +2807,7 @@ void main() {
       gl.uniform1f(dotProg.u.uSliceDist, sliceDist);
       gl.uniform1i(dotProg.u.uMirrorMode, 0);
       gl.uniform1f(dotProg.u.uPedestalY, pedestalY);
-      gl.uniform1f(dotProg.u.uPointScale, tierShift > 0 ? (1.0 + tierShift * 0.25) : 1.0);
+      gl.uniform1f(dotProg.u.uPointScale, 1.0);
 
       gl.bindVertexArray(dotVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, dotInstVbo);
@@ -2805,7 +2817,7 @@ void main() {
       for (let t = 0; t < DOT_TIERS.length; t++) {
         const count = tierCounts[t];
         if (count === 0) continue;
-        const effTier = Math.max(0, t - tierShift);
+        const effTier = effMap[t];
         const s = DOT_TIERS[effTier].s;
         const k = DOT_TIERS[effTier].k;
         if (s > maxS) maxS = s;
