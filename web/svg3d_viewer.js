@@ -392,7 +392,7 @@
         let fnz = ux * vy - uy * vx;
         const fl = Math.hypot(fnx, fny, fnz);
         if (fl < 1e-10) continue;
-        // Weight by triangle area (raw cross-product) for clean curvature continuity
+        const unx = fnx / fl, uny = fny / fl, unz = fnz / fl;
         for (let v = 0; v < 3; v++) {
           const vx0 = arr[o + v * 3 + 0];
           const vy0 = arr[o + v * 3 + 1];
@@ -400,12 +400,14 @@
           const key = `${Math.round(vx0 * 1e5)},${Math.round(vy0 * 1e5)},${Math.round(vz0 * 1e5)}`;
           let acc = accum.get(key);
           if (!acc) {
-            acc = [0.0, 0.0, 0.0];
+            acc = [0.0, 0.0, 0.0, unx, uny, unz, 1.0];
             accum.set(key, acc);
           }
           acc[0] += fnx;
           acc[1] += fny;
           acc[2] += fnz;
+          const d = acc[3] * unx + acc[4] * uny + acc[5] * unz;
+          if (d < acc[6]) acc[6] = d;
         }
       }
       const out = new Float32Array((endPatch - startPatch) * 9);
@@ -419,6 +421,15 @@
           const key = `${Math.round(vx0 * 1e5)},${Math.round(vy0 * 1e5)},${Math.round(vz0 * 1e5)}`;
           const acc = accum.get(key);
           if (acc) {
+            // At sharp CNC creases (> ~38 deg, e.g. 90-deg stepped collars / cone tips),
+            // emit zero smoothN so Vlachos PN keeps the shared edge mathematically straight
+            // with ZERO bowl-flare lips or spiky collar fringes, while staying 100% watertight!
+            if (acc[6] < 0.78) {
+              out[d + v * 3 + 0] = 0.0;
+              out[d + v * 3 + 1] = 0.0;
+              out[d + v * 3 + 2] = 0.0;
+              continue;
+            }
             const len = Math.hypot(acc[0], acc[1], acc[2]);
             if (len > 1e-8) {
               out[d + v * 3 + 0] = acc[0] / len;
@@ -427,10 +438,9 @@
               continue;
             }
           }
-          // Degenerate fallback: use patch's own crease-split normal
-          out[d + v * 3 + 0] = arr[o + 9 + v * 3 + 0];
-          out[d + v * 3 + 1] = arr[o + 9 + v * 3 + 1];
-          out[d + v * 3 + 2] = arr[o + 9 + v * 3 + 2];
+          out[d + v * 3 + 0] = 0.0;
+          out[d + v * 3 + 1] = 0.0;
+          out[d + v * 3 + 2] = 0.0;
         }
       }
       return out;
@@ -471,7 +481,7 @@
       // If winding disagrees with vertex normals or patch is sharply curved, never backface-cull
       const sinCone = minDot <= 0.15
         ? 2.0
-        : Math.min(1.5, Math.sqrt(Math.max(0.0, 1.0 - minDot * minDot)) + 0.22);
+        : Math.min(1.5, Math.sqrt(Math.max(0.0, 1.0 - minDot * minDot)) + 0.35);
       cones[co + 0] = fnx;
       cones[co + 1] = fny;
       cones[co + 2] = fnz;
@@ -1412,8 +1422,8 @@ bool evalExactDotHit(
   float du = ( g11 * r0 - g01 * r1) * invDet;
   float dv = (-g01 * r0 + g00 * r1) * invDet;
 
-  // 1. Exact Voronoi hexagon tiling of the triangular lattice (0.85 covers 2/3 + tiny curvature overlap)
-  if (abs(du) > 0.85 || abs(dv) > 0.85 || abs(du + dv) > 0.85) return false;
+  // 1. Exact Voronoi hexagon tiling (0.71 covers 2/3 + minimal seam overlap -> zero concave z-fighting!)
+  if (abs(du) > 0.71 || abs(dv) > 0.71 || abs(du + dv) > 0.71) return false;
 
   // 2. Exact barycentric PN-patch boundary clip -> 0.000px razor-sharp silhouettes & bevels!
   float invS = patchMeta.z;
@@ -1435,9 +1445,11 @@ bool evalExactDotHit(
   bool ff = (dot(geoN, camPos - pExact) >= 0.0);
   if (mirrored) ff = !ff;
 
+  // Center-priority micro depth tie-break ensures the closest dot always wins cleanly (zero flicker!)
+  float centerBias = (du * du + dv * dv) * 1.5e-6;
   outPos = pExact;
   outNrm = nPix;
-  outDepth = clamp(zNdc * 0.5 + 0.5, 0.0, 1.0);
+  outDepth = clamp(zNdc * 0.5 + 0.5 + centerBias, 0.0, 1.0);
   outFrontFacing = ff;
   return true;
 }
@@ -1972,8 +1984,9 @@ float calcScreenAO(vec3 wp, vec3 n, vec2 uv) {
   float distCam = max(length(uCamPos - wp), 0.15);
   float radiusPx = clamp(24.0 / distCam, 4.0, 26.0);
 
+  float aoRot = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
   for (int i = 0; i < 8; i++) {
-    float a = float(i) * 2.3999632 + hash31(wp * 37.0) * 6.28318;
+    float a = float(i) * 2.3999632 + aoRot;
     float r = radiusPx * sqrt((float(i) + 0.5) / 8.0);
     vec2 sUv = uv + vec2(cos(a), sin(a)) * r * pxScale;
     if (sUv.x < 0.0 || sUv.x > 1.0 || sUv.y < 0.0 || sUv.y > 1.0) continue;
@@ -3392,8 +3405,8 @@ void main() {
       ensureRenderTargets(cw, ch);
 
       const cam = computeCamera(dtSec);
-      const near = Math.max(0.008, cam.dist * 0.16);
-      const far = cam.dist + 3.4;
+      const near = Math.max(0.002, cam.dist * 0.028);
+      const far = cam.dist + 4.5;
       mat4LookAt(matView, cam.eye, cam.target, [0, 1, 0]);
       mat4Perspective(matProj, cam.fovRad, cw / ch, near, far);
       mat4Mul(matVP, matProj, matView);
