@@ -71,3 +71,70 @@ test "input and sfx queue" {
     assert(q.pop() == SFX_SLAM_LAUNCH)
     assert(q.pop() == SFX_NONE)
 }
+
+test "gpu contract struct sizes and alignment" {
+    assert(std.mem.size_of<GpuVertex3d>().to_u32() == GPU_VERTEX_3D_SIZE)
+    assert(std.mem.size_of<GpuVertex2d>().to_u32() == GPU_VERTEX_2D_SIZE)
+    assert(std.mem.size_of<GpuSceneUniforms>().to_u32() == GPU_SCENE_UNIFORMS_SIZE)
+    assert(std.mem.size_of<GpuStream>().to_u32() == 499936)
+}
+
+test "mat4 perspective_zo and look_at invariants" {
+    let p = mat4_perspective_zo(1.0, 16.0 / 9.0, 0.1, 100.0)
+    assert(p[0] > 0.0 && p[5] > 0.0)
+    assert(p[11] == -1.0)
+    assert(p[15] == 0.0)
+    // z_eye = -z_near maps to z_clip = 0.0; z_eye = -z_far maps to z_clip = z_far.
+    let z_near_clip = p[10] * (-0.1) + p[14]
+    let z_far_clip = p[10] * (-100.0) + p[14]
+    assert(abs_f32(z_near_clip) < 0.001)
+    assert(abs_f32(z_far_clip - 100.0) < 0.01)
+
+    let v = mat4_look_at(0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    assert(abs_f32(v[14] + 5.0) < 0.001)
+    assert(abs_f32(v[15] - 1.0) < 0.001)
+}
+
+test "gpu stream emits 3d geometry and 2d hud quads" {
+    let st = GpuStream {
+        clear_color: [0.0; 4],
+        viewport_w: 640,
+        viewport_h: 360,
+        wireframe: 0,
+        flags: 0,
+        vert_3d_count: 0,
+        idx_3d_count: 0,
+        vert_2d_count: 0,
+        idx_2d_count: 0,
+        uniforms: GpuSceneUniforms {
+            view_proj: [0.0; 16],
+            camera_pos: [0.0; 4],
+            sun_dir_intensity: [0.0; 4],
+            sun_color_ambient: [0.0; 4],
+            point_light_pos_radius: [0.0; 4],
+            point_light_color_intensity: [0.0; 4],
+            fog_color_density: [0.0; 4],
+            render_params: [0.0; 4],
+        },
+        verts_3d: [GpuVertex3d { pos: [0.0; 3], normal: [0.0; 3], uv: [0.0; 2], color: [0.0; 4] }; 6144],
+        indices_3d: [0; 12288],
+        verts_2d: [GpuVertex2d { pos: [0.0; 2], uv: [0.0; 2], color: [0.0; 4] }; 4096],
+        indices_2d: [0; 6144],
+    }
+
+    gpu_stream_begin(mut st, 640, 360, 0.1, 0.2, 0.3, 0)
+    gpu_set_camera(mut st, 0.8, 16.0 / 9.0, 0.1, 50.0, 0.0, 1.0, 5.0, 0.0, 0.0, 0.0)
+    gpu_set_lighting(mut st, 1.0, 1.0, 1.0, 2.0, 1.0, 0.9, 0.8, 0.2, 0.0, 2.0, 0.0, 8.0, 0.2, 0.8, 1.0, 1.5, 0.0, 0.0, 0.0, 0.05, 0.5, 0.3, 1.0, 2.0)
+    gpu_push_box_3d(mut st, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.8, 0.2, 0.3, 1.0)
+    gpu_push_bipyramid_3d(mut st, 2.0, 0.0, 0.0, 0.5, 1.0, 8, 0.0, 0.2, 0.8, 0.9, 0.1, 0.5, 0.7, 0.7)
+    gpu_push_sphere_3d(mut st, -2.0, 0.0, 0.0, 0.4, 4, 8, 1.0, 1.0, 1.0, 0.0)
+    let next_x = gpu_push_text_5x7_2d(mut st, 10.0, 10.0, "GPU", 2.0, 1.0, 1.0, 1.0, 1.0)
+    let next_x2 = gpu_push_int_5x7_2d(mut st, next_x, 10.0, 42, 2.0, 1.0, 1.0, 1.0, 1.0)
+    gpu_stream_end(mut st)
+
+    assert((st.flags & GPU_FLAG_ENABLE_3D) != 0)
+    assert((st.flags & GPU_FLAG_ENABLE_2D) != 0)
+    assert(st.vert_3d_count > 100 && st.idx_3d_count > 150)
+    assert(st.vert_2d_count > 20 && st.idx_2d_count > 30)
+    assert(next_x2 > next_x)
+}
