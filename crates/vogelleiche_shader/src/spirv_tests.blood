@@ -1,0 +1,144 @@
+namespace vogelleiche_shader
+
+test "spirv emitters produce valid spir-v 1.3 modules" {
+    let vert3d = pbr_3d_vert_spv()
+    let hdr_v3 = try validate_spirv(vert3d.view_of())
+    let .Ok(h1) = hdr_v3 else { assert(false); return }
+    assert(h1.magic == SPIRV_MAGIC)
+    assert(h1.version == SPIRV_VERSION_1_3)
+    assert(h1.bound > 10)
+    assert(h1.schema == 0)
+    assert(h1.has_capability)
+    assert(h1.has_memory_model)
+    assert(h1.has_entry_point)
+    assert((vert3d.len() % 4) == 0)
+
+    let frag3d = pbr_3d_frag_spv()
+    let hdr_f3 = try validate_spirv(frag3d.view_of())
+    let .Ok(h2) = hdr_f3 else { assert(false); return }
+    assert(h2.magic == SPIRV_MAGIC)
+    assert(h2.version == SPIRV_VERSION_1_3)
+    assert(h2.bound > 40)
+    assert(h2.instruction_count > 60)
+
+    let vert2d = quad_2d_vert_spv()
+    let hdr_v2 = try validate_spirv(vert2d.view_of())
+    let .Ok(h3) = hdr_v2 else { assert(false); return }
+    assert(h3.magic == SPIRV_MAGIC)
+    assert(h3.has_entry_point)
+
+    let frag2d = quad_2d_frag_spv()
+    let hdr_f2 = try validate_spirv(frag2d.view_of())
+    let .Ok(h4) = hdr_f2 else { assert(false); return }
+    assert(h4.magic == SPIRV_MAGIC)
+    assert(h4.has_entry_point)
+
+    let comp = compute_scale_spv()
+    let hdr_c = try validate_spirv(comp.view_of())
+    let .Ok(h5) = hdr_c else { assert(false); return }
+    assert(h5.magic == SPIRV_MAGIC)
+    assert(h5.version == SPIRV_VERSION_1_3)
+    assert(h5.has_entry_point)
+    assert(COMPUTE_SCALE_LOCAL_SIZE_X == 64)
+    assert(COMPUTE_SCALE_PUSH_SIZE == 8)
+
+    // Verify Shader wrappers report SPIR-V source kind.
+    assert(pbr_3d_vert_shader().source.is_spirv())
+    assert(pbr_3d_frag_shader().source.is_spirv())
+    assert(quad_2d_vert_shader().source.is_spirv())
+    assert(quad_2d_frag_shader().source.is_spirv())
+    assert(compute_scale_shader().source.is_spirv())
+}
+
+test "validate_spirv checks exact little-endian header words and rejects malformed inputs" {
+    let valid = quad_2d_frag_spv()
+    assert(valid[0] == 0x03)
+    assert(valid[1] == 0x02)
+    assert(valid[2] == 0x23)
+    assert(valid[3] == 0x07)
+
+    // Too short
+    assert((try validate_spirv([0x03, 0x02, 0x23, 0x07])) is .Err(.TooShort(4)))
+
+    // Unaligned length
+    let odd: Vec<u8> = Vec.filled(21, 0)
+    assert((try validate_spirv(odd.view_of())) is .Err(.UnalignedLength(21)))
+
+    // Bad magic
+    let bad_magic: Vec<u8> = Vec.filled(20, 0)
+    assert((try validate_spirv(bad_magic.view_of())) is .Err(.BadMagic(0)))
+
+    // Zero bound
+    let zb = std.bytes.Bytes.new()
+    zb.push_u32_le(SPIRV_MAGIC)
+    zb.push_u32_le(SPIRV_VERSION_1_3)
+    zb.push_u32_le(0)
+    zb.push_u32_le(0)
+    zb.push_u32_le(0)
+    let zb_vec = std.bytes.Bytes.into_vec(move zb)
+    assert((try validate_spirv(zb_vec.view_of())) is .Err(.ZeroBound))
+
+    // Non-zero schema
+    let ns = std.bytes.Bytes.new()
+    ns.push_u32_le(SPIRV_MAGIC)
+    ns.push_u32_le(SPIRV_VERSION_1_3)
+    ns.push_u32_le(0)
+    ns.push_u32_le(2)
+    ns.push_u32_le(99)
+    let ns_vec = std.bytes.Bytes.into_vec(move ns)
+    assert((try validate_spirv(ns_vec.view_of())) is .Err(.NonZeroSchema(99)))
+
+    // Missing capability
+    let mc = std.bytes.Bytes.new()
+    mc.push_u32_le(SPIRV_MAGIC)
+    mc.push_u32_le(SPIRV_VERSION_1_3)
+    mc.push_u32_le(0)
+    mc.push_u32_le(2)
+    mc.push_u32_le(0)
+    let mc_vec = std.bytes.Bytes.into_vec(move mc)
+    assert((try validate_spirv(mc_vec.view_of())) is .Err(.MissingCapability))
+
+    // Truncated instruction
+    let tr = std.bytes.Bytes.new()
+    tr.push_u32_le(SPIRV_MAGIC)
+    tr.push_u32_le(SPIRV_VERSION_1_3)
+    tr.push_u32_le(0)
+    tr.push_u32_le(2)
+    tr.push_u32_le(0)
+    tr.push_u32_le((4 << 16) | 17)
+    let tr_vec = std.bytes.Bytes.into_vec(move tr)
+    assert((try validate_spirv(tr_vec.view_of())) is .Err(.TruncatedInstruction { .. }))
+    assert(!SpirvError.ZeroBound.message().is_empty())
+}
+
+test "spirv entry points expose main and expected descriptor bindings" {
+    let vert3d = pbr_3d_vert_spv()
+    let has_main = false
+    for i in 0..(vert3d.len() - 4) {
+        if vert3d[i] == 109
+            && vert3d[i + 1] == 97
+            && vert3d[i + 2] == 105
+            && vert3d[i + 3] == 110
+            && vert3d[i + 4] == 0
+        {
+            has_main = true
+            break
+        }
+    }
+    assert(has_main)
+
+    let frag3d = pbr_3d_frag_spv()
+    let has_glsl = false
+    for i in 0..(frag3d.len() - 12) {
+        if frag3d[i] == 71
+            && frag3d[i + 1] == 76
+            && frag3d[i + 2] == 83
+            && frag3d[i + 3] == 76
+            && frag3d[i + 4] == 46
+        {
+            has_glsl = true
+            break
+        }
+    }
+    assert(has_glsl)
+}

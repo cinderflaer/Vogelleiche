@@ -38,28 +38,51 @@
     ],
   };
 
-  const canvas = document.getElementById("vl-canvas");
-  const ctx = canvas.getContext("2d", { alpha: false });
+  let canvas = document.getElementById("vl-canvas");
+  let cpuCtx = null;
   const viewportFrame = document.getElementById("viewport-frame");
   const statusPill = document.getElementById("status-pill");
   const errorOverlay = document.getElementById("error-overlay");
   const errorDetail = document.getElementById("error-detail");
   const btnRetry = document.getElementById("btn-retry");
   const controlsBar = document.getElementById("controls-bar");
+  const statBackend = document.getElementById("stat-backend");
   const statFps = document.getElementById("stat-fps");
+  const statTris = document.getElementById("stat-tris");
   const statUps = document.getElementById("stat-ups");
   const statScore = document.getElementById("stat-score");
   const statWasm = document.getElementById("stat-wasm");
+  const adapterNameEl = document.getElementById("adapter-name");
+  const adapterDrawsEl = document.getElementById("adapter-draws");
   const btnPlay = document.getElementById("btn-play");
   const btnAudio = document.getElementById("btn-audio");
   const btnRestart = document.getElementById("btn-restart");
   const btnFullscreen = document.getElementById("btn-fullscreen");
   const btnExitFs = document.getElementById("btn-exit-fs");
+  const btnBloom = document.getElementById("btn-bloom");
+  const btnFxaa = document.getElementById("btn-fxaa");
+  const btnTonemap = document.getElementById("btn-tonemap");
   const tabButtons = Array.from(document.querySelectorAll(".tab-btn"));
+  const backendButtons = Array.from(document.querySelectorAll(".backend-btn"));
 
   let wasm = null;
   let statePtr = 0;
   let fbPtr = 0;
+  let streamPtr = 0;
+  let shadowPtr = 0;
+  let atlasPtr = 0;
+  let postPtr = 0;
+  let instPtr = 0;
+  let fontPtr = 0;
+  let streamReader = null;
+  let bloomEnabled = true;
+  let fxaaEnabled = true;
+  let tonemapMode = 0;
+  let gpuBackend = null;
+  let preferredBackend = "auto";
+  let activeBackendKind = "cpu";
+  let backendSwitchSeq = 0;
+
   let cachedBuffer = null;
   let imageData = null;
   let currentDemo = 0;
@@ -78,6 +101,8 @@
   let lastTs = 0;
   let fpsFrames = 0;
   let fpsAccum = 0;
+  let lastTris = 0;
+  let lastDraws = 0;
 
   function ensureAudio() {
     if (!audioEnabled) return null;
@@ -206,6 +231,134 @@
     }
   }
 
+  function bindCanvasEvents(el) {
+    el.addEventListener("contextmenu", (ev) => ev.preventDefault());
+    el.addEventListener("mousedown", (ev) => {
+      ensureAudio();
+      el.focus();
+      if (ev.button === 0) mouseButtons |= 1;
+      if (ev.button === 2) mouseButtons |= 2;
+      if (currentDemo === 0 && document.pointerLockElement !== el && el.requestPointerLock) {
+        el.requestPointerLock();
+      } else if (currentDemo === 2) {
+        dragging = true;
+      }
+    });
+  }
+
+  function replaceCanvas() {
+    const next = document.createElement("canvas");
+    next.id = "vl-canvas";
+    next.width = WIDTH;
+    next.height = HEIGHT;
+    next.tabIndex = 0;
+    next.setAttribute("aria-label", "Vogelleiche WebAssembly game viewport");
+    canvas.replaceWith(next);
+    canvas = next;
+    bindCanvasEvents(canvas);
+    return canvas;
+  }
+
+  function syncCanvasSize() {
+    if (activeBackendKind === "cpu") {
+      if (canvas.width !== WIDTH || canvas.height !== HEIGHT) {
+        canvas.width = WIDTH;
+        canvas.height = HEIGHT;
+      }
+      canvas.classList.add("is-cpu");
+      return;
+    }
+    canvas.classList.remove("is-cpu");
+    const rect = viewportFrame.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.max(WIDTH, Math.round(rect.width * dpr));
+    const targetH = Math.max(HEIGHT, Math.round(rect.height * dpr));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+  }
+
+  function updateBackendUi(shortLabel, adapterText, isCpu) {
+    statBackend.textContent = shortLabel;
+    statBackend.classList.toggle("is-cpu", isCpu);
+    adapterNameEl.textContent = adapterText;
+    for (const btn of backendButtons) {
+      const selected = btn.dataset.backend === preferredBackend;
+      btn.classList.toggle("is-toggled", selected);
+      btn.setAttribute("aria-pressed", String(selected));
+    }
+  }
+
+  async function initBackend(mode) {
+    const seq = ++backendSwitchSeq;
+    preferredBackend = mode;
+
+    if (gpuBackend) {
+      gpuBackend.dispose();
+      gpuBackend = null;
+    }
+    cpuCtx = null;
+    replaceCanvas();
+
+    const api = window.VogelleicheGpu;
+    const canTryWebGpu = Boolean(api && api.hasWebGpu() && (mode === "auto" || mode === "webgpu"));
+    const canTryWebGl2 = Boolean(api && (mode === "auto" || mode === "webgl2"));
+
+    let fallbackNote = "";
+
+    if (canTryWebGpu) {
+      try {
+        syncCanvasSize();
+        const atlas = streamReader ? streamReader.readAtlas() : null;
+        const fontAtlas = streamReader ? streamReader.readFontAtlas() : null;
+        const backend = await api.createWebGpuBackend(canvas, () => {
+          if (seq === backendSwitchSeq) initBackend("webgl2");
+        }, atlas, fontAtlas);
+        if (seq !== backendSwitchSeq) {
+          backend.dispose();
+          return;
+        }
+        gpuBackend = backend;
+        activeBackendKind = "webgpu";
+        syncCanvasSize();
+        updateBackendUi(backend.shortLabel, `${backend.label} — ${backend.adapterName} [${backend.features}]`, false);
+        return;
+      } catch (err) {
+        fallbackNote = ` (WebGPU unavailable: ${err.message})`;
+        replaceCanvas();
+      }
+    }
+
+    if (canTryWebGl2) {
+      try {
+        syncCanvasSize();
+        const atlas = streamReader ? streamReader.readAtlas() : null;
+        const fontAtlas = streamReader ? streamReader.readFontAtlas() : null;
+        const backend = api.createWebGl2Backend(canvas, atlas, fontAtlas);
+        if (seq !== backendSwitchSeq) {
+          backend.dispose();
+          return;
+        }
+        gpuBackend = backend;
+        activeBackendKind = "webgl2";
+        syncCanvasSize();
+        updateBackendUi(backend.shortLabel, `${backend.label} — ${backend.adapterName} [${backend.features}]${fallbackNote}`, false);
+        return;
+      } catch (err) {
+        fallbackNote = ` (GPU unavailable: ${err.message})`;
+        replaceCanvas();
+      }
+    }
+
+    activeBackendKind = "cpu";
+    cpuCtx = canvas.getContext("2d", { alpha: false });
+    cachedBuffer = null;
+    imageData = null;
+    syncCanvasSize();
+    updateBackendUi("CPU", `CPU Software — 2D Canvas Pixel Buffer${fallbackNote}`, true);
+  }
+
   function refreshView() {
     if (!wasm) return;
     const buf = wasm.memory.buffer;
@@ -319,7 +472,24 @@
     lastTs = ts;
 
     const { forward, right, dx, dy, btn } = collectInputs();
-    wasm.vl_tick(statePtr, fbPtr, WIDTH * HEIGHT, dtMs, forward, right, dx, dy, btn);
+
+    if (gpuBackend && streamReader) {
+      syncCanvasSize();
+      wasm.vl_tick_gpu(statePtr, streamPtr, dtMs, forward, right, dx, dy, btn);
+      if (shadowPtr) wasm.vl_emit_shadow(statePtr, shadowPtr);
+      if (instPtr) wasm.vl_emit_instances(statePtr, instPtr);
+      if (postPtr) wasm.vl_emit_post(statePtr, postPtr, canvas.width, canvas.height, bloomEnabled ? 1 : 0, fxaaEnabled ? 1 : 0, tonemapMode);
+      const gpuFrame = streamReader.read();
+      const stats = gpuBackend.render(gpuFrame);
+      lastTris = stats.tris;
+      lastDraws = stats.draws;
+    } else if (cpuCtx) {
+      wasm.vl_tick(statePtr, fbPtr, WIDTH * HEIGHT, dtMs, forward, right, dx, dy, btn);
+      refreshView();
+      cpuCtx.putImageData(imageData, 0, 0);
+      lastTris = 0;
+      lastDraws = 1;
+    }
 
     let guard = 0;
     while (guard < 16) {
@@ -329,15 +499,16 @@
       guard++;
     }
 
-    refreshView();
-    ctx.putImageData(imageData, 0, 0);
-
     fpsFrames++;
     fpsAccum += dtMs;
     if (fpsAccum >= 250) {
       statFps.textContent = String(Math.round((fpsFrames * 1000) / fpsAccum));
+      statTris.textContent = String(lastTris);
       statUps.textContent = String(wasm.vl_stat(statePtr, 3));
       statScore.textContent = String(wasm.vl_stat(statePtr, 0));
+      adapterDrawsEl.textContent = activeBackendKind === "cpu"
+        ? "640x360 software framebuffer"
+        : `${canvas.width}x${canvas.height} | ${lastDraws} draws | ${lastTris} tris`;
       syncButtonsUi();
       fpsFrames = 0;
       fpsAccum = 0;
@@ -390,19 +561,7 @@
   });
 
   viewportFrame.addEventListener("contextmenu", (ev) => ev.preventDefault());
-  canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
-
-  canvas.addEventListener("mousedown", (ev) => {
-    ensureAudio();
-    canvas.focus();
-    if (ev.button === 0) mouseButtons |= 1;
-    if (ev.button === 2) mouseButtons |= 2;
-    if (currentDemo === 0 && document.pointerLockElement !== canvas && canvas.requestPointerLock) {
-      canvas.requestPointerLock();
-    } else if (currentDemo === 2) {
-      dragging = true;
-    }
-  });
+  bindCanvasEvents(canvas);
 
   window.addEventListener("mouseup", (ev) => {
     if (ev.button === 0) mouseButtons &= ~1;
@@ -419,13 +578,30 @@
   });
 
   document.addEventListener("pointerlockchange", syncButtonsUi);
-  document.addEventListener("fullscreenchange", syncButtonsUi);
-  document.addEventListener("webkitfullscreenchange", syncButtonsUi);
+  document.addEventListener("fullscreenchange", () => {
+    syncCanvasSize();
+    syncButtonsUi();
+  });
+  document.addEventListener("webkitfullscreenchange", () => {
+    syncCanvasSize();
+    syncButtonsUi();
+  });
+
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(() => syncCanvasSize()).observe(viewportFrame);
+  }
 
   for (const btn of tabButtons) {
     btn.addEventListener("click", () => {
       ensureAudio();
       selectDemo(Number(btn.dataset.demo));
+    });
+  }
+
+  for (const btn of backendButtons) {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.backend;
+      if (mode) initBackend(mode);
     });
   }
 
@@ -459,6 +635,28 @@
     });
   }
 
+  if (btnBloom) {
+    btnBloom.addEventListener("click", () => {
+      bloomEnabled = !bloomEnabled;
+      btnBloom.classList.toggle("is-toggled", bloomEnabled);
+      btnBloom.setAttribute("aria-pressed", String(bloomEnabled));
+    });
+  }
+  if (btnFxaa) {
+    btnFxaa.addEventListener("click", () => {
+      fxaaEnabled = !fxaaEnabled;
+      btnFxaa.classList.toggle("is-toggled", fxaaEnabled);
+      btnFxaa.setAttribute("aria-pressed", String(fxaaEnabled));
+    });
+  }
+  if (btnTonemap) {
+    btnTonemap.addEventListener("click", () => {
+      tonemapMode = tonemapMode === 0 ? 1 : 0;
+      btnTonemap.textContent = tonemapMode === 1 ? "AgX" : "ACES";
+      btnTonemap.classList.toggle("is-toggled", tonemapMode === 1);
+    });
+  }
+
   if (btnRetry) {
     btnRetry.addEventListener("click", () => {
       boot();
@@ -475,6 +673,12 @@
     statusPill.classList.remove("is-error");
     statusPill.textContent = "Loading WASM bundle...";
 
+    const webgpuBtn = backendButtons.find((b) => b.dataset.backend === "webgpu");
+    if (webgpuBtn && !(window.VogelleicheGpu && window.VogelleicheGpu.hasWebGpu())) {
+      webgpuBtn.disabled = true;
+      webgpuBtn.title = "WebGPU (navigator.gpu) is not available in this browser";
+    }
+
     try {
       const resp = await fetch(WASM_URL);
       if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${WASM_URL}`);
@@ -486,11 +690,36 @@
         wasm.__wasm_call_ctors();
       }
       const stateSize = wasm.vl_state_size() >>> 0;
+      const streamSize = wasm.vl_gpu_stream_size() >>> 0;
+      const shadowSize = wasm.vl_gpu_shadow_size() >>> 0;
+      const atlasSize = wasm.vl_gpu_atlas_size() >>> 0;
+      const postSize = wasm.vl_gpu_post_size() >>> 0;
+      const instSize = wasm.vl_gpu_instances_size() >>> 0;
+      const fontSize = wasm.vl_gpu_font_atlas_size() >>> 0;
       statePtr = wasm.blood_alloc(stateSize, 16) >>> 0;
       fbPtr = wasm.blood_alloc(WIDTH * HEIGHT * 4, 16) >>> 0;
+      streamPtr = wasm.blood_alloc(streamSize, 16) >>> 0;
+      shadowPtr = wasm.blood_alloc(shadowSize, 16) >>> 0;
+      atlasPtr = wasm.blood_alloc(atlasSize, 16) >>> 0;
+      postPtr = wasm.blood_alloc(postSize, 16) >>> 0;
+      instPtr = wasm.blood_alloc(instSize, 16) >>> 0;
+      fontPtr = wasm.blood_alloc(fontSize, 16) >>> 0;
+      wasm.vl_gpu_generate_atlas(atlasPtr);
+      wasm.vl_gpu_generate_font_atlas(fontPtr);
+      streamReader = window.VogelleicheGpu.createStreamReader(wasm.memory, streamPtr, shadowPtr, atlasPtr, postPtr, instPtr, fontPtr);
       cachedBuffer = null;
       imageData = null;
       lastTs = 0;
+
+      const params = new URLSearchParams(window.location.search);
+      const reqBackend = params.get("backend");
+      const reqDemo = params.get("demo");
+      if (reqDemo !== null) {
+        const d = Number(reqDemo);
+        if (d >= 0 && d <= 2) currentDemo = d;
+      }
+
+      await initBackend(reqBackend || "auto");
       selectDemo(currentDemo);
       rafId = requestAnimationFrame(frame);
     } catch (err) {

@@ -1,0 +1,713 @@
+namespace vogelleiche_render
+
+/// Byte stride of `GpuVertex3d` (12 floats, little-endian).
+pub const GPU_VERTEX_3D_SIZE: u64 = 48
+
+/// Byte stride of `GpuVertex2d` (8 floats, little-endian).
+pub const GPU_VERTEX_2D_SIZE: u64 = 32
+
+/// Byte size of `GpuSceneUniforms` (std140, 11 x vec4, 16-byte aligned).
+pub const GPU_SCENE_UNIFORMS_SIZE: u64 = 176
+
+/// Interleaved 3D PBR vertex matching the frozen GPU contract (`48` bytes LE).
+///
+/// Attribute locations: `pos` -> 0, `normal` -> 1, `uv` -> 2, `color` -> 3.
+@repr(C) @derive(Copy, Eq)
+pub struct GpuVertex3d {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+    pub color: [f32; 4]
+}
+
+/// Constructs a `GpuVertex3d` from raw float arrays.
+pub fn GpuVertex3d.new(
+    pos: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+    color: [f32; 4],
+) -> GpuVertex3d {
+    GpuVertex3d { pos, normal, uv, color }
+}
+
+/// Constructs a `GpuVertex3d` from math vectors and a `LinearRgba` color.
+pub fn GpuVertex3d.from_vecs(
+    pos: vogelleiche_math.Vec3,
+    normal: vogelleiche_math.Vec3,
+    uv: vogelleiche_math.Vec2,
+    color: vogelleiche_color.LinearRgba,
+) -> GpuVertex3d {
+    GpuVertex3d {
+        pos: [pos.x, pos.y, pos.z]
+        normal: [normal.x, normal.y, normal.z]
+        uv: [uv.x, uv.y]
+        color: [color.red, color.green, color.blue, color.alpha]
+    }
+}
+
+/// Appends the 48-byte little-endian representation of `v` into `buf`.
+pub fn GpuVertex3d.write_bytes(v: GpuVertex3d, mut buf: std.bytes.Bytes) {
+    buf.push_u32_le(std.f32.to_bits(v.pos[0]))
+    buf.push_u32_le(std.f32.to_bits(v.pos[1]))
+    buf.push_u32_le(std.f32.to_bits(v.pos[2]))
+    buf.push_u32_le(std.f32.to_bits(v.normal[0]))
+    buf.push_u32_le(std.f32.to_bits(v.normal[1]))
+    buf.push_u32_le(std.f32.to_bits(v.normal[2]))
+    buf.push_u32_le(std.f32.to_bits(v.uv[0]))
+    buf.push_u32_le(std.f32.to_bits(v.uv[1]))
+    buf.push_u32_le(std.f32.to_bits(v.color[0]))
+    buf.push_u32_le(std.f32.to_bits(v.color[1]))
+    buf.push_u32_le(std.f32.to_bits(v.color[2]))
+    buf.push_u32_le(std.f32.to_bits(v.color[3]))
+}
+
+/// Encodes `v` into a fresh 48-byte little-endian `Vec<u8>`.
+pub fn GpuVertex3d.to_bytes(v: GpuVertex3d) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_VERTEX_3D_SIZE)
+    v.write_bytes(mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes a `GpuVertex3d` from `bytes` starting at byte offset `offset`.
+pub fn GpuVertex3d.from_bytes(bytes: [u8], offset: u64) -> Option<GpuVertex3d> {
+    if offset + GPU_VERTEX_3D_SIZE > bytes.len() {
+        return .None
+    }
+    .Some(GpuVertex3d {
+        pos: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 0)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 4)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 8)),
+        ]
+        normal: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 12)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 16)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 20)),
+        ]
+        uv: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 24)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 28)),
+        ]
+        color: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 32)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 36)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 40)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 44)),
+        ]
+    })
+}
+
+/// Interleaved 2D overlay vertex matching the frozen GPU contract (`32` bytes LE).
+///
+/// Attribute locations: `pos` (NDC `[-1, 1]`) -> 0, `uv` -> 1, `color` -> 2.
+@repr(C) @derive(Copy, Eq)
+pub struct GpuVertex2d {
+    pub pos: [f32; 2]
+    pub uv: [f32; 2]
+    pub color: [f32; 4]
+}
+
+/// Constructs a `GpuVertex2d`.
+pub fn GpuVertex2d.new(pos: [f32; 2], uv: [f32; 2], color: [f32; 4]) -> GpuVertex2d {
+    GpuVertex2d { pos, uv, color }
+}
+
+/// Converts pixel coordinates `(x, y)` (top-left origin) into NDC `[-1, 1]`.
+pub fn pixel_to_ndc(x: f32, y: f32, width: f32, height: f32) -> [f32; 2] {
+    let w = if width > 0.0 { width } else { 1.0 }
+    let h = if height > 0.0 { height } else { 1.0 }
+    let nx = (x / w) * 2.0 - 1.0
+    let ny = (y / h) * 2.0 - 1.0
+    [nx, ny]
+}
+
+/// Appends the 32-byte little-endian representation of `v` into `buf`.
+pub fn GpuVertex2d.write_bytes(v: GpuVertex2d, mut buf: std.bytes.Bytes) {
+    buf.push_u32_le(std.f32.to_bits(v.pos[0]))
+    buf.push_u32_le(std.f32.to_bits(v.pos[1]))
+    buf.push_u32_le(std.f32.to_bits(v.uv[0]))
+    buf.push_u32_le(std.f32.to_bits(v.uv[1]))
+    buf.push_u32_le(std.f32.to_bits(v.color[0]))
+    buf.push_u32_le(std.f32.to_bits(v.color[1]))
+    buf.push_u32_le(std.f32.to_bits(v.color[2]))
+    buf.push_u32_le(std.f32.to_bits(v.color[3]))
+}
+
+/// Encodes `v` into a fresh 32-byte little-endian `Vec<u8>`.
+pub fn GpuVertex2d.to_bytes(v: GpuVertex2d) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_VERTEX_2D_SIZE)
+    v.write_bytes(mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes a `GpuVertex2d` from `bytes` starting at byte offset `offset`.
+pub fn GpuVertex2d.from_bytes(bytes: [u8], offset: u64) -> Option<GpuVertex2d> {
+    if offset + GPU_VERTEX_2D_SIZE > bytes.len() {
+        return .None
+    }
+    .Some(GpuVertex2d {
+        pos: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 0)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 4)),
+        ]
+        uv: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 8)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 12)),
+        ]
+        color: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 16)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 20)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 24)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 28)),
+        ]
+    })
+}
+
+/// Converts a column-major `Mat4` into a 16-element float array matching std140 layout.
+pub fn mat4_to_col_major_array(m: vogelleiche_math.Mat4) -> [f32; 16] {
+    [
+        m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w,
+        m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w,
+        m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w,
+        m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w,
+    ]
+}
+
+/// std140 scene uniform buffer (`176` bytes LE, 16-byte aligned) matching `GpuSceneUniforms` in SPIR-V/WGSL.
+///
+/// Field byte offsets: `view_proj` @ 0, `camera_pos` @ 64, `sun_dir_intensity` @ 80,
+/// `sun_color_ambient` @ 96, `point_light_pos_radius` @ 112, `point_light_color_intensity` @ 128,
+/// `fog_color_density` @ 144, `render_params` @ 160 (`metallic, roughness, exposure, time`).
+@repr(C) @derive(Eq)
+pub struct GpuSceneUniforms {
+    pub view_proj: [f32; 16]
+    pub camera_pos: [f32; 4]
+    pub sun_dir_intensity: [f32; 4]
+    pub sun_color_ambient: [f32; 4]
+    pub point_light_pos_radius: [f32; 4]
+    pub point_light_color_intensity: [f32; 4]
+    pub fog_color_density: [f32; 4]
+    pub render_params: [f32; 4]
+}
+
+/// Returns sensible default PBR lighting and camera uniforms.
+pub fn GpuSceneUniforms.default() -> GpuSceneUniforms {
+    GpuSceneUniforms {
+        view_proj: mat4_to_col_major_array(vogelleiche_math.Mat4.identity())
+        camera_pos: [0.0, 2.0, 5.0, 1.0]
+        sun_dir_intensity: [0.45, 0.82, 0.35, 3.0]
+        sun_color_ambient: [1.0, 0.96, 0.9, 0.14]
+        point_light_pos_radius: [-3.0, 2.5, 2.0, 12.0]
+        point_light_color_intensity: [1.0, 0.65, 0.35, 2.5]
+        fog_color_density: [0.06, 0.08, 0.12, 0.02]
+        render_params: [0.25, 0.35, 1.0, 0.0]
+    }
+}
+
+/// Returns `u` with its column-major `view_proj` matrix updated.
+pub fn GpuSceneUniforms.with_view_proj(move u: GpuSceneUniforms, view_proj: vogelleiche_math.Mat4) -> GpuSceneUniforms {
+    u.view_proj = mat4_to_col_major_array(view_proj)
+    u
+}
+
+/// Returns `u` with its world-space camera position updated.
+pub fn GpuSceneUniforms.with_camera_pos(move u: GpuSceneUniforms, pos: vogelleiche_math.Vec3) -> GpuSceneUniforms {
+    u.camera_pos = [pos.x, pos.y, pos.z, 1.0]
+    u
+}
+
+/// Returns `u` with directional sun and ambient settings updated.
+pub fn GpuSceneUniforms.with_sun(
+    move u: GpuSceneUniforms,
+    dir: vogelleiche_math.Vec3,
+    intensity: f32,
+    color: vogelleiche_color.LinearRgba,
+    ambient: f32,
+) -> GpuSceneUniforms {
+    let n = dir.normalize_or_zero()
+    u.sun_dir_intensity = [n.x, n.y, n.z, intensity]
+    u.sun_color_ambient = [color.red, color.green, color.blue, ambient]
+    u
+}
+
+/// Returns `u` with point light position, radius, color, and intensity updated.
+pub fn GpuSceneUniforms.with_point_light(
+    move u: GpuSceneUniforms,
+    pos: vogelleiche_math.Vec3,
+    radius: f32,
+    color: vogelleiche_color.LinearRgba,
+    intensity: f32,
+) -> GpuSceneUniforms {
+    u.point_light_pos_radius = [pos.x, pos.y, pos.z, radius]
+    u.point_light_color_intensity = [color.red, color.green, color.blue, intensity]
+    u
+}
+
+/// Returns `u` with exponential distance fog color and density updated.
+pub fn GpuSceneUniforms.with_fog(
+    move u: GpuSceneUniforms,
+    color: vogelleiche_color.LinearRgba,
+    density: f32,
+) -> GpuSceneUniforms {
+    u.fog_color_density = [color.red, color.green, color.blue, density]
+    u
+}
+
+/// Returns `u` with material/tonemap/time parameters updated.
+pub fn GpuSceneUniforms.with_params(
+    move u: GpuSceneUniforms,
+    metallic: f32,
+    roughness: f32,
+    exposure: f32,
+    time: f32,
+) -> GpuSceneUniforms {
+    u.render_params = [metallic, roughness, exposure, time]
+    u
+}
+
+/// Appends the 176-byte little-endian std140 representation of `u` into `buf`.
+pub fn GpuSceneUniforms.write_bytes(u: GpuSceneUniforms, mut buf: std.bytes.Bytes) {
+    for i in 0..16 {
+        buf.push_u32_le(std.f32.to_bits(u.view_proj[i]))
+    }
+    for i in 0..4 {
+        buf.push_u32_le(std.f32.to_bits(u.camera_pos[i]))
+    }
+    for i in 0..4 {
+        buf.push_u32_le(std.f32.to_bits(u.sun_dir_intensity[i]))
+    }
+    for i in 0..4 {
+        buf.push_u32_le(std.f32.to_bits(u.sun_color_ambient[i]))
+    }
+    for i in 0..4 {
+        buf.push_u32_le(std.f32.to_bits(u.point_light_pos_radius[i]))
+    }
+    for i in 0..4 {
+        buf.push_u32_le(std.f32.to_bits(u.point_light_color_intensity[i]))
+    }
+    for i in 0..4 {
+        buf.push_u32_le(std.f32.to_bits(u.fog_color_density[i]))
+    }
+    for i in 0..4 {
+        buf.push_u32_le(std.f32.to_bits(u.render_params[i]))
+    }
+}
+
+/// Encodes `u` into a fresh 176-byte little-endian `Vec<u8>`.
+pub fn GpuSceneUniforms.to_bytes(u: GpuSceneUniforms) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_SCENE_UNIFORMS_SIZE)
+    u.write_bytes(mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn read_vec4_le(bytes: [u8], off: u64) -> [f32; 4] {
+    [
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 0)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 4)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 8)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 12)),
+    ]
+}
+
+/// Decodes a `GpuSceneUniforms` from `bytes` starting at byte offset `offset`.
+pub fn GpuSceneUniforms.from_bytes(bytes: [u8], offset: u64) -> Option<GpuSceneUniforms> {
+    if offset + GPU_SCENE_UNIFORMS_SIZE > bytes.len() {
+        return .None
+    }
+    let vp: [f32; 16] = [
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 0)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 4)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 8)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 12)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 16)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 20)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 24)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 28)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 32)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 36)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 40)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 44)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 48)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 52)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 56)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 60)),
+    ]
+    .Some(GpuSceneUniforms {
+        view_proj: vp
+        camera_pos: read_vec4_le(bytes, offset + 64)
+        sun_dir_intensity: read_vec4_le(bytes, offset + 80)
+        sun_color_ambient: read_vec4_le(bytes, offset + 96)
+        point_light_pos_radius: read_vec4_le(bytes, offset + 112)
+        point_light_color_intensity: read_vec4_le(bytes, offset + 128)
+        fog_color_density: read_vec4_le(bytes, offset + 144)
+        render_params: read_vec4_le(bytes, offset + 160)
+    })
+}
+
+/// Indexed draw command range inside a `GpuFramePacket` vertex/index buffer.
+@repr(C) @derive(Copy, Eq)
+pub struct GpuDrawRange {
+    pub first_index: u32
+    pub index_count: u32
+    pub vertex_offset: i32
+    pub material_flags: u32
+}
+
+/// Creates a `GpuDrawRange`.
+pub fn GpuDrawRange.new(
+    first_index: u32,
+    index_count: u32,
+    vertex_offset: i32,
+    material_flags: u32,
+) -> GpuDrawRange {
+    GpuDrawRange { first_index, index_count, vertex_offset, material_flags }
+}
+
+/// Hardware adapter metadata reported by a GPU backend.
+@derive(Eq)
+pub struct GpuDeviceInfo {
+    pub name: str
+    pub vendor_id: u32
+    pub device_id: u32
+    pub backend: WgpuBackend
+    pub is_discrete: bool
+    pub is_hardware: bool
+    pub api_version: u32
+    pub vram_mb: u64
+}
+
+/// Returns a placeholder CPU/no-op `GpuDeviceInfo`.
+pub fn GpuDeviceInfo.default_noop() -> GpuDeviceInfo {
+    GpuDeviceInfo {
+        name: "Noop CPU"
+        vendor_id: 0
+        device_id: 0
+        backend: .Noop
+        is_discrete: false
+        is_hardware: false
+        api_version: 0
+        vram_mb: 0
+    }
+}
+
+/// Formats a single-line human-readable GPU adapter summary.
+pub fn GpuDeviceInfo.format_summary(info: GpuDeviceInfo) -> str {
+    let kind = if info.is_discrete {
+        "discrete"
+    } else if info.is_hardware {
+        "integrated"
+    } else {
+        "software"
+    }
+    let maj = (info.api_version >> 22) & 0x7F
+    let min = (info.api_version >> 12) & 0x3FF
+    "${info.name} ($kind, ${info.vram_mb} MiB VRAM, API $maj.$min)"
+}
+
+/// Per-frame GPU submission telemetry returned by backends.
+@derive(Copy, Eq)
+pub struct GpuRenderStats {
+    pub draw_calls_3d: u32
+    pub draw_calls_2d: u32
+    pub triangles_3d: u32
+    pub triangles_2d: u32
+    pub vertices_uploaded: u32
+    pub bytes_uploaded: u64
+    pub frame_time_us: u64
+}
+
+/// Returns zeroed `GpuRenderStats`.
+pub fn GpuRenderStats.zero() -> GpuRenderStats {
+    GpuRenderStats {
+        draw_calls_3d: 0
+        draw_calls_2d: 0
+        triangles_3d: 0
+        triangles_2d: 0
+        vertices_uploaded: 0
+        bytes_uploaded: 0
+        frame_time_us: 0
+    }
+}
+
+/// Errors produced by GPU initialization, compilation, rendering, or compute backends.
+@derive(Eq)
+pub enum GpuError {
+    Unavailable(str)
+    DeviceCreationFailed(str)
+    ShaderInvalid(str)
+    PipelineFailed(str)
+    BufferOverflow
+    InvalidDimensions
+    SurfaceLost
+    OutOfMemory
+    ComputeFailed(str)
+    ReadbackFailed(str)
+}
+
+/// Returns a human-readable message for `err`.
+pub fn GpuError.message(err: GpuError) -> str {
+    match err {
+        .Unavailable(msg) => "GPU backend unavailable: $msg"
+        .DeviceCreationFailed(msg) => "GPU device creation failed: $msg"
+        .ShaderInvalid(msg) => "invalid shader module: $msg"
+        .PipelineFailed(msg) => "GPU pipeline creation failed: $msg"
+        .BufferOverflow => "GPU buffer size overflow"
+        .InvalidDimensions => "invalid framebuffer dimensions"
+        .SurfaceLost => "GPU presentation surface lost"
+        .OutOfMemory => "GPU out of memory"
+        .ComputeFailed(msg) => "GPU compute dispatch failed: $msg"
+        .ReadbackFailed(msg) => "GPU readback failed: $msg"
+    }
+}
+
+/// Converts a `vogelleiche_mesh.Mesh` into world-space `GpuVertex3d` vertices and `u32` indices.
+///
+/// Missing normals default to `(0, 1, 0)`; missing UVs default to `(0, 0)`; missing vertex colors
+/// use `fallback_color`. Unindexed meshes synthesize sequential indices `0..vertex_count`.
+pub fn mesh_to_gpu_vertices(
+    mesh: vogelleiche_mesh.Mesh,
+    transform: vogelleiche_math.Mat4,
+    fallback_color: vogelleiche_color.LinearRgba,
+) -> (Vec<GpuVertex3d>, Vec<u32>) {
+    let vcount = mesh.count_vertices()
+    let verts: Vec<GpuVertex3d> = Vec.with_capacity(vcount)
+
+    let pos_attr = mesh.attribute(vogelleiche_mesh.ATTRIBUTE_POSITION.id)
+    let norm_attr = mesh.attribute(vogelleiche_mesh.ATTRIBUTE_NORMAL.id)
+    let uv_attr = mesh.attribute(vogelleiche_mesh.ATTRIBUTE_UV_0.id)
+    let col_attr = mesh.attribute(vogelleiche_mesh.ATTRIBUTE_COLOR.id)
+
+    for i in 0..vcount {
+        let local_pos = match pos_attr {
+            .Some(vals) => match vals {
+                .Float32x3(ps) => if i < ps.len() { ps[i] } else { vogelleiche_math.Vec3.zero() }
+                _ => vogelleiche_math.Vec3.zero()
+            }
+            .None => vogelleiche_math.Vec3.zero()
+        }
+        let local_norm = match norm_attr {
+            .Some(vals) => match vals {
+                .Float32x3(ns) => if i < ns.len() { ns[i] } else { vogelleiche_math.Vec3.new(0.0, 1.0, 0.0) }
+                _ => vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+            }
+            .None => vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+        }
+        let uv = match uv_attr {
+            .Some(vals) => match vals {
+                .Float32x2(us) => if i < us.len() { us[i] } else { vogelleiche_math.Vec2.zero() }
+                _ => vogelleiche_math.Vec2.zero()
+            }
+            .None => vogelleiche_math.Vec2.zero()
+        }
+        let col = match col_attr {
+            .Some(vals) => match vals {
+                .Float32x4(cs) => if i < cs.len() {
+                    let c = cs[i]
+                    vogelleiche_color.LinearRgba.new(c.x, c.y, c.z, c.w)
+                } else {
+                    fallback_color
+                }
+                _ => fallback_color
+            }
+            .None => fallback_color
+        }
+
+        let world_pos = transform.transform_point3(local_pos)
+        let world_norm_raw = transform.transform_vector3(local_norm)
+        let world_norm = world_norm_raw.normalize_or_zero()
+        let safe_norm = if world_norm.length_squared() > 0.0 {
+            world_norm
+        } else {
+            vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+        }
+        verts.push(GpuVertex3d.from_vecs(world_pos, safe_norm, uv, col))
+    }
+
+    let indices: Vec<u32> = match mesh.indices() {
+        .Some(idx) => idx.iter_u32()
+        .None => {
+            let seq: Vec<u32> = Vec.with_capacity(vcount)
+            for i in 0..vcount {
+                seq.push(i.to_u32())
+            }
+            seq
+        }
+    }
+
+    (verts, indices)
+}
+
+/// Pure-Blood frame command packet consumed by Vulkan, WebGPU, and WebGL2 backends.
+pub struct GpuFramePacket {
+    pub width: u32
+    pub height: u32
+    pub clear_color: [f32; 4]
+    pub uniforms: GpuSceneUniforms
+    pub vertices_3d: Vec<GpuVertex3d>
+    pub indices_3d: Vec<u32>
+    pub draws_3d: Vec<GpuDrawRange>
+    pub vertices_2d: Vec<GpuVertex2d>
+    pub indices_2d: Vec<u32>
+    pub draws_2d: Vec<GpuDrawRange>
+}
+
+/// Creates an empty `GpuFramePacket` for a viewport of `(width, height)`.
+pub fn GpuFramePacket.new(width: u32, height: u32) -> GpuFramePacket {
+    GpuFramePacket {
+        width
+        height
+        clear_color: [0.05, 0.07, 0.11, 1.0]
+        uniforms: GpuSceneUniforms.default()
+        vertices_3d: []
+        indices_3d: []
+        draws_3d: []
+        vertices_2d: []
+        indices_2d: []
+        draws_2d: []
+    }
+}
+
+/// Clears all geometry and draw lists while keeping viewport and allocated capacities.
+pub fn GpuFramePacket.clear(mut pkt: GpuFramePacket) {
+    pkt.vertices_3d.clear()
+    pkt.indices_3d.clear()
+    pkt.draws_3d.clear()
+    pkt.vertices_2d.clear()
+    pkt.indices_2d.clear()
+    pkt.draws_2d.clear()
+}
+
+/// Sets the RGBA clear color for the frame.
+pub fn GpuFramePacket.set_clear_color(mut pkt: GpuFramePacket, color: vogelleiche_color.LinearRgba) {
+    pkt.clear_color = [color.red, color.green, color.blue, color.alpha]
+}
+
+/// Appends indexed 3D vertices and records a `GpuDrawRange`.
+pub fn GpuFramePacket.push_indexed_3d(
+    mut pkt: GpuFramePacket,
+    verts: [GpuVertex3d],
+    indices: [u32],
+    material_flags: u32,
+) {
+    if indices.is_empty() || verts.is_empty() {
+        return
+    }
+    let base_vertex: i32 = pkt.vertices_3d.len().to_i32()
+    let first_index: u32 = pkt.indices_3d.len().to_u32()
+    for v in verts {
+        pkt.vertices_3d.push(v)
+    }
+    for idx in indices {
+        pkt.indices_3d.push(idx)
+    }
+    pkt.draws_3d.push(GpuDrawRange.new(
+        first_index,
+        indices.len().to_u32(),
+        base_vertex,
+        material_flags,
+    ))
+}
+
+/// Transforms a `vogelleiche_mesh.Mesh` and appends it to the 3D draw list.
+pub fn GpuFramePacket.push_mesh(
+    mut pkt: GpuFramePacket,
+    mesh: vogelleiche_mesh.Mesh,
+    transform: vogelleiche_math.Mat4,
+    color: vogelleiche_color.LinearRgba,
+    material_flags: u32,
+) {
+    let (verts, indices) = mesh_to_gpu_vertices(mesh, transform, color)
+    pkt.push_indexed_3d(verts.view_of(), indices.view_of(), material_flags)
+}
+
+/// Appends an axis-aligned 2D quad in NDC coordinates `[-1, 1]`.
+pub fn GpuFramePacket.push_quad_2d_ndc(
+    mut pkt: GpuFramePacket,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    color: vogelleiche_color.LinearRgba,
+) {
+    let base: u32 = pkt.vertices_2d.len().to_u32()
+    let first_index: u32 = pkt.indices_2d.len().to_u32()
+    let rgba: [f32; 4] = [color.red, color.green, color.blue, color.alpha]
+    pkt.vertices_2d.push(GpuVertex2d.new([x0, y0], [0.0, 0.0], rgba))
+    pkt.vertices_2d.push(GpuVertex2d.new([x1, y0], [1.0, 0.0], rgba))
+    pkt.vertices_2d.push(GpuVertex2d.new([x1, y1], [1.0, 1.0], rgba))
+    pkt.vertices_2d.push(GpuVertex2d.new([x0, y1], [0.0, 1.0], rgba))
+    pkt.indices_2d.push(base + 0)
+    pkt.indices_2d.push(base + 1)
+    pkt.indices_2d.push(base + 2)
+    pkt.indices_2d.push(base + 0)
+    pkt.indices_2d.push(base + 2)
+    pkt.indices_2d.push(base + 3)
+    pkt.draws_2d.push(GpuDrawRange.new(first_index, 6, 0, 0))
+}
+
+/// Appends an axis-aligned 2D rectangle specified in top-left pixel coordinates.
+pub fn GpuFramePacket.push_rect_2d_px(
+    mut pkt: GpuFramePacket,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: vogelleiche_color.LinearRgba,
+) {
+    let fw = pkt.width.to_f32()
+    let fh = pkt.height.to_f32()
+    let p0 = pixel_to_ndc(x, y, fw, fh)
+    let p1 = pixel_to_ndc(x + w, y + h, fw, fh)
+    pkt.push_quad_2d_ndc(p0[0], p0[1], p1[0], p1[1], color)
+}
+
+/// Serializes all 3D vertices to a tightly packed little-endian byte buffer (`48 * N` bytes).
+pub fn GpuFramePacket.vertices_3d_bytes(pkt: GpuFramePacket) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(pkt.vertices_3d.len() * GPU_VERTEX_3D_SIZE)
+    for v in pkt.vertices_3d {
+        v.write_bytes(mut buf)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Serializes all 3D indices to a tightly packed little-endian byte buffer (`4 * N` bytes).
+pub fn GpuFramePacket.indices_3d_bytes(pkt: GpuFramePacket) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(pkt.indices_3d.len() * 4)
+    for idx in pkt.indices_3d {
+        buf.push_u32_le(idx)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Serializes all 2D vertices to a tightly packed little-endian byte buffer (`32 * N` bytes).
+pub fn GpuFramePacket.vertices_2d_bytes(pkt: GpuFramePacket) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(pkt.vertices_2d.len() * GPU_VERTEX_2D_SIZE)
+    for v in pkt.vertices_2d {
+        v.write_bytes(mut buf)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Serializes all 2D indices to a tightly packed little-endian byte buffer (`4 * N` bytes).
+pub fn GpuFramePacket.indices_2d_bytes(pkt: GpuFramePacket) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(pkt.indices_2d.len() * 4)
+    for idx in pkt.indices_2d {
+        buf.push_u32_le(idx)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Serializes `pkt.uniforms` to a 176-byte little-endian std140 byte buffer.
+pub fn GpuFramePacket.uniforms_bytes(pkt: GpuFramePacket) -> Vec<u8> {
+    pkt.uniforms.to_bytes()
+}
+
+/// Returns total 3D triangles queued in `pkt`.
+pub fn GpuFramePacket.triangle_count_3d(pkt: GpuFramePacket) -> u64 {
+    pkt.indices_3d.len() / 3
+}
+
+/// Returns total 2D triangles queued in `pkt`.
+pub fn GpuFramePacket.triangle_count_2d(pkt: GpuFramePacket) -> u64 {
+    pkt.indices_2d.len() / 3
+}

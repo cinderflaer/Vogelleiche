@@ -1,0 +1,606 @@
+namespace vogelleiche_gpu_vulkan
+
+priv fn p34_box_vertices_indices(
+    cx: f32, cy: f32, cz: f32,
+    hx: f32, hy: f32, hz: f32,
+    color: vogelleiche_color.LinearRgba,
+) -> (Vec<vogelleiche_render.GpuVertex3d>, Vec<u32>) {
+    let rgba: [f32; 4] = [color.red, color.green, color.blue, color.alpha]
+    let faces: Vec<([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3])> = [
+        ([0.0, 0.0, 1.0], [cx-hx, cy-hy, cz+hz], [cx+hx, cy-hy, cz+hz], [cx+hx, cy+hy, cz+hz], [cx-hx, cy+hy, cz+hz]),
+        ([0.0, 0.0, -1.0], [cx+hx, cy-hy, cz-hz], [cx-hx, cy-hy, cz-hz], [cx-hx, cy+hy, cz-hz], [cx+hx, cy+hy, cz-hz]),
+        ([1.0, 0.0, 0.0], [cx+hx, cy-hy, cz+hz], [cx+hx, cy-hy, cz-hz], [cx+hx, cy+hy, cz-hz], [cx+hx, cy+hy, cz+hz]),
+        ([-1.0, 0.0, 0.0], [cx-hx, cy-hy, cz-hz], [cx-hx, cy-hy, cz+hz], [cx-hx, cy+hy, cz+hz], [cx-hx, cy+hy, cz-hz]),
+        ([0.0, 1.0, 0.0], [cx-hx, cy+hy, cz+hz], [cx+hx, cy+hy, cz+hz], [cx+hx, cy+hy, cz-hz], [cx-hx, cy+hy, cz-hz]),
+        ([0.0, -1.0, 0.0], [cx-hx, cy-hy, cz-hz], [cx+hx, cy-hy, cz-hz], [cx+hx, cy-hy, cz+hz], [cx-hx, cy-hy, cz+hz]),
+    ]
+    let verts: Vec<vogelleiche_render.GpuVertex3d> = []
+    let indices: Vec<u32> = []
+    let vi: u32 = 0
+    for f in faces {
+        let (n, p0, p1, p2, p3) = f
+        verts.push(vogelleiche_render.GpuVertex3d.new(p0, n, [0.0, 0.0], rgba))
+        verts.push(vogelleiche_render.GpuVertex3d.new(p1, n, [1.0, 0.0], rgba))
+        verts.push(vogelleiche_render.GpuVertex3d.new(p2, n, [1.0, 1.0], rgba))
+        verts.push(vogelleiche_render.GpuVertex3d.new(p3, n, [0.0, 1.0], rgba))
+        indices.push(vi + 0)
+        indices.push(vi + 1)
+        indices.push(vi + 2)
+        indices.push(vi + 0)
+        indices.push(vi + 2)
+        indices.push(vi + 3)
+        vi += 4
+    }
+    (verts, indices)
+}
+
+priv fn p34_make_glyph_atlas() -> vogelleiche_render.GpuGlyphAtlasBridge {
+    let w: u32 = 32
+    let h: u32 = 16
+    let pixels = Vec.filled<u8>((w * h).to_u64(), 0)
+    // Crisp high-contrast glyph bar pattern inside R8Unorm atlas (non-zero border margin for SDF AA)
+    for y in 2..14 {
+        for x in 3..7 {
+            pixels[y * w.to_u64() + x] = 255
+        }
+        for x in 10..14 {
+            pixels[y * w.to_u64() + x] = 255
+        }
+        for x in 17..29 {
+            if y < 5 || y > 10 || (x > 21 && x < 25) {
+                pixels[y * w.to_u64() + x] = 255
+            }
+        }
+    }
+    let entries: Vec<vogelleiche_render.GpuGlyphEntry> = [
+        vogelleiche_render.GpuGlyphEntry {
+            codepoint: 72
+            uv_rect: [0.0, 0.0, 1.0, 1.0]
+            size: [32.0, 16.0]
+            bearing: [0.0, 16.0]
+            advance: 34.0
+        },
+    ]
+    vogelleiche_render.GpuGlyphAtlasBridge.new(w, h, .R8Unorm, move pixels, move entries)
+}
+
+priv fn p34_push_ui_quad_px(
+    mut pkt: vogelleiche_render.GpuFramePacket,
+    x: f32, y: f32, qw: f32, qh: f32,
+    color: vogelleiche_color.LinearRgba,
+) -> u32 {
+    let iw = pkt.width.to_f32()
+    let ih = pkt.height.to_f32()
+    let x0 = (x / iw) * 2.0 - 1.0
+    let y0 = (y / ih) * 2.0 - 1.0
+    let x1 = ((x + qw) / iw) * 2.0 - 1.0
+    let y1 = ((y + qh) / ih) * 2.0 - 1.0
+    let rgba: [f32; 4] = [color.red, color.green, color.blue, color.alpha]
+    let base_idx = pkt.indices_2d.len().to_u32()
+    let base_v = pkt.vertices_2d.len().to_u32()
+    pkt.vertices_2d.push(vogelleiche_render.GpuVertex2d.new([x0, y0], [0.0, 0.0], rgba))
+    pkt.vertices_2d.push(vogelleiche_render.GpuVertex2d.new([x1, y0], [1.0, 0.0], rgba))
+    pkt.vertices_2d.push(vogelleiche_render.GpuVertex2d.new([x1, y1], [1.0, 1.0], rgba))
+    pkt.vertices_2d.push(vogelleiche_render.GpuVertex2d.new([x0, y1], [0.0, 1.0], rgba))
+    pkt.indices_2d.push(base_v + 0)
+    pkt.indices_2d.push(base_v + 1)
+    pkt.indices_2d.push(base_v + 2)
+    pkt.indices_2d.push(base_v + 0)
+    pkt.indices_2d.push(base_v + 2)
+    pkt.indices_2d.push(base_v + 3)
+    base_idx
+}
+
+test "vulkan p3 hdr16f bloom fxaa agx glyph ui and scissor" {
+    let png_opt: Option<Vec<u8>> = provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            .None
+        } else {
+            let w: u32 = 640
+            let h: u32 = 480
+            let ctx = VulkanContext.create_with_validation(.HighPerformance, w, h, true) catch {
+                _ => { assert(false); return }
+            }
+            ctx.load_default_shaders() catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            ctx.load_p3_shaders() catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            let fmt = ctx.hdr_format()
+            assert(fmt == 97 || fmt == 37)
+            if ctx.device_info().is_hardware {
+                assert(ctx.supports_hdr16f())
+            }
+
+            let atlas_id = ctx.upload_glyph_atlas(p34_make_glyph_atlas()) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            assert(atlas_id > 0)
+
+            let pkt = vogelleiche_render.GpuFramePacket.new(w, h)
+            pkt.set_clear_color(vogelleiche_color.LinearRgba.new(0.02, 0.03, 0.06, 1.0))
+
+            let eye = vogelleiche_math.Vec3.new(5.8, 3.8, 6.8)
+            let target = vogelleiche_math.Vec3.new(0.0, 0.65, 0.0)
+            let view = vogelleiche_math.Mat4.look_at_rh(eye, target, vogelleiche_math.Vec3.new(0.0, 1.0, 0.0))
+            let proj = vogelleiche_math.Mat4.perspective_rh(0.78, w.to_f32() / h.to_f32(), 0.1, 80.0)
+            let flip = vogelleiche_math.Mat4.from_scale(vogelleiche_math.Vec3.new(1.0, -1.0, 1.0))
+            let vp = flip.mul_mat4(proj).mul_mat4(view)
+
+            pkt.uniforms = vogelleiche_render.GpuSceneUniforms.default()
+                .with_view_proj(vp)
+                .with_camera_pos(eye)
+                .with_sun(
+                    vogelleiche_math.Vec3.new(0.42, 0.88, 0.45),
+                    4.8,
+                    vogelleiche_color.LinearRgba.new(1.0, 0.94, 0.84, 1.0),
+                    0.04,
+                )
+                .with_point_light(
+                    vogelleiche_math.Vec3.new(-2.2, 2.0, 2.4),
+                    14.0,
+                    vogelleiche_color.LinearRgba.new(1.0, 0.48, 0.16, 1.0),
+                    5.0,
+                )
+                .with_fog(vogelleiche_color.LinearRgba.new(0.015, 0.02, 0.04, 1.0), 0.025)
+                .with_params(0.28, 0.24, 1.0, 0.0)
+
+            // Dark pedestal + bright HDR pillar grid (values exceed 1.0 to trigger real bloom)
+            let (pv, pi) = p34_box_vertices_indices(0.0, -0.15, 0.0, 4.4, 0.15, 4.4, vogelleiche_color.LinearRgba.new(0.05, 0.06, 0.09, 1.0))
+            pkt.push_indexed_3d(pv.view_of(), pi.view_of(), 0)
+            for gz in 0..4 {
+                for gx in 0..4 {
+                    let px = (gx.to_f32() - 1.5) * 1.45
+                    let pz = (gz.to_f32() - 1.5) * 1.45
+                    let ht = 0.42 + ((gx + gz) % 3).to_f32() * 0.36
+                    let col = if (gx + gz) % 2 == 0 {
+                        vogelleiche_color.LinearRgba.new(1.85, 0.42, 0.12, 1.0)
+                    } else if gx % 2 == 0 {
+                        vogelleiche_color.LinearRgba.new(0.12, 1.15, 1.95, 1.0)
+                    } else {
+                        vogelleiche_color.LinearRgba.new(1.65, 1.35, 0.22, 1.0)
+                    }
+                    let (bv, bi) = p34_box_vertices_indices(px, ht, pz, 0.36, ht, 0.36, col)
+                    pkt.push_indexed_3d(bv.view_of(), bi.view_of(), 0)
+                }
+            }
+
+            // UI SDF overlays:
+            //  - Draw 0: solid white backing bar (tex_id=0) in top-left
+            //  - Draw 1: R8 glyph atlas bar clipped by scissor so its right half is strictly clipped!
+            let idx0 = p34_push_ui_quad_px(mut pkt, 20.0, 20.0, 220.0, 44.0, vogelleiche_color.LinearRgba.new(0.06, 0.08, 0.12, 0.78))
+            let idx1 = p34_push_ui_quad_px(mut pkt, 32.0, 28.0, 128.0, 28.0, vogelleiche_color.LinearRgba.new(1.0, 0.90, 0.65, 1.0))
+            let ui_draws: Vec<vogelleiche_render.GpuSpriteDraw> = [
+                vogelleiche_render.GpuSpriteDraw.new(0, idx0, 6, .None),
+                vogelleiche_render.GpuSpriteDraw.new(atlas_id, idx1, 6, .Some([32, 28, 64, 28])),
+            ]
+
+            let post_no_bloom = vogelleiche_render.GpuPostProcessUniforms {
+                screen_params: [1.0 / w.to_f32(), 1.0 / h.to_f32(), 0.72, 0.0]
+                tone_params: [1.0, 2.2, 8.0, 0.125]
+                vignette_aberration: [0.22, 0.72, 0.0, 0.0]
+                flags: [0, 1, 1, 1]
+            }
+            let post_bloom = vogelleiche_render.GpuPostProcessUniforms {
+                screen_params: [1.0 / w.to_f32(), 1.0 / h.to_f32(), 0.72, 1.35]
+                tone_params: [1.0, 2.2, 8.0, 0.125]
+                vignette_aberration: [0.22, 0.72, 0.0, 0.0]
+                flags: [1, 1, 1, 1]
+            }
+
+            let (img_off, _) = ctx.render_hdr_post(pkt, post_no_bloom, ui_draws.view_of()) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            let (img_on, stats_on) = ctx.render_hdr_post(pkt, post_bloom, ui_draws.view_of()) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            assert(stats_on.draw_calls >= 6)
+            assert(stats_on.triangles > 0)
+
+            let .Some(px_off) = img_off.data else { ctx.destroy(); assert(false); return }
+            let .Some(px_on) = img_on.data else { ctx.destroy(); assert(false); return }
+            let bloom_delta: u64 = 0
+            let brighter_px: u64 = 0
+            for i in 0..(w.to_u64() * h.to_u64()) {
+                let b = i * 4
+                let s_off = px_off[b + 0].to_u64() + px_off[b + 1].to_u64() + px_off[b + 2].to_u64()
+                let s_on = px_on[b + 0].to_u64() + px_on[b + 1].to_u64() + px_on[b + 2].to_u64()
+                if s_on > s_off {
+                    bloom_delta += s_on - s_off
+                    brighter_px += 1
+                }
+            }
+            assert(brighter_px > 500)
+            assert(bloom_delta > 10000)
+
+            // Verify resize invalidates P3 targets cleanly without dangling image views
+            ctx.resize(320, 240) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            let pkt_sm = vogelleiche_render.GpuFramePacket.new(320, 240)
+            pkt_sm.uniforms = pkt.uniforms.clone()
+            pkt_sm.set_clear_color(vogelleiche_color.LinearRgba.new(0.02, 0.03, 0.06, 1.0))
+            let _ = ctx.render_hdr_post(pkt_sm, post_bloom, []) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+
+            // Scissor check: re-render with UI quad only inside [32..96], verify x=130 matches backing bar
+            ctx.resize(w, h) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            let pkt_no_glyph = vogelleiche_render.GpuFramePacket.new(w, h)
+            pkt_no_glyph.uniforms = pkt.uniforms.clone()
+            pkt_no_glyph.set_clear_color(vogelleiche_color.LinearRgba.new(0.02, 0.03, 0.06, 1.0))
+            for i in 0..pkt.vertices_3d.len() { pkt_no_glyph.vertices_3d.push(pkt.vertices_3d[i]) }
+            for i in 0..pkt.indices_3d.len() { pkt_no_glyph.indices_3d.push(pkt.indices_3d[i]) }
+            for i in 0..pkt.draws_3d.len() { pkt_no_glyph.draws_3d.push(pkt.draws_3d[i]) }
+            let bg_idx = p34_push_ui_quad_px(mut pkt_no_glyph, 20.0, 20.0, 220.0, 44.0, vogelleiche_color.LinearRgba.new(0.06, 0.08, 0.12, 0.78))
+            let bg_draws: Vec<vogelleiche_render.GpuSpriteDraw> = [
+                vogelleiche_render.GpuSpriteDraw.new(0, bg_idx, 6, .None),
+            ]
+            let (img_bg, _) = ctx.render_hdr_post(pkt_no_glyph, post_bloom, bg_draws.view_of()) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            let .Some(px_bg) = img_bg.data else { ctx.destroy(); assert(false); return }
+            // Inside scissor (x=48, y=42) glyph bar should brighten pixel; outside scissor (x=130, y=42) must match bg!
+            let in_p: u64 = (42 * w.to_u64() + 48) * 4
+            let out_p: u64 = (42 * w.to_u64() + 130) * 4
+            let in_diff = std.num.max(px_on[in_p + 0].to_i64(), px_bg[in_p + 0].to_i64()) - std.num.min(px_on[in_p + 0].to_i64(), px_bg[in_p + 0].to_i64())
+            let out_diff = std.num.max(px_on[out_p + 0].to_i64(), px_bg[out_p + 0].to_i64()) - std.num.min(px_on[out_p + 0].to_i64(), px_bg[out_p + 0].to_i64())
+            assert(in_diff > 60)
+            assert(out_diff <= 2)
+
+            assert(ctx.validation_error_count() == 0)
+            ctx.destroy()
+
+            let encoded: Vec<u8> = vogelleiche_image.encode_png(img_on) catch {
+                _ => { assert(false); return }
+            }
+            assert(encoded.len() > 2000)
+            .Some(encoded)
+        }
+    }
+    let out_ok = match png_opt {
+        .Some(png) => {
+            assert(png.len() > 2000)
+            true
+        }
+        .None => true
+    }
+    assert(out_ok)
+    if png_opt is .Some(png_bytes) {
+        provide { std.sys.Host } {
+            if std.sys.Env.var("VL_VULKAN_P34_PNG") is .Some(out_path) {
+                std.sys.Fs.write(out_path, png_bytes) catch {
+                    std.sys.IoError { .. } => { assert(false) }
+                }
+            }
+        }
+    }
+}
+
+test "vulkan p4 hardware instancing draws 16 boxes in one call" {
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            return
+        }
+        let w: u32 = 160
+        let h: u32 = 160
+        let ctx = VulkanContext.create_with_validation(.HighPerformance, w, h, true) catch {
+            _ => { assert(false); return }
+        }
+        ctx.load_default_shaders() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        ctx.load_instanced_shaders() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+
+        let (bv, bi) = p34_box_vertices_indices(0.0, 0.0, 0.0, 0.25, 0.25, 0.25, vogelleiche_color.LinearRgba.new(1.0, 1.0, 1.0, 1.0))
+        let vb = std.bytes.Bytes.with_capacity(bv.len() * vogelleiche_render.GPU_VERTEX_3D_SIZE)
+        for v in bv { v.write_bytes(mut vb) }
+        let v3d = std.bytes.Bytes.into_vec(move vb)
+
+        let u = vogelleiche_render.GpuSceneUniforms.default()
+            .with_view_proj(vogelleiche_math.Mat4.from_scale(vogelleiche_math.Vec3.new(0.45, 0.45, 0.25)))
+            .with_camera_pos(vogelleiche_math.Vec3.new(0.0, 0.0, 4.0))
+            .with_sun(vogelleiche_math.Vec3.new(0.2, 0.3, 1.0), 3.0, vogelleiche_color.LinearRgba.new(1.0, 1.0, 1.0, 1.0), 0.25)
+            .with_fog(vogelleiche_color.LinearRgba.new(0.0, 0.0, 0.0, 1.0), 0.0)
+            .with_params(0.1, 0.5, 1.0, 0.0)
+        let ubytes = u.to_bytes()
+
+        let instances: Vec<vogelleiche_render.GpuInstanceData> = []
+        for row in 0..4 {
+            for col in 0..4 {
+                let tx = (col.to_f32() - 1.5) * 0.9
+                let ty = (row.to_f32() - 1.5) * 0.9
+                let m = vogelleiche_math.Mat4.from_translation(vogelleiche_math.Vec3.new(tx, ty, 0.0))
+                let tint = vogelleiche_color.LinearRgba.new(
+                    0.2 + col.to_f32() * 0.25,
+                    0.2 + row.to_f32() * 0.25,
+                    0.85,
+                    1.0,
+                )
+                instances.push(vogelleiche_render.GpuInstanceData.new(m, tint))
+            }
+        }
+        let clear: Vec<f32> = [0.02, 0.02, 0.03, 1.0]
+        let (img, stats) = ctx.render_instanced(
+            clear.view_of(),
+            ubytes.view_of(),
+            v3d.view_of(),
+            bi.view_of(),
+            instances.view_of(),
+        ) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        assert(stats.draw_calls == 1)
+        assert(stats.triangles == 12 * 16)
+        let .Some(px) = img.data else { ctx.destroy(); assert(false); return }
+        let lit_px: u64 = 0
+        for i in 0..(w.to_u64() * h.to_u64()) {
+            let b = i * 4
+            if px[b + 2].to_u32() > 60 {
+                lit_px += 1
+            }
+        }
+        assert(lit_px > 1000)
+        assert(ctx.validation_error_count() == 0)
+        ctx.destroy()
+    }
+}
+
+test "vulkan p4 skeletal skinning transforms vertices via bone ssbo" {
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            return
+        }
+        let w: u32 = 128
+        let h: u32 = 128
+        let ctx = VulkanContext.create_with_validation(.HighPerformance, w, h, true) catch {
+            _ => { assert(false); return }
+        }
+        ctx.load_skinned_shaders() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+
+        let u = vogelleiche_render.GpuSceneUniforms.default()
+            .with_view_proj(vogelleiche_math.Mat4.identity())
+            .with_camera_pos(vogelleiche_math.Vec3.new(0.0, 0.0, 3.0))
+            .with_sun(vogelleiche_math.Vec3.new(0.0, 0.0, 1.0), 3.0, vogelleiche_color.LinearRgba.new(1.0, 1.0, 1.0, 1.0), 0.3)
+            .with_fog(vogelleiche_color.LinearRgba.new(0.0, 0.0, 0.0, 1.0), 0.0)
+            .with_params(0.1, 0.5, 1.0, 0.0)
+        let ubytes = u.to_bytes()
+
+        // Quad centered at X=0, bound 100% to bone 1
+        let n: [f32; 3] = [0.0, 0.0, 1.0]
+        let c: [f32; 4] = [0.95, 0.35, 0.15, 1.0]
+        let sverts: Vec<vogelleiche_render.GpuSkinVertex3d> = [
+            vogelleiche_render.GpuSkinVertex3d { base: vogelleiche_render.GpuVertex3d.new([-0.25, -0.25, 0.2], n, [0.0, 0.0], c), joints: [1, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] },
+            vogelleiche_render.GpuSkinVertex3d { base: vogelleiche_render.GpuVertex3d.new([ 0.25, -0.25, 0.2], n, [1.0, 0.0], c), joints: [1, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] },
+            vogelleiche_render.GpuSkinVertex3d { base: vogelleiche_render.GpuVertex3d.new([ 0.25,  0.25, 0.2], n, [1.0, 1.0], c), joints: [1, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] },
+            vogelleiche_render.GpuSkinVertex3d { base: vogelleiche_render.GpuVertex3d.new([-0.25,  0.25, 0.2], n, [0.0, 1.0], c), joints: [1, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] },
+        ]
+        let idx: Vec<u32> = [0, 1, 2, 0, 2, 3]
+        let clear: Vec<f32> = [0.0, 0.0, 0.0, 1.0]
+
+        let bones_id = vogelleiche_render.GpuBonePalette.new()
+        let _ = bones_id.push_bone(vogelleiche_math.Mat4.identity())
+        let _ = bones_id.push_bone(vogelleiche_math.Mat4.identity())
+
+        let bones_shift = vogelleiche_render.GpuBonePalette.new()
+        let _ = bones_shift.push_bone(vogelleiche_math.Mat4.identity())
+        let _ = bones_shift.push_bone(vogelleiche_math.Mat4.from_translation(vogelleiche_math.Vec3.new(0.6, 0.0, 0.0)))
+
+        let (img_id, _) = ctx.render_skinned(clear.view_of(), ubytes.view_of(), bones_id, sverts.view_of(), idx.view_of()) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        let (img_sh, _) = ctx.render_skinned(clear.view_of(), ubytes.view_of(), bones_shift, sverts.view_of(), idx.view_of()) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        let .Some(pid) = img_id.data else { ctx.destroy(); assert(false); return }
+        let .Some(psh) = img_sh.data else { ctx.destroy(); assert(false); return }
+
+        // Center pixel (64,64) lit on identity, dark after shift; right pixel (102,64) dark on identity, lit after shift
+        let mid: u64 = (64 * w.to_u64() + 64) * 4
+        let right: u64 = (64 * w.to_u64() + 102) * 4
+        assert(pid[mid + 0].to_u32() > 80)
+        assert(psh[mid + 0].to_u32() < 10)
+        assert(pid[right + 0].to_u32() < 10)
+        assert(psh[right + 0].to_u32() > 80)
+        assert(ctx.validation_error_count() == 0)
+        ctx.destroy()
+    }
+}
+
+test "vulkan p4 compute particles and frustum culling" {
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            return
+        }
+        let ctx = VulkanContext.create_with_validation(.HighPerformance, 64, 64, true) catch {
+            _ => { assert(false); return }
+        }
+        ctx.load_particle_shader() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        ctx.load_cull_shader() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+
+        // 130 particles across 3 workgroups (LocalSize 64,1,1)
+        let parts: Vec<vogelleiche_render.GpuParticle> = []
+        for i in 0..130 {
+            parts.push(vogelleiche_render.GpuParticle {
+                pos_age: [i.to_f32(), 10.0, 0.0, 0.0]
+                vel_life: [4.0, 0.0, 0.0, 5.0]
+                color: [1.0, 0.8, 0.4, 1.0]
+                size_flags: [0.2, 1.0, 0.0, 0.0]
+            })
+        }
+        let dt: f32 = 0.25
+        let grav: f32 = -9.8
+        let drag: f32 = 0.5
+        let stepped = ctx.dispatch_particles(parts.view_of(), dt, grav, drag) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        assert(stepped.len() == 130)
+        let expected_damp = 1.0 - drag * dt
+        let expected_vx = 4.0 * expected_damp
+        let expected_vy = grav * dt * expected_damp
+        let expected_y = 10.0 + expected_vy * dt
+        for i in 0..130 {
+            let p = stepped[i]
+            assert(std.f32.abs(p.vel_life[0] - expected_vx) < 0.002)
+            assert(std.f32.abs(p.vel_life[1] - expected_vy) < 0.002)
+            assert(std.f32.abs(p.pos_age[1] - expected_y) < 0.002)
+            assert(std.f32.abs(p.pos_age[3] - dt) < 0.001)
+        }
+
+        // Cube frustum [-10, 10]^3 (inward normals)
+        let cull_u = vogelleiche_render.GpuCullUniforms {
+            planes: [
+                [ 1.0, 0.0, 0.0, 10.0],
+                [-1.0, 0.0, 0.0, 10.0],
+                [ 0.0, 1.0, 0.0, 10.0],
+                [ 0.0,-1.0, 0.0, 10.0],
+                [ 0.0, 0.0, 1.0, 10.0],
+                [ 0.0, 0.0,-1.0, 10.0],
+            ]
+            params: [80, 0, 0, 0]
+        }
+        let spheres: Vec<vogelleiche_render.GpuCullSphere> = []
+        for i in 0..80 {
+            if i % 2 == 0 {
+                spheres.push(vogelleiche_render.GpuCullSphere { center_radius: [0.0, 0.0, 0.0, 1.0] })
+            } else {
+                spheres.push(vogelleiche_render.GpuCullSphere { center_radius: [25.0, 0.0, 0.0, 1.0] })
+            }
+        }
+        let vis = ctx.dispatch_frustum_cull(cull_u, spheres.view_of()) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        assert(vis.len() == 80)
+        for i in 0..80 {
+            let expected: u32 = if i % 2 == 0 { 1 } else { 0 }
+            assert(vis[i] == expected)
+        }
+        assert(ctx.validation_error_count() == 0)
+        ctx.destroy()
+    }
+}
+
+test "vulkan live wgsl to spirv compute executes on hardware" {
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            return
+        }
+        let wgsl = """
+struct Buf {
+    data: array<f32>,
+}
+@group(0) @binding(0) var<storage, read_write> buf: Buf;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    var v: f32 = buf.data[idx];
+    if (v > 0.0) {
+        v = v * 3.0 + 1.0;
+    } else {
+        v = -v;
+    }
+    buf.data[idx] = v;
+}
+"""
+        let spv = vogelleiche_shader.compile_wgsl_to_spirv(wgsl) catch {
+            _ => { assert(false); return }
+        }
+        let ctx = VulkanContext.create_with_validation(.HighPerformance, 64, 64, true) catch {
+            _ => { assert(false); return }
+        }
+        ctx.set_compute_pipeline(spv.view_of()) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        let data: Vec<f32> = []
+        for i in 0..128 {
+            if i % 2 == 0 {
+                data.push((i + 1).to_f32())
+            } else {
+                data.push(-((i + 1).to_f32()))
+            }
+        }
+        ctx.dispatch_compute_scale(mut data.view_of_mut(), 1.0) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        for i in 0..128 {
+            let mag = (i + 1).to_f32()
+            let expected = if i % 2 == 0 { mag * 3.0 + 1.0 } else { mag }
+            assert(std.f32.abs(data[i] - expected) < 0.001)
+        }
+        assert(ctx.validation_error_count() == 0)
+        ctx.destroy()
+    }
+}
+
+test "vulkan p3 before p2 and 270 texture upload destroy cycles" {
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            return
+        }
+        let w: u32 = 64
+        let h: u32 = 64
+        let ctx = VulkanContext.create_with_validation(.HighPerformance, w, h, true) catch {
+            _ => { assert(false); return }
+        }
+        ctx.load_default_shaders() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        // Call P3 BEFORE P2 to exercise shared spr_dsl/spr_layout reuse guard
+        ctx.load_p3_shaders() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        ctx.load_p2_shaders(256) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+
+        // Cycle > maxSets (256) upload + destroy calls to verify sprite_ds reuse
+        let sampler = vogelleiche_render.GpuSamplerDesc.nearest_clamp()
+        let green_px: Vec<u8> = [0, 255, 0, 255]
+        let tex = vogelleiche_render.GpuTextureData.new(1, 1, .Rgba8Unorm, false, green_px)
+        for _ in 0..270 {
+            let tid = ctx.upload_texture(tex, sampler) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            assert(tid > 0)
+            ctx.destroy_texture(tid) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+        }
+        let final_tid = ctx.upload_texture(tex, sampler) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        let pkt = vogelleiche_render.GpuFramePacket.new(w, h)
+        pkt.set_clear_color(vogelleiche_color.LinearRgba.new(0.0, 0.0, 0.0, 1.0))
+        let idx = p34_push_ui_quad_px(mut pkt, 0.0, 0.0, 64.0, 64.0, vogelleiche_color.LinearRgba.new(1.0, 1.0, 1.0, 1.0))
+        let sprs: Vec<vogelleiche_render.GpuSpriteDraw> = [
+            vogelleiche_render.GpuSpriteDraw.new(final_tid, idx, 6, .None),
+        ]
+        let (img, _) = ctx.render_packet_p2(
+            pkt,
+            vogelleiche_render.GpuShadowUniforms.disabled(),
+            0,
+            0,
+            sprs.view_of(),
+        ) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        let .Some(px) = img.data else { ctx.destroy(); assert(false); return }
+        let mid: u64 = (32 * w.to_u64() + 32) * 4
+        assert(px[mid + 1].to_u32() > 200)
+        assert(px[mid + 0].to_u32() < 20)
+        assert(ctx.validation_error_count() == 0)
+        ctx.destroy()
+    }
+}

@@ -1,0 +1,283 @@
+namespace vogelleiche_gpu_vulkan
+
+priv fn push_quad_3d(
+    mut pkt: vogelleiche_render.GpuFramePacket,
+    z: f32,
+    half: f32,
+    color: vogelleiche_color.LinearRgba,
+) {
+    let rgba: [f32; 4] = [color.red, color.green, color.blue, color.alpha]
+    let n: [f32; 3] = [0.0, 0.0, 1.0]
+    let verts: Vec<vogelleiche_render.GpuVertex3d> = [
+        vogelleiche_render.GpuVertex3d.new([-half, -half, z], n, [0.0, 0.0], rgba),
+        vogelleiche_render.GpuVertex3d.new([ half, -half, z], n, [1.0, 0.0], rgba),
+        vogelleiche_render.GpuVertex3d.new([ half,  half, z], n, [1.0, 1.0], rgba),
+        vogelleiche_render.GpuVertex3d.new([-half,  half, z], n, [0.0, 1.0], rgba),
+    ]
+    let indices: Vec<u32> = [0, 1, 2, 0, 2, 3]
+    pkt.push_indexed_3d(verts.view_of(), indices.view_of(), 0)
+}
+
+priv fn push_box_3d(
+    mut pkt: vogelleiche_render.GpuFramePacket,
+    cx: f32, cy: f32, cz: f32,
+    hx: f32, hy: f32, hz: f32,
+    color: vogelleiche_color.LinearRgba,
+) {
+    let rgba: [f32; 4] = [color.red, color.green, color.blue, color.alpha]
+    let base: u32 = pkt.vertices_3d.len().to_u32()
+    let faces: Vec<([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3])> = [
+        // Front (+Z)
+        ([0.0, 0.0, 1.0], [cx-hx, cy-hy, cz+hz], [cx+hx, cy-hy, cz+hz], [cx+hx, cy+hy, cz+hz], [cx-hx, cy+hy, cz+hz]),
+        // Back (-Z)
+        ([0.0, 0.0, -1.0], [cx+hx, cy-hy, cz-hz], [cx-hx, cy-hy, cz-hz], [cx-hx, cy+hy, cz-hz], [cx+hx, cy+hy, cz-hz]),
+        // Right (+X)
+        ([1.0, 0.0, 0.0], [cx+hx, cy-hy, cz+hz], [cx+hx, cy-hy, cz-hz], [cx+hx, cy+hy, cz-hz], [cx+hx, cy+hy, cz+hz]),
+        // Left (-X)
+        ([-1.0, 0.0, 0.0], [cx-hx, cy-hy, cz-hz], [cx-hx, cy-hy, cz+hz], [cx-hx, cy+hy, cz+hz], [cx-hx, cy+hy, cz-hz]),
+        // Top (+Y)
+        ([0.0, 1.0, 0.0], [cx-hx, cy+hy, cz+hz], [cx+hx, cy+hy, cz+hz], [cx+hx, cy+hy, cz-hz], [cx-hx, cy+hy, cz-hz]),
+        // Bottom (-Y)
+        ([0.0, -1.0, 0.0], [cx-hx, cy-hy, cz-hz], [cx+hx, cy-hy, cz-hz], [cx+hx, cy-hy, cz+hz], [cx-hx, cy-hy, cz+hz]),
+    ]
+    let verts: Vec<vogelleiche_render.GpuVertex3d> = []
+    let indices: Vec<u32> = []
+    let vi: u32 = 0
+    for f in faces {
+        let (n, p0, p1, p2, p3) = f
+        verts.push(vogelleiche_render.GpuVertex3d.new(p0, n, [0.0, 0.0], rgba))
+        verts.push(vogelleiche_render.GpuVertex3d.new(p1, n, [1.0, 0.0], rgba))
+        verts.push(vogelleiche_render.GpuVertex3d.new(p2, n, [1.0, 1.0], rgba))
+        verts.push(vogelleiche_render.GpuVertex3d.new(p3, n, [0.0, 1.0], rgba))
+        indices.push(vi + 0)
+        indices.push(vi + 1)
+        indices.push(vi + 2)
+        indices.push(vi + 0)
+        indices.push(vi + 2)
+        indices.push(vi + 3)
+        vi += 4
+    }
+    let _ = base
+    pkt.push_indexed_3d(verts.view_of(), indices.view_of(), 0)
+}
+
+test "vulkan device discovery lifecycle and error rejection" {
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            return
+        }
+        let ctx = VulkanContext.create(.HighPerformance, 128, 128) catch {
+            _ => { assert(false); return }
+        }
+        let info = ctx.gpu_device_info()
+        assert(info.name.len() > 0)
+        assert(info.backend == .Vulkan)
+        assert(info.api_version >= ((1 << 22) | (2 << 12)))
+        assert(info.vram_mb > 0)
+
+        // Reject invalid SPIR-V
+        let bad: Vec<u8> = [1, 2, 3, 4]
+        let rejected = false
+        ctx.set_compute_pipeline(bad) catch {
+            VulkanError.InvalidSpirv(_) => { rejected = true }
+            other => {
+                let _msg = other.to_gpu_error().message()
+                assert(false)
+            }
+        }
+        assert(rejected)
+
+        // Load real spirv-val validated shaders from vogelleiche_shader
+        ctx.load_default_shaders() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+
+        // Resize offscreen
+        ctx.resize(256, 192) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        assert(ctx.width() == 256)
+        assert(ctx.height() == 192)
+
+        // Double destroy must be safe and idempotent
+        ctx.destroy()
+        ctx.destroy()
+    }
+}
+
+test "vulkan pbr 3d depth occlusion and 2d alpha blend" {
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            return
+        }
+        let ctx = VulkanContext.create(.HighPerformance, 160, 160) catch {
+            _ => { assert(false); return }
+        }
+        ctx.load_default_shaders() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+
+        let pkt = vogelleiche_render.GpuFramePacket.new(160, 160)
+        pkt.set_clear_color(vogelleiche_color.LinearRgba.new(0.04, 0.05, 0.09, 1.0))
+        // Identity view_proj so NDC z=0.2 is nearer than z=0.7 directly
+        let u = vogelleiche_render.GpuSceneUniforms.default()
+            .with_view_proj(vogelleiche_math.Mat4.identity())
+            .with_camera_pos(vogelleiche_math.Vec3.new(0.0, 0.0, 3.0))
+            .with_sun(
+                vogelleiche_math.Vec3.new(0.2, 0.3, 1.0),
+                3.2,
+                vogelleiche_color.LinearRgba.new(1.0, 0.98, 0.95, 1.0),
+                0.2,
+            )
+            .with_fog(vogelleiche_color.LinearRgba.new(0.04, 0.05, 0.09, 1.0), 0.0)
+            .with_params(0.15, 0.35, 1.0, 0.0)
+        pkt.uniforms = u
+
+        // Draw NEAR green quad (z=0.2) FIRST, then FAR red quad (z=0.7) SECOND.
+        // Hardware D32_SFLOAT depth test MUST keep green in center!
+        push_quad_3d(mut pkt, 0.2, 0.45, vogelleiche_color.LinearRgba.new(0.05, 0.95, 0.15, 1.0))
+        push_quad_3d(mut pkt, 0.7, 0.80, vogelleiche_color.LinearRgba.new(0.95, 0.08, 0.05, 1.0))
+        // Semi-transparent blue 2D HUD strip across top edge
+        pkt.push_quad_2d_ndc(-0.9, -0.9, 0.9, -0.65, vogelleiche_color.LinearRgba.new(0.1, 0.35, 1.0, 0.6))
+
+        let (img, stats) = ctx.render_packet(pkt) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        assert(stats.draw_calls_3d == 2)
+        assert(stats.draw_calls_2d == 1)
+        assert(stats.triangles_3d == 4)
+        assert(stats.triangles_2d == 2)
+
+        let .Some(px) = img.data else {
+            ctx.destroy()
+            assert(false)
+            return
+        }
+        // Center pixel (80, 80) -> GREEN (near occluded far!)
+        let center: u64 = (80 * 160 + 80) * 4
+        assert(px[center + 1].to_u32() > px[center + 0].to_u32() + 40)
+        // Outer red region (25, 80) -> RED
+        let outer: u64 = (80 * 160 + 25) * 4
+        assert(px[outer + 0].to_u32() > px[outer + 1].to_u32() + 40)
+        // Top HUD overlay (80, 18) -> BLUE dominant
+        let hud: u64 = (18 * 160 + 80) * 4
+        assert(px[hud + 2].to_u32() > px[hud + 0].to_u32() + 40)
+
+        ctx.destroy()
+    }
+}
+
+test "vulkan real gpu compute dispatch scale" {
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            return
+        }
+        let ctx = VulkanContext.create(.HighPerformance, 64, 64) catch {
+            _ => { assert(false); return }
+        }
+        ctx.load_default_shaders() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        // 130 elements across 3 workgroups (LocalSize 64,1,1)
+        let data: Vec<f32> = []
+        for i in 0..130 {
+            data.push((i + 1).to_f32())
+        }
+        ctx.dispatch_compute_scale(mut data.view_of_mut(), 3.5) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        for i in 0..130 {
+            let expected = (i + 1).to_f32() * 3.5
+            let diff = std.f32.abs(data[i] - expected)
+            assert(diff < 0.001)
+        }
+        ctx.destroy()
+    }
+}
+
+test "vulkan hardware pbr scene renders non-blank png" {
+    let png_opt: Option<Vec<u8>> = provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            .None
+        } else {
+            let w: u32 = 640
+            let h: u32 = 480
+            let ctx = VulkanContext.create(.HighPerformance, w, h) catch {
+                _ => { assert(false); return }
+            }
+            ctx.load_default_shaders() catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+
+            let pkt = vogelleiche_render.GpuFramePacket.new(w, h)
+            pkt.set_clear_color(vogelleiche_color.LinearRgba.new(0.05, 0.06, 0.10, 1.0))
+
+            let eye = vogelleiche_math.Vec3.new(4.2, 2.8, 5.2)
+            let target = vogelleiche_math.Vec3.new(0.0, 0.6, 0.0)
+            let up = vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+            let view = vogelleiche_math.Mat4.look_at_rh(eye, target, up)
+            let proj = vogelleiche_math.Mat4.perspective_rh(0.85, w.to_f32() / h.to_f32(), 0.1, 60.0)
+            // Vulkan NDC Y-flip so +Y points up in rendered image
+            let flip = vogelleiche_math.Mat4.from_scale(vogelleiche_math.Vec3.new(1.0, -1.0, 1.0))
+            let vp = flip.mul_mat4(proj).mul_mat4(view)
+
+            pkt.uniforms = vogelleiche_render.GpuSceneUniforms.default()
+                .with_view_proj(vp)
+                .with_camera_pos(eye)
+                .with_sun(
+                    vogelleiche_math.Vec3.new(0.45, 0.85, 0.4),
+                    3.6,
+                    vogelleiche_color.LinearRgba.new(1.0, 0.96, 0.88, 1.0),
+                    0.18,
+                )
+                .with_point_light(
+                    vogelleiche_math.Vec3.new(-2.4, 2.2, 1.8),
+                    14.0,
+                    vogelleiche_color.LinearRgba.new(1.0, 0.55, 0.25, 1.0),
+                    4.0,
+                )
+                .with_fog(vogelleiche_color.LinearRgba.new(0.06, 0.08, 0.13, 1.0), 0.03)
+                .with_params(0.30, 0.28, 1.15, 0.0)
+
+            // Ground pedestal slab + three colored PBR blocks
+            push_box_3d(mut pkt, 0.0, -0.15, 0.0, 4.2, 0.15, 4.2, vogelleiche_color.LinearRgba.new(0.22, 0.24, 0.28, 1.0))
+            push_box_3d(mut pkt, 0.0, 0.85, 0.0, 0.85, 0.85, 0.85, vogelleiche_color.LinearRgba.new(0.86, 0.36, 0.20, 1.0))
+            push_box_3d(mut pkt, -1.9, 0.55, 0.6, 0.55, 0.55, 0.55, vogelleiche_color.LinearRgba.new(0.20, 0.68, 0.88, 1.0))
+            push_box_3d(mut pkt, 1.8, 0.65, -0.7, 0.55, 0.65, 0.55, vogelleiche_color.LinearRgba.new(0.34, 0.82, 0.44, 1.0))
+            // Subtle translucent HUD framing bars
+            pkt.push_rect_2d_px(16.0, 16.0, 210.0, 32.0, vogelleiche_color.LinearRgba.new(0.08, 0.10, 0.14, 0.72))
+            pkt.push_rect_2d_px(16.0, 16.0, 6.0, 32.0, vogelleiche_color.LinearRgba.new(0.86, 0.40, 0.22, 1.0))
+
+            let (img, stats) = ctx.render_packet(pkt) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            assert(stats.triangles_3d == 48)
+            assert(stats.triangles_2d == 4)
+
+            let png = vogelleiche_image.encode_png(img) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            assert(png.len() > 2000)
+            ctx.destroy()
+            .Some(move png)
+        }
+    }
+    let out_ok = match png_opt {
+        .Some(png) => {
+            assert(png.len() > 2000)
+            true
+        }
+        .None => true
+    }
+    assert(out_ok)
+    if png_opt is .Some(png) {
+        let out_path = provide { std.sys.Host } { std.sys.Env.var("VL_VULKAN_TEST_PNG") }
+        if out_path is .Some(p) {
+            provide { std.sys.Host } {
+                std.sys.Fs.write(p, png) catch {
+                    _ => { assert(false) }
+                }
+            }
+        }
+    }
+}

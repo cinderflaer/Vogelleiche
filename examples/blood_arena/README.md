@@ -19,6 +19,12 @@ blood build --release blood_arena.main -o /tmp/vl_blood_arena
 # Default 600-frame soak benchmark (10s @ 60 FPS)
 /tmp/vl_blood_arena --soak 600
 
+# Render final 3D arena frame via hardware Vulkan GPU to PNG (or --cpu fallback)
+/tmp/vl_blood_arena --soak 120 --gpu --save /tmp/blood_arena_gpu.png
+
+# Open live interactive Vulkan 3D arena window
+/tmp/vl_blood_arena --window
+
 # Export 4 PNG keyframes, stereo WAV SFX mix, and pretty RON savegame
 /tmp/vl_blood_arena --soak 600 --save-dir /tmp/vl_arena_out
 

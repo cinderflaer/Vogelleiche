@@ -37,10 +37,35 @@ priv fn run_vrp_server_mode(port: u16, max_reqs: u64) -> u8 needs { std.sys.Stdi
     0
 }
 
+priv fn save_arena_image(img: vogelleiche_image.Image, path: str) -> bool needs { std.sys.Fs } {
+    let bytes: Vec<u8> = if path.ends_with(".ppm") {
+        match try vogelleiche_image.encode_ppm(img) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    } else if path.ends_with(".bmp") {
+        match try vogelleiche_image.encode_bmp(img) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    } else {
+        match try vogelleiche_image.encode_png(img) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    }
+    if bytes.is_empty() { return false }
+    (try std.sys.Fs.write(path, bytes)).is_ok()
+}
+
 /// CLI entrypoint for Blood Arena (Retro First-Person Boomer-Shooter).
 ///
 /// Modes:
 /// - Default / `--soak <N>` (default `600` frames): runs `<N>` frames and prints real perf & tech stats.
+/// - `--gpu`: renders the final 3D arena frame via hardware Vulkan GPU (auto-fallback to CPU).
+/// - `--cpu`: forces the Pure-Blood software raycaster (`FrameRenderer`).
+/// - `--window` (`--frames <N>`): opens a live interactive Vulkan 3D arena window.
+/// - `--save <path>`: exports a single PNG/BMP/PPM frame (uses GPU when `--gpu` / Vulkan available).
 /// - `--save-dir <DIR>`: writes `frame_001.png`, `frame_200.png`, `frame_400.png`, `frame_final.png`,
 ///   `sfx_mix.wav`, and `save.ron`.
 /// - `--ansi`: prints 24-bit TrueColor half-block (`▀`) terminal output of the final frame.
@@ -51,10 +76,17 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let soak_frames: u32 = 600
         let save_dir = ""
+        let save_path = ""
         let use_ansi = false
+        let force_cpu = false
+        let force_gpu = false
+        let run_window = false
+        let max_frames: u32 = 0
         let serve_vrp = false
         let vrp_port: u16 = 0
         let vrp_max_reqs: u64 = 4
+        let gpu_w: u32 = 800
+        let gpu_h: u32 = 450
 
         let i: u64 = 0
         while i < args.len() {
@@ -70,8 +102,21 @@ pub fn main() -> u8 {
             } else if arg == "--save-dir" && i + 1 < args.len() {
                 i += 1
                 save_dir = args[i].clone()
+            } else if arg == "--save" && i + 1 < args.len() {
+                i += 1
+                save_path = args[i].clone()
             } else if arg == "--ansi" {
                 use_ansi = true
+            } else if arg == "--cpu" {
+                force_cpu = true
+            } else if arg == "--gpu" {
+                force_gpu = true
+            } else if arg == "--window" {
+                run_window = true
+            } else if arg == "--frames" && i + 1 < args.len() {
+                i += 1
+                let parsed: Option<u64> = try std.num.parse_u64(args[i])
+                if parsed is .Some(n) { max_frames = n.to_u32() }
             } else if arg == "--serve-vrp" && i + 2 < args.len() {
                 serve_vrp = true
                 i += 1
@@ -90,6 +135,77 @@ pub fn main() -> u8 {
 
         if serve_vrp {
             return run_vrp_server_mode(vrp_port, vrp_max_reqs)
+        }
+
+        if run_window && !force_cpu {
+            let win_rc: u8 = provide { vogelleiche_gpu_vulkan.VulkanFfi } {
+                if !vogelleiche_gpu_vulkan.vulkan_is_available() {
+                    let _ = write_stdout("Vulkan unavailable; use --cpu for software rendering\n")
+                    return 1
+                }
+                let ctx = vogelleiche_gpu_vulkan.VulkanContext.create(.HighPerformance, gpu_w, gpu_h) catch {
+                    e => {
+                        let _ = write_stdout("Vulkan init failed: ${e.to_gpu_error().message()}\n")
+                        return 1
+                    }
+                }
+                if (try ctx.load_default_shaders()).is_err() {
+                    ctx.destroy()
+                    let _ = write_stdout("Vulkan shader load failed\n")
+                    return 1
+                }
+                let info = ctx.gpu_device_info()
+                let win = vogelleiche_gpu_vulkan.VulkanWindow.create(ctx, "Blood Arena (Vulkan) — ${info.name}", gpu_w, gpu_h, true) catch {
+                    e => {
+                        ctx.destroy()
+                        let _ = write_stdout("window_error=${e.to_gpu_error().message()}\n")
+                        return 1
+                    }
+                }
+                let arena = BloodArena.new()
+                let t0 = vogelleiche_platform.time.Instant.now()
+                let frames: u32 = 0
+                let running = true
+                let ww = gpu_w
+                let wh = gpu_h
+                while running {
+                    let evs = match try win.poll_platform_events() {
+                        .Ok(list) => list
+                        .Err(e) => {
+                            let _ = write_stdout("poll_error=${e.to_gpu_error().message()}\n")
+                            running = false
+                            []
+                        }
+                    }
+                    for ev in evs {
+                        match ev {
+                            .WindowCloseRequested { .. } => { running = false }
+                            .WindowResized { physical_width, physical_height, .. } => {
+                                if physical_width > 0 && physical_height > 0 {
+                                    ww = physical_width
+                                    wh = physical_height
+                                }
+                            }
+                            .KeyboardInput { key_code, state, .. } => {
+                                if state == .Pressed && key_code == .Escape { running = false }
+                            }
+                            _ => {}
+                        }
+                    }
+                    arena.step(FIXED_DT)
+                    let pkt = arena.build_gpu_frame_packet(ww, wh)
+                    if (try win.present_packet(pkt)).is_err() { running = false }
+                    frames += 1
+                    if max_frames > 0 && frames >= max_frames { running = false }
+                }
+                let wall_secs = t0.elapsed().as_secs_f64()
+                let fps: u64 = if wall_secs > 1.0e-5 { (frames.to_f64() / wall_secs).to_u64() } else { 0 }
+                win.destroy()
+                ctx.destroy()
+                let _ = write_stdout("=== Blood Arena (Vulkan Window) ===\nadapter=${info.name} frames=${frames} avg_fps=${fps}\n")
+                0
+            }
+            return win_rc
         }
 
         let save_ok = true
@@ -133,6 +249,52 @@ pub fn main() -> u8 {
             0
         }
 
+        let gpu_line = ""
+        if !force_cpu && (force_gpu || !save_path.is_empty()) {
+            let gpu_res: (bool, bool, str) = provide { vogelleiche_gpu_vulkan.VulkanFfi } {
+                if !vogelleiche_gpu_vulkan.vulkan_is_available() {
+                    (false, true, "")
+                } else {
+                    let ctx_res: Result<vogelleiche_gpu_vulkan.VulkanContext, vogelleiche_gpu_vulkan.VulkanError> =
+                        try vogelleiche_gpu_vulkan.VulkanContext.create(.HighPerformance, gpu_w, gpu_h)
+                    match ctx_res {
+                        .Err(_) => (false, true, "")
+                        .Ok(ctx) => {
+                            if (try ctx.load_default_shaders()).is_err() {
+                                ctx.destroy()
+                                (false, false, "gpu_error=shader_load\n")
+                            } else {
+                                let info = ctx.gpu_device_info()
+                                let pkt = arena.build_gpu_frame_packet(gpu_w, gpu_h)
+                                let rr: Result<(vogelleiche_image.Image, vogelleiche_render.GpuRenderStats), vogelleiche_render.GpuError> =
+                                    try ctx.render_packet(pkt)
+                                match rr {
+                                    .Err(e) => {
+                                        ctx.destroy()
+                                        (true, false, "gpu_error=${e.message()}\n")
+                                    }
+                                    .Ok(pair) => {
+                                        let (img, stats) = pair
+                                        let saved = if save_path.is_empty() { true } else { save_arena_image(img, save_path) }
+                                        ctx.destroy()
+                                        (true, saved, "gpu: backend=Vulkan adapter=${info.format_summary()} size=${gpu_w}x${gpu_h} tris_3d=${stats.triangles_3d} tris_2d=${stats.triangles_2d} gpu_us=${stats.frame_time_us}\n")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (handled, g_ok, g_msg) = gpu_res
+            if handled {
+                gpu_line = g_msg
+                if !g_ok { save_ok = false }
+            } else if !save_path.is_empty() {
+                let s_cpu: Option<()> = try arena.renderer.save_png(save_path)
+                if s_cpu.is_none() { save_ok = false }
+            }
+        }
+
         let sc = arena.score_res.get()
         let save_state = arena.build_save_state()
         let ron_ok = verify_save_ron_roundtrip(save_state)
@@ -169,12 +331,18 @@ pub fn main() -> u8 {
 
         let out = "=== Blood Arena (Retro FPS Boomer-Shooter — Pure Blood) ===\n"
         out.push("frames=${soak_frames} wall_ms=${wall_ms} fps=${actual_fps} state=${arena.current_state()}\n")
+        if !gpu_line.is_empty() {
+            out.push(gpu_line)
+        }
         out.push("wave=${sc.wave} waves_cleared=${sc.waves_cleared} score=${sc.score} kills=${sc.kills} shots=${sc.shots_fired} hits=${sc.hits}\n")
         out.push("tech: max_ups=${sc.max_speed_ups} max_height_cm=${sc.max_height_cm} bhops=${sc.bhop_chains} slam_storage=${sc.slam_storage_jumps} rocket_jumps=${sc.rocket_jumps} wall_kicks=${sc.wall_kicks} grav_flips=${sc.grav_flips}\n")
         out.push("ecs: observers=${sc.observer_events_fired} hooks=${sc.hook_events_fired} parallel_waves=${arena.parallel_waves_total} max_parallelism=${arena.parallel_max_width}\n")
         out.push("io: ron_roundtrip=${ron_ok} wav_bytes=${wav_bytes.len()} sfx_events=${arena.sfx_events.len()}\n")
         if !save_dir.is_empty() {
             out.push("saved_dir=${save_dir} save_ok=${save_ok}\n")
+        }
+        if !save_path.is_empty() {
+            out.push("saved=${save_path} save_ok=${save_ok}\n")
         }
         if use_ansi {
             out.push("${arena.renderer.to_ansi_truecolor(80, 22)}\n")

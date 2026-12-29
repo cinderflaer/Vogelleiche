@@ -17,7 +17,7 @@ Demonstrates:
 ```sh
 blood test pbr_3d_scene
 blood build pbr_3d_scene.main --release -o /tmp/vl_pbr_3d_scene
-/tmp/vl_pbr_3d_scene
-/tmp/vl_pbr_3d_scene --ansi
-/tmp/vl_pbr_3d_scene --save /tmp/pbr_3d_scene.bmp
+/tmp/vl_pbr_3d_scene --gpu --save /tmp/pbr_3d_scene.png
+/tmp/vl_pbr_3d_scene --window
+/tmp/vl_pbr_3d_scene --cpu --ansi
 ```

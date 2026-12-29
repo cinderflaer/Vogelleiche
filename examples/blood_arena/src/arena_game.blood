@@ -2273,6 +2273,205 @@ priv fn BloodArena.render_frame(mut arena: BloodArena) {
 
 // Stereo 44.1kHz Audio Synthesis & Mixing (vogelleiche_audio)
 
+priv fn push_arena_box(
+    mut pkt: vogelleiche_render.GpuFramePacket,
+    cx: f32, cy: f32, cz: f32,
+    hx: f32, hy: f32, hz: f32,
+    color: vogelleiche_color.LinearRgba,
+) {
+    let rgba: [f32; 4] = [color.red, color.green, color.blue, color.alpha]
+    let faces: Vec<([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3])> = [
+        ([0.0, 0.0, 1.0], [cx - hx, cy - hy, cz + hz], [cx + hx, cy - hy, cz + hz], [cx + hx, cy + hy, cz + hz], [cx - hx, cy + hy, cz + hz]),
+        ([0.0, 0.0, -1.0], [cx + hx, cy - hy, cz - hz], [cx - hx, cy - hy, cz - hz], [cx - hx, cy + hy, cz - hz], [cx + hx, cy + hy, cz - hz]),
+        ([1.0, 0.0, 0.0], [cx + hx, cy - hy, cz + hz], [cx + hx, cy - hy, cz - hz], [cx + hx, cy + hy, cz - hz], [cx + hx, cy + hy, cz + hz]),
+        ([-1.0, 0.0, 0.0], [cx - hx, cy - hy, cz - hz], [cx - hx, cy - hy, cz + hz], [cx - hx, cy + hy, cz + hz], [cx - hx, cy + hy, cz - hz]),
+        ([0.0, 1.0, 0.0], [cx - hx, cy + hy, cz + hz], [cx + hx, cy + hy, cz + hz], [cx + hx, cy + hy, cz - hz], [cx - hx, cy + hy, cz - hz]),
+        ([0.0, -1.0, 0.0], [cx - hx, cy - hy, cz - hz], [cx + hx, cy - hy, cz - hz], [cx + hx, cy - hy, cz + hz], [cx - hx, cy - hy, cz + hz]),
+    ]
+    let verts: Vec<vogelleiche_render.GpuVertex3d> = Vec.with_capacity(24)
+    let indices: Vec<u32> = Vec.with_capacity(36)
+    let vi: u32 = 0
+    for f in faces {
+        let (n, p0, p1, p2, p3) = f
+        verts.push(vogelleiche_render.GpuVertex3d.new(p0, n, [0.0, 0.0], rgba))
+        verts.push(vogelleiche_render.GpuVertex3d.new(p1, n, [1.0, 0.0], rgba))
+        verts.push(vogelleiche_render.GpuVertex3d.new(p2, n, [1.0, 1.0], rgba))
+        verts.push(vogelleiche_render.GpuVertex3d.new(p3, n, [0.0, 1.0], rgba))
+        indices.push(vi + 0)
+        indices.push(vi + 1)
+        indices.push(vi + 2)
+        indices.push(vi + 0)
+        indices.push(vi + 2)
+        indices.push(vi + 3)
+        vi += 4
+    }
+    pkt.push_indexed_3d(verts.view_of(), indices.view_of(), 0)
+}
+
+/// Builds a real 3D PBR `vogelleiche_render.GpuFramePacket` of the live `BloodArena`
+/// from the player's first-person camera (walls, jump pads, floor, enemies, projectiles,
+/// pickups, particles, weapon viewmodel, crosshair, and HP/speed HUD bars).
+pub fn BloodArena.build_gpu_frame_packet(
+    arena: BloodArena,
+    width: u32,
+    height: u32,
+) -> vogelleiche_render.GpuFramePacket {
+    let w = if width == 0 { 1 } else { width }
+    let h = if height == 0 { 1 } else { height }
+    let pkt = vogelleiche_render.GpuFramePacket.new(w, h)
+    pkt.set_clear_color(vogelleiche_color.LinearRgba.new(0.05, 0.04, 0.08, 1.0))
+
+    let p_pos = match arena.positions.get(arena.player) {
+        .Some(p) => p.pos
+        .None => vogelleiche_math.Vec3.new(16.0, 0.0, 16.0)
+    }
+    let eye = vogelleiche_math.Vec3.new(p_pos.x, p_pos.y + 1.15, p_pos.z)
+    let (sy, cy) = vogelleiche_math.sin_cos(arena.ctrl.yaw)
+    let (sp, cp) = vogelleiche_math.sin_cos(arena.ctrl.pitch)
+    let forward = vogelleiche_math.Vec3.new(cy * cp, sp, sy * cp)
+    let target = eye.add(forward)
+    let view = vogelleiche_math.Mat4.look_at_rh(eye, target, vogelleiche_math.Vec3.y_axis())
+    let proj = vogelleiche_math.Mat4.perspective_rh(1.05, w.to_f32() / h.to_f32(), 0.15, 72.0)
+    let flip = vogelleiche_math.Mat4.from_scale(vogelleiche_math.Vec3.new(1.0, -1.0, 1.0))
+    let vp = flip.mul_mat4(proj).mul_mat4(view)
+
+    pkt.uniforms = vogelleiche_render.GpuSceneUniforms.default()
+        .with_view_proj(vp)
+        .with_camera_pos(eye)
+        .with_sun(
+            vogelleiche_math.Vec3.new(0.35, 0.88, 0.30),
+            2.8,
+            vogelleiche_color.LinearRgba.new(0.96, 0.88, 0.92, 1.0),
+            0.22,
+        )
+        .with_point_light(
+            vogelleiche_math.Vec3.new(p_pos.x + cy * 2.5, p_pos.y + 2.2, p_pos.z + sy * 2.5),
+            16.0,
+            vogelleiche_color.LinearRgba.new(1.0, 0.54, 0.24, 1.0),
+            4.6,
+        )
+        .with_fog(vogelleiche_color.LinearRgba.new(0.06, 0.04, 0.10, 1.0), 0.045)
+        .with_params(0.28, 0.36, 1.15, arena.frame.to_f32() * FIXED_DT)
+
+    // Arena floor slab.
+    let half_map = MAP_SIZE.to_f32() * CELL_SIZE * 0.5
+    push_arena_box(
+        mut pkt,
+        half_map, -0.25, half_map,
+        half_map, 0.25, half_map,
+        vogelleiche_color.Color.srgb(0.16, 0.17, 0.22).to_linear(),
+    )
+
+    // 16x16 Arena walls & jump-pads.
+    let mview = arena.map_grid.view_of()
+    let wall_half = CELL_SIZE * 0.5
+    let wall_h_half = WALL_HEIGHT * 0.5
+    for mz in 0..MAP_SIZE {
+        for mx in 0..MAP_SIZE {
+            let c = map_cell(mview, mx, mz)
+            let cx = (mx.to_f32() + 0.5) * CELL_SIZE
+            let cz = (mz.to_f32() + 0.5) * CELL_SIZE
+            if c == 1 {
+                push_arena_box(mut pkt, cx, wall_h_half, cz, wall_half, wall_h_half, wall_half, vogelleiche_color.Color.srgb(0.26, 0.28, 0.36).to_linear())
+            } else if c == 2 {
+                push_arena_box(mut pkt, cx, wall_h_half, cz, wall_half, wall_h_half, wall_half, vogelleiche_color.Color.srgb(0.76, 0.18, 0.28).to_linear())
+            } else if c == 3 {
+                push_arena_box(mut pkt, cx, wall_h_half * 1.15, cz, wall_half, wall_h_half * 1.15, wall_half, vogelleiche_color.Color.srgb(0.36, 0.32, 0.44).to_linear())
+            } else if c == 4 {
+                push_arena_box(mut pkt, cx, 0.12, cz, wall_half * 0.85, 0.12, wall_half * 0.85, vogelleiche_color.Color.srgb(0.16, 0.84, 0.54).to_linear())
+            }
+        }
+    }
+
+    // 3D Enemies.
+    let enemy_items = vogelleiche_ecs.typed.query2(arena.tw.world, arena.positions, arena.enemies)
+    for i in 0..enemy_items.len() {
+        let ep = enemy_items[i].a.pos
+        match enemy_items[i].b.kind {
+            .Imp => push_arena_box(mut pkt, ep.x, ep.y + 0.85, ep.z, 0.48, 0.85, 0.48, vogelleiche_color.Color.srgb(0.92, 0.18, 0.26).to_linear())
+            .Drone => push_arena_box(mut pkt, ep.x, ep.y + 0.95, ep.z, 0.46, 0.42, 0.46, vogelleiche_color.Color.srgb(1.0, 0.54, 0.12).to_linear())
+            .Turret => push_arena_box(mut pkt, ep.x, ep.y + 0.95, ep.z, 0.58, 0.95, 0.58, vogelleiche_color.Color.srgb(0.74, 0.22, 0.92).to_linear())
+        }
+    }
+
+    // Projectiles.
+    let proj_items = vogelleiche_ecs.typed.query2(arena.tw.world, arena.positions, arena.projectiles)
+    for i in 0..proj_items.len() {
+        let bp = proj_items[i].a.pos
+        let col = if proj_items[i].b.from_player {
+            vogelleiche_color.Color.srgb(1.0, 0.96, 0.42).to_linear()
+        } else {
+            vogelleiche_color.Color.srgb(1.0, 0.18, 0.48).to_linear()
+        }
+        push_arena_box(mut pkt, bp.x, bp.y, bp.z, 0.20, 0.20, 0.20, col)
+    }
+
+    // Pickups.
+    let pk_items = vogelleiche_ecs.typed.query2(arena.tw.world, arena.positions, arena.pickups)
+    for i in 0..pk_items.len() {
+        let kp = pk_items[i].a.pos
+        let col = if pk_items[i].b.is_heal {
+            vogelleiche_color.Color.srgb(0.14, 0.92, 0.56).to_linear()
+        } else {
+            vogelleiche_color.Color.srgb(0.98, 0.78, 0.22).to_linear()
+        }
+        push_arena_box(mut pkt, kp.x, kp.y + 0.35, kp.z, 0.30, 0.30, 0.30, col)
+    }
+
+    // Particles.
+    let pt_items = vogelleiche_ecs.typed.query2(arena.tw.world, arena.positions, arena.particles)
+    for i in 0..pt_items.len() {
+        let sp_pos = pt_items[i].a.pos
+        let sz = clamp_f32(pt_items[i].b.size * 0.45, 0.08, 0.35)
+        push_arena_box(mut pkt, sp_pos.x, sp_pos.y, sp_pos.z, sz, sz, sz, pt_items[i].b.color.to_linear())
+    }
+
+    // 2D HUD: top bar, health bar, crosshair, and first-person rail/rocket launcher viewmodel.
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let sx = fw / 256.0
+    let sy_px = fh / 144.0
+    let (hp_cur, hp_max): (i32, i32) = match arena.healths.get(arena.player) {
+        .Some(hp) => (hp.hp, hp.max_hp)
+        .None => (0, 100)
+    }
+    let hp_frac = if hp_max > 0 { clamp_f32(hp_cur.to_f32() / hp_max.to_f32(), 0.0, 1.0) } else { 0.0 }
+    pkt.push_rect_2d_px(0.0, 0.0, fw, 16.0 * sy_px, vogelleiche_color.LinearRgba.new(0.05, 0.05, 0.09, 0.85))
+    pkt.push_rect_2d_px(0.0, 15.0 * sy_px, fw, 1.0 * sy_px, vogelleiche_color.LinearRgba.new(0.90, 0.14, 0.26, 0.95))
+    pkt.push_rect_2d_px(6.0 * sx, 4.0 * sy_px, 52.0 * sx, 8.0 * sy_px, vogelleiche_color.LinearRgba.new(0.14, 0.14, 0.18, 0.95))
+    let hp_col = if hp_frac > 0.5 {
+        vogelleiche_color.LinearRgba.new(0.18, 0.90, 0.48, 1.0)
+    } else if hp_frac > 0.25 {
+        vogelleiche_color.LinearRgba.new(0.96, 0.72, 0.16, 1.0)
+    } else {
+        vogelleiche_color.LinearRgba.new(0.95, 0.20, 0.28, 1.0)
+    }
+    pkt.push_rect_2d_px(7.0 * sx, 5.0 * sy_px, 50.0 * hp_frac * sx, 6.0 * sy_px, hp_col)
+
+    // Speed gauge on top-right.
+    let speed_frac = clamp_f32(arena.ctrl.speed_ups.to_f32() / 1000.0, 0.0, 1.0)
+    pkt.push_rect_2d_px(fw - 58.0 * sx, 4.0 * sy_px, 52.0 * sx, 8.0 * sy_px, vogelleiche_color.LinearRgba.new(0.12, 0.14, 0.20, 0.95))
+    pkt.push_rect_2d_px(fw - 57.0 * sx, 5.0 * sy_px, 50.0 * speed_frac * sx, 6.0 * sy_px, vogelleiche_color.LinearRgba.new(0.20, 0.90, 0.98, 0.95))
+
+    // Crosshair.
+    let ch_col = vogelleiche_color.LinearRgba.new(0.20, 0.98, 0.84, 0.95)
+    pkt.push_rect_2d_px(fw * 0.5 - 6.0 * sx, fh * 0.5 - 0.5 * sy_px, 4.0 * sx, 1.0 * sy_px, ch_col)
+    pkt.push_rect_2d_px(fw * 0.5 + 2.0 * sx, fh * 0.5 - 0.5 * sy_px, 4.0 * sx, 1.0 * sy_px, ch_col)
+    pkt.push_rect_2d_px(fw * 0.5 - 0.5 * sx, fh * 0.5 - 6.0 * sy_px, 1.0 * sx, 4.0 * sy_px, ch_col)
+    pkt.push_rect_2d_px(fw * 0.5 - 0.5 * sx, fh * 0.5 + 2.0 * sy_px, 1.0 * sx, 4.0 * sy_px, ch_col)
+
+    // First-person launcher viewmodel (bottom-right).
+    let (bob_s, bob_c) = vogelleiche_math.sin_cos(arena.ctrl.weapon_bob)
+    let gx = (170.0 + bob_c * 3.5) * sx
+    let gy = (104.0 + abs_f32(bob_s) * 3.5 + arena.ctrl.weapon_recoil * 9.0) * sy_px
+    pkt.push_rect_2d_px(gx + 8.0 * sx, gy - 6.0 * sy_px, 14.0 * sx, 18.0 * sy_px, vogelleiche_color.LinearRgba.new(0.22, 0.25, 0.32, 1.0))
+    pkt.push_rect_2d_px(gx, gy + 8.0 * sy_px, 34.0 * sx, 34.0 * sy_px, vogelleiche_color.LinearRgba.new(0.14, 0.16, 0.22, 1.0))
+    pkt.push_rect_2d_px(gx + 4.0 * sx, gy + 14.0 * sy_px, 26.0 * sx, 3.0 * sy_px, vogelleiche_color.LinearRgba.new(0.18, 0.94, 0.96, 1.0))
+    pkt.push_rect_2d_px(gx + 4.0 * sx, gy + 21.0 * sy_px, 26.0 * sx, 3.0 * sy_px, vogelleiche_color.LinearRgba.new(0.94, 0.18, 0.30, 1.0))
+
+    pkt
+}
+
 /// Mixes all recorded combat & movement-tech `SfxEvent`s into a stereo 44.1kHz PCM buffer
 /// via `vogelleiche_audio.AudioBusGraph` (Biquad weapon EQ + Freeverb hall ambience).
 pub fn BloodArena.mix_stereo_sfx_pcm(arena: BloodArena) -> Vec<f32> {

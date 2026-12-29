@@ -1,0 +1,817 @@
+namespace gpu_showcase
+
+priv fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn save_image_to_path(
+    img: vogelleiche_image.Image,
+    path: str,
+) -> bool needs { std.sys.Fs } {
+    let bytes: Vec<u8> = if path.ends_with(".ppm") {
+        match try vogelleiche_image.encode_ppm(img) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    } else if path.ends_with(".bmp") {
+        match try vogelleiche_image.encode_bmp(img) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    } else {
+        match try vogelleiche_image.encode_png(img) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    }
+    if bytes.is_empty() {
+        return false
+    }
+    match try std.sys.Fs.write(path, bytes) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Builds a rich multi-primitive 3D PBR showcase scene as a Pure-Blood `GpuFramePacket`
+/// with directional sun lighting, an orbiting warm point light, atmospheric fog, depth
+/// occlusion across 6 distinct procedural meshes, and translucent 2D HUD overlays.
+pub fn build_showcase_packet(
+    width: u32,
+    height: u32,
+    yaw: f32,
+    pitch: f32,
+    distance: f32,
+    time_secs: f32,
+    vulkan_y_flip: bool,
+) -> vogelleiche_render.GpuFramePacket {
+    let w = if width == 0 { 1 } else { width }
+    let h = if height == 0 { 1 } else { height }
+    let pkt = vogelleiche_render.GpuFramePacket.new(w, h)
+    pkt.set_clear_color(vogelleiche_color.LinearRgba.new(0.035, 0.042, 0.068, 1.0))
+
+    let (sy, cy) = vogelleiche_math.sin_cos(yaw)
+    let (sp, cp) = vogelleiche_math.sin_cos(pitch)
+    let target = vogelleiche_math.Vec3.new(0.0, 0.85, 0.0)
+    let eye = vogelleiche_math.Vec3.new(
+        target.x + sy * cp * distance,
+        target.y + sp * distance,
+        target.z + cy * cp * distance,
+    )
+    let view = vogelleiche_math.Mat4.look_at_rh(eye, target, vogelleiche_math.Vec3.y_axis())
+    let proj = vogelleiche_math.Mat4.perspective_rh(0.82, w.to_f32() / h.to_f32(), 0.1, 80.0)
+    let vp = if vulkan_y_flip {
+        let flip = vogelleiche_math.Mat4.from_scale(vogelleiche_math.Vec3.new(1.0, -1.0, 1.0))
+        flip.mul_mat4(proj).mul_mat4(view)
+    } else {
+        proj.mul_mat4(view)
+    }
+
+    let (ls, lc) = vogelleiche_math.sin_cos(time_secs * 1.15)
+    let lamp_pos = vogelleiche_math.Vec3.new(lc * 3.1, 2.35 + ls * 0.35, ls * 3.1)
+
+    pkt.uniforms = vogelleiche_render.GpuSceneUniforms.default()
+        .with_view_proj(vp)
+        .with_camera_pos(eye)
+        .with_sun(
+            vogelleiche_math.Vec3.new(0.52, 0.84, 0.42),
+            3.6,
+            vogelleiche_color.LinearRgba.new(1.0, 0.96, 0.89, 1.0),
+            0.16,
+        )
+        .with_point_light(
+            lamp_pos,
+            16.0,
+            vogelleiche_color.LinearRgba.new(1.0, 0.56, 0.24, 1.0),
+            5.2,
+        )
+        .with_fog(vogelleiche_color.LinearRgba.new(0.045, 0.055, 0.095, 1.0), 0.028)
+        .with_params(0.32, 0.26, 1.12, time_secs)
+
+    // Ground slab and raised central plinth.
+    let floor_mesh = vogelleiche_mesh.mesh_cuboid(vogelleiche_shape.Cuboid.new(10.5, 0.30, 10.5))
+    pkt.push_mesh(
+        floor_mesh,
+        vogelleiche_transform.Transform.from_xyz(0.0, -0.15, 0.0).to_matrix(),
+        vogelleiche_color.Color.srgb(0.20, 0.22, 0.26).to_linear(),
+        0,
+    )
+    let plinth_mesh = vogelleiche_mesh.mesh_cuboid(vogelleiche_shape.Cuboid.new(5.6, 0.16, 4.2))
+    pkt.push_mesh(
+        plinth_mesh,
+        vogelleiche_transform.Transform.from_xyz(0.0, 0.08, 0.0).to_matrix(),
+        vogelleiche_color.Color.srgb(0.30, 0.30, 0.34).to_linear(),
+        0,
+    )
+
+    // Hero rotated terracotta cuboid (left-center).
+    let cube_mesh = vogelleiche_mesh.mesh_cuboid(vogelleiche_shape.Cuboid.new(1.55, 1.55, 1.55))
+    pkt.push_mesh(
+        cube_mesh,
+        vogelleiche_transform.Transform.from_xyz(-1.55, 0.94, 0.25)
+            .with_rotation(vogelleiche_math.Quat.from_rotation_y(0.58 + time_secs * 0.22))
+            .to_matrix(),
+        vogelleiche_color.Color.srgb(0.88, 0.38, 0.21).to_linear(),
+        0,
+    )
+
+    // Hero cobalt UV sphere (right-center).
+    let sphere_mesh = vogelleiche_mesh.mesh_sphere(
+        vogelleiche_shape.Sphere.new(0.95),
+        .Uv { sectors: 28, stacks: 20 },
+    )
+    pkt.push_mesh(
+        sphere_mesh,
+        vogelleiche_transform.Transform.from_xyz(1.35, 1.12, 0.15).to_matrix(),
+        vogelleiche_color.Color.srgb(0.24, 0.62, 0.94).to_linear(),
+        0,
+    )
+
+    // Fluted emerald cylinder column (rear-left).
+    let cyl_mesh = vogelleiche_mesh.mesh_cylinder(vogelleiche_shape.Cylinder.new(0.52, 2.3), 24, 1)
+    pkt.push_mesh(
+        cyl_mesh,
+        vogelleiche_transform.Transform.from_xyz(-0.35, 1.31, -1.65).to_matrix(),
+        vogelleiche_color.Color.srgb(0.24, 0.78, 0.48).to_linear(),
+        0,
+    )
+
+    // Tilted brushed-gold torus halo orbiting around the hero sphere.
+    let torus_mesh = vogelleiche_mesh.mesh_torus(vogelleiche_shape.Torus.new(1.12, 1.48), 16, 32)
+    pkt.push_mesh(
+        torus_mesh,
+        vogelleiche_transform.Transform.from_xyz(1.35, 1.12, 0.15)
+            .with_rotation(
+                vogelleiche_math.Quat.from_rotation_x(0.45)
+                    .mul_quat(vogelleiche_math.Quat.from_rotation_z(0.28 + time_secs * 0.35)),
+            )
+            .to_matrix(),
+        vogelleiche_color.Color.srgb(0.94, 0.74, 0.28).to_linear(),
+        0,
+    )
+
+    // Warm crimson spire cone (rear-right, clear of the raised plinth).
+    let cone_mesh = vogelleiche_mesh.mesh_cone(vogelleiche_shape.Cone.new(0.62, 1.75), 24)
+    pkt.push_mesh(
+        cone_mesh,
+        vogelleiche_transform.Transform.from_xyz(3.35, 0.88, -1.55).to_matrix(),
+        vogelleiche_color.Color.srgb(0.84, 0.24, 0.36).to_linear(),
+        0,
+    )
+
+    // Orbiting point-light beacon indicator sphere.
+    let beacon_mesh = vogelleiche_mesh.mesh_sphere(
+        vogelleiche_shape.Sphere.new(0.20),
+        .Uv { sectors: 14, stacks: 10 },
+    )
+    pkt.push_mesh(
+        beacon_mesh,
+        vogelleiche_transform.Transform.from_translation(lamp_pos).to_matrix(),
+        vogelleiche_color.Color.srgb(1.0, 0.86, 0.56).to_linear(),
+        0,
+    )
+
+    // Subtle 2D translucent HUD framing bars matching Vogelleiche's warm charcoal + terracotta palette.
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let bar_w = clamp_f32(fw * 0.29, 120.0, 320.0)
+    pkt.push_rect_2d_px(18.0, 18.0, bar_w, 34.0, vogelleiche_color.LinearRgba.new(0.06, 0.06, 0.09, 0.72))
+    pkt.push_rect_2d_px(18.0, 18.0, 5.0, 34.0, vogelleiche_color.LinearRgba.new(0.88, 0.38, 0.21, 1.0))
+    pkt.push_rect_2d_px(fw - 116.0, fh - 26.0, 98.0, 10.0, vogelleiche_color.LinearRgba.new(0.06, 0.06, 0.09, 0.65))
+    pkt.push_rect_2d_px(fw - 114.0, fh - 24.0, 62.0, 6.0, vogelleiche_color.LinearRgba.new(0.24, 0.78, 0.48, 0.90))
+
+    pkt
+}
+
+/// Builds the same showcase scene using the Pure-Blood CPU `FrameRenderer` fallback.
+pub fn render_showcase_cpu(width: u32, height: u32) -> vogelleiche.FrameRenderer {
+    let w = if width == 0 { 1 } else { width }
+    let h = if height == 0 { 1 } else { height }
+    let g = vogelleiche.Game.new("GPU Showcase (CPU Fallback)")
+        .with_resolution(w, h)
+        .with_preset(.Default3d)
+        .with_clear_color(vogelleiche_color.Color.srgb(0.035, 0.042, 0.068))
+
+    let _m0 = g.spawn_mesh_actor(
+        "floor",
+        vogelleiche_mesh.mesh_cuboid(vogelleiche_shape.Cuboid.new(10.5, 0.30, 10.5)),
+        vogelleiche_transform.Transform.from_xyz(0.0, -0.15, 0.0),
+        vogelleiche_pbr.StandardMaterial.from_color(vogelleiche_color.Color.srgb(0.20, 0.22, 0.26)),
+    )
+    let _m1 = g.spawn_mesh_actor(
+        "cube",
+        vogelleiche_mesh.mesh_cuboid(vogelleiche_shape.Cuboid.new(1.55, 1.55, 1.55)),
+        vogelleiche_transform.Transform.from_xyz(-1.55, 0.94, 0.25)
+            .with_rotation(vogelleiche_math.Quat.from_rotation_y(0.58)),
+        vogelleiche_pbr.StandardMaterial.from_color(vogelleiche_color.Color.srgb(0.88, 0.38, 0.21)),
+    )
+    let _m2 = g.spawn_mesh_actor(
+        "sphere",
+        vogelleiche_mesh.mesh_sphere(vogelleiche_shape.Sphere.new(0.95), .Uv { sectors: 18, stacks: 12 }),
+        vogelleiche_transform.Transform.from_xyz(1.35, 1.12, 0.15),
+        vogelleiche_pbr.StandardMaterial.from_color(vogelleiche_color.Color.srgb(0.24, 0.62, 0.94)),
+    )
+    let _m3 = g.spawn_mesh_actor(
+        "cylinder",
+        vogelleiche_mesh.mesh_cylinder(vogelleiche_shape.Cylinder.new(0.52, 2.3), 16, 1),
+        vogelleiche_transform.Transform.from_xyz(-0.35, 1.31, -1.65),
+        vogelleiche_pbr.StandardMaterial.from_color(vogelleiche_color.Color.srgb(0.24, 0.78, 0.48)),
+    )
+    let eye = vogelleiche_math.Vec3.new(4.1, 2.75, 5.8)
+    let target = vogelleiche_math.Vec3.new(0.0, 0.85, 0.0)
+    let view = vogelleiche_math.Mat4.look_at_rh(eye, target, vogelleiche_math.Vec3.y_axis())
+    let proj = vogelleiche_math.Mat4.perspective_rh(0.82, w.to_f32() / h.to_f32(), 0.1, 80.0)
+    g.render_3d(proj.mul_mat4(view), vogelleiche_math.Vec3.new(0.52, 0.84, 0.42))
+    g.renderer.fill_rect(0, 0, w.to_i32(), 12, vogelleiche_color.Color.srgba(0.06, 0.06, 0.09, 0.82))
+    g.renderer.draw_text(6, 2, "VOGELLEICHE CPU FALLBACK", 1, vogelleiche_color.Color.srgb(0.96, 0.97, 0.99))
+    g.renderer
+}
+
+priv fn run_compute_verification(
+    ctx: vogelleiche_gpu_vulkan.VulkanContext,
+) -> (bool, u64, f32) needs { vogelleiche_gpu_vulkan.VulkanFfi } {
+    let count: u64 = 1024
+    let factor: f32 = 3.25
+    let buf: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        buf.push((i + 1).to_f32() * 0.5)
+    }
+    let ok = match try ctx.dispatch_compute_scale(mut buf.view_of_mut(), factor) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if !ok {
+        return (false, count, 999.0)
+    }
+    let max_err: f32 = 0.0
+    for i in 0..count {
+        let expected = ((i + 1).to_f32() * 0.5) * factor
+        let diff = std.f32.abs(buf[i] - expected)
+        if diff > max_err {
+            max_err = diff
+        }
+    }
+    (max_err < 0.001, count, max_err)
+}
+
+priv fn make_showcase_glyph_atlas() -> vogelleiche_render.GpuGlyphAtlasBridge {
+    let w: u32 = 32
+    let h: u32 = 16
+    let pixels = Vec.filled<u8>((w * h).to_u64(), 0)
+    for y in 2..14 {
+        for x in 3..7 { pixels[y * w.to_u64() + x] = 255 }
+        for x in 10..14 { pixels[y * w.to_u64() + x] = 255 }
+        for x in 17..29 {
+            if y < 5 || y > 10 || (x > 21 && x < 25) {
+                pixels[y * w.to_u64() + x] = 255
+            }
+        }
+    }
+    let entries: Vec<vogelleiche_render.GpuGlyphEntry> = [
+        vogelleiche_render.GpuGlyphEntry {
+            codepoint: 72
+            uv_rect: [0.0, 0.0, 1.0, 1.0]
+            size: [32.0, 16.0]
+            bearing: [0.0, 16.0]
+            advance: 34.0
+        },
+    ]
+    vogelleiche_render.GpuGlyphAtlasBridge.new(w, h, .R8Unorm, move pixels, move entries)
+}
+
+priv fn run_p34_feature_suite(
+    mut ctx: vogelleiche_gpu_vulkan.VulkanContext,
+) -> (bool, str) needs { vogelleiche_gpu_vulkan.VulkanFfi } {
+    let report = ""
+    let all_ok = true
+
+    // 1. Hardware instancing (64 cubes in a single vkCmdDrawIndexed).
+    let inst_ok = match try ctx.load_instanced_shaders() {
+        .Err(_) => false
+        .Ok(_) => {
+            let cube = vogelleiche_mesh.mesh_cuboid(vogelleiche_shape.Cuboid.new(0.25, 0.25, 0.25))
+            let (cv, ci) = vogelleiche_render.mesh_to_gpu_vertices(cube, vogelleiche_math.Mat4.identity(), vogelleiche_color.LinearRgba.new(1.0, 1.0, 1.0, 1.0))
+            let vb = std.bytes.Bytes.with_capacity(cv.len() * vogelleiche_render.GPU_VERTEX_3D_SIZE)
+            for v in cv { v.write_bytes(mut vb) }
+            let v3d = std.bytes.Bytes.into_vec(move vb)
+            let u = vogelleiche_render.GpuSceneUniforms.default()
+                .with_view_proj(vogelleiche_math.Mat4.from_scale(vogelleiche_math.Vec3.new(0.35, 0.35, 0.25)))
+                .to_bytes()
+            let instances: Vec<vogelleiche_render.GpuInstanceData> = []
+            for row in 0..8 {
+                for col in 0..8 {
+                    let tx = (col.to_f32() - 3.5) * 0.65
+                    let ty = (row.to_f32() - 3.5) * 0.65
+                    instances.push(vogelleiche_render.GpuInstanceData.new(
+                        vogelleiche_math.Mat4.from_translation(vogelleiche_math.Vec3.new(tx, ty, 0.0)),
+                        vogelleiche_color.LinearRgba.new(0.2 + col.to_f32() * 0.1, 0.2 + row.to_f32() * 0.1, 0.9, 1.0),
+                    ))
+                }
+            }
+            let clear: Vec<f32> = [0.02, 0.02, 0.04, 1.0]
+            match try ctx.render_instanced(clear.view_of(), u.view_of(), v3d.view_of(), ci.view_of(), instances.view_of()) {
+                .Err(_) => false
+                .Ok(pair) => {
+                    let (_, st) = pair
+                    report.push("instancing: draw_calls=${st.draw_calls} instances=64 tris=${st.triangles}\n")
+                    st.draw_calls == 1 && st.triangles == 64 * 12
+                }
+            }
+        }
+    }
+    if !inst_ok { all_ok = false }
+
+    // 2. GPU compute particles (256 particles across 4 workgroups).
+    let part_ok = match try ctx.load_particle_shader() {
+        .Err(_) => false
+        .Ok(_) => {
+            let parts: Vec<vogelleiche_render.GpuParticle> = []
+            for i in 0..256 {
+                parts.push(vogelleiche_render.GpuParticle {
+                    pos_age: [i.to_f32() * 0.1, 5.0, 0.0, 0.0]
+                    vel_life: [3.0, 0.0, 0.0, 4.0]
+                    color: [1.0, 0.6, 0.2, 1.0]
+                    size_flags: [0.15, 1.0, 0.0, 0.0]
+                })
+            }
+            match try ctx.dispatch_particles(parts.view_of(), 0.1, -9.8, 0.2) {
+                .Err(_) => false
+                .Ok(out_p) => {
+                    let ok_val = out_p.len() == 256 && out_p[0].vel_life[1] < -0.5 && out_p[0].pos_age[3] > 0.05
+                    report.push("compute_particles: count=${out_p.len()} workgroups=4 vy0=${out_p[0].vel_life[1]} ok=${ok_val}\n")
+                    ok_val
+                }
+            }
+        }
+    }
+    if !part_ok { all_ok = false }
+
+    // 3. GPU compute frustum culling (128 spheres: half inside, half outside).
+    let cull_ok = match try ctx.load_cull_shader() {
+        .Err(_) => false
+        .Ok(_) => {
+            let cull_u = vogelleiche_render.GpuCullUniforms {
+                planes: [
+                    [ 1.0, 0.0, 0.0, 10.0],
+                    [-1.0, 0.0, 0.0, 10.0],
+                    [ 0.0, 1.0, 0.0, 10.0],
+                    [ 0.0,-1.0, 0.0, 10.0],
+                    [ 0.0, 0.0, 1.0, 10.0],
+                    [ 0.0, 0.0,-1.0, 10.0],
+                ]
+                params: [128, 0, 0, 0]
+            }
+            let spheres: Vec<vogelleiche_render.GpuCullSphere> = []
+            for i in 0..128 {
+                let x: f32 = if i % 2 == 0 { 0.0 } else { 30.0 }
+                spheres.push(vogelleiche_render.GpuCullSphere { center_radius: [x, 0.0, 0.0, 1.0] })
+            }
+            match try ctx.dispatch_frustum_cull(cull_u, spheres.view_of()) {
+                .Err(_) => false
+                .Ok(vis) => {
+                    let visible: u32 = 0
+                    for v in vis { if v == 1 { visible += 1 } }
+                    report.push("compute_frustum_cull: spheres=128 visible=${visible} culled=${128 - visible}\n")
+                    visible == 64
+                }
+            }
+        }
+    }
+    if !cull_ok { all_ok = false }
+
+    // 4. Live Pure-Blood WGSL -> SPIR-V 1.3 compilation + hardware execution on RX 9060 XT.
+    let wgsl_src = """
+struct Buf {
+    data: array<f32>,
+}
+@group(0) @binding(0) var<storage, read_write> buf: Buf;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    var v: f32 = buf.data[idx];
+    if (v > 0.0) {
+        v = v * 2.5 + 1.0;
+    } else {
+        v = -v;
+    }
+    buf.data[idx] = v;
+}
+"""
+    let wgsl_ok = match try vogelleiche_shader.compile_wgsl_to_spirv(wgsl_src) {
+        .Err(_) => false
+        .Ok(spv) => {
+            match try ctx.set_compute_pipeline(spv.view_of()) {
+                .Err(_) => false
+                .Ok(_) => {
+                    let data: Vec<f32> = []
+                    for i in 0..128 {
+                        let m = (i + 1).to_f32()
+                        data.push(if i % 2 == 0 { m } else { -m })
+                    }
+                    match try ctx.dispatch_compute_scale(mut data.view_of_mut(), 1.0) {
+                        .Err(_) => false
+                        .Ok(_) => {
+                            let max_e: f32 = 0.0
+                            for i in 0..128 {
+                                let m = (i + 1).to_f32()
+                                let exp = if i % 2 == 0 { m * 2.5 + 1.0 } else { m }
+                                let d = std.f32.abs(data[i] - exp)
+                                if d > max_e { max_e = d }
+                            }
+                            report.push("wgsl_to_spirv_hw: spv_bytes=${spv.len()} elements=128 max_err=${max_e}\n")
+                            max_e < 0.001
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !wgsl_ok { all_ok = false }
+
+    (all_ok, report)
+}
+
+/// CLI entrypoint supporting `--gpu`, `--hdr`, `--p34`, `--compute`, `--window`, `--cpu`,
+/// `--save <path>`, `--width <N>`, `--height <N>`, `--frames <N>`, and `--ansi`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let force_cpu = false
+        let run_window = false
+        let run_compute = false
+        let run_hdr = false
+        let run_p34 = false
+        let use_ansi = false
+        let save_path = ""
+        let width: u32 = 960
+        let height: u32 = 540
+        let max_frames: u32 = 0
+
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "--cpu" {
+                force_cpu = true
+            } else if a == "--gpu" {
+                force_cpu = false
+            } else if a == "--hdr" {
+                run_hdr = true
+            } else if a == "--p34" {
+                run_p34 = true
+            } else if a == "--window" {
+                run_window = true
+            } else if a == "--compute" {
+                run_compute = true
+            } else if a == "--ansi" {
+                use_ansi = true
+            } else if a == "--save" && i + 1 < args.len() {
+                i += 1
+                save_path = args[i].clone()
+            } else if a == "--width" && i + 1 < args.len() {
+                i += 1
+                let parsed: Option<u64> = try std.num.parse_u64(args[i])
+                if parsed is .Some(v) {
+                    if v >= 16 && v <= 4096 {
+                        width = v.to_u32()
+                    }
+                }
+            } else if a == "--height" && i + 1 < args.len() {
+                i += 1
+                let parsed: Option<u64> = try std.num.parse_u64(args[i])
+                if parsed is .Some(v) {
+                    if v >= 16 && v <= 4096 {
+                        height = v.to_u32()
+                    }
+                }
+            } else if a == "--frames" && i + 1 < args.len() {
+                i += 1
+                let parsed: Option<u64> = try std.num.parse_u64(args[i])
+                if parsed is .Some(v) {
+                    max_frames = v.to_u32()
+                }
+            }
+            i += 1
+        }
+
+        if force_cpu {
+            let r = render_showcase_cpu(width, height)
+            let save_ok = if save_path.is_empty() {
+                true
+            } else {
+                save_image_to_path(r.image, save_path)
+            }
+            let out = "=== Vogelleiche GPU Showcase (CPU Fallback) ===\n"
+            out.push("backend=CPU_FrameRenderer size=${r.width}x${r.height} draws=${r.draw_calls} tris=${r.triangles_drawn}\n")
+            if !save_path.is_empty() {
+                out.push("saved=${save_path} save_ok=${save_ok}\n")
+            }
+            if use_ansi {
+                out.push("${r.to_ansi_truecolor(72, 22)}\n")
+            }
+            let ok_w = write_stdout(out)
+            return if ok_w && save_ok { 0 } else { 1 }
+        }
+
+        let gpu_exit: u8 = provide { vogelleiche_gpu_vulkan.VulkanFfi } {
+            if !vogelleiche_gpu_vulkan.vulkan_is_available() {
+                let r = render_showcase_cpu(width, height)
+                let save_ok = if save_path.is_empty() { true } else { save_image_to_path(r.image, save_path) }
+                let out = "=== Vogelleiche GPU Showcase (Vulkan unavailable, CPU fallback) ===\n"
+                out.push("backend=CPU_FrameRenderer size=${r.width}x${r.height} tris=${r.triangles_drawn}\n")
+                let _ = write_stdout(out)
+                return if save_ok { 0 } else { 1 }
+            }
+
+            let ctx = vogelleiche_gpu_vulkan.VulkanContext.create(.HighPerformance, width, height) catch {
+                e => {
+                    let _ = write_stdout("Vulkan init failed: ${e.to_gpu_error().message()}\n")
+                    return 1
+                }
+            }
+            ctx.load_default_shaders() catch {
+                e => {
+                    let _ = write_stdout("Vulkan shader load failed: ${e.message()}\n")
+                    ctx.destroy()
+                    return 1
+                }
+            }
+
+            let info = ctx.gpu_device_info()
+            let dev_raw = ctx.device_info()
+            let out = "=== Vogelleiche GPU Showcase (Vulkan Hardware) ===\n"
+            out.push("adapter=${info.format_summary()}\n")
+            out.push("vendor_id=${info.vendor_id} device_id=${info.device_id} discrete=${info.is_discrete} hardware=${info.is_hardware} api=${dev_raw.api_version_str()} vram_mb=${info.vram_mb}\n")
+
+            let p34_ok = true
+            if run_p34 {
+                let (ok_p34, log_p34) = run_p34_feature_suite(mut ctx)
+                p34_ok = ok_p34
+                out.push(log_p34)
+                // Restore default compute pipeline for --compute if also requested.
+                if run_compute {
+                    let _ = ctx.set_compute_pipeline(vogelleiche_shader.compute_scale_spv().view_of()) catch {
+                        e => {
+                            out.push("restore_compute_warn=${e.to_gpu_error().message()}\n")
+                            ()
+                        }
+                    }
+                }
+            }
+
+            let compute_ok = true
+            if run_compute {
+                let (c_ok, c_count, c_err) = run_compute_verification(ctx)
+                compute_ok = c_ok
+                out.push("compute_scale: passed=${c_ok} elements=${c_count} workgroups=${c_count / 64} max_err=${c_err}\n")
+            }
+
+            if run_hdr {
+                let hdr_pkt = build_showcase_packet(width, height, 0.62, 0.34, 7.2, 0.45, true)
+                hdr_pkt.set_clear_color(vogelleiche_color.LinearRgba.new(0.006, 0.008, 0.016, 1.0))
+                hdr_pkt.uniforms = hdr_pkt.uniforms
+                    .with_sun(
+                        vogelleiche_math.Vec3.new(0.52, 0.84, 0.42),
+                        4.2,
+                        vogelleiche_color.LinearRgba.new(1.0, 0.96, 0.89, 1.0),
+                        0.05,
+                    )
+                    .with_fog(vogelleiche_color.LinearRgba.new(0.008, 0.012, 0.024, 1.0), 0.032)
+                // Add emissive HDR accent beacons (>1.0) clearly visible beside the hero scene.
+                let pillar_mesh = vogelleiche_mesh.mesh_cuboid(vogelleiche_shape.Cuboid.new(0.42, 1.55, 0.42))
+                hdr_pkt.push_mesh(
+                    pillar_mesh,
+                    vogelleiche_transform.Transform.from_xyz(-3.2, 0.78, 1.4).to_matrix(),
+                    vogelleiche_color.LinearRgba.new(2.4, 0.56, 0.14, 1.0),
+                    0,
+                )
+                ctx.load_p3_shaders() catch {
+                    e => {
+                        let _ = write_stdout("${out}p3_shader_error=${e.message()}\n")
+                        ctx.destroy()
+                        return 1
+                    }
+                }
+                let glyph_id = ctx.upload_glyph_atlas(make_showcase_glyph_atlas()) catch {
+                    e => {
+                        let _ = write_stdout("${out}glyph_error=${e.to_gpu_error().message()}\n")
+                        ctx.destroy()
+                        return 1
+                    }
+                }
+                let base_i2d: u32 = hdr_pkt.indices_2d.len().to_u32()
+                let ui_draws: Vec<vogelleiche_render.GpuSpriteDraw> = [
+                    vogelleiche_render.GpuSpriteDraw.new(0, 0, base_i2d, .None),
+                ]
+                hdr_pkt.push_rect_2d_px(32.0, 22.0, 96.0, 24.0, vogelleiche_color.LinearRgba.new(1.0, 0.88, 0.62, 1.0))
+                ui_draws.push(vogelleiche_render.GpuSpriteDraw.new(glyph_id, base_i2d, 6, .Some([30, 20, 100, 28])))
+                let post_u = vogelleiche_render.GpuPostProcessUniforms {
+                    screen_params: [1.0 / width.to_f32(), 1.0 / height.to_f32(), 0.68, 1.30]
+                    tone_params: [1.05, 2.2, 8.0, 0.125]
+                    vignette_aberration: [0.22, 0.74, 0.0, 0.0]
+                    flags: [1, 1, 1, 1]
+                }
+                let (img_hdr, st_hdr) = ctx.render_hdr_post(hdr_pkt, post_u, ui_draws.view_of()) catch {
+                    e => {
+                        let _ = write_stdout("${out}hdr_render_error=${e.message()}\n")
+                        ctx.destroy()
+                        return 1
+                    }
+                }
+                let fmt_label = if ctx.supports_hdr16f() { "R16G16B16A16_SFLOAT" } else { "R8G8B8A8_UNORM_FALLBACK" }
+                out.push("pipeline=P3_HDR16F_Bloom_FXAA_AgX format=${fmt_label} draws=${st_hdr.draw_calls} tris=${st_hdr.triangles} gpu_us=${st_hdr.gpu_time_us}\n")
+                let save_ok = if save_path.is_empty() { true } else { save_image_to_path(img_hdr, save_path) }
+                if !save_path.is_empty() {
+                    out.push("saved=${save_path} save_ok=${save_ok}\n")
+                }
+                ctx.destroy()
+                let write_ok = write_stdout(out)
+                return if write_ok && save_ok && compute_ok && p34_ok { 0 } else { 1 }
+            }
+
+            if run_window {
+                let win = vogelleiche_gpu_vulkan.VulkanWindow.create(
+                    ctx,
+                    "Vogelleiche GPU Showcase — ${info.name}",
+                    width,
+                    height,
+                    true,
+                ) catch {
+                    e => {
+                        let _ = write_stdout("${out}window_error=${e.to_gpu_error().message()}\n")
+                        ctx.destroy()
+                        return 1
+                    }
+                }
+                let yaw: f32 = 0.62
+                let pitch: f32 = 0.36
+                let dist: f32 = 7.2
+                let t_secs: f32 = 0.0
+                let frames: u32 = 0
+                let running = true
+                let t0 = vogelleiche_platform.time.Instant.now()
+                let win_w = width
+                let win_h = height
+
+                while running {
+                    let events = match try win.poll_platform_events() {
+                        .Ok(list) => list
+                        .Err(e) => {
+                            out.push("poll_error=${e.to_gpu_error().message()}\n")
+                            running = false
+                            []
+                        }
+                    }
+                    for ev in events {
+                        match ev {
+                            .WindowCloseRequested { .. } => { running = false }
+                            .WindowResized { physical_width, physical_height, .. } => {
+                                if physical_width > 0 && physical_height > 0 {
+                                    win_w = physical_width
+                                    win_h = physical_height
+                                }
+                            }
+                            .KeyboardInput { key_code, state, .. } => {
+                                if state == .Pressed {
+                                    match key_code {
+                                        .Escape => { running = false }
+                                        .KeyA => { yaw -= 0.08 }
+                                        .ArrowLeft => { yaw -= 0.08 }
+                                        .KeyD => { yaw += 0.08 }
+                                        .ArrowRight => { yaw += 0.08 }
+                                        .KeyW => { dist = clamp_f32(dist - 0.35, 3.2, 16.0) }
+                                        .ArrowUp => { pitch = clamp_f32(pitch + 0.06, -0.1, 1.15) }
+                                        .KeyS => { dist = clamp_f32(dist + 0.35, 3.2, 16.0) }
+                                        .ArrowDown => { pitch = clamp_f32(pitch - 0.06, -0.1, 1.15) }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    let pkt = build_showcase_packet(win_w, win_h, yaw + t_secs * 0.28, pitch, dist, t_secs, true)
+                    let _stats = win.present_packet(pkt) catch {
+                        e => {
+                            out.push("present_error=${e.message()}\n")
+                            running = false
+                            vogelleiche_render.GpuRenderStats.zero()
+                        }
+                    }
+                    frames += 1
+                    t_secs += 1.0 / 60.0
+                    if max_frames > 0 && frames >= max_frames {
+                        running = false
+                    }
+                }
+                let wall_secs = t0.elapsed().as_secs_f64()
+                let fps: u64 = if wall_secs > 1.0e-5 { (frames.to_f64() / wall_secs).to_u64() } else { 0 }
+                out.push("window: frames=${frames} avg_fps=${fps}\n")
+                win.destroy()
+                ctx.destroy()
+                let _ = write_stdout(out)
+                return if compute_ok { 0 } else { 1 }
+            }
+
+            let pkt = build_showcase_packet(width, height, 0.62, 0.34, 7.2, 0.45, true)
+            let p2_ok = match try ctx.load_p2_shaders(1024) {
+                .Ok(_) => true
+                .Err(_) => false
+            }
+            let (img, stats) = if p2_ok {
+                let brick_alb = vogelleiche_render.procedural_brick_albedo(128)
+                let brick_mr = vogelleiche_render.procedural_metallic_grid(128)
+                let atlas_tex = vogelleiche_render.procedural_sprite_atlas(64)
+                let alb_id: u32 = match try ctx.upload_texture(brick_alb, vogelleiche_render.GpuSamplerDesc.default_linear()) {
+                    .Ok(id) => id
+                    .Err(e) => {
+                        out.push("tex_albedo_warn=${e.to_gpu_error().message()}\n")
+                        0
+                    }
+                }
+                let mr_id: u32 = match try ctx.upload_texture(brick_mr, vogelleiche_render.GpuSamplerDesc.default_linear()) {
+                    .Ok(id) => id
+                    .Err(e) => {
+                        out.push("tex_mr_warn=${e.to_gpu_error().message()}\n")
+                        0
+                    }
+                }
+                let atl_id: u32 = match try ctx.upload_texture(atlas_tex, vogelleiche_render.GpuSamplerDesc.nearest_clamp()) {
+                    .Ok(id) => id
+                    .Err(e) => {
+                        out.push("tex_atlas_warn=${e.to_gpu_error().message()}\n")
+                        0
+                    }
+                }
+                let sun_d = vogelleiche_math.Vec3.new(0.52, 0.84, 0.42).normalize_or_zero()
+                let lv = vogelleiche_math.Mat4.look_at_rh(sun_d.mul_scalar(10.0), vogelleiche_math.Vec3.new(0.0, 0.6, 0.0), vogelleiche_math.Vec3.y_axis())
+                let lp = vogelleiche_math.Mat4.orthographic_rh(-6.5, 6.5, -6.5, 6.5, 0.5, 24.0)
+                let sh_u = vogelleiche_render.GpuShadowUniforms.new(lp.mul_mat4(lv), 0.004, 1024, 1024, 0.90)
+                let base_i2d: u32 = pkt.indices_2d.len().to_u32()
+                let spr_draws: Vec<vogelleiche_render.GpuSpriteDraw> = []
+                if base_i2d > 0 {
+                    spr_draws.push(vogelleiche_render.GpuSpriteDraw {
+                        tex_id: 0
+                        index_offset: 0
+                        index_count: base_i2d
+                        scissor: .None
+                    })
+                }
+                if atl_id > 0 {
+                    pkt.push_rect_2d_px(28.0, 20.0, 30.0, 30.0, vogelleiche_color.LinearRgba.new(1.0, 1.0, 1.0, 0.95))
+                    spr_draws.push(vogelleiche_render.GpuSpriteDraw {
+                        tex_id: atl_id
+                        index_offset: base_i2d
+                        index_count: 6
+                        scissor: .Some([18, 18, 48, 34])
+                    })
+                }
+                let p2_res = ctx.render_packet_p2(pkt, sh_u, alb_id, mr_id, spr_draws.view_of()) catch {
+                    e => {
+                        let _ = write_stdout("${out}render_p2_error=${e.message()}\n")
+                        ctx.destroy()
+                        return 1
+                    }
+                }
+                out.push("pipeline=P2_Textured_PBR_PCF_Shadows_1024\n")
+                p2_res
+            } else {
+                ctx.render_packet(pkt) catch {
+                    e => {
+                        let _ = write_stdout("${out}render_error=${e.message()}\n")
+                        ctx.destroy()
+                        return 1
+                    }
+                }
+            }
+            out.push("render: size=${width}x${height} draws_3d=${stats.draw_calls_3d} tris_3d=${stats.triangles_3d} draws_2d=${stats.draw_calls_2d} tris_2d=${stats.triangles_2d} verts=${stats.vertices_uploaded} bytes=${stats.bytes_uploaded} gpu_us=${stats.frame_time_us}\n")
+
+            let save_ok = if save_path.is_empty() {
+                true
+            } else {
+                save_image_to_path(img, save_path)
+            }
+            if !save_path.is_empty() {
+                out.push("saved=${save_path} save_ok=${save_ok}\n")
+            }
+            if use_ansi {
+                let preview = vogelleiche.FrameRenderer.new(width, height)
+                preview.image = move img
+                out.push("${preview.to_ansi_truecolor(72, 22)}\n")
+            }
+
+            ctx.destroy()
+            let write_ok = write_stdout(out)
+            if write_ok && save_ok && compute_ok && stats.triangles_3d > 0 { 0 } else { 1 }
+        }
+        gpu_exit
+    }
+}

@@ -1,0 +1,710 @@
+namespace vogelleiche_web
+
+/// Exact byte size of `GpuVertex3d` matching the shared `[Contract]`.
+pub const GPU_VERTEX_3D_SIZE: u32 = 48
+
+/// Exact byte size of `GpuVertex2d` matching the shared `[Contract]`.
+pub const GPU_VERTEX_2D_SIZE: u32 = 32
+
+/// Exact byte size of `GpuSceneUniforms` matching std140 `[Contract]`.
+pub const GPU_SCENE_UNIFORMS_SIZE: u32 = 176
+
+/// Fixed capacity for streamed 3D vertices per frame (6144 * 48B = 294,912B).
+pub const MAX_GPU_VERTS_3D: u64 = 6144
+
+/// Fixed capacity for streamed 3D triangle indices per frame (12288 * 4B = 49,152B).
+pub const MAX_GPU_INDICES_3D: u64 = 12288
+
+/// Fixed capacity for streamed 2D overlay/HUD vertices per frame (4096 * 32B = 131,072B).
+pub const MAX_GPU_VERTS_2D: u64 = 4096
+
+/// Fixed capacity for streamed 2D overlay/HUD indices per frame (6144 * 4B = 24,576B).
+pub const MAX_GPU_INDICES_2D: u64 = 6144
+
+/// Stream flag: execute depth-tested 3D PBR render pass.
+pub const GPU_FLAG_ENABLE_3D: u32 = 1
+
+/// Stream flag: execute alpha-blended 2D NDC overlay/HUD pass.
+pub const GPU_FLAG_ENABLE_2D: u32 = 2
+
+/// 3D vertex layout (48 bytes LE, `@repr(C)`):
+/// `pos@0`, `normal@12`, `uv@24`, `color@32` (rgb=albedo, a=alpha/metallic).
+@repr(C) @derive(Copy)
+pub struct GpuVertex3d {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+    pub color: [f32; 4]
+}
+
+/// 2D NDC overlay vertex layout (32 bytes LE, `@repr(C)`):
+/// `pos@0` (NDC `[-1, 1]`), `uv@8`, `color@16` (rgba).
+@repr(C) @derive(Copy)
+pub struct GpuVertex2d {
+    pub pos: [f32; 2]
+    pub uv: [f32; 2]
+    pub color: [f32; 4]
+}
+
+/// Scene uniform block (176 bytes LE, std140 16-byte aligned, `@repr(C)`).
+@repr(C)
+pub struct GpuSceneUniforms {
+    pub view_proj: [f32; 16]
+    pub camera_pos: [f32; 4]
+    pub sun_dir_intensity: [f32; 4]
+    pub sun_color_ambient: [f32; 4]
+    pub point_light_pos_radius: [f32; 4]
+    pub point_light_color_intensity: [f32; 4]
+    pub fog_color_density: [f32; 4]
+    pub render_params: [f32; 4]
+}
+
+/// Zero-alloc linear-memory draw stream consumed by WebGPU and WebGL2 backends.
+/// Total size: 499,936 bytes; header=48B, uniforms@48, verts_3d@224,
+/// indices_3d@295136, verts_2d@344288, indices_2d@475360.
+@repr(C)
+pub struct GpuStream {
+    pub clear_color: [f32; 4]
+    pub viewport_w: u32
+    pub viewport_h: u32
+    pub wireframe: u32
+    pub flags: u32
+    pub vert_3d_count: u32
+    pub idx_3d_count: u32
+    pub vert_2d_count: u32
+    pub idx_2d_count: u32
+    pub uniforms: GpuSceneUniforms
+    pub verts_3d: [GpuVertex3d; 6144]
+    pub indices_3d: [u32; 12288]
+    pub verts_2d: [GpuVertex2d; 4096]
+    pub indices_2d: [u32; 6144]
+}
+
+/// Reset stream counters and viewport in-place without stack temporaries.
+pub fn gpu_stream_begin(
+    mut st: GpuStream,
+    width: u32,
+    height: u32,
+    cr: f32,
+    cg: f32,
+    cb: f32,
+    wireframe: u32,
+) {
+    st.clear_color[0] = cr
+    st.clear_color[1] = cg
+    st.clear_color[2] = cb
+    st.clear_color[3] = 1.0
+    st.viewport_w = if width == 0 { 640 } else { width }
+    st.viewport_h = if height == 0 { 360 } else { height }
+    st.wireframe = wireframe
+    st.flags = 0
+    st.vert_3d_count = 0
+    st.idx_3d_count = 0
+    st.vert_2d_count = 0
+    st.idx_2d_count = 0
+}
+
+/// Finalize pass flags based on emitted geometry counts.
+pub fn gpu_stream_end(mut st: GpuStream) {
+    let f: u32 = 0
+    if st.idx_3d_count >= 3 {
+        f = f | GPU_FLAG_ENABLE_3D
+    }
+    if st.idx_2d_count >= 3 {
+        f = f | GPU_FLAG_ENABLE_2D
+    }
+    st.flags = f
+}
+
+/// Write column-major `a * b` 4x4 matrix product into `out`.
+pub fn mat4_mul_into(a: [f32; 16], b: [f32; 16], mut out: [f32; 16]) {
+    let c: u64 = 0
+    while c < 4 {
+        let r: u64 = 0
+        while r < 4 {
+            out[c * 4 + r] =
+                a[0 * 4 + r] * b[c * 4 + 0]
+                + a[1 * 4 + r] * b[c * 4 + 1]
+                + a[2 * 4 + r] * b[c * 4 + 2]
+                + a[3 * 4 + r] * b[c * 4 + 3]
+            r += 1
+        }
+        c += 1
+    }
+}
+
+/// Right-handed perspective projection mapping Z to `[0, 1]` (native WebGPU clip-space).
+/// WebGL2 vertex shader remaps `z = z * 2.0 - w` so one matrix serves both backends.
+pub fn mat4_perspective_zo(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> [f32; 16] {
+    let half = fov_y_rad * 0.5
+    let sin_h = sin_f32(half)
+    let cos_h = cos_f32(half)
+    let f = if abs_f32(sin_h) < 0.0001 { 1.0 } else { cos_h / sin_h }
+    let a = if aspect < 0.001 { 1.0 } else { aspect }
+    let span = max_f32(0.001, z_far - z_near)
+    let m: [f32; 16] = [0.0; 16]
+    m[0] = f / a
+    m[5] = f
+    m[10] = z_far / (z_near - z_far)
+    m[11] = -1.0
+    m[14] = (z_near * z_far) / (-span)
+    m
+}
+
+/// Right-handed look-at view matrix (column-major).
+pub fn mat4_look_at(
+    ex: f32, ey: f32, ez: f32,
+    tx: f32, ty: f32, tz: f32,
+    ux: f32, uy: f32, uz: f32,
+) -> [f32; 16] {
+    let fx = tx - ex
+    let fy = ty - ey
+    let fz = tz - ez
+    let fl = max_f32(0.0001, sqrt_f32(fx * fx + fy * fy + fz * fz))
+    fx = fx / fl
+    fy = fy / fl
+    fz = fz / fl
+
+    // s = normalize(f x up)
+    let sx = fy * uz - fz * uy
+    let sy = fz * ux - fx * uz
+    let sz = fx * uy - fy * ux
+    let sl = max_f32(0.0001, sqrt_f32(sx * sx + sy * sy + sz * sz))
+    sx = sx / sl
+    sy = sy / sl
+    sz = sz / sl
+
+    // u = s x f
+    let vx = sy * fz - sz * fy
+    let vy = sz * fx - sx * fz
+    let vz = sx * fy - sy * fx
+
+    let m: [f32; 16] = [0.0; 16]
+    m[0] = sx
+    m[1] = vx
+    m[2] = -fx
+    m[3] = 0.0
+    m[4] = sy
+    m[5] = vy
+    m[6] = -fy
+    m[7] = 0.0
+    m[8] = sz
+    m[9] = vz
+    m[10] = -fz
+    m[11] = 0.0
+    m[12] = -(sx * ex + sy * ey + sz * ez)
+    m[13] = -(vx * ex + vy * ey + vz * ez)
+    m[14] = fx * ex + fy * ey + fz * ez
+    m[15] = 1.0
+    m
+}
+
+/// Set camera view-projection and eye position directly in `st.uniforms`.
+pub fn gpu_set_camera(
+    mut st: GpuStream,
+    fov_y_rad: f32,
+    aspect: f32,
+    z_near: f32,
+    z_far: f32,
+    ex: f32, ey: f32, ez: f32,
+    tx: f32, ty: f32, tz: f32,
+) {
+    let proj = mat4_perspective_zo(fov_y_rad, aspect, z_near, z_far)
+    let view = mat4_look_at(ex, ey, ez, tx, ty, tz, 0.0, 1.0, 0.0)
+    mat4_mul_into(proj, view, mut st.uniforms.view_proj)
+    st.uniforms.camera_pos[0] = ex
+    st.uniforms.camera_pos[1] = ey
+    st.uniforms.camera_pos[2] = ez
+    st.uniforms.camera_pos[3] = 1.0
+}
+
+/// Configure directional sun, point light, exponential fog, and PBR material params.
+pub fn gpu_set_lighting(
+    mut st: GpuStream,
+    sun_x: f32, sun_y: f32, sun_z: f32, sun_intensity: f32,
+    sun_r: f32, sun_g: f32, sun_b: f32, ambient: f32,
+    pt_x: f32, pt_y: f32, pt_z: f32, pt_radius: f32,
+    pt_r: f32, pt_g: f32, pt_b: f32, pt_intensity: f32,
+    fog_r: f32, fog_g: f32, fog_b: f32, fog_density: f32,
+    metallic: f32, roughness: f32, exposure: f32, time: f32,
+) {
+    let sl = max_f32(0.0001, sqrt_f32(sun_x * sun_x + sun_y * sun_y + sun_z * sun_z))
+    st.uniforms.sun_dir_intensity[0] = sun_x / sl
+    st.uniforms.sun_dir_intensity[1] = sun_y / sl
+    st.uniforms.sun_dir_intensity[2] = sun_z / sl
+    st.uniforms.sun_dir_intensity[3] = sun_intensity
+
+    st.uniforms.sun_color_ambient[0] = sun_r
+    st.uniforms.sun_color_ambient[1] = sun_g
+    st.uniforms.sun_color_ambient[2] = sun_b
+    st.uniforms.sun_color_ambient[3] = ambient
+
+    st.uniforms.point_light_pos_radius[0] = pt_x
+    st.uniforms.point_light_pos_radius[1] = pt_y
+    st.uniforms.point_light_pos_radius[2] = pt_z
+    st.uniforms.point_light_pos_radius[3] = max_f32(0.1, pt_radius)
+
+    st.uniforms.point_light_color_intensity[0] = pt_r
+    st.uniforms.point_light_color_intensity[1] = pt_g
+    st.uniforms.point_light_color_intensity[2] = pt_b
+    st.uniforms.point_light_color_intensity[3] = pt_intensity
+
+    st.uniforms.fog_color_density[0] = fog_r
+    st.uniforms.fog_color_density[1] = fog_g
+    st.uniforms.fog_color_density[2] = fog_b
+    st.uniforms.fog_color_density[3] = fog_density
+
+    st.uniforms.render_params[0] = clamp_f32(metallic, 0.0, 1.0)
+    st.uniforms.render_params[1] = clamp_f32(roughness, 0.04, 1.0)
+    st.uniforms.render_params[2] = max_f32(0.1, exposure)
+    st.uniforms.render_params[3] = time
+}
+
+/// Append a single 3D vertex; returns its index or `0xFFFFFFFF` if full.
+pub fn gpu_push_vert_3d(
+    mut st: GpuStream,
+    px: f32, py: f32, pz: f32,
+    nx: f32, ny: f32, nz: f32,
+    u: f32, v: f32,
+    r: f32, g: f32, b: f32, a: f32,
+) -> u32 {
+    let idx = st.vert_3d_count.to_u64()
+    if idx >= MAX_GPU_VERTS_3D {
+        return 0xFFFFFFFF
+    }
+    st.verts_3d[idx].pos[0] = px
+    st.verts_3d[idx].pos[1] = py
+    st.verts_3d[idx].pos[2] = pz
+    st.verts_3d[idx].normal[0] = nx
+    st.verts_3d[idx].normal[1] = ny
+    st.verts_3d[idx].normal[2] = nz
+    st.verts_3d[idx].uv[0] = u
+    st.verts_3d[idx].uv[1] = v
+    st.verts_3d[idx].color[0] = r
+    st.verts_3d[idx].color[1] = g
+    st.verts_3d[idx].color[2] = b
+    st.verts_3d[idx].color[3] = a
+    st.vert_3d_count += 1
+    idx.to_u32()
+}
+
+/// Append a flat-normal CCW 3D triangle (computes normalized face normal).
+pub fn gpu_push_tri_3d(
+    mut st: GpuStream,
+    ax: f32, ay: f32, az: f32,
+    bx: f32, by: f32, bz: f32,
+    cx: f32, cy: f32, cz: f32,
+    r: f32, g: f32, b: f32, a: f32,
+) {
+    if st.vert_3d_count.to_u64() + 3 > MAX_GPU_VERTS_3D || st.idx_3d_count.to_u64() + 3 > MAX_GPU_INDICES_3D {
+        return
+    }
+    let ux = bx - ax
+    let uy = by - ay
+    let uz = bz - az
+    let vx = cx - ax
+    let vy = cy - ay
+    let vz = cz - az
+    let nx = uy * vz - uz * vy
+    let ny = uz * vx - ux * vz
+    let nz = ux * vy - uy * vx
+    let nl = max_f32(0.0001, sqrt_f32(nx * nx + ny * ny + nz * nz))
+    nx = nx / nl
+    ny = ny / nl
+    nz = nz / nl
+
+    let i0 = gpu_push_vert_3d(mut st, ax, ay, az, nx, ny, nz, 0.0, 0.0, r, g, b, a)
+    let i1 = gpu_push_vert_3d(mut st, bx, by, bz, nx, ny, nz, 1.0, 0.0, r, g, b, a)
+    let i2 = gpu_push_vert_3d(mut st, cx, cy, cz, nx, ny, nz, 0.5, 1.0, r, g, b, a)
+    let ii = st.idx_3d_count.to_u64()
+    st.indices_3d[ii] = i0
+    st.indices_3d[ii + 1] = i1
+    st.indices_3d[ii + 2] = i2
+    st.idx_3d_count += 3
+}
+
+/// Append a 3D quad `(a, b, c, d)` CCW with explicit outward normal and UVs.
+pub fn gpu_push_quad_3d(
+    mut st: GpuStream,
+    ax: f32, ay: f32, az: f32,
+    bx: f32, by: f32, bz: f32,
+    cx: f32, cy: f32, cz: f32,
+    dx: f32, dy: f32, dz: f32,
+    nx: f32, ny: f32, nz: f32,
+    u0: f32, v0: f32, u1: f32, v1: f32,
+    r: f32, g: f32, b: f32, a: f32,
+) {
+    if st.vert_3d_count.to_u64() + 4 > MAX_GPU_VERTS_3D || st.idx_3d_count.to_u64() + 6 > MAX_GPU_INDICES_3D {
+        return
+    }
+    let i0 = gpu_push_vert_3d(mut st, ax, ay, az, nx, ny, nz, u0, v0, r, g, b, a)
+    let i1 = gpu_push_vert_3d(mut st, bx, by, bz, nx, ny, nz, u1, v0, r, g, b, a)
+    let i2 = gpu_push_vert_3d(mut st, cx, cy, cz, nx, ny, nz, u1, v1, r, g, b, a)
+    let i3 = gpu_push_vert_3d(mut st, dx, dy, dz, nx, ny, nz, u0, v1, r, g, b, a)
+    let ii = st.idx_3d_count.to_u64()
+    st.indices_3d[ii] = i0
+    st.indices_3d[ii + 1] = i1
+    st.indices_3d[ii + 2] = i2
+    st.indices_3d[ii + 3] = i0
+    st.indices_3d[ii + 4] = i2
+    st.indices_3d[ii + 5] = i3
+    st.idx_3d_count += 6
+}
+
+/// Append a Y-axis rotated 3D box centered at `(ox, oy, oz)` with half-extents `(hx, hy, hz)`.
+pub fn gpu_push_box_3d(
+    mut st: GpuStream,
+    ox: f32, oy: f32, oz: f32,
+    hx: f32, hy: f32, hz: f32,
+    yaw: f32,
+    r: f32, g: f32, b: f32, a: f32,
+) {
+    let ca = cos_f32(yaw)
+    let sa = sin_f32(yaw)
+    let y0 = oy - hy
+    let y1 = oy + hy
+
+    let p0x = ox + (-hx * ca + hz * sa)
+    let p0z = oz + (hx * sa + hz * ca)
+    let p1x = ox + (hx * ca + hz * sa)
+    let p1z = oz + (-hx * sa + hz * ca)
+    let p2x = ox + (hx * ca - hz * sa)
+    let p2z = oz + (-hx * sa - hz * ca)
+    let p3x = ox + (-hx * ca - hz * sa)
+    let p3z = oz + (hx * sa - hz * ca)
+
+    // +Z front (p0 -> p1)
+    gpu_push_quad_3d(mut st, p0x, y0, p0z, p1x, y0, p1z, p1x, y1, p1z, p0x, y1, p0z, sa, 0.0, ca, 0.0, 0.0, 1.0, 1.0, r, g, b, a)
+    // +X right (p1 -> p2)
+    gpu_push_quad_3d(mut st, p1x, y0, p1z, p2x, y0, p2z, p2x, y1, p2z, p1x, y1, p1z, ca, 0.0, -sa, 0.0, 0.0, 1.0, 1.0, r, g, b, a)
+    // -Z back (p2 -> p3)
+    gpu_push_quad_3d(mut st, p2x, y0, p2z, p3x, y0, p3z, p3x, y1, p3z, p2x, y1, p2z, -sa, 0.0, -ca, 0.0, 0.0, 1.0, 1.0, r, g, b, a)
+    // -X left (p3 -> p0)
+    gpu_push_quad_3d(mut st, p3x, y0, p3z, p0x, y0, p0z, p0x, y1, p0z, p3x, y1, p3z, -ca, 0.0, sa, 0.0, 0.0, 1.0, 1.0, r, g, b, a)
+    // +Y top
+    gpu_push_quad_3d(mut st, p0x, y1, p0z, p1x, y1, p1z, p2x, y1, p2z, p3x, y1, p3z, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, r, g, b, a)
+    // -Y bottom
+    gpu_push_quad_3d(mut st, p3x, y0, p3z, p2x, y0, p2z, p1x, y0, p1z, p0x, y0, p0z, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, r * 0.85, g * 0.85, b * 0.85, a)
+}
+
+/// Append a faceted bipyramid (crystal / octahedron when `segments == 4`).
+pub fn gpu_push_bipyramid_3d(
+    mut st: GpuStream,
+    ox: f32, oy: f32, oz: f32,
+    radius: f32,
+    half_h: f32,
+    segments: i32,
+    yaw: f32,
+    r_top: f32, g_top: f32, b_top: f32,
+    r_bot: f32, g_bot: f32, b_bot: f32,
+    a: f32,
+) {
+    let segs = if segments < 3 { 3 } else { segments }
+    let i: i32 = 0
+    while i < segs {
+        let a0 = (i.to_f32() * TAU) / segs.to_f32() + yaw
+        let a1 = ((i + 1).to_f32() * TAU) / segs.to_f32() + yaw
+        let x0 = ox + cos_f32(a0) * radius
+        let z0 = oz + sin_f32(a0) * radius
+        let x1 = ox + cos_f32(a1) * radius
+        let z1 = oz + sin_f32(a1) * radius
+        // Outward CCW winding when viewed from outside (+Y top)
+        gpu_push_tri_3d(mut st, ox, oy + half_h, oz, x1, oy, z1, x0, oy, z0, r_top, g_top, b_top, a)
+        gpu_push_tri_3d(mut st, ox, oy - half_h, oz, x0, oy, z0, x1, oy, z1, r_bot, g_bot, b_bot, a)
+        i += 1
+    }
+}
+
+/// Append a smooth UV-lit sphere (for glowing orbs, rockets, or metallic balls).
+pub fn gpu_push_sphere_3d(
+    mut st: GpuStream,
+    ox: f32, oy: f32, oz: f32,
+    radius: f32,
+    stacks: i32,
+    slices: i32,
+    r: f32, g: f32, b: f32, a: f32,
+) {
+    let st_n = if stacks < 3 { 3 } else { stacks }
+    let sl_n = if slices < 6 { 6 } else { slices }
+    let s: i32 = 0
+    while s < st_n {
+        let p0 = -HALF_PI + (s.to_f32() * PI) / st_n.to_f32()
+        let p1 = -HALF_PI + ((s + 1).to_f32() * PI) / st_n.to_f32()
+        let cp0 = cos_f32(p0)
+        let sp0 = sin_f32(p0)
+        let cp1 = cos_f32(p1)
+        let sp1 = sin_f32(p1)
+        let k: i32 = 0
+        while k < sl_n {
+            let t0 = (k.to_f32() * TAU) / sl_n.to_f32()
+            let t1 = ((k + 1).to_f32() * TAU) / sl_n.to_f32()
+            let ct0 = cos_f32(t0)
+            let st0 = sin_f32(t0)
+            let ct1 = cos_f32(t1)
+            let st1 = sin_f32(t1)
+
+            let n0x = cp0 * ct0
+            let n0y = sp0
+            let n0z = cp0 * st0
+            let n1x = cp0 * ct1
+            let n1y = sp0
+            let n1z = cp0 * st1
+            let n2x = cp1 * ct1
+            let n2y = sp1
+            let n2z = cp1 * st1
+            let n3x = cp1 * ct0
+            let n3y = sp1
+            let n3z = cp1 * st0
+
+            if st.vert_3d_count.to_u64() + 4 > MAX_GPU_VERTS_3D || st.idx_3d_count.to_u64() + 6 > MAX_GPU_INDICES_3D {
+                return
+            }
+            let u0 = k.to_f32() / sl_n.to_f32()
+            let u1 = (k + 1).to_f32() / sl_n.to_f32()
+            let v0 = s.to_f32() / st_n.to_f32()
+            let v1 = (s + 1).to_f32() / st_n.to_f32()
+            let i0 = gpu_push_vert_3d(mut st, ox + n0x * radius, oy + n0y * radius, oz + n0z * radius, n0x, n0y, n0z, u0, v0, r, g, b, a)
+            let i1 = gpu_push_vert_3d(mut st, ox + n1x * radius, oy + n1y * radius, oz + n1z * radius, n1x, n1y, n1z, u1, v0, r, g, b, a)
+            let i2 = gpu_push_vert_3d(mut st, ox + n2x * radius, oy + n2y * radius, oz + n2z * radius, n2x, n2y, n2z, u1, v1, r, g, b, a)
+            let i3 = gpu_push_vert_3d(mut st, ox + n3x * radius, oy + n3y * radius, oz + n3z * radius, n3x, n3y, n3z, u0, v1, r, g, b, a)
+            let ii = st.idx_3d_count.to_u64()
+            st.indices_3d[ii] = i0
+            st.indices_3d[ii + 1] = i2
+            st.indices_3d[ii + 2] = i1
+            st.indices_3d[ii + 3] = i0
+            st.indices_3d[ii + 4] = i3
+            st.indices_3d[ii + 5] = i2
+            st.idx_3d_count += 6
+            k += 1
+        }
+        s += 1
+    }
+}
+
+/// Append a 3D line-beam segment rendered as a thin horizontal/vertical ribbon quad (visible from all angles).
+pub fn gpu_push_beam_3d(
+    mut st: GpuStream,
+    x0: f32, y0: f32, z0: f32,
+    x1: f32, y1: f32, z1: f32,
+    half_w: f32,
+    r: f32, g: f32, b: f32, a: f32,
+) {
+    let dx = x1 - x0
+    let dz = z1 - z0
+    let len = max_f32(0.0001, sqrt_f32(dx * dx + dz * dz))
+    let px = (-dz / len) * half_w
+    let pz = (dx / len) * half_w
+    gpu_push_quad_3d(
+        mut st,
+        x0 - px, y0, z0 - pz,
+        x1 - px, y1, z1 - pz,
+        x1 + px, y1, z1 + pz,
+        x0 + px, y0, z0 + pz,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0, 1.0,
+        r, g, b, a,
+    )
+}
+
+/// Append a single 2D NDC vertex; returns its index or `0xFFFFFFFF` if full.
+pub fn gpu_push_vert_2d(
+    mut st: GpuStream,
+    nx: f32, ny: f32,
+    u: f32, v: f32,
+    r: f32, g: f32, b: f32, a: f32,
+) -> u32 {
+    let idx = st.vert_2d_count.to_u64()
+    if idx >= MAX_GPU_VERTS_2D {
+        return 0xFFFFFFFF
+    }
+    st.verts_2d[idx].pos[0] = nx
+    st.verts_2d[idx].pos[1] = ny
+    st.verts_2d[idx].uv[0] = u
+    st.verts_2d[idx].uv[1] = v
+    st.verts_2d[idx].color[0] = r
+    st.verts_2d[idx].color[1] = g
+    st.verts_2d[idx].color[2] = b
+    st.verts_2d[idx].color[3] = a
+    st.vert_2d_count += 1
+    idx.to_u32()
+}
+
+/// Append a 2D rectangle in logical pixel coordinates (origin top-left), converted to NDC.
+pub fn gpu_push_rect_2d(
+    mut st: GpuStream,
+    x: f32, y: f32, rw: f32, rh: f32,
+    r: f32, g: f32, b: f32, a: f32,
+) {
+    if rw <= 0.0 || rh <= 0.0 || a <= 0.0 {
+        return
+    }
+    if st.vert_2d_count.to_u64() + 4 > MAX_GPU_VERTS_2D || st.idx_2d_count.to_u64() + 6 > MAX_GPU_INDICES_2D {
+        return
+    }
+    let wf = st.viewport_w.to_f32()
+    let hf = st.viewport_h.to_f32()
+    let x0 = (x / wf) * 2.0 - 1.0
+    let x1 = ((x + rw) / wf) * 2.0 - 1.0
+    let y0 = 1.0 - (y / hf) * 2.0
+    let y1 = 1.0 - ((y + rh) / hf) * 2.0
+
+    let i0 = gpu_push_vert_2d(mut st, x0, y1, 0.0, 1.0, r, g, b, a)
+    let i1 = gpu_push_vert_2d(mut st, x1, y1, 1.0, 1.0, r, g, b, a)
+    let i2 = gpu_push_vert_2d(mut st, x1, y0, 1.0, 0.0, r, g, b, a)
+    let i3 = gpu_push_vert_2d(mut st, x0, y0, 0.0, 0.0, r, g, b, a)
+    let ii = st.idx_2d_count.to_u64()
+    st.indices_2d[ii] = i0
+    st.indices_2d[ii + 1] = i1
+    st.indices_2d[ii + 2] = i2
+    st.indices_2d[ii + 3] = i0
+    st.indices_2d[ii + 4] = i2
+    st.indices_2d[ii + 5] = i3
+    st.idx_2d_count += 6
+}
+
+/// Append a 2D rectangle outline with thickness `t` in logical pixels.
+pub fn gpu_push_stroke_rect_2d(
+    mut st: GpuStream,
+    x: f32, y: f32, rw: f32, rh: f32, t: f32,
+    r: f32, g: f32, b: f32, a: f32,
+) {
+    gpu_push_rect_2d(mut st, x, y, rw, t, r, g, b, a)
+    gpu_push_rect_2d(mut st, x, y + rh - t, rw, t, r, g, b, a)
+    gpu_push_rect_2d(mut st, x, y, t, rh, r, g, b, a)
+    gpu_push_rect_2d(mut st, x + rw - t, y, t, rh, r, g, b, a)
+}
+
+/// Append a crisp 2D line segment with half-thickness in logical pixels.
+pub fn gpu_push_line_2d(
+    mut st: GpuStream,
+    x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32,
+    r: f32, g: f32, b: f32, a: f32,
+) {
+    if st.vert_2d_count.to_u64() + 4 > MAX_GPU_VERTS_2D || st.idx_2d_count.to_u64() + 6 > MAX_GPU_INDICES_2D {
+        return
+    }
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = max_f32(0.001, sqrt_f32(dx * dx + dy * dy))
+    let hw = thickness * 0.5
+    let nx = (-dy / len) * hw
+    let ny = (dx / len) * hw
+
+    let wf = st.viewport_w.to_f32()
+    let hf = st.viewport_h.to_f32()
+    let ax = ((x0 - nx) / wf) * 2.0 - 1.0
+    let ay = 1.0 - ((y0 - ny) / hf) * 2.0
+    let bx = ((x1 - nx) / wf) * 2.0 - 1.0
+    let by = 1.0 - ((y1 - ny) / hf) * 2.0
+    let cx = ((x1 + nx) / wf) * 2.0 - 1.0
+    let cy = 1.0 - ((y1 + ny) / hf) * 2.0
+    let dxp = ((x0 + nx) / wf) * 2.0 - 1.0
+    let dyp = 1.0 - ((y0 + ny) / hf) * 2.0
+
+    let i0 = gpu_push_vert_2d(mut st, ax, ay, 0.0, 0.0, r, g, b, a)
+    let i1 = gpu_push_vert_2d(mut st, bx, by, 1.0, 0.0, r, g, b, a)
+    let i2 = gpu_push_vert_2d(mut st, cx, cy, 1.0, 1.0, r, g, b, a)
+    let i3 = gpu_push_vert_2d(mut st, dxp, dyp, 0.0, 1.0, r, g, b, a)
+    let ii = st.idx_2d_count.to_u64()
+    st.indices_2d[ii] = i0
+    st.indices_2d[ii + 1] = i1
+    st.indices_2d[ii + 2] = i2
+    st.indices_2d[ii + 3] = i0
+    st.indices_2d[ii + 4] = i2
+    st.indices_2d[ii + 5] = i3
+    st.idx_2d_count += 6
+}
+
+/// Append a 5x7 bitmap glyph as crisp 2D quads (zero texture atlas needed).
+priv fn gpu_push_glyph_5x7_2d(
+    mut st: GpuStream,
+    x: f32, y: f32, ch: u8, scale: f32,
+    r: f32, g: f32, b: f32, a: f32,
+) {
+    let bits = glyph_5x7(ch)
+    if bits == 0 {
+        return
+    }
+    let row: i32 = 0
+    while row < 7 {
+        let row_bits = (bits >> (row * 5).to_u64()) & 31
+        let col: i32 = 0
+        while col < 5 {
+            let mask: u64 = 1 << (4 - col).to_u64()
+            if (row_bits & mask) != 0 {
+                // Merge horizontal runs into one quad to stay lean on vertex budget.
+                let run: i32 = 1
+                while col + run < 5 {
+                    let next_mask: u64 = 1 << (4 - (col + run)).to_u64()
+                    if (row_bits & next_mask) != 0 {
+                        run += 1
+                    } else {
+                        break
+                    }
+                }
+                gpu_push_rect_2d(
+                    mut st,
+                    x + col.to_f32() * scale,
+                    y + row.to_f32() * scale,
+                    run.to_f32() * scale,
+                    scale,
+                    r, g, b, a,
+                )
+                col += run
+            } else {
+                col += 1
+            }
+        }
+        row += 1
+    }
+}
+
+/// Append crisp 5x7 bitmap text as GPU 2D quads; returns next X cursor.
+pub fn gpu_push_text_5x7_2d(
+    mut st: GpuStream,
+    x: f32, y: f32, text: str, scale: f32,
+    r: f32, g: f32, b: f32, a: f32,
+) -> f32 {
+    let sc = if scale < 1.0 { 1.0 } else { scale }
+    let n = text.len()
+    let cx = x
+    for i in 0..n {
+        gpu_push_glyph_5x7_2d(mut st, cx, y, text.byte(i), sc, r, g, b, a)
+        cx += 6.0 * sc
+    }
+    cx
+}
+
+/// Zero-allocation signed integer rendering as GPU 2D quads; returns next X cursor.
+pub fn gpu_push_int_5x7_2d(
+    mut st: GpuStream,
+    x: f32, y: f32, value: i32, scale: f32,
+    r: f32, g: f32, b: f32, a: f32,
+) -> f32 {
+    let sc = if scale < 1.0 { 1.0 } else { scale }
+    let cx = x
+    let v = value
+    if v < 0 {
+        gpu_push_glyph_5x7_2d(mut st, cx, y, 45, sc, r, g, b, a)
+        cx += 6.0 * sc
+        v = -v
+    }
+    if v == 0 {
+        gpu_push_glyph_5x7_2d(mut st, cx, y, 48, sc, r, g, b, a)
+        return cx + 6.0 * sc
+    }
+    let digits: [u8; 12] = [0; 12]
+    let count: u64 = 0
+    while v > 0 && count < 12 {
+        digits[count] = (48 + (v % 10)).to_u8()
+        v = v / 10
+        count += 1
+    }
+    let idx = count
+    while idx > 0 {
+        idx -= 1
+        gpu_push_glyph_5x7_2d(mut st, cx, y, digits[idx], sc, r, g, b, a)
+        cx += 6.0 * sc
+    }
+    cx
+}

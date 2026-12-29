@@ -8,12 +8,10 @@
 
 **Goal:** Move from untextured vertex-colored geometry to textured 2D/3D game scenes with real-time shadows.
 
-- [ ] **GPU Textures & Samplers (`VkImage` / `GPUTexture`):** Upload `vogelleiche_image.Image` via staging buffers, generate mipmaps, bind `VkSampler` (nearest/linear/anisotropic) and descriptor sets.
-- [ ] **PBR Material Maps (`vogelleiche_pbr`, `vogelleiche_gltf`):** Albedo, normal, metallic-roughness, ambient occlusion, and emissive texture bindings for `StandardMaterial` and glTF 2.0/GLB imports.
-- [ ] **2D Sprite Atlases & Tilemaps on GPU (`vogelleiche_sprite_render`, `vogelleiche_tilemap`):** Batched textured quads with alpha blending and UV atlas regions.
-- [ ] **Real-Time Shadow Mapping:** Depth-only light-space pass (`D32_SFLOAT` shadow map), PCF soft shadow sampling in the PBR fragment shader, and optional Cascaded Shadow Maps (CSM) for directional lights.
-
-**Exit Criteria:** Textured glTF 2.0 models cast real-time shadows on both Vulkan and WebGPU; 2D sprites render from texture atlases with proper alpha blending.
+- [x] **GPU Textures & Samplers (`VkImage` / `GPUTexture` / `WebGLTexture`):** Staging upload, `vkCmdBlitImage` / box-filter mipmaps, samplers, and descriptor sets implemented and verified on RX 9060 XT (Vulkan) and WebGL2 (with WebGPU mock tests).
+- [~] **PBR Material Maps (`vogelleiche_pbr`, `vogelleiche_gltf`):** Procedural albedo + metallic-roughness maps implemented and bound on Vulkan & WebGPU/WebGL2 (`GpuMaterialMaps` 32B); **remaining:** normal maps, AO, emissive maps, and automatic glTF 2.0/GLB texture import wiring.
+- [x] **2D Sprite Atlases on GPU (`vogelleiche_render`, `vogelleiche_gpu_vulkan`, `web/`):** Batched textured quads with alpha blending, UV atlas regions, and per-draw `vkCmdSetScissor`. *(Full `vogelleiche_tilemap` GPU batching remains.)*
+- [~] **Real-Time Shadow Mapping:** `1024×1024` `D32_SFLOAT` light-space depth pass + 3×3 PCF soft shadow sampling verified on RX 9060 XT and WebGL2; **remaining:** Cascaded Shadow Maps (CSM) for large directional scenes.
 
 ---
 
@@ -21,26 +19,22 @@
 
 **Goal:** Production-ready in-game HUDs and modern HDR image quality.
 
-- [ ] **HDR Pipeline & RenderGraph Execution:** `RGBA16F` offscreen color target and real GPU pass execution driven by `vogelleiche_render.RenderGraph`.
-- [ ] **Post-Processing & Anti-Aliasing (`vogelleiche_post_process`, `vogelleiche_anti_alias`):** 4x MSAA resolve, multi-mip Bloom (downsample/upsample chain), FXAA/SMAA, SSAO, motion blur, and ACES/AgX tonemapping.
-- [ ] **GPU UI Rendering (`vogelleiche_ui_render`):** Connect `UiBatcher` to GPU scissor/clip rects (`vkCmdSetScissor`), 9-slice panels, rounded rects, box shadows, and gradients.
-- [ ] **GPU Font Atlas (`vogelleiche_text`):** Dynamic TrueType (`.ttf`) glyph atlas uploaded as an `R8`/`RGBA8` GPU texture, replacing the 5×7 bitmap pixel font for HUDs.
-
-**Exit Criteria:** Crisp TTF HUDs, HDR bloom, and MSAA/FXAA run smoothly at >=60 FPS in native windows and in the browser.
+- [~] **HDR Pipeline & RenderGraph Execution:** `R16G16B16A16_SFLOAT` (`Rgba16Float`, with `RGBA8` fallback) offscreen render target verified on RX 9060 XT and WebGL2; `GpuRenderGraphPlan` data model added; **remaining:** full generic DAG execution driven directly by `vogelleiche_render.RenderGraph`.
+- [~] **Post-Processing & Anti-Aliasing (`vogelleiche_post_process`, `vogelleiche_anti_alias`):** Bloom extract + separable H/V blur, FXAA, vignette, chromatic aberration (web), and ACES/AgX tonemapping implemented & verified; **remaining:** 4x MSAA resolve, SMAA, SSAO, and motion blur.
+- [~] **GPU UI Rendering (`vogelleiche_ui_render`):** Scissored UI quads (`vkCmdSetScissor`) and `ui_sdf_{vert,frag}` shaders verified on RX 9060 XT; **remaining:** full `UiBatcher` 9-slice, rounded-rect, box-shadow, and gradient wiring.
+- [~] **GPU Font Atlas (`vogelleiche_text`):** `GpuGlyphAtlasBridge` (`R8Unorm` expanded to RGBA8 on Vulkan) and 512×8 GPU bitmap font atlas (web) verified; **remaining:** dynamic TrueType (`.ttf`) runtime glyph packing into the GPU atlas.
 
 ---
 
 ## Phase 3 — Shader Toolchain, Instancing & Compute-Driven Rendering
 
-**Goal:** Scale to high scene complexity, skeletal animation, and execute all 168 bundled `.wesl` shaders on real GPUs.
+**Goal:** Scale to high scene complexity, skeletal animation, and execute bundled `.wesl` shaders on real GPUs.
 
-- [ ] **WESL/WGSL → SPIR-V Compiler / Bridge (`vogelleiche_shader`):** Compile the 168 existing `.wesl` shaders across `crates/*/shaders/` directly to SPIR-V for Vulkan (with hot-reload support).
-- [ ] **Hardware Instancing & Indirect Draw:** Per-instance buffers (`vertex_buffers[1]`) and `vkCmdDrawIndexedIndirect` for foliage, crowds, and chunked terrain (`vogelleiche_terrain`).
-- [ ] **GPU Skinning & Morph Targets (`vogelleiche_animation`, `vogelleiche_gltf`):** Upload bone matrices via storage buffers (SSBO) for hardware vertex skinning.
-- [ ] **Compute Particles & Frustum Culling (`vogelleiche_particles`):** Run particle simulation and GPU frustum/occlusion culling in compute shaders (`vkCmdDispatch`).
-- [ ] **Clustered Lighting & Solari GI (`vogelleiche_light`, `vogelleiche_solari`):** Move clustered forward light grid assignment and Solari ReSTIR passes onto GPU compute.
-
-**Exit Criteria:** 10k+ instanced meshes, skinned animated characters, and GPU-simulated particles sustain stable frame times.
+- [~] **WESL/WGSL → SPIR-V Compiler (`vogelleiche_shader`):** Pure-Blood `compile_wgsl_to_spirv` / `compile_wgsl_with_defs` implemented and verified executing live on RX 9060 XT (compute + 24 `spirv-val`-verified modules from `feat/gpu-p5-ci-shaders`); **remaining:** full coverage & hot-reload compilation of all `168` bundled `.wesl` shaders.
+- [~] **Hardware Instancing & Indirect Draw:** `GpuInstanceData` (80B) instancing verified on RX 9060 XT (`64` cubes in `1` draw call), WebGL2 (`drawElementsInstanced`), and WebGPU mock (`stepMode: "instance"`); **remaining:** `vkCmdDrawIndexedIndirect` and `vogelleiche_terrain` GPU chunk streaming.
+- [~] **GPU Skinning & Morph Targets (`vogelleiche_animation`, `vogelleiche_gltf`):** 4-bone LBS skinning (`GpuSkinVertex3d` + `GpuBonePalette` SSBO `0:1`) verified on RX 9060 XT; **remaining:** morph targets and automatic glTF/ABSM animation binding.
+- [x] **Compute Particles & Frustum Culling (`vogelleiche_particles`):** `compute_particles_spv` (`256` particles / `4` workgroups), `compute_frustum_cull_spv` (`128` spheres → `64` visible / `64` culled), and WebGPU `@compute` particle pass implemented & verified on RX 9060 XT / WebGPU mock.
+- [~] **Clustered Lighting & Solari GI (`vogelleiche_light`, `vogelleiche_solari`):** `compute_cluster_lights_spv` SPIR-V module emitted (`spirv-val` valid on `feat/gpu-p5-ci-shaders`); **remaining:** live clustered forward light-grid dispatch integration and GPU Solari ReSTIR GI passes.
 
 ---
 
@@ -48,20 +42,18 @@
 
 **Goal:** Cross-platform native GPU support and automated regression gates.
 
-- [ ] **Vulkan Validation & SPIR-V Gate:** Optional `VK_LAYER_KHRONOS_validation` test mode (zero validation errors) plus automated `spirv-val` verification across all emitted SPIR-V binaries.
-- [ ] **Windows Native Backend:** `LoadLibraryA("vulkan-1.dll")`, `VK_KHR_win32_surface`, and Win32 window/event loop integration.
-- [ ] **macOS Native Backend:** Metal backend (or MoltenVK) with Cocoa surface integration.
-- [ ] **Android Native Backend (`vogelleiche_android`):** `VK_KHR_android_surface` and `ANativeWindow` lifecycle integration.
-- [ ] **CI & GPU Benchmarks:** GitHub Actions workflow running headless Vulkan tests on Mesa `llvmpipe`, headless browser smoke tests for WebGPU/WebGL2, and reproducible GPU-vs-CPU frame-time benchmarks.
+- [~] **Vulkan Validation & SPIR-V Gate:** `scripts/verify-spirv.sh` and optional `VK_LAYER_KHRONOS_validation` test mode (`create_with_validation`) added; `24/24` SPIR-V modules validated externally via `spirv-val` in `vsection`. **Remaining:** host/CI installation of `VK_LAYER_KHRONOS_validation` (not installed on test host, fell back cleanly with 0 errors) and running `verify-spirv.sh` in CI.
+- [ ] **Windows Native Backend:** `#ifdef _WIN32` loader/surface hooks added in `vl_vulkan.c` (compile-only, **untested on Windows**).
+- [ ] **macOS Native Backend:** `#ifdef __APPLE__` MoltenVK/Metal surface hooks added in `vl_vulkan.c` (compile-only, **untested on macOS**).
+- [ ] **Android Native Backend (`vogelleiche_android`):** `#ifdef __ANDROID__` surface hooks added in `vl_vulkan.c` (compile-only, **untested on Android**).
+- [~] **CI & GPU Benchmarks:** `.github/workflows/gpu-ci.yml` added (Blood `v0.0.26` check/lint/test on Mesa `llvmpipe` + `spirv-val` + WASM build + `node --check`); **remaining:** first live GitHub Actions green run and automated GPU-vs-CPU benchmark tracking.
 
 ---
 
-## Good Starting Tracks for Contributors
+## Legend
 
-| Track | Scope | Focus |
-| :--- | :--- | :--- |
-| **Track A — Textures & Shadows** | Phase 1 (`VkImage`/`GPUTexture`, samplers, shadow map pass) | High visual impact for both 3D PBR and 2D sprites. |
-| **Track B — Validation & CI** | Phase 4 (`VK_LAYER_KHRONOS_validation`, `spirv-val` test, GitHub Actions `llvmpipe` + WebGL2 CI) | Independent quality gate and regression coverage. |
-| **Track C — Platform Surfaces** | Phase 4 (Windows `VK_KHR_win32_surface` or macOS Metal/MoltenVK) | Isolated per-OS window/surface support. |
+- `[x]` Implemented and verified end-to-end on target hardware/runtime.
+- `[~]` Core slice implemented and verified; specific sub-items remain open.
+- `[ ]` Not yet runtime-tested or not yet implemented.
 
 See [`docs/README.md`](README.md) and [`CONTRIBUTING.md`](../CONTRIBUTING.md) for workspace setup and the verification gate (`blood test --all-reaching && blood check && blood lint`).
