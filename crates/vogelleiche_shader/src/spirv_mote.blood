@@ -828,7 +828,7 @@ pub fn mote_splat_comp_spv() -> Vec<u8> {
     let c_f1p25 = b.const_f32(t.f32_ty, 1.25)
     let c_f2 = b.const_f32(t.f32_ty, 2.0)
     let c_f2p5 = b.const_f32(t.f32_ty, 2.5)
-    let c_f16 = b.const_f32(t.f32_ty, 16.0)
+    let c_f16 = b.const_f32(t.f32_ty, 48.0)
     let c_f127 = b.const_f32(t.f32_ty, 127.0)
     let c_f256 = b.const_f32(t.f32_ty, 256.0)
     let c_f4095 = b.const_f32(t.f32_ty, 4095.0)
@@ -919,11 +919,12 @@ pub fn mote_splat_comp_spv() -> Vec<u8> {
     let half_w = b.op_fmul(t.f32_ty, width_f, c_f05)
     let half_h = b.op_fmul(t.f32_ty, height_f, c_f05)
 
-    let (pos_rel, _normal, _s0, _s1, _page_idx, spacing, _page_slide) = mote_unpack_splat_pos(
+    let (pos_rel, splat_n, _s0, _s1, _page_idx, spacing, _page_slide) = mote_unpack_splat_pos(
         mut b, ext, t, sid, eye_at, eye_rest, unit, flags,
         c_i0, c_i1, c_i2, c_i3, c_u0, c_u1, c_u2, c_u4, c_u8, c_u12, c_u16, c_u24,
         c_u255, c_u4095, c_i24, c_f0, c_f05, c_f1, c_f2, c_f256, c_f4095, c_f127, c_f2p5, c_fn1, c_flag_no_slide,
     )
+    let splat_plane_d = b.op_dot(t.f32_ty, pos_rel, splat_n)
 
     let z = b.op_dot(t.f32_ty, pos_rel, ahead)
     let in_front = b.op_ford_gt(t.bool_ty, z, near_f)
@@ -991,9 +992,34 @@ pub fn mote_splat_comp_spv() -> Vec<u8> {
     b.op_branch_cond(disc_ok, hit_lbl, disc_merge)
 
     b.label(hit_lbl)
+    // True ray-plane tangent intersection depth so overlapping splats slice into smooth continuous surfaces
+    let rx_ray = b.op_fdiv(t.f32_ty, b.op_fsub(t.f32_ty, b.op_fsub(t.f32_ty, b.op_fadd(t.f32_ty, b.op_convert_s_to_f(t.f32_ty, px), c_f05), shift_x), half_w), focal)
+    let ry_ray = b.op_fdiv(t.f32_ty, b.op_fsub(t.f32_ty, half_h, b.op_fsub(t.f32_ty, b.op_fadd(t.f32_ty, b.op_convert_s_to_f(t.f32_ty, py), c_f05), shift_y)), focal)
+    let view_ray = b.op_fadd(t.vec3_ty, b.op_fadd(t.vec3_ty, b.op_vec_scale(t.vec3_ty, right, rx_ray), b.op_vec_scale(t.vec3_ty, up, ry_ray)), ahead)
+    let denom = b.op_dot(t.f32_ty, view_ray, splat_n)
+    let abs_d = b.op_ext1(t.f32_ty, ext, GLSL_F_ABS, denom)
+    let safe_denom = b.op_select(t.f32_ty, b.op_ford_lt(t.bool_ty, denom, c_f0), b.op_fneg(t.f32_ty, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, abs_d, c_f_eps)), b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, abs_d, c_f_eps))
+    let z_plane = b.op_fdiv(t.f32_ty, splat_plane_d, safe_denom)
+    let max_dz = b.op_fmul(t.f32_ty, spacing, radius_mult)
+    let use_plane = b.op_logical_and(
+        t.bool_ty,
+        b.op_ford_gt(t.bool_ty, abs_d, b.const_f32(t.f32_ty, 0.15)),
+        b.op_ford_gt(t.bool_ty, z_plane, near_f),
+    )
+    let z_clamped = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, z_plane, b.op_fsub(t.f32_ty, z, max_dz), b.op_fadd(t.f32_ty, z, max_dz))
+    let z_hit = b.op_select(t.f32_ty, use_plane, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, z_clamped, near_f), z)
+    // Clip to true 3D tangent-plane disc (turns flat coins into perspective-correct 3D ellipses!)
+    let hit_pos = b.op_vec_scale(t.vec3_ty, view_ray, z_hit)
+    let hit_off = b.op_fsub(t.vec3_ty, hit_pos, pos_rel)
+    let hit_r2 = b.op_dot(t.f32_ty, hit_off, hit_off)
+    let hit_in_disc = b.op_logical_or(t.bool_ty, b.op_logical_not(t.bool_ty, use_plane), b.op_ford_lte(t.bool_ty, hit_r2, b.op_fmul(t.f32_ty, max_dz, max_dz)))
+    let hit_inv_z = b.op_fdiv(t.f32_ty, c_f1, z_hit)
+    let hit_key = mote_op_bitcast(mut b, t.u32_ty, hit_inv_z)
+    let _ = key
+
     let pix = b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, mote_op_bitcast(mut b, t.u32_ty, py), w_u), mote_op_bitcast(mut b, t.u32_ty, px))
     let hd = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_ssbo_u32, t.hull_depth_var, [c_i0, pix]))
-    let not_occluded = mote_op_ugte(mut b, t.bool_ty, key, hd)
+    let not_occluded = b.op_logical_and(t.bool_ty, hit_in_disc, mote_op_ugte(mut b, t.bool_ty, hit_key, hd))
     b.op_selection_merge(unocc_merge)
     b.op_branch_cond(not_occluded, unoccluded_lbl, unocc_merge)
 
@@ -1006,12 +1032,12 @@ pub fn mote_splat_comp_spv() -> Vec<u8> {
 
     b.label(phase0_lbl)
     let cur_nr = mote_op_atomic_load(mut b, t.u32_ty, nr_ptr, c_scope, c_sem)
-    let better = b.op_ult(t.bool_ty, cur_nr, key)
+    let better = b.op_ult(t.bool_ty, cur_nr, hit_key)
     b.op_selection_merge(phase0_merge)
     b.op_branch_cond(better, phase0_upd_lbl, phase0_merge)
 
     b.label(phase0_upd_lbl)
-    let _old_nr = mote_op_atomic_umax(mut b, t.u32_ty, nr_ptr, c_scope, c_sem, key)
+    let _old_nr = mote_op_atomic_umax(mut b, t.u32_ty, nr_ptr, c_scope, c_sem, hit_key)
     b.op_branch(phase0_merge)
 
     b.label(phase0_merge)
@@ -1019,7 +1045,7 @@ pub fn mote_splat_comp_spv() -> Vec<u8> {
 
     b.label(phase1_lbl)
     let win_nr = mote_op_atomic_load(mut b, t.u32_ty, nr_ptr, c_scope, c_sem)
-    let is_win = b.op_ieq(t.bool_ty, win_nr, key)
+    let is_win = b.op_ieq(t.bool_ty, win_nr, hit_key)
     b.op_selection_merge(phase1_merge)
     b.op_branch_cond(is_win, phase1_win_lbl, phase1_merge)
 
@@ -1346,6 +1372,7 @@ pub fn mote_shade_filter_comp_spv() -> Vec<u8> {
 
     let z_raw = mote_ubo_xyz_f32(mut b, t, u14)
     let h_raw = mote_ubo_xyz_f32(mut b, t, u15)
+    let haze_far = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u14, 3)), b.const_f32(t.f32_ty, 10.0))
     let z_len = b.op_ext1(t.f32_ty, ext, GLSL_LENGTH, z_raw)
     let h_len = b.op_ext1(t.f32_ty, ext, GLSL_LENGTH, h_raw)
     let has_sky_col = b.op_logical_and(t.bool_ty, b.op_ford_gt(t.bool_ty, z_len, c_f_eps), b.op_ford_gt(t.bool_ty, h_len, c_f_eps))
@@ -1577,14 +1604,15 @@ pub fn mote_shade_filter_comp_spv() -> Vec<u8> {
     let irr = mote_select_vec3(mut b, bvec3_ty, t.vec3_ty, plain_on, b.op_composite_construct(t.vec3_ty, [plain_s, plain_s, plain_s]), full_irr)
     let lit = b.op_fmul(t.vec3_ty, alb, irr)
 
-    // Aerial perspective haze
+    // Aerial perspective haze matching AtmosphereModel.apply_aerial_haze: 1 - exp(-dist * haze / max(haze_far, 10))
     let nr_f = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, mote_op_bitcast(mut b, t.f32_ty, b.op_load(t.u32_ty, nr_v)), c_f_eps)
     let dist = b.op_fdiv(t.f32_ty, c_f1, nr_f)
+    let haze_arg = b.op_fdiv(t.f32_ty, b.op_fmul(t.f32_ty, dist, haze), haze_far)
     let fog = b.op_select(
         t.f32_ty,
         plain_on,
         c_f0,
-        b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fsub(t.f32_ty, c_f1, b.op_ext1(t.f32_ty, ext, GLSL_EXP, b.op_fneg(t.f32_ty, b.op_fmul(t.f32_ty, dist, haze)))), c_f0, c_f085),
+        b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fsub(t.f32_ty, c_f1, b.op_ext1(t.f32_ty, ext, GLSL_EXP, b.op_fneg(t.f32_ty, haze_arg))), c_f0, c_f085),
     )
     let hazed = b.op_ext3(t.vec3_ty, ext, GLSL_F_MIX, lit, sky_horizon, b.op_composite_construct(t.vec3_ty, [fog, fog, fog]))
     b.op_store(rgb_v, hazed)
