@@ -6073,7 +6073,8 @@ float meet_splat(vec3 rel, vec3 normal, float bend, float reach, vec3 ray) {
 void main() {
   float invFocal = 1.0 / max(u_params.x, 1.0);
   float sxN = (gl_FragCoord.x - u_dims.x * 0.5) * invFocal;
-  float syN = (u_dims.y * 0.5 - gl_FragCoord.y) * invFocal;
+  // WebGL2 gl_FragCoord.y is bottom-up (+Y up), matching clip-space and u_up.
+  float syN = (gl_FragCoord.y - u_dims.y * 0.5) * invFocal;
   vec3 ray = u_ahead + u_right * sxN + u_up * syN;
   float tHit = meet_splat(v_rel, v_nrm, v_bend, v_rad, ray);
   float zNear = 0.12; float zFar = 4000.0;
