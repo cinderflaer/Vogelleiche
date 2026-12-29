@@ -1,0 +1,186 @@
+namespace vogelleiche_terrain
+
+/// GPU metadata for a single LOD-stitched terrain chunk ready for indirect/instanced streaming.
+@derive(Copy, Eq)
+pub struct TerrainGpuChunk {
+    pub grid_x: u64
+    pub grid_z: u64
+    pub lod: u32
+    pub draw_range: vogelleiche_render.GpuDrawRange
+    pub cull_sphere: vogelleiche_render.GpuCullSphere
+    pub indirect_cmd: vogelleiche_render.GpuDrawIndexedIndirectCmd
+}
+
+/// Aggregated GPU terrain buffers, bounding spheres, and indirect draw commands.
+pub struct TerrainGpuScene {
+    pub vertices: Vec<vogelleiche_render.GpuVertex3d>
+    pub indices: Vec<u32>
+    pub chunks: Vec<TerrainGpuChunk>
+}
+
+/// Returns total triangle count across all streamed terrain chunks.
+pub fn TerrainGpuScene.triangle_count(scene: TerrainGpuScene) -> u64 {
+    scene.indices.len() / 3
+}
+
+/// Serializes all terrain vertices to tightly packed little-endian bytes (`48 * N`).
+pub fn TerrainGpuScene.vertices_bytes(scene: TerrainGpuScene) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(scene.vertices.len() * vogelleiche_render.GPU_VERTEX_3D_SIZE)
+    for v in scene.vertices {
+        v.write_bytes(mut buf)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Serializes all terrain indices to tightly packed little-endian bytes (`4 * N`).
+pub fn TerrainGpuScene.indices_bytes(scene: TerrainGpuScene) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(scene.indices.len() * 4)
+    for idx in scene.indices {
+        buf.push_u32_le(idx)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Collects bounding `GpuCullSphere`s aligned 1:1 with `scene.chunks` for compute frustum culling.
+pub fn TerrainGpuScene.cull_spheres(scene: TerrainGpuScene) -> Vec<vogelleiche_render.GpuCullSphere> {
+    let out: Vec<vogelleiche_render.GpuCullSphere> = Vec.with_capacity(scene.chunks.len())
+    for c in scene.chunks {
+        out.push(c.cull_sphere)
+    }
+    out
+}
+
+/// Collects `GpuDrawIndexedIndirectCmd` entries aligned 1:1 with `scene.chunks`.
+pub fn TerrainGpuScene.indirect_cmds(
+    scene: TerrainGpuScene,
+) -> Vec<vogelleiche_render.GpuDrawIndexedIndirectCmd> {
+    let out: Vec<vogelleiche_render.GpuDrawIndexedIndirectCmd> = Vec.with_capacity(scene.chunks.len())
+    for c in scene.chunks {
+        out.push(c.indirect_cmd)
+    }
+    out
+}
+
+/// Serializes all indirect draw commands into contiguous 20-byte `VkDrawIndexedIndirectCommand` records.
+pub fn TerrainGpuScene.indirect_cmds_bytes(scene: TerrainGpuScene) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(
+        scene.chunks.len() * vogelleiche_render.GPU_DRAW_INDIRECT_CMD_SIZE,
+    )
+    for c in scene.chunks {
+        let cmd = c.indirect_cmd
+        buf.push_u32_le(cmd.index_count)
+        buf.push_u32_le(cmd.instance_count)
+        buf.push_u32_le(cmd.first_index)
+        buf.push_u32_le(cmd.vertex_offset.to_u32())
+        buf.push_u32_le(cmd.first_instance)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Appends all terrain chunk geometry into a `GpuFramePacket`.
+pub fn TerrainGpuScene.append_to_packet(
+    scene: TerrainGpuScene,
+    mut pkt: vogelleiche_render.GpuFramePacket,
+) {
+    let base_v = pkt.vertices_3d.len().to_i32()
+    let base_i = pkt.indices_3d.len().to_u32()
+    for v in scene.vertices {
+        pkt.vertices_3d.push(v)
+    }
+    for idx in scene.indices {
+        pkt.indices_3d.push(idx)
+    }
+    for c in scene.chunks {
+        pkt.draws_3d.push(vogelleiche_render.GpuDrawRange.new(
+            base_i + c.draw_range.first_index,
+            c.draw_range.index_count,
+            base_v + c.draw_range.vertex_offset,
+            c.draw_range.material_flags,
+        ))
+    }
+}
+
+priv fn aabb_to_cull_sphere(aabb: vogelleiche_shape.Aabb3d) -> vogelleiche_render.GpuCullSphere {
+    let center = aabb.center()
+    let half = aabb.half_size()
+    let radius = half.length()
+    vogelleiche_render.GpuCullSphere {
+        center_radius: [center.x, center.y, center.z, radius]
+    }
+}
+
+/// Selects visible LOD terrain chunks, builds border-stitched meshes, converts them into
+/// `GpuVertex3d` buffers, and emits per-chunk `GpuCullSphere`s and `GpuDrawIndexedIndirectCmd`s
+/// for GPU compute frustum culling and `vkCmdDrawIndexedIndirect` streaming.
+pub fn terrain_chunks_to_gpu(
+    terrain: Terrain,
+    camera_pos: vogelleiche_math.Vec3,
+    frustum: Option<vogelleiche_shape.ViewFrustum>,
+    base_color: vogelleiche_color.LinearRgba,
+) -> TerrainGpuScene {
+    let selections = terrain.select_visible_chunks(camera_pos, frustum)
+    let vertices: Vec<vogelleiche_render.GpuVertex3d> = []
+    let indices: Vec<u32> = []
+    let chunks: Vec<TerrainGpuChunk> = Vec.with_capacity(selections.len())
+    let ident = vogelleiche_math.Mat4.identity()
+
+    for i in 0..selections.len() {
+        let sel = selections[i]
+        if sel.chunk_index >= terrain.chunks.len() {
+            continue
+        }
+        let chunk = terrain.chunks[sel.chunk_index]
+        let mesh = build_stitched_chunk_mesh(
+            chunk,
+            sel.lod,
+            sel.neighbor_north_lod,
+            sel.neighbor_south_lod,
+            sel.neighbor_east_lod,
+            sel.neighbor_west_lod,
+        )
+        let (c_verts, c_inds) = vogelleiche_render.mesh_to_gpu_vertices(mesh, ident, base_color)
+        if c_verts.is_empty() || c_inds.is_empty() {
+            continue
+        }
+
+        let vertex_offset = vertices.len().to_i32()
+        let first_index = indices.len().to_u32()
+        let index_count = c_inds.len().to_u32()
+
+        for v in c_verts {
+            vertices.push(v)
+        }
+        for idx in c_inds {
+            indices.push(idx)
+        }
+
+        let draw_range = vogelleiche_render.GpuDrawRange.new(
+            first_index,
+            index_count,
+            vertex_offset,
+            sel.lod,
+        )
+        let cull_sphere = aabb_to_cull_sphere(chunk.aabb())
+        let indirect_cmd = vogelleiche_render.GpuDrawIndexedIndirectCmd {
+            index_count
+            instance_count: 1
+            first_index
+            vertex_offset
+            first_instance: i.to_u32()
+        }
+        chunks.push(TerrainGpuChunk {
+            grid_x: sel.chunk_x
+            grid_z: sel.chunk_z
+            lod: sel.lod
+            draw_range
+            cull_sphere
+            indirect_cmd
+        })
+    }
+
+    TerrainGpuScene {
+        vertices: move vertices
+        indices: move indices
+        chunks: move chunks
+    }
+}

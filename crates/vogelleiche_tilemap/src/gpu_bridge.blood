@@ -1,0 +1,178 @@
+namespace vogelleiche_tilemap
+
+/// Batched GPU-ready sprite quads emitted from a `TileMap` + `TileSet`.
+pub struct TilemapGpuBatch {
+    pub vertices: Vec<vogelleiche_render.GpuVertex2d>
+    pub indices: Vec<u32>
+    pub draws: Vec<vogelleiche_render.GpuSpriteDraw>
+    pub tile_count: u64
+}
+
+/// Returns an empty `TilemapGpuBatch`.
+pub fn TilemapGpuBatch.new() -> TilemapGpuBatch {
+    TilemapGpuBatch {
+        vertices: []
+        indices: []
+        draws: []
+        tile_count: 0
+    }
+}
+
+/// Serializes all 2D vertices into tightly packed little-endian bytes (`32 * N` bytes).
+pub fn TilemapGpuBatch.vertices_bytes(batch: TilemapGpuBatch) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(batch.vertices.len() * vogelleiche_render.GPU_VERTEX_2D_SIZE)
+    for v in batch.vertices {
+        v.write_bytes(mut buf)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Serializes all 2D indices into tightly packed little-endian bytes (`4 * N` bytes).
+pub fn TilemapGpuBatch.indices_bytes(batch: TilemapGpuBatch) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(batch.indices.len() * 4)
+    for idx in batch.indices {
+        buf.push_u32_le(idx)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Appends the batched vertices and indices onto a `GpuFramePacket`'s 2D lists,
+/// returning the shifted `GpuSpriteDraw` commands targeting `pkt`.
+pub fn TilemapGpuBatch.append_to_packet(
+    batch: TilemapGpuBatch,
+    mut pkt: vogelleiche_render.GpuFramePacket,
+) -> Vec<vogelleiche_render.GpuSpriteDraw> {
+    let base_v = pkt.vertices_2d.len().to_u32()
+    let base_i = pkt.indices_2d.len().to_u32()
+    for v in batch.vertices {
+        pkt.vertices_2d.push(v)
+    }
+    for idx in batch.indices {
+        pkt.indices_2d.push(base_v + idx)
+    }
+    let out: Vec<vogelleiche_render.GpuSpriteDraw> = Vec.with_capacity(batch.draws.len())
+    for d in batch.draws {
+        out.push(vogelleiche_render.GpuSpriteDraw.new(
+            d.tex_id,
+            base_i + d.index_offset,
+            d.index_count,
+            d.scissor,
+        ))
+        pkt.draws_2d.push(vogelleiche_render.GpuDrawRange.new(
+            base_i + d.index_offset,
+            d.index_count,
+            0,
+            d.tex_id,
+        ))
+    }
+    out
+}
+
+/// Computes the 4 transformed UV corners (TL, TR, BR, BL) inside `uv_rect` after applying `t`.
+priv fn tile_uv_corners(uv_rect: UvRect, t: TileTransform) -> [[f32; 2]; 4] {
+    let local_corners: [vogelleiche_math.Vec2; 4] = [
+        vogelleiche_math.Vec2.new(0.0, 0.0),
+        vogelleiche_math.Vec2.new(1.0, 0.0),
+        vogelleiche_math.Vec2.new(1.0, 1.0),
+        vogelleiche_math.Vec2.new(0.0, 1.0),
+    ]
+    let u0 = uv_rect.min.x
+    let v0 = uv_rect.min.y
+    let du = uv_rect.max.x - u0
+    let dv = uv_rect.max.y - v0
+    let c0 = t.transform_uv(local_corners[0])
+    let c1 = t.transform_uv(local_corners[1])
+    let c2 = t.transform_uv(local_corners[2])
+    let c3 = t.transform_uv(local_corners[3])
+    [
+        [u0 + c0.x * du, v0 + c0.y * dv],
+        [u0 + c1.x * du, v0 + c1.y * dv],
+        [u0 + c2.x * du, v0 + c2.y * dv],
+        [u0 + c3.x * du, v0 + c3.y * dv],
+    ]
+}
+
+/// Emits batched textured `GpuSpriteDraw` commands and NDC `GpuVertex2d` quads for all visible
+/// layers in `map` (already sorted by ascending `z_order`).
+///
+/// World coordinates `(cell * map.tile_size) - camera_offset` are mapped to pixel space
+/// `[0..viewport_w, 0..viewport_h]` and converted to NDC `[-1, 1]`. Tiles missing from `tileset`
+/// fall back to `UvRect.full()`. Tiles outside the viewport are frustum-culled on CPU.
+pub fn tilemap_to_gpu_sprites(
+    map: TileMap,
+    tileset: TileSet,
+    tex_id: u32,
+    viewport_w: f32,
+    viewport_h: f32,
+    camera_offset: vogelleiche_math.Vec2,
+    scissor: Option<[u32; 4]>,
+) -> TilemapGpuBatch {
+    let vw = if viewport_w > 0.0 { viewport_w } else { 1.0 }
+    let vh = if viewport_h > 0.0 { viewport_h } else { 1.0 }
+    let tw = map.tile_size.x
+    let th = map.tile_size.y
+
+    let vertices: Vec<vogelleiche_render.GpuVertex2d> = []
+    let indices: Vec<u32> = []
+    let tile_count: u64 = 0
+
+    for li in 0..map.layers.len() {
+        let layer = map.layers[li]
+        if !layer.visible {
+            continue
+        }
+        let coords = layer.coords()
+        for ci in 0..coords.len() {
+            let coord = coords[ci]
+            let .Some(cell) = layer.get(coord.x, coord.y) else {
+                continue
+            }
+            let wx0 = coord.x.to_f32() * tw - camera_offset.x
+            let wy0 = coord.y.to_f32() * th - camera_offset.y
+            let wx1 = wx0 + tw
+            let wy1 = wy0 + th
+
+            // Coarse viewport reject so off-screen tiles do not bloat the GPU vertex stream.
+            if wx1 < 0.0 || wy1 < 0.0 || wx0 > vw || wy0 > vh {
+                continue
+            }
+
+            let p0 = vogelleiche_render.pixel_to_ndc(wx0, wy0, vw, vh)
+            let p1 = vogelleiche_render.pixel_to_ndc(wx1, wy1, vw, vh)
+            let uv_rect = tileset.uv_rect(cell.tile_id) ?? UvRect.full()
+            let uvs = tile_uv_corners(uv_rect, cell.transform)
+            let rgba: [f32; 4] = [cell.tint.red, cell.tint.green, cell.tint.blue, cell.tint.alpha]
+
+            let base = vertices.len().to_u32()
+            vertices.push(vogelleiche_render.GpuVertex2d.new([p0[0], p0[1]], uvs[0], rgba))
+            vertices.push(vogelleiche_render.GpuVertex2d.new([p1[0], p0[1]], uvs[1], rgba))
+            vertices.push(vogelleiche_render.GpuVertex2d.new([p1[0], p1[1]], uvs[2], rgba))
+            vertices.push(vogelleiche_render.GpuVertex2d.new([p0[0], p1[1]], uvs[3], rgba))
+
+            indices.push(base + 0)
+            indices.push(base + 1)
+            indices.push(base + 2)
+            indices.push(base + 0)
+            indices.push(base + 2)
+            indices.push(base + 3)
+            tile_count += 1
+        }
+    }
+
+    let draws: Vec<vogelleiche_render.GpuSpriteDraw> = []
+    if !indices.is_empty() {
+        draws.push(vogelleiche_render.GpuSpriteDraw.new(
+            tex_id,
+            0,
+            indices.len().to_u32(),
+            scissor,
+        ))
+    }
+
+    TilemapGpuBatch {
+        vertices: move vertices
+        indices: move indices
+        draws: move draws
+        tile_count
+    }
+}

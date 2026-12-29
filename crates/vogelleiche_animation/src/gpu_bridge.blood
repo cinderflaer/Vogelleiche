@@ -1,0 +1,151 @@
+namespace vogelleiche_animation
+
+/// Single joint entry describing a skeleton hierarchy for GPU LBS skinning.
+@derive(Copy, Eq)
+pub struct GpuSkeletonBone {
+    pub target_id: AnimationTargetId
+    pub parent: Option<u64>
+    pub rest_transform: vogelleiche_transform.Transform
+    pub inverse_bind_matrix: vogelleiche_math.Mat4
+}
+
+/// Skeleton rig mapping `AnimationTargetId`s onto contiguous GPU bone palette indices (`0..64`).
+pub struct GpuSkeleton {
+    pub bones: Vec<GpuSkeletonBone>
+}
+
+/// Creates an empty `GpuSkeleton`.
+pub fn GpuSkeleton.new() -> GpuSkeleton {
+    GpuSkeleton { bones: [] }
+}
+
+/// Appends a bone definition and returns its bone index.
+pub fn GpuSkeleton.add_bone(
+    mut skeleton: GpuSkeleton,
+    target_id: AnimationTargetId,
+    parent: Option<u64>,
+    rest_transform: vogelleiche_transform.Transform,
+    inverse_bind_matrix: vogelleiche_math.Mat4,
+) -> u64 {
+    let idx = skeleton.bones.len()
+    skeleton.bones.push(GpuSkeletonBone {
+        target_id
+        parent
+        rest_transform
+        inverse_bind_matrix
+    })
+    idx
+}
+
+/// Evaluates hierarchical bone skinning matrices (`world_transform * inverse_bind_matrix`)
+/// from an `AnimationEvaluation` pose and packs them into a `GpuBonePalette` (clamped to `GPU_MAX_BONES`).
+///
+/// Parent bones must precede their children for single-pass propagation; if a parent index is
+/// greater than or equal to the child index, the bone falls back to its own local matrix.
+pub fn pose_to_gpu_bone_palette(
+    skeleton: GpuSkeleton,
+    evaluation: AnimationEvaluation,
+) -> vogelleiche_render.GpuBonePalette {
+    let count = skeleton.bones.len()
+    let capped = if count < vogelleiche_render.GPU_MAX_BONES {
+        count
+    } else {
+        vogelleiche_render.GPU_MAX_BONES
+    }
+    let world_mats: Vec<vogelleiche_math.Mat4> = Vec.with_capacity(capped)
+    let palette = vogelleiche_render.GpuBonePalette.new()
+
+    for i in 0..capped {
+        let bone = skeleton.bones[i]
+        let local_tr = match evaluation.get(bone.target_id) {
+            .Some(eval_t) => vogelleiche_transform.Transform {
+                translation: if eval_t.has_translation { eval_t.transform.translation } else { bone.rest_transform.translation }
+                rotation: if eval_t.has_rotation { eval_t.transform.rotation } else { bone.rest_transform.rotation }
+                scale: if eval_t.has_scale { eval_t.transform.scale } else { bone.rest_transform.scale }
+            }
+            .None => bone.rest_transform
+        }
+        let local_mat = local_tr.to_matrix()
+        let world_mat = match bone.parent {
+            .Some(p_idx) => {
+                if p_idx < i {
+                    world_mats[p_idx].mul_mat4(local_mat)
+                } else {
+                    local_mat
+                }
+            }
+            .None => local_mat
+        }
+        world_mats.push(world_mat)
+        let skin_mat = world_mat.mul_mat4(bone.inverse_bind_matrix)
+        let _ = palette.push_bone(skin_mat)
+    }
+
+    palette
+}
+
+/// Applies blended `BlendWeight`s onto matching `AnimationGraph` node weights via `clip_to_node`
+/// and evaluates the resulting skeletal pose into a `GpuBonePalette`.
+pub fn blendspace_to_gpu_bone_palette(
+    weights: [BlendWeight],
+    clip_to_node: Map<u64, AnimationNodeIndex>,
+    mut graph: AnimationGraph,
+    player: AnimationPlayer,
+    clips: vogelleiche_asset.assets.Assets<AnimationClip>,
+    skeleton: GpuSkeleton,
+) -> vogelleiche_render.GpuBonePalette {
+    let acc: Map<AnimationNodeIndex, f32> = Map.new()
+    for i in 0..weights.len() {
+        let w = weights[i]
+        if clip_to_node.lookup(w.clip_id) is .Some(node_id) {
+            let prev = acc.lookup(node_id) ?? 0.0
+            acc.insert(node_id, prev + w.weight)
+        }
+    }
+    for i in 0..weights.len() {
+        let w = weights[i]
+        if clip_to_node.lookup(w.clip_id) is .Some(node_id) {
+            if acc.lookup(node_id) is .Some(total) {
+                let _ = graph.set_node_weight(node_id, total)
+            }
+        }
+    }
+    let eval = AnimationEvaluator.evaluate(graph, player, clips)
+    pose_to_gpu_bone_palette(skeleton, eval)
+}
+
+/// Advances an `AnimationMachine` (ABSM) by `dt`, writes its active clip weights into the
+/// corresponding `AnimationGraph` nodes (zeroing inactive mapped nodes first), and evaluates
+/// the blended skeletal pose directly into a `GpuBonePalette`.
+pub fn absm_to_gpu_bone_palette(
+    mut machine: AnimationMachine,
+    dt: f32,
+    clip_to_node: Map<u64, AnimationNodeIndex>,
+    mut graph: AnimationGraph,
+    player: AnimationPlayer,
+    clips: vogelleiche_asset.assets.Assets<AnimationClip>,
+    skeleton: GpuSkeleton,
+) -> (AbmsUpdateOutput, vogelleiche_render.GpuBonePalette) {
+    let out = machine.update(dt)
+    let weights: Vec<BlendWeight> = Vec.with_capacity(out.clip_weights.len())
+    for i in 0..out.clip_weights.len() {
+        let cw = out.clip_weights[i]
+        weights.push(BlendWeight {
+            clip_id: cw.clip_id
+            weight: cw.weight
+        })
+    }
+    // Zero out every mapped node first so deactivated ABSM states drop to 0 weight.
+    let _ = clip_to_node.for_each { _clip_id, node_id =>
+        let _ = graph.set_node_weight(node_id, 0.0)
+    }
+    let palette = blendspace_to_gpu_bone_palette(
+        weights.view_of(),
+        clip_to_node,
+        mut graph,
+        player,
+        clips,
+        skeleton,
+    )
+    (move out, move palette)
+}

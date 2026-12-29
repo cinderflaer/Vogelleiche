@@ -1,0 +1,488 @@
+namespace vogelleiche_gltf
+
+/// Single morph target delta set decoded from a glTF primitive's `targets` array.
+pub struct GltfGpuMorphTarget {
+    pub position_deltas: Vec<vogelleiche_math.Vec3>
+    pub normal_deltas: Vec<vogelleiche_math.Vec3>
+}
+
+/// GPU-ready primitive mesh carrying standard vertices, optional skinned vertices,
+/// indices, material/skin indices, and morph target deltas.
+pub struct GltfGpuMesh {
+    pub name: Option<str>
+    pub vertices: Vec<vogelleiche_render.GpuVertex3d>
+    pub skinned_vertices: Vec<vogelleiche_render.GpuSkinVertex3d>
+    pub indices: Vec<u32>
+    pub material: Option<u64>
+    pub skin: Option<u64>
+    pub morph_targets: Vec<GltfGpuMorphTarget>
+    pub morph_weights: Vec<f32>
+}
+
+/// Packs up to 4 morph targets' position deltas into an interleaved `4 * vec4` per-vertex
+/// SSBO matching `pbr_3d_skinned_morph_vert_spv` (`gl_VertexIndex * 4 + target_idx`).
+pub fn GltfGpuMesh.to_morph_deltas_bytes(mesh: GltfGpuMesh) -> Vec<u8> {
+    let vcount = mesh.vertices.len()
+    let tcount = mesh.morph_targets.len()
+    let buf = std.bytes.Bytes.with_capacity(vcount * 4 * 16)
+    for vi in 0..vcount {
+        for ti in 0..4 {
+            let delta = if ti < tcount && vi < mesh.morph_targets[ti].position_deltas.len() {
+                mesh.morph_targets[ti].position_deltas[vi]
+            } else {
+                vogelleiche_math.Vec3.zero()
+            }
+            buf.push_u32_le(std.f32.to_bits(delta.x))
+            buf.push_u32_le(std.f32.to_bits(delta.y))
+            buf.push_u32_le(std.f32.to_bits(delta.z))
+            buf.push_u32_le(0)
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// GPU-ready PBR material metadata and 1-based texture slot indices (`0` = backend fallback).
+@derive(Copy, Eq)
+pub struct GltfGpuMaterial {
+    pub base_color: vogelleiche_color.LinearRgba
+    pub metallic: f32
+    pub roughness: f32
+    pub emissive: vogelleiche_color.LinearRgba
+    pub maps: vogelleiche_render.GpuMaterialMaps
+}
+
+/// Complete GPU-uploadable glTF scene payload (`caps: []`, 0 `std.Unsafe`).
+pub struct GltfGpuScene {
+    pub meshes: Vec<GltfGpuMesh>
+    pub materials: Vec<GltfGpuMaterial>
+    pub textures: Vec<vogelleiche_render.GpuTextureData>
+    pub bone_palettes: Vec<vogelleiche_render.GpuBonePalette>
+    pub frame_packet: vogelleiche_render.GpuFramePacket
+}
+
+priv fn extract_skin_vertices(
+    mesh: vogelleiche_mesh.Mesh,
+    base_verts: [vogelleiche_render.GpuVertex3d],
+) -> Vec<vogelleiche_render.GpuSkinVertex3d> {
+    let joints_attr = mesh.attribute(vogelleiche_mesh.ATTRIBUTE_JOINT_INDEX.id)
+    let weights_attr = mesh.attribute(vogelleiche_mesh.ATTRIBUTE_JOINT_WEIGHT.id)
+    if joints_attr.is_none() || weights_attr.is_none() {
+        return []
+    }
+    let out: Vec<vogelleiche_render.GpuSkinVertex3d> = Vec.with_capacity(base_verts.len())
+    for i in 0..base_verts.len() {
+        let j: [u32; 4] = match joints_attr {
+            .Some(.Uint16x4(js)) => if i < js.len() {
+                let raw = js[i]
+                [raw.x.to_u32(), raw.y.to_u32(), raw.z.to_u32(), raw.w.to_u32()]
+            } else {
+                [0, 0, 0, 0]
+            }
+            _ => [0, 0, 0, 0]
+        }
+        let w: [f32; 4] = match weights_attr {
+            .Some(.Float32x4(ws)) => if i < ws.len() {
+                let raw = ws[i]
+                [raw.x, raw.y, raw.z, raw.w]
+            } else {
+                [1.0, 0.0, 0.0, 0.0]
+            }
+            _ => [1.0, 0.0, 0.0, 0.0]
+        }
+        out.push(vogelleiche_render.GpuSkinVertex3d {
+            base: base_verts[i]
+            joints: j
+            weights: w
+        })
+    }
+    out
+}
+
+priv fn opt_tex_slot(opt: Option<u64>) -> u32 {
+    match opt {
+        .Some(idx) => (idx + 1).to_u32()
+        .None => 0
+    }
+}
+
+priv fn build_gpu_material(mat: GltfMaterial) -> GltfGpuMaterial {
+    let maps = vogelleiche_render.GpuMaterialMaps {
+        albedo_tex: opt_tex_slot(mat.base_color_texture)
+        normal_tex: opt_tex_slot(mat.normal_texture)
+        mr_tex: opt_tex_slot(mat.metallic_roughness_texture)
+        emissive_tex: opt_tex_slot(mat.emissive_texture)
+        flags: match mat.occlusion_texture {
+            .Some(_) => 1
+            .None => 0
+        }
+        alpha_cutoff: match mat.alpha_mode {
+            .Mask(cutoff) => cutoff
+            _ => 0.5
+        }
+        normal_scale: 1.0
+        emissive_strength: if mat.emissive.red > 0.0 || mat.emissive.green > 0.0 || mat.emissive.blue > 0.0 {
+            1.0
+        } else {
+            0.0
+        }
+    }
+    GltfGpuMaterial {
+        base_color: mat.base_color
+        metallic: mat.metallic
+        roughness: mat.roughness
+        emissive: mat.emissive
+        maps
+    }
+}
+
+priv fn compute_world_transforms(gltf: Gltf) -> Vec<vogelleiche_math.Mat4> {
+    let n = gltf.nodes.len()
+    let world: Vec<vogelleiche_math.Mat4> = Vec.filled(n, vogelleiche_math.Mat4.identity())
+    let visited: Vec<bool> = Vec.filled(n, false)
+
+    // Seed with local matrices first.
+    for i in 0..n {
+        world[i] = gltf.nodes[i].transform.to_matrix()
+    }
+
+    // Propagate parent->child transforms from scene roots (BFS queue avoids recursion).
+    let roots: Vec<u64> = match gltf.default_scene {
+        .Some(si) => if si < gltf.scenes.len() { clone_u64_vec(gltf.scenes[si].nodes.view_of()) } else { [] }
+        .None => if !gltf.scenes.is_empty() { clone_u64_vec(gltf.scenes[0].nodes.view_of()) } else { [] }
+    }
+    if roots.is_empty() {
+        for i in 0..n {
+            roots.push(i)
+        }
+    }
+
+    let queue: Vec<u64> = []
+    for r in roots {
+        if r < n && !visited[r] {
+            visited[r] = true
+            queue.push(r)
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        let parent_m = world[cur]
+        let children = gltf.nodes[cur].children.view_of()
+        for ci in 0..children.len() {
+            let ch = children[ci]
+            if ch < n && !visited[ch] {
+                visited[ch] = true
+                world[ch] = parent_m.mul_mat4(gltf.nodes[ch].transform.to_matrix())
+                queue.push(ch)
+            }
+        }
+    }
+    world
+}
+
+priv fn build_bone_palettes(
+    gltf: Gltf,
+    world_mats: [vogelleiche_math.Mat4],
+) -> Vec<vogelleiche_render.GpuBonePalette> {
+    let palettes: Vec<vogelleiche_render.GpuBonePalette> = Vec.with_capacity(gltf.skins.len())
+    for si in 0..gltf.skins.len() {
+        let skin = gltf.skins[si]
+        let pal = vogelleiche_render.GpuBonePalette.new()
+        for ji in 0..skin.joints.len() {
+            let node_idx = skin.joints[ji]
+            let node_w = if node_idx < world_mats.len() {
+                world_mats[node_idx]
+            } else {
+                vogelleiche_math.Mat4.identity()
+            }
+            let ibm = if ji < skin.inverse_bind_matrices.len() {
+                skin.inverse_bind_matrices[ji]
+            } else {
+                vogelleiche_math.Mat4.identity()
+            }
+            let _ = pal.push_bone(node_w.mul_mat4(ibm))
+        }
+        palettes.push(move pal)
+    }
+    palettes
+}
+
+/// Converts a loaded `Gltf` asset plus caller-supplied decoded `textures` into a `GltfGpuScene`.
+pub fn gltf_to_gpu_scene(
+    gltf: Gltf,
+    textures: [vogelleiche_render.GpuTextureData],
+) -> GltfGpuScene {
+    let world_mats = compute_world_transforms(gltf)
+    let bone_palettes = build_bone_palettes(gltf, world_mats.view_of())
+
+    let materials: Vec<GltfGpuMaterial> = Vec.with_capacity(gltf.materials.len())
+    for mi in 0..gltf.materials.len() {
+        materials.push(build_gpu_material(gltf.materials[mi]))
+    }
+
+    let copied_tex: Vec<vogelleiche_render.GpuTextureData> = Vec.with_capacity(textures.len())
+    for ti in 0..textures.len() {
+        let t = textures[ti]
+        let px: Vec<u8> = Vec.with_capacity(t.rgba8.len())
+        for b in t.rgba8 {
+            px.push(b)
+        }
+        copied_tex.push(vogelleiche_render.GpuTextureData.new(t.width, t.height, t.format, t.generate_mips, move px))
+    }
+
+    let out_meshes: Vec<GltfGpuMesh> = []
+    let pkt = vogelleiche_render.GpuFramePacket.new(1280, 720)
+    let white = vogelleiche_color.LinearRgba.new(1.0, 1.0, 1.0, 1.0)
+
+    // Emit meshes instantiated by scene nodes first (preserving world transforms and skin refs).
+    let emitted_any = false
+    for ni in 0..gltf.nodes.len() {
+        let node = gltf.nodes[ni]
+        let .Some(mesh_def_idx) = node.mesh else {
+            continue
+        }
+        if mesh_def_idx >= gltf.mesh_defs.len() {
+            continue
+        }
+        let mdef = gltf.mesh_defs[mesh_def_idx]
+        let xform = world_mats[ni]
+        for pi in 0..mdef.primitives.len() {
+            let pref = mdef.primitives[pi]
+            if pref.mesh_index >= gltf.meshes.len() {
+                continue
+            }
+            let src_mesh = gltf.meshes[pref.mesh_index]
+            let color = match pref.material {
+                .Some(mat_idx) => if mat_idx < materials.len() { materials[mat_idx].base_color } else { white }
+                .None => white
+            }
+            let (verts, inds) = vogelleiche_render.mesh_to_gpu_vertices(src_mesh, xform, color)
+            let skinned = extract_skin_vertices(src_mesh, verts.view_of())
+            pkt.push_indexed_3d(verts.view_of(), inds.view_of(), pref.material.unwrap_or(0).to_u32())
+            out_meshes.push(GltfGpuMesh {
+                name: clone_opt_str(mdef.name)
+                vertices: move verts
+                skinned_vertices: move skinned
+                indices: move inds
+                material: pref.material
+                skin: node.skin
+                morph_targets: []
+                morph_weights: []
+            })
+            emitted_any = true
+        }
+    }
+
+    // Fallback: if no node references a mesh, emit all meshes at identity.
+    if !emitted_any {
+        let ident = vogelleiche_math.Mat4.identity()
+        for mi in 0..gltf.meshes.len() {
+            let src_mesh = gltf.meshes[mi]
+            let (verts, inds) = vogelleiche_render.mesh_to_gpu_vertices(src_mesh, ident, white)
+            let skinned = extract_skin_vertices(src_mesh, verts.view_of())
+            pkt.push_indexed_3d(verts.view_of(), inds.view_of(), 0)
+            out_meshes.push(GltfGpuMesh {
+                name: .None
+                vertices: move verts
+                skinned_vertices: move skinned
+                indices: move inds
+                material: .None
+                skin: .None
+                morph_targets: []
+                morph_weights: []
+            })
+        }
+    }
+
+    GltfGpuScene {
+        meshes: move out_meshes
+        materials: move materials
+        textures: move copied_tex
+        bone_palettes: move bone_palettes
+        frame_packet: move pkt
+    }
+}
+
+priv fn decode_embedded_image(raw: [u8]) -> Option<vogelleiche_render.GpuTextureData> {
+    if raw.len() >= 8 && raw[0] == 137 && raw[1] == 80 && raw[2] == 78 && raw[3] == 71 {
+        let decoded = try vogelleiche_image.decode_png(raw)
+        if decoded is .Ok(img) {
+            return vogelleiche_render.GpuTextureData.from_image(img)
+        }
+    }
+    if raw.len() >= 2 && raw[0] == 66 && raw[1] == 77 {
+        let decoded = try vogelleiche_image.decode_bmp(raw)
+        if decoded is .Ok(img) {
+            return vogelleiche_render.GpuTextureData.from_image(img)
+        }
+    }
+    if raw.len() >= 3 && raw[0] == 80 && (raw[1] == 51 || raw[1] == 54) {
+        let decoded = try vogelleiche_image.decode_ppm(raw)
+        if decoded is .Ok(img) {
+            return vogelleiche_render.GpuTextureData.from_image(img)
+        }
+    }
+    .None
+}
+
+/// Decodes embedded textures referenced by `doc.textures` / `doc.images` from GLB `bufferView`s
+/// or `data:` base64 URIs using `vogelleiche_image` (PNG, BMP, PPM). Unrecognized entries emit
+/// a 1x1 white fallback texture so texture indices stay 1:1 with `doc.textures`.
+pub fn decode_gltf_embedded_textures(
+    doc: GltfDocument,
+    buffers: [Vec<u8>],
+) -> Vec<vogelleiche_render.GpuTextureData> {
+    let out: Vec<vogelleiche_render.GpuTextureData> = Vec.with_capacity(doc.textures.len())
+    for ti in 0..doc.textures.len() {
+        let white_fallback = vogelleiche_render.GpuTextureData.new(
+            1,
+            1,
+            .Rgba8UnormSrgb,
+            false,
+            [255, 255, 255, 255],
+        )
+        let .Some(img_idx) = doc.textures[ti].source else {
+            out.push(move white_fallback)
+            continue
+        }
+        if img_idx >= doc.images.len() {
+            out.push(move white_fallback)
+            continue
+        }
+        let img_def = doc.images[img_idx]
+        let decoded: Option<vogelleiche_render.GpuTextureData> = if img_def.buffer_view is .Some(bv_idx) {
+            if bv_idx < doc.buffer_views.len() {
+                let bv = doc.buffer_views[bv_idx]
+                if bv.buffer < buffers.len() {
+                    let src = buffers[bv.buffer].view_of()
+                    if bv.byte_offset + bv.byte_length <= src.len() {
+                        let slice: Vec<u8> = Vec.with_capacity(bv.byte_length)
+                        for k in bv.byte_offset..(bv.byte_offset + bv.byte_length) {
+                            slice.push(src[k])
+                        }
+                        decode_embedded_image(slice.view_of())
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        } else if img_def.uri is .Some(uri) {
+            if is_data_uri(uri) {
+                let parsed = try decode_data_uri(uri)
+                if parsed is .Ok(d) {
+                    decode_embedded_image(d.data.view_of())
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+
+        match decoded {
+            .Some(tex) => out.push(move tex)
+            .None => out.push(move white_fallback)
+        }
+    }
+    out
+}
+
+priv fn attach_morph_targets(
+    doc: GltfDocument,
+    buffers: [Vec<u8>],
+    gltf: Gltf,
+    mut scene: GltfGpuScene,
+) {
+    let out_idx: u64 = 0
+    for ni in 0..gltf.nodes.len() {
+        let node = gltf.nodes[ni]
+        let .Some(mesh_def_idx) = node.mesh else {
+            continue
+        }
+        if mesh_def_idx >= doc.meshes.len() || mesh_def_idx >= gltf.mesh_defs.len() {
+            continue
+        }
+        let doc_mesh = doc.meshes[mesh_def_idx]
+        let mdef = gltf.mesh_defs[mesh_def_idx]
+        for pi in 0..mdef.primitives.len() {
+            if out_idx >= scene.meshes.len() || pi >= doc_mesh.primitives.len() {
+                break
+            }
+            let doc_prim = doc_mesh.primitives[pi]
+            let mtargets: Vec<GltfGpuMorphTarget> = []
+            for ti in 0..doc_prim.targets.len() {
+                let tmap = doc_prim.targets[ti]
+                let pos_deltas: Vec<vogelleiche_math.Vec3> = match tmap.lookup("POSITION") {
+                    .Some(acc_idx) => match try read_accessor_vec3(doc, buffers, acc_idx) {
+                        .Ok(v) => v
+                        .Err(_) => []
+                    }
+                    .None => []
+                }
+                let nrm_deltas: Vec<vogelleiche_math.Vec3> = match tmap.lookup("NORMAL") {
+                    .Some(acc_idx) => match try read_accessor_vec3(doc, buffers, acc_idx) {
+                        .Ok(v) => v
+                        .Err(_) => []
+                    }
+                    .None => []
+                }
+                mtargets.push(GltfGpuMorphTarget {
+                    position_deltas: move pos_deltas
+                    normal_deltas: move nrm_deltas
+                })
+            }
+            scene.meshes[out_idx].morph_targets = move mtargets
+            let ws: Vec<f32> = []
+            if ni < doc.nodes.len() && !doc.nodes[ni].weights.is_empty() {
+                for w in doc.nodes[ni].weights { ws.push(w) }
+            } else {
+                for w in doc_mesh.weights { ws.push(w) }
+            }
+            scene.meshes[out_idx].morph_weights = move ws
+            out_idx += 1
+        }
+    }
+}
+
+/// One-shot loader extracting meshes, embedded PNG/BMP/PPM textures, skin joints,
+/// inverse bind matrices, and morph targets directly from a GLB 2.0 binary container.
+pub fn glb_to_gpu_scene(bytes: [u8]) -> GltfGpuScene fails { GltfError } {
+    let container = parse_glb(bytes)?
+    let doc = parse_gltf_document(container.json)?
+    let empty_ext: Map<str, Vec<u8>> = Map.new()
+    let buffers = resolve_buffers(doc, clone_opt_u8_vec(container.bin), empty_ext)?
+    let gltf = load_from_document(doc, container.bin, Map.new(), GltfLoaderSettings.default())?
+    let textures = decode_gltf_embedded_textures(doc, buffers.view_of())
+    let scene = gltf_to_gpu_scene(gltf, textures.view_of())
+    attach_morph_targets(doc, buffers.view_of(), gltf, mut scene)
+    scene
+}
+
+priv fn clone_opt_u8_vec(opt: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match opt {
+        .Some(v) => .Some(clone_u8_vec(v.view_of()))
+        .None => .None
+    }
+}
+
+/// One-shot loader extracting meshes, embedded/data-URI textures, skin joints,
+/// inverse bind matrices, and morph targets directly from a glTF 2.0 JSON document.
+pub fn gltf_json_to_gpu_scene(
+    json_str: str,
+    external_buffers: Map<str, Vec<u8>>,
+) -> GltfGpuScene fails { GltfError } {
+    let doc = parse_gltf_document(json_str)?
+    let buffers = resolve_buffers(doc, .None, external_buffers)?
+    let gltf = load_from_document(doc, .None, external_buffers, GltfLoaderSettings.default())?
+    let textures = decode_gltf_embedded_textures(doc, buffers.view_of())
+    let scene = gltf_to_gpu_scene(gltf, textures.view_of())
+    attach_morph_targets(doc, buffers.view_of(), gltf, mut scene)
+    scene
+}

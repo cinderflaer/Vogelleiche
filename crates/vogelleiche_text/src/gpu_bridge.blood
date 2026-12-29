@@ -1,0 +1,232 @@
+namespace vogelleiche_text
+
+priv fn next_pow2_u32(v: u32) -> u32 {
+    let p: u32 = 16
+    while p < v && p < 4096 {
+        p = p * 2
+    }
+    p
+}
+
+priv struct PackedGlyphBitmap {
+    codepoint: u32
+    width: u32
+    height: u32
+    bearing_x: i32
+    bearing_y: i32
+    advance: f32
+    alpha: Vec<u8>
+    x: u32
+    y: u32
+}
+
+/// Dynamically rasterizes `codepoints` from a parsed TrueType `TtfFont` at `px_size`,
+/// packs them using a deterministic shelf packer with `padding`, and emits a GPU-ready
+/// `GpuGlyphAtlasBridge` (`R8Unorm` 1 byte/px or `Rgba8UnormSrgb` 4 bytes/px white-tinted).
+///
+/// If `atlas_width` or `atlas_height` is `0`, dimensions auto-size to power-of-two bounds
+/// fitting all rasterized glyphs (up to `4096`). Duplicate codepoints are deduplicated.
+pub fn pack_ttf_glyph_atlas(
+    font: TtfFont,
+    codepoints: [u32],
+    px_size: f32,
+    atlas_width: u32,
+    atlas_height: u32,
+    padding: u32,
+    format: vogelleiche_render.GpuTextureFormat,
+) -> vogelleiche_render.GpuGlyphAtlasBridge fails { TextError } {
+    if px_size <= 0.0 || !std.f32.is_finite(px_size) {
+        fail .FailedToGetGlyphImage(0)
+    }
+
+    let seen: Set<u32> = Set.new()
+    let items: Vec<PackedGlyphBitmap> = []
+
+    for i in 0..codepoints.len() {
+        let cp = codepoints[i]
+        if !seen.insert(cp) {
+            continue
+        }
+        let gid = font.glyph_id(cp)
+        let rg = rasterize_glyph(font, gid, px_size) catch {
+            _ => fail .FailedToGetGlyphImage(gid)
+        }
+        items.push(PackedGlyphBitmap {
+            codepoint: cp
+            width: rg.width
+            height: rg.height
+            bearing_x: rg.bearing_x
+            bearing_y: rg.bearing_y
+            advance: rg.advance_width
+            alpha: move rg.alpha
+            x: 0
+            y: 0
+        })
+    }
+
+    // Choose shelf width (auto-estimate when atlas_width == 0).
+    let max_glyph_w: u32 = 1
+    let max_glyph_h: u32 = 1
+    let area_sum: u64 = 0
+    for i in 0..items.len() {
+        let gw = items[i].width + padding * 2
+        let gh = items[i].height + padding * 2
+        if gw > max_glyph_w { max_glyph_w = gw }
+        if gh > max_glyph_h { max_glyph_h = gh }
+        area_sum += gw.to_u64() * gh.to_u64()
+    }
+    let w: u32 = if atlas_width > 0 {
+        atlas_width
+    } else {
+        let est = std.f32.sqrt(area_sum.to_f32() * 1.4).to_u32() + padding
+        let target = if est > max_glyph_w { est } else { max_glyph_w }
+        next_pow2_u32(target)
+    }
+
+    // Shelf-pack glyphs left-to-right, top-to-bottom.
+    let pen_x: u32 = padding
+    let pen_y: u32 = padding
+    let row_h: u32 = 0
+    let max_used_y: u32 = padding
+
+    for i in 0..items.len() {
+        let gw = items[i].width
+        let gh = items[i].height
+        if gw == 0 || gh == 0 {
+            items[i].x = 0
+            items[i].y = 0
+            continue
+        }
+        if pen_x + gw + padding > w {
+            pen_x = padding
+            pen_y += row_h + padding
+            row_h = 0
+        }
+        if pen_x + gw + padding > w {
+            fail .FailedToAddGlyph(i.to_u16())
+        }
+        if atlas_height > 0 && pen_y + gh + padding > atlas_height {
+            fail .FailedToAddGlyph(i.to_u16())
+        }
+        items[i].x = pen_x
+        items[i].y = pen_y
+        pen_x += gw + padding
+        if gh > row_h { row_h = gh }
+        if pen_y + gh + padding > max_used_y {
+            max_used_y = pen_y + gh + padding
+        }
+    }
+
+    let h: u32 = if atlas_height > 0 {
+        atlas_height
+    } else {
+        let target_h = if max_used_y > max_glyph_h { max_used_y } else { max_glyph_h }
+        next_pow2_u32(target_h)
+    }
+
+    let bpp: u64 = match format {
+        .R8Unorm => 1
+        _ => 4
+    }
+    let out_fmt: vogelleiche_render.GpuTextureFormat = match format {
+        .R8Unorm => .R8Unorm
+        .Rgba8Unorm => .Rgba8Unorm
+        _ => .Rgba8UnormSrgb
+    }
+
+    let pixels = Vec.filled<u8>(w.to_u64() * h.to_u64() * bpp, 0)
+    let entries: Vec<vogelleiche_render.GpuGlyphEntry> = Vec.with_capacity(items.len())
+    let inv_w = if w > 0 { 1.0 / w.to_f32() } else { 0.0 }
+    let inv_h = if h > 0 { 1.0 / h.to_f32() } else { 0.0 }
+
+    for i in 0..items.len() {
+        let it = items[i]
+        let gw = it.width
+        let gh = it.height
+        if gw > 0 && gh > 0 {
+            for row in 0..gh {
+                let dst_row = (it.y + row).to_u64() * w.to_u64()
+                let src_row = row.to_u64() * gw.to_u64()
+                for col in 0..gw {
+                    let a = it.alpha[src_row + col.to_u64()]
+                    let dst_px = dst_row + (it.x + col).to_u64()
+                    if bpp == 1 {
+                        pixels[dst_px] = a
+                    } else {
+                        let base = dst_px * 4
+                        pixels[base + 0] = 255
+                        pixels[base + 1] = 255
+                        pixels[base + 2] = 255
+                        pixels[base + 3] = a
+                    }
+                }
+            }
+        }
+        let u0 = it.x.to_f32() * inv_w
+        let v0 = it.y.to_f32() * inv_h
+        let u1 = (it.x + gw).to_f32() * inv_w
+        let v1 = (it.y + gh).to_f32() * inv_h
+        entries.push(vogelleiche_render.GpuGlyphEntry {
+            codepoint: it.codepoint
+            uv_rect: [u0, v0, u1, v1]
+            size: [gw.to_f32(), gh.to_f32()]
+            bearing: [it.bearing_x.to_f32(), it.bearing_y.to_f32()]
+            advance: it.advance
+        })
+    }
+
+    vogelleiche_render.GpuGlyphAtlasBridge.new(w, h, out_fmt, move pixels, move entries)
+}
+
+/// Convenience helper that extracts unique Unicode codepoints from `text` and packs them
+/// into a dynamically sized `GpuGlyphAtlasBridge`.
+pub fn pack_ttf_string_atlas(
+    font: TtfFont,
+    text: str,
+    px_size: f32,
+    padding: u32,
+    format: vogelleiche_render.GpuTextureFormat,
+) -> vogelleiche_render.GpuGlyphAtlasBridge fails { TextError } {
+    let cps: Vec<u32> = []
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b0 = text.byte(i).to_u32()
+        if b0 < 0x80 {
+            cps.push(b0)
+            i += 1
+        } else if (b0 & 0xE0) == 0xC0 && i + 1 < n {
+            let b1 = text.byte(i + 1).to_u32() & 0x3F
+            cps.push(((b0 & 0x1F) << 6) | b1)
+            i += 2
+        } else if (b0 & 0xF0) == 0xE0 && i + 2 < n {
+            let b1 = text.byte(i + 1).to_u32() & 0x3F
+            let b2 = text.byte(i + 2).to_u32() & 0x3F
+            cps.push(((b0 & 0x0F) << 12) | (b1 << 6) | b2)
+            i += 3
+        } else if (b0 & 0xF8) == 0xF0 && i + 3 < n {
+            let b1 = text.byte(i + 1).to_u32() & 0x3F
+            let b2 = text.byte(i + 2).to_u32() & 0x3F
+            let b3 = text.byte(i + 3).to_u32() & 0x3F
+            cps.push(((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3)
+            i += 4
+        } else {
+            cps.push(0xFFFD)
+            i += 1
+        }
+    }
+    pack_ttf_glyph_atlas(font, cps.view_of(), px_size, 0, 0, padding, format)?
+}
+
+/// Packs printable ASCII codepoints (`32..=126`) from `font` into an auto-sized `GpuGlyphAtlasBridge`.
+pub fn pack_ttf_ascii_atlas(
+    font: TtfFont,
+    px_size: f32,
+    format: vogelleiche_render.GpuTextureFormat,
+) -> vogelleiche_render.GpuGlyphAtlasBridge fails { TextError } {
+    let cps: Vec<u32> = Vec.with_capacity(95)
+    for cp in 32..=126 {
+        cps.push(cp.to_u32())
+    }
+    pack_ttf_glyph_atlas(font, cps.view_of(), px_size, 0, 0, 1, format)?
+}

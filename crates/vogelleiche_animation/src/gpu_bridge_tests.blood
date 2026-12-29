@@ -1,0 +1,71 @@
+namespace vogelleiche_animation
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    (if d < 0.0 { -d } else { d }) <= eps
+}
+
+test "pose_to_gpu_bone_palette propagates hierarchy and absm weights" {
+    let root_id = AnimationTargetId.from_name("Root")
+    let child_id = AnimationTargetId.from_name("Child")
+
+    let skel = GpuSkeleton.new()
+    let r_idx = skel.add_bone(
+        root_id,
+        .None,
+        vogelleiche_transform.Transform.identity(),
+        vogelleiche_math.Mat4.identity(),
+    )
+    let _c_idx = skel.add_bone(
+        child_id,
+        .Some(r_idx),
+        vogelleiche_transform.Transform.from_xyz(0.0, 2.0, 0.0),
+        vogelleiche_math.Mat4.from_translation(vogelleiche_math.Vec3.new(0.0, -2.0, 0.0)),
+    )
+
+    let clip_a = AnimationClip.new()
+    let track_a = KeyframeTrack.new(root_id, .Linear)
+    track_a.add_keyframe(0.0, .Translation(vogelleiche_math.Vec3.new(4.0, 0.0, 0.0)))
+    track_a.add_keyframe(1.0, .Translation(vogelleiche_math.Vec3.new(4.0, 0.0, 0.0)))
+    clip_a.add_track(move track_a)
+
+    let clip_b = AnimationClip.new()
+    let track_b = KeyframeTrack.new(root_id, .Linear)
+    track_b.add_keyframe(0.0, .Translation(vogelleiche_math.Vec3.new(10.0, 0.0, 0.0)))
+    track_b.add_keyframe(1.0, .Translation(vogelleiche_math.Vec3.new(10.0, 0.0, 0.0)))
+    clip_b.add_track(move track_b)
+
+    let clips: vogelleiche_asset.assets.Assets<AnimationClip> = vogelleiche_asset.assets.Assets.new()
+    let h_a = clips.add(move clip_a)
+    let h_b = clips.add(move clip_b)
+
+    let graph = AnimationGraph.new()
+    let n_a = graph.add_clip(h_a, 1.0, graph.root)
+    let n_b = graph.add_clip(h_b, 0.0, graph.root)
+
+    let player = AnimationPlayer.new()
+    player.play(n_a)
+    player.play(n_b)
+
+    let map: Map<u64, AnimationNodeIndex> = Map.new()
+    map.insert(1, n_a)
+    map.insert(2, n_b)
+
+    let machine = AnimationMachine.new()
+    let layer = AbmsLayer.new("base")
+    let _s0 = layer.add_state(AnimState.new(1, "idle", 1))
+    let _s1 = layer.add_state(AnimState.new(2, "run", 2))
+    layer.add_transition(AnimTransition.new(1, "idle_to_run", 1, 2, 1.0, .FloatGt("speed", 0.5)))
+    let _ = machine.add_layer(move layer)
+    machine.set_float("speed", 1.0)
+
+    // Advance 0.5s into 1.0s crossfade => 50/50 blend between x=4 and x=10 => x=7.
+    let (_absm_out, pal) = absm_to_gpu_bone_palette(mut machine, 0.5, map, mut graph, player, clips, skel)
+    assert pal.bones.len() == 2
+    assert pal.to_bytes().len() == 128
+
+    // Root world x = 7.0; Child = (7, 2, 0) * (0, -2, 0) = (7, 0, 0).
+    assert approx_f32(pal.bones[0].w_axis.x, 7.0, 0.01)
+    assert approx_f32(pal.bones[1].w_axis.x, 7.0, 0.01)
+    assert approx_f32(pal.bones[1].w_axis.y, 0.0, 0.01)
+}
