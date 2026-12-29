@@ -362,3 +362,319 @@ pub fn VulkanContext.present_svg3d_frame(
     }
     raw_stats_to_public(raw)
 }
+
+// ============================================================================
+// SVG-3D v2 — Vlachos Cubic Bézier PN-Triangle Nano-Dot Engine (`V3P1`)
+// ============================================================================
+
+/// Camera, pedestal, and Nano-Dot parameters packed into `Svg3dNanoDotUniform` (256B).
+pub struct Svg3dNanoDotParams {
+    pub width: u32
+    pub height: u32
+    pub patch_count: u32
+    pub mode: u32
+    pub eye: vogelleiche_math.Vec3
+    pub zoom: f32
+    pub right: vogelleiche_math.Vec3
+    pub fov_scale: f32
+    pub up: vogelleiche_math.Vec3
+    pub aspect: f32
+    pub ahead: vogelleiche_math.Vec3
+    pub exposure: f32
+    pub sun_dir: vogelleiche_math.Vec3
+    pub time: f32
+    pub bbox_min: vogelleiche_math.Vec3
+    pub floor_y: f32
+    pub bbox_max: vogelleiche_math.Vec3
+    pub split_pos: f32
+    pub mat_id: u32
+    pub flags: u32
+    pub frame_idx: u32
+    pub ped_rings: u32
+    pub near_z: f32
+    pub far_z: f32
+    pub dot_density: f32
+    pub ref_strength: f32
+    pub focus: vogelleiche_math.Vec3
+    pub cam_dist: f32
+    pub ped_radius: f32
+    pub ped_ring1_r: f32
+    pub ped_ring2_r: f32
+    pub ped_height: f32
+}
+
+/// Constructs hero studio framing for a `V3P1` PN-Triangle patch mesh.
+pub fn Svg3dNanoDotParams.hero(
+    meta: Svg3dVolumeMeta,
+    width: u32,
+    height: u32,
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+) -> Svg3dNanoDotParams {
+    let safe_zoom = if zoom < 0.25 { 0.25 } else if zoom > 120.0 { 120.0 } else { zoom }
+    let base_dist: f32 = 2.08
+    let target = vogelleiche_math.Vec3.new(0.0, -0.02, 0.0)
+    let cam_dist = if safe_zoom > 1.0 { base_dist } else { base_dist / safe_zoom }
+    let fov_scale: f32 = if safe_zoom > 1.0 { 0.56 / safe_zoom } else { 0.56 }
+    let cy = std.f32.cos(pitch)
+    let sy = std.f32.sin(pitch)
+    let eye = vogelleiche_math.Vec3.new(
+        target.x + cam_dist * cy * std.f32.sin(yaw),
+        target.y + cam_dist * sy,
+        target.z + cam_dist * cy * std.f32.cos(yaw),
+    )
+    let (right, up, ahead) = s3d_look_basis(eye, target)
+    let aspect = if height > 0 { width.to_f32() / height.to_f32() } else { 16.0 / 9.0 }
+    let sun_dir = vogelleiche_math.Vec3.new(0.62, 0.72, 0.54).normalize()
+    Svg3dNanoDotParams {
+        width
+        height
+        patch_count: meta.res_x
+        mode: vogelleiche_shader.SVG3D_ND_MODE_DOT
+        eye
+        zoom: safe_zoom
+        right
+        fov_scale
+        up
+        aspect
+        ahead
+        exposure: 1.32
+        sun_dir
+        time: 0.0
+        bbox_min: meta.bbox_min
+        floor_y: meta.bbox_min.y
+        bbox_max: meta.bbox_max
+        split_pos: 0.5
+        mat_id: vogelleiche_shader.SVG3D_MAT_GOLD
+        flags: 0
+        frame_idx: 0
+        ped_rings: 360
+        near_z: 0.05
+        far_z: 14.0
+        dot_density: 1.45
+        ref_strength: 1.08
+        focus: target
+        cam_dist
+        ped_radius: 1.18
+        ped_ring1_r: 0.72
+        ped_ring2_r: 1.02
+        ped_height: 0.22
+    }
+}
+
+/// Updates orbit camera basis around an explicit target point.
+pub fn Svg3dNanoDotParams.set_orbit(
+    mut p: Svg3dNanoDotParams,
+    target: vogelleiche_math.Vec3,
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+) {
+    let safe_zoom = if zoom < 0.25 { 0.25 } else if zoom > 120.0 { 120.0 } else { zoom }
+    let base_dist: f32 = 2.08
+    let cam_dist = if safe_zoom > 1.0 { base_dist } else { base_dist / safe_zoom }
+    let fov_scale: f32 = if safe_zoom > 1.0 { 0.56 / safe_zoom } else { 0.56 }
+    let cy = std.f32.cos(pitch)
+    let sy = std.f32.sin(pitch)
+    let eye = vogelleiche_math.Vec3.new(
+        target.x + cam_dist * cy * std.f32.sin(yaw),
+        target.y + cam_dist * sy,
+        target.z + cam_dist * cy * std.f32.cos(yaw),
+    )
+    let (right, up, ahead) = s3d_look_basis(eye, target)
+    p.eye = eye
+    p.right = right
+    p.up = up
+    p.ahead = ahead
+    p.zoom = safe_zoom
+    p.fov_scale = fov_scale
+    p.focus = target
+    p.cam_dist = cam_dist
+}
+
+/// Serializes `Svg3dNanoDotParams` into the exact 256-byte `Svg3dNanoDotUniform` layout.
+pub fn Svg3dNanoDotParams.to_bytes(p: Svg3dNanoDotParams) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    // [0]
+    buf.push_u32_le(p.width)
+    buf.push_u32_le(p.height)
+    buf.push_u32_le(p.patch_count)
+    buf.push_u32_le(p.mode)
+    // [1]
+    buf.push_u32_le(std.f32.to_bits(p.eye.x))
+    buf.push_u32_le(std.f32.to_bits(p.eye.y))
+    buf.push_u32_le(std.f32.to_bits(p.eye.z))
+    buf.push_u32_le(std.f32.to_bits(p.zoom))
+    // [2]
+    buf.push_u32_le(std.f32.to_bits(p.right.x))
+    buf.push_u32_le(std.f32.to_bits(p.right.y))
+    buf.push_u32_le(std.f32.to_bits(p.right.z))
+    buf.push_u32_le(std.f32.to_bits(p.fov_scale))
+    // [3]
+    buf.push_u32_le(std.f32.to_bits(p.up.x))
+    buf.push_u32_le(std.f32.to_bits(p.up.y))
+    buf.push_u32_le(std.f32.to_bits(p.up.z))
+    buf.push_u32_le(std.f32.to_bits(p.aspect))
+    // [4]
+    buf.push_u32_le(std.f32.to_bits(p.ahead.x))
+    buf.push_u32_le(std.f32.to_bits(p.ahead.y))
+    buf.push_u32_le(std.f32.to_bits(p.ahead.z))
+    buf.push_u32_le(std.f32.to_bits(p.exposure))
+    // [5]
+    buf.push_u32_le(std.f32.to_bits(p.sun_dir.x))
+    buf.push_u32_le(std.f32.to_bits(p.sun_dir.y))
+    buf.push_u32_le(std.f32.to_bits(p.sun_dir.z))
+    buf.push_u32_le(std.f32.to_bits(p.time))
+    // [6]
+    buf.push_u32_le(std.f32.to_bits(p.bbox_min.x))
+    buf.push_u32_le(std.f32.to_bits(p.bbox_min.y))
+    buf.push_u32_le(std.f32.to_bits(p.bbox_min.z))
+    buf.push_u32_le(std.f32.to_bits(p.floor_y))
+    // [7]
+    buf.push_u32_le(std.f32.to_bits(p.bbox_max.x))
+    buf.push_u32_le(std.f32.to_bits(p.bbox_max.y))
+    buf.push_u32_le(std.f32.to_bits(p.bbox_max.z))
+    buf.push_u32_le(std.f32.to_bits(p.split_pos))
+    // [8]
+    buf.push_u32_le(p.mat_id)
+    buf.push_u32_le(p.flags)
+    buf.push_u32_le(p.frame_idx)
+    buf.push_u32_le(p.ped_rings)
+    // [9]
+    buf.push_u32_le(std.f32.to_bits(p.near_z))
+    buf.push_u32_le(std.f32.to_bits(p.far_z))
+    buf.push_u32_le(std.f32.to_bits(p.dot_density))
+    buf.push_u32_le(std.f32.to_bits(p.ref_strength))
+    // [10]
+    buf.push_u32_le(std.f32.to_bits(p.focus.x))
+    buf.push_u32_le(std.f32.to_bits(p.focus.y))
+    buf.push_u32_le(std.f32.to_bits(p.focus.z))
+    buf.push_u32_le(std.f32.to_bits(p.cam_dist))
+    // [11]
+    buf.push_u32_le(std.f32.to_bits(p.ped_radius))
+    buf.push_u32_le(std.f32.to_bits(p.ped_ring1_r))
+    buf.push_u32_le(std.f32.to_bits(p.ped_ring2_r))
+    buf.push_u32_le(std.f32.to_bits(p.ped_height))
+    // [12..15] reserved
+    for _ in 0..16 {
+        buf.push_u32_le(0)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Compiles and binds all 3 Pure-Blood SPIR-V 1.3 Nano-Dot compute pipelines.
+pub fn VulkanContext.load_svg3d_nanodot_shaders(
+    mut ctx: VulkanContext,
+) needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let r_spv = vogelleiche_shader.svg3d_nanodot_raster_comp_spv()
+    let p_spv = vogelleiche_shader.svg3d_nanodot_pedestal_comp_spv()
+    let res_spv = vogelleiche_shader.svg3d_nanodot_resolve_comp_spv()
+    let rc = VulkanFfi.set_svg3d_nanodot_pipelines(
+        ctx.handle,
+        r_spv, r_spv.len().to_u32(),
+        p_spv, p_spv.len().to_u32(),
+        res_spv, res_spv.len().to_u32(),
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+}
+
+/// Loads a `V3P1` `.v3p` patch file into `DEVICE_LOCAL` VRAM.
+pub fn VulkanContext.upload_svg3d_v3p_file(
+    mut ctx: VulkanContext,
+    path: str,
+) -> Svg3dVolumeMeta needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let path_b = std.bytes.of_str(path)
+    let meta_raw: Vec<u32> = Vec.filled(13, 0)
+    let rc = VulkanFfi.upload_svg3d_v3p_file(
+        ctx.handle,
+        path_b.view_of(),
+        path_b.len().to_u32(),
+        mut meta_raw.view_of_mut(),
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+    unpack_svg3d_meta(meta_raw.view_of())
+}
+
+/// Generates and uploads a procedural `V3P1` Celestial Gyroscope patch mesh to `DEVICE_LOCAL` VRAM.
+pub fn VulkanContext.upload_svg3d_v3p_procedural(
+    mut ctx: VulkanContext,
+) -> Svg3dVolumeMeta needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let meta_raw: Vec<u32> = Vec.filled(13, 0)
+    let rc = VulkanFfi.upload_svg3d_v3p_procedural(ctx.handle, mut meta_raw.view_of_mut())
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+    unpack_svg3d_meta(meta_raw.view_of())
+}
+
+/// Renders one SVG-3D v2 Nano-Dot frame on GPU and reads back RGBA8 pixels.
+pub fn VulkanContext.render_svg3d_nanodot_frame(
+    mut ctx: VulkanContext,
+    ubo_256b: [u8],
+    mut out_rgba: [u8],
+) -> VulkanRenderStats needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let raw = RawRenderStats.zero()
+    let rc = VulkanFfi.render_svg3d_nanodot_frame(
+        ctx.handle,
+        ubo_256b, ubo_256b.len().to_u32(),
+        mut out_rgba, out_rgba.len().to_u32(),
+        mut raw,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+    raw_stats_to_public(raw)
+}
+
+/// Runs a zero-readback GPU benchmark for the SVG-3D v2 Nano-Dot compute rasterizer.
+pub fn VulkanContext.bench_svg3d_nanodot(
+    mut ctx: VulkanContext,
+    ubo_256b: [u8],
+    warmup_frames: u32,
+    bench_frames: u32,
+) -> Svg3dBenchStats needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let gpu_us: u64 = 0
+    let wall_us: u64 = 0
+    let fps_x100: u64 = 0
+    let rc = VulkanFfi.bench_svg3d_nanodot(
+        ctx.handle,
+        ubo_256b, ubo_256b.len().to_u32(),
+        warmup_frames,
+        bench_frames,
+        mut gpu_us,
+        mut wall_us,
+        mut fps_x100,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+    Svg3dBenchStats {
+        gpu_avg_us: gpu_us
+        wall_avg_us: wall_us
+        fps_x100
+    }
+}
+
+/// Presents one SVG-3D v2 Nano-Dot frame directly to the swapchain.
+pub fn VulkanContext.present_svg3d_nanodot_frame(
+    mut ctx: VulkanContext,
+    win: VulkanWindow,
+    ubo_256b: [u8],
+) -> VulkanRenderStats needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let raw = RawRenderStats.zero()
+    let rc = VulkanFfi.window_present_svg3d_nanodot_frame(
+        ctx.handle,
+        win.handle,
+        ubo_256b, ubo_256b.len().to_u32(),
+        mut raw,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+    raw_stats_to_public(raw)
+}

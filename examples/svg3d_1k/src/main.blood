@@ -2,11 +2,16 @@ namespace svg3d_1k
 
 pub struct Svg3dConfig {
     pub v3d_path: str
+    pub v3p_path: str
+    pub dump_spv_dir: str
     pub proc_res: u32
     pub width: u32
     pub height: u32
     pub mat_id: u32
     pub mode: u32
+    pub split_pos: f32
+    pub dot_density: f32
+    pub ped_rings: u32
     pub yaw: f32
     pub pitch: f32
     pub zoom: f32
@@ -27,11 +32,16 @@ pub struct Svg3dConfig {
 pub fn Svg3dConfig.default() -> Svg3dConfig {
     Svg3dConfig {
         v3d_path: ""
+        v3p_path: ""
+        dump_spv_dir: ""
         proc_res: 128
         width: 1280
         height: 720
         mat_id: 0
         mode: 0
+        split_pos: 0.5
+        dot_density: 1.45
+        ped_rings: 360
         yaw: 0.42
         pitch: 0.28
         zoom: 1.0
@@ -113,6 +123,25 @@ pub fn parse_args(args: [str]) -> Svg3dConfig {
         let a = args[i]
         if a == "--v3d" && i + 1 < args.len() {
             cfg.v3d_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--v3p" && i + 1 < args.len() {
+            cfg.v3p_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--dump-spv" && i + 1 < args.len() {
+            cfg.dump_spv_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--split" {
+            cfg.mode = 2
+            i += 1
+        } else if a == "--split-pos" && i + 1 < args.len() {
+            cfg.split_pos = parse_f32_or(args[i + 1], cfg.split_pos)
+            cfg.mode = 2
+            i += 2
+        } else if a == "--density" && i + 1 < args.len() {
+            cfg.dot_density = parse_f32_or(args[i + 1], cfg.dot_density)
+            i += 2
+        } else if a == "--ped-rings" && i + 1 < args.len() {
+            cfg.ped_rings = parse_u32_or(args[i + 1], cfg.ped_rings, 32, 1024)
             i += 2
         } else if a == "--res" && i + 1 < args.len() {
             cfg.proc_res = parse_u32_or(args[i + 1], cfg.proc_res, 16, 256)
@@ -233,7 +262,194 @@ priv fn apply_cfg_flags(mut p: vogelleiche_gpu_vulkan.Svg3dFrameParams, cfg: Svg
     p.flags = f
 }
 
+priv fn run_nanodot(cfg: Svg3dConfig) -> u8 needs { vogelleiche_gpu_vulkan.VulkanFfi, std.sys.Stdio, std.sys.Fs } {
+    if !vogelleiche_gpu_vulkan.vulkan_is_available() {
+        write_stdout("svg3d_1k: Vulkan unavailable\n")
+        return 1
+    }
+    let ctx = vogelleiche_gpu_vulkan.VulkanContext.create_with_validation(
+        .HighPerformance,
+        cfg.width,
+        cfg.height,
+        false,
+    ) catch {
+        err => {
+            write_stdout("svg3d_1k: VulkanContext.create failed: ${err.to_gpu_error().message()}\n")
+            return 1
+        }
+    }
+    defer { ctx.destroy() }
+
+    ctx.load_svg3d_nanodot_shaders() catch {
+        err => {
+            write_stdout("svg3d_1k: load_svg3d_nanodot_shaders failed: ${err.message()}\n")
+            return 1
+        }
+    }
+
+    let meta = if cfg.v3p_path == "procedural" {
+        ctx.upload_svg3d_v3p_procedural() catch {
+            err => {
+                write_stdout("svg3d_1k: upload_svg3d_v3p_procedural failed: ${err.message()}\n")
+                return 1
+            }
+        }
+    } else {
+        ctx.upload_svg3d_v3p_file(cfg.v3p_path) catch {
+            err => {
+                write_stdout("svg3d_1k: upload_svg3d_v3p_file(${cfg.v3p_path}) failed: ${err.message()}\n")
+                return 1
+            }
+        }
+    }
+
+    let dev_name = ctx.device_info().name
+    write_stdout("svg3d_1k nanodot v3p=\"${cfg.v3p_path}\" patches=${meta.res_x} src_highpoly_tris=${meta.src_triangles} floor_y=${meta.bbox_min.y}\n")
+
+    let target = vogelleiche_math.Vec3.new(cfg.focus_x, cfg.focus_y, cfg.focus_z)
+    let params = vogelleiche_gpu_vulkan.Svg3dNanoDotParams.hero(meta, cfg.width, cfg.height, cfg.yaw, cfg.pitch, cfg.zoom)
+    params.set_orbit(target, cfg.yaw, cfg.pitch, cfg.zoom)
+    params.mode = cfg.mode
+    params.mat_id = cfg.mat_id
+    params.split_pos = cfg.split_pos
+    params.dot_density = cfg.dot_density
+    params.ped_rings = cfg.ped_rings
+
+    if cfg.window {
+        let win = vogelleiche_gpu_vulkan.VulkanWindow.create(
+            ctx,
+            "Vogelleiche SVG-3D v2 Nano-Dot (Vlachos Bézier PN-Triangles)",
+            cfg.width,
+            cfg.height,
+            !cfg.uncapped,
+        ) catch {
+            err => {
+                write_stdout("svg3d_1k: VulkanWindow.create failed: ${err.to_gpu_error().message()}\n")
+                return 1
+            }
+        }
+        defer { win.destroy() }
+        if cfg.uncapped {
+            win.set_prefer_immediate(true) catch {
+                err => { write_stdout("svg3d_1k: immediate mode unavailable: ${err.message()}\n") }
+            }
+        }
+        let running = true
+        let frame: u32 = 0
+        let yaw = cfg.yaw
+        let pitch = cfg.pitch
+        let zoom = cfg.zoom
+        while running {
+            let evs = win.poll_platform_events() catch { _ => { [] } }
+            for ev in evs {
+                match ev {
+                    .WindowCloseRequested { .. } => { running = false }
+                    .KeyboardInput { key_code, state, .. } => {
+                        if state == .Pressed {
+                            match key_code {
+                                .Escape => { running = false }
+                                .Digit1 => { params.mat_id = 0 }
+                                .Digit2 => { params.mat_id = 1 }
+                                .Digit3 => { params.mat_id = 2 }
+                                .Digit4 => { params.mat_id = 3 }
+                                .Digit5 => { params.mat_id = 4 }
+                                .KeyM => { params.mat_id = (params.mat_id + 1) % 5 }
+                                .KeyC => { params.mode = (params.mode + 1) % 3 }
+                                .KeyZ => { zoom = if zoom < 10.0 { zoom * 2.0 } else { 1.0 } }
+                                .ArrowLeft => { yaw -= 0.12 }
+                                .ArrowRight => { yaw += 0.12 }
+                                .ArrowUp => { zoom = if zoom < 64.0 { zoom * 1.25 } else { 64.0 } }
+                                .ArrowDown => { zoom = if zoom > 0.5 { zoom / 1.25 } else { 0.5 } }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !running { break }
+            yaw += 0.004
+            params.set_orbit(target, yaw, pitch, zoom)
+            params.frame_idx = frame
+            let ubo = params.to_bytes()
+            let _ = ctx.present_svg3d_nanodot_frame(win, ubo.view_of()) catch {
+                err => {
+                    write_stdout("svg3d_1k: present_nanodot failed: ${err.message()}\n")
+                    break
+                }
+            }
+            frame += 1
+        }
+        return 0
+    }
+
+    let nd_mode_name = match cfg.mode {
+        1 => "tri"
+        2 => "split"
+        _ => "nanodot"
+    }
+    if cfg.bench {
+        let ubo = params.to_bytes()
+        let bs = ctx.bench_svg3d_nanodot(ubo.view_of(), cfg.warmup, cfg.frames) catch {
+            err => {
+                write_stdout("svg3d_1k: bench_svg3d_nanodot failed: ${err.message()}\n")
+                return 1
+            }
+        }
+        let fps_whole = bs.fps_x100 / 100
+        let fps_frac = bs.fps_x100 % 100
+        let fps_fs = if fps_frac < 10 { "0${fps_frac}" } else { "${fps_frac}" }
+        let gpu_ms_w = bs.gpu_avg_us / 1000
+        let gpu_ms_f = bs.gpu_avg_us % 1000
+        let gpu_ms_fs = if gpu_ms_f < 10 { "00${gpu_ms_f}" } else if gpu_ms_f < 100 { "0${gpu_ms_f}" } else { "${gpu_ms_f}" }
+        write_stdout("svg3d_1k nanodot bench gpu=\"${dev_name}\" mat=${mat_name(cfg.mat_id)} mode=${nd_mode_name} ${cfg.width}x${cfg.height} zoom=${cfg.zoom} frames=${cfg.frames} gpu_avg=${gpu_ms_w}.${gpu_ms_fs}ms (${bs.gpu_avg_us}us) wall_avg=${bs.wall_avg_us}us fps=${fps_whole}.${fps_fs}\n")
+    }
+
+    if !cfg.save_path.is_empty() || !cfg.bench {
+        let n_bytes = cfg.width.to_u64() * cfg.height.to_u64() * 4
+        let rgba: Vec<u8> = Vec.filled(n_bytes, 0)
+        let ubo = params.to_bytes()
+        let st = ctx.render_svg3d_nanodot_frame(ubo.view_of(), mut rgba.view_of_mut()) catch {
+            err => {
+                write_stdout("svg3d_1k: render_nanodot failed: ${err.message()}\n")
+                return 1
+            }
+        }
+        let (mn, mx, avg) = image_stats(rgba.view_of())
+        write_stdout("svg3d_1k nanodot render gpu=\"${dev_name}\" mat=${mat_name(cfg.mat_id)} mode=${nd_mode_name} ${cfg.width}x${cfg.height} zoom=${cfg.zoom} gpu_us=${st.gpu_time_us} lum=${mn}..${mx} avg=${avg}\n")
+        if !cfg.save_path.is_empty() {
+            if !save_png(rgba.view_of(), cfg.width, cfg.height, cfg.save_path) {
+                write_stdout("svg3d_1k: failed to save ${cfg.save_path}\n")
+                return 1
+            }
+            write_stdout("saved ${cfg.save_path}\n")
+        }
+    }
+    0
+}
+
+priv fn dump_spv_modules(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let r = vogelleiche_shader.svg3d_nanodot_raster_comp_spv()
+    let p = vogelleiche_shader.svg3d_nanodot_pedestal_comp_spv()
+    let res = vogelleiche_shader.svg3d_nanodot_resolve_comp_spv()
+    let w1 = try std.sys.Fs.write("${dir}/nanodot_raster.spv", r)
+    let w2 = try std.sys.Fs.write("${dir}/nanodot_pedestal.spv", p)
+    let w3 = try std.sys.Fs.write("${dir}/nanodot_resolve.spv", res)
+    if !w1.is_ok() || !w2.is_ok() || !w3.is_ok() {
+        write_stdout("svg3d_1k: failed to dump spv to ${dir}\n")
+        return 1
+    }
+    write_stdout("dumped nanodot SPIR-V to ${dir}\n")
+    0
+}
+
 priv fn run_svg3d(cfg: Svg3dConfig) -> u8 needs { vogelleiche_gpu_vulkan.VulkanFfi, std.sys.Stdio, std.sys.Fs } {
+    if !cfg.dump_spv_dir.is_empty() {
+        return dump_spv_modules(cfg.dump_spv_dir)
+    }
+    if !cfg.v3p_path.is_empty() {
+        return run_nanodot(cfg)
+    }
     if !vogelleiche_gpu_vulkan.vulkan_is_available() {
         write_stdout("svg3d_1k: Vulkan unavailable\n")
         return 1

@@ -78,6 +78,41 @@ typedef struct {
     PFN_vl_vkCmdResetQueryPool   fn_reset_qpool;
     PFN_vl_vkCmdWriteTimestamp   fn_write_ts;
     PFN_vl_vkGetQueryPoolResults fn_get_qres;
+
+    /* SVG-3D v2 Nano-Dot (V3P1 Vlachos Cubic Bézier PN-Triangle) resources */
+    VkDescriptorPool      nd_desc_pool;
+    VkDescriptorSetLayout nd_dsl;
+    VkDescriptorSet       nd_ds[VL_S3D_FRAMES];
+    VkPipelineLayout      nd_layout;
+    VkShaderModule        nd_raster_mod;
+    VkShaderModule        nd_ped_mod;
+    VkShaderModule        nd_resolve_mod;
+    VkPipeline            nd_raster_pipe;
+    VkPipeline            nd_ped_pipe;
+    VkPipeline            nd_resolve_pipe;
+    int                   nd_has_pipeline;
+
+    VkBuffer              nd_patch_buf;
+    VkDeviceMemory        nd_patch_mem;
+    VkDeviceSize          nd_patch_size;
+    uint32_t              nd_patch_count;
+    int                   nd_has_patches;
+
+    VkBuffer              nd_depth_buf;
+    VkDeviceMemory        nd_depth_mem;
+    VkBuffer              nd_nrm_buf;
+    VkDeviceMemory        nd_nrm_mem;
+    VkBuffer              nd_rdepth_buf;
+    VkDeviceMemory        nd_rdepth_mem;
+    VkBuffer              nd_rnrm_buf;
+    VkDeviceMemory        nd_rnrm_mem;
+    VkDeviceSize          nd_vis_bytes;
+    uint32_t              nd_vis_w;
+    uint32_t              nd_vis_h;
+    int                   nd_has_vis;
+
+    void (*fn_fill_buf)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t);
+    void (*fn_copy_buf)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VLAeBufferCopy*);
 } VLSvg3dState;
 
 static VLSvg3dState* vl_s3d_state(VLContext* c) {
@@ -96,6 +131,8 @@ static void vl_s3d_load_extra_fns(VLContext* c, VLSvg3dState* s) {
     s->fn_reset_qpool   = (PFN_vl_vkCmdResetQueryPool)gdpa(c->device, "vkCmdResetQueryPool");
     s->fn_write_ts      = (PFN_vl_vkCmdWriteTimestamp)gdpa(c->device, "vkCmdWriteTimestamp");
     s->fn_get_qres      = (PFN_vl_vkGetQueryPoolResults)gdpa(c->device, "vkGetQueryPoolResults");
+    s->fn_fill_buf      = (void (*)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t))gdpa(c->device, "vkCmdFillBuffer");
+    s->fn_copy_buf      = (void (*)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VLAeBufferCopy*))gdpa(c->device, "vkCmdCopyBuffer");
 
     VL_VkPhysicalDeviceProperties props;
     memset(&props, 0, sizeof(props));
@@ -126,9 +163,42 @@ static void vl_s3d_destroy_out(VLContext* c, VLSvg3dState* s) {
     s->has_targets = 0;
 }
 
+static void vl_s3d_nd_destroy_vis(VLContext* c, VLSvg3dState* s) {
+    if (s->nd_depth_buf)  { g_vk.vkDestroyBuffer(c->device, s->nd_depth_buf, NULL); s->nd_depth_buf = VK_NULL_HANDLE; }
+    if (s->nd_depth_mem)  { g_vk.vkFreeMemory(c->device, s->nd_depth_mem, NULL); s->nd_depth_mem = VK_NULL_HANDLE; }
+    if (s->nd_nrm_buf)    { g_vk.vkDestroyBuffer(c->device, s->nd_nrm_buf, NULL); s->nd_nrm_buf = VK_NULL_HANDLE; }
+    if (s->nd_nrm_mem)    { g_vk.vkFreeMemory(c->device, s->nd_nrm_mem, NULL); s->nd_nrm_mem = VK_NULL_HANDLE; }
+    if (s->nd_rdepth_buf) { g_vk.vkDestroyBuffer(c->device, s->nd_rdepth_buf, NULL); s->nd_rdepth_buf = VK_NULL_HANDLE; }
+    if (s->nd_rdepth_mem) { g_vk.vkFreeMemory(c->device, s->nd_rdepth_mem, NULL); s->nd_rdepth_mem = VK_NULL_HANDLE; }
+    if (s->nd_rnrm_buf)   { g_vk.vkDestroyBuffer(c->device, s->nd_rnrm_buf, NULL); s->nd_rnrm_buf = VK_NULL_HANDLE; }
+    if (s->nd_rnrm_mem)   { g_vk.vkFreeMemory(c->device, s->nd_rnrm_mem, NULL); s->nd_rnrm_mem = VK_NULL_HANDLE; }
+    s->nd_vis_bytes = 0;
+    s->nd_vis_w = s->nd_vis_h = 0u;
+    s->nd_has_vis = 0;
+}
+
+static void vl_s3d_nd_destroy_patches(VLContext* c, VLSvg3dState* s) {
+    if (s->nd_patch_buf) { g_vk.vkDestroyBuffer(c->device, s->nd_patch_buf, NULL); s->nd_patch_buf = VK_NULL_HANDLE; }
+    if (s->nd_patch_mem) { g_vk.vkFreeMemory(c->device, s->nd_patch_mem, NULL); s->nd_patch_mem = VK_NULL_HANDLE; }
+    s->nd_patch_size = 0;
+    s->nd_patch_count = 0u;
+    s->nd_has_patches = 0;
+}
+
 static void vl_cleanup_svg3d_slot(VLContext* c) {
     VLSvg3dState* s = (VLSvg3dState*)c->svg3d;
     if (!s) return;
+    vl_s3d_nd_destroy_patches(c, s);
+    vl_s3d_nd_destroy_vis(c, s);
+    if (s->nd_raster_pipe)  g_vk.vkDestroyPipeline(c->device, s->nd_raster_pipe, NULL);
+    if (s->nd_ped_pipe)     g_vk.vkDestroyPipeline(c->device, s->nd_ped_pipe, NULL);
+    if (s->nd_resolve_pipe) g_vk.vkDestroyPipeline(c->device, s->nd_resolve_pipe, NULL);
+    if (s->nd_raster_mod)   g_vk.vkDestroyShaderModule(c->device, s->nd_raster_mod, NULL);
+    if (s->nd_ped_mod)      g_vk.vkDestroyShaderModule(c->device, s->nd_ped_mod, NULL);
+    if (s->nd_resolve_mod)  g_vk.vkDestroyShaderModule(c->device, s->nd_resolve_mod, NULL);
+    if (s->nd_layout)       g_vk.vkDestroyPipelineLayout(c->device, s->nd_layout, NULL);
+    if (s->nd_dsl)          g_vk.vkDestroyDescriptorSetLayout(c->device, s->nd_dsl, NULL);
+    if (s->nd_desc_pool)    g_vk.vkDestroyDescriptorPool(c->device, s->nd_desc_pool, NULL);
     vl_s3d_destroy_volume(c, s);
     vl_s3d_destroy_out(c, s);
     vl_destroy_buffer(c->device, &s->readback_buf);
@@ -1253,6 +1323,884 @@ int32_t vl_vk_window_present_svg3d_frame(uint64_t handle, uint64_t win_handle,
     if (out_stats) {
         VLRenderStats st = {0};
         st.draw_calls = 1u;
+        st.gpu_time_us = vl_now_us() - t0;
+        *out_stats = st;
+    }
+    return VL_VK_OK;
+}
+
+/* ============================================================================
+ * SVG-3D v2 Nano-Dot Backend (V3P1 Vlachos Cubic Bézier PN-Triangle SSBO)
+ * ============================================================================ */
+
+#define VL_S3D_MAGIC_V3P1      0x31503356u /* "V3P1" LE */
+#define VL_S3D_PATCH_BYTES     72u         /* 18 * f32 */
+#define VL_S3D_ND_PUSH_SIZE    8u
+#define VL_S3D_ND_MAX_PATCHES  250000u
+
+static int vl_s3d_create_devlocal_buf(VLContext* c, VkDeviceSize bytes, VkFlags usage,
+                                      VkBuffer* out_buf, VkDeviceMemory* out_mem) {
+    VkBufferCreateInfo bci = {0};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = bytes;
+    bci.usage = usage;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (g_vk.vkCreateBuffer(c->device, &bci, NULL, out_buf) != VK_SUCCESS) {
+        vl_set_err("svg3d_nd vkCreateBuffer failed");
+        return VL_VK_ERR_OUT_OF_MEMORY;
+    }
+    VkMemoryRequirements req;
+    g_vk.vkGetBufferMemoryRequirements(c->device, *out_buf, &req);
+    int mt = vl_find_memory_type(&c->mem_props, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt < 0) mt = vl_find_memory_type(&c->mem_props, req.memoryTypeBits, 0u);
+    if (mt < 0) {
+        g_vk.vkDestroyBuffer(c->device, *out_buf, NULL);
+        *out_buf = VK_NULL_HANDLE;
+        return VL_VK_ERR_OUT_OF_MEMORY;
+    }
+    VkMemoryAllocateInfo mai = {0};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = (uint32_t)mt;
+    if (g_vk.vkAllocateMemory(c->device, &mai, NULL, out_mem) != VK_SUCCESS ||
+        g_vk.vkBindBufferMemory(c->device, *out_buf, *out_mem, 0u) != VK_SUCCESS) {
+        if (*out_mem) { g_vk.vkFreeMemory(c->device, *out_mem, NULL); *out_mem = VK_NULL_HANDLE; }
+        g_vk.vkDestroyBuffer(c->device, *out_buf, NULL);
+        *out_buf = VK_NULL_HANDLE;
+        vl_set_err("svg3d_nd DEVICE_LOCAL buffer bind failed");
+        return VL_VK_ERR_OUT_OF_MEMORY;
+    }
+    return VL_VK_OK;
+}
+
+static void vl_s3d_nd_update_desc_sets(VLContext* c, VLSvg3dState* s) {
+    if (!s->nd_dsl || !s->nd_has_patches || !s->nd_has_vis || !s->has_targets || !s->has_sync) return;
+    VkDescriptorBufferInfo p_bi  = { s->nd_patch_buf,  0, s->nd_patch_size };
+    VkDescriptorBufferInfo d_bi  = { s->nd_depth_buf,  0, s->nd_vis_bytes };
+    VkDescriptorBufferInfo n_bi  = { s->nd_nrm_buf,    0, s->nd_vis_bytes };
+    VkDescriptorBufferInfo rd_bi = { s->nd_rdepth_buf, 0, s->nd_vis_bytes };
+    VkDescriptorBufferInfo rn_bi = { s->nd_rnrm_buf,   0, s->nd_vis_bytes };
+    VkDescriptorImageInfo  oi    = { VK_NULL_HANDLE, s->out_view, VL_S3D_IMAGE_LAYOUT_GENERAL };
+    for (uint32_t f = 0u; f < VL_S3D_FRAMES; f++) {
+        VkDescriptorBufferInfo u_bi = { s->ubo_buf[f].buf, 0, VL_S3D_UBO_SIZE };
+        VkWriteDescriptorSet ws[7];
+        memset(ws, 0, sizeof(ws));
+        ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        ws[0].dstSet = s->nd_ds[f]; ws[0].dstBinding = 0u; ws[0].descriptorCount = 1u;
+        ws[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; ws[0].pBufferInfo = &u_bi;
+
+        ws[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        ws[1].dstSet = s->nd_ds[f]; ws[1].dstBinding = 1u; ws[1].descriptorCount = 1u;
+        ws[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[1].pBufferInfo = &p_bi;
+
+        ws[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        ws[2].dstSet = s->nd_ds[f]; ws[2].dstBinding = 2u; ws[2].descriptorCount = 1u;
+        ws[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[2].pBufferInfo = &d_bi;
+
+        ws[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        ws[3].dstSet = s->nd_ds[f]; ws[3].dstBinding = 3u; ws[3].descriptorCount = 1u;
+        ws[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[3].pBufferInfo = &n_bi;
+
+        ws[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        ws[4].dstSet = s->nd_ds[f]; ws[4].dstBinding = 4u; ws[4].descriptorCount = 1u;
+        ws[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[4].pBufferInfo = &rd_bi;
+
+        ws[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        ws[5].dstSet = s->nd_ds[f]; ws[5].dstBinding = 5u; ws[5].descriptorCount = 1u;
+        ws[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[5].pBufferInfo = &rn_bi;
+
+        ws[6].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        ws[6].dstSet = s->nd_ds[f]; ws[6].dstBinding = 6u; ws[6].descriptorCount = 1u;
+        ws[6].descriptorType = VL_S3D_DESC_TYPE_STORAGE_IMAGE; ws[6].pImageInfo = &oi;
+
+        g_vk.vkUpdateDescriptorSets(c->device, 7u, ws, 0u, NULL);
+    }
+}
+
+static int vl_s3d_nd_ensure_descriptors(VLContext* c, VLSvg3dState* s) {
+    if (s->nd_dsl && s->nd_layout && s->nd_desc_pool) return VL_VK_OK;
+    VkDescriptorPoolSize sizes[3] = {
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VL_S3D_FRAMES },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VL_S3D_FRAMES * 5u },
+        { VL_S3D_DESC_TYPE_STORAGE_IMAGE, VL_S3D_FRAMES },
+    };
+    VkDescriptorPoolCreateInfo dpci = {0};
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = VL_S3D_FRAMES;
+    dpci.poolSizeCount = 3u;
+    dpci.pPoolSizes = sizes;
+    if (g_vk.vkCreateDescriptorPool(c->device, &dpci, NULL, &s->nd_desc_pool) != VK_SUCCESS) {
+        vl_set_err("svg3d_nd vkCreateDescriptorPool failed");
+        return VL_VK_ERR_OUT_OF_MEMORY;
+    }
+
+    VkDescriptorSetLayoutBinding binds[7];
+    memset(binds, 0, sizeof(binds));
+    binds[0].binding = 0u; binds[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    binds[0].descriptorCount = 1u; binds[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    for (uint32_t i = 1u; i <= 5u; i++) {
+        binds[i].binding = i; binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        binds[i].descriptorCount = 1u; binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    binds[6].binding = 6u; binds[6].descriptorType = VL_S3D_DESC_TYPE_STORAGE_IMAGE;
+    binds[6].descriptorCount = 1u; binds[6].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+    VkDescriptorSetLayoutCreateInfo dslci = {0};
+    dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslci.bindingCount = 7u;
+    dslci.pBindings = binds;
+    if (g_vk.vkCreateDescriptorSetLayout(c->device, &dslci, NULL, &s->nd_dsl) != VK_SUCCESS) {
+        vl_set_err("svg3d_nd vkCreateDescriptorSetLayout failed");
+        return VL_VK_ERR_PIPELINE;
+    }
+
+    VkDescriptorSetLayout set_layouts[VL_S3D_FRAMES];
+    for (uint32_t i = 0u; i < VL_S3D_FRAMES; i++) set_layouts[i] = s->nd_dsl;
+    VkDescriptorSetAllocateInfo dsai = {0};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = s->nd_desc_pool;
+    dsai.descriptorSetCount = VL_S3D_FRAMES;
+    dsai.pSetLayouts = set_layouts;
+    if (g_vk.vkAllocateDescriptorSets(c->device, &dsai, s->nd_ds) != VK_SUCCESS) {
+        vl_set_err("svg3d_nd vkAllocateDescriptorSets failed");
+        return VL_VK_ERR_OUT_OF_MEMORY;
+    }
+
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0u, VL_S3D_ND_PUSH_SIZE };
+    VkPipelineLayoutCreateInfo plci = {0};
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1u;
+    plci.pSetLayouts = &s->nd_dsl;
+    plci.pushConstantRangeCount = 1u;
+    plci.pPushConstantRanges = &pcr;
+    if (g_vk.vkCreatePipelineLayout(c->device, &plci, NULL, &s->nd_layout) != VK_SUCCESS) {
+        vl_set_err("svg3d_nd vkCreatePipelineLayout failed");
+        return VL_VK_ERR_PIPELINE;
+    }
+    return VL_VK_OK;
+}
+
+static int vl_s3d_nd_ensure_targets(VLContext* c, VLSvg3dState* s, uint32_t w, uint32_t h) {
+    int rc = vl_s3d_ensure_targets(c, s, w, h);
+    if (rc != VL_VK_OK) return rc;
+    VkDeviceSize need = (VkDeviceSize)((uint64_t)w * (uint64_t)h * 4ULL);
+    if (s->nd_has_vis && s->nd_vis_w == w && s->nd_vis_h == h && s->nd_vis_bytes == need) {
+        vl_s3d_nd_update_desc_sets(c, s);
+        return VL_VK_OK;
+    }
+    g_vk.vkDeviceWaitIdle(c->device);
+    vl_s3d_nd_destroy_vis(c, s);
+    VkFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if ((rc = vl_s3d_create_devlocal_buf(c, need, usage, &s->nd_depth_buf,  &s->nd_depth_mem))  != VL_VK_OK ||
+        (rc = vl_s3d_create_devlocal_buf(c, need, usage, &s->nd_nrm_buf,    &s->nd_nrm_mem))    != VL_VK_OK ||
+        (rc = vl_s3d_create_devlocal_buf(c, need, usage, &s->nd_rdepth_buf, &s->nd_rdepth_mem)) != VL_VK_OK ||
+        (rc = vl_s3d_create_devlocal_buf(c, need, usage, &s->nd_rnrm_buf,   &s->nd_rnrm_mem))   != VL_VK_OK) {
+        vl_s3d_nd_destroy_vis(c, s);
+        return rc;
+    }
+    s->nd_vis_bytes = need;
+    s->nd_vis_w = w;
+    s->nd_vis_h = h;
+    s->nd_has_vis = 1;
+    vl_s3d_nd_update_desc_sets(c, s);
+    return VL_VK_OK;
+}
+
+static int vl_s3d_nd_upload_patches(VLContext* c, VLSvg3dState* s,
+                                    const float* patch_data, uint32_t patch_count,
+                                    uint32_t src_tris, float crease_deg,
+                                    uint32_t* out_meta_13) {
+    if (!patch_data || patch_count == 0u || patch_count > VL_S3D_ND_MAX_PATCHES) {
+        vl_set_err("svg3d_nd invalid patch count");
+        return VL_VK_ERR_INVALID_ARG;
+    }
+    vl_s3d_load_extra_fns(c, s);
+    if (!s->fn_copy_buf || !s->fn_fill_buf) {
+        vl_set_err("svg3d_nd vkCmdCopyBuffer/vkCmdFillBuffer missing");
+        return VL_VK_ERR_INTERNAL;
+    }
+    g_vk.vkDeviceWaitIdle(c->device);
+    vl_s3d_nd_destroy_patches(c, s);
+
+    float bmin[3] = { 1e9f, 1e9f, 1e9f };
+    float bmax[3] = { -1e9f, -1e9f, -1e9f };
+    for (uint32_t i = 0u; i < patch_count; i++) {
+        const float* p = patch_data + (size_t)i * 18u;
+        for (uint32_t v = 0u; v < 3u; v++) {
+            for (uint32_t a = 0u; a < 3u; a++) {
+                float val = p[v * 3u + a];
+                if (val < bmin[a]) bmin[a] = val;
+                if (val > bmax[a]) bmax[a] = val;
+            }
+        }
+    }
+
+    VkDeviceSize byte_size = (VkDeviceSize)((uint64_t)patch_count * (uint64_t)VL_S3D_PATCH_BYTES);
+    VLBuffer staging = {0};
+    int rc = vl_ensure_buffer(c, &staging, byte_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    if (rc != VL_VK_OK) return rc;
+    memcpy(staging.mapped, patch_data, (size_t)byte_size);
+
+    rc = vl_s3d_create_devlocal_buf(c, byte_size,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                    &s->nd_patch_buf, &s->nd_patch_mem);
+    if (rc != VL_VK_OK) { vl_destroy_buffer(c->device, &staging); return rc; }
+
+    g_vk.vkResetCommandBuffer(c->cmd_buf, 0u);
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME;
+    g_vk.vkBeginCommandBuffer(c->cmd_buf, &bi);
+    VLAeBufferCopy region = { 0, 0, byte_size };
+    s->fn_copy_buf(c->cmd_buf, staging.buf, s->nd_patch_buf, 1u, &region);
+    VkMemoryBarrier mb = {0};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    g_vk.vkCmdPipelineBarrier(c->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &mb, 0u, NULL, 0u, NULL);
+    if (g_vk.vkEndCommandBuffer(c->cmd_buf) != VK_SUCCESS) {
+        vl_destroy_buffer(c->device, &staging);
+        vl_s3d_nd_destroy_patches(c, s);
+        return VL_VK_ERR_INTERNAL;
+    }
+    g_vk.vkResetFences(c->device, 1u, &c->fence);
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers = &c->cmd_buf;
+    if (g_vk.vkQueueSubmit(c->queue, 1u, &si, c->fence) != VK_SUCCESS ||
+        g_vk.vkWaitForFences(c->device, 1u, &c->fence, VK_TRUE, 5000000000ULL) != VK_SUCCESS) {
+        vl_destroy_buffer(c->device, &staging);
+        vl_s3d_nd_destroy_patches(c, s);
+        return VL_VK_ERR_DEVICE_LOST;
+    }
+    vl_destroy_buffer(c->device, &staging);
+
+    s->nd_patch_size = byte_size;
+    s->nd_patch_count = patch_count;
+    s->nd_has_patches = 1;
+    vl_s3d_nd_update_desc_sets(c, s);
+    vl_s3d_pack_meta(out_meta_13, patch_count, 1u, 1u, 2u, src_tris, patch_count * 3u, crease_deg, bmin, bmax);
+    return VL_VK_OK;
+}
+
+static int vl_s3d_nd_make_pipe(VLContext* c, VLSvg3dState* s, const uint8_t* spv, uint32_t len,
+                               VkShaderModule* out_mod, VkPipeline* out_pipe) {
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    int rc = vl_create_shader_mod(c->device, spv, len, &mod);
+    if (rc != VL_VK_OK) return rc;
+    VkComputePipelineCreateInfo cpci = {0};
+    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpci.stage.module = mod;
+    cpci.stage.pName = "main";
+    cpci.layout = s->nd_layout;
+    if (g_vk.vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1u, &cpci, NULL, &pipe) != VK_SUCCESS) {
+        g_vk.vkDestroyShaderModule(c->device, mod, NULL);
+        vl_set_err("svg3d_nd vkCreateComputePipelines failed");
+        return VL_VK_ERR_PIPELINE;
+    }
+    *out_mod = mod;
+    *out_pipe = pipe;
+    return VL_VK_OK;
+}
+
+int32_t vl_vk_set_svg3d_nanodot_pipelines(uint64_t handle,
+                                          const uint8_t* raster_spv, uint32_t raster_len,
+                                          const uint8_t* ped_spv, uint32_t ped_len,
+                                          const uint8_t* resolve_spv, uint32_t resolve_len) {
+    VLContext* c = vl_get_ctx(handle);
+    if (!c) return VL_VK_ERR_INVALID_HANDLE;
+    if (!raster_spv || raster_len < 20u || !ped_spv || ped_len < 20u || !resolve_spv || resolve_len < 20u) {
+        vl_set_err("svg3d_nd invalid SPIR-V arguments");
+        return VL_VK_ERR_INVALID_ARG;
+    }
+    VLSvg3dState* s = vl_s3d_state(c);
+    if (!s) return VL_VK_ERR_OUT_OF_MEMORY;
+    vl_s3d_load_extra_fns(c, s);
+    g_vk.vkDeviceWaitIdle(c->device);
+
+    int rc;
+    if ((rc = vl_s3d_nd_ensure_descriptors(c, s)) != VL_VK_OK) return rc;
+    if ((rc = vl_s3d_ensure_sync(c, s)) != VL_VK_OK) return rc;
+
+    VkShaderModule rm = 0, pm = 0, resm = 0;
+    VkPipeline rp = 0, pp = 0, resp = 0;
+    if ((rc = vl_s3d_nd_make_pipe(c, s, raster_spv, raster_len, &rm, &rp)) != VL_VK_OK) return rc;
+    if ((rc = vl_s3d_nd_make_pipe(c, s, ped_spv, ped_len, &pm, &pp)) != VL_VK_OK) {
+        g_vk.vkDestroyPipeline(c->device, rp, NULL); g_vk.vkDestroyShaderModule(c->device, rm, NULL);
+        return rc;
+    }
+    if ((rc = vl_s3d_nd_make_pipe(c, s, resolve_spv, resolve_len, &resm, &resp)) != VL_VK_OK) {
+        g_vk.vkDestroyPipeline(c->device, rp, NULL); g_vk.vkDestroyShaderModule(c->device, rm, NULL);
+        g_vk.vkDestroyPipeline(c->device, pp, NULL); g_vk.vkDestroyShaderModule(c->device, pm, NULL);
+        return rc;
+    }
+
+    if (s->nd_raster_pipe)  g_vk.vkDestroyPipeline(c->device, s->nd_raster_pipe, NULL);
+    if (s->nd_ped_pipe)     g_vk.vkDestroyPipeline(c->device, s->nd_ped_pipe, NULL);
+    if (s->nd_resolve_pipe) g_vk.vkDestroyPipeline(c->device, s->nd_resolve_pipe, NULL);
+    if (s->nd_raster_mod)   g_vk.vkDestroyShaderModule(c->device, s->nd_raster_mod, NULL);
+    if (s->nd_ped_mod)      g_vk.vkDestroyShaderModule(c->device, s->nd_ped_mod, NULL);
+    if (s->nd_resolve_mod)  g_vk.vkDestroyShaderModule(c->device, s->nd_resolve_mod, NULL);
+    s->nd_raster_mod = rm;   s->nd_raster_pipe = rp;
+    s->nd_ped_mod = pm;      s->nd_ped_pipe = pp;
+    s->nd_resolve_mod = resm; s->nd_resolve_pipe = resp;
+    s->nd_has_pipeline = 1;
+    return VL_VK_OK;
+}
+
+int32_t vl_vk_upload_svg3d_v3p_file(uint64_t handle, const uint8_t* path_utf8, uint32_t path_len,
+                                    uint32_t* out_meta_13) {
+    VLContext* c = vl_get_ctx(handle);
+    if (!c) return VL_VK_ERR_INVALID_HANDLE;
+    if (!path_utf8 || path_len == 0u || path_len > 4096u) return VL_VK_ERR_INVALID_ARG;
+    VLSvg3dState* s = vl_s3d_state(c);
+    if (!s) return VL_VK_ERR_OUT_OF_MEMORY;
+
+    char path[4097];
+    memcpy(path, path_utf8, path_len);
+    path[path_len] = '\0';
+
+    FILE* fp = fopen(path, "rb");
+    if (!fp) {
+        vl_set_err("svg3d_nd failed to open .v3p file");
+        return VL_VK_ERR_INVALID_ARG;
+    }
+    uint8_t hdr[32];
+    if (fread(hdr, 1u, 32u, fp) != 32u) {
+        fclose(fp);
+        vl_set_err("svg3d_nd .v3p header truncated (< 32 bytes)");
+        return VL_VK_ERR_INVALID_ARG;
+    }
+    uint32_t magic, version, patch_count, src_tris;
+    float bmin_hdr[3], crease_deg;
+    memcpy(&magic,       hdr + 0,  4);
+    memcpy(&version,     hdr + 4,  4);
+    memcpy(&patch_count, hdr + 8,  4);
+    memcpy(&src_tris,    hdr + 12, 4);
+    memcpy(bmin_hdr,     hdr + 16, 12);
+    memcpy(&crease_deg,  hdr + 28, 4);
+    (void)bmin_hdr;
+
+    if (magic != VL_S3D_MAGIC_V3P1 || version != 1u) {
+        fclose(fp);
+        vl_set_err("svg3d_nd invalid V3P1 magic or version");
+        return VL_VK_ERR_INVALID_ARG;
+    }
+    if (patch_count == 0u || patch_count > VL_S3D_ND_MAX_PATCHES) {
+        fclose(fp);
+        vl_set_err("svg3d_nd invalid V3P1 patch_count");
+        return VL_VK_ERR_INVALID_ARG;
+    }
+
+    size_t n_floats = (size_t)patch_count * 18u;
+    float* buf = (float*)malloc(n_floats * sizeof(float));
+    if (!buf) { fclose(fp); return VL_VK_ERR_OUT_OF_MEMORY; }
+    if (fread(buf, sizeof(float), n_floats, fp) != n_floats) {
+        free(buf); fclose(fp);
+        vl_set_err("svg3d_nd .v3p payload truncated");
+        return VL_VK_ERR_INVALID_ARG;
+    }
+    fclose(fp);
+
+    int rc = vl_s3d_nd_upload_patches(c, s, buf, patch_count, src_tris, crease_deg, out_meta_13);
+    free(buf);
+    return rc;
+}
+
+static void vl_s3d_nd_emit_torus(float* out, uint32_t* idx, float R, float r,
+                                 uint32_t nu, uint32_t nv, float rx, float rz, float oy) {
+    float cx = cosf(rx), sx = sinf(rx), cz = cosf(rz), sz = sinf(rz);
+    const float two_pi = 6.28318530718f;
+    for (uint32_t i = 0u; i < nu; i++) {
+        float u0 = two_pi * (float)i / (float)nu;
+        float u1 = two_pi * (float)(i + 1u) / (float)nu;
+        for (uint32_t j = 0u; j < nv; j++) {
+            float v0 = two_pi * (float)j / (float)nv;
+            float v1 = two_pi * (float)(j + 1u) / (float)nv;
+            float us[4] = { u0, u1, u1, u0 };
+            float vs[4] = { v0, v0, v1, v1 };
+            float p[4][3], n[4][3];
+            for (int k = 0; k < 4; k++) {
+                float cu = cosf(us[k]), su = sinf(us[k]);
+                float cv = cosf(vs[k]), sv = sinf(vs[k]);
+                float rr = R + r * cv;
+                float x = rr * cu, y = r * sv, z = rr * su;
+                float nx = cv * cu, ny = sv, nz = cv * su;
+                float y1 = y * cx - z * sx, z1 = y * sx + z * cx;
+                float ny1 = ny * cx - nz * sx, nz1 = ny * sx + nz * cx;
+                p[k][0] = x * cz - y1 * sz;
+                p[k][1] = x * sz + y1 * cz + oy;
+                p[k][2] = z1;
+                n[k][0] = nx * cz - ny1 * sz;
+                n[k][1] = nx * sz + ny1 * cz;
+                n[k][2] = nz1;
+            }
+            uint32_t tris[2][3] = { { 0, 1, 2 }, { 0, 2, 3 } };
+            for (int t = 0; t < 2; t++) {
+                float* d = out + (size_t)(*idx) * 18u;
+                for (int k = 0; k < 3; k++) {
+                    d[k * 3 + 0] = p[tris[t][k]][0];
+                    d[k * 3 + 1] = p[tris[t][k]][1];
+                    d[k * 3 + 2] = p[tris[t][k]][2];
+                    d[9 + k * 3 + 0] = n[tris[t][k]][0];
+                    d[9 + k * 3 + 1] = n[tris[t][k]][1];
+                    d[9 + k * 3 + 2] = n[tris[t][k]][2];
+                }
+                (*idx)++;
+            }
+        }
+    }
+}
+
+int32_t vl_vk_upload_svg3d_v3p_procedural(uint64_t handle, uint32_t* out_meta_13) {
+    VLContext* c = vl_get_ctx(handle);
+    if (!c) return VL_VK_ERR_INVALID_HANDLE;
+    VLSvg3dState* s = vl_s3d_state(c);
+    if (!s) return VL_VK_ERR_OUT_OF_MEMORY;
+    uint32_t n_patches = 48u * 16u * 2u * 3u + 32u * 16u * 2u; /* 5,632 crisp PN-Triangle patches */
+    float* buf = (float*)calloc((size_t)n_patches * 18u, sizeof(float));
+    if (!buf) return VL_VK_ERR_OUT_OF_MEMORY;
+    uint32_t idx = 0u;
+    vl_s3d_nd_emit_torus(buf, &idx, 0.68f, 0.085f, 48u, 16u, 0.0f, 0.0f, -0.02f);
+    vl_s3d_nd_emit_torus(buf, &idx, 0.50f, 0.068f, 48u, 16u, 0.98f, 0.48f, -0.02f);
+    vl_s3d_nd_emit_torus(buf, &idx, 0.34f, 0.052f, 48u, 16u, 1.5708f, 0.25f, -0.02f);
+    vl_s3d_nd_emit_torus(buf, &idx, 0.14f, 0.105f, 32u, 16u, 0.4f, 0.2f, -0.02f);
+    int rc = vl_s3d_nd_upload_patches(c, s, buf, idx, idx, 32.0f, out_meta_13);
+    free(buf);
+    return rc;
+}
+
+static void vl_s3d_nd_record_dispatch(VLSvg3dState* s, VkCommandBuffer cmd, uint32_t slot,
+                                      uint32_t ped_rings, int with_ts) {
+    if (with_ts && s->has_timestamps) {
+        s->fn_reset_qpool(cmd, s->qpool, slot * 2u, 2u);
+        s->fn_write_ts(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qpool, slot * 2u);
+    }
+
+    /* Fast DEVICE_LOCAL zero clear for depth/normal visibility + reflection buffers */
+    s->fn_fill_buf(cmd, s->nd_depth_buf,  0, s->nd_vis_bytes, 0u);
+    s->fn_fill_buf(cmd, s->nd_nrm_buf,    0, s->nd_vis_bytes, 0u);
+    s->fn_fill_buf(cmd, s->nd_rdepth_buf, 0, s->nd_vis_bytes, 0u);
+    s->fn_fill_buf(cmd, s->nd_rnrm_buf,   0, s->nd_vis_bytes, 0u);
+
+    VkMemoryBarrier mb0 = {0};
+    mb0.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb0.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb0.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+
+    VkImageMemoryBarrier to_gen = {0};
+    to_gen.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    to_gen.srcAccessMask = (s->out_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC) ? VK_ACCESS_TRANSFER_READ_BIT
+                         : (s->out_layout == VL_S3D_IMAGE_LAYOUT_GENERAL) ? VK_ACCESS_SHADER_WRITE_BIT : 0u;
+    to_gen.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    to_gen.oldLayout = s->out_layout;
+    to_gen.newLayout = VL_S3D_IMAGE_LAYOUT_GENERAL;
+    to_gen.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_gen.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_gen.image = s->out_img;
+    to_gen.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    to_gen.subresourceRange.levelCount = 1u;
+    to_gen.subresourceRange.layerCount = 1u;
+    VkFlags src_stage = (s->out_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC) ? VK_PIPELINE_STAGE_TRANSFER_BIT
+                      : (s->out_layout == VL_S3D_IMAGE_LAYOUT_GENERAL) ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                      : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    g_vk.vkCmdPipelineBarrier(cmd, src_stage | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              0u, 1u, &mb0, 0u, NULL, 1u, &to_gen);
+    s->out_layout = VL_S3D_IMAGE_LAYOUT_GENERAL;
+
+    uint32_t ped_groups = (ped_rings > 0u ? ped_rings : 320u) + 48u;
+    uint32_t pc0[2] = { 0u, 0u };
+    uint32_t pc1[2] = { 1u, 0u };
+    uint32_t pc2[2] = { 2u, 0u };
+    uint32_t pc3[2] = { 3u, 0u };
+
+    g_vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s->nd_layout, 0u, 1u, &s->nd_ds[slot], 0u, NULL);
+
+    /* Phase 1: Depth atomicMax (primary sculpture + mirrored reflection + pedestal Nano-Dots) */
+    g_vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s->nd_raster_pipe);
+    g_vk.vkCmdPushConstants(cmd, s->nd_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, VL_S3D_ND_PUSH_SIZE, pc0);
+    g_vk.vkCmdDispatch(cmd, s->nd_patch_count, 1u, 1u);
+
+    g_vk.vkCmdPushConstants(cmd, s->nd_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, VL_S3D_ND_PUSH_SIZE, pc2);
+    g_vk.vkCmdDispatch(cmd, s->nd_patch_count, 1u, 1u);
+
+    g_vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s->nd_ped_pipe);
+    g_vk.vkCmdPushConstants(cmd, s->nd_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, VL_S3D_ND_PUSH_SIZE, pc0);
+    g_vk.vkCmdDispatch(cmd, ped_groups, 1u, 1u);
+
+    VkMemoryBarrier mb1 = {0};
+    mb1.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb1.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb1.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    g_vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &mb1, 0u, NULL, 0u, NULL);
+
+    /* Phase 2: Exact-winner normal + material kind write */
+    g_vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s->nd_raster_pipe);
+    g_vk.vkCmdPushConstants(cmd, s->nd_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, VL_S3D_ND_PUSH_SIZE, pc1);
+    g_vk.vkCmdDispatch(cmd, s->nd_patch_count, 1u, 1u);
+
+    g_vk.vkCmdPushConstants(cmd, s->nd_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, VL_S3D_ND_PUSH_SIZE, pc3);
+    g_vk.vkCmdDispatch(cmd, s->nd_patch_count, 1u, 1u);
+
+    g_vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s->nd_ped_pipe);
+    g_vk.vkCmdPushConstants(cmd, s->nd_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, VL_S3D_ND_PUSH_SIZE, pc1);
+    g_vk.vkCmdDispatch(cmd, ped_groups, 1u, 1u);
+
+    VkMemoryBarrier mb2 = {0};
+    mb2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb2.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    g_vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &mb2, 0u, NULL, 0u, NULL);
+
+    /* Phase 3: 1px depth-aware gap-close + Studio PBR + mirrored Nano-Dot reflection + AgX */
+    g_vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s->nd_resolve_pipe);
+    g_vk.vkCmdDispatch(cmd, (s->width + 7u) >> 3, (s->height + 7u) >> 3, 1u);
+
+    if (with_ts && s->has_timestamps) {
+        s->fn_write_ts(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, s->qpool, slot * 2u + 1u);
+    }
+}
+
+int32_t vl_vk_render_svg3d_nanodot_frame(uint64_t handle,
+                                         const uint8_t* ubo_256b, uint32_t ubo_len,
+                                         uint8_t* out_rgba, uint32_t out_rgba_len,
+                                         VLRenderStats* out_stats) {
+    VLContext* c = vl_get_ctx(handle);
+    if (!c) return VL_VK_ERR_INVALID_HANDLE;
+    VLSvg3dState* s = vl_s3d_state(c);
+    if (!s || !s->nd_has_pipeline || !s->nd_has_patches) {
+        vl_set_err("svg3d_nd pipeline or V3P1 patches not loaded");
+        return VL_VK_ERR_PIPELINE;
+    }
+    if (!ubo_256b || ubo_len < VL_S3D_UBO_SIZE) return VL_VK_ERR_INVALID_ARG;
+    uint32_t hdr2[2], ped_rings = 320u;
+    memcpy(hdr2, ubo_256b, 8u);
+    memcpy(&ped_rings, ubo_256b + 140u, 4u); /* [8].w = ped_rings */
+    uint32_t w = hdr2[0], h = hdr2[1];
+    uint64_t need_bytes = (uint64_t)w * (uint64_t)h * 4ULL;
+    if (!out_rgba || (uint64_t)out_rgba_len < need_bytes) return VL_VK_ERR_INVALID_ARG;
+
+    int rc = vl_s3d_nd_ensure_targets(c, s, w, h);
+    if (rc != VL_VK_OK) return rc;
+    rc = vl_ensure_buffer(c, &s->readback_buf, (VkDeviceSize)need_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    if (rc != VL_VK_OK) return rc;
+
+    uint32_t slot = s->frame_slot;
+    g_vk.vkWaitForFences(c->device, 1u, &s->fence[slot], VK_TRUE, UINT64_MAX);
+    g_vk.vkResetFences(c->device, 1u, &s->fence[slot]);
+    memcpy(s->ubo_buf[slot].mapped, ubo_256b, VL_S3D_UBO_SIZE);
+
+    uint64_t t0 = vl_now_us();
+    VkCommandBuffer cmd = s->cmd[slot];
+    g_vk.vkResetCommandBuffer(cmd, 0u);
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    g_vk.vkBeginCommandBuffer(cmd, &bi);
+
+    vl_s3d_nd_record_dispatch(s, cmd, slot, ped_rings, 1);
+
+    VkImageMemoryBarrier to_src = {0};
+    to_src.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    to_src.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    to_src.oldLayout = VL_S3D_IMAGE_LAYOUT_GENERAL;
+    to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC;
+    to_src.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_src.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_src.image = s->out_img;
+    to_src.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    to_src.subresourceRange.levelCount = 1u;
+    to_src.subresourceRange.layerCount = 1u;
+    g_vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, NULL, 0u, NULL, 1u, &to_src);
+    s->out_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC;
+
+    VkBufferImageCopy bic = {0};
+    bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    bic.imageSubresource.layerCount = 1u;
+    bic.imageExtent.width = w;
+    bic.imageExtent.height = h;
+    bic.imageExtent.depth = 1u;
+    g_vk.vkCmdCopyImageToBuffer(cmd, s->out_img, VK_IMAGE_LAYOUT_TRANSFER_SRC,
+                                s->readback_buf.buf, 1u, &bic);
+
+    VkMemoryBarrier hbar = {0};
+    hbar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    hbar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    hbar.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    g_vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_HOST_BIT, 0u, 1u, &hbar, 0u, NULL, 0u, NULL);
+
+    if (g_vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) return VL_VK_ERR_INTERNAL;
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers = &cmd;
+    if (g_vk.vkQueueSubmit(c->queue, 1u, &si, s->fence[slot]) != VK_SUCCESS) return VL_VK_ERR_INTERNAL;
+    g_vk.vkWaitForFences(c->device, 1u, &s->fence[slot], VK_TRUE, UINT64_MAX);
+    uint64_t wall_us = vl_now_us() - t0;
+
+    uint64_t gpu_us = wall_us;
+    if (s->has_timestamps) {
+        uint64_t ts[2] = {0, 0};
+        if (s->fn_get_qres(c->device, s->qpool, slot * 2u, 2u, sizeof(ts), ts, sizeof(uint64_t),
+                           VL_AE_QUERY_RESULT_64_BIT | VL_AE_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS && ts[1] > ts[0]) {
+            gpu_us = (uint64_t)((double)(ts[1] - ts[0]) * (double)s->timestamp_period_ns / 1000.0);
+        }
+    }
+
+    memcpy(out_rgba, s->readback_buf.mapped, (size_t)need_bytes);
+    s->frame_slot = (slot + 1u) % VL_S3D_FRAMES;
+    if (out_stats) {
+        VLRenderStats st = {0};
+        st.draw_calls = 7u;
+        st.gpu_time_us = gpu_us;
+        *out_stats = st;
+    }
+    return VL_VK_OK;
+}
+
+int32_t vl_vk_bench_svg3d_nanodot(uint64_t handle,
+                                  const uint8_t* ubo_256b, uint32_t ubo_len,
+                                  uint32_t warmup_frames, uint32_t bench_frames,
+                                  uint64_t* out_gpu_avg_us,
+                                  uint64_t* out_wall_avg_us,
+                                  uint64_t* out_fps_x100) {
+    VLContext* c = vl_get_ctx(handle);
+    if (!c) return VL_VK_ERR_INVALID_HANDLE;
+    VLSvg3dState* s = vl_s3d_state(c);
+    if (!s || !s->nd_has_pipeline || !s->nd_has_patches) {
+        vl_set_err("svg3d_nd pipeline or V3P1 patches not loaded");
+        return VL_VK_ERR_PIPELINE;
+    }
+    if (!ubo_256b || ubo_len < VL_S3D_UBO_SIZE || bench_frames == 0u) return VL_VK_ERR_INVALID_ARG;
+    uint32_t hdr2[2], ped_rings = 320u;
+    memcpy(hdr2, ubo_256b, 8u);
+    memcpy(&ped_rings, ubo_256b + 140u, 4u);
+    int rc = vl_s3d_nd_ensure_targets(c, s, hdr2[0], hdr2[1]);
+    if (rc != VL_VK_OK) return rc;
+
+    uint8_t local_ubo[VL_S3D_UBO_SIZE];
+    memcpy(local_ubo, ubo_256b, VL_S3D_UBO_SIZE);
+
+    uint32_t total = warmup_frames + bench_frames;
+    uint64_t gpu_sum_ns = 0ULL;
+    uint32_t gpu_samples = 0u;
+    uint64_t t_bench_start = 0ULL;
+
+    for (uint32_t i = 0u; i < total; i++) {
+        if (i == warmup_frames) {
+            g_vk.vkDeviceWaitIdle(c->device);
+            t_bench_start = vl_now_us();
+        }
+        uint32_t slot = s->frame_slot;
+        g_vk.vkWaitForFences(c->device, 1u, &s->fence[slot], VK_TRUE, UINT64_MAX);
+        if (s->has_timestamps && s->frame_submitted[slot] && i >= warmup_frames + VL_S3D_FRAMES) {
+            uint64_t ts[2] = {0, 0};
+            if (s->fn_get_qres(c->device, s->qpool, slot * 2u, 2u, sizeof(ts), ts, sizeof(uint64_t),
+                               VL_AE_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] > ts[0]) {
+                gpu_sum_ns += (uint64_t)((double)(ts[1] - ts[0]) * (double)s->timestamp_period_ns);
+                gpu_samples++;
+            }
+        }
+        g_vk.vkResetFences(c->device, 1u, &s->fence[slot]);
+        memcpy(local_ubo + 136u, &i, 4u); /* [8].z = frame_idx */
+        memcpy(s->ubo_buf[slot].mapped, local_ubo, VL_S3D_UBO_SIZE);
+
+        VkCommandBuffer cmd = s->cmd[slot];
+        g_vk.vkResetCommandBuffer(cmd, 0u);
+        VkCommandBufferBeginInfo bi = {0};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        g_vk.vkBeginCommandBuffer(cmd, &bi);
+
+        vl_s3d_nd_record_dispatch(s, cmd, slot, ped_rings, 1);
+
+        if (g_vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) return VL_VK_ERR_INTERNAL;
+        VkSubmitInfo si = {0};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1u;
+        si.pCommandBuffers = &cmd;
+        if (g_vk.vkQueueSubmit(c->queue, 1u, &si, s->fence[slot]) != VK_SUCCESS) return VL_VK_ERR_INTERNAL;
+        s->frame_submitted[slot] = 1;
+        s->frame_slot = (slot + 1u) % VL_S3D_FRAMES;
+    }
+
+    g_vk.vkDeviceWaitIdle(c->device);
+    uint64_t wall_total_us = vl_now_us() - t_bench_start;
+    if (s->has_timestamps) {
+        for (uint32_t sl = 0u; sl < VL_S3D_FRAMES; sl++) {
+            if (s->frame_submitted[sl]) {
+                uint64_t ts[2] = {0, 0};
+                if (s->fn_get_qres(c->device, s->qpool, sl * 2u, 2u, sizeof(ts), ts, sizeof(uint64_t),
+                                   VL_AE_QUERY_RESULT_64_BIT | VL_AE_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS && ts[1] > ts[0]) {
+                    gpu_sum_ns += (uint64_t)((double)(ts[1] - ts[0]) * (double)s->timestamp_period_ns);
+                    gpu_samples++;
+                }
+            }
+        }
+    }
+
+    uint64_t wall_avg_us = wall_total_us / (uint64_t)bench_frames;
+    uint64_t gpu_avg_us = gpu_samples > 0u ? (gpu_sum_ns / (uint64_t)gpu_samples) / 1000ULL : wall_avg_us;
+    double fps = wall_total_us > 0ULL ? ((double)bench_frames * 1000000.0) / (double)wall_total_us : 0.0;
+    if (out_gpu_avg_us)  *out_gpu_avg_us  = gpu_avg_us;
+    if (out_wall_avg_us) *out_wall_avg_us = wall_avg_us;
+    if (out_fps_x100)    *out_fps_x100    = (uint64_t)(fps * 100.0);
+    return VL_VK_OK;
+}
+
+int32_t vl_vk_window_present_svg3d_nanodot_frame(uint64_t handle, uint64_t win_handle,
+                                                 const uint8_t* ubo_256b, uint32_t ubo_len,
+                                                 VLRenderStats* out_stats) {
+    VLContext* c = vl_get_ctx(handle);
+    if (!c) return VL_VK_ERR_INVALID_HANDLE;
+    VLWindow* win = vl_get_win(win_handle);
+    if (!win) return VL_VK_ERR_INVALID_HANDLE;
+    VLSvg3dState* s = vl_s3d_state(c);
+    if (!s || !s->nd_has_pipeline || !s->nd_has_patches) {
+        vl_set_err("svg3d_nd pipeline or V3P1 patches not loaded");
+        return VL_VK_ERR_PIPELINE;
+    }
+    if (!ubo_256b || ubo_len < VL_S3D_UBO_SIZE) return VL_VK_ERR_INVALID_ARG;
+    uint32_t hdr2[2], ped_rings = 320u;
+    memcpy(hdr2, ubo_256b, 8u);
+    memcpy(&ped_rings, ubo_256b + 140u, 4u);
+    uint32_t w = hdr2[0], h = hdr2[1];
+    int rc = vl_s3d_nd_ensure_targets(c, s, w, h);
+    if (rc != VL_VK_OK) return rc;
+
+    if (!win->swapchain) {
+        rc = vl_create_swapchain_resources(c, win);
+        if (rc != VL_VK_OK) return rc;
+    }
+    uint32_t img_idx = 0u;
+    VkResult acq = win->vkAcquireNextImageKHR(c->device, win->swapchain, UINT64_MAX,
+                                              win->sem_acquire, VK_NULL_HANDLE, &img_idx);
+    if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
+        rc = vl_create_swapchain_resources(c, win);
+        if (rc != VL_VK_OK) return rc;
+        acq = win->vkAcquireNextImageKHR(c->device, win->swapchain, UINT64_MAX,
+                                         win->sem_acquire, VK_NULL_HANDLE, &img_idx);
+    }
+    if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return VL_VK_ERR_SWAPCHAIN;
+
+    uint64_t t0 = vl_now_us();
+    g_vk.vkWaitForFences(c->device, 1u, &win->sc_fence, VK_TRUE, UINT64_MAX);
+    g_vk.vkResetFences(c->device, 1u, &win->sc_fence);
+
+    uint32_t slot = s->frame_slot;
+    memcpy(s->ubo_buf[slot].mapped, ubo_256b, VL_S3D_UBO_SIZE);
+
+    g_vk.vkResetCommandBuffer(win->sc_cmd, 0u);
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    g_vk.vkBeginCommandBuffer(win->sc_cmd, &bi);
+
+    vl_s3d_nd_record_dispatch(s, win->sc_cmd, slot, ped_rings, 0);
+
+    VkImageMemoryBarrier ib[2];
+    memset(ib, 0, sizeof(ib));
+    ib[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    ib[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    ib[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    ib[0].oldLayout = VL_S3D_IMAGE_LAYOUT_GENERAL;
+    ib[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC;
+    ib[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib[0].image = s->out_img;
+    ib[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    ib[0].subresourceRange.levelCount = 1u;
+    ib[0].subresourceRange.layerCount = 1u;
+
+    ib[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    ib[1].srcAccessMask = 0u;
+    ib[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ib[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ib[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST;
+    ib[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib[1].image = win->sc_imgs[img_idx];
+    ib[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    ib[1].subresourceRange.levelCount = 1u;
+    ib[1].subresourceRange.layerCount = 1u;
+    g_vk.vkCmdPipelineBarrier(win->sc_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, NULL, 0u, NULL, 2u, ib);
+    s->out_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC;
+
+    VkImageBlit blit = {0};
+    blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    blit.srcSubresource.layerCount = 1u;
+    blit.srcOffsets[1].x = (int32_t)w;
+    blit.srcOffsets[1].y = (int32_t)h;
+    blit.srcOffsets[1].z = 1;
+    blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    blit.dstSubresource.layerCount = 1u;
+    blit.dstOffsets[1].x = (int32_t)win->sc_w;
+    blit.dstOffsets[1].y = (int32_t)win->sc_h;
+    blit.dstOffsets[1].z = 1;
+    g_vk.vkCmdBlitImage(win->sc_cmd,
+                        s->out_img, VK_IMAGE_LAYOUT_TRANSFER_SRC,
+                        win->sc_imgs[img_idx], VK_IMAGE_LAYOUT_TRANSFER_DST,
+                        1u, &blit, VK_FILTER_LINEAR);
+
+    VkImageMemoryBarrier pb = {0};
+    pb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    pb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    pb.dstAccessMask = 0u;
+    pb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST;
+    pb.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    pb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pb.image = win->sc_imgs[img_idx];
+    pb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    pb.subresourceRange.levelCount = 1u;
+    pb.subresourceRange.layerCount = 1u;
+    g_vk.vkCmdPipelineBarrier(win->sc_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0u, 0u, NULL, 0u, NULL, 1u, &pb);
+
+    if (g_vk.vkEndCommandBuffer(win->sc_cmd) != VK_SUCCESS) return VL_VK_ERR_INTERNAL;
+    VkFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.waitSemaphoreCount = 1u;
+    si.pWaitSemaphores = &win->sem_acquire;
+    si.pWaitDstStageMask = &wait_stage;
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers = &win->sc_cmd;
+    si.signalSemaphoreCount = 1u;
+    si.pSignalSemaphores = &win->sem_present;
+    if (g_vk.vkQueueSubmit(c->queue, 1u, &si, win->sc_fence) != VK_SUCCESS) return VL_VK_ERR_INTERNAL;
+
+    VkPresentInfoKHR pi = {0};
+    pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    pi.waitSemaphoreCount = 1u;
+    pi.pWaitSemaphores = &win->sem_present;
+    pi.swapchainCount = 1u;
+    pi.pSwapchains = &win->swapchain;
+    pi.pImageIndices = &img_idx;
+    VkResult pr = win->vkQueuePresentKHR(c->queue, &pi);
+    if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
+        int rrc = vl_create_swapchain_resources(c, win);
+        if (rrc != VL_VK_OK) return rrc;
+    } else if (pr != VK_SUCCESS) {
+        return VL_VK_ERR_SWAPCHAIN;
+    }
+
+    s->frame_slot = (slot + 1u) % VL_S3D_FRAMES;
+    if (out_stats) {
+        VLRenderStats st = {0};
+        st.draw_calls = 7u;
         st.gpu_time_us = vl_now_us() - t0;
         *out_stats = st;
     }
