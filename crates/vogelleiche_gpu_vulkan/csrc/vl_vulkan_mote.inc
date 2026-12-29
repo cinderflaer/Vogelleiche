@@ -342,9 +342,9 @@ static void vl_mote_update_desc_sets(VLContext* c, VLMoteState* m) {
 }
 
 int32_t vl_vk_upload_mote_scene(uint64_t handle,
-                                const uint8_t* pages, uint32_t page_count,
-                                const uint8_t* splats, uint32_t splat_count,
-                                const uint8_t* hull_blocks, uint32_t hull_count,
+                                const uint8_t* pages, uint32_t pages_len, uint32_t page_count,
+                                const uint8_t* splats, uint32_t splats_len, uint32_t splat_count,
+                                const uint8_t* hull_blocks, uint32_t hull_len, uint32_t hull_count,
                                 const float* chart_f32, uint32_t chart_len) {
     VLContext* c = vl_get_ctx(handle);
     if (!c) return VL_VK_ERR_INVALID_HANDLE;
@@ -353,11 +353,17 @@ int32_t vl_vk_upload_mote_scene(uint64_t handle,
         vl_set_err("null pointer with nonzero count in vl_vk_upload_mote_scene");
         return VL_VK_ERR_INVALID_ARG;
     }
-    if ((uint64_t)page_count * VL_MOTE_PAGE_STRIDE > (uint64_t)INT32_MAX ||
-        (uint64_t)splat_count * VL_MOTE_SPLAT_STRIDE > (uint64_t)INT32_MAX ||
-        (uint64_t)hull_count * VL_MOTE_HULL_STRIDE > (uint64_t)INT32_MAX ||
-        (uint64_t)chart_len * 4ULL > (uint64_t)INT32_MAX) {
+    uint64_t p_req = (uint64_t)page_count * VL_MOTE_PAGE_STRIDE;
+    uint64_t s_req = (uint64_t)splat_count * VL_MOTE_SPLAT_STRIDE;
+    uint64_t h_req = (uint64_t)hull_count * VL_MOTE_HULL_STRIDE;
+    uint64_t c_req = (uint64_t)chart_len * 4ULL;
+    if (p_req > (uint64_t)INT32_MAX || s_req > (uint64_t)INT32_MAX ||
+        h_req > (uint64_t)INT32_MAX || c_req > (uint64_t)INT32_MAX) {
         vl_set_err("mote scene buffer exceeds safety limit");
+        return VL_VK_ERR_INVALID_ARG;
+    }
+    if ((uint64_t)pages_len < p_req || (uint64_t)splats_len < s_req || (uint64_t)hull_len < h_req) {
+        vl_set_err("mote scene byte slice shorter than count * stride");
         return VL_VK_ERR_INVALID_ARG;
     }
 
@@ -405,13 +411,12 @@ static void vl_mote_record_dispatches(VLMoteState* m, VkCommandBuffer cmd,
                                       uint32_t w, uint32_t h,
                                       uint32_t splat_count, uint32_t hull_count,
                                       uint32_t ds_idx) {
-    uint32_t px_count = w * h;
     VkDescriptorSet ds = m->ds[ds_idx];
 
-    /* 1. Clear seen, hull_depth, and ties_stats[0..4] */
+    /* 1. Clear seen, hull_depth, and ties_stats[0..4] (2D dispatch scales past 4K/8K) */
     g_vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m->clear_pipe);
     g_vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m->layout, 0u, 1u, &ds, 0u, NULL);
-    g_vk.vkCmdDispatch(cmd, (px_count + 63u) / 64u, 1u, 1u);
+    g_vk.vkCmdDispatch(cmd, (w + 7u) / 8u, (h + 7u) / 8u, 1u);
     vl_mote_cmd_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
@@ -449,7 +454,7 @@ static void vl_mote_record_dispatches(VLMoteState* m, VkCommandBuffer cmd,
 
 static int vl_mote_read_ubo_dims(const uint8_t* ubo, uint32_t ubo_len,
                                  uint32_t* out_w, uint32_t* out_h,
-                                 uint32_t* out_splats, uint32_t* out_hulls) {
+                                 uint32_t* out_splats, uint32_t* out_pages, uint32_t* out_hulls) {
     if (!ubo || ubo_len < VL_MOTE_UBO_SIZE) {
         vl_set_err("MoteFrameUniform must be at least 256 bytes");
         return VL_VK_ERR_INVALID_ARG;
@@ -464,6 +469,7 @@ static int vl_mote_read_ubo_dims(const uint8_t* ubo, uint32_t ubo_len,
     *out_w = (uint32_t)wf;
     *out_h = (uint32_t)hf;
     memcpy(out_splats, ubo + 196u, 4u);
+    memcpy(out_pages, ubo + 200u, 4u);
     memcpy(out_hulls, ubo + 204u, 4u);
     return VL_VK_OK;
 }
@@ -479,8 +485,8 @@ int32_t vl_vk_render_mote_frame(uint64_t handle,
         vl_set_err("mote compute pipelines not initialized");
         return VL_VK_ERR_PIPELINE;
     }
-    uint32_t w = 0u, h = 0u, u_splats = 0u, u_hulls = 0u;
-    int rc = vl_mote_read_ubo_dims(ubo_256b, ubo_len, &w, &h, &u_splats, &u_hulls);
+    uint32_t w = 0u, h = 0u, u_splats = 0u, u_pages = 0u, u_hulls = 0u;
+    int rc = vl_mote_read_ubo_dims(ubo_256b, ubo_len, &w, &h, &u_splats, &u_pages, &u_hulls);
     if (rc != VL_VK_OK) return rc;
     uint64_t expected = (uint64_t)w * (uint64_t)h * 4ULL;
     if (!out_rgba || (uint64_t)out_rgba_len < expected) {
@@ -489,7 +495,9 @@ int32_t vl_vk_render_mote_frame(uint64_t handle,
     }
 
     uint32_t splat_count = (u_splats < m->splat_count) ? u_splats : m->splat_count;
+    uint32_t page_count  = (u_pages < m->page_count) ? u_pages : m->page_count;
     uint32_t hull_count  = (u_hulls < m->hull_count) ? u_hulls : m->hull_count;
+    if (page_count == 0u) splat_count = 0u;
 
     if ((rc = vl_mote_ensure_scene_dummies(c, m)) != VL_VK_OK) return rc;
     if ((rc = vl_mote_ensure_targets(c, m, w, h)) != VL_VK_OK) return rc;
@@ -497,6 +505,7 @@ int32_t vl_vk_render_mote_frame(uint64_t handle,
     /* Upload uniform block (clamp counts in shader view to uploaded SSBO sizes) */
     memcpy(m->ubo_buf.mapped, ubo_256b, VL_MOTE_UBO_SIZE);
     memcpy((uint8_t*)m->ubo_buf.mapped + 196u, &splat_count, 4u);
+    memcpy((uint8_t*)m->ubo_buf.mapped + 200u, &page_count, 4u);
     memcpy((uint8_t*)m->ubo_buf.mapped + 204u, &hull_count, 4u);
 
     vl_mote_update_desc_sets(c, m);
@@ -602,11 +611,13 @@ int32_t vl_vk_window_present_mote_frame(uint64_t handle, uint64_t win_handle,
         if (rrc != VL_VK_OK) return rrc;
     }
 
-    uint32_t w = 0u, h = 0u, u_splats = 0u, u_hulls = 0u;
-    int rc = vl_mote_read_ubo_dims(ubo_256b, ubo_len, &w, &h, &u_splats, &u_hulls);
+    uint32_t w = 0u, h = 0u, u_splats = 0u, u_pages = 0u, u_hulls = 0u;
+    int rc = vl_mote_read_ubo_dims(ubo_256b, ubo_len, &w, &h, &u_splats, &u_pages, &u_hulls);
     if (rc != VL_VK_OK) return rc;
     uint32_t splat_count = (u_splats < m->splat_count) ? u_splats : m->splat_count;
+    uint32_t page_count  = (u_pages < m->page_count) ? u_pages : m->page_count;
     uint32_t hull_count  = (u_hulls < m->hull_count) ? u_hulls : m->hull_count;
+    if (page_count == 0u) splat_count = 0u;
 
     if ((rc = vl_mote_ensure_scene_dummies(c, m)) != VL_VK_OK) return rc;
     if ((rc = vl_mote_ensure_targets(c, m, w, h)) != VL_VK_OK) return rc;
@@ -616,6 +627,9 @@ int32_t vl_vk_window_present_mote_frame(uint64_t handle, uint64_t win_handle,
     if (g_vk.vkWaitForFences(c->device, 1u, &win->sc_fence, VK_TRUE, 5000000000ULL) != VK_SUCCESS) {
         vl_set_err("mote window vkWaitForFences failed");
         return VL_VK_ERR_DEVICE_LOST;
+    }
+    if (m->ties_buf.mapped) {
+        memcpy(m->last_stats, m->ties_buf.mapped, 16u);
     }
 
     uint32_t img_idx = 0u;
@@ -633,6 +647,7 @@ int32_t vl_vk_window_present_mote_frame(uint64_t handle, uint64_t win_handle,
 
     memcpy(m->ubo_buf.mapped, ubo_256b, VL_MOTE_UBO_SIZE);
     memcpy((uint8_t*)m->ubo_buf.mapped + 196u, &splat_count, 4u);
+    memcpy((uint8_t*)m->ubo_buf.mapped + 200u, &page_count, 4u);
     memcpy((uint8_t*)m->ubo_buf.mapped + 204u, &hull_count, 4u);
     vl_mote_update_desc_sets(c, m);
 

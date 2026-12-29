@@ -487,7 +487,7 @@ priv fn mote_unpack_splat_pos(
 }
 
 /// Emits SPIR-V 1.3 compute shader clearing `seen` (2x u32/px), `hull_depth` (u32/px),
-/// and `ties_stats[0..4]`. LocalSize: `(64, 1, 1)`.
+/// and `ties_stats[0..4]`. LocalSize: `(8, 8, 1)` (scales past 4K/8K within 65535 group limit).
 pub fn mote_clear_comp_spv() -> Vec<u8> {
     let b = SpirvBuilder.new()
     b.capability(CAP_SHADER)
@@ -505,18 +505,30 @@ pub fn mote_clear_comp_spv() -> Vec<u8> {
     let main_id = b.alloc_id()
     b.name(main_id, "main")
     b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [t.gl_gid])
-    b.exec_mode_local_size(main_id, MOTE_LOCAL_SIZE_CLEAR, 1, 1)
+    b.exec_mode_local_size(main_id, MOTE_LOCAL_SIZE_SHADE_X, MOTE_LOCAL_SIZE_SHADE_Y, 1)
 
     let entry_lbl = b.alloc_id()
+    let clear_px_lbl = b.alloc_id()
     let clear_hdr_lbl = b.alloc_id()
     let clear_hdr_merge = b.alloc_id()
-    let clear_px_lbl = b.alloc_id()
     let done_lbl = b.alloc_id()
 
     b.begin_fn(t.void_ty, t.fn_ty, main_id)
     b.label(entry_lbl)
 
-    let idx = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_in_u32, t.gl_gid, [c_u0]))
+    let px_x = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_in_u32, t.gl_gid, [c_u0]))
+    let px_y = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_in_u32, t.gl_gid, [c_u1]))
+    let w_f = mote_load_ubo_f32(mut b, t, c_i0, c_i2, c_i3)
+    let h_f = mote_load_ubo_f32(mut b, t, c_i0, c_i3, c_i3)
+    let w_u = mote_op_ftou(mut b, t.u32_ty, w_f)
+    let h_u = mote_op_ftou(mut b, t.u32_ty, h_f)
+    let in_bounds = b.op_logical_and(t.bool_ty, b.op_ult(t.bool_ty, px_x, w_u), b.op_ult(t.bool_ty, px_y, h_u))
+
+    b.op_selection_merge(done_lbl)
+    b.op_branch_cond(in_bounds, clear_px_lbl, done_lbl)
+
+    b.label(clear_px_lbl)
+    let idx = b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, px_y, w_u), px_x)
     let is_hdr = b.op_ult(t.bool_ty, idx, c_u4)
     b.op_selection_merge(clear_hdr_merge)
     b.op_branch_cond(is_hdr, clear_hdr_lbl, clear_hdr_merge)
@@ -526,17 +538,6 @@ pub fn mote_clear_comp_spv() -> Vec<u8> {
     b.op_branch(clear_hdr_merge)
 
     b.label(clear_hdr_merge)
-    let w_f = mote_load_ubo_f32(mut b, t, c_i0, c_i2, c_i3)
-    let h_f = mote_load_ubo_f32(mut b, t, c_i0, c_i3, c_i3)
-    let w_u = mote_op_ftou(mut b, t.u32_ty, w_f)
-    let h_u = mote_op_ftou(mut b, t.u32_ty, h_f)
-    let px_count = b.op_imul(t.u32_ty, w_u, h_u)
-    let in_bounds = b.op_ult(t.bool_ty, idx, px_count)
-
-    b.op_selection_merge(done_lbl)
-    b.op_branch_cond(in_bounds, clear_px_lbl, done_lbl)
-
-    b.label(clear_px_lbl)
     let s_off = b.op_imul(t.u32_ty, idx, c_u2)
     b.op_store(b.op_access_chain(t.ptr_ssbo_u32, t.seen_var, [c_i0, s_off]), c_u0)
     b.op_store(b.op_access_chain(t.ptr_ssbo_u32, t.seen_var, [c_i0, b.op_iadd(t.u32_ty, s_off, c_u1)]), c_u0)
