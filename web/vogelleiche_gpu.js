@@ -6099,8 +6099,8 @@ void main() {
   if (tHit <= zNear || tHit >= zFar) discard;
   vec3 off = ray * tHit - v_rel;
   float r2 = dot(off, off) / max(v_rad * v_rad, 1e-8);
-  if (r2 > 0.88) discard;
-  float tShell = tHit + clamp(v_rad * 0.72, 0.02, max(0.08, tHit * 0.045));
+  if (r2 >= 1.0) discard;
+  float tShell = tHit + clamp(v_rad * 0.68, 0.02, max(0.08, tHit * 0.045));
   gl_FragDepth = clamp(log(1.0 + tShell / zNear) / log(1.0 + zFar / zNear), 0.0, 0.9997);
   o_dummy = vec4(0.0);
 }`
@@ -6200,7 +6200,7 @@ void main() {
   vec4 c0 = texelFetch(u_alb_tex, p, 0);
   vec4 c1 = texelFetch(u_nrm_tex, p, 0);
   vec4 c2 = texelFetch(u_mat_tex, p, 0);
-  const float W_MIN = 0.014;
+  const float W_MIN = 0.002;
   if (c0.a < W_MIN && closingOn) {
     vec4 s0 = vec4(0.0); vec4 s1 = vec4(0.0); vec4 s2 = vec4(0.0);
     int hits = 0;
@@ -6287,9 +6287,9 @@ void main() {
       float strata = sin(wpos.y * 2.6 + n0 * 3.8) * cliffW;
       grad.y += strata * 0.35;
       vec3 tGrad = grad - n * dot(grad, n);
-      n = normalize(n + tGrad * (0.24 * dFade * (0.35 + 0.65 * rough)));
-      albedo *= (1.0 + ((n0 - 0.5) * 0.22 + strata * 0.06) * dFade);
-      rough = clamp(rough + (n0 - 0.5) * 0.14 * dFade, 0.08, 0.96);
+      n = normalize(n + tGrad * (0.36 * dFade * (0.35 + 0.65 * rough)));
+      albedo *= (1.0 + ((n0 - 0.5) * 0.28 + strata * 0.08) * dFade);
+      rough = clamp(rough + (n0 - 0.5) * 0.16 * dFade, 0.08, 0.96);
     }
     if (u_dims.z < 0.5 && !noShadows) {
       sh = m_caldera_shadow(wpos, sunDir);
@@ -6318,12 +6318,11 @@ void main() {
   vec3 fogCol = mix(vec3(0.24, 0.13, 0.24), sunTint * 0.52, pow(max(1e-5, dot(rayDir, sunDir)), 8.0) * 0.55);
   col = mix(col, fogCol, hz);
 
-  // Smooth analytical shoreline transition where Caldera glacial lake meets underwater stone.
+  // Smooth analytical shoreline transition where Caldera glacial lake meets wet underwater stone.
   if (hasLake && tLake < tHit) {
     float waterDepth = max(0.0, -(u_eye.y + ray.y * tHit));
-    float shoreBlend = smoothstep(0.0, 0.38, waterDepth);
-    float foam = (1.0 - smoothstep(0.0, 0.12, waterDepth)) * 0.10;
-    col = mix(col * 0.72, lakeCol, shoreBlend) + vec3(foam);
+    float shoreBlend = smoothstep(0.0, 0.34, waterDepth);
+    col = mix(col * 0.64, lakeCol, shoreBlend);
   }
   o_col = vec4(m_agx(col * u_params.w), 1.0);
 }`
