@@ -1,0 +1,460 @@
+namespace vogelleiche_shader
+
+// Helper: declare the 80-byte std140 GpuShadowUniforms struct and uniform variable.
+priv fn emit_shadow_uniforms_block(
+    mut b: SpirvBuilder,
+    vec4_ty: u32,
+    mat4_ty: u32,
+    binding: u32,
+) -> (u32, u32) {
+    let sh_struct = b.type_struct([mat4_ty, vec4_ty])
+    b.name(sh_struct, "GpuShadowUniforms")
+    b.decorate(sh_struct, DECO_BLOCK)
+    b.member_decorate(sh_struct, 0, DECO_COL_MAJOR)
+    b.member_decorate1(sh_struct, 0, DECO_MATRIX_STRIDE, 16)
+    b.member_decorate1(sh_struct, 0, DECO_OFFSET, 0)
+    b.member_decorate1(sh_struct, 1, DECO_OFFSET, 64)
+    let ptr_sh = b.type_ptr(SC_UNIFORM, sh_struct)
+    let sh_var = b.global_var(ptr_sh, SC_UNIFORM)
+    b.name(sh_var, "u_shadow")
+    b.decorate1(sh_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(sh_var, DECO_BINDING, binding)
+    (sh_var, sh_struct)
+}
+
+priv fn emit_sampler2d(
+    mut b: SpirvBuilder,
+    ptr_sampled_img: u32,
+    binding: u32,
+    label: str,
+) -> u32 {
+    let v = b.global_var(ptr_sampled_img, SC_UNIFORM_CONSTANT)
+    b.name(v, label)
+    b.decorate1(v, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(v, DECO_BINDING, binding)
+    v
+}
+
+/// Emits the SPIR-V 1.3 depth-only vertex shader for shadow map generation.
+///
+/// Entry point: `"main"`. Reads `GpuVertex3d` `loc0=pos(vec3)` and UBO `set=0, binding=0`
+/// (`GpuShadowUniforms`, 80 bytes; `light_view_proj` @ 0).
+pub fn shadow_depth_vert_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let fn_ty = b.type_fn_void(void_ty)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+    let mat4_ty = b.type_mat(vec4_ty, 4)
+
+    let ptr_in_vec3 = b.type_ptr(SC_INPUT, vec3_ty)
+    let ptr_out_vec4 = b.type_ptr(SC_OUTPUT, vec4_ty)
+    let ptr_ubo_mat4 = b.type_ptr(SC_UNIFORM, mat4_ty)
+
+    let (sh_var, _) = emit_shadow_uniforms_block(mut b, vec4_ty, mat4_ty, 0)
+    let c_i0 = b.const_i32(i32_ty, 0)
+    let c_f1 = b.const_f32(f32_ty, 1.0)
+
+    let in_pos = b.global_var(ptr_in_vec3, SC_INPUT)
+    b.decorate1(in_pos, DECO_LOCATION, 0)
+    b.name(in_pos, "in_pos")
+
+    let gl_pos = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(gl_pos, DECO_BUILT_IN, BUILTIN_POSITION)
+    b.name(gl_pos, "gl_Position")
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_VERTEX, main_id, "main", [in_pos, gl_pos])
+
+    let entry_lbl = b.alloc_id()
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let pos = b.op_load(vec3_ty, in_pos)
+    let pos4 = b.op_composite_construct(vec4_ty, [
+        b.op_extract(f32_ty, pos, 0),
+        b.op_extract(f32_ty, pos, 1),
+        b.op_extract(f32_ty, pos, 2),
+        c_f1,
+    ])
+    let lvp = b.op_load(mat4_ty, b.op_access_chain(ptr_ubo_mat4, sh_var, [c_i0]))
+    let clip = b.op_mat_mul_vec(vec4_ty, lvp, pos4)
+    b.op_store(gl_pos, clip)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits the SPIR-V 1.3 vertex shader for textured, shadowed 3D PBR rendering.
+///
+/// Shares the exact `GpuVertex3d` (48B) and `GpuSceneUniforms` (`0:0`, 176B) interface as
+/// `pbr_3d_vert_spv()`.
+pub fn pbr_3d_textured_vert_spv() -> Vec<u8> {
+    pbr_3d_vert_spv()
+}
+
+/// Emits the SPIR-V 1.3 fragment shader for textured Cook-Torrance GGX PBR with 3x3 PCF shadows.
+///
+/// Descriptor bindings (`set=0`):
+/// - `binding=0`: `GpuSceneUniforms` UBO (176B)
+/// - `binding=1`: `GpuShadowUniforms` UBO (80B)
+/// - `binding=2`: Albedo `sampler2D` (multiplies vertex color RGB; 1x1 white = fallback)
+/// - `binding=3`: Metallic-Roughness `sampler2D` (G=roughness, B=metallic multipliers; 1x1 white = fallback)
+/// - `binding=4`: Shadow Map depth `sampler2D` (3x3 PCF on directional sun light)
+pub fn pbr_3d_textured_frag_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    let ext = b.ext_inst_import("GLSL.std.450")
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let bool_ty = b.type_bool()
+    let fn_ty = b.type_fn_void(void_ty)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+
+    let img_2d_ty = b.type_image_2d(f32_ty)
+    let sampled_img_ty = b.type_sampled_image(img_2d_ty)
+    let ptr_sampled_img = b.type_ptr(SC_UNIFORM_CONSTANT, sampled_img_ty)
+
+    let ptr_in_vec2 = b.type_ptr(SC_INPUT, vec2_ty)
+    let ptr_in_vec3 = b.type_ptr(SC_INPUT, vec3_ty)
+    let ptr_in_vec4 = b.type_ptr(SC_INPUT, vec4_ty)
+    let ptr_out_vec4 = b.type_ptr(SC_OUTPUT, vec4_ty)
+    let ptr_ubo_vec4 = b.type_ptr(SC_UNIFORM, vec4_ty)
+
+    let (ubo_var, mat4_ty, _) = emit_scene_uniforms_block(mut b, f32_ty, vec4_ty)
+    let ptr_ubo_mat4 = b.type_ptr(SC_UNIFORM, mat4_ty)
+    let (sh_var, _) = emit_shadow_uniforms_block(mut b, vec4_ty, mat4_ty, 1)
+
+    let tex_albedo = emit_sampler2d(mut b, ptr_sampled_img, 2, "u_albedo")
+    let tex_mr = emit_sampler2d(mut b, ptr_sampled_img, 3, "u_mr")
+    let tex_shadow = emit_sampler2d(mut b, ptr_sampled_img, 4, "u_shadow_map")
+
+    let in_world_pos = b.global_var(ptr_in_vec3, SC_INPUT)
+    b.decorate1(in_world_pos, DECO_LOCATION, 0)
+    let in_normal = b.global_var(ptr_in_vec3, SC_INPUT)
+    b.decorate1(in_normal, DECO_LOCATION, 1)
+    let in_uv = b.global_var(ptr_in_vec2, SC_INPUT)
+    b.decorate1(in_uv, DECO_LOCATION, 2)
+    let in_color = b.global_var(ptr_in_vec4, SC_INPUT)
+    b.decorate1(in_color, DECO_LOCATION, 3)
+    let out_color = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(out_color, DECO_LOCATION, 0)
+
+    let c_i0 = b.const_i32(i32_ty, 0)
+    let c_i1 = b.const_i32(i32_ty, 1)
+    let c_i2 = b.const_i32(i32_ty, 2)
+    let c_i3 = b.const_i32(i32_ty, 3)
+    let c_i4 = b.const_i32(i32_ty, 4)
+    let c_i5 = b.const_i32(i32_ty, 5)
+    let c_i6 = b.const_i32(i32_ty, 6)
+    let c_i7 = b.const_i32(i32_ty, 7)
+
+    let c0 = b.const_f32(f32_ty, 0.0)
+    let c_neg1 = b.const_f32(f32_ty, -1.0)
+    let c_half = b.const_f32(f32_ty, 0.5)
+    let c_inv9 = b.const_f32(f32_ty, 0.11111111)
+    let c_eps = b.const_f32(f32_ty, 0.0001)
+    let c_f04 = b.const_f32(f32_ty, 0.04)
+    let c_rough_min = b.const_f32(f32_ty, 0.05)
+    let c_exp_min = b.const_f32(f32_ty, 0.01)
+    let c1 = b.const_f32(f32_ty, 1.0)
+    let c4 = b.const_f32(f32_ty, 4.0)
+    let c5 = b.const_f32(f32_ty, 5.0)
+    let c8 = b.const_f32(f32_ty, 8.0)
+    let c_pi = b.const_f32(f32_ty, 3.14159265)
+    let c_inv_gamma = b.const_f32(f32_ty, 0.45454545)
+    let c_aces_a = b.const_f32(f32_ty, 2.51)
+    let c_aces_b = b.const_f32(f32_ty, 0.03)
+    let c_aces_c = b.const_f32(f32_ty, 2.43)
+    let c_aces_d = b.const_f32(f32_ty, 0.59)
+    let c_aces_e = b.const_f32(f32_ty, 0.14)
+
+    let c_vec0 = b.const_composite(vec3_ty, [c0, c0, c0])
+    let c_vec1 = b.const_composite(vec3_ty, [c1, c1, c1])
+    let c_vec_eps = b.const_composite(vec3_ty, [c_eps, c_eps, c_eps])
+    let c_vec_f04 = b.const_composite(vec3_ty, [c_f04, c_f04, c_f04])
+    let c_vec_inv_gamma = b.const_composite(vec3_ty, [c_inv_gamma, c_inv_gamma, c_inv_gamma])
+    let c_vec_aces_a = b.const_composite(vec3_ty, [c_aces_a, c_aces_a, c_aces_a])
+    let c_vec_aces_b = b.const_composite(vec3_ty, [c_aces_b, c_aces_b, c_aces_b])
+    let c_vec_aces_c = b.const_composite(vec3_ty, [c_aces_c, c_aces_c, c_aces_c])
+    let c_vec_aces_d = b.const_composite(vec3_ty, [c_aces_d, c_aces_d, c_aces_d])
+    let c_vec_aces_e = b.const_composite(vec3_ty, [c_aces_e, c_aces_e, c_aces_e])
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_FRAGMENT, main_id, "main", [in_world_pos, in_normal, in_uv, in_color, out_color])
+    b.exec_mode(main_id, EXEC_MODE_ORIGIN_UPPER_LEFT)
+
+    let entry_lbl = b.alloc_id()
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let world_pos = b.op_load(vec3_ty, in_world_pos)
+    let raw_normal = b.op_load(vec3_ty, in_normal)
+    let uv = b.op_load(vec2_ty, in_uv)
+    let vcol = b.op_load(vec4_ty, in_color)
+
+    // Sample albedo & metallic-roughness maps (1x1 white acts as neutral fallback).
+    let albedo_s = b.op_load(sampled_img_ty, tex_albedo)
+    let albedo_tex = b.op_image_sample_implicit_lod(vec4_ty, albedo_s, uv)
+    let mr_s = b.op_load(sampled_img_ty, tex_mr)
+    let mr_tex = b.op_image_sample_implicit_lod(vec4_ty, mr_s, uv)
+    let sh_s = b.op_load(sampled_img_ty, tex_shadow)
+
+    let vcol_rgb = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, vcol, 0),
+        b.op_extract(f32_ty, vcol, 1),
+        b.op_extract(f32_ty, vcol, 2),
+    ])
+    let tex_rgb = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, albedo_tex, 0),
+        b.op_extract(f32_ty, albedo_tex, 1),
+        b.op_extract(f32_ty, albedo_tex, 2),
+    ])
+    let albedo = b.op_fmul(vec3_ty, vcol_rgb, tex_rgb)
+    let ca = b.op_fmul(f32_ty, b.op_extract(f32_ty, vcol, 3), b.op_extract(f32_ty, albedo_tex, 3))
+
+    let cam_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i1]))
+    let sun_dir_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i2]))
+    let sun_col_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i3]))
+    let pt_pos_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i4]))
+    let pt_col_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i5]))
+    let fog_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i6]))
+    let params_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i7]))
+
+    let light_vp = b.op_load(mat4_ty, b.op_access_chain(ptr_ubo_mat4, sh_var, [c_i0]))
+    let sh_params = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, sh_var, [c_i1]))
+
+    let cam_pos = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, cam_v4, 0),
+        b.op_extract(f32_ty, cam_v4, 1),
+        b.op_extract(f32_ty, cam_v4, 2),
+    ])
+    let sun_dir_raw = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, sun_dir_v4, 0),
+        b.op_extract(f32_ty, sun_dir_v4, 1),
+        b.op_extract(f32_ty, sun_dir_v4, 2),
+    ])
+    let sun_intensity = b.op_extract(f32_ty, sun_dir_v4, 3)
+    let sun_col = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, sun_col_v4, 0),
+        b.op_extract(f32_ty, sun_col_v4, 1),
+        b.op_extract(f32_ty, sun_col_v4, 2),
+    ])
+    let ambient_strength = b.op_extract(f32_ty, sun_col_v4, 3)
+
+    let pt_pos = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, pt_pos_v4, 0),
+        b.op_extract(f32_ty, pt_pos_v4, 1),
+        b.op_extract(f32_ty, pt_pos_v4, 2),
+    ])
+    let pt_radius = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, pt_pos_v4, 3), c_eps)
+    let pt_col = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, pt_col_v4, 0),
+        b.op_extract(f32_ty, pt_col_v4, 1),
+        b.op_extract(f32_ty, pt_col_v4, 2),
+    ])
+    let pt_intensity = b.op_extract(f32_ty, pt_col_v4, 3)
+
+    let fog_col = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, fog_v4, 0),
+        b.op_extract(f32_ty, fog_v4, 1),
+        b.op_extract(f32_ty, fog_v4, 2),
+    ])
+    let fog_density = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, fog_v4, 3), c0)
+
+    let metallic_raw = b.op_fmul(f32_ty, b.op_extract(f32_ty, params_v4, 0), b.op_extract(f32_ty, mr_tex, 2))
+    let roughness_raw = b.op_fmul(f32_ty, b.op_extract(f32_ty, params_v4, 1), b.op_extract(f32_ty, mr_tex, 1))
+    let metallic = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, metallic_raw, c0, c1)
+    let roughness = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, roughness_raw, c_rough_min, c1)
+    let exposure = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, params_v4, 2), c_exp_min)
+
+    let n = b.op_ext1(vec3_ty, ext, GLSL_NORMALIZE, raw_normal)
+    let view_vec = b.op_fsub(vec3_ty, cam_pos, world_pos)
+    let view_dist = b.op_ext1(f32_ty, ext, GLSL_LENGTH, view_vec)
+    let v = b.op_ext1(vec3_ty, ext, GLSL_NORMALIZE, view_vec)
+
+    let metallic_v = b.op_composite_construct(vec3_ty, [metallic, metallic, metallic])
+    let f0 = b.op_ext3(vec3_ty, ext, GLSL_F_MIX, c_vec_f04, albedo, metallic_v)
+
+    // 3x3 PCF shadow map sampling on directional sun light.
+    let wp4 = b.op_composite_construct(vec4_ty, [
+        b.op_extract(f32_ty, world_pos, 0),
+        b.op_extract(f32_ty, world_pos, 1),
+        b.op_extract(f32_ty, world_pos, 2),
+        c1,
+    ])
+    let sh_clip = b.op_mat_mul_vec(vec4_ty, light_vp, wp4)
+    let sh_w = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, sh_clip, 3), c_eps)
+    let sh_px = b.op_fdiv(f32_ty, b.op_extract(f32_ty, sh_clip, 0), sh_w)
+    let sh_py = b.op_fdiv(f32_ty, b.op_extract(f32_ty, sh_clip, 1), sh_w)
+    let sh_pz = b.op_fdiv(f32_ty, b.op_extract(f32_ty, sh_clip, 2), sh_w)
+    let sh_u = b.op_fadd(f32_ty, b.op_fmul(f32_ty, sh_px, c_half), c_half)
+    let sh_v = b.op_fadd(f32_ty, b.op_fmul(f32_ty, sh_py, c_half), c_half)
+    let sh_bias = b.op_extract(f32_ty, sh_params, 0)
+    let sh_inv_w = b.op_extract(f32_ty, sh_params, 1)
+    let sh_inv_h = b.op_extract(f32_ty, sh_params, 2)
+    let sh_strength = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_extract(f32_ty, sh_params, 3), c0, c1)
+    let sh_ref = b.op_fsub(f32_ty, sh_pz, sh_bias)
+
+    let offsets: [u32; 3] = [c_neg1, c0, c1]
+    let pcf_sum = c0
+    for iy in 0..3 {
+        let oy = b.op_fmul(f32_ty, offsets[iy], sh_inv_h)
+        let tv = b.op_fadd(f32_ty, sh_v, oy)
+        for ix in 0..3 {
+            let ox = b.op_fmul(f32_ty, offsets[ix], sh_inv_w)
+            let tu = b.op_fadd(f32_ty, sh_u, ox)
+            let tcoord = b.op_composite_construct(vec2_ty, [tu, tv])
+            let tap_rgba = b.op_image_sample_implicit_lod(vec4_ty, sh_s, tcoord)
+            let tap_d = b.op_extract(f32_ty, tap_rgba, 0)
+            let lit_cond = b.op_ford_lte(bool_ty, sh_ref, tap_d)
+            let tap_lit = b.op_select(f32_ty, lit_cond, c1, c0)
+            pcf_sum = b.op_fadd(f32_ty, pcf_sum, tap_lit)
+        }
+    }
+    let pcf_avg = b.op_fmul(f32_ty, pcf_sum, c_inv9)
+    let in_u = b.op_logical_and(bool_ty, b.op_ford_gte(bool_ty, sh_u, c0), b.op_ford_lte(bool_ty, sh_u, c1))
+    let in_v = b.op_logical_and(bool_ty, b.op_ford_gte(bool_ty, sh_v, c0), b.op_ford_lte(bool_ty, sh_v, c1))
+    let in_z = b.op_logical_and(bool_ty, b.op_ford_gte(bool_ty, sh_pz, c0), b.op_ford_lte(bool_ty, sh_pz, c1))
+    let in_bounds = b.op_logical_and(bool_ty, b.op_logical_and(bool_ty, in_u, in_v), in_z)
+    let vis_raw = b.op_select(f32_ty, in_bounds, pcf_avg, c1)
+    let sun_vis = b.op_ext3(f32_ty, ext, GLSL_F_MIX, c1, vis_raw, sh_strength)
+
+    let sun_l = b.op_ext1(vec3_ty, ext, GLSL_NORMALIZE, sun_dir_raw)
+    let sun_rad = b.op_vec_scale(vec3_ty, sun_col, b.op_fmul(f32_ty, sun_intensity, sun_vis))
+    let lo_sun = emit_ggx_light(
+        mut b, ext, f32_ty, vec3_ty, n, v, sun_l, sun_rad, albedo, f0, metallic, roughness,
+        c0, c1, c_eps, c_pi, c4, c5, c8, c_vec1,
+    )
+
+    let pt_vec = b.op_fsub(vec3_ty, pt_pos, world_pos)
+    let pt_dist = b.op_ext1(f32_ty, ext, GLSL_LENGTH, pt_vec)
+    let pt_l = b.op_ext1(vec3_ty, ext, GLSL_NORMALIZE, pt_vec)
+    let pt_ratio = b.op_fdiv(f32_ty, pt_dist, pt_radius)
+    let pt_falloff_lin = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_fsub(f32_ty, c1, pt_ratio), c0, c1)
+    let pt_atten = b.op_fmul(f32_ty, pt_falloff_lin, pt_falloff_lin)
+    let pt_rad = b.op_vec_scale(vec3_ty, pt_col, b.op_fmul(f32_ty, pt_intensity, pt_atten))
+    let lo_pt = emit_ggx_light(
+        mut b, ext, f32_ty, vec3_ty, n, v, pt_l, pt_rad, albedo, f0, metallic, roughness,
+        c0, c1, c_eps, c_pi, c4, c5, c8, c_vec1,
+    )
+
+    let ambient = b.op_vec_scale(vec3_ty, albedo, ambient_strength)
+    let lit = b.op_fadd(vec3_ty, ambient, b.op_fadd(vec3_ty, lo_sun, lo_pt))
+
+    let neg_fd = b.op_fneg(f32_ty, b.op_fmul(f32_ty, view_dist, fog_density))
+    let fog_trans = b.op_ext1(f32_ty, ext, GLSL_EXP, neg_fd)
+    let fog_f = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_fsub(f32_ty, c1, fog_trans), c0, c1)
+    let fog_fv = b.op_composite_construct(vec3_ty, [fog_f, fog_f, fog_f])
+    let fogged = b.op_ext3(vec3_ty, ext, GLSL_F_MIX, lit, fog_col, fog_fv)
+
+    let hdr = b.op_vec_scale(vec3_ty, fogged, exposure)
+    let num = b.op_fmul(vec3_ty, hdr, b.op_fadd(vec3_ty, b.op_fmul(vec3_ty, c_vec_aces_a, hdr), c_vec_aces_b))
+    let den = b.op_fadd(vec3_ty, b.op_fmul(vec3_ty, hdr, b.op_fadd(vec3_ty, b.op_fmul(vec3_ty, c_vec_aces_c, hdr), c_vec_aces_d)), c_vec_aces_e)
+    let mapped = b.op_ext3(vec3_ty, ext, GLSL_F_CLAMP, b.op_fdiv(vec3_ty, num, den), c_vec0, c_vec1)
+
+    let safe_mapped = b.op_ext2(vec3_ty, ext, GLSL_F_MAX, mapped, c_vec_eps)
+    let srgb = b.op_ext2(vec3_ty, ext, GLSL_POW, safe_mapped, c_vec_inv_gamma)
+
+    let out_rgba = b.op_composite_construct(vec4_ty, [
+        b.op_extract(f32_ty, srgb, 0),
+        b.op_extract(f32_ty, srgb, 1),
+        b.op_extract(f32_ty, srgb, 2),
+        ca,
+    ])
+    b.op_store(out_color, out_rgba)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits the SPIR-V 1.3 vertex shader for textured 2D sprites matching `GpuVertex2d` (32B).
+pub fn sprite_2d_textured_vert_spv() -> Vec<u8> {
+    quad_2d_vert_spv()
+}
+
+/// Emits the SPIR-V 1.3 fragment shader for textured 2D sprites (`sampler2D` at `set=0, binding=0`).
+pub fn sprite_2d_textured_frag_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let fn_ty = b.type_fn_void(void_ty)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+
+    let img_2d_ty = b.type_image_2d(f32_ty)
+    let sampled_img_ty = b.type_sampled_image(img_2d_ty)
+    let ptr_sampled_img = b.type_ptr(SC_UNIFORM_CONSTANT, sampled_img_ty)
+
+    let ptr_in_vec2 = b.type_ptr(SC_INPUT, vec2_ty)
+    let ptr_in_vec4 = b.type_ptr(SC_INPUT, vec4_ty)
+    let ptr_out_vec4 = b.type_ptr(SC_OUTPUT, vec4_ty)
+
+    let tex_sprite = emit_sampler2d(mut b, ptr_sampled_img, 0, "u_sprite_tex")
+
+    let in_uv = b.global_var(ptr_in_vec2, SC_INPUT)
+    b.decorate1(in_uv, DECO_LOCATION, 0)
+    let in_color = b.global_var(ptr_in_vec4, SC_INPUT)
+    b.decorate1(in_color, DECO_LOCATION, 1)
+    let out_color = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(out_color, DECO_LOCATION, 0)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_FRAGMENT, main_id, "main", [in_uv, in_color, out_color])
+    b.exec_mode(main_id, EXEC_MODE_ORIGIN_UPPER_LEFT)
+
+    let entry_lbl = b.alloc_id()
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let uv = b.op_load(vec2_ty, in_uv)
+    let color = b.op_load(vec4_ty, in_color)
+    let s_img = b.op_load(sampled_img_ty, tex_sprite)
+    let texel = b.op_image_sample_implicit_lod(vec4_ty, s_img, uv)
+    let out_rgba = b.op_fmul(vec4_ty, texel, color)
+    b.op_store(out_color, out_rgba)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Returns `shadow_depth_vert_spv()` wrapped as a `Shader`.
+pub fn shadow_depth_vert_shader() -> Shader {
+    Shader.from_spirv(shadow_depth_vert_spv(), "shaders/builtin/shadow_depth.vert.spv")
+}
+
+/// Returns `pbr_3d_textured_vert_spv()` wrapped as a `Shader`.
+pub fn pbr_3d_textured_vert_shader() -> Shader {
+    Shader.from_spirv(pbr_3d_textured_vert_spv(), "shaders/builtin/pbr_3d_textured.vert.spv")
+}
+
+/// Returns `pbr_3d_textured_frag_spv()` wrapped as a `Shader`.
+pub fn pbr_3d_textured_frag_shader() -> Shader {
+    Shader.from_spirv(pbr_3d_textured_frag_spv(), "shaders/builtin/pbr_3d_textured.frag.spv")
+}
+
+/// Returns `sprite_2d_textured_vert_spv()` wrapped as a `Shader`.
+pub fn sprite_2d_textured_vert_shader() -> Shader {
+    Shader.from_spirv(sprite_2d_textured_vert_spv(), "shaders/builtin/sprite_2d_textured.vert.spv")
+}
+
+/// Returns `sprite_2d_textured_frag_spv()` wrapped as a `Shader`.
+pub fn sprite_2d_textured_frag_shader() -> Shader {
+    Shader.from_spirv(sprite_2d_textured_frag_spv(), "shaders/builtin/sprite_2d_textured.frag.spv")
+}
