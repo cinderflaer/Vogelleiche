@@ -1,0 +1,163 @@
+namespace vogelleiche_svg3d
+
+// 3D separable cubic B-Spline IIR prefilter (Unser, Aldroubi, Eden 1993;
+// Ruijters & Thevenaz 2012) matching Sigg & Hadwiger 8-tap GPU evaluation.
+//
+// Exact pole: z1 = sqrt(3) - 2 = -0.2679491924311227
+// Exact gain: lambda = (1 - z1) * (1 - 1 / z1) = 6.0
+
+pub const BSPLINE_Z1: f64 = -0.2679491924311227
+pub const BSPLINE_GAIN: f64 = 6.0
+
+priv fn initial_causal_coeff(line: [f64], n: u64) -> f64 {
+    // Whole-sample mirror boundary condition (truncation error < 1e-9 after 18 terms)
+    let horizon = if n < 24 { n } else { 24 }
+    let sum = line[0]
+    let zn = BSPLINE_Z1
+    for k in 1..horizon {
+        sum += zn * line[k]
+        zn *= BSPLINE_Z1
+    }
+    sum
+}
+
+priv fn prefilter_1d_inplace(mut line: [f64], n: u64) {
+    if n <= 1 { return }
+    // Scale by lambda = 6.0 so reconstructed weights sum to exact input samples
+    for i in 0..n {
+        line[i] = line[i] * BSPLINE_GAIN
+    }
+    // Causal forward pass
+    line[0] = initial_causal_coeff(line, n)
+    for k in 1..n {
+        line[k] = line[k] + BSPLINE_Z1 * line[k - 1]
+    }
+    // Anti-causal backward pass (exact whole-sample mirror init)
+    let z1 = BSPLINE_Z1
+    line[n - 1] = (z1 / (z1 * z1 - 1.0)) * (line[n - 1] + z1 * line[n - 2])
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        line[i] = z1 * (line[i + 1] - line[i])
+    }
+}
+
+/// Apply exact 3D separable cubic B-Spline IIR prefilter in-place over a Z-major volume
+/// (`idx = (z * res_y + y) * res_x + x`). Returns max absolute coefficient value.
+pub fn prefilter_bspline_3d(mut data: [f32], rx: u32, ry: u32, rz: u32) -> f32 {
+    let nx = rx.to_u64()
+    let ny = ry.to_u64()
+    let nz = rz.to_u64()
+    let max_dim = nx
+    if ny > max_dim { max_dim = ny }
+    if nz > max_dim { max_dim = nz }
+    let line: Vec<f64> = Vec.filled(max_dim, 0.0)
+
+    // Pass 1: X lines
+    for z in 0..nz {
+        let z_off = z * ny * nx
+        for y in 0..ny {
+            let base = z_off + y * nx
+            for x in 0..nx {
+                line[x] = data[base + x].to_f64()
+            }
+            prefilter_1d_inplace(mut line.view_of_mut(), nx)
+            for x in 0..nx {
+                data[base + x] = line[x].to_f32()
+            }
+        }
+    }
+
+    // Pass 2: Y lines
+    for z in 0..nz {
+        let z_off = z * ny * nx
+        for x in 0..nx {
+            for y in 0..ny {
+                line[y] = data[z_off + y * nx + x].to_f64()
+            }
+            prefilter_1d_inplace(mut line.view_of_mut(), ny)
+            for y in 0..ny {
+                data[z_off + y * nx + x] = line[y].to_f32()
+            }
+        }
+    }
+
+    // Pass 3: Z lines
+    let stride_z = ny * nx
+    for y in 0..ny {
+        let y_off = y * nx
+        for x in 0..nx {
+            let base = y_off + x
+            for z in 0..nz {
+                line[z] = data[base + z * stride_z].to_f64()
+            }
+            prefilter_1d_inplace(mut line.view_of_mut(), nz)
+            for z in 0..nz {
+                data[base + z * stride_z] = line[z].to_f32()
+            }
+        }
+    }
+
+    let max_abs: f32 = 0.0
+    for i in 0..data.len() {
+        let a = abs_f32(data[i])
+        if a > max_abs { max_abs = a }
+    }
+    max_abs
+}
+
+priv fn bspline_weights(f: f32) -> (f32, f32, f32, f32) {
+    let f2 = f * f
+    let f3 = f2 * f
+    let inv6: f32 = 1.0 / 6.0
+    let w0 = inv6 * (-f3 + 3.0 * f2 - 3.0 * f + 1.0)
+    let w1 = inv6 * (3.0 * f3 - 6.0 * f2 + 4.0)
+    let w2 = inv6 * (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0)
+    let w3 = inv6 * f3
+    (w0, w1, w2, w3)
+}
+
+priv fn clamp_index(i: i64, n: u64) -> u64 {
+    if i < 0 { 0 } else if i >= n.to_i64() { n - 1 } else { i.to_u64() }
+}
+
+/// Evaluate exact $C^2$ tricubic B-Spline at normalized texture coordinates `uvw` in `[0, 1]^3`
+/// using the exact same texel-center convention as Sigg & Hadwiger 8-tap GPU sampling.
+pub fn eval_bspline_3d(coeffs: [f32], rx: u32, ry: u32, rz: u32, u: f32, v: f32, w: f32) -> f32 {
+    let nx = rx.to_u64()
+    let ny = ry.to_u64()
+    let nz = rz.to_u64()
+    let cx = u * rx.to_f32() - 0.5
+    let cy = v * ry.to_f32() - 0.5
+    let cz = w * rz.to_f32() - 0.5
+    let ix = std.f32.floor(cx)
+    let iy = std.f32.floor(cy)
+    let iz = std.f32.floor(cz)
+    let (wx0, wx1, wx2, wx3) = bspline_weights(cx - ix)
+    let (wy0, wy1, wy2, wy3) = bspline_weights(cy - iy)
+    let (wz0, wz1, wz2, wz3) = bspline_weights(cz - iz)
+    let bx = ix.to_i64() - 1
+    let by = iy.to_i64() - 1
+    let bz = iz.to_i64() - 1
+    let wxs: [f32; 4] = [wx0, wx1, wx2, wx3]
+    let wys: [f32; 4] = [wy0, wy1, wy2, wy3]
+    let wzs: [f32; 4] = [wz0, wz1, wz2, wz3]
+    let sum: f32 = 0.0
+    for dz in 0..4 {
+        let kz = clamp_index(bz + dz.to_i64(), nz)
+        let z_off = kz * ny * nx
+        let acc_y: f32 = 0.0
+        for dy in 0..4 {
+            let ky = clamp_index(by + dy.to_i64(), ny)
+            let y_off = z_off + ky * nx
+            let acc_x: f32 = 0.0
+            for dx in 0..4 {
+                let kx = clamp_index(bx + dx.to_i64(), nx)
+                acc_x += wxs[dx] * coeffs[y_off + kx]
+            }
+            acc_y += wys[dy] * acc_x
+        }
+        sum += wzs[dz] * acc_y
+    }
+    sum
+}

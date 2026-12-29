@@ -1,0 +1,150 @@
+namespace mesh2svg3d
+
+priv struct CliConfig {
+    in_path: str
+    out_path: str
+    res: u32
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn parse_u32_or(s: str, fallback: u32, lo: u32, hi: u32) -> u32 {
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    let v = parsed ?? fallback.to_u64()
+    if v < lo.to_u64() { lo } else if v > hi.to_u64() { hi } else { v.to_u32() }
+}
+
+priv fn parse_args(args: [str]) -> CliConfig {
+    let cfg = CliConfig {
+        in_path: ""
+        out_path: ""
+        res: 128
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--in" && i + 1 < args.len() {
+            cfg.in_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--out" && i + 1 < args.len() {
+            cfg.out_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--res" && i + 1 < args.len() {
+            cfg.res = parse_u32_or(args[i + 1], cfg.res, 8, 256)
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    cfg
+}
+
+priv fn fmt_f32_4(v: f32) -> str {
+    let scaled = (v * 10000.0).to_i64()
+    let neg = scaled < 0
+    let a = if neg { -scaled } else { scaled }
+    let w = a / 10000
+    let f = a % 10000
+    let fs = if f < 10 { "000${f}" } else if f < 100 { "00${f}" } else if f < 1000 { "0${f}" } else { "${f}" }
+    if neg { "-${w}.${fs}" } else { "${w}.${fs}" }
+}
+
+priv fn run_cli(cfg: CliConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if cfg.in_path.is_empty() || cfg.out_path.is_empty() {
+        write_stdout("usage: mesh2svg3d --in <model.obj> --out <model.v3d> [--res 128]\n")
+        return 1
+    }
+
+    write_stdout("mesh2svg3d: reading ${cfg.in_path}...\n")
+    let obj_bytes: Vec<u8> = match try std.sys.Fs.read(cfg.in_path) {
+        .Ok(b) => b
+        .Err(e) => {
+            write_stdout("mesh2svg3d: failed to read ${cfg.in_path}\n")
+            return 1
+        }
+    }
+    write_stdout("mesh2svg3d: read ${obj_bytes.len()} bytes, parsing OBJ...\n")
+
+    let mesh = vogelleiche_svg3d.parse_obj_bytes(obj_bytes.view_of()) catch {
+        err => {
+            write_stdout("mesh2svg3d: OBJ parse error: ${err.message()}\n")
+            return 1
+        }
+    }
+    let src_verts = mesh.vertex_count()
+    let src_tris = mesh.triangle_count()
+    let n_groups = mesh.groups.len()
+    let scale = mesh.normalize_to_box(0.82)
+    write_stdout("mesh2svg3d: verts=${src_verts} tris=${src_tris} groups=${n_groups} norm_scale=${fmt_f32_4(scale)}\n")
+
+    write_stdout("mesh2svg3d: building per-component BVH + angle-weighted pseudo-normals...\n")
+    let bvh = vogelleiche_svg3d.build_scene_bvh(mesh)
+    write_stdout("mesh2svg3d: BVH built (${bvh.comps.len()} watertight components). Baking ${cfg.res}^3 SDF...\n")
+
+    let bmin = vogelleiche_svg3d.vec3f(-1.0, -1.0, -1.0)
+    let bmax = vogelleiche_svg3d.vec3f(1.0, 1.0, 1.0)
+    let grid = vogelleiche_svg3d.bake_sdf_grid(bvh, cfg.res, cfg.res, cfg.res, bmin, bmax)
+
+    // Measure raw SDF min/max before prefiltering
+    let raw_min: f32 = 1.0e30
+    let raw_max: f32 = -1.0e30
+    for i in 0..grid.len() {
+        let v = grid[i]
+        if v < raw_min { raw_min = v }
+        if v > raw_max { raw_max = v }
+    }
+    write_stdout("mesh2svg3d: raw SDF range [${fmt_f32_4(raw_min)}, ${fmt_f32_4(raw_max)}]. Running 3D cubic B-Spline IIR prefilter...\n")
+
+    let max_abs = vogelleiche_svg3d.prefilter_bspline_3d(mut grid.view_of_mut(), cfg.res, cfg.res, cfg.res)
+    let band_scale = if max_abs > 1.5 { max_abs * 1.02 } else { 1.5 }
+    write_stdout("mesh2svg3d: prefiltered max_abs=${fmt_f32_4(max_abs)} band_scale=${fmt_f32_4(band_scale)}\n")
+
+    let hdr = vogelleiche_svg3d.V3dHeader {
+        res_x: cfg.res
+        res_y: cfg.res
+        res_z: cfg.res
+        flags: vogelleiche_svg3d.V3D_FLAG_BSPLINE_PREFILTERED
+        band_scale: band_scale
+        src_triangles: src_tris.to_u32()
+        src_vertices: src_verts.to_u32()
+        bbox_min: bmin
+        bbox_max: bmax
+    }
+    let out_bytes = vogelleiche_svg3d.encode_v3d(hdr, grid.view_of()) catch {
+        err => {
+            write_stdout("mesh2svg3d: encode_v3d error: ${err.message()}\n")
+            return 1
+        }
+    }
+
+    // Verify quantized V3D1 decode & surface zero-crossing error
+    let decoded = vogelleiche_svg3d.decode_v3d(out_bytes.view_of()) catch {
+        err => {
+            write_stdout("mesh2svg3d: decode verify error: ${err.message()}\n")
+            return 1
+        }
+    }
+    let (mean_err, max_err) = vogelleiche_svg3d.measure_surface_error(decoded, mesh, 4096)
+    write_stdout("mesh2svg3d: surface |d(v)| mean=${fmt_f32_4(mean_err)} max=${fmt_f32_4(max_err)}\n")
+
+    let wr = try std.sys.Fs.write(cfg.out_path, out_bytes)
+    if wr.is_err() {
+        write_stdout("mesh2svg3d: failed to write ${cfg.out_path}\n")
+        return 1
+    }
+    write_stdout("mesh2svg3d: wrote ${cfg.out_path} (${out_bytes.len()} bytes, src_triangles=${src_tris}, src_vertices=${src_verts})\n")
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cfg = parse_args(args.view_of())
+        run_cli(cfg)
+    }
+}

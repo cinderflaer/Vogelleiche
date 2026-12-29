@@ -1,0 +1,189 @@
+namespace vogelleiche_svg3d
+
+// Frozen [Contract-V3D] binary format (`V3D1`, Little-Endian):
+//   Header (exact 64 bytes):
+//     0..4   magic = 0x31443356 ("V3D1")
+//     4..8   version = 1
+//     8..12  res_x
+//     12..16 res_y
+//     16..20 res_z
+//     20..24 flags (bit 0 = IIR cubic B-Spline prefiltered)
+//     24..28 band_scale (f32)
+//     28..32 src_triangles (u32)
+//     32..36 src_vertices (u32)
+//     36..48 bbox_min ([f32; 3])
+//     48..60 bbox_max ([f32; 3])
+//     60..64 reserved (u32 = 0)
+//   Payload: res_x * res_y * res_z signed i16 LE, Z-major: idx = (z * res_y + y) * res_x + x.
+
+pub const V3D_MAGIC: u32 = 0x31443356
+pub const V3D_VERSION: u32 = 1
+pub const V3D_HEADER_BYTES: u64 = 64
+pub const V3D_FLAG_BSPLINE_PREFILTERED: u32 = 1
+
+@derive(Copy, Eq)
+pub struct V3dHeader {
+    pub res_x: u32
+    pub res_y: u32
+    pub res_z: u32
+    pub flags: u32
+    pub band_scale: f32
+    pub src_triangles: u32
+    pub src_vertices: u32
+    pub bbox_min: Vec3f
+    pub bbox_max: Vec3f
+}
+
+pub struct V3dVolume {
+    pub header: V3dHeader
+    pub coeffs: Vec<f32>   // decoded B-Spline coefficients, length = res_x * res_y * res_z
+}
+
+priv fn put_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+}
+
+priv fn put_f32_le(mut out: Vec<u8>, v: f32) {
+    put_u32_le(mut out, std.f32.to_bits(v))
+}
+
+priv fn put_i16_le(mut out: Vec<u8>, v: i16) {
+    let bits = v.to_u16()
+    out.push((bits & 0xFF).to_u8())
+    out.push(((bits >> 8) & 0xFF).to_u8())
+}
+
+priv fn load_f32_le(bytes: [u8], off: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, off))
+}
+
+priv fn load_i16_le(bytes: [u8], off: u64) -> i16 {
+    let lo = bytes[off].to_u16()
+    let hi = bytes[off + 1].to_u16()
+    (lo | (hi << 8)).to_i16()
+}
+
+/// Quantize a `V3dVolume` into canonical `V3D1` little-endian bytes.
+pub fn encode_v3d(header: V3dHeader, coeffs: [f32]) -> Vec<u8> fails { Svg3dError } {
+    if header.res_x == 0 || header.res_y == 0 || header.res_z == 0 {
+        fail .InvalidResolution
+    }
+    let count = header.res_x.to_u64() * header.res_y.to_u64() * header.res_z.to_u64()
+    if count != coeffs.len() {
+        fail .InvalidResolution
+    }
+    let total_bytes = V3D_HEADER_BYTES + count * 2
+    let out = Vec.with_capacity<u8>(total_bytes)
+
+    put_u32_le(mut out, V3D_MAGIC)
+    put_u32_le(mut out, V3D_VERSION)
+    put_u32_le(mut out, header.res_x)
+    put_u32_le(mut out, header.res_y)
+    put_u32_le(mut out, header.res_z)
+    put_u32_le(mut out, header.flags)
+    put_f32_le(mut out, header.band_scale)
+    put_u32_le(mut out, header.src_triangles)
+    put_u32_le(mut out, header.src_vertices)
+    put_f32_le(mut out, header.bbox_min.x)
+    put_f32_le(mut out, header.bbox_min.y)
+    put_f32_le(mut out, header.bbox_min.z)
+    put_f32_le(mut out, header.bbox_max.x)
+    put_f32_le(mut out, header.bbox_max.y)
+    put_f32_le(mut out, header.bbox_max.z)
+    put_u32_le(mut out, 0)
+
+    let inv_scale: f32 = if header.band_scale > 1.0e-12 { 32767.0 / header.band_scale } else { 0.0 }
+    for i in 0..count {
+        let scaled = clamp_f32(coeffs[i] * inv_scale, -32767.0, 32767.0)
+        let rounded: i32 = if scaled >= 0.0 {
+            (scaled + 0.5).to_i32()
+        } else {
+            (scaled - 0.5).to_i32()
+        }
+        put_i16_le(mut out, rounded.to_i16())
+    }
+    out
+}
+
+/// Decode `V3D1` little-endian bytes back into header + `f32` coefficient array.
+pub fn decode_v3d(bytes: [u8]) -> V3dVolume fails { Svg3dError } {
+    if bytes.len() < V3D_HEADER_BYTES {
+        fail .TruncatedBuffer
+    }
+    let magic = std.bytes.load_u32_le(bytes, 0)
+    if magic != V3D_MAGIC {
+        fail .InvalidMagic
+    }
+    let version = std.bytes.load_u32_le(bytes, 4)
+    if version != V3D_VERSION {
+        fail .UnsupportedVersion
+    }
+    let rx = std.bytes.load_u32_le(bytes, 8)
+    let ry = std.bytes.load_u32_le(bytes, 12)
+    let rz = std.bytes.load_u32_le(bytes, 16)
+    if rx == 0 || ry == 0 || rz == 0 || rx > 1024 || ry > 1024 || rz > 1024 {
+        fail .InvalidResolution
+    }
+    let flags = std.bytes.load_u32_le(bytes, 20)
+    let band_scale = load_f32_le(bytes, 24)
+    let src_tris = std.bytes.load_u32_le(bytes, 28)
+    let src_verts = std.bytes.load_u32_le(bytes, 32)
+    let bmin = vec3f(load_f32_le(bytes, 36), load_f32_le(bytes, 40), load_f32_le(bytes, 44))
+    let bmax = vec3f(load_f32_le(bytes, 48), load_f32_le(bytes, 52), load_f32_le(bytes, 56))
+
+    let count = rx.to_u64() * ry.to_u64() * rz.to_u64()
+    let expected = V3D_HEADER_BYTES + count * 2
+    if bytes.len() < expected {
+        fail .TruncatedBuffer
+    }
+    let coeffs = Vec.with_capacity<f32>(count)
+    let scale = band_scale / 32767.0
+    for i in 0..count {
+        let q = load_i16_le(bytes, V3D_HEADER_BYTES + i * 2)
+        coeffs.push(q.to_f32() * scale)
+    }
+
+    V3dVolume {
+        header: V3dHeader {
+            res_x: rx, res_y: ry, res_z: rz
+            flags: flags
+            band_scale: band_scale
+            src_triangles: src_tris
+            src_vertices: src_verts
+            bbox_min: bmin
+            bbox_max: bmax
+        }
+        coeffs: move coeffs
+    }
+}
+
+/// Evaluate max |eval_bspline_3d(v)| across sampled original mesh vertices (surface accuracy metric).
+pub fn measure_surface_error(vol: V3dVolume, mesh: ObjMesh, max_samples: u64) -> (f32, f32) {
+    let n = mesh.verts.len()
+    if n == 0 { return (0.0, 0.0) }
+    let step = if n > max_samples && max_samples > 0 { n / max_samples } else { 1 }
+    let h = vol.header
+    let inv_dx = 1.0 / (h.bbox_max.x - h.bbox_min.x)
+    let inv_dy = 1.0 / (h.bbox_max.y - h.bbox_min.y)
+    let inv_dz = 1.0 / (h.bbox_max.z - h.bbox_min.z)
+    let max_err: f32 = 0.0
+    let sum_err: f64 = 0.0
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let v = mesh.verts[i]
+        let u = (v.x - h.bbox_min.x) * inv_dx
+        let vv = (v.y - h.bbox_min.y) * inv_dy
+        let w = (v.z - h.bbox_min.z) * inv_dz
+        let d = abs_f32(eval_bspline_3d(vol.coeffs.view_of(), h.res_x, h.res_y, h.res_z, u, vv, w))
+        if d > max_err { max_err = d }
+        sum_err += d.to_f64()
+        count += 1
+        i += step
+    }
+    let mean_err = if count > 0 { (sum_err / count.to_f64()).to_f32() } else { 0.0 }
+    (mean_err, max_err)
+}

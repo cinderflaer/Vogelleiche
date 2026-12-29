@@ -1,0 +1,648 @@
+namespace vogelleiche_svg3d
+
+// Exact triangle-mesh Signed Distance Field via:
+//   - Per-component flat binary BVH (iterative traversal, closer-child-first pruning)
+//   - Ericson Voronoi-region exact point-to-triangle closest point & feature ID
+//   - Baerentzen & Aanaes angle-weighted vertex/edge pseudo-normals for exact sign
+//   - Exact multi-component union: d(p) = min_k sdf_k(p)
+
+priv const LEAF_MAX_TRIS: u64 = 8
+priv const INF_F32: f32 = 1.0e30
+
+pub struct TriData {
+    pub a: Vec3f
+    pub b: Vec3f
+    pub c: Vec3f
+    pub fn_x: f32
+    pub fn_y: f32
+    pub fn_z: f32
+    pub ia: u32
+    pub ib: u32
+    pub ic: u32
+    pub edge_ab: u32  // index into comp.edge_pn
+    pub edge_bc: u32
+    pub edge_ca: u32
+}
+
+@derive(Copy)
+pub struct BvhNode {
+    pub min_x: f32
+    pub min_y: f32
+    pub min_z: f32
+    pub max_x: f32
+    pub max_y: f32
+    pub max_z: f32
+    pub left_or_start: u32  // internal: right child index (left is idx+1); leaf: tri start
+    pub count: u32          // 0 => internal, >0 => leaf triangle count
+}
+
+/// Flat open-addressing hash map from packed undirected edge (u32, u32) -> edge slot index.
+priv struct EdgeMap {
+    keys: Vec<u64>   // 0 = empty slot (we store key + 1)
+    vals: Vec<u32>
+    mask: u64
+}
+
+priv fn pack_edge(u: u32, v: u32) -> u64 {
+    let lo = if u < v { u } else { v }
+    let hi = if u < v { v } else { u }
+    ((lo.to_u64() << 32) | hi.to_u64()) + 1
+}
+
+@overflow(wrap)
+priv fn hash_u64(x: u64) -> u64 {
+    let h = x ^ (x >> 30)
+    h = h * 0xbf58476d1ce4e5b9
+    h = h ^ (h >> 27)
+    h = h * 0x94d049bb133111eb
+    h ^ (h >> 31)
+}
+
+priv fn pow2_capacity(expected: u64) -> u64 {
+    let c: u64 = 16
+    let target = expected * 2 + 16
+    while c < target {
+        c = c << 1
+    }
+    c
+}
+
+priv fn EdgeMap.new(expected_edges: u64) -> EdgeMap {
+    let cap = pow2_capacity(expected_edges)
+    EdgeMap {
+        keys: Vec.filled(cap, 0)
+        vals: Vec.filled(cap, 0)
+        mask: cap - 1
+    }
+}
+
+priv fn EdgeMap.get_or_insert(mut m: EdgeMap, key: u64, next_id: u32) -> (u32, bool) {
+    let idx = hash_u64(key) & m.mask
+    while true {
+        let k = m.keys[idx]
+        if k == 0 {
+            m.keys[idx] = key
+            m.vals[idx] = next_id
+            return (next_id, true)
+        }
+        if k == key {
+            return (m.vals[idx], false)
+        }
+        idx = (idx + 1) & m.mask
+    }
+    (0, false)
+}
+
+pub struct ComponentBvh {
+    pub bbox_min: Vec3f
+    pub bbox_max: Vec3f
+    pub nodes: Vec<BvhNode>
+    pub tris: Vec<TriData>
+    pub vert_pn: Vec<Vec3f>   // local vertex pseudo-normals
+    pub edge_pn: Vec<Vec3f>   // undirected edge pseudo-normals
+}
+
+pub struct SceneBvh {
+    pub comps: Vec<ComponentBvh>
+}
+
+pub fn box_dist_sq(p: Vec3f, bmin: Vec3f, bmax: Vec3f) -> f32 {
+    let dx: f32 = 0.0
+    if p.x < bmin.x { dx = bmin.x - p.x } else if p.x > bmax.x { dx = p.x - bmax.x }
+    let dy: f32 = 0.0
+    if p.y < bmin.y { dy = bmin.y - p.y } else if p.y > bmax.y { dy = p.y - bmax.y }
+    let dz: f32 = 0.0
+    if p.z < bmin.z { dz = bmin.z - p.z } else if p.z > bmax.z { dz = p.z - bmax.z }
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Exact closest point on triangle (a, b, c) using Ericson's Voronoi region test.
+/// Returns `(dist_sq, closest_point, feature_code)` where feature_code is:
+///   0 = interior face
+///   1 = edge ab
+///   2 = edge bc
+///   3 = edge ca
+///   4 = vertex a
+///   5 = vertex b
+///   6 = vertex c
+pub fn closest_point_on_triangle(p: Vec3f, a: Vec3f, b: Vec3f, c: Vec3f) -> (f32, Vec3f, u32) {
+    let ab = v3_sub(b, a)
+    let ac = v3_sub(c, a)
+    let ap = v3_sub(p, a)
+    let d1 = v3_dot(ab, ap)
+    let d2 = v3_dot(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 {
+        let d = v3_sub(p, a)
+        return (v3_len_sq(d), a, 4)
+    }
+
+    let bp = v3_sub(p, b)
+    let d3 = v3_dot(ab, bp)
+    let d4 = v3_dot(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 {
+        let d = v3_sub(p, b)
+        return (v3_len_sq(d), b, 5)
+    }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denom = d1 - d3
+        let v = if denom > 1.0e-24 { d1 / denom } else { 0.0 }
+        let q = v3_add(a, v3_mul(ab, v))
+        let d = v3_sub(p, q)
+        return (v3_len_sq(d), q, 1)
+    }
+
+    let cp = v3_sub(p, c)
+    let d5 = v3_dot(ab, cp)
+    let d6 = v3_dot(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 {
+        let d = v3_sub(p, c)
+        return (v3_len_sq(d), c, 6)
+    }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denom = d2 - d6
+        let w = if denom > 1.0e-24 { d2 / denom } else { 0.0 }
+        let q = v3_add(a, v3_mul(ac, w))
+        let d = v3_sub(p, q)
+        return (v3_len_sq(d), q, 3)
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let denom = (d4 - d3) + (d5 - d6)
+        let w = if denom > 1.0e-24 { (d4 - d3) / denom } else { 0.0 }
+        let q = v3_add(b, v3_mul(v3_sub(c, b), w))
+        let d = v3_sub(p, q)
+        return (v3_len_sq(d), q, 2)
+    }
+
+    let sum = va + vb + vc
+    if sum <= 1.0e-24 {
+        let d = v3_sub(p, a)
+        return (v3_len_sq(d), a, 4)
+    }
+    let denom = 1.0 / sum
+    let v = vb * denom
+    let w = vc * denom
+    let q = v3_add(a, v3_add(v3_mul(ab, v), v3_mul(ac, w)))
+    let d = v3_sub(p, q)
+    (v3_len_sq(d), q, 0)
+}
+
+priv fn build_bvh_node(
+    mut nodes: Vec<BvhNode>,
+    mut tris: Vec<TriData>,
+    start: u64,
+    end: u64,
+) -> u32 {
+    let node_idx = nodes.len().to_u32()
+    // Compute bounding box and centroid box
+    let t0 = tris[start]
+    let bmin = v3_min(t0.a, v3_min(t0.b, t0.c))
+    let bmax = v3_max(t0.a, v3_max(t0.b, t0.c))
+    let c0 = vec3f(
+        (t0.a.x + t0.b.x + t0.c.x) * 0.33333334,
+        (t0.a.y + t0.b.y + t0.c.y) * 0.33333334,
+        (t0.a.z + t0.b.z + t0.c.z) * 0.33333334,
+    )
+    let cmin = c0
+    let cmax = c0
+    for i in (start + 1)..end {
+        let t = tris[i]
+        bmin = v3_min(bmin, v3_min(t.a, v3_min(t.b, t.c)))
+        bmax = v3_max(bmax, v3_max(t.a, v3_max(t.b, t.c)))
+        let cx = (t.a.x + t.b.x + t.c.x) * 0.33333334
+        let cy = (t.a.y + t.b.y + t.c.y) * 0.33333334
+        let cz = (t.a.z + t.b.z + t.c.z) * 0.33333334
+        if cx < cmin.x { cmin.x = cx }
+        if cy < cmin.y { cmin.y = cy }
+        if cz < cmin.z { cmin.z = cz }
+        if cx > cmax.x { cmax.x = cx }
+        if cy > cmax.y { cmax.y = cy }
+        if cz > cmax.z { cmax.z = cz }
+    }
+
+    let count = end - start
+    if count <= LEAF_MAX_TRIS {
+        nodes.push(BvhNode {
+            min_x: bmin.x, min_y: bmin.y, min_z: bmin.z
+            max_x: bmax.x, max_y: bmax.y, max_z: bmax.z
+            left_or_start: start.to_u32()
+            count: count.to_u32()
+        })
+        return node_idx
+    }
+
+    // Split along widest centroid axis at midpoint
+    let dx = cmax.x - cmin.x
+    let dy = cmax.y - cmin.y
+    let dz = cmax.z - cmin.z
+    let axis: u32 = 0
+    if dy > dx && dy >= dz {
+        axis = 1
+    } else if dz > dx && dz > dy {
+        axis = 2
+    }
+    let split_val: f32 = match axis {
+        1 => 0.5 * (cmin.y + cmax.y)
+        2 => 0.5 * (cmin.z + cmax.z)
+        _ => 0.5 * (cmin.x + cmax.x)
+    }
+
+    let left_i = start
+    let right_i = end
+    while left_i < right_i {
+        let t = tris[left_i]
+        let c_val: f32 = match axis {
+            1 => (t.a.y + t.b.y + t.c.y) * 0.33333334
+            2 => (t.a.z + t.b.z + t.c.z) * 0.33333334
+            _ => (t.a.x + t.b.x + t.c.x) * 0.33333334
+        }
+        if c_val < split_val {
+            left_i += 1
+        } else {
+            right_i -= 1
+            let tmp = tris[left_i]
+            tris[left_i] = tris[right_i]
+            tris[right_i] = tmp
+        }
+    }
+
+    let mid = left_i
+    if mid == start || mid == end {
+        mid = start + count / 2
+    }
+
+    // Reserve internal node slot
+    nodes.push(BvhNode {
+        min_x: bmin.x, min_y: bmin.y, min_z: bmin.z
+        max_x: bmax.x, max_y: bmax.y, max_z: bmax.z
+        left_or_start: 0
+        count: 0
+    })
+
+    let _left_child = build_bvh_node(mut nodes, mut tris, start, mid)
+    let right_child = build_bvh_node(mut nodes, mut tris, mid, end)
+    nodes[node_idx.to_u64()].left_or_start = right_child
+    node_idx
+}
+
+priv fn build_component_bvh(verts: [Vec3f], all_tris: [u32], tri_start: u64, tri_count: u64) -> ComponentBvh {
+    // Remap global vertex indices used by this component into compact local indices [0..local_v)
+    let v_map_cap = pow2_capacity(tri_count / 2 + 16)
+    let v_keys: Vec<u64> = Vec.filled(v_map_cap, 0)
+    let v_vals: Vec<u32> = Vec.filled(v_map_cap, 0)
+    let v_mask = v_map_cap - 1
+    let local_verts_pn: Vec<Vec3f> = []
+
+    let edge_map = EdgeMap.new(tri_count * 3 / 2 + 16)
+    let edge_pn: Vec<Vec3f> = []
+    let tris = Vec.with_capacity<TriData>(tri_count)
+
+    let bmin = vec3f(INF_F32, INF_F32, INF_F32)
+    let bmax = vec3f(-INF_F32, -INF_F32, -INF_F32)
+
+    for k in 0..tri_count {
+        let base = (tri_start + k) * 3
+        let ga = all_tris[base]
+        let gb = all_tris[base + 1]
+        let gc = all_tris[base + 2]
+        let pa = verts[ga.to_u64()]
+        let pb = verts[gb.to_u64()]
+        let pc = verts[gc.to_u64()]
+
+        bmin = v3_min(bmin, v3_min(pa, v3_min(pb, pc)))
+        bmax = v3_max(bmax, v3_max(pa, v3_max(pb, pc)))
+
+        let ab = v3_sub(pb, pa)
+        let ac = v3_sub(pc, pa)
+        let raw_n = v3_cross(ab, ac)
+        let area2 = v3_len_sq(raw_n)
+        if area2 <= 1.0e-24 {
+            continue
+        }
+        let inv_l = 1.0 / std.f32.sqrt(area2)
+        let fn_v = vec3f(raw_n.x * inv_l, raw_n.y * inv_l, raw_n.z * inv_l)
+
+        // Remap ga, gb, gc -> local ia, ib, ic
+        let g_ids: [u32; 3] = [ga, gb, gc]
+        let l_ids: [u32; 3] = [0, 0, 0]
+        for vi in 0..3 {
+            let key = g_ids[vi].to_u64() + 1
+            let slot = hash_u64(key) & v_mask
+            while true {
+                let kk = v_keys[slot]
+                if kk == 0 {
+                    let lid = local_verts_pn.len().to_u32()
+                    v_keys[slot] = key
+                    v_vals[slot] = lid
+                    local_verts_pn.push(vec3f(0.0, 0.0, 0.0))
+                    l_ids[vi] = lid
+                    break
+                }
+                if kk == key {
+                    l_ids[vi] = v_vals[slot]
+                    break
+                }
+                slot = (slot + 1) & v_mask
+            }
+        }
+        let ia = l_ids[0]
+        let ib = l_ids[1]
+        let ic = l_ids[2]
+
+        // Angle-weighted vertex pseudo-normals
+        let u_ab = v3_normalize(ab)
+        let u_ac = v3_normalize(ac)
+        let u_bc = v3_normalize(v3_sub(pc, pb))
+        let ang_a = acos_approx(v3_dot(u_ab, u_ac))
+        let ang_b = acos_approx(-v3_dot(u_ab, u_bc))
+        let ang_c = acos_approx(v3_dot(u_ac, u_bc))
+        local_verts_pn[ia.to_u64()] = v3_add(local_verts_pn[ia.to_u64()], v3_mul(fn_v, ang_a))
+        local_verts_pn[ib.to_u64()] = v3_add(local_verts_pn[ib.to_u64()], v3_mul(fn_v, ang_b))
+        local_verts_pn[ic.to_u64()] = v3_add(local_verts_pn[ic.to_u64()], v3_mul(fn_v, ang_c))
+
+        // Undirected edge pseudo-normals (equal angle weight per adjacent face)
+        let (eab, is_new_ab) = edge_map.get_or_insert(pack_edge(ia, ib), edge_pn.len().to_u32())
+        if is_new_ab {
+            edge_pn.push(fn_v)
+        } else {
+            edge_pn[eab.to_u64()] = v3_add(edge_pn[eab.to_u64()], fn_v)
+        }
+        let (ebc, is_new_bc) = edge_map.get_or_insert(pack_edge(ib, ic), edge_pn.len().to_u32())
+        if is_new_bc {
+            edge_pn.push(fn_v)
+        } else {
+            edge_pn[ebc.to_u64()] = v3_add(edge_pn[ebc.to_u64()], fn_v)
+        }
+        let (eca, is_new_ca) = edge_map.get_or_insert(pack_edge(ic, ia), edge_pn.len().to_u32())
+        if is_new_ca {
+            edge_pn.push(fn_v)
+        } else {
+            edge_pn[eca.to_u64()] = v3_add(edge_pn[eca.to_u64()], fn_v)
+        }
+
+        tris.push(TriData {
+            a: pa, b: pb, c: pc
+            fn_x: fn_v.x, fn_y: fn_v.y, fn_z: fn_v.z
+            ia: ia, ib: ib, ic: ic
+            edge_ab: eab, edge_bc: ebc, edge_ca: eca
+        })
+    }
+
+    // Normalize pseudo-normals
+    for i in 0..local_verts_pn.len() {
+        local_verts_pn[i] = v3_normalize(local_verts_pn[i])
+    }
+    for i in 0..edge_pn.len() {
+        edge_pn[i] = v3_normalize(edge_pn[i])
+    }
+
+    let nodes = Vec.with_capacity<BvhNode>(tris.len() / 2 + 16)
+    if !tris.is_empty() {
+        let _root = build_bvh_node(mut nodes, mut tris, 0, tris.len())
+    }
+
+    ComponentBvh {
+        bbox_min: bmin
+        bbox_max: bmax
+        nodes: move nodes
+        tris: move tris
+        vert_pn: move local_verts_pn
+        edge_pn: move edge_pn
+    }
+}
+
+pub fn build_scene_bvh(mesh: ObjMesh) -> SceneBvh {
+    let comps = Vec.with_capacity<ComponentBvh>(mesh.groups.len())
+    for g in 0..mesh.groups.len() {
+        let grp = mesh.groups[g]
+        let c = build_component_bvh(mesh.verts.view_of(), mesh.tris.view_of(), grp.tri_start, grp.tri_count)
+        if !c.nodes.is_empty() {
+            comps.push(move c)
+        }
+    }
+    SceneBvh { comps: move comps }
+}
+
+/// Scratch buffers reused across millions of BVH queries (zero per-query heap allocation).
+pub struct SdfQueryScratch {
+    pub stack: Vec<u32>
+    pub prev_tri: Vec<u32>
+    pub prev_d: Vec<f32>
+    pub prev_valid: Vec<bool>
+}
+
+pub fn SdfQueryScratch.new(num_comps: u64) -> SdfQueryScratch {
+    SdfQueryScratch {
+        stack: Vec.filled(128, 0)
+        prev_tri: Vec.filled(num_comps, 0)
+        prev_d: Vec.filled(num_comps, 0.0)
+        prev_valid: Vec.filled(num_comps, false)
+    }
+}
+
+pub fn SdfQueryScratch.reset_row(mut sc: SdfQueryScratch) {
+    for i in 0..sc.prev_valid.len() {
+        sc.prev_valid[i] = false
+    }
+}
+
+priv fn pseudo_normal_for_feature(comp: ComponentBvh, t: TriData, feat: u32) -> Vec3f {
+    match feat {
+        1 => comp.edge_pn[t.edge_ab.to_u64()]
+        2 => comp.edge_pn[t.edge_bc.to_u64()]
+        3 => comp.edge_pn[t.edge_ca.to_u64()]
+        4 => comp.vert_pn[t.ia.to_u64()]
+        5 => comp.vert_pn[t.ib.to_u64()]
+        6 => comp.vert_pn[t.ic.to_u64()]
+        _ => vec3f(t.fn_x, t.fn_y, t.fn_z)
+    }
+}
+
+/// Query exact signed distance against one component, pruning boxes with `box_dist_sq >= limit_d2`.
+/// Returns `(found, signed_dist, best_tri_idx)`.
+priv fn query_component(
+    comp: ComponentBvh,
+    p: Vec3f,
+    limit_d2: f32,
+    hint_tri: u32,
+    mut stack: Vec<u32>,
+) -> (bool, f32, u32) {
+    let best_d2 = limit_d2
+    let best_tri: u32 = hint_tri
+    let best_q = vec3f(0.0, 0.0, 0.0)
+    let best_feat: u32 = 0
+    let found = false
+
+    // Warm-start with previous voxel's winning triangle for instant upper-bound tightening
+    if hint_tri.to_u64() < comp.tris.len() {
+        let ht = comp.tris[hint_tri.to_u64()]
+        let (hd2, hq, hfeat) = closest_point_on_triangle(p, ht.a, ht.b, ht.c)
+        if hd2 < best_d2 {
+            best_d2 = hd2
+            best_tri = hint_tri
+            best_q = hq
+            best_feat = hfeat
+            found = true
+        }
+    }
+
+    let sp: u64 = 0
+    let root = comp.nodes[0]
+    let root_d2 = box_dist_sq(p, vec3f(root.min_x, root.min_y, root.min_z), vec3f(root.max_x, root.max_y, root.max_z))
+    if root_d2 > best_d2 {
+        return (found, if found {
+            let t = comp.tris[best_tri.to_u64()]
+            let pn = pseudo_normal_for_feature(comp, t, best_feat)
+            let sign: f32 = if v3_dot(v3_sub(p, best_q), pn) < 0.0 { -1.0 } else { 1.0 }
+            sign * std.f32.sqrt(best_d2)
+        } else { limit_d2 }, best_tri)
+    }
+
+    stack[sp] = 0
+    sp += 1
+    while sp > 0 {
+        sp -= 1
+        let nidx = stack[sp].to_u64()
+        let node = comp.nodes[nidx]
+        let nd2 = box_dist_sq(p, vec3f(node.min_x, node.min_y, node.min_z), vec3f(node.max_x, node.max_y, node.max_z))
+        if nd2 > best_d2 {
+            continue
+        }
+        if node.count > 0 {
+            let start = node.left_or_start.to_u64()
+            let end = start + node.count.to_u64()
+            for ti in start..end {
+                let tri = comp.tris[ti]
+                let (d2, q, feat) = closest_point_on_triangle(p, tri.a, tri.b, tri.c)
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_tri = ti.to_u32()
+                    best_q = q
+                    best_feat = feat
+                    found = true
+                }
+            }
+        } else {
+            let li = nidx + 1
+            let ri = node.left_or_start.to_u64()
+            let ln = comp.nodes[li]
+            let rn = comp.nodes[ri]
+            let ld2 = box_dist_sq(p, vec3f(ln.min_x, ln.min_y, ln.min_z), vec3f(ln.max_x, ln.max_y, ln.max_z))
+            let rd2 = box_dist_sq(p, vec3f(rn.min_x, rn.min_y, rn.min_z), vec3f(rn.max_x, rn.max_y, rn.max_z))
+            // Push farther child first so closer child is popped and tightens best_d2 immediately
+            if ld2 < rd2 {
+                if rd2 <= best_d2 && sp < stack.len() {
+                    stack[sp] = ri.to_u32()
+                    sp += 1
+                }
+                if ld2 <= best_d2 && sp < stack.len() {
+                    stack[sp] = li.to_u32()
+                    sp += 1
+                }
+            } else {
+                if ld2 <= best_d2 && sp < stack.len() {
+                    stack[sp] = li.to_u32()
+                    sp += 1
+                }
+                if rd2 <= best_d2 && sp < stack.len() {
+                    stack[sp] = ri.to_u32()
+                    sp += 1
+                }
+            }
+        }
+    }
+
+    if !found {
+        return (false, INF_F32, best_tri)
+    }
+    let t = comp.tris[best_tri.to_u64()]
+    let pn = pseudo_normal_for_feature(comp, t, best_feat)
+    let sign: f32 = if v3_dot(v3_sub(p, best_q), pn) < 0.0 { -1.0 } else { 1.0 }
+    (true, sign * std.f32.sqrt(best_d2), best_tri)
+}
+
+/// Exact union signed distance `min_k sdf_k(p)` across all watertight components.
+/// Uses 1-Lipschitz warm start when `voxel_step > 0.0` (pass `0.0` for independent queries).
+pub fn SceneBvh.signed_distance(scene: SceneBvh, p: Vec3f, voxel_step: f32, mut sc: SdfQueryScratch) -> f32 {
+    let best_signed: f32 = INF_F32
+    let n_comps = scene.comps.len()
+    for k in 0..n_comps {
+        let comp = scene.comps[k]
+        let bd2 = box_dist_sq(p, comp.bbox_min, comp.bbox_max)
+        if bd2 > 0.0 {
+            // Point is strictly outside comp's AABB => sdf_k(p) >= sqrt(bd2) > 0
+            if best_signed < 0.0 {
+                sc.prev_valid[k] = false
+                continue
+            }
+            if best_signed < INF_F32 && bd2 >= best_signed * best_signed {
+                sc.prev_valid[k] = false
+                continue
+            }
+        }
+        let limit_d2: f32 = INF_F32
+        if voxel_step > 0.0 && sc.prev_valid[k] {
+            let bound = abs_f32(sc.prev_d[k]) + voxel_step + 1.0e-4
+            limit_d2 = bound * bound
+        }
+        if bd2 > 0.0 && best_signed < INF_F32 && best_signed > 0.0 {
+            let bs2 = best_signed * best_signed
+            if bs2 < limit_d2 {
+                limit_d2 = bs2
+            }
+        }
+        // Always include a tiny safety epsilon so boundary ties are never pruned out
+        let search_d2 = if limit_d2 < INF_F32 * 0.5 { limit_d2 * 1.0002 + 1.0e-10 } else { INF_F32 }
+        let (found, dk, tri_idx) = query_component(comp, p, search_d2, sc.prev_tri[k], mut sc.stack)
+        if found {
+            sc.prev_tri[k] = tri_idx
+            sc.prev_d[k] = dk
+            sc.prev_valid[k] = true
+            if dk < best_signed {
+                best_signed = dk
+            }
+        } else {
+            sc.prev_valid[k] = false
+        }
+    }
+    best_signed
+}
+
+/// Evaluate exact SDF on a regular Z-major grid `[bbox_min, bbox_max]` using voxel centers
+/// (aligned with GPU `uvw = (i + 0.5) / res` texel centers!).
+pub fn bake_sdf_grid(
+    scene: SceneBvh,
+    res_x: u32,
+    res_y: u32,
+    res_z: u32,
+    bbox_min: Vec3f,
+    bbox_max: Vec3f,
+) -> Vec<f32> {
+    let total = res_x.to_u64() * res_y.to_u64() * res_z.to_u64()
+    let grid: Vec<f32> = Vec.filled(total, 0.0)
+    let dx = (bbox_max.x - bbox_min.x) / res_x.to_f32()
+    let dy = (bbox_max.y - bbox_min.y) / res_y.to_f32()
+    let dz = (bbox_max.z - bbox_min.z) / res_z.to_f32()
+    let sc = SdfQueryScratch.new(scene.comps.len())
+
+    for z in 0..res_z.to_u64() {
+        let pz = bbox_min.z + (z.to_f32() + 0.5) * dz
+        let z_off = z * res_y.to_u64() * res_x.to_u64()
+        for y in 0..res_y.to_u64() {
+            let py = bbox_min.y + (y.to_f32() + 0.5) * dy
+            let y_off = z_off + y * res_x.to_u64()
+            sc.reset_row()
+            for x in 0..res_x.to_u64() {
+                let px = bbox_min.x + (x.to_f32() + 0.5) * dx
+                let step = if x == 0 { 0.0 } else { dx }
+                grid[y_off + x] = scene.signed_distance(vec3f(px, py, pz), step, mut sc)
+            }
+        }
+    }
+    grid
+}

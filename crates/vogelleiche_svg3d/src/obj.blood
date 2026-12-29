@@ -1,0 +1,271 @@
+namespace vogelleiche_svg3d
+
+// Fast ASCII Wavefront .obj parser supporting:
+//   - `v x y z` (integer, decimal, and scientific notation floats)
+//   - `f i[/j[/k]] ...` (positive 1-based and negative relative indices; fan-triangulates polygons)
+//   - `o <name>` and `g <name>` object groups for exact multi-component union SDFs
+
+@derive(Copy)
+pub struct ObjGroup {
+    pub tri_start: u64
+    pub tri_count: u64
+}
+
+pub struct ObjMesh {
+    pub verts: Vec<Vec3f>
+    pub tris: Vec<u32>   // flat triples: 3 * num_tris indices into verts
+    pub groups: Vec<ObjGroup>
+}
+
+pub fn ObjMesh.triangle_count(m: ObjMesh) -> u64 {
+    m.tris.len() / 3
+}
+
+pub fn ObjMesh.vertex_count(m: ObjMesh) -> u64 {
+    m.verts.len()
+}
+
+pub fn ObjMesh.bounds(m: ObjMesh) -> (Vec3f, Vec3f) {
+    if m.verts.is_empty() {
+        return (vec3f(-1.0, -1.0, -1.0), vec3f(1.0, 1.0, 1.0))
+    }
+    let mn = m.verts[0]
+    let mx = m.verts[0]
+    for i in 1..m.verts.len() {
+        let v = m.verts[i]
+        mn = v3_min(mn, v)
+        mx = v3_max(mx, v)
+    }
+    (mn, mx)
+}
+
+/// Center the mesh at origin and uniformly scale it so its largest half-extent
+/// equals `target_half_extent` (default `0.82` for `[Contract-V3D]` `[-1, 1]^3` domain).
+pub fn ObjMesh.normalize_to_box(mut m: ObjMesh, target_half_extent: f32) -> f32 {
+    let (mn, mx) = m.bounds()
+    let cx = 0.5 * (mn.x + mx.x)
+    let cy = 0.5 * (mn.y + mx.y)
+    let cz = 0.5 * (mn.z + mx.z)
+    let ex = 0.5 * (mx.x - mn.x)
+    let ey = 0.5 * (mx.y - mn.y)
+    let ez = 0.5 * (mx.z - mn.z)
+    let max_e = ex
+    if ey > max_e { max_e = ey }
+    if ez > max_e { max_e = ez }
+    let scale = if max_e > 1.0e-12 { target_half_extent / max_e } else { 1.0 }
+    for i in 0..m.verts.len() {
+        let v = m.verts[i]
+        m.verts[i] = vec3f(
+            (v.x - cx) * scale,
+            (v.y - cy) * scale,
+            (v.z - cz) * scale,
+        )
+    }
+    scale
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13
+}
+
+priv fn skip_ws(data: [u8], pos: u64, end: u64) -> u64 {
+    let p = pos
+    while p < end && is_ws(data[p]) {
+        p += 1
+    }
+    p
+}
+
+priv fn parse_f32_token(data: [u8], pos: u64, end: u64) -> Option<(f32, u64)> {
+    let p = skip_ws(data, pos, end)
+    if p >= end { return .None }
+    let neg = false
+    if data[p] == 45 { // '-'
+        neg = true
+        p += 1
+    } else if data[p] == 43 { // '+'
+        p += 1
+    }
+    let val: f64 = 0.0
+    let any_digit = false
+    while p < end && data[p] >= 48 && data[p] <= 57 {
+        val = val * 10.0 + (data[p] - 48).to_f64()
+        any_digit = true
+        p += 1
+    }
+    if p < end && data[p] == 46 { // '.'
+        p += 1
+        let frac: f64 = 0.1
+        while p < end && data[p] >= 48 && data[p] <= 57 {
+            val += (data[p] - 48).to_f64() * frac
+            frac *= 0.1
+            any_digit = true
+            p += 1
+        }
+    }
+    if !any_digit { return .None }
+    // Optional scientific exponent e/E
+    if p < end && (data[p] == 101 || data[p] == 69) {
+        p += 1
+        let exp_neg = false
+        if p < end && data[p] == 45 {
+            exp_neg = true
+            p += 1
+        } else if p < end && data[p] == 43 {
+            p += 1
+        }
+        let exp: i32 = 0
+        while p < end && data[p] >= 48 && data[p] <= 57 {
+            if exp < 300 {
+                exp = exp * 10 + (data[p] - 48).to_i32()
+            }
+            p += 1
+        }
+        let pow10: f64 = 1.0
+        let base: f64 = 10.0
+        let e = exp
+        while e > 0 {
+            if (e & 1) != 0 {
+                pow10 *= base
+            }
+            base *= base
+            e = e >> 1
+        }
+        if exp_neg {
+            val /= pow10
+        } else {
+            val *= pow10
+        }
+    }
+    if neg { val = -val }
+    .Some((val.to_f32(), p))
+}
+
+priv fn parse_face_index(data: [u8], pos: u64, end: u64, vert_count: u64) -> Option<(u32, u64)> {
+    let p = skip_ws(data, pos, end)
+    if p >= end { return .None }
+    let neg = false
+    if data[p] == 45 { // '-'
+        neg = true
+        p += 1
+    }
+    let idx: u64 = 0
+    let any = false
+    while p < end && data[p] >= 48 && data[p] <= 57 {
+        idx = idx * 10 + (data[p] - 48).to_u64()
+        any = true
+        p += 1
+    }
+    if !any || idx == 0 { return .None }
+    // Skip optional /vt/vn suffixes on this vertex token
+    while p < end && !is_ws(data[p]) {
+        p += 1
+    }
+    let resolved: u64 = if neg {
+        if idx > vert_count { return .None }
+        vert_count - idx
+    } else {
+        if idx > vert_count { return .None }
+        idx - 1
+    }
+    .Some((resolved.to_u32(), p))
+}
+
+/// Parse Wavefront OBJ raw bytes into an `ObjMesh` with group boundaries preserved.
+pub fn parse_obj_bytes(data: [u8]) -> ObjMesh fails { Svg3dError } {
+    let verts = Vec.with_capacity<Vec3f>(data.len() / 64 + 64)
+    let tris = Vec.with_capacity<u32>(data.len() / 24 + 96)
+    let groups: Vec<ObjGroup> = []
+    let cur_group_start: u64 = 0
+    let face_idx = Vec.with_capacity<u32>(16)
+
+    let n = data.len()
+    let pos: u64 = 0
+    while pos < n {
+        let line_end = pos
+        while line_end < n && data[line_end] != 10 {
+            line_end += 1
+        }
+        let s = skip_ws(data, pos, line_end)
+        if s < line_end {
+            let c0 = data[s]
+            if c0 == 118 && s + 1 < line_end && is_ws(data[s + 1]) {
+                // Vertex: `v x y z`
+                let r1 = parse_f32_token(data, s + 1, line_end)
+                match r1 {
+                    .Some((x, p1)) => {
+                        match parse_f32_token(data, p1, line_end) {
+                            .Some((y, p2)) => {
+                                match parse_f32_token(data, p2, line_end) {
+                                    .Some((z, _)) => {
+                                        verts.push(vec3f(x, y, z))
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            } else if c0 == 102 && s + 1 < line_end && is_ws(data[s + 1]) {
+                // Face: `f i0 i1 i2 ...` (fan triangulate)
+                face_idx.clear()
+                let p = s + 1
+                let vc = verts.len()
+                while p < line_end {
+                    let next_p = skip_ws(data, p, line_end)
+                    if next_p >= line_end { break }
+                    match parse_face_index(data, next_p, line_end, vc) {
+                        .Some((vi, np)) => {
+                            face_idx.push(vi)
+                            p = np
+                        }
+                        .None => { break }
+                    }
+                }
+                if face_idx.len() >= 3 {
+                    let i0 = face_idx[0]
+                    for k in 1..(face_idx.len() - 1) {
+                        tris.push(i0)
+                        tris.push(face_idx[k])
+                        tris.push(face_idx[k + 1])
+                    }
+                }
+            } else if (c0 == 111 || c0 == 103) && s + 1 < line_end && is_ws(data[s + 1]) {
+                // Group boundary: `o <name>` or `g <name>`
+                let cur_tri = tris.len() / 3
+                if cur_tri > cur_group_start {
+                    groups.push(ObjGroup {
+                        tri_start: cur_group_start
+                        tri_count: cur_tri - cur_group_start
+                    })
+                    cur_group_start = cur_tri
+                }
+            }
+        }
+        pos = line_end + 1
+    }
+
+    let total_tris = tris.len() / 3
+    if total_tris == 0 {
+        fail .EmptyMesh
+    }
+    if total_tris > cur_group_start {
+        groups.push(ObjGroup {
+            tri_start: cur_group_start
+            tri_count: total_tris - cur_group_start
+        })
+    }
+
+    ObjMesh {
+        verts: move verts
+        tris: move tris
+        groups: move groups
+    }
+}
+
+/// Convenience wrapper for parsing OBJ from a UTF-8 string.
+pub fn parse_obj_str(text: str) -> ObjMesh fails { Svg3dError } {
+    parse_obj_bytes(std.bytes.of_str(text).view_of())?
+}
