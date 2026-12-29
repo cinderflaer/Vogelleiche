@@ -30,7 +30,7 @@
 
 **Goal:** Scale to high scene complexity, skeletal animation, and execute bundled `.wesl` shaders on real GPUs.
 
-- [~] **WESL/WGSL → SPIR-V Compiler (`vogelleiche_shader`):** Pure-Blood `compile_wgsl_to_spirv` / `compile_wgsl_with_preprocessor` expanded with `for`, `switch`, `var<private>`, `mat3x3`, `textureSample`, and `#import` (`35/35` `spirv-val`-valid modules), plus atomic Vulkan `reload_shader_spv` (15 slots) and a 168-`.wesl` corpus scan test (`preprocessed_ok >= 100`, `tokenized_ok >= 10`, `with_entry >= 40`). **Remaining:** full end-to-end SPIR-V compilation of all `168` bundled `.wesl` shaders.
+- [~] **WESL/WGSL → SPIR-V Compiler (`vogelleiche_shader`):** Pure-Blood `compile_wgsl_to_spirv` / `compile_wgsl_with_preprocessor` expanded with `for`, `switch`, `var<private>`, `mat3x3`, `textureSample`, and `#import` (`36/36` `spirv-val`-valid modules), plus atomic Vulkan `reload_shader_spv` (16 slots) and a 168-`.wesl` corpus scan test (`preprocessed_ok >= 100`, `tokenized_ok >= 10`, `with_entry >= 40`). **Remaining:** full end-to-end SPIR-V compilation of all `168` bundled `.wesl` shaders.
 - [x] **Hardware Instancing, Indirect Draw & Terrain Streaming (`vogelleiche_terrain`):** `GpuInstanceData` (80B), `compute_indirect_cull_spv` → `vkCmdDrawIndexedIndirect` with `COMPUTE -> DRAW_INDIRECT` barrier, and pure-Blood `terrain_chunks_to_gpu` (LOD meshes + `GpuCullSphere` + `GpuDrawIndexedIndirectCmd`) verified live on RX 9060 XT (`gpu_showcase --r2`).
 - [x] **GPU Skinning, Morph Targets & Animation Bridge (`vogelleiche_animation`, `vogelleiche_gltf`):** 4-bone LBS skinning + 4 morph-target delta blends (`pbr_3d_skinned_morph_vert_spv`), plus pure-Blood `pose_to_gpu_bone_palette` / `absm_to_gpu_bone_palette` / `blendspace_to_gpu_bone_palette` verified live on RX 9060 XT.
 - [x] **Compute Particles & Frustum Culling (`vogelleiche_particles`):** `compute_particles_spv` (`256` particles / `4` workgroups), `compute_frustum_cull_spv` (`128` spheres → `64` visible / `64` culled), `compute_indirect_cull_spv`, and WebGPU `@compute` particle pass verified on RX 9060 XT / WebGPU mock.
@@ -42,7 +42,7 @@
 
 **Goal:** Cross-platform native GPU support and automated regression gates.
 
-- [x] **Vulkan Validation & SPIR-V Gate:** `VK_LAYER_KHRONOS_validation` `1.4.341.0` run via `vsection` (`VL_VK_REQUIRE_VALIDATION=1` on headless `llvmpipe`): **19/19 pass, 0 validation errors** (caught & fixed 3 real VUIDs during bring-up). `35/35` emitted SPIR-V 1.3 modules validated via `spirv-val --target-env vulkan1.2` (`scripts/verify-spirv.sh`).
+- [x] **Vulkan Validation & SPIR-V Gate:** `VK_LAYER_KHRONOS_validation` `1.4.341.0` run via `vsection` (`VL_VK_REQUIRE_VALIDATION=1` on headless `llvmpipe`): **20/20 pass, 0 validation errors** (caught & fixed 3 real VUIDs during bring-up). `36/36` emitted SPIR-V 1.3 modules validated via `spirv-val --target-env vulkan1.2` (`scripts/verify-spirv.sh`).
 - [ ] **Windows Native Backend:** `#ifdef _WIN32` loader/surface hooks in `vl_vulkan.c` (compile-only, **untested on Windows**).
 - [ ] **macOS Native Backend:** `#ifdef __APPLE__` MoltenVK/Metal surface hooks in `vl_vulkan.c` (compile-only, **untested on macOS**).
 - [ ] **Android Native Backend (`vogelleiche_android`):** `#ifdef __ANDROID__` surface hooks in `vl_vulkan.c` (compile-only, **untested on Android**).

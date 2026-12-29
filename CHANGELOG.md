@@ -6,11 +6,12 @@ All notable changes to **Vogelleiche** are recorded here.
 
 - **Core GPU contracts & expanded SPIR-V 1.3 (`vogelleiche_render`, `vogelleiche_shader`, `caps: []`, 0 `std.Unsafe`)**:
   - Added `gpu_r2.blood` (`GpuCsmUniforms` 224B, `GpuSsaoUniforms` 48B, `GpuMotionBlurUniforms` 80B, `GpuMorphWeights` 32B, `GpuSolariReservoir` 48B, `GpuUiRichQuad` 128B), `RenderGraph.compile_gpu_plan()`, and procedural normal/AO/emissive maps.
-  - Added `spirv_r2.blood` (10 new SPIR-V 1.3 modules: `pbr_3d_full_{vert,frag}`, `ssao_frag`, `motion_blur_frag`, `smaa_edge_frag`, `ui_rich_{vert,frag}`, `pbr_3d_skinned_morph_vert`, `compute_indirect_cull`, `compute_solari_restir`) — **`35/35` modules validated via `spirv-val --target-env vulkan1.2`**.
+  - Added `spirv_r2.blood` (`pbr_3d_full_{vert,frag}`, `ssao_frag`, `motion_blur_frag`, `composite_hdr_r2_frag`, `smaa_edge_frag`, `ui_rich_{vert,frag}`, `pbr_3d_skinned_morph_vert`, `compute_indirect_cull`, `compute_solari_restir`) — **`36/36` modules validated via `spirv-val --target-env vulkan1.2`**.
+  - Linear unclamped HDR output from `pbr_3d_full_frag_spv`, 9-slice UV remapping in `ui_rich_frag_spv`, and unbiased probabilistic RIS spatial accept in `compute_solari_restir_spv`.
   - Expanded `wgsl_to_spirv.blood` (`for`, `switch`, `var<private>`, `mat3x3`, `textureSample`, `#import` via `ShaderPreprocessor`) + 168-`.wesl` corpus scan test.
-- **Native Vulkan 1.2+ R2 backend (`crates/vogelleiche_gpu_vulkan`, `9,363` C11 LOC: `5,477` + `1,379` + `2,507`)**:
-  - Added 5-map PBR + 3-cascade CSM horizontal shadow atlas, 4× MSAA resolve→HDR16F, SSAO, Motion Blur, SMAA, generic `execute_render_graph`, atomic `reload_shader_spv` (15 slots), Rich UI + dynamic UBO + scissor + glyph atlas, `vkCmdDrawIndexedIndirect` + indirect cull, morph+4-bone skinning, live clustered light grid, and live Solari ReSTIR GI compute.
-  - Verified **`19/19` passing on AMD Radeon RX 9060 XT (RADV GFX1200)** and **`19/19` passing with `0` errors under `VK_LAYER_KHRONOS_validation` `1.4.341.0`** (`VL_VK_REQUIRE_VALIDATION=1` on headless `llvmpipe`; caught & fixed 3 real VUIDs).
+- **Native Vulkan 1.2+ R2 backend (`crates/vogelleiche_gpu_vulkan`, `9,513` C11 LOC: `5,477` + `1,379` + `2,657`)**:
+  - Added 5-map PBR + 3-cascade CSM horizontal shadow atlas, 4× MSAA resolve→HDR16F, SSAO, Motion Blur, Bloom→`composite_hdr_r2`→SMAA chain with strict DAG order check, generic `execute_render_graph`, atomic `reload_shader_spv` (16 slots), Rich UI + dynamic UBO pool (`VL_MAX_TEXTURES + 1`) + scissor + glyph atlas, `vkCmdDrawIndexedIndirect` + indirect cull, morph+4-bone skinning (with `vcount * 64` bounds check), live clustered light grid, and live Solari ReSTIR GI compute.
+  - Verified **`20/20` passing on AMD Radeon RX 9060 XT (RADV GFX1200)** and **`20/20` passing with `0` errors under `VK_LAYER_KHRONOS_validation` `1.4.341.0`** (`VL_VK_REQUIRE_VALIDATION=1` on headless `llvmpipe`; caught & fixed 3 real VUIDs).
 - **WebGPU / WebGL2 R2 backend (`crates/vogelleiche_web`, `examples/web_demos`, `web/`)**:
   - Upgraded `vogelleiche_gpu.js` (WebGPU WGSL + WebGL2 GLSL ES 3.00) with 5-map PBR, 3-cascade CSM, 4× MSAA resolve, SSAO, motion blur, SMAA/FXAA/Off toggles, rich SDF UI cards, SDF font badge, and batched terrain/tilemap instancing.
   - Rebuilt `web/dist/vogelleiche_demos.wasm` (`164,521` bytes / `160.7 KB`, 0 imports); verified via `WebKitWebDriver` (`glErr: 0`).
@@ -25,7 +26,7 @@ All notable changes to **Vogelleiche** are recorded here.
   - Added `examples/gpu_bench` + `scripts/bench-gpu-vs-cpu.sh` + `docs/GPU_BENCHMARK.md` (measured on RX 9060 XT vs Ryzen 5 7600 CPU).
   - Upgraded `examples/gpu_showcase` with `--r2` exercising all R2 features live on RX 9060 XT.
   - Verified GitHub Actions `GPU CI` green on `main`.
-- **Verified workspace gate**: `73` library packages (`72/73` `caps: []`), `9` examples, `671` `.blood` files (`178,216` LOC), `168` `.wesl` shaders (`28,346` lines), `9,363` C11 lines, `0` `std.Unsafe` hits, **`643/643` tests passing** (`blood test --all-reaching`), `blood check` ok, `blood lint` exit 0 (0 warnings).
+- **Verified workspace gate**: `73` library packages (`72/73` `caps: []`), `9` examples, `671` `.blood` files (`178,539` LOC), `168` `.wesl` shaders (`28,346` lines), `9,513` C11 lines, `0` `std.Unsafe` hits, **`645/645` tests passing** (`blood test --all-reaching`), `blood check` ok, `blood lint` exit 0 (0 warnings).
 
 ## `feat/gpu-support`: Real Hardware GPU Support (Vulkan 1.2+ & WebGPU/WebGL2)
 

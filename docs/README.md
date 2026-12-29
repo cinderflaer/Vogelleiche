@@ -6,7 +6,7 @@ Technical documentation for **Vogelleiche**, a code-first game engine and ECS li
 
 | Document | Contents |
 | :--- | :--- |
-| [Root README](/README.md) | Engine overview, quick-start code, verified stats (`73` library packages, `9` examples, `178,216` Blood LOC + `9,363` C11 LOC, `168` `.wesl` shaders, `643/643` tests), and full package index. |
+| [Root README](/README.md) | Engine overview, quick-start code, verified stats (`73` library packages, `9` examples, `178,539` Blood LOC + `9,513` C11 LOC, `168` `.wesl` shaders, `645/645` tests), and full package index. |
 | [Workspace Manifest](/workspace.blood) | Root Blood `0.0.26` workspace configuration (`crates/*`, `examples/*`). |
 | [Game SDK (`vogelleiche`)](/crates/vogelleiche/README.md) | Top-level Blood game API (`Game`, `Game.build_gpu_frame_packet`, `FrameRenderer` CPU fallback with pixel font, TrueColor `▀`, and PNG/BMP/PPM export). |
 | [Examples](/examples/gpu_showcase/README.md) | Nine runnable examples (`gpu_showcase`, `gpu_bench`, `web_demos`, `blood_arena`, `physics_sandbox`, `hello_game`, `space_arcade`, `pbr_3d_scene`, `ecs_remote_ron`). |
@@ -22,4 +22,4 @@ blood test --all-reaching && blood check && blood lint
 blood build --release gpu_showcase.main -o /tmp/vl_gpu_showcase && /tmp/vl_gpu_showcase --gpu --r2 --p34 --compute --save /tmp/gpu_showcase_r2.png
 ```
 
-Expected output: `643/643` passing tests, `ok: check`, `0` lint warnings/errors, and native `--release` binaries exiting `0`.
+Expected output: `645/645` passing tests, `ok: check`, `0` lint warnings/errors, and native `--release` binaries exiting `0`.
