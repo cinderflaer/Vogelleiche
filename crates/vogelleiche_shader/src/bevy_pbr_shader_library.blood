@@ -1,0 +1,337 @@
+namespace vogelleiche_shader
+
+// Bevy 0.19 Shader Module Library & Multi-Line `#import pkg::{ ... }` Expander
+//
+// Expands Bevy/naga_oil multi-line brace imports such as:
+//   #import bevy_pbr::{
+//       mesh_bindings::mesh,
+//       mesh_view_bindings::{view, lights, globals},
+//       forward_io::{Vertex, VertexOutput},
+//       view_transformations::position_world_to_clip,
+//   }
+// into flat `#import <module_path>` lines and supplies built-in Bevy 0.19 PBR & Render
+// WGSL library modules matching Vogelleiche's dynamic custom-material descriptor layout
+// (Group 0 = View/Lights/Globals, Group 1 = Mesh transform, Group 2 = Custom Material).
+
+priv fn strip_line_comment(s: str) -> str {
+    if (try s.find("//")) is .Ok(idx) {
+        s[0..idx].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn count_braces(s: str) -> i32 {
+    let delta: i32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '{' {
+            delta += 1
+        } else if b == '}' {
+            delta -= 1
+        }
+    }
+    delta
+}
+
+priv fn split_top_level_commas(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i32 = 0
+    let start: u64 = 0
+    let n = body.len()
+    for i in 0..n {
+        let b = body.byte(i)
+        if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            let seg = body[start..i].trim()
+            if !seg.is_empty() {
+                out.push(seg)
+            }
+            start = i + 1
+        }
+    }
+    if start < n {
+        let seg = body[start..n].trim()
+        if !seg.is_empty() {
+            out.push(seg)
+        }
+    }
+    out
+}
+
+priv fn expand_import_tree(prefix: str, expr: str, mut out: Vec<str>) {
+    let trimmed = expr.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    // Strip trailing ` as alias` if present outside braces.
+    let clean = trimmed
+    if !clean.contains("{") {
+        if (try clean.find(" as ")) is .Ok(as_idx) {
+            clean = clean[0..as_idx].trim()
+        }
+        let full = if prefix.is_empty() { clean } else { "${prefix}::${clean}" }
+        out.push(full)
+        return
+    }
+    let .Ok(open_idx) = (try clean.find("{")) else {
+        return
+    }
+    let close_idx: u64 = clean.len()
+    let i = clean.len()
+    while i > 0 {
+        i -= 1
+        if clean.byte(i) == '}' {
+            close_idx = i
+            break
+        }
+    }
+    if close_idx <= open_idx {
+        return
+    }
+    let head = clean[0..open_idx].trim()
+    if head.ends_with("::") {
+        head = head[0..(head.len() - 2)].trim()
+    }
+    let next_prefix = if prefix.is_empty() {
+        head
+    } else if head.is_empty() {
+        prefix.clone()
+    } else {
+        "${prefix}::${head}"
+    }
+    let inner = clean[(open_idx + 1)..close_idx].clone()
+    let items = split_top_level_commas(inner)
+    for item in items {
+        expand_import_tree(next_prefix, item, mut out)
+    }
+}
+
+/// Flattens multi-line `#import foo::{ ... }` blocks into single-line `#import <path>` directives
+/// while preserving all other lines, conditionals, and whitespace cleanly.
+pub fn flatten_multiline_imports(source: str) -> str {
+    let lines = source.lines()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw = lines[i]
+        let trimmed = raw.trim()
+        if trimmed.starts_with("#import ") && trimmed.contains("{") {
+            let accum = strip_line_comment(trimmed[8..trimmed.len()].clone())
+            let balance = count_braces(accum)
+            while balance > 0 && i + 1 < lines.len() {
+                i += 1
+                let next_clean = strip_line_comment(lines[i].trim())
+                accum.push(" ")
+                accum.push(next_clean)
+                balance += count_braces(next_clean)
+            }
+            let targets: Vec<str> = []
+            expand_import_tree("", accum, mut targets)
+            for t in targets {
+                out.push("#import ${t}")
+            }
+        } else {
+            out.push(raw.clone())
+        }
+        i += 1
+    }
+    std.text.join(out, "\n")
+}
+
+/// Resolves a module key in `modules`, falling back to parent module prefixes
+/// (e.g. `bevy_pbr::mesh_view_bindings::view` -> `bevy_pbr::mesh_view_bindings`)
+/// just like Bevy/naga_oil symbol imports.
+priv fn lookup_import_module(
+    p: ShaderPreprocessor,
+    target: str,
+) -> Option<(str, str)> {
+    if p.modules.lookup(target) is .Some(src) {
+        return .Some((target.clone(), src))
+    }
+    // Walk up `::` segments to resolve symbol-level imports from their owning module.
+    let cur = target.clone()
+    loop {
+        let last_sep: Option<u64> = .None
+        if cur.len() >= 2 {
+            let j: u64 = cur.len() - 2
+            loop {
+                if cur.byte(j) == ':' && cur.byte(j + 1) == ':' {
+                    last_sep = .Some(j)
+                    break
+                }
+                if j == 0 {
+                    break
+                }
+                j -= 1
+            }
+        }
+        let .Some(sep) = last_sep else {
+            return .None
+        }
+        cur = cur[0..sep].clone()
+        if p.modules.lookup(cur) is .Some(src) {
+            return .Some((cur, src))
+        }
+    }
+}
+
+/// Standard Bevy 0.19 default shader definitions (`MATERIAL_BIND_GROUP = 2`, vertex attributes).
+pub fn bevy_default_shader_defs() -> Vec<ShaderDefVal> {
+    [
+        .UInt("MATERIAL_BIND_GROUP", 2),
+        .Bool("VERTEX_POSITIONS", true),
+        .Bool("VERTEX_NORMALS", true),
+        .Bool("VERTEX_UVS", true),
+        .Bool("VERTEX_UVS_A", true),
+        .Bool("VERTEX_UVS_B", true),
+        .Bool("VERTEX_COLORS", true),
+    ]
+}
+
+priv const BEVY_RENDER_GLOBALS_WGSL: str = """
+struct Globals {
+    time: f32,
+    delta_time: f32,
+    frame_count: u32,
+    _pad: u32,
+}
+"""
+
+priv const BEVY_PBR_MESH_VIEW_BINDINGS_WGSL: str = """
+#import bevy_render::globals
+struct View {
+    clip_from_world: mat4x4<f32>,
+    view_from_world: mat4x4<f32>,
+    world_from_view: mat4x4<f32>,
+    world_position: vec3<f32>,
+    exposure: f32,
+    viewport: vec4<f32>,
+}
+struct DirectionalLightData {
+    color: vec4<f32>,
+    direction_to_light: vec3<f32>,
+    illuminance: f32,
+}
+struct Lights {
+    directional_lights_0: DirectionalLightData,
+    ambient_color: vec4<f32>,
+    n_directional_lights: u32,
+    n_point_lights: u32,
+    n_spot_lights: u32,
+    _pad: u32,
+}
+@group(0) @binding(0) var<uniform> view: View;
+@group(0) @binding(1) var<uniform> globals: Globals;
+@group(0) @binding(2) var<uniform> lights: Lights;
+"""
+
+priv const BEVY_PBR_MESH_BINDINGS_WGSL: str = """
+struct Mesh {
+    world_from_local: mat4x4<f32>,
+    previous_world_from_local: mat4x4<f32>,
+    flags: u32,
+    tag: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+@group(1) @binding(0) var<uniform> mesh: Mesh;
+"""
+
+priv const BEVY_PBR_FORWARD_IO_WGSL: str = """
+struct Vertex {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
+}
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world_position: vec4<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
+}
+struct FragmentOutput {
+    @location(0) color: vec4<f32>,
+}
+"""
+
+priv const BEVY_PBR_PREPASS_IO_WGSL: str = """
+struct Vertex {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
+}
+"""
+
+priv const BEVY_PBR_VIEW_TRANSFORMATIONS_WGSL: str = """
+#import bevy_pbr::mesh_view_bindings
+fn position_world_to_clip(world_pos: vec3<f32>) -> vec4<f32> {
+    return view.clip_from_world * vec4<f32>(world_pos, 1.0);
+}
+fn position_world_to_view(world_pos: vec3<f32>) -> vec3<f32> {
+    return (view.view_from_world * vec4<f32>(world_pos, 1.0)).xyz;
+}
+"""
+
+priv const BEVY_PBR_MESH_FUNCTIONS_WGSL: str = """
+#import bevy_pbr::mesh_bindings
+#import bevy_pbr::view_transformations
+fn get_world_from_local(instance_index: u32) -> mat4x4<f32> {
+    return mesh.world_from_local;
+}
+fn mesh_position_local_to_world(world_from_local: mat4x4<f32>, vertex_position: vec4<f32>) -> vec4<f32> {
+    return world_from_local * vertex_position;
+}
+fn mesh_position_local_to_clip(world_from_local: mat4x4<f32>, vertex_position: vec4<f32>) -> vec4<f32> {
+    let world_pos = world_from_local * vertex_position;
+    return position_world_to_clip(world_pos.xyz);
+}
+fn mesh_normal_local_to_world(vertex_normal: vec3<f32>, instance_index: u32) -> vec3<f32> {
+    let m = mesh.world_from_local;
+    return normalize((m * vec4<f32>(vertex_normal, 0.0)).xyz);
+}
+"""
+
+priv const BEVY_PBR_SHADOWS_WGSL: str = """
+fn fetch_directional_shadow(light_id: u32, frag_position: vec4<f32>, surface_normal: vec3<f32>, view_z: f32) -> f32 {
+    return 1.0;
+}
+"""
+
+priv const BEVY_PBR_FOG_WGSL: str = """
+struct Fog {
+    base_color: vec4<f32>,
+    directional_light_color: vec4<f32>,
+    be: vec3<f32>,
+    directional_light_exponent: f32,
+    bi: vec3<f32>,
+    mode: u32,
+}
+fn apply_linear_fog(fog_color: vec3<f32>, input_color: vec3<f32>, dist: f32, start: f32, end_d: f32) -> vec3<f32> {
+    let t = clamp((dist - start) / max(end_d - start, 0.0001), 0.0, 1.0);
+    return mix(input_color, fog_color, t);
+}
+"""
+
+/// Returns a `ShaderPreprocessor` pre-populated with all Bevy 0.19 `bevy_pbr::*` and
+/// `bevy_render::*` standard WGSL modules (ready for custom `Material` shaders).
+pub fn ShaderPreprocessor.with_bevy_pbr_defaults() -> ShaderPreprocessor {
+    let p = ShaderPreprocessor.new()
+    p.add_module("bevy_render::globals", BEVY_RENDER_GLOBALS_WGSL)
+    p.add_module("bevy_pbr::mesh_view_bindings", BEVY_PBR_MESH_VIEW_BINDINGS_WGSL)
+    p.add_module("bevy_pbr::mesh_bindings", BEVY_PBR_MESH_BINDINGS_WGSL)
+    p.add_module("bevy_pbr::forward_io", BEVY_PBR_FORWARD_IO_WGSL)
+    p.add_module("bevy_pbr::prepass_io", BEVY_PBR_PREPASS_IO_WGSL)
+    p.add_module("bevy_pbr::view_transformations", BEVY_PBR_VIEW_TRANSFORMATIONS_WGSL)
+    p.add_module("bevy_pbr::mesh_functions", BEVY_PBR_MESH_FUNCTIONS_WGSL)
+    p.add_module("bevy_pbr::shadows", BEVY_PBR_SHADOWS_WGSL)
+    p.add_module("bevy_pbr::shadow_sampling", BEVY_PBR_SHADOWS_WGSL)
+    p.add_module("bevy_pbr::fog", BEVY_PBR_FOG_WGSL)
+    p
+}

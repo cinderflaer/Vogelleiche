@@ -1,0 +1,104 @@
+namespace vogelleiche_shader
+
+test "bevy_pbr multi-line imports, texture_2d_array, textureSampleGrad, dpdx/dpdy, discard, fixed arrays and multi-stage compile" {
+    let custom_mat_wgsl = """
+#import bevy_pbr::{
+    mesh_bindings::mesh,
+    mesh_functions,
+    mesh_view_bindings::{view, lights, globals},
+    forward_io::{Vertex, VertexOutput},
+    view_transformations::position_world_to_clip,
+}
+
+struct FoliageUniforms {
+    sun_dir_and_time: vec4<f32>,
+    fog_params: vec4<f32>,
+}
+
+@group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> foliage: FoliageUniforms;
+@group(#{MATERIAL_BIND_GROUP}) @binding(1) var base_tex: texture_2d_array<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(2) var base_sampler: sampler;
+
+const PI: f32 = 3.14159265;
+
+fn eval_sway(t: f32, world_x: f32) -> f32 {
+    let weights = array<f32, 4>(0.5, 0.25, 0.15, 0.10);
+    var acc: f32 = 0.0;
+    for (var i: i32 = 0; i < 4; i += 1) {
+        acc += weights[i] * sin(t + world_x * f32(i + 1));
+    }
+    return acc;
+}
+
+@vertex
+fn vertex(vertex: Vertex) -> VertexOutput {
+    let world_from_local = get_world_from_local(0u);
+    let world_pos = mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0));
+    let sway = eval_sway(foliage.sun_dir_and_time.w, world_pos.x);
+    let displaced = vec3<f32>(world_pos.x + sway * 0.05, world_pos.y, world_pos.z);
+    let clip_pos = position_world_to_clip(displaced);
+    let wn = mesh_normal_local_to_world(vertex.normal, 0u);
+    return VertexOutput(clip_pos, vec4<f32>(displaced, 1.0), wn, vertex.uv, vertex.color);
+}
+
+@fragment
+fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+    let uv_dx = dpdx(in.uv);
+    let uv_dy = dpdy(in.uv);
+    let tex = textureSampleGrad(base_tex, base_sampler, in.uv, 0, uv_dx, uv_dy);
+    let aa = max(fwidth(tex.a), 0.001);
+#ifdef FOLIAGE_ALPHA_MASK
+    if (tex.a < 0.5) {
+        discard;
+    }
+#endif
+    let sun_dir = normalize(foliage.sun_dir_and_time.xyz);
+    let ndl = clamp(dot(normalize(in.world_normal), sun_dir), 0.0, 1.0);
+    let lit = select(vec3<f32>(0.1, 0.1, 0.1), tex.rgb * (0.3 + 0.7 * ndl), aa > 0.0);
+    let fog_t = smoothstep(foliage.fog_params.x, foliage.fog_params.y, length(in.world_position.xyz));
+    let final_rgb = mix(lit, vec3<f32>(0.6, 0.75, 0.9), fog_t);
+    return vec4<f32>(final_rgb, 1.0);
+}
+"""
+    let pp = ShaderPreprocessor.with_bevy_pbr_defaults()
+    let defs = bevy_default_shader_defs()
+    defs.push(.Bool("FOLIAGE_ALPHA_MASK", true))
+
+    let vert_spv = compile_wgsl_stage_with_preprocessor(custom_mat_wgsl, .Vertex, pp, defs.view_of())?
+    let frag_spv = compile_wgsl_stage_with_preprocessor(custom_mat_wgsl, .Fragment, pp, defs.view_of())?
+
+    let vh = validate_spirv(vert_spv.view_of())?
+    let fh = validate_spirv(frag_spv.view_of())?
+    assert(vh.magic == SPIRV_MAGIC && vh.has_entry_point)
+    assert(fh.magic == SPIRV_MAGIC && fh.has_entry_point)
+    assert(vert_spv.len() > 100)
+    assert(frag_spv.len() > 100)
+}
+
+test "texture_3d volumetric cloud shader compiles to valid spirv" {
+    let sky_wgsl = """
+#import bevy_pbr::mesh_view_bindings::{view, globals}
+
+struct SkyUniforms {
+    sun_dir: vec4<f32>,
+}
+
+@group(2) @binding(0) var<uniform> sky: SkyUniforms;
+@group(2) @binding(1) var cloud_shape_3d: texture_3d<f32>;
+@group(2) @binding(2) var cloud_sampler: sampler;
+
+@fragment
+fn fragment(@location(0) dir: vec3<f32>) -> @location(0) vec4<f32> {
+    let uvw = normalize(dir) * 0.5 + vec3<f32>(0.5);
+    let c = textureSampleLevel(cloud_shape_3d, cloud_sampler, uvw, 0.0);
+    let az = atan2(dir.z, dir.x);
+    let glow = exp(-abs(az) * 0.2) * c.r;
+    return vec4<f32>(vec3<f32>(0.2, 0.45, 0.85) + vec3<f32>(glow), 1.0);
+}
+"""
+    let pp = ShaderPreprocessor.with_bevy_pbr_defaults()
+    let defs = bevy_default_shader_defs()
+    let spv = compile_wgsl_stage_with_preprocessor(sky_wgsl, .Fragment, pp, defs.view_of())?
+    let h = validate_spirv(spv.view_of())?
+    assert(h.magic == SPIRV_MAGIC && h.has_entry_point)
+}

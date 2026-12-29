@@ -1,0 +1,390 @@
+namespace vogelleiche_shader
+
+/// Error reported by `compile_wgsl_to_spirv`, `compile_wgsl_stage`, and `compile_wgsl_with_defs`.
+@derive(Eq)
+pub struct WgslCompileError {
+    pub message: str
+    pub offset: u64
+}
+
+priv fn wgsl_err(msg: str, offset: u64) -> WgslCompileError {
+    WgslCompileError { message: msg.clone(), offset }
+}
+
+// --- Lexer ---
+
+@derive(Eq)
+priv enum TokKind {
+    Ident(str)
+    Float(f32)
+    Uint(u32)
+    Int(i32)
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Lt
+    Gt
+    Le
+    Ge
+    Eq
+    EqEq
+    Ne
+    AndAnd
+    OrOr
+    Amp
+    Pipe
+    Caret
+    Shl
+    Shr
+    Bang
+    Comma
+    Dot
+    Colon
+    Semi
+    At
+    Arrow
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PlusPlus
+    MinusMinus
+    Eof
+}
+
+priv struct Token {
+    kind: TokKind
+    pos: u64
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_alnum(b: u8) -> bool {
+    is_alpha(b) || is_digit(b)
+}
+
+priv fn hex_val(b: u8) -> u32 {
+    if b >= 48 && b <= 57 { (b - 48).to_u32() }
+    else if b >= 65 && b <= 70 { 10 + (b - 65).to_u32() }
+    else { 10 + (b - 97).to_u32() }
+}
+
+priv fn tokenize_wgsl(src: str) -> Vec<Token> fails { WgslCompileError } {
+    let bytes = std.bytes.of_str(src)
+    let n = bytes.len()
+    let i: u64 = 0
+    let out: Vec<Token> = []
+
+    while i < n {
+        let b = bytes[i]
+        // Whitespace
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+            continue
+        }
+        // Line comment
+        if b == 47 && i + 1 < n && bytes[i + 1] == 47 {
+            i += 2
+            while i < n && bytes[i] != 10 {
+                i += 1
+            }
+            continue
+        }
+        // Block comment
+        if b == 47 && i + 1 < n && bytes[i + 1] == 42 {
+            i += 2
+            while i + 1 < n && !(bytes[i] == 42 && bytes[i + 1] == 47) {
+                i += 1
+            }
+            i = if i + 1 < n { i + 2 } else { n }
+            continue
+        }
+        // Identifier / keyword
+        if is_alpha(b) {
+            let start = i
+            while i < n && is_alnum(bytes[i]) {
+                i += 1
+            }
+            out.push(Token { kind: .Ident(src[start..i].clone()), pos: start })
+            continue
+        }
+        // Hex numeric literal: 0x... / 0X...
+        if b == 48 && i + 1 < n && (bytes[i + 1] == 120 || bytes[i + 1] == 88) {
+            let start = i
+            i += 2
+            let val: u32 = 0
+            while i < n && is_hex_digit(bytes[i]) {
+                val = (val << 4) | hex_val(bytes[i])
+                i += 1
+            }
+            if i < n && bytes[i] == 117 {
+                i += 1
+                out.push(Token { kind: .Uint(val), pos: start })
+            } else if i < n && bytes[i] == 105 {
+                i += 1
+                out.push(Token { kind: .Int(val.to_i32()), pos: start })
+            } else {
+                out.push(Token { kind: .Uint(val), pos: start })
+            }
+            continue
+        }
+        // Decimal / float numeric literal
+        if is_digit(b) {
+            let start = i
+            let is_float = false
+            while i < n && is_digit(bytes[i]) {
+                i += 1
+            }
+            if i < n && bytes[i] == 46 && i + 1 < n && is_digit(bytes[i + 1]) {
+                is_float = true
+                i += 1
+                while i < n && is_digit(bytes[i]) {
+                    i += 1
+                }
+            }
+            if i < n && (bytes[i] == 101 || bytes[i] == 69) {
+                is_float = true
+                i += 1
+                if i < n && (bytes[i] == 43 || bytes[i] == 45) {
+                    i += 1
+                }
+                while i < n && is_digit(bytes[i]) {
+                    i += 1
+                }
+            }
+            let num_end = i
+            let suffix: u8 = 0
+            if i < n && (bytes[i] == 117 || bytes[i] == 105 || bytes[i] == 102) {
+                suffix = bytes[i]
+                i += 1
+            }
+            let text = src[start..num_end].clone()
+            if is_float || suffix == 102 {
+                let parsed = (try std.num.parse_f64(text))
+                let .Ok(fv) = parsed else { fail wgsl_err("invalid float literal '$text'", start) }
+                out.push(Token { kind: .Float(fv.to_f32()), pos: start })
+            } else if suffix == 117 {
+                let parsed: Option<u64> = try std.num.parse_u64(text)
+                let .Some(uv) = parsed else { fail wgsl_err("invalid uint literal '$text'", start) }
+                out.push(Token { kind: .Uint(uv.to_u32()), pos: start })
+            } else {
+                let parsed: Option<i64> = try std.num.parse_i64(text)
+                let .Some(iv) = parsed else { fail wgsl_err("invalid int literal '$text'", start) }
+                out.push(Token { kind: .Int(iv.to_i32()), pos: start })
+            }
+            continue
+        }
+        // Two-char punctuation
+        let b2: u8 = if i + 1 < n { bytes[i + 1] } else { 0 }
+        let start = i
+        if b == 45 && b2 == 62 { out.push(Token { kind: .Arrow, pos: start }); i += 2; continue }
+        if b == 60 && b2 == 61 { out.push(Token { kind: .Le, pos: start }); i += 2; continue }
+        if b == 62 && b2 == 61 { out.push(Token { kind: .Ge, pos: start }); i += 2; continue }
+        if b == 60 && b2 == 60 { out.push(Token { kind: .Shl, pos: start }); i += 2; continue }
+        if b == 62 && b2 == 62 { out.push(Token { kind: .Shr, pos: start }); i += 2; continue }
+        if b == 61 && b2 == 61 { out.push(Token { kind: .EqEq, pos: start }); i += 2; continue }
+        if b == 33 && b2 == 61 { out.push(Token { kind: .Ne, pos: start }); i += 2; continue }
+        if b == 38 && b2 == 38 { out.push(Token { kind: .AndAnd, pos: start }); i += 2; continue }
+        if b == 124 && b2 == 124 { out.push(Token { kind: .OrOr, pos: start }); i += 2; continue }
+        if b == 43 && b2 == 61 { out.push(Token { kind: .PlusEq, pos: start }); i += 2; continue }
+        if b == 45 && b2 == 61 { out.push(Token { kind: .MinusEq, pos: start }); i += 2; continue }
+        if b == 42 && b2 == 61 { out.push(Token { kind: .StarEq, pos: start }); i += 2; continue }
+        if b == 47 && b2 == 61 { out.push(Token { kind: .SlashEq, pos: start }); i += 2; continue }
+        if b == 43 && b2 == 43 { out.push(Token { kind: .PlusPlus, pos: start }); i += 2; continue }
+        if b == 45 && b2 == 45 { out.push(Token { kind: .MinusMinus, pos: start }); i += 2; continue }
+
+        // Single-char punctuation
+        let kind: TokKind = match b {
+            40 => .LParen
+            41 => .RParen
+            123 => .LBrace
+            125 => .RBrace
+            91 => .LBracket
+            93 => .RBracket
+            60 => .Lt
+            62 => .Gt
+            61 => .Eq
+            33 => .Bang
+            38 => .Amp
+            124 => .Pipe
+            94 => .Caret
+            44 => .Comma
+            46 => .Dot
+            58 => .Colon
+            59 => .Semi
+            64 => .At
+            43 => .Plus
+            45 => .Minus
+            42 => .Star
+            47 => .Slash
+            37 => .Percent
+            _ => fail wgsl_err("unexpected character byte $b", start)
+        }
+        out.push(Token { kind, pos: start })
+        i += 1
+    }
+    out.push(Token { kind: .Eof, pos: n })
+    out
+}
+
+// --- AST ---
+
+@derive(Eq)
+priv enum WgslType {
+    Void
+    Bool
+    F32
+    I32
+    U32
+    Vec2F
+    Vec3F
+    Vec4F
+    Vec2I
+    Vec2U
+    Vec3I
+    Vec3U
+    Vec4I
+    Vec4U
+    Mat3F
+    Mat4F
+    Texture2DF
+    Texture2DArrayF
+    Texture3DF
+    TextureCubeF
+    TextureDepth2DArray
+    Sampler
+    FixedArray { elem: str, len: u32 }
+    RuntimeArray(str)
+    Struct(str)
+}
+
+@derive(Copy, Eq)
+priv enum WgslAddrSpace {
+    Uniform
+    Storage
+    Private
+}
+
+@derive(Copy, Eq)
+priv enum WgslBuiltin {
+    None
+    Position
+    VertexIndex
+    InstanceIndex
+    GlobalInvocationId
+    FrontFacing
+}
+
+priv struct WgslField {
+    name: str
+    ty: WgslType
+    location: Option<u32>
+    builtin: WgslBuiltin
+    flat: bool
+}
+
+priv struct WgslStruct {
+    name: str
+    fields: Vec<WgslField>
+}
+
+priv struct WgslGlobal {
+    name: str
+    addr: WgslAddrSpace
+    group: u32
+    binding: u32
+    ty: WgslType
+    init: Option<WgslExpr>
+}
+
+priv struct WgslConst {
+    name: str
+    ty: Option<WgslType>
+    init: WgslExpr
+}
+
+priv struct WgslParam {
+    name: str
+    ty: WgslType
+    location: Option<u32>
+    builtin: WgslBuiltin
+    flat: bool
+}
+
+@derive(Eq)
+priv enum WgslExpr {
+    FloatLit(f32)
+    IntLit(i32)
+    UintLit(u32)
+    BoolLit(bool)
+    Ident(str)
+    Member { base: Box<WgslExpr>, field: str }
+    Index { base: Box<WgslExpr>, index: Box<WgslExpr> }
+    Call { name: str, args: Vec<WgslExpr> }
+    FixedArrayInit { elem: str, len: u32, items: Vec<WgslExpr> }
+    Unary { op: u8, operand: Box<WgslExpr> }
+    Binary { op: str, lhs: Box<WgslExpr>, rhs: Box<WgslExpr> }
+}
+
+@derive(Eq)
+priv enum WgslStmt {
+    Let { name: str, ty: Option<WgslType>, init: WgslExpr }
+    Var { name: str, ty: Option<WgslType>, init: Option<WgslExpr> }
+    Assign { target: WgslExpr, value: WgslExpr }
+    CompoundAssign { op: str, target: WgslExpr, value: WgslExpr }
+    If { cond: WgslExpr, then_body: Vec<WgslStmt>, else_body: Vec<WgslStmt> }
+    For { init: Option<Box<WgslStmt>>, cond: Option<WgslExpr>, update: Option<Box<WgslStmt>>, body: Vec<WgslStmt> }
+    While { cond: WgslExpr, body: Vec<WgslStmt> }
+    Switch { expr: WgslExpr, cases: Vec<(Vec<i32>, Vec<WgslStmt>)>, default_body: Vec<WgslStmt> }
+    Discard
+    Break
+    Continue
+    Return(Option<WgslExpr>)
+    Expr(WgslExpr)
+}
+
+priv struct WgslHelperFn {
+    name: str
+    params: Vec<WgslParam>
+    ret_ty: WgslType
+    body: Vec<WgslStmt>
+}
+
+priv struct WgslEntry {
+    stage: ShaderStage
+    wg_x: u32
+    wg_y: u32
+    wg_z: u32
+    name: str
+    params: Vec<WgslParam>
+    ret_ty: WgslType
+    ret_loc: Option<u32>
+    ret_builtin: WgslBuiltin
+    body: Vec<WgslStmt>
+}
+
+priv struct WgslModule {
+    structs: Vec<WgslStruct>
+    consts: Vec<WgslConst>
+    globals: Vec<WgslGlobal>
+    helpers: Vec<WgslHelperFn>
+    entries: Vec<WgslEntry>
+}

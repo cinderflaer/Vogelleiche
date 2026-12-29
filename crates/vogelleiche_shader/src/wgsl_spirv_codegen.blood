@@ -1,0 +1,1893 @@
+namespace vogelleiche_shader
+
+// SPIR-V 1.3 Code Generator for WGSL / Bevy 0.19 Custom Material Shaders.
+
+priv struct TypeEntry {
+    key: str
+    id: u32
+}
+
+priv struct ConstEntry {
+    key: str
+    id: u32
+}
+
+priv struct SymBinding {
+    name: str
+    ty: WgslType
+    spv_id: u32
+    is_ptr: bool
+    storage_class: u32
+    struct_param_name: str
+    field_name: str
+}
+
+priv struct StructIdEntry {
+    name: str
+    id: u32
+    size_bytes: u32
+}
+
+priv struct WgslCodegen {
+    b: SpirvBuilder
+    ext: u32
+    ast: WgslModule
+    void_ty: u32
+    bool_ty: u32
+    i32_ty: u32
+    u32_ty: u32
+    f32_ty: u32
+    vec2f_ty: u32
+    vec3f_ty: u32
+    vec4f_ty: u32
+    vec2i_ty: u32
+    vec2u_ty: u32
+    vec3i_ty: u32
+    vec3u_ty: u32
+    vec4i_ty: u32
+    vec4u_ty: u32
+    mat3f_ty: u32
+    mat4f_ty: u32
+    img2d_ty: u32
+    img2d_arr_ty: u32
+    img3d_ty: u32
+    img_cube_ty: u32
+    img_depth_arr_ty: u32
+    sampler_ty: u32
+    sampled_img2d_ty: u32
+    sampled_img2d_arr_ty: u32
+    sampled_img3d_ty: u32
+    sampled_img_cube_ty: u32
+    sampled_depth_arr_ty: u32
+    ptr_cache: Vec<TypeEntry>
+    const_cache: Vec<ConstEntry>
+    struct_ids: Vec<StructIdEntry>
+    arr_cache: Vec<TypeEntry>
+    symbols: Vec<SymBinding>
+    interfaces: Vec<u32>
+    out_vars: Vec<SymBinding>
+    local_var_words: Vec<u32>
+    loop_break_lbl: u32
+    loop_cont_lbl: u32
+    inline_ret_ptr: u32
+    inline_ret_ty: WgslType
+    in_inline: bool
+    terminated: bool
+}
+
+priv fn find_type_entry(cache: [TypeEntry], key: str) -> Option<u32> {
+    for e in cache {
+        if e.key == key {
+            return .Some(e.id)
+        }
+    }
+    .None
+}
+
+priv fn find_struct_def(ast: WgslModule, name: str) -> Option<view WgslStruct> {
+    for i in 0..ast.structs.len() {
+        if ast.structs[i].name == name {
+            return .Some(ast.structs[i])
+        }
+    }
+    .None
+}
+
+priv fn find_helper_idx(ast: WgslModule, name: str) -> Option<u64> {
+    for i in 0..ast.helpers.len() {
+        if ast.helpers[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn elem_name_to_wgsl_type(elem_name: str) -> WgslType {
+    if elem_name == "f32" { .F32 }
+    else if elem_name == "u32" { .U32 }
+    else if elem_name == "i32" { .I32 }
+    else if elem_name == "vec2f" { .Vec2F }
+    else if elem_name == "vec3f" { .Vec3F }
+    else if elem_name == "vec4f" { .Vec4F }
+    else { .Struct(elem_name.clone()) }
+}
+
+priv fn wgsl_type_size_align(ast: WgslModule, ty: WgslType) -> (u32, u32) {
+    match ty {
+        .Void => (0, 1)
+        .Bool => (4, 4)
+        .F32 => (4, 4)
+        .I32 => (4, 4)
+        .U32 => (4, 4)
+        .Vec2F => (8, 8)
+        .Vec2I => (8, 8)
+        .Vec2U => (8, 8)
+        .Vec3F => (12, 16)
+        .Vec3I => (12, 16)
+        .Vec3U => (12, 16)
+        .Vec4F => (16, 16)
+        .Vec4I => (16, 16)
+        .Vec4U => (16, 16)
+        .Mat3F => (48, 16)
+        .Mat4F => (64, 16)
+        .Texture2DF => (0, 4)
+        .Texture2DArrayF => (0, 4)
+        .Texture3DF => (0, 4)
+        .TextureCubeF => (0, 4)
+        .TextureDepth2DArray => (0, 4)
+        .Sampler => (0, 4)
+        .FixedArray { elem, len } => {
+            let (sz, al) = wgsl_type_size_align(ast, elem_name_to_wgsl_type(elem))
+            let stride = if sz > 0 { sz } else { al }
+            (stride * len, al)
+        }
+        .RuntimeArray(_) => (0, 16)
+        .Struct(name) => {
+            if find_struct_def(ast, name) is .Some(sd) {
+                let off: u32 = 0
+                let max_a: u32 = 16
+                for f in sd.fields {
+                    let (sz, al) = wgsl_type_size_align(ast, f.ty)
+                    if al > max_a { max_a = al }
+                    let rem = off % al
+                    if rem != 0 { off += al - rem }
+                    off += sz
+                }
+                let rem = off % max_a
+                if rem != 0 { off += max_a - rem }
+                (off, max_a)
+            } else {
+                (16, 16)
+            }
+        }
+    }
+}
+
+priv fn clone_wgsl_type(ty: WgslType) -> WgslType {
+    match ty {
+        .Void => .Void
+        .Bool => .Bool
+        .F32 => .F32
+        .I32 => .I32
+        .U32 => .U32
+        .Vec2F => .Vec2F
+        .Vec3F => .Vec3F
+        .Vec4F => .Vec4F
+        .Vec2I => .Vec2I
+        .Vec2U => .Vec2U
+        .Vec3I => .Vec3I
+        .Vec3U => .Vec3U
+        .Vec4I => .Vec4I
+        .Vec4U => .Vec4U
+        .Mat3F => .Mat3F
+        .Mat4F => .Mat4F
+        .Texture2DF => .Texture2DF
+        .Texture2DArrayF => .Texture2DArrayF
+        .Texture3DF => .Texture3DF
+        .TextureCubeF => .TextureCubeF
+        .TextureDepth2DArray => .TextureDepth2DArray
+        .Sampler => .Sampler
+        .FixedArray { elem, len } => .FixedArray { elem: elem.clone(), len }
+        .RuntimeArray(s) => .RuntimeArray(s.clone())
+        .Struct(s) => .Struct(s.clone())
+    }
+}
+
+priv fn is_float_vec_or_scalar(ty: WgslType) -> bool {
+    ty == .F32 || ty == .Vec2F || ty == .Vec3F || ty == .Vec4F
+}
+
+priv fn is_int_scalar(ty: WgslType) -> bool {
+    ty == .I32 || ty == .U32
+}
+
+priv fn vec_len(ty: WgslType) -> u32 {
+    match ty {
+        .Vec2F => 2
+        .Vec2I => 2
+        .Vec2U => 2
+        .Vec3F => 3
+        .Vec3I => 3
+        .Vec3U => 3
+        .Vec4F => 4
+        .Vec4I => 4
+        .Vec4U => 4
+        _ => 1
+    }
+}
+
+priv fn vec_ty_of_len(n: u32) -> WgslType {
+    match n {
+        1 => .F32
+        2 => .Vec2F
+        3 => .Vec3F
+        _ => .Vec4F
+    }
+}
+
+priv fn vec_scalar_ty(ty: WgslType) -> WgslType {
+    match ty {
+        .Vec2I => .I32
+        .Vec3I => .I32
+        .Vec4I => .I32
+        .Vec2U => .U32
+        .Vec3U => .U32
+        .Vec4U => .U32
+        _ => .F32
+    }
+}
+
+priv fn swizzle_index(ch: u8) -> Option<u32> {
+    match ch {
+        120 => .Some(0)
+        114 => .Some(0)
+        121 => .Some(1)
+        103 => .Some(1)
+        122 => .Some(2)
+        98 => .Some(2)
+        119 => .Some(3)
+        97 => .Some(3)
+        _ => .None
+    }
+}
+
+priv fn WgslCodegen.ptr_ty(mut cg: WgslCodegen, sc: u32, pointee: u32) -> u32 {
+    let key = "$sc:$pointee"
+    if find_type_entry(cg.ptr_cache.view_of(), key) is .Some(id) {
+        return id
+    }
+    let id = cg.b.type_ptr(sc, pointee)
+    cg.ptr_cache.push(TypeEntry { key, id })
+    id
+}
+
+priv fn WgslCodegen.const_f32(mut cg: WgslCodegen, v: f32) -> u32 {
+    let bits = std.f32.to_bits(v)
+    let key = "f:$bits"
+    for e in cg.const_cache {
+        if e.key == key { return e.id }
+    }
+    let id = cg.b.const_f32(cg.f32_ty, v)
+    cg.const_cache.push(ConstEntry { key, id })
+    id
+}
+
+priv fn WgslCodegen.const_i32(mut cg: WgslCodegen, v: i32) -> u32 {
+    let key = "i:$v"
+    for e in cg.const_cache {
+        if e.key == key { return e.id }
+    }
+    let id = cg.b.const_i32(cg.i32_ty, v)
+    cg.const_cache.push(ConstEntry { key, id })
+    id
+}
+
+priv fn WgslCodegen.const_u32(mut cg: WgslCodegen, v: u32) -> u32 {
+    let key = "u:$v"
+    for e in cg.const_cache {
+        if e.key == key { return e.id }
+    }
+    let id = cg.b.const_u32(cg.u32_ty, v)
+    cg.const_cache.push(ConstEntry { key, id })
+    id
+}
+
+priv fn WgslCodegen.const_bool(mut cg: WgslCodegen, v: bool) -> u32 {
+    let key = if v { "b:1" } else { "b:0" }
+    for e in cg.const_cache {
+        if e.key == key { return e.id }
+    }
+    let id = cg.b.const_bool(cg.bool_ty, v)
+    cg.const_cache.push(ConstEntry { key, id })
+    id
+}
+
+priv fn WgslCodegen.spv_ty(mut cg: WgslCodegen, ty: WgslType) -> u32 fails { WgslCompileError } {
+    match ty {
+        .Void => cg.void_ty
+        .Bool => cg.bool_ty
+        .F32 => cg.f32_ty
+        .I32 => cg.i32_ty
+        .U32 => cg.u32_ty
+        .Vec2F => cg.vec2f_ty
+        .Vec3F => cg.vec3f_ty
+        .Vec4F => cg.vec4f_ty
+        .Vec2I => cg.vec2i_ty
+        .Vec2U => cg.vec2u_ty
+        .Vec3I => cg.vec3i_ty
+        .Vec3U => cg.vec3u_ty
+        .Vec4I => cg.vec4i_ty
+        .Vec4U => cg.vec4u_ty
+        .Mat3F => cg.mat3f_ty
+        .Mat4F => cg.mat4f_ty
+        .Texture2DF => cg.img2d_ty
+        .Texture2DArrayF => cg.img2d_arr_ty
+        .Texture3DF => cg.img3d_ty
+        .TextureCubeF => cg.img_cube_ty
+        .TextureDepth2DArray => cg.img_depth_arr_ty
+        .Sampler => cg.sampler_ty
+        .FixedArray { elem, len } => {
+            let key = "fix:$elem:$len"
+            if find_type_entry(cg.arr_cache.view_of(), key) is .Some(id) {
+                return id
+            }
+            let ety = elem_name_to_wgsl_type(elem)
+            let espv = cg.spv_ty(ety)?
+            let len_c = cg.const_u32(len)
+            let id = cg.b.type_array(espv, len_c)
+            let (sz, al) = wgsl_type_size_align(cg.ast, elem_name_to_wgsl_type(elem))
+            let stride = if sz > 0 { sz } else { al }
+            cg.b.decorate1(id, DECO_ARRAY_STRIDE, stride)
+            cg.arr_cache.push(TypeEntry { key, id })
+            id
+        }
+        .RuntimeArray(elem_name) => {
+            let key = "rt:$elem_name"
+            if find_type_entry(cg.arr_cache.view_of(), key) is .Some(id) {
+                return id
+            }
+            let elem_ty = elem_name_to_wgsl_type(elem_name)
+            let elem_spv = cg.spv_ty(elem_ty)?
+            let (sz, al) = wgsl_type_size_align(cg.ast, elem_name_to_wgsl_type(elem_name))
+            let stride = if sz > 0 { sz } else { al }
+            let id = cg.b.type_runtime_array(elem_spv)
+            cg.b.decorate1(id, DECO_ARRAY_STRIDE, stride)
+            cg.arr_cache.push(TypeEntry { key, id })
+            id
+        }
+        .Struct(name) => cg.emit_struct_ty(name, false)?
+    }
+}
+
+priv fn WgslCodegen.emit_struct_ty(mut cg: WgslCodegen, name: str, as_block: bool) -> u32 fails { WgslCompileError } {
+    let key = if as_block { "blk:$name" } else { name.clone() }
+    for e in cg.struct_ids {
+        if e.name == key { return e.id }
+    }
+    let .Some(sd) = find_struct_def(cg.ast, name) else {
+        fail wgsl_err("unknown struct type '$name'", 0)
+    }
+    let field_types: Vec<WgslType> = []
+    for f in sd.fields {
+        field_types.push(clone_wgsl_type(f.ty))
+    }
+    let member_ids: Vec<u32> = []
+    for ft in field_types {
+        member_ids.push(cg.spv_ty(ft)?)
+    }
+    let sid = cg.b.type_struct(member_ids.view_of())
+    cg.b.name(sid, name)
+    if as_block {
+        cg.b.decorate(sid, DECO_BLOCK)
+    }
+    let off: u32 = 0
+    for i in 0..field_types.len() {
+        let (sz, al) = wgsl_type_size_align(cg.ast, field_types[i])
+        let align = if al > 0 { al } else { 4 }
+        let rem = off % align
+        if rem != 0 { off += align - rem }
+        if field_types[i] == .Mat4F || field_types[i] == .Mat3F {
+            cg.b.member_decorate(sid, i.to_u32(), DECO_COL_MAJOR)
+            cg.b.member_decorate1(sid, i.to_u32(), DECO_MATRIX_STRIDE, 16)
+        }
+        cg.b.member_decorate1(sid, i.to_u32(), DECO_OFFSET, off)
+        off += sz
+    }
+    cg.struct_ids.push(StructIdEntry { name: key, id: sid, size_bytes: off })
+    sid
+}
+
+priv fn WgslCodegen.find_sym(cg: WgslCodegen, name: str) -> Option<SymBinding> {
+    let i = cg.symbols.len()
+    while i > 0 {
+        i -= 1
+        let s = cg.symbols[i]
+        if s.name == name && s.field_name.is_empty() {
+            return .Some(SymBinding {
+                name: s.name.clone()
+                ty: clone_wgsl_type(s.ty)
+                spv_id: s.spv_id
+                is_ptr: s.is_ptr
+                storage_class: s.storage_class
+                struct_param_name: s.struct_param_name.clone()
+                field_name: s.field_name.clone()
+            })
+        }
+    }
+    .None
+}
+
+priv fn WgslCodegen.find_struct_param_field(
+    cg: WgslCodegen,
+    param_name: str,
+    field_name: str,
+) -> Option<SymBinding> {
+    for s in cg.symbols {
+        if s.struct_param_name == param_name && s.field_name == field_name {
+            return .Some(SymBinding {
+                name: s.name.clone()
+                ty: clone_wgsl_type(s.ty)
+                spv_id: s.spv_id
+                is_ptr: s.is_ptr
+                storage_class: s.storage_class
+                struct_param_name: s.struct_param_name.clone()
+                field_name: s.field_name.clone()
+            })
+        }
+    }
+    .None
+}
+
+priv fn WgslCodegen.splat_scalar_to(mut cg: WgslCodegen, scalar_id: u32, target_ty: WgslType) -> u32 fails { WgslCompileError } {
+    let n = vec_len(target_ty)
+    if n <= 1 {
+        return scalar_id
+    }
+    let spv_t = cg.spv_ty(target_ty)?
+    let parts: Vec<u32> = Vec.filled(n.to_u64(), scalar_id)
+    cg.b.op_composite_construct(spv_t, parts.view_of())
+}
+
+priv fn WgslCodegen.eval_lvalue(mut cg: WgslCodegen, expr: WgslExpr) -> (u32, WgslType, u32) fails { WgslCompileError } {
+    match expr {
+        .Ident(name) => {
+            let .Some(sym) = cg.find_sym(name) else {
+                fail wgsl_err("unbound variable '$name'", 0)
+            }
+            if !sym.is_ptr {
+                fail wgsl_err("cannot assign to immutable '$name'", 0)
+            }
+            (sym.spv_id, sym.ty, sym.storage_class)
+        }
+        .Member { base, field } => {
+            if base.view() is .Ident(pname) {
+                if cg.find_struct_param_field(pname, field) is .Some(sym) {
+                    return (sym.spv_id, sym.ty, sym.storage_class)
+                }
+            }
+            let (base_ptr, base_ty, sc) = cg.eval_lvalue(base.view())?
+            let .Struct(sname) = base_ty else {
+                fail wgsl_err("member access on non-struct lvalue", 0)
+            }
+            let .Some(sd) = find_struct_def(cg.ast, sname) else {
+                fail wgsl_err("unknown struct '$sname'", 0)
+            }
+            let idx: u32 = 0
+            let found: Option<(u32, WgslType)> = .None
+            for f in sd.fields {
+                if f.name == field {
+                    found = .Some((idx, clone_wgsl_type(f.ty)))
+                    break
+                }
+                idx += 1
+            }
+            let .Some((mi, fty)) = found else {
+                fail wgsl_err("unknown field '$field' on '$sname'", 0)
+            }
+            let f_spv = cg.spv_ty(clone_wgsl_type(fty))?
+            let pty = cg.ptr_ty(sc, f_spv)
+            let mc = cg.const_i32(mi.to_i32())
+            (cg.b.op_access_chain(pty, base_ptr, [mc]), fty, sc)
+        }
+        .Index { base, index } => {
+            let (base_ptr, base_ty, sc) = cg.eval_lvalue(base.view())?
+            let (idx_id, _idx_ty) = cg.eval_expr(index.view())?
+            let elem_ty: WgslType = match base_ty {
+                .RuntimeArray(s) => elem_name_to_wgsl_type(s)
+                .FixedArray { elem, .. } => elem_name_to_wgsl_type(elem)
+                _ => fail wgsl_err("indexing unsupported on this type", 0)
+            }
+            let e_spv = cg.spv_ty(clone_wgsl_type(elem_ty))?
+            let pty = cg.ptr_ty(sc, e_spv)
+            (cg.b.op_access_chain(pty, base_ptr, [idx_id]), elem_ty, sc)
+        }
+        _ => fail wgsl_err("expression is not assignable", 0)
+    }
+}
+
+priv fn WgslCodegen.eval_expr(mut cg: WgslCodegen, expr: WgslExpr) -> (u32, WgslType) fails { WgslCompileError } {
+    match expr {
+        .FloatLit(v) => (cg.const_f32(v), .F32)
+        .IntLit(v) => (cg.const_i32(v), .I32)
+        .UintLit(v) => (cg.const_u32(v), .U32)
+        .BoolLit(v) => (cg.const_bool(v), .Bool)
+        .Ident(name) => {
+            let .Some(sym) = cg.find_sym(name) else {
+                fail wgsl_err("unbound identifier '$name'", 0)
+            }
+            if sym.is_ptr {
+                let ty_id = cg.spv_ty(clone_wgsl_type(sym.ty))?
+                (cg.b.op_load(ty_id, sym.spv_id), sym.ty)
+            } else {
+                (sym.spv_id, sym.ty)
+            }
+        }
+        .FixedArrayInit { elem, len, items } => {
+            let arr_ty = WgslType.FixedArray { elem: elem.clone(), len }
+            let arr_spv = cg.spv_ty(clone_wgsl_type(arr_ty))?
+            let vals: Vec<u32> = []
+            for it in items {
+                let (id, _) = cg.eval_expr(it)?
+                vals.push(id)
+            }
+            let comp = cg.b.op_composite_construct(arr_spv, vals.view_of())
+            (comp, arr_ty)
+        }
+        .Member { base, field } => {
+            if base.view() is .Ident(pname) {
+                if cg.find_struct_param_field(pname, field) is .Some(sym) {
+                    let ty_id = cg.spv_ty(clone_wgsl_type(sym.ty))?
+                    return (cg.b.op_load(ty_id, sym.spv_id), sym.ty)
+                }
+                if cg.find_sym(pname) is .Some(sym) {
+                    if sym.is_ptr && (sym.ty is .Struct(_)) {
+                        let (fptr, fty, _) = cg.eval_lvalue(expr)?
+                        let ty_id = cg.spv_ty(clone_wgsl_type(fty))?
+                        return (cg.b.op_load(ty_id, fptr), fty)
+                    }
+                }
+            }
+            let (bid, bty) = cg.eval_expr(base.view())?
+            // Struct value field extract
+            if bty is .Struct(sname) {
+                if find_struct_def(cg.ast, sname) is .Some(sd) {
+                    let idx: u32 = 0
+                    for f in sd.fields {
+                        if f.name == field {
+                            let fty = clone_wgsl_type(f.ty)
+                            let fspv = cg.spv_ty(clone_wgsl_type(fty))?
+                            return (cg.b.op_extract(fspv, bid, idx), fty)
+                        }
+                        idx += 1
+                    }
+                }
+            }
+            // Vector swizzle
+            if vec_len(bty) > 1 {
+                let fb = std.bytes.of_str(field)
+                let scalar_ty = vec_scalar_ty(bty)
+                let s_spv = cg.spv_ty(scalar_ty)?
+                if fb.len() == 1 {
+                    let .Some(ci) = swizzle_index(fb[0]) else {
+                        fail wgsl_err("invalid swizzle '$field'", 0)
+                    }
+                    return (cg.b.op_extract(s_spv, bid, ci), scalar_ty)
+                }
+                let parts: Vec<u32> = []
+                for k in 0..fb.len() {
+                    let .Some(ci) = swizzle_index(fb[k]) else {
+                        fail wgsl_err("invalid swizzle '$field'", 0)
+                    }
+                    parts.push(cg.b.op_extract(s_spv, bid, ci))
+                }
+                let res_ty = vec_ty_of_len(parts.len().to_u32())
+                let res_spv = cg.spv_ty(res_ty)?
+                return (cg.b.op_composite_construct(res_spv, parts.view_of()), res_ty)
+            }
+            fail wgsl_err("unsupported member '$field'", 0)
+        }
+        .Index { base, index } => {
+            // Handle indexing on a non-lvalue FixedArray value by hoisting into a Function temp
+            if base.view() is .Ident(bname) {
+                if cg.find_sym(bname) is .Some(sym) {
+                    if !sym.is_ptr && (sym.ty is .FixedArray { .. }) {
+                        let arr_spv = cg.spv_ty(clone_wgsl_type(sym.ty))?
+                        let pty = cg.ptr_ty(SC_FUNCTION, arr_spv)
+                        let tmp = cg.b.alloc_id()
+                        SpirvBuilder.fn_var_into(mut cg.local_var_words, pty, tmp)
+                        cg.b.op_store(tmp, sym.spv_id)
+                        let (idx_id, _) = cg.eval_expr(index.view())?
+                        let .FixedArray { elem, .. } = sym.ty else {
+                            fail wgsl_err("expected fixed array", 0)
+                        }
+                        let ety = elem_name_to_wgsl_type(elem)
+                        let espv = cg.spv_ty(clone_wgsl_type(ety))?
+                        let eptr_ty = cg.ptr_ty(SC_FUNCTION, espv)
+                        let ptr = cg.b.op_access_chain(eptr_ty, tmp, [idx_id])
+                        return (cg.b.op_load(espv, ptr), ety)
+                    }
+                }
+            }
+            let (ptr, ty, _) = cg.eval_lvalue(expr)?
+            let ty_id = cg.spv_ty(clone_wgsl_type(ty))?
+            (cg.b.op_load(ty_id, ptr), ty)
+        }
+        .Unary { op, operand } => {
+            let (id, ty) = cg.eval_expr(operand.view())?
+            let ty_id = cg.spv_ty(clone_wgsl_type(ty))?
+            if op == 45 {
+                if ty == .I32 { (cg.b.op_sneg(ty_id, id), ty) }
+                else { (cg.b.op_fneg(ty_id, id), ty) }
+            } else {
+                (cg.b.op_logical_not(cg.bool_ty, id), .Bool)
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            let (lid, lty) = cg.eval_expr(lhs.view())?
+            let (rid, rty) = cg.eval_expr(rhs.view())?
+            cg.emit_bin(op, lid, lty, rid, rty)?
+        }
+        .Call { name, args } => cg.emit_call(name, args)?
+    }
+}
+
+priv fn WgslCodegen.emit_bin(
+    mut cg: WgslCodegen,
+    op: str,
+    lid: u32,
+    lty: WgslType,
+    rid: u32,
+    rty: WgslType,
+) -> (u32, WgslType) fails { WgslCompileError } {
+    if op == "*" && lty == .Mat4F && rty == .Vec4F {
+        return (cg.b.op_mat_mul_vec(cg.vec4f_ty, lid, rid), .Vec4F)
+    }
+    if op == "*" && lty == .Mat3F && rty == .Vec3F {
+        return (cg.b.op_mat_mul_vec(cg.vec3f_ty, lid, rid), .Vec3F)
+    }
+    if op == "*" && is_float_vec_or_scalar(lty) && lty != .F32 && rty == .F32 {
+        let tid = cg.spv_ty(lty)?
+        return (cg.b.op_vec_scale(tid, lid, rid), clone_wgsl_type(lty))
+    }
+    if op == "*" && lty == .F32 && is_float_vec_or_scalar(rty) && rty != .F32 {
+        let tid = cg.spv_ty(rty)?
+        return (cg.b.op_vec_scale(tid, rid, lid), clone_wgsl_type(rty))
+    }
+    // Broadcast scalar + / - / / against float vector
+    let lhs_id = lid
+    let rhs_id = rid
+    let out_ty = clone_wgsl_type(lty)
+    if (op == "+" || op == "-" || op == "/" || op == "%") && lty != .F32 && is_float_vec_or_scalar(lty) && rty == .F32 {
+        rhs_id = cg.splat_scalar_to(rid, lty)?
+    } else if (op == "+" || op == "-" || op == "/" || op == "%") && lty == .F32 && rty != .F32 && is_float_vec_or_scalar(rty) {
+        lhs_id = cg.splat_scalar_to(lid, rty)?
+        out_ty = clone_wgsl_type(rty)
+    }
+
+    let tid = cg.spv_ty(clone_wgsl_type(out_ty))?
+    if op == "+" {
+        if is_int_scalar(out_ty) { return (cg.b.op_iadd(tid, lhs_id, rhs_id), out_ty) }
+        return (cg.b.op_fadd(tid, lhs_id, rhs_id), out_ty)
+    }
+    if op == "-" {
+        if is_int_scalar(out_ty) { return (cg.b.op_isub(tid, lhs_id, rhs_id), out_ty) }
+        return (cg.b.op_fsub(tid, lhs_id, rhs_id), out_ty)
+    }
+    if op == "*" {
+        if is_int_scalar(out_ty) { return (cg.b.op_imul(tid, lhs_id, rhs_id), out_ty) }
+        return (cg.b.op_fmul(tid, lhs_id, rhs_id), out_ty)
+    }
+    if op == "/" {
+        if out_ty == .I32 { return (cg.b.op_sdiv(tid, lhs_id, rhs_id), out_ty) }
+        if out_ty == .U32 { return (cg.b.op_udiv(tid, lhs_id, rhs_id), out_ty) }
+        return (cg.b.op_fdiv(tid, lhs_id, rhs_id), out_ty)
+    }
+    if op == "%" {
+        if out_ty == .U32 { return (cg.b.op_umod(tid, lhs_id, rhs_id), out_ty) }
+        if out_ty == .I32 { return (cg.b.op_srem(tid, lhs_id, rhs_id), out_ty) }
+        return (cg.b.op_fmod(tid, lhs_id, rhs_id), out_ty)
+    }
+    if op == "&" { return (cg.b.op_bit_and(tid, lhs_id, rhs_id), out_ty) }
+    if op == "|" { return (cg.b.op_bit_or(tid, lhs_id, rhs_id), out_ty) }
+    if op == "^" { return (cg.b.op_bit_xor(tid, lhs_id, rhs_id), out_ty) }
+    if op == "<<" { return (cg.b.op_shl(tid, lhs_id, rhs_id), out_ty) }
+    if op == ">>" { return (cg.b.op_shr(tid, lhs_id, rhs_id), out_ty) }
+    if op == "<" {
+        if lty == .U32 { return (cg.b.op_ult(cg.bool_ty, lid, rid), .Bool) }
+        if lty == .I32 { return (cg.b.op_slt(cg.bool_ty, lid, rid), .Bool) }
+        return (cg.b.op_ford_lt(cg.bool_ty, lid, rid), .Bool)
+    }
+    if op == "<=" { return (cg.b.op_ford_lte(cg.bool_ty, lid, rid), .Bool) }
+    if op == ">" {
+        if lty == .I32 { return (cg.b.op_sgt(cg.bool_ty, lid, rid), .Bool) }
+        return (cg.b.op_ford_gt(cg.bool_ty, lid, rid), .Bool)
+    }
+    if op == ">=" { return (cg.b.op_ford_gte(cg.bool_ty, lid, rid), .Bool) }
+    if op == "==" {
+        if lty == .F32 { return (cg.b.op_ford_eq(cg.bool_ty, lid, rid), .Bool) }
+        return (cg.b.op_ieq(cg.bool_ty, lid, rid), .Bool)
+    }
+    if op == "!=" {
+        if lty == .F32 { return (cg.b.op_ford_ne(cg.bool_ty, lid, rid), .Bool) }
+        return (cg.b.op_ine(cg.bool_ty, lid, rid), .Bool)
+    }
+    if op == "&&" { return (cg.b.op_logical_and(cg.bool_ty, lid, rid), .Bool) }
+    if op == "||" { return (cg.b.op_logical_or(cg.bool_ty, lid, rid), .Bool) }
+    fail wgsl_err("unsupported operator '$op'", 0)
+}
+
+priv fn WgslCodegen.sampled_image_type_for(cg: WgslCodegen, img_ty: WgslType) -> u32 fails { WgslCompileError } {
+    match img_ty {
+        .Texture2DF => cg.sampled_img2d_ty
+        .Texture2DArrayF => cg.sampled_img2d_arr_ty
+        .Texture3DF => cg.sampled_img3d_ty
+        .TextureCubeF => cg.sampled_img_cube_ty
+        .TextureDepth2DArray => cg.sampled_depth_arr_ty
+        _ => fail wgsl_err("expected texture argument", 0)
+    }
+}
+
+priv fn WgslCodegen.make_array_coord(
+    mut cg: WgslCodegen,
+    uv_id: u32,
+    layer_id: u32,
+    layer_ty: WgslType,
+) -> u32 {
+    let lf = if layer_ty == .F32 {
+        layer_id
+    } else if layer_ty == .I32 {
+        cg.b.op_convert_s_to_f(cg.f32_ty, layer_id)
+    } else {
+        cg.b.op_convert_u_to_f(cg.f32_ty, layer_id)
+    }
+    let ux = cg.b.op_extract(cg.f32_ty, uv_id, 0)
+    let uy = cg.b.op_extract(cg.f32_ty, uv_id, 1)
+    cg.b.op_composite_construct(cg.vec3f_ty, [ux, uy, lf])
+}
+
+priv fn WgslCodegen.emit_call(
+    mut cg: WgslCodegen,
+    name: str,
+    args: Vec<WgslExpr>,
+) -> (u32, WgslType) fails { WgslCompileError } {
+    // Inline user/library helper functions (e.g. position_world_to_clip, eval_wind_pocket)
+    if find_helper_idx(cg.ast, name) is .Some(hidx) {
+        let h_params: Vec<WgslParam> = []
+        for hp in cg.ast.helpers[hidx].params {
+            h_params.push(WgslParam {
+                name: hp.name.clone()
+                ty: clone_wgsl_type(hp.ty)
+                location: hp.location
+                builtin: hp.builtin
+                flat: hp.flat
+            })
+        }
+        let h_ret_ty = clone_wgsl_type(cg.ast.helpers[hidx].ret_ty)
+        let h_body: Vec<WgslStmt> = []
+        for st in cg.ast.helpers[hidx].body {
+            h_body.push(st.clone())
+        }
+        let eval_args: Vec<(u32, WgslType)> = []
+        for a in args {
+            eval_args.push(cg.eval_expr(a)?)
+        }
+        let saved_syms_len = cg.symbols.len()
+        for k in 0..h_params.len() {
+            if k < eval_args.len() {
+                cg.symbols.push(SymBinding {
+                    name: h_params[k].name.clone()
+                    ty: clone_wgsl_type(eval_args[k].1)
+                    spv_id: eval_args[k].0
+                    is_ptr: false
+                    storage_class: 0
+                    struct_param_name: ""
+                    field_name: ""
+                })
+            }
+        }
+        let prev_inline = cg.in_inline
+        let prev_ret_ptr = cg.inline_ret_ptr
+        let prev_ret_ty = clone_wgsl_type(cg.inline_ret_ty)
+        let prev_term = cg.terminated
+
+        let ret_ptr: u32 = 0
+        if h_ret_ty != .Void {
+            let rspv = cg.spv_ty(clone_wgsl_type(h_ret_ty))?
+            let pty = cg.ptr_ty(SC_FUNCTION, rspv)
+            ret_ptr = cg.b.alloc_id()
+            SpirvBuilder.fn_var_into(mut cg.local_var_words, pty, ret_ptr)
+        }
+        cg.in_inline = true
+        cg.inline_ret_ptr = ret_ptr
+        cg.inline_ret_ty = clone_wgsl_type(h_ret_ty)
+        cg.terminated = false
+        for st in h_body {
+            cg.emit_stmt(st)?
+        }
+        cg.in_inline = prev_inline
+        cg.inline_ret_ptr = prev_ret_ptr
+        cg.inline_ret_ty = prev_ret_ty
+        cg.terminated = prev_term
+        while cg.symbols.len() > saved_syms_len {
+            let _ = cg.symbols.pop() catch { NotFound { .. } => break }
+        }
+        if h_ret_ty == .Void {
+            return (0, .Void)
+        }
+        let rspv = cg.spv_ty(clone_wgsl_type(h_ret_ty))?
+        return (cg.b.op_load(rspv, ret_ptr), h_ret_ty)
+    }
+
+    // Struct constructor (e.g. VsOut(pos, color))
+    if find_struct_def(cg.ast, name).is_some() {
+        let vals: Vec<u32> = []
+        for a in args {
+            let (id, _) = cg.eval_expr(a)?
+            vals.push(id)
+        }
+        let sty = cg.emit_struct_ty(name, false)?
+        return (cg.b.op_composite_construct(sty, vals.view_of()), .Struct(name.clone()))
+    }
+
+    // Matrix constructors
+    if (name == "mat3x3_f32" || name == "mat3x3f") && args.len() == 3 {
+        let (c0, _) = cg.eval_expr(args[0])?
+        let (c1, _) = cg.eval_expr(args[1])?
+        let (c2, _) = cg.eval_expr(args[2])?
+        return (cg.b.op_composite_construct(cg.mat3f_ty, [c0, c1, c2]), .Mat3F)
+    }
+    if (name == "mat4x4_f32" || name == "mat4x4f") && args.len() == 4 {
+        let (c0, _) = cg.eval_expr(args[0])?
+        let (c1, _) = cg.eval_expr(args[1])?
+        let (c2, _) = cg.eval_expr(args[2])?
+        let (c3, _) = cg.eval_expr(args[3])?
+        return (cg.b.op_composite_construct(cg.mat4f_ty, [c0, c1, c2, c3]), .Mat4F)
+    }
+
+    // Texture sampling: 2D / 2DArray / 3D / Cube
+    if name == "textureSample" {
+        let (img_id, img_ty) = cg.eval_expr(args[0])?
+        let (samp_id, _) = cg.eval_expr(args[1])?
+        let sit = cg.sampled_image_type_for(img_ty)?
+        let si = cg.b.op_sampled_image(sit, img_id, samp_id)
+        if args.len() == 3 {
+            let (coord_id, _) = cg.eval_expr(args[2])?
+            return (cg.b.op_image_sample_implicit_lod(cg.vec4f_ty, si, coord_id), .Vec4F)
+        }
+        if args.len() == 4 {
+            let (uv_id, _) = cg.eval_expr(args[2])?
+            let (layer_id, layer_ty) = cg.eval_expr(args[3])?
+            let coord3 = cg.make_array_coord(uv_id, layer_id, layer_ty)
+            return (cg.b.op_image_sample_implicit_lod(cg.vec4f_ty, si, coord3), .Vec4F)
+        }
+    }
+    if name == "textureSampleLevel" {
+        let (img_id, img_ty) = cg.eval_expr(args[0])?
+        let (samp_id, _) = cg.eval_expr(args[1])?
+        let sit = cg.sampled_image_type_for(img_ty)?
+        let si = cg.b.op_sampled_image(sit, img_id, samp_id)
+        if args.len() == 4 {
+            let (coord_id, _) = cg.eval_expr(args[2])?
+            let (lod_id, _) = cg.eval_expr(args[3])?
+            return (cg.b.op_image_sample_explicit_lod(cg.vec4f_ty, si, coord_id, lod_id), .Vec4F)
+        }
+        if args.len() == 5 {
+            let (uv_id, _) = cg.eval_expr(args[2])?
+            let (layer_id, layer_ty) = cg.eval_expr(args[3])?
+            let (lod_id, _) = cg.eval_expr(args[4])?
+            let coord3 = cg.make_array_coord(uv_id, layer_id, layer_ty)
+            return (cg.b.op_image_sample_explicit_lod(cg.vec4f_ty, si, coord3, lod_id), .Vec4F)
+        }
+    }
+    if name == "textureSampleGrad" {
+        let (img_id, img_ty) = cg.eval_expr(args[0])?
+        let (samp_id, _) = cg.eval_expr(args[1])?
+        let sit = cg.sampled_image_type_for(img_ty)?
+        let si = cg.b.op_sampled_image(sit, img_id, samp_id)
+        if args.len() == 5 {
+            let (coord_id, _) = cg.eval_expr(args[2])?
+            let (ddx_id, _) = cg.eval_expr(args[3])?
+            let (ddy_id, _) = cg.eval_expr(args[4])?
+            return (cg.b.op_image_sample_grad(cg.vec4f_ty, si, coord_id, ddx_id, ddy_id), .Vec4F)
+        }
+        if args.len() == 6 {
+            let (uv_id, _) = cg.eval_expr(args[2])?
+            let (layer_id, layer_ty) = cg.eval_expr(args[3])?
+            let (ddx_id, _) = cg.eval_expr(args[4])?
+            let (ddy_id, _) = cg.eval_expr(args[5])?
+            let coord3 = cg.make_array_coord(uv_id, layer_id, layer_ty)
+            return (cg.b.op_image_sample_grad(cg.vec4f_ty, si, coord3, ddx_id, ddy_id), .Vec4F)
+        }
+    }
+    if name == "textureLoad" && args.len() == 3 {
+        let (img_id, _) = cg.eval_expr(args[0])?
+        let (coord_id, _) = cg.eval_expr(args[1])?
+        let (lod_id, _) = cg.eval_expr(args[2])?
+        return (cg.b.op_image_fetch(cg.vec4f_ty, img_id, coord_id, lod_id), .Vec4F)
+    }
+    if name == "textureDimensions" && args.len() >= 1 {
+        let (img_id, _) = cg.eval_expr(args[0])?
+        let lod_id = if args.len() >= 2 {
+            let (l, _) = cg.eval_expr(args[1])?
+            l
+        } else {
+            cg.const_i32(0)
+        }
+        return (cg.b.op_image_query_size_lod(cg.vec2u_ty, img_id, lod_id), .Vec2U)
+    }
+
+    // Fragment screen-space derivatives
+    if name == "dpdx" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_dpdx(cg.spv_ty(ty)?, a), ty)
+    }
+    if name == "dpdy" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_dpdy(cg.spv_ty(ty)?, a), ty)
+    }
+    if name == "fwidth" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_fwidth(cg.spv_ty(ty)?, a), ty)
+    }
+
+    // WGSL select(false_val, true_val, cond) -> SPIR-V OpSelect(cond, true_val, false_val)
+    if name == "select" && args.len() == 3 {
+        let (f_val, ty) = cg.eval_expr(args[0])?
+        let (t_val, _) = cg.eval_expr(args[1])?
+        let (cond, _) = cg.eval_expr(args[2])?
+        let spv_t = cg.spv_ty(clone_wgsl_type(ty))?
+        return (cg.b.op_select(spv_t, cond, t_val, f_val), ty)
+    }
+
+    // Scalar casts & bitcasts
+    if name == "f32" && args.len() == 1 {
+        let (id, ty) = cg.eval_expr(args[0])?
+        if ty == .F32 { return (id, .F32) }
+        if ty == .I32 { return (cg.b.op_convert_s_to_f(cg.f32_ty, id), .F32) }
+        if ty == .U32 { return (cg.b.op_convert_u_to_f(cg.f32_ty, id), .F32) }
+    }
+    if name == "i32" && args.len() == 1 {
+        let (id, ty) = cg.eval_expr(args[0])?
+        if ty == .I32 { return (id, .I32) }
+        if ty == .F32 { return (cg.b.op_convert_f_to_s(cg.i32_ty, id), .I32) }
+        if ty == .U32 { return (cg.b.op_bitcast(cg.i32_ty, id), .I32) }
+    }
+    if name == "u32" && args.len() == 1 {
+        let (id, ty) = cg.eval_expr(args[0])?
+        if ty == .U32 { return (id, .U32) }
+        if ty == .F32 { return (cg.b.op_convert_f_to_u(cg.u32_ty, id), .U32) }
+        if ty == .I32 { return (cg.b.op_bitcast(cg.u32_ty, id), .U32) }
+    }
+    if name == "bitcast_f32" && args.len() == 1 {
+        let (id, _) = cg.eval_expr(args[0])?
+        return (cg.b.op_bitcast(cg.f32_ty, id), .F32)
+    }
+    if name == "bitcast_u32" && args.len() == 1 {
+        let (id, _) = cg.eval_expr(args[0])?
+        return (cg.b.op_bitcast(cg.u32_ty, id), .U32)
+    }
+    if name == "bitcast_i32" && args.len() == 1 {
+        let (id, _) = cg.eval_expr(args[0])?
+        return (cg.b.op_bitcast(cg.i32_ty, id), .I32)
+    }
+
+    // Vector constructors (f32, i32, u32)
+    let target_len: u32 = if name == "vec2_f32" || name == "vec2f" { 2 }
+        else if name == "vec3_f32" || name == "vec3f" { 3 }
+        else if name == "vec4_f32" || name == "vec4f" { 4 }
+        else { 0 }
+    if target_len > 0 {
+        let comps: Vec<u32> = []
+        for a in args {
+            let (id, ty) = cg.eval_expr(a)?
+            if ty == .F32 {
+                comps.push(id)
+            } else {
+                let vl = vec_len(ty)
+                for c in 0..vl {
+                    comps.push(cg.b.op_extract(cg.f32_ty, id, c))
+                }
+            }
+        }
+        if comps.len() == 1 && target_len > 1 {
+            let s = comps[0]
+            while comps.len() < target_len.to_u64() {
+                comps.push(s)
+            }
+        }
+        let rty = vec_ty_of_len(target_len)
+        let rspv = cg.spv_ty(rty)?
+        return (cg.b.op_composite_construct(rspv, comps.view_of()), rty)
+    }
+    if (name == "vec2_i32" || name == "vec2i") && args.len() == 2 {
+        let (a0, _) = cg.eval_expr(args[0])?
+        let (a1, _) = cg.eval_expr(args[1])?
+        return (cg.b.op_composite_construct(cg.vec2i_ty, [a0, a1]), .Vec2I)
+    }
+    if (name == "vec2_u32" || name == "vec2u") && args.len() == 2 {
+        let (a0, _) = cg.eval_expr(args[0])?
+        let (a1, _) = cg.eval_expr(args[1])?
+        return (cg.b.op_composite_construct(cg.vec2u_ty, [a0, a1]), .Vec2U)
+    }
+
+    // GLSL.std.450 Math Builtins
+    if name == "dot" && args.len() == 2 {
+        let (a, _) = cg.eval_expr(args[0])?
+        let (c, _) = cg.eval_expr(args[1])?
+        return (cg.b.op_dot(cg.f32_ty, a, c), .F32)
+    }
+    if name == "cross" && args.len() == 2 {
+        let (a, _) = cg.eval_expr(args[0])?
+        let (c, _) = cg.eval_expr(args[1])?
+        return (cg.b.op_ext2(cg.vec3f_ty, cg.ext, GLSL_CROSS, a, c), .Vec3F)
+    }
+    if name == "length" && args.len() == 1 {
+        let (a, _) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.f32_ty, cg.ext, GLSL_LENGTH, a), .F32)
+    }
+    if name == "distance" && args.len() == 2 {
+        let (a, _) = cg.eval_expr(args[0])?
+        let (c, _) = cg.eval_expr(args[1])?
+        return (cg.b.op_ext2(cg.f32_ty, cg.ext, GLSL_DISTANCE, a, c), .F32)
+    }
+    if name == "normalize" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_NORMALIZE, a), ty)
+    }
+    if name == "abs" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        let op = if ty == .I32 { GLSL_S_ABS } else { GLSL_F_ABS }
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, op, a), ty)
+    }
+    if name == "sqrt" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_SQRT, a), ty)
+    }
+    if name == "inverseSqrt" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_INVERSE_SQRT, a), ty)
+    }
+    if name == "sin" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_SIN, a), ty)
+    }
+    if name == "cos" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_COS, a), ty)
+    }
+    if name == "tan" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_TAN, a), ty)
+    }
+    if name == "asin" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_ASIN, a), ty)
+    }
+    if name == "acos" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_ACOS, a), ty)
+    }
+    if name == "atan" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_ATAN, a), ty)
+    }
+    if name == "atan2" && args.len() == 2 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        let (c, _) = cg.eval_expr(args[1])?
+        return (cg.b.op_ext2(cg.spv_ty(ty)?, cg.ext, GLSL_ATAN2, a, c), ty)
+    }
+    if name == "exp" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_EXP, a), ty)
+    }
+    if name == "exp2" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_EXP2, a), ty)
+    }
+    if name == "log" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_LOG, a), ty)
+    }
+    if name == "log2" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_LOG2, a), ty)
+    }
+    if name == "floor" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_FLOOR, a), ty)
+    }
+    if name == "ceil" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_CEIL, a), ty)
+    }
+    if name == "round" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_ROUND, a), ty)
+    }
+    if name == "trunc" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_TRUNC, a), ty)
+    }
+    if name == "fract" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_FRACT, a), ty)
+    }
+    if name == "sign" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        return (cg.b.op_ext1(cg.spv_ty(ty)?, cg.ext, GLSL_SIGN, a), ty)
+    }
+    if name == "saturate" && args.len() == 1 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        let z = cg.splat_scalar_to(cg.const_f32(0.0), ty)?
+        let o = cg.splat_scalar_to(cg.const_f32(1.0), ty)?
+        return (cg.b.op_ext3(cg.spv_ty(ty)?, cg.ext, GLSL_F_CLAMP, a, z, o), ty)
+    }
+    if name == "max" && args.len() == 2 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        let (c_raw, c_ty) = cg.eval_expr(args[1])?
+        let c = if c_ty == .F32 && ty != .F32 { cg.splat_scalar_to(c_raw, ty)? } else { c_raw }
+        let op = if ty == .I32 { GLSL_S_MAX } else if ty == .U32 { GLSL_U_MAX } else { GLSL_F_MAX }
+        return (cg.b.op_ext2(cg.spv_ty(ty)?, cg.ext, op, a, c), ty)
+    }
+    if name == "min" && args.len() == 2 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        let (c_raw, c_ty) = cg.eval_expr(args[1])?
+        let c = if c_ty == .F32 && ty != .F32 { cg.splat_scalar_to(c_raw, ty)? } else { c_raw }
+        let op = if ty == .I32 { GLSL_S_MIN } else if ty == .U32 { GLSL_U_MIN } else { GLSL_F_MIN }
+        return (cg.b.op_ext2(cg.spv_ty(ty)?, cg.ext, op, a, c), ty)
+    }
+    if name == "pow" && args.len() == 2 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        let (c_raw, c_ty) = cg.eval_expr(args[1])?
+        let c = if c_ty == .F32 && ty != .F32 { cg.splat_scalar_to(c_raw, ty)? } else { c_raw }
+        return (cg.b.op_ext2(cg.spv_ty(ty)?, cg.ext, GLSL_POW, a, c), ty)
+    }
+    if name == "step" && args.len() == 2 {
+        let (e_raw, e_ty) = cg.eval_expr(args[0])?
+        let (x, ty) = cg.eval_expr(args[1])?
+        let e = if e_ty == .F32 && ty != .F32 { cg.splat_scalar_to(e_raw, ty)? } else { e_raw }
+        return (cg.b.op_ext2(cg.spv_ty(ty)?, cg.ext, GLSL_STEP, e, x), ty)
+    }
+    if name == "reflect" && args.len() == 2 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        let (c, _) = cg.eval_expr(args[1])?
+        return (cg.b.op_ext2(cg.spv_ty(ty)?, cg.ext, GLSL_REFLECT, a, c), ty)
+    }
+    if name == "clamp" && args.len() == 3 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        let (lo_raw, lo_ty) = cg.eval_expr(args[1])?
+        let (hi_raw, hi_ty) = cg.eval_expr(args[2])?
+        let lo = if lo_ty == .F32 && ty != .F32 { cg.splat_scalar_to(lo_raw, ty)? } else { lo_raw }
+        let hi = if hi_ty == .F32 && ty != .F32 { cg.splat_scalar_to(hi_raw, ty)? } else { hi_raw }
+        let op = if ty == .I32 { GLSL_S_CLAMP } else if ty == .U32 { GLSL_U_CLAMP } else { GLSL_F_CLAMP }
+        return (cg.b.op_ext3(cg.spv_ty(ty)?, cg.ext, op, a, lo, hi), ty)
+    }
+    if name == "mix" && args.len() == 3 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        let (c, _) = cg.eval_expr(args[1])?
+        let (t_raw, t_ty) = cg.eval_expr(args[2])?
+        let t = if t_ty == .F32 && ty != .F32 { cg.splat_scalar_to(t_raw, ty)? } else { t_raw }
+        return (cg.b.op_ext3(cg.spv_ty(ty)?, cg.ext, GLSL_F_MIX, a, c, t), ty)
+    }
+    if name == "smoothstep" && args.len() == 3 {
+        let (e0_raw, e0_ty) = cg.eval_expr(args[0])?
+        let (e1_raw, e1_ty) = cg.eval_expr(args[1])?
+        let (x, ty) = cg.eval_expr(args[2])?
+        let e0 = if e0_ty == .F32 && ty != .F32 { cg.splat_scalar_to(e0_raw, ty)? } else { e0_raw }
+        let e1 = if e1_ty == .F32 && ty != .F32 { cg.splat_scalar_to(e1_raw, ty)? } else { e1_raw }
+        return (cg.b.op_ext3(cg.spv_ty(ty)?, cg.ext, GLSL_SMOOTHSTEP, e0, e1, x), ty)
+    }
+    if name == "fma" && args.len() == 3 {
+        let (a, ty) = cg.eval_expr(args[0])?
+        let (b, _) = cg.eval_expr(args[1])?
+        let (c, _) = cg.eval_expr(args[2])?
+        return (cg.b.op_ext3(cg.spv_ty(ty)?, cg.ext, GLSL_FMA, a, b, c), ty)
+    }
+    fail wgsl_err("unsupported call '$name'", 0)
+}
+
+priv fn WgslCodegen.emit_stmt(mut cg: WgslCodegen, stmt: WgslStmt) fails { WgslCompileError } {
+    if cg.terminated {
+        return
+    }
+    match stmt {
+        .Let { name, ty: _, init } => {
+            let (id, rty) = cg.eval_expr(init)?
+            cg.symbols.push(SymBinding {
+                name: name.clone()
+                ty: rty
+                spv_id: id
+                is_ptr: false
+                storage_class: 0
+                struct_param_name: ""
+                field_name: ""
+            })
+        }
+        .Var { name, ty, init } => {
+            let vty: WgslType = if ty is .Some(t) { clone_wgsl_type(t) }
+                else if init is .Some(e) {
+                    let (_, it) = cg.eval_expr(e)?
+                    it
+                } else {
+                    fail wgsl_err("var '$name' requires a type or initializer", 0)
+                }
+            let spv_t = cg.spv_ty(clone_wgsl_type(vty))?
+            let pty = cg.ptr_ty(SC_FUNCTION, spv_t)
+            let vid = cg.b.alloc_id()
+            SpirvBuilder.fn_var_into(mut cg.local_var_words, pty, vid)
+            if init is .Some(e) {
+                let (val_id, _) = cg.eval_expr(e)?
+                cg.b.op_store(vid, val_id)
+            }
+            cg.symbols.push(SymBinding {
+                name: name.clone()
+                ty: vty
+                spv_id: vid
+                is_ptr: true
+                storage_class: SC_FUNCTION
+                struct_param_name: ""
+                field_name: ""
+            })
+        }
+        .Assign { target, value } => {
+            let (ptr, _, _) = cg.eval_lvalue(target)?
+            let (val, _) = cg.eval_expr(value)?
+            cg.b.op_store(ptr, val)
+        }
+        .CompoundAssign { op, target, value } => {
+            let (ptr, lty, _) = cg.eval_lvalue(target)?
+            let tid = cg.spv_ty(clone_wgsl_type(lty))?
+            let cur = cg.b.op_load(tid, ptr)
+            let (rhs, rty) = cg.eval_expr(value)?
+            let (res, _) = cg.emit_bin(op, cur, lty, rhs, rty)?
+            cg.b.op_store(ptr, res)
+        }
+        .Discard => {
+            cg.b.op_kill()
+            cg.terminated = true
+        }
+        .Break => {
+            if cg.loop_break_lbl != 0 {
+                cg.b.op_branch(cg.loop_break_lbl)
+                cg.terminated = true
+            }
+        }
+        .Continue => {
+            if cg.loop_cont_lbl != 0 {
+                cg.b.op_branch(cg.loop_cont_lbl)
+                cg.terminated = true
+            }
+        }
+        .If { cond, then_body, else_body } => {
+            let (cid, _) = cg.eval_expr(cond)?
+            let then_lbl = cg.b.alloc_id()
+            let merge_lbl = cg.b.alloc_id()
+            let has_else = !else_body.is_empty()
+            let else_lbl = if has_else { cg.b.alloc_id() } else { merge_lbl }
+            cg.b.op_selection_merge(merge_lbl)
+            cg.b.op_branch_cond(cid, then_lbl, else_lbl)
+
+            cg.b.label(then_lbl)
+            cg.terminated = false
+            for s in then_body {
+                cg.emit_stmt(s)?
+            }
+            if !cg.terminated {
+                cg.b.op_branch(merge_lbl)
+            }
+
+            if has_else {
+                cg.b.label(else_lbl)
+                cg.terminated = false
+                for s in else_body {
+                    cg.emit_stmt(s)?
+                }
+                if !cg.terminated {
+                    cg.b.op_branch(merge_lbl)
+                }
+            }
+
+            cg.b.label(merge_lbl)
+            cg.terminated = false
+        }
+        .While { cond, body } => {
+            let hdr_lbl = cg.b.alloc_id()
+            let body_lbl = cg.b.alloc_id()
+            let cont_lbl = cg.b.alloc_id()
+            let after_lbl = cg.b.alloc_id()
+            let prev_brk = cg.loop_break_lbl
+            let prev_cnt = cg.loop_cont_lbl
+            cg.loop_break_lbl = after_lbl
+            cg.loop_cont_lbl = cont_lbl
+
+            cg.b.op_branch(hdr_lbl)
+            cg.b.label(hdr_lbl)
+            let (cond_id, _) = cg.eval_expr(cond)?
+            cg.b.op_loop_merge(after_lbl, cont_lbl)
+            cg.b.op_branch_cond(cond_id, body_lbl, after_lbl)
+
+            cg.b.label(body_lbl)
+            cg.terminated = false
+            for s in body {
+                cg.emit_stmt(s)?
+            }
+            if !cg.terminated {
+                cg.b.op_branch(cont_lbl)
+            }
+
+            cg.b.label(cont_lbl)
+            cg.terminated = false
+            cg.b.op_branch(hdr_lbl)
+
+            cg.b.label(after_lbl)
+            cg.terminated = false
+            cg.loop_break_lbl = prev_brk
+            cg.loop_cont_lbl = prev_cnt
+        }
+        .For { init, cond, update, body } => {
+            if init is .Some(init_box) {
+                cg.emit_stmt(init_box.view())?
+            }
+            let hdr_lbl = cg.b.alloc_id()
+            let body_lbl = cg.b.alloc_id()
+            let cont_lbl = cg.b.alloc_id()
+            let after_lbl = cg.b.alloc_id()
+            let prev_brk = cg.loop_break_lbl
+            let prev_cnt = cg.loop_cont_lbl
+            cg.loop_break_lbl = after_lbl
+            cg.loop_cont_lbl = cont_lbl
+
+            cg.b.op_branch(hdr_lbl)
+            cg.b.label(hdr_lbl)
+            let cond_id = if cond is .Some(c_expr) {
+                let (cid, _) = cg.eval_expr(c_expr)?
+                cid
+            } else {
+                cg.const_bool(true)
+            }
+            cg.b.op_loop_merge(after_lbl, cont_lbl)
+            cg.b.op_branch_cond(cond_id, body_lbl, after_lbl)
+
+            cg.b.label(body_lbl)
+            cg.terminated = false
+            for s in body {
+                cg.emit_stmt(s)?
+            }
+            if !cg.terminated {
+                cg.b.op_branch(cont_lbl)
+            }
+
+            cg.b.label(cont_lbl)
+            cg.terminated = false
+            if update is .Some(u_box) {
+                cg.emit_stmt(u_box.view())?
+            }
+            cg.b.op_branch(hdr_lbl)
+
+            cg.b.label(after_lbl)
+            cg.terminated = false
+            cg.loop_break_lbl = prev_brk
+            cg.loop_cont_lbl = prev_cnt
+        }
+        .Switch { expr, cases, default_body } => {
+            let (sel_id, _) = cg.eval_expr(expr)?
+            let merge_lbl = cg.b.alloc_id()
+            let default_lbl = cg.b.alloc_id()
+            let targets: Vec<u32> = []
+            let case_lbls: Vec<u32> = []
+            for c in cases {
+                let clbl = cg.b.alloc_id()
+                case_lbls.push(clbl)
+                for v in c.0 {
+                    targets.push(v.to_u32())
+                    targets.push(clbl)
+                }
+            }
+            cg.b.op_selection_merge(merge_lbl)
+            cg.b.op_switch(sel_id, default_lbl, targets.view_of())
+
+            for i in 0..cases.len() {
+                cg.b.label(case_lbls[i])
+                cg.terminated = false
+                for s in cases[i].1 {
+                    cg.emit_stmt(s)?
+                }
+                if !cg.terminated {
+                    cg.b.op_branch(merge_lbl)
+                }
+            }
+
+            cg.b.label(default_lbl)
+            cg.terminated = false
+            for s in default_body {
+                cg.emit_stmt(s)?
+            }
+            if !cg.terminated {
+                cg.b.op_branch(merge_lbl)
+            }
+
+            cg.b.label(merge_lbl)
+            cg.terminated = false
+        }
+        .Return(opt_e) => {
+            if cg.in_inline {
+                if opt_e is .Some(e) && cg.inline_ret_ptr != 0 {
+                    let (vid, _) = cg.eval_expr(e)?
+                    cg.b.op_store(cg.inline_ret_ptr, vid)
+                }
+                cg.terminated = true
+                return
+            }
+            if opt_e is .Some(e) {
+                match e {
+                    .Call { name, args } if find_struct_def(cg.ast, name).is_some() => {
+                        for k in 0..args.len() {
+                            if k < cg.out_vars.len() {
+                                let (vid, _) = cg.eval_expr(args[k])?
+                                cg.b.op_store(cg.out_vars[k].spv_id, vid)
+                            }
+                        }
+                    }
+                    _ => {
+                        let (vid, vty) = cg.eval_expr(e)?
+                        if vty is .Struct(_) && cg.out_vars.len() >= 1 {
+                            for k in 0..cg.out_vars.len() {
+                                let fspv = cg.spv_ty(clone_wgsl_type(cg.out_vars[k].ty))?
+                                let fval = cg.b.op_extract(fspv, vid, k.to_u32())
+                                cg.b.op_store(cg.out_vars[k].spv_id, fval)
+                            }
+                        } else if !cg.out_vars.is_empty() {
+                            cg.b.op_store(cg.out_vars[0].spv_id, vid)
+                        }
+                    }
+                }
+            }
+            cg.b.op_return()
+            cg.terminated = true
+        }
+        .Expr(e) => {
+            let _ = cg.eval_expr(e)?
+        }
+    }
+}
+
+priv fn decorate_io_var(
+    mut b: SpirvBuilder,
+    var_id: u32,
+    loc: Option<u32>,
+    builtin: WgslBuiltin,
+    flat: bool,
+) {
+    match builtin {
+        .Position => b.decorate1(var_id, DECO_BUILT_IN, BUILTIN_POSITION)
+        .VertexIndex => b.decorate1(var_id, DECO_BUILT_IN, BUILTIN_VERTEX_INDEX)
+        .InstanceIndex => b.decorate1(var_id, DECO_BUILT_IN, 43) // InstanceIndex
+        .GlobalInvocationId => b.decorate1(var_id, DECO_BUILT_IN, BUILTIN_GLOBAL_INVOCATION_ID)
+        .FrontFacing => b.decorate1(var_id, DECO_BUILT_IN, 17) // FrontFacing
+        .None => {
+            if loc is .Some(l) {
+                b.decorate1(var_id, DECO_LOCATION, l)
+            }
+        }
+    }
+    if flat {
+        b.decorate_flat(var_id)
+    }
+}
+
+priv fn is_opaque_resource(ty: WgslType) -> bool {
+    ty == .Texture2DF
+        || ty == .Texture2DArrayF
+        || ty == .Texture3DF
+        || ty == .TextureCubeF
+        || ty == .TextureDepth2DArray
+        || ty == .Sampler
+}
+
+priv fn compile_parsed_entry(move ast: WgslModule, target_stage: Option<ShaderStage>) -> Vec<u8> fails { WgslCompileError } {
+    let entries = std.mem.take(mut ast.entries)
+    let chosen_idx: Option<u64> = .None
+    for i in 0..entries.len() {
+        match target_stage {
+            .Some(want) => {
+                if entries[i].stage == want {
+                    chosen_idx = .Some(i)
+                    break
+                }
+            }
+            .None => {
+                chosen_idx = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(eidx) = chosen_idx else {
+        fail wgsl_err("no matching @vertex, @fragment, or @compute entry point found", 0)
+    }
+    let entry_stage = entries[eidx].stage
+    let entry_wg_x = entries[eidx].wg_x
+    let entry_wg_y = entries[eidx].wg_y
+    let entry_wg_z = entries[eidx].wg_z
+    let entry_name = entries[eidx].name.clone()
+    let entry_params: Vec<WgslParam> = []
+    for p in entries[eidx].params {
+        entry_params.push(WgslParam {
+            name: p.name.clone()
+            ty: clone_wgsl_type(p.ty)
+            location: p.location
+            builtin: p.builtin
+            flat: p.flat
+        })
+    }
+    let entry_ret_ty = clone_wgsl_type(entries[eidx].ret_ty)
+    let entry_ret_loc = entries[eidx].ret_loc
+    let entry_ret_builtin = entries[eidx].ret_builtin
+    let entry_body: Vec<WgslStmt> = []
+    for st in entries[eidx].body {
+        entry_body.push(st.clone())
+    }
+
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    let ext = b.ext_inst_import("GLSL.std.450")
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let bool_ty = b.type_bool()
+    let i32_ty = b.type_int(32, 1)
+    let u32_ty = b.type_int(32, 0)
+    let f32_ty = b.type_float(32)
+    let vec2f_ty = b.type_vec(f32_ty, 2)
+    let vec3f_ty = b.type_vec(f32_ty, 3)
+    let vec4f_ty = b.type_vec(f32_ty, 4)
+    let vec2i_ty = b.type_vec(i32_ty, 2)
+    let vec2u_ty = b.type_vec(u32_ty, 2)
+    let vec3i_ty = b.type_vec(i32_ty, 3)
+    let vec3u_ty = b.type_vec(u32_ty, 3)
+    let vec4i_ty = b.type_vec(i32_ty, 4)
+    let vec4u_ty = b.type_vec(u32_ty, 4)
+    let mat3f_ty = b.type_mat(vec3f_ty, 3)
+    let mat4f_ty = b.type_mat(vec4f_ty, 4)
+    let img2d_ty = b.type_image_2d(f32_ty)
+    let img2d_arr_ty = b.type_image_2d_array(f32_ty)
+    let img3d_ty = b.type_image_3d(f32_ty)
+    let img_cube_ty = b.type_image_cube(f32_ty)
+    let img_depth_arr_ty = b.type_image_depth_2d_array(f32_ty)
+    let sampler_ty = b.type_sampler()
+    let sampled_img2d_ty = b.type_sampled_image(img2d_ty)
+    let sampled_img2d_arr_ty = b.type_sampled_image(img2d_arr_ty)
+    let sampled_img3d_ty = b.type_sampled_image(img3d_ty)
+    let sampled_img_cube_ty = b.type_sampled_image(img_cube_ty)
+    let sampled_depth_arr_ty = b.type_sampled_image(img_depth_arr_ty)
+    let fn_ty = b.type_fn_void(void_ty)
+
+    let cg = WgslCodegen {
+        b
+        ext
+        ast
+        void_ty
+        bool_ty
+        i32_ty
+        u32_ty
+        f32_ty
+        vec2f_ty
+        vec3f_ty
+        vec4f_ty
+        vec2i_ty
+        vec2u_ty
+        vec3i_ty
+        vec3u_ty
+        vec4i_ty
+        vec4u_ty
+        mat3f_ty
+        mat4f_ty
+        img2d_ty
+        img2d_arr_ty
+        img3d_ty
+        img_cube_ty
+        img_depth_arr_ty
+        sampler_ty
+        sampled_img2d_ty
+        sampled_img2d_arr_ty
+        sampled_img3d_ty
+        sampled_img_cube_ty
+        sampled_depth_arr_ty
+        ptr_cache: []
+        const_cache: []
+        struct_ids: []
+        arr_cache: []
+        symbols: []
+        interfaces: []
+        out_vars: []
+        local_var_words: []
+        loop_break_lbl: 0
+        loop_cont_lbl: 0
+        inline_ret_ptr: 0
+        inline_ret_ty: .Void
+        in_inline: false
+        terminated: false
+    }
+
+    // Emit global uniform / storage / private / texture / sampler bindings
+    let globals = std.mem.take(mut cg.ast.globals)
+    let private_inits: Vec<(u32, WgslExpr)> = []
+    for gi in 0..globals.len() {
+        let g_name = globals[gi].name.clone()
+        let g_addr = globals[gi].addr
+        let g_group = globals[gi].group
+        let g_binding = globals[gi].binding
+        let g_ty = clone_wgsl_type(globals[gi].ty)
+        if is_opaque_resource(g_ty) {
+            let inner = cg.spv_ty(clone_wgsl_type(g_ty))?
+            let ptr_t = cg.ptr_ty(SC_UNIFORM_CONSTANT, inner)
+            let gv = cg.b.global_var(ptr_t, SC_UNIFORM_CONSTANT)
+            cg.b.name(gv, g_name)
+            cg.b.decorate1(gv, DECO_DESCRIPTOR_SET, g_group)
+            cg.b.decorate1(gv, DECO_BINDING, g_binding)
+            cg.symbols.push(SymBinding {
+                name: g_name.clone()
+                ty: g_ty
+                spv_id: gv
+                is_ptr: true
+                storage_class: SC_UNIFORM_CONSTANT
+                struct_param_name: ""
+                field_name: ""
+            })
+            continue
+        }
+        if g_addr == .Private {
+            let inner = cg.spv_ty(clone_wgsl_type(g_ty))?
+            let ptr_t = cg.ptr_ty(SC_PRIVATE, inner)
+            let gv = cg.b.global_var(ptr_t, SC_PRIVATE)
+            cg.b.name(gv, g_name)
+            if std.mem.replace(mut globals[gi].init, .None) is .Some(ie) {
+                private_inits.push((gv, move ie))
+            }
+            cg.symbols.push(SymBinding {
+                name: g_name.clone()
+                ty: g_ty
+                spv_id: gv
+                is_ptr: true
+                storage_class: SC_PRIVATE
+                struct_param_name: ""
+                field_name: ""
+            })
+            continue
+        }
+        let sc: u32 = match g_addr {
+            .Uniform => SC_UNIFORM
+            .Storage => SC_STORAGE_BUFFER
+            .Private => SC_PRIVATE
+        }
+        let gty_id = match g_ty {
+            .Struct(sname) => cg.emit_struct_ty(sname, true)?
+            .RuntimeArray(elem) => {
+                let arr_id = cg.spv_ty(.RuntimeArray(elem.clone()))?
+                let wrap = cg.b.type_struct([arr_id])
+                cg.b.decorate(wrap, DECO_BLOCK)
+                cg.b.member_decorate1(wrap, 0, DECO_OFFSET, 0)
+                wrap
+            }
+            _ => {
+                let inner = cg.spv_ty(clone_wgsl_type(g_ty))?
+                let wrap = cg.b.type_struct([inner])
+                cg.b.decorate(wrap, DECO_BLOCK)
+                cg.b.member_decorate1(wrap, 0, DECO_OFFSET, 0)
+                wrap
+            }
+        }
+        let ptr_t = cg.ptr_ty(sc, gty_id)
+        let gv = cg.b.global_var(ptr_t, sc)
+        cg.b.name(gv, g_name)
+        cg.b.decorate1(gv, DECO_DESCRIPTOR_SET, g_group)
+        cg.b.decorate1(gv, DECO_BINDING, g_binding)
+        cg.symbols.push(SymBinding {
+            name: g_name.clone()
+            ty: g_ty
+            spv_id: gv
+            is_ptr: true
+            storage_class: sc
+            struct_param_name: ""
+            field_name: ""
+        })
+    }
+
+    // Emit entry-point inputs
+    for param in entry_params {
+        if param.ty is .Struct(sname) {
+            let .Some(sd) = find_struct_def(cg.ast, sname) else {
+                fail wgsl_err("unknown input struct '$sname'", 0)
+            }
+            let fields: Vec<WgslField> = []
+            for f in sd.fields {
+                fields.push(WgslField {
+                    name: f.name.clone()
+                    ty: clone_wgsl_type(f.ty)
+                    location: f.location
+                    builtin: f.builtin
+                    flat: f.flat
+                })
+            }
+            for f in fields {
+                let fspv = cg.spv_ty(clone_wgsl_type(f.ty))?
+                let ptr_t = cg.ptr_ty(SC_INPUT, fspv)
+                let v = cg.b.global_var(ptr_t, SC_INPUT)
+                decorate_io_var(mut cg.b, v, f.location, f.builtin, f.flat)
+                cg.interfaces.push(v)
+                cg.symbols.push(SymBinding {
+                    name: "${param.name}_${f.name}"
+                    ty: clone_wgsl_type(f.ty)
+                    spv_id: v
+                    is_ptr: true
+                    storage_class: SC_INPUT
+                    struct_param_name: param.name.clone()
+                    field_name: f.name.clone()
+                })
+            }
+        } else {
+            let pspv = cg.spv_ty(clone_wgsl_type(param.ty))?
+            let ptr_t = cg.ptr_ty(SC_INPUT, pspv)
+            let v = cg.b.global_var(ptr_t, SC_INPUT)
+            decorate_io_var(mut cg.b, v, param.location, param.builtin, param.flat)
+            cg.interfaces.push(v)
+            cg.symbols.push(SymBinding {
+                name: param.name.clone()
+                ty: clone_wgsl_type(param.ty)
+                spv_id: v
+                is_ptr: true
+                storage_class: SC_INPUT
+                struct_param_name: ""
+                field_name: ""
+            })
+        }
+    }
+
+    // Emit entry-point outputs
+    if entry_ret_ty is .Struct(sname) {
+        let .Some(sd) = find_struct_def(cg.ast, sname) else {
+            fail wgsl_err("unknown output struct '$sname'", 0)
+        }
+        let fields: Vec<WgslField> = []
+        for f in sd.fields {
+            fields.push(WgslField {
+                name: f.name.clone()
+                ty: clone_wgsl_type(f.ty)
+                location: f.location
+                builtin: f.builtin
+                flat: f.flat
+            })
+        }
+        for f in fields {
+            let fspv = cg.spv_ty(clone_wgsl_type(f.ty))?
+            let ptr_t = cg.ptr_ty(SC_OUTPUT, fspv)
+            let v = cg.b.global_var(ptr_t, SC_OUTPUT)
+            decorate_io_var(mut cg.b, v, f.location, f.builtin, f.flat)
+            cg.interfaces.push(v)
+            cg.out_vars.push(SymBinding {
+                name: f.name.clone()
+                ty: clone_wgsl_type(f.ty)
+                spv_id: v
+                is_ptr: true
+                storage_class: SC_OUTPUT
+                struct_param_name: ""
+                field_name: f.name.clone()
+            })
+        }
+    } else if entry_ret_ty != .Void {
+        let rspv = cg.spv_ty(clone_wgsl_type(entry_ret_ty))?
+        let ptr_t = cg.ptr_ty(SC_OUTPUT, rspv)
+        let v = cg.b.global_var(ptr_t, SC_OUTPUT)
+        decorate_io_var(mut cg.b, v, entry_ret_loc, entry_ret_builtin, false)
+        cg.interfaces.push(v)
+        cg.out_vars.push(SymBinding {
+            name: "out"
+            ty: clone_wgsl_type(entry_ret_ty)
+            spv_id: v
+            is_ptr: true
+            storage_class: SC_OUTPUT
+            struct_param_name: ""
+            field_name: ""
+        })
+    }
+
+    let exec_model: u32 = match entry_stage {
+        .Vertex => EXEC_MODEL_VERTEX
+        .Fragment => EXEC_MODEL_FRAGMENT
+        .Compute => EXEC_MODEL_GL_COMPUTE
+    }
+    let main_id = cg.b.alloc_id()
+    cg.b.name(main_id, entry_name)
+    cg.b.entry_point(exec_model, main_id, entry_name, cg.interfaces.view_of())
+    match entry_stage {
+        .Fragment => cg.b.exec_mode(main_id, EXEC_MODE_ORIGIN_UPPER_LEFT)
+        .Compute => cg.b.exec_mode_local_size(main_id, entry_wg_x, entry_wg_y, entry_wg_z)
+        .Vertex => {}
+    }
+
+    let _ = std.mem.take(mut cg.b.fn_words)
+
+    // Bind module-level `const` definitions inside entry scope
+    let consts = std.mem.take(mut cg.ast.consts)
+    for c in consts {
+        let (cid, cty) = cg.eval_expr(c.init)?
+        cg.symbols.push(SymBinding {
+            name: c.name.clone()
+            ty: cty
+            spv_id: cid
+            is_ptr: false
+            storage_class: 0
+            struct_param_name: ""
+            field_name: ""
+        })
+    }
+
+    for pi in private_inits {
+        let (init_val, _) = cg.eval_expr(pi.1)?
+        cg.b.op_store(pi.0, init_val)
+    }
+    for stmt in entry_body {
+        cg.emit_stmt(stmt)?
+    }
+    if !cg.terminated {
+        cg.b.op_return()
+    }
+    let body_words = std.mem.take(mut cg.b.fn_words)
+    let entry_lbl = cg.b.alloc_id()
+    cg.b.begin_fn(cg.void_ty, fn_ty, main_id)
+    cg.b.label(entry_lbl)
+    for w in cg.local_var_words {
+        cg.b.fn_words.push(w)
+    }
+    for w in body_words {
+        cg.b.fn_words.push(w)
+    }
+    cg.b.end_fn()
+    cg.b.finish()
+}
+
+/// Compiles the first entry point in a WGSL/WESL source string into SPIR-V 1.3.
+pub fn compile_wgsl_to_spirv(source: str) -> Vec<u8> fails { WgslCompileError } {
+    let ast = parse_wgsl_module(source)?
+    compile_parsed_entry(move ast, .None)?
+}
+
+/// Compiles a specific shader stage (`Vertex`, `Fragment`, or `Compute`) from a multi-entry
+/// WGSL/WESL shader module (standard Bevy custom `Material` layout) into SPIR-V 1.3.
+pub fn compile_wgsl_stage(source: str, stage: ShaderStage) -> Vec<u8> fails { WgslCompileError } {
+    let ast = parse_wgsl_module(source)?
+    compile_parsed_entry(move ast, .Some(stage))?
+}
+
+/// Runs `ShaderPreprocessor` with `defs`, then compiles the resulting WGSL/WESL into SPIR-V 1.3.
+pub fn compile_wgsl_with_defs(source: str, defs: [ShaderDefVal]) -> Vec<u8> fails { WgslCompileError } {
+    let pp = ShaderPreprocessor.new()
+    compile_wgsl_with_preprocessor(source, pp, defs)?
+}
+
+/// Runs a caller-configured `ShaderPreprocessor` (with `#import` modules) and compiles to SPIR-V 1.3.
+pub fn compile_wgsl_with_preprocessor(
+    source: str,
+    pp: ShaderPreprocessor,
+    defs: [ShaderDefVal],
+) -> Vec<u8> fails { WgslCompileError } {
+    let processed = (try pp.process(source, defs))
+    let .Ok(wgsl) = processed else {
+        fail wgsl_err("shader preprocessing failed", 0)
+    }
+    compile_wgsl_to_spirv(wgsl)?
+}
+
+/// Runs a caller-configured `ShaderPreprocessor` (e.g. `ShaderPreprocessor.with_bevy_pbr_defaults()`)
+/// and compiles a specific `ShaderStage` (`Vertex` / `Fragment` / `Compute`) to SPIR-V 1.3.
+pub fn compile_wgsl_stage_with_preprocessor(
+    source: str,
+    stage: ShaderStage,
+    pp: ShaderPreprocessor,
+    defs: [ShaderDefVal],
+) -> Vec<u8> fails { WgslCompileError } {
+    let processed = (try pp.process(source, defs))
+    let .Ok(wgsl) = processed else {
+        fail wgsl_err("shader preprocessing failed", 0)
+    }
+    compile_wgsl_stage(wgsl, stage)?
+}
