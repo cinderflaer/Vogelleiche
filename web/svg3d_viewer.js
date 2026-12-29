@@ -1,1098 +1,1409 @@
 (() => {
   "use strict";
 
-  const V3D_MAGIC = 0x31443356; // "V3D1" little-endian
-  const Z1 = Math.sqrt(3.0) - 2.0; // -0.2679491924311227
+  const V3P_MAGIC = 0x31503356; // "V3P1" little-endian
+  const DEFAULT_CREASE_DEG = 32.0;
+  const PATCHES_PER_ROW = 256; // 256 * 6 = 1536 px wide RGBA32F (fits 2048+ GPUs)
+  const MAX_TOTAL_DOTS = 2600000;
+  const MAX_REFL_DOTS = 420000;
+
+  // Subdivision tiers (triangular lattice K = (S+1)*(S+2)/2 points/patch)
+  const DOT_TIERS = [
+    { s: 2,  k: (2 + 1) * (2 + 2) / 2,   maxPx: 2.3 },
+    { s: 4,  k: (4 + 1) * (4 + 2) / 2,   maxPx: 4.7 },
+    { s: 8,  k: (8 + 1) * (8 + 2) / 2,   maxPx: 9.2 },
+    { s: 16, k: (16 + 1) * (16 + 2) / 2, maxPx: 18.5 },
+    { s: 32, k: (32 + 1) * (32 + 2) / 2, maxPx: 37.0 },
+    { s: 64, k: (64 + 1) * (64 + 2) / 2, maxPx: 74.0 },
+    { s: 90, k: (90 + 1) * (90 + 2) / 2, maxPx: 1e9 },
+  ];
 
   const MATERIALS = [
     { id: 0, name: "Forged Gold", short: "Gold" },
     { id: 1, name: "Carrara Marble SSS", short: "Marble" },
     { id: 2, name: "Brushed Titanium", short: "Titanium" },
-    { id: 3, name: "Iridescent Porcelain", short: "Porcelain" },
+    { id: 3, name: "Ceramic Porcelain", short: "Porcelain" },
     { id: 4, name: "Class-A Zebra Curvature", short: "Zebra C2" },
   ];
 
   const COMPARE_MODES = [
-    { id: 0, name: "SVG-3D (C\u00b2 Infinite)", short: "C\u00b2 Infinite" },
-    { id: 1, name: "Trilinear Voxel (C\u2070)", short: "Voxel C\u2070" },
-    { id: 2, name: "Split: C\u00b2 | Voxel C\u2070", short: "Split C\u00b2/C\u2070" },
+    { id: 0, name: "Split: Dot | Tri", short: "Split Dot|Tri" },
+    { id: 1, name: "Nano-Dot SVG-3D", short: "Nano-Dot" },
+    { id: 2, name: "Raw Blender Tris", short: "Raw Tris" },
   ];
 
   // -------------------------------------------------------------------------
-  // IEEE 754 float32 -> float16 encoder (R16F upload)
+  // Minimal Mat4 helpers (column-major Float32Array)
   // -------------------------------------------------------------------------
-  const _f32 = new Float32Array(1);
-  const _u32 = new Uint32Array(_f32.buffer);
-
-  function floatToHalf(val) {
-    if (!Number.isFinite(val)) {
-      return val > 0 ? 0x7bff : val < 0 ? 0xfbff : 0;
-    }
-    if (val > 65504.0) val = 65504.0;
-    if (val < -65504.0) val = -65504.0;
-    _f32[0] = val;
-    const x = _u32[0];
-    const sign = (x >>> 16) & 0x8000;
-    const exp = (x >>> 23) & 0xff;
-    let mant = x & 0x7fffff;
-    if (exp === 0) return sign;
-    if (exp <= 112) {
-      const shift = 113 - exp;
-      if (shift > 24) return sign;
-      mant |= 0x800000;
-      const halfMant = mant >>> shift;
-      const round = (mant >>> (shift - 1)) & 1;
-      return sign | Math.min(0x03ff, halfMant + round);
-    }
-    const newExp = exp - 112;
-    if (newExp >= 31) return sign | 0x7bff;
-    const rounded = ((mant + 0x1000) >>> 13);
-    if (rounded >= 0x400) {
-      const e2 = newExp + 1;
-      if (e2 >= 31) return sign | 0x7bff;
-      return sign | (e2 << 10);
-    }
-    return sign | (newExp << 10) | rounded;
+  function mat4Perspective(out, fovyRad, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovyRad * 0.5);
+    const nf = 1.0 / (near - far);
+    out.fill(0);
+    out[0] = f / aspect;
+    out[5] = f;
+    out[10] = (far + near) * nf;
+    out[11] = -1;
+    out[14] = 2 * far * near * nf;
+    return out;
   }
 
-  function floatsToHalfArray(src) {
-    const out = new Uint16Array(src.length);
-    for (let i = 0; i < src.length; i++) {
-      out[i] = floatToHalf(src[i]);
+  function mat4Ortho(out, l, r, b, t, n, f) {
+    out.fill(0);
+    out[0] = 2 / (r - l);
+    out[5] = 2 / (t - b);
+    out[10] = -2 / (f - n);
+    out[12] = -(r + l) / (r - l);
+    out[13] = -(t + b) / (t - b);
+    out[14] = -(f + n) / (f - n);
+    out[15] = 1;
+    return out;
+  }
+
+  function mat4LookAt(out, eye, target, up) {
+    let zx = eye[0] - target[0];
+    let zy = eye[1] - target[1];
+    let zz = eye[2] - target[2];
+    let len = Math.hypot(zx, zy, zz) || 1;
+    zx /= len; zy /= len; zz /= len;
+
+    let xx = up[1] * zz - up[2] * zy;
+    let xy = up[2] * zx - up[0] * zz;
+    let xz = up[0] * zy - up[1] * zx;
+    len = Math.hypot(xx, xy, xz);
+    if (len < 1e-6) {
+      xx = 1; xy = 0; xz = 0;
+    } else {
+      xx /= len; xy /= len; xz /= len;
     }
+
+    const yx = zy * xz - zz * xy;
+    const yy = zz * xx - zx * xz;
+    const yz = zx * xy - zy * xx;
+
+    out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0;
+    out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0;
+    out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
+    out[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+    out[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+    out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+    out[15] = 1;
+    return out;
+  }
+
+  function mat4Mul(out, a, b) {
+    const tmp = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      const b0 = b[c * 4 + 0];
+      const b1 = b[c * 4 + 1];
+      const b2 = b[c * 4 + 2];
+      const b3 = b[c * 4 + 3];
+      tmp[c * 4 + 0] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+      tmp[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+      tmp[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+      tmp[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+    }
+    out.set(tmp);
+    return out;
+  }
+
+  function mat4Invert(out, m) {
+    const m00 = m[0], m01 = m[1], m02 = m[2], m03 = m[3];
+    const m10 = m[4], m11 = m[5], m12 = m[6], m13 = m[7];
+    const m20 = m[8], m21 = m[9], m22 = m[10], m23 = m[11];
+    const m30 = m[12], m31 = m[13], m32 = m[14], m33 = m[15];
+
+    const b00 = m00 * m11 - m01 * m10;
+    const b01 = m00 * m12 - m02 * m10;
+    const b02 = m00 * m13 - m03 * m10;
+    const b03 = m01 * m12 - m02 * m11;
+    const b04 = m01 * m13 - m03 * m11;
+    const b05 = m02 * m13 - m03 * m12;
+    const b06 = m20 * m31 - m21 * m30;
+    const b07 = m20 * m32 - m22 * m30;
+    const b08 = m20 * m33 - m23 * m30;
+    const b09 = m21 * m32 - m22 * m31;
+    const b10 = m21 * m33 - m23 * m31;
+    const b11 = m22 * m33 - m23 * m32;
+
+    const det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    if (Math.abs(det) < 1e-12) return null;
+    const inv = 1.0 / det;
+
+    out[0] = (m11 * b11 - m12 * b10 + m13 * b09) * inv;
+    out[1] = (m02 * b10 - m01 * b11 - m03 * b09) * inv;
+    out[2] = (m31 * b05 - m32 * b04 + m33 * b03) * inv;
+    out[3] = (m22 * b04 - m21 * b05 - m23 * b03) * inv;
+    out[4] = (m12 * b08 - m10 * b11 - m13 * b07) * inv;
+    out[5] = (m00 * b11 - m02 * b08 + m03 * b07) * inv;
+    out[6] = (m32 * b02 - m30 * b05 - m33 * b01) * inv;
+    out[7] = (m20 * b05 - m22 * b02 + m23 * b01) * inv;
+    out[8] = (m10 * b10 - m11 * b08 + m13 * b06) * inv;
+    out[9] = (m01 * b08 - m00 * b10 - m03 * b06) * inv;
+    out[10] = (m30 * b04 - m31 * b02 + m33 * b00) * inv;
+    out[11] = (m21 * b02 - m20 * b04 - m23 * b00) * inv;
+    out[12] = (m11 * b07 - m10 * b09 - m12 * b06) * inv;
+    out[13] = (m00 * b09 - m01 * b07 + m02 * b06) * inv;
+    out[14] = (m31 * b01 - m30 * b03 - m32 * b00) * inv;
+    out[15] = (m20 * b03 - m21 * b01 + m22 * b00) * inv;
+    return out;
+  }
+
+  // Extract 6 inward-pointing normalized frustum planes (ax + by + cz + d >= 0) from VP
+  function extractFrustumPlanes(out, vp) {
+    const setPlane = (i, a, b, c, d) => {
+      const len = Math.hypot(a, b, c) || 1;
+      out[i * 4 + 0] = a / len;
+      out[i * 4 + 1] = b / len;
+      out[i * 4 + 2] = c / len;
+      out[i * 4 + 3] = d / len;
+    };
+    const m0 = vp[0], m1 = vp[1], m2 = vp[2], m3 = vp[3];
+    const m4 = vp[4], m5 = vp[5], m6 = vp[6], m7 = vp[7];
+    const m8 = vp[8], m9 = vp[9], m10 = vp[10], m11 = vp[11];
+    const m12 = vp[12], m13 = vp[13], m14 = vp[14], m15 = vp[15];
+    setPlane(0, m3 + m0, m7 + m4, m11 + m8, m15 + m12); // Left
+    setPlane(1, m3 - m0, m7 - m4, m11 - m8, m15 - m12); // Right
+    setPlane(2, m3 + m1, m7 + m5, m11 + m9, m15 + m13); // Bottom
+    setPlane(3, m3 - m1, m7 - m5, m11 - m9, m15 - m13); // Top
+    setPlane(4, m3 + m2, m7 + m6, m11 + m10, m15 + m14); // Near
+    setPlane(5, m3 - m2, m7 - m6, m11 - m10, m15 - m14); // Far
     return out;
   }
 
   // -------------------------------------------------------------------------
-  // Exact Unser-Aldroubi-Eden 3D separable cubic B-Spline IIR prefilter
-  //   z1 = sqrt(3) - 2, mirror boundary, gain = 6.0
+  // Patch Set Metadata Builder (AABBs, Curvature Anchor, Pedestal Y)
   // -------------------------------------------------------------------------
-  function prefilterLine(buf, n, stride, offset) {
-    if (n <= 1) return;
-    // Causal initial coefficient for mirror-symmetric boundary (whole-sample symmetry)
-    const horizon = Math.min(n, 24);
-    const z1 = Z1;
-    let sum = buf[offset] * 6.0;
-    let zk = z1;
-    for (let i = 1; i < horizon; i++) {
-      sum += zk * (buf[offset + i * stride] * 6.0);
-      zk *= z1;
+  // -------------------------------------------------------------------------
+  // Crisp CNC-Machined Obsidian Turntable Pedestal PN-Patch Builder
+  // (Rendered as 100% pure GPU sub-pixel Nano-Dots on Dot side!)
+  // -------------------------------------------------------------------------
+  function buildPedestalPatches(pedestalY) {
+    const pos = [];
+    const idx = [];
+    const pushVert = (x, y, z) => {
+      const id = pos.length / 3;
+      pos.push(x, y, z);
+      return id;
+    };
+    const pushQuad = (a, b, c, d) => {
+      idx.push(a, b, c, a, c, d);
+    };
+
+    // Multi-tier Swiss-watch chamfered obsidian turntable profile (radial, yOffset)
+    // Uniform radial spacing on top disc keeps sub-pixel Nano-Dot density optimal!
+    // 48 radial segments + Vlachos Cubic Bezier PN-Triangles = mathematically smooth circle even at 80x!
+    const profile = [];
+    const topRings = 16;
+    for (let k = 0; k <= topRings; k++) {
+      profile.push([0.004 + (k / topRings) * (1.265 - 0.004), 0.0]);
     }
-    let prev = sum;
-    buf[offset] = prev;
-    for (let i = 1; i < n; i++) {
-      const idx = offset + i * stride;
-      prev = buf[idx] * 6.0 + z1 * prev;
-      buf[idx] = prev;
+    // Crisp upper chamfer bevel, vertical brushed rim, shadow reveal groove, stepped lower plinth
+    profile.push(
+      [1.295, -0.022],
+      [1.295, -0.068],
+      [1.265, -0.080],
+      [1.265, -0.102],
+      [1.400, -0.114],
+      [1.435, -0.138],
+      [1.435, -0.190],
+      [1.400, -0.212],
+      [0.004, -0.212]
+    );
+
+    const segs = 48;
+    const pLen = profile.length;
+    for (let i = 0; i < segs; i++) {
+      const a = (i / segs) * Math.PI * 2.0;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      for (let j = 0; j < pLen; j++) {
+        const r = profile[j][0];
+        const y = pedestalY + profile[j][1];
+        pushVert(ca * r, y, sa * r);
+      }
+    }
+    for (let i = 0; i < segs; i++) {
+      const inext = (i + 1) % segs;
+      for (let j = 0; j < pLen - 1; j++) {
+        // Outward-facing (upward normal on top face)
+        pushQuad(
+          i * pLen + j,
+          inext * pLen + j,
+          inext * pLen + j + 1,
+          i * pLen + j + 1
+        );
+      }
     }
 
-    // Anti-causal initialization & backward sweep
-    const lastIdx = offset + (n - 1) * stride;
-    const prevIdx = offset + (n - 2) * stride;
-    let next = (z1 / (z1 * z1 - 1.0)) * (buf[lastIdx] + z1 * buf[prevIdx]);
-    buf[lastIdx] = next;
-    for (let i = n - 2; i >= 0; i--) {
-      const idx = offset + i * stride;
-      next = z1 * (next - buf[idx]);
-      buf[idx] = next;
+    // Center cap vertices for top and bottom (avoid tiny pole degeneracies)
+    const topC = pushVert(0.0, pedestalY, 0.0);
+    const botC = pushVert(0.0, pedestalY - 0.212, 0.0);
+    for (let i = 0; i < segs; i++) {
+      const inext = (i + 1) % segs;
+      idx.push(topC, inext * pLen + 0, i * pLen + 0);
+      idx.push(botC, i * pLen + (pLen - 1), inext * pLen + (pLen - 1));
     }
+
+    return computeCreaseSplitPatches(
+      new Float32Array(pos),
+      new Uint32Array(idx),
+      DEFAULT_CREASE_DEG,
+      false
+    );
   }
 
-  function prefilterVolume3D(data, rx, ry, rz) {
-    const slice = rx * ry;
-    // X passes
-    for (let z = 0; z < rz; z++) {
-      const zOff = z * slice;
-      for (let y = 0; y < ry; y++) {
-        prefilterLine(data, rx, 1, zOff + y * rx);
-      }
-    }
-    // Y passes
-    for (let z = 0; z < rz; z++) {
-      const zOff = z * slice;
-      for (let x = 0; x < rx; x++) {
-        prefilterLine(data, ry, rx, zOff + x);
-      }
-    }
-    // Z passes
-    for (let y = 0; y < ry; y++) {
-      for (let x = 0; x < rx; x++) {
-        prefilterLine(data, rz, slice, y * rx + x);
-      }
-    }
-    return data;
-  }
+  // Merge sculpture PN-Patches + chamfered obsidian pedestal PN-Patches into one unified set
+  function finalizePatchSet(sculpPatches, sculpCount, opts) {
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
 
-  // Exact forward cubic B-Spline filter [1/6, 4/6, 1/6] to recover raw SDF
-  // samples from prefiltered coefficients (for authentic C0 trilinear comparison).
-  function coeffsToRawSdf3D(coeffs, rx, ry, rz) {
-    const n = rx * ry * rz;
-    const tmpA = new Float32Array(n);
-    const tmpB = new Float32Array(n);
-    const slice = rx * ry;
-    const inv6 = 1.0 / 6.0;
-
-    // X pass
-    for (let z = 0; z < rz; z++) {
-      const zOff = z * slice;
-      for (let y = 0; y < ry; y++) {
-        const row = zOff + y * rx;
-        for (let x = 0; x < rx; x++) {
-          const xm = x === 0 ? Math.min(1, rx - 1) : x - 1;
-          const xp = x === rx - 1 ? Math.max(0, rx - 2) : x + 1;
-          tmpA[row + x] = (coeffs[row + xm] + 4.0 * coeffs[row + x] + coeffs[row + xp]) * inv6;
-        }
-      }
-    }
-    // Y pass
-    for (let z = 0; z < rz; z++) {
-      const zOff = z * slice;
-      for (let y = 0; y < ry; y++) {
-        const ym = y === 0 ? Math.min(1, ry - 1) : y - 1;
-        const yp = y === ry - 1 ? Math.max(0, ry - 2) : y + 1;
-        const r0 = zOff + y * rx;
-        const rm = zOff + ym * rx;
-        const rp = zOff + yp * rx;
-        for (let x = 0; x < rx; x++) {
-          tmpB[r0 + x] = (tmpA[rm + x] + 4.0 * tmpA[r0 + x] + tmpA[rp + x]) * inv6;
-        }
-      }
-    }
-    // Z pass
-    for (let z = 0; z < rz; z++) {
-      const zm = z === 0 ? Math.min(1, rz - 1) : z - 1;
-      const zp = z === rz - 1 ? Math.max(0, rz - 2) : z + 1;
-      const s0 = z * slice;
-      const sm = zm * slice;
-      const sp = zp * slice;
-      for (let i = 0; i < slice; i++) {
-        tmpA[s0 + i] = (tmpB[sm + i] + 4.0 * tmpB[s0 + i] + tmpB[sp + i]) * inv6;
-      }
-    }
-    return tmpA;
-  }
-
-  // Scan raw SDF grid to find exact pedestal floor (minY) and an attractive
-  // front-facing high-curvature macroAnchor for zoom / showcase dives.
-  function analyzeVolume(rawSdf, rx, ry, rz, bboxMin, bboxMax) {
-    const sx = bboxMax[0] - bboxMin[0];
-    const sy = bboxMax[1] - bboxMin[1];
-    const sz = bboxMax[2] - bboxMin[2];
-    const slice = rx * ry;
-
-    let minY = bboxMax[1];
-    let maxY = bboxMin[1];
     let bestScore = -1e9;
-    let anchorX = 0.0;
-    let anchorY = 0.12;
-    let anchorZ = 0.55;
-    let anchorNX = 0.0;
-    let anchorNY = 0.25;
-    let anchorNZ = 0.96;
+    let anchor = [0.22, 0.14, 0.62];
+    let anchorNormal = [0.32, 0.25, 0.91];
 
-    const step = Math.max(1, Math.floor(Math.min(rx, ry, rz) / 32));
-    for (let z = 2; z < rz - 2; z++) {
-      const pz = bboxMin[2] + ((z + 0.5) / rz) * sz;
-      const zOff = z * slice;
-      for (let y = 2; y < ry - 2; y++) {
-        const py = bboxMin[1] + ((y + 0.5) / ry) * sy;
-        const row = zOff + y * rx;
-        for (let x = 2; x < rx - 2; x++) {
-          const d = rawSdf[row + x];
-          if (d <= 0.0) {
-            if (py < minY) minY = py;
-            if (py > maxY) maxY = py;
-          }
-          if (x % step !== 0 || y % step !== 0 || z % step !== 0) continue;
-          if (Math.abs(d) > 0.045) continue;
+    // First scan sculpture bounds & pick macroAnchor ONLY from sculpture patches
+    for (let i = 0; i < sculpCount; i++) {
+      const o = i * 18;
+      const p0x = sculpPatches[o + 0], p0y = sculpPatches[o + 1], p0z = sculpPatches[o + 2];
+      const p1x = sculpPatches[o + 3], p1y = sculpPatches[o + 4], p1z = sculpPatches[o + 5];
+      const p2x = sculpPatches[o + 6], p2y = sculpPatches[o + 7], p2z = sculpPatches[o + 8];
+      const n0x = sculpPatches[o + 9], n0y = sculpPatches[o + 10], n0z = sculpPatches[o + 11];
+      const n1x = sculpPatches[o + 12], n1y = sculpPatches[o + 13], n1z = sculpPatches[o + 14];
+      const n2x = sculpPatches[o + 15], n2y = sculpPatches[o + 16], n2z = sculpPatches[o + 17];
 
-          // Estimate gradient & discrete Laplacian (curvature proxy)
-          const dx = rawSdf[row + x + 1] - rawSdf[row + x - 1];
-          const dy = rawSdf[row + x + rx] - rawSdf[row + x - rx];
-          const dz = rawSdf[row + x + slice] - rawSdf[row + x - slice];
-          const gLen = Math.hypot(dx, dy, dz);
-          if (gLen < 1e-4) continue;
-          const nx = dx / gLen;
-          const ny = dy / gLen;
-          const nz = dz / gLen;
+      minX = Math.min(minX, p0x, p1x, p2x);
+      minY = Math.min(minY, p0y, p1y, p2y);
+      minZ = Math.min(minZ, p0z, p1z, p2z);
+      maxX = Math.max(maxX, p0x, p1x, p2x);
+      maxY = Math.max(maxY, p0y, p1y, p2y);
+      maxZ = Math.max(maxZ, p0z, p1z, p2z);
 
-          const px = bboxMin[0] + ((x + 0.5) / rx) * sx;
-          // Prefer a dramatic front-upper-right curved ridge for macro zoom
-          const frontBias = nz * 0.65 + nx * 0.25 + ny * 0.30;
-          if (frontBias < 0.15) continue;
-          const distFromOrigin = Math.hypot(px, py, pz);
-          const lap = Math.abs(
-            rawSdf[row + x + 1] + rawSdf[row + x - 1] +
-            rawSdf[row + x + rx] + rawSdf[row + x - rx] +
-            rawSdf[row + x + slice] + rawSdf[row + x - slice] -
-            6.0 * d
-          );
-          const centerVert = 1.0 - Math.min(1.0, Math.abs(py - 0.14) * 1.4);
-          const score = frontBias * 0.9 + lap * 14.0 + centerVert * 0.45 + Math.min(0.8, distFromOrigin) * 0.35;
+      const e01 = Math.hypot(p1x - p0x, p1y - p0y, p1z - p0z);
+      const e12 = Math.hypot(p2x - p1x, p2y - p1y, p2z - p1z);
+      const e20 = Math.hypot(p0x - p2x, p0y - p2y, p0z - p2z);
+      const maxEdge = Math.max(e01, e12, e20);
+      const minDot = Math.min(
+        n0x * n1x + n0y * n1y + n0z * n1z,
+        n1x * n2x + n1y * n2y + n1z * n2z,
+        n2x * n0x + n2y * n0y + n2z * n0z
+      );
+      const curv = Math.max(0.0, 1.0 - minDot);
+      if (curv > 0.0025 && maxEdge > 0.015) {
+        let nx = n0x + n1x + n2x;
+        let ny = n0y + n1y + n2y;
+        let nz = n0z + n1z + n2z;
+        const nl = Math.hypot(nx, ny, nz) || 1;
+        nx /= nl; ny /= nl; nz /= nl;
+        const cy = (p0y + p1y + p2y) / 3.0;
+        const cx = (p0x + p1x + p2x) / 3.0;
+        const cz = (p0z + p1z + p2z) / 3.0;
+        const frontBias = nz * 0.65 + nx * 0.32 + ny * 0.25;
+        if (frontBias > 0.25 && cy > -0.35 && cy < 0.65) {
+          const rad = Math.hypot(cx, cz);
+          const score = curv * 18.0 + Math.min(maxEdge, 0.14) * 6.0 + frontBias * 1.1 + rad * 0.45;
           if (score > bestScore) {
             bestScore = score;
-            anchorX = px - nx * d;
-            anchorY = py - ny * d;
-            anchorZ = pz - nz * d;
-            anchorNX = nx;
-            anchorNY = ny;
-            anchorNZ = nz;
+            anchor = [cx, cy, cz];
+            anchorNormal = [nx, ny, nz];
           }
         }
       }
     }
 
-    if (minY > maxY) {
-      minY = -0.78;
-      maxY = 0.78;
+    if (!Number.isFinite(minY)) {
+      minX = -0.8; minY = -0.8; minZ = -0.8;
+      maxX = 0.8; maxY = 0.8; maxZ = 0.8;
     }
+
+    const pedestalY = minY - 0.002;
+    const pedPatches = buildPedestalPatches(pedestalY);
+    const pedCount = Math.floor(pedPatches.length / 18);
+    const totalCount = sculpCount + pedCount;
+
+    const patches = new Float32Array(totalCount * 18);
+    patches.set(sculpPatches.subarray(0, sculpCount * 18), 0);
+    patches.set(pedPatches, sculpCount * 18);
+
+    const matFlags = new Float32Array(totalCount);
+    matFlags.fill(1.0, 0, sculpCount);
+    matFlags.fill(0.75, sculpCount, totalCount); // 0.75 = Obsidian Turntable Pedestal
+
+    // 6 floats per patch AABB + 4 floats per patch sphere/edge
+    const aabbs = new Float32Array(totalCount * 6);
+    const spheres = new Float32Array(totalCount * 4);
+
+    for (let i = 0; i < totalCount; i++) {
+      const o = i * 18;
+      const p0x = patches[o + 0], p0y = patches[o + 1], p0z = patches[o + 2];
+      const p1x = patches[o + 3], p1y = patches[o + 4], p1z = patches[o + 5];
+      const p2x = patches[o + 6], p2y = patches[o + 7], p2z = patches[o + 8];
+      const n0x = patches[o + 9], n0y = patches[o + 10], n0z = patches[o + 11];
+      const n1x = patches[o + 12], n1y = patches[o + 13], n1z = patches[o + 14];
+      const n2x = patches[o + 15], n2y = patches[o + 16], n2z = patches[o + 17];
+
+      const e01 = Math.hypot(p1x - p0x, p1y - p0y, p1z - p0z);
+      const e12 = Math.hypot(p2x - p1x, p2y - p1y, p2z - p1z);
+      const e20 = Math.hypot(p0x - p2x, p0y - p2y, p0z - p2z);
+      const maxEdge = Math.max(e01, e12, e20);
+
+      const minDot = Math.min(
+        n0x * n1x + n0y * n1y + n0z * n1z,
+        n1x * n2x + n1y * n2y + n1z * n2z,
+        n2x * n0x + n2y * n0y + n2z * n0z
+      );
+      const curv = Math.max(0.0, 1.0 - minDot);
+      const pad = maxEdge * (0.04 + 0.25 * Math.min(1.0, Math.sqrt(curv)));
+
+      const ao = i * 6;
+      aabbs[ao + 0] = Math.min(p0x, p1x, p2x) - pad;
+      aabbs[ao + 1] = Math.min(p0y, p1y, p2y) - pad;
+      aabbs[ao + 2] = Math.min(p0z, p1z, p2z) - pad;
+      aabbs[ao + 3] = Math.max(p0x, p1x, p2x) + pad;
+      aabbs[ao + 4] = Math.max(p0y, p1y, p2y) + pad;
+      aabbs[ao + 5] = Math.max(p0z, p1z, p2z) + pad;
+
+      const so = i * 4;
+      spheres[so + 0] = (p0x + p1x + p2x) / 3.0;
+      spheres[so + 1] = (p0y + p1y + p2y) / 3.0;
+      spheres[so + 2] = (p0z + p1z + p2z) / 3.0;
+      spheres[so + 3] = maxEdge;
+    }
+
     return {
-      minY,
-      maxY,
-      pedestalY: Math.max(bboxMin[1] + 0.02, minY - 0.012),
-      macroAnchor: [anchorX, anchorY, anchorZ],
-      macroNormal: [anchorNX, anchorNY, anchorNZ],
+      patches,
+      matFlags,
+      patchCount: totalCount,
+      sculpPatchCount: sculpCount,
+      pedestalPatchCount: pedCount,
+      aabbs,
+      spheres,
+      srcHighpolyTris: opts.srcHighpolyTris || sculpCount,
+      creaseDeg: opts.creaseDeg != null ? opts.creaseDeg : DEFAULT_CREASE_DEG,
+      bboxMin: [minX, minY, minZ],
+      bboxMax: [maxX, maxY, maxZ],
+      pedestalY,
+      macroAnchor: anchor,
+      macroNormal: anchorNormal,
+      byteLength: opts.byteLength || (32 + sculpCount * 72),
+      isProcedural: Boolean(opts.isProcedural),
+      label: opts.label || "PN-Patch Model",
     };
   }
 
   // -------------------------------------------------------------------------
-  // V3D1 Binary Codec Parser
+  // [Contract-V3P1] Binary Parser
   // -------------------------------------------------------------------------
-  function parseV3D(buffer) {
-    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 64) {
-      throw new Error("Invalid V3D1 file: smaller than 64-byte header");
+  function parseV3P(buffer, label = "Blender Hero (.v3p)") {
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 32) {
+      throw new Error("Invalid V3P1 file: smaller than 32-byte header");
     }
     const dv = new DataView(buffer);
     const magic = dv.getUint32(0, true);
-    if (magic !== V3D_MAGIC) {
-      throw new Error(`Invalid V3D1 magic: 0x${magic.toString(16)}`);
+    if (magic !== V3P_MAGIC) {
+      throw new Error(`Invalid V3P1 magic: 0x${magic.toString(16)}`);
     }
     const version = dv.getUint32(4, true);
     if (version !== 1) {
-      throw new Error(`Unsupported V3D1 version: ${version}`);
+      throw new Error(`Unsupported V3P1 version: ${version}`);
     }
-    const rx = dv.getUint32(8, true);
-    const ry = dv.getUint32(12, true);
-    const rz = dv.getUint32(16, true);
-    if (rx < 4 || ry < 4 || rz < 4 || rx > 512 || ry > 512 || rz > 512) {
-      throw new Error(`Invalid V3D1 resolution: ${rx}x${ry}x${rz}`);
+    const patchCount = dv.getUint32(8, true);
+    if (patchCount === 0 || patchCount > 2000000) {
+      throw new Error(`Invalid V3P1 patch_count: ${patchCount}`);
     }
-    const flags = dv.getUint32(20, true);
-    const bandScale = dv.getFloat32(24, true);
-    const srcTriangles = dv.getUint32(28, true);
-    const srcVertices = dv.getUint32(32, true);
-    const bboxMin = [
-      dv.getFloat32(36, true),
-      dv.getFloat32(40, true),
-      dv.getFloat32(44, true),
-    ];
-    const bboxMax = [
-      dv.getFloat32(48, true),
-      dv.getFloat32(52, true),
-      dv.getFloat32(56, true),
-    ];
-
-    const count = rx * ry * rz;
-    const expectedBytes = 64 + count * 2;
+    const srcHighpolyTris = dv.getUint32(12, true);
+    const creaseDeg = dv.getFloat32(28, true);
+    const expectedBytes = 32 + patchCount * 72;
     if (buffer.byteLength < expectedBytes) {
-      throw new Error(`Truncated V3D1 payload: got ${buffer.byteLength}, need ${expectedBytes}`);
+      throw new Error(`Truncated V3P1 payload: got ${buffer.byteLength}, need ${expectedBytes}`);
     }
 
-    const i16 = new Int16Array(buffer, 64, count);
-    const scale = (Number.isFinite(bandScale) && bandScale > 1e-6 ? bandScale : 1.5) / 32767.0;
-    const coeffs = new Float32Array(count);
-    for (let i = 0; i < count; i++) {
-      coeffs[i] = i16[i] * scale;
+    const src = new Float32Array(buffer, 32, patchCount * 18);
+    const patches = new Float32Array(patchCount * 18);
+    let outIdx = 0;
+
+    for (let i = 0; i < patchCount; i++) {
+      const o = i * 18;
+      const p0x = src[o + 0], p0y = src[o + 1], p0z = src[o + 2];
+      const p1x = src[o + 3], p1y = src[o + 4], p1z = src[o + 5];
+      const p2x = src[o + 6], p2y = src[o + 7], p2z = src[o + 8];
+      if (!Number.isFinite(p0x + p0y + p0z + p1x + p1y + p1z + p2x + p2y + p2z)) continue;
+
+      const ux = p1x - p0x, uy = p1y - p0y, uz = p1z - p0z;
+      const vx = p2x - p0x, vy = p2y - p0y, vz = p2z - p0z;
+      let fnx = uy * vz - uz * vy;
+      let fny = uz * vx - ux * vz;
+      let fnz = ux * vy - uy * vx;
+      const fl = Math.hypot(fnx, fny, fnz);
+      if (fl < 1e-10) continue;
+      fnx /= fl; fny /= fl; fnz /= fl;
+
+      const dst = outIdx * 18;
+      patches[dst + 0] = p0x; patches[dst + 1] = p0y; patches[dst + 2] = p0z;
+      patches[dst + 3] = p1x; patches[dst + 4] = p1y; patches[dst + 5] = p1z;
+      patches[dst + 6] = p2x; patches[dst + 7] = p2y; patches[dst + 8] = p2z;
+
+      for (let v = 0; v < 3; v++) {
+        let nx = src[o + 9 + v * 3 + 0];
+        let ny = src[o + 9 + v * 3 + 1];
+        let nz = src[o + 9 + v * 3 + 2];
+        const nl = Math.hypot(nx, ny, nz);
+        if (!Number.isFinite(nl) || nl < 1e-6) {
+          nx = fnx; ny = fny; nz = fnz;
+        } else {
+          nx /= nl; ny /= nl; nz /= nl;
+        }
+        patches[dst + 9 + v * 3 + 0] = nx;
+        patches[dst + 9 + v * 3 + 1] = ny;
+        patches[dst + 9 + v * 3 + 2] = nz;
+      }
+      outIdx++;
     }
 
-    let rawSdf;
-    if ((flags & 1) !== 0) {
-      rawSdf = coeffsToRawSdf3D(coeffs, rx, ry, rz);
-    } else {
-      rawSdf = new Float32Array(coeffs);
-      prefilterVolume3D(coeffs, rx, ry, rz);
-    }
-
-    const meta = analyzeVolume(rawSdf, rx, ry, rz, bboxMin, bboxMax);
-    return {
-      res: [rx, ry, rz],
-      bboxMin,
-      bboxMax,
-      coeffs,
-      rawSdf,
-      srcTriangles,
-      srcVertices,
+    const finalPatches = outIdx === patchCount ? patches : patches.subarray(0, outIdx * 18);
+    return finalizePatchSet(finalPatches, outIdx, {
+      srcHighpolyTris,
+      creaseDeg: Number.isFinite(creaseDeg) ? creaseDeg : DEFAULT_CREASE_DEG,
       byteLength: buffer.byteLength,
       isProcedural: false,
-      label: "Blender Hero (.v3d)",
-      ...meta,
-    };
+      label,
+    });
   }
 
   // -------------------------------------------------------------------------
-  // Fallback Procedural C2 Celestial Gyroscope SDF (96^3 IIR B-Spline)
+  // Crease-Aware Split-Normal PN-Patch Builder (32 deg sharp bevels!)
   // -------------------------------------------------------------------------
-  function smin(a, b, k) {
-    const h = Math.max(k - Math.abs(a - b), 0.0) / k;
-    return Math.min(a, b) - h * h * k * 0.25;
-  }
+  function computeCreaseSplitPatches(positions, indices, creaseDeg = DEFAULT_CREASE_DEG, normalizeToUnit = true) {
+    const triCount = Math.floor(indices.length / 3);
+    const vertCount = Math.floor(positions.length / 3);
+    const cosCrease = Math.cos((creaseDeg * Math.PI) / 180.0);
 
-  function sdTorus(x, y, z, majorR, minorR) {
-    const q = Math.hypot(x, z) - majorR;
-    return Math.hypot(q, y) - minorR;
-  }
-
-  function sdRoundBox(x, y, z, bx, by, bz, r) {
-    const qx = Math.abs(x) - bx;
-    const qy = Math.abs(y) - by;
-    const qz = Math.abs(z) - bz;
-    const ox = Math.max(qx, 0.0);
-    const oy = Math.max(qy, 0.0);
-    const oz = Math.max(qz, 0.0);
-    return Math.hypot(ox, oy, oz) + Math.min(Math.max(qx, qy, qz), 0.0) - r;
-  }
-
-  function evalGyroSdf(px, py, pz) {
-    // Subtle vertical centering so pedestal meets bottom cleanly
-    const r = Math.hypot(px, py, pz);
-
-    // Outer gimbal ring (horizontal) with precision bevel flutes
-    const aOut = Math.atan2(pz, px);
-    const fluteOut = 0.010 * Math.cos(aOut * 24.0);
-    let d = sdTorus(px, py, pz, 0.68, 0.072 + fluteOut * 0.45);
-    // Recessed equatorial bevel band
-    const bandOut = Math.abs(py) - 0.015;
-    const outerLip = Math.hypot(Math.hypot(px, pz) - 0.752, bandOut) - 0.008;
-    d = Math.min(d, sdTorus(px, py, pz, 0.68, 0.062));
-    d = Math.max(d, -outerLip * 0.55);
-
-    // 4 cardinal machined clasp lugs on outer ring
-    const ax = Math.abs(px);
-    const az = Math.abs(pz);
-    const lug1 = sdRoundBox(ax - 0.68, py, pz, 0.068, 0.086, 0.074, 0.026);
-    const lug2 = sdRoundBox(px, py, az - 0.68, 0.074, 0.086, 0.068, 0.026);
-    d = smin(d, Math.min(lug1, lug2), 0.028);
-
-    // Mid tilted gimbal ring (rot X 36 deg, rot Z 24 deg)
-    const c1 = 0.809017, s1 = 0.587785; // 36 deg
-    const y1 = py * c1 - pz * s1;
-    const z1 = py * s1 + pz * c1;
-    const c2 = 0.913545, s2 = 0.406737; // 24 deg
-    const mx = px * c2 - y1 * s2;
-    const my = px * s2 + y1 * c2;
-    const aMid = Math.atan2(z1, mx);
-    const fluteMid = 0.009 * Math.cos(aMid * 18.0);
-    const midRing = sdTorus(mx, my, z1, 0.52, 0.060 + fluteMid * 0.5);
-    d = smin(d, midRing, 0.026);
-
-    // Inner counter-tilted ring (rot X -52 deg, rot Y 38 deg)
-    const c3 = 0.615661, s3 = -0.788011;
-    const iy0 = py * c3 - pz * s3;
-    const iz0 = py * s3 + pz * c3;
-    const c4 = 0.788011, s4 = 0.615661;
-    const ix = px * c4 + iz0 * s4;
-    const iz = -px * s4 + iz0 * c4;
-    const innerRing = sdTorus(ix, iy0, iz, 0.39, 0.052);
-    d = smin(d, innerRing, 0.022);
-
-    // Vertical celestial meridian arch rings
-    const vArch = sdTorus(px, pz, py, 0.68, 0.048);
-    const vArch2 = sdTorus(pz, px, py, 0.68, 0.048);
-    d = smin(d, Math.min(vArch, vArch2), 0.036);
-
-    // Central sculpted spiral-torsion relic core
-    const twist = py * 7.8;
-    const ct = Math.cos(twist);
-    const st = Math.sin(twist);
-    const tx = px * ct - pz * st;
-    const tz = px * st + pz * ct;
-    const corePhi = Math.atan2(tz, tx);
-    const coreTheta = Math.acos(Math.max(-1.0, Math.min(1.0, py / Math.max(r, 1e-5))));
-    const lobes = 0.042 * Math.cos(corePhi * 6.0) * Math.sin(coreTheta) * Math.sin(coreTheta)
-                + 0.016 * Math.cos(coreTheta * 8.0);
-    const core = r - (0.245 + lobes);
-    d = smin(d, core, 0.034);
-
-    // Central polar spires (smoothly tapered top/bottom finials)
-    const spireR = Math.hypot(px, pz);
-    const spire = Math.max(
-      spireR - Math.max(0.0, 0.088 * (1.0 - Math.abs(py) / 0.76)),
-      Math.abs(py) - 0.74
-    );
-    d = smin(d, spire, 0.038);
-
-    // Smooth chamfered finial crowns
-    const crown = Math.hypot(px, Math.abs(py) - 0.70, pz) - 0.082;
-    d = smin(d, crown, 0.028);
-
-    return d;
-  }
-
-  function buildProceduralGyroVolume(res = 96) {
-    const bboxMin = [-1.0, -1.0, -1.0];
-    const bboxMax = [1.0, 1.0, 1.0];
-    const n = res * res * res;
-    const rawSdf = new Float32Array(n);
-    const invRes = 2.0 / res;
-    const slice = res * res;
-    for (let z = 0; z < res; z++) {
-      const pz = -1.0 + (z + 0.5) * invRes;
-      const zOff = z * slice;
-      for (let y = 0; y < res; y++) {
-        const py = -1.0 + (y + 0.5) * invRes;
-        const row = zOff + y * res;
-        for (let x = 0; x < res; x++) {
-          const px = -1.0 + (x + 0.5) * invRes;
-          rawSdf[row + x] = evalGyroSdf(px, py, pz);
-        }
-      }
-    }
-    const coeffs = new Float32Array(rawSdf);
-    prefilterVolume3D(coeffs, res, res, res);
-    const meta = analyzeVolume(rawSdf, res, res, res, bboxMin, bboxMax);
-    return {
-      res: [res, res, res],
-      bboxMin,
-      bboxMax,
-      coeffs,
-      rawSdf,
-      srcTriangles: 0,
-      srcVertices: 0,
-      byteLength: 64 + n * 2,
-      isProcedural: true,
-      label: "Procedural B-Spline Gyro",
-      ...meta,
-    };
-  }
-
-  // -------------------------------------------------------------------------
-  // Live In-Browser Blender .obj -> C2 SVG-3D Converter (Flat-Array BVH + IIR)
-  // -------------------------------------------------------------------------
-  function parseObj(text) {
-    const lines = text.split(/\r?\n/);
-    const verts = [];
-    const faces = [];
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (line.length < 3 || line[0] === "#") continue;
-      if (line[0] === "v" && (line[1] === " " || line[1] === "\t")) {
-        const parts = line.split(/\s+/);
-        if (parts.length >= 4) {
-          verts.push(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]));
-        }
-      } else if (line[0] === "f" && (line[1] === " " || line[1] === "\t")) {
-        const parts = line.split(/\s+/);
-        const vertCount = verts.length / 3;
-        const poly = [];
-        for (let p = 1; p < parts.length; p++) {
-          if (!parts[p]) continue;
-          const slash = parts[p].indexOf("/");
-          let idx = parseInt(slash >= 0 ? parts[p].slice(0, slash) : parts[p], 10);
-          if (!Number.isFinite(idx) || idx === 0) continue;
-          if (idx < 0) idx = vertCount + idx;
-          else idx -= 1;
-          if (idx >= 0 && idx < vertCount) poly.push(idx);
-        }
-        // Fan-triangulate quads / n-gons
-        for (let t = 1; t + 1 < poly.length; t++) {
-          faces.push(poly[0], poly[t], poly[t + 1]);
-        }
-      }
-    }
-
-    const srcVertices = verts.length / 3;
-    const srcTriangles = faces.length / 3;
-    if (srcVertices === 0 || srcTriangles === 0) {
-      throw new Error("OBJ file contains no valid triangles");
-    }
-
-    // Center & uniformly normalize into [-0.78, +0.78]^3
+    // Optional center + uniform scale into [-0.82, +0.82]^3 resting on minY
     let minX = Infinity, minY = Infinity, minZ = Infinity;
     let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-    for (let i = 0; i < verts.length; i += 3) {
-      const x = verts[i], y = verts[i + 1], z = verts[i + 2];
+    for (let i = 0; i < vertCount; i++) {
+      const x = positions[i * 3 + 0];
+      const y = positions[i * 3 + 1];
+      const z = positions[i * 3 + 2];
       if (x < minX) minX = x; if (x > maxX) maxX = x;
       if (y < minY) minY = y; if (y > maxY) maxY = y;
       if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
     }
-    const cx = 0.5 * (minX + maxX);
-    const cy = 0.5 * (minY + maxY);
-    const cz = 0.5 * (minZ + maxZ);
-    const span = Math.max(1e-6, maxX - minX, maxY - minY, maxZ - minZ);
-    const scale = 1.56 / span;
 
-    const vArr = new Float32Array(verts.length);
-    for (let i = 0; i < verts.length; i += 3) {
-      vArr[i] = (verts[i] - cx) * scale;
-      vArr[i + 1] = (verts[i + 1] - cy) * scale;
-      vArr[i + 2] = (verts[i + 2] - cz) * scale;
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    const cz = (minZ + maxZ) * 0.5;
+    const extent = Math.max(maxX - minX, maxY - minY, maxZ - minZ, 1e-6);
+    const scale = normalizeToUnit ? (1.64 / extent) : 1.0;
+    const tx = normalizeToUnit ? cx : 0.0;
+    const ty = normalizeToUnit ? cy : 0.0;
+    const tz = normalizeToUnit ? cz : 0.0;
+
+    const scaled = new Float32Array(vertCount * 3);
+    for (let i = 0; i < vertCount; i++) {
+      scaled[i * 3 + 0] = (positions[i * 3 + 0] - tx) * scale;
+      scaled[i * 3 + 1] = (positions[i * 3 + 1] - ty) * scale;
+      scaled[i * 3 + 2] = (positions[i * 3 + 2] - tz) * scale;
     }
-    return {
-      verts: vArr,
-      indices: new Uint32Array(faces),
-      srcVertices,
-      srcTriangles,
-    };
-  }
 
-  function buildObjBvh(verts, indices) {
-    const triCount = indices.length / 3;
-    const triMin = new Float32Array(triCount * 3);
-    const triMax = new Float32Array(triCount * 3);
-    const triCen = new Float32Array(triCount * 3);
-    const triNrm = new Float32Array(triCount * 3);
-    const order = new Uint32Array(triCount);
+    // Compute area-weighted face normals & adjacency lists (flat CSR arrays)
+    const faceNx = new Float32Array(triCount);
+    const faceNy = new Float32Array(triCount);
+    const faceNz = new Float32Array(triCount);
+    const faceArea = new Float32Array(triCount);
+    const vertCounts = new Uint32Array(vertCount);
 
-    for (let t = 0; t < triCount; t++) {
-      order[t] = t;
-      const i0 = indices[t * 3] * 3;
-      const i1 = indices[t * 3 + 1] * 3;
-      const i2 = indices[t * 3 + 2] * 3;
-      const ax = verts[i0], ay = verts[i0 + 1], az = verts[i0 + 2];
-      const bx = verts[i1], by = verts[i1 + 1], bz = verts[i1 + 2];
-      const cx = verts[i2], cy = verts[i2 + 1], cz = verts[i2 + 2];
-
-      const t3 = t * 3;
-      triMin[t3] = Math.min(ax, bx, cx);
-      triMin[t3 + 1] = Math.min(ay, by, cy);
-      triMin[t3 + 2] = Math.min(az, bz, cz);
-      triMax[t3] = Math.max(ax, bx, cx);
-      triMax[t3 + 1] = Math.max(ay, by, cy);
-      triMax[t3 + 2] = Math.max(az, bz, cz);
-      triCen[t3] = (ax + bx + cx) * (1 / 3);
-      triCen[t3 + 1] = (ay + by + cy) * (1 / 3);
-      triCen[t3 + 2] = (az + bz + cz) * (1 / 3);
-
-      const abx = bx - ax, aby = by - ay, abz = bz - az;
-      const acx = cx - ax, acy = cy - ay, acz = cz - az;
-      let nx = aby * acz - abz * acy;
-      let ny = abz * acx - abx * acz;
-      let nz = abx * acy - aby * acx;
-      const nl = Math.hypot(nx, ny, nz);
-      if (nl > 1e-12) {
-        nx /= nl; ny /= nl; nz /= nl;
-      } else {
-        nx = 0; ny = 1; nz = 0;
+    for (let f = 0; f < triCount; f++) {
+      const i0 = indices[f * 3 + 0];
+      const i1 = indices[f * 3 + 1];
+      const i2 = indices[f * 3 + 2];
+      const ux = scaled[i1 * 3 + 0] - scaled[i0 * 3 + 0];
+      const uy = scaled[i1 * 3 + 1] - scaled[i0 * 3 + 1];
+      const uz = scaled[i1 * 3 + 2] - scaled[i0 * 3 + 2];
+      const vx = scaled[i2 * 3 + 0] - scaled[i0 * 3 + 0];
+      const vy = scaled[i2 * 3 + 1] - scaled[i0 * 3 + 1];
+      const vz = scaled[i2 * 3 + 2] - scaled[i0 * 3 + 2];
+      const cx0 = uy * vz - uz * vy;
+      const cy0 = uz * vx - ux * vz;
+      const cz0 = ux * vy - uy * vx;
+      const len = Math.hypot(cx0, cy0, cz0);
+      if (len > 1e-10) {
+        faceNx[f] = cx0 / len;
+        faceNy[f] = cy0 / len;
+        faceNz[f] = cz0 / len;
+        faceArea[f] = len * 0.5;
+        vertCounts[i0]++;
+        vertCounts[i1]++;
+        vertCounts[i2]++;
       }
-      triNrm[t3] = nx; triNrm[t3 + 1] = ny; triNrm[t3 + 2] = nz;
     }
 
-    // Node layout: nodeMin(3), nodeMax(3), leftOrStart(i32), rightOrCount(i32)
-    // rightOrCount > 0 => leaf with start=leftOrStart, count=rightOrCount
-    // rightOrCount < 0 => internal with left=leftOrStart, right=-rightOrCount
-    const maxNodes = Math.max(2, triCount * 2);
-    const nodeMin = new Float32Array(maxNodes * 3);
-    const nodeMax = new Float32Array(maxNodes * 3);
-    const nodeA = new Int32Array(maxNodes);
-    const nodeB = new Int32Array(maxNodes);
-    let nodeCount = 0;
+    const vertOffsets = new Uint32Array(vertCount + 1);
+    for (let v = 0; v < vertCount; v++) {
+      vertOffsets[v + 1] = vertOffsets[v] + vertCounts[v];
+    }
+    const vertFaces = new Uint32Array(vertOffsets[vertCount]);
+    const writePos = new Uint32Array(vertOffsets.subarray(0, vertCount));
 
-    function build(start, count) {
-      const idx = nodeCount++;
-      let bminX = Infinity, bminY = Infinity, bminZ = Infinity;
-      let bmaxX = -Infinity, bmaxY = -Infinity, bmaxZ = -Infinity;
-      let cminX = Infinity, cminY = Infinity, cminZ = Infinity;
-      let cmaxX = -Infinity, cmaxY = -Infinity, cmaxZ = -Infinity;
-
-      const end = start + count;
-      for (let i = start; i < end; i++) {
-        const t3 = order[i] * 3;
-        if (triMin[t3] < bminX) bminX = triMin[t3];
-        if (triMin[t3 + 1] < bminY) bminY = triMin[t3 + 1];
-        if (triMin[t3 + 2] < bminZ) bminZ = triMin[t3 + 2];
-        if (triMax[t3] > bmaxX) bmaxX = triMax[t3];
-        if (triMax[t3 + 1] > bmaxY) bmaxY = triMax[t3 + 1];
-        if (triMax[t3 + 2] > bmaxZ) bmaxZ = triMax[t3 + 2];
-
-        const cx = triCen[t3], cy = triCen[t3 + 1], cz = triCen[t3 + 2];
-        if (cx < cminX) cminX = cx; if (cx > cmaxX) cmaxX = cx;
-        if (cy < cminY) cminY = cy; if (cy > cmaxY) cmaxY = cy;
-        if (cz < cminZ) cminZ = cz; if (cz > cmaxZ) cmaxZ = cz;
+    for (let f = 0; f < triCount; f++) {
+      if (faceArea[f] <= 0) continue;
+      for (let c = 0; c < 3; c++) {
+        const vid = indices[f * 3 + c];
+        vertFaces[writePos[vid]++] = f;
       }
-
-      const i3 = idx * 3;
-      nodeMin[i3] = bminX; nodeMin[i3 + 1] = bminY; nodeMin[i3 + 2] = bminZ;
-      nodeMax[i3] = bmaxX; nodeMax[i3 + 1] = bmaxY; nodeMax[i3 + 2] = bmaxZ;
-
-      if (count <= 6) {
-        nodeA[idx] = start;
-        nodeB[idx] = count;
-        return idx;
-      }
-
-      const ex = cmaxX - cminX, ey = cmaxY - cminY, ez = cmaxZ - cminZ;
-      const axis = ex >= ey && ex >= ez ? 0 : ey >= ez ? 1 : 2;
-      const pivot = 0.5 * (
-        axis === 0 ? cminX + cmaxX :
-        axis === 1 ? cminY + cmaxY :
-        cminZ + cmaxZ
-      );
-
-      let l = start;
-      let r = end - 1;
-      while (l <= r) {
-        if (triCen[order[l] * 3 + axis] <= pivot) {
-          l++;
-        } else {
-          const tmp = order[l];
-          order[l] = order[r];
-          order[r] = tmp;
-          r--;
-        }
-      }
-      let mid = l;
-      if (mid === start || mid === end) {
-        mid = start + (count >> 1);
-      }
-      const left = build(start, mid - start);
-      const right = build(mid, end - mid);
-      nodeA[idx] = left;
-      nodeB[idx] = -right;
-      return idx;
     }
 
-    build(0, triCount);
-    return { nodeMin, nodeMax, nodeA, nodeB, order, triNrm, verts, indices };
-  }
+    // Build patch buffer with crease-split normals
+    const tmp = new Float32Array(triCount * 18);
+    let outCount = 0;
 
-  function pointTriDistSq(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz) {
-    const abx = bx - ax, aby = by - ay, abz = bz - az;
-    const acx = cx - ax, acy = cy - ay, acz = cz - az;
-    const apx = px - ax, apy = py - ay, apz = pz - az;
+    for (let f = 0; f < triCount; f++) {
+      if (faceArea[f] <= 0) continue;
+      const fnx = faceNx[f], fny = faceNy[f], fnz = faceNz[f];
+      const o = outCount * 18;
+      for (let c = 0; c < 3; c++) {
+        const vid = indices[f * 3 + c];
+        tmp[o + c * 3 + 0] = scaled[vid * 3 + 0];
+        tmp[o + c * 3 + 1] = scaled[vid * 3 + 1];
+        tmp[o + c * 3 + 2] = scaled[vid * 3 + 2];
 
-    const d1 = abx * apx + aby * apy + abz * apz;
-    const d2 = acx * apx + acy * apy + acz * apz;
-    if (d1 <= 0 && d2 <= 0) {
-      return [apx * apx + apy * apy + apz * apz, ax, ay, az];
-    }
-
-    const bpx = px - bx, bpy = py - by, bpz = pz - bz;
-    const d3 = abx * bpx + aby * bpy + abz * bpz;
-    const d4 = acx * bpx + acy * bpy + acz * bpz;
-    if (d3 >= 0 && d4 <= d3) {
-      return [bpx * bpx + bpy * bpy + bpz * bpz, bx, by, bz];
-    }
-
-    const vc = d1 * d4 - d3 * d2;
-    if (vc <= 0 && d1 >= 0 && d3 <= 0) {
-      const v = d1 / (d1 - d3);
-      const qx = ax + v * abx, qy = ay + v * aby, qz = az + v * abz;
-      return [(px - qx) ** 2 + (py - qy) ** 2 + (pz - qz) ** 2, qx, qy, qz];
-    }
-
-    const cpx = px - cx, cpy = py - cy, cpz = pz - cz;
-    const d5 = abx * cpx + aby * cpy + abz * cpz;
-    const d6 = acx * cpx + acy * cpy + acz * cpz;
-    if (d6 >= 0 && d5 <= d6) {
-      return [cpx * cpx + cpy * cpy + cpz * cpz, cx, cy, cz];
-    }
-
-    const vb = d5 * d2 - d1 * d6;
-    if (vb <= 0 && d2 >= 0 && d6 <= 0) {
-      const w = d2 / (d2 - d6);
-      const qx = ax + w * acx, qy = ay + w * acy, qz = az + w * acz;
-      return [(px - qx) ** 2 + (py - qy) ** 2 + (pz - qz) ** 2, qx, qy, qz];
-    }
-
-    const va = d3 * d6 - d5 * d4;
-    if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
-      const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-      const qx = bx + w * (cx - bx), qy = by + w * (cy - by), qz = bz + w * (cz - bz);
-      return [(px - qx) ** 2 + (py - qy) ** 2 + (pz - qz) ** 2, qx, qy, qz];
-    }
-
-    const denom = 1.0 / (va + vb + vc);
-    const v = vb * denom;
-    const w = vc * denom;
-    const qx = ax + abx * v + acx * w;
-    const qy = ay + aby * v + acy * w;
-    const qz = az + abz * v + acz * w;
-    return [(px - qx) ** 2 + (py - qy) ** 2 + (pz - qz) ** 2, qx, qy, qz];
-  }
-
-  function aabbDistSq(px, py, pz, minX, minY, minZ, maxX, maxY, maxZ) {
-    let d2 = 0.0;
-    if (px < minX) d2 += (minX - px) * (minX - px);
-    else if (px > maxX) d2 += (px - maxX) * (px - maxX);
-    if (py < minY) d2 += (minY - py) * (minY - py);
-    else if (py > maxY) d2 += (py - maxY) * (py - maxY);
-    if (pz < minZ) d2 += (minZ - pz) * (minZ - pz);
-    else if (pz > maxZ) d2 += (pz - maxZ) * (pz - maxZ);
-    return d2;
-  }
-
-  async function convertObjToVolume(fileName, text, onProgress) {
-    const parsed = parseObj(text);
-    const { verts, indices, srcVertices, srcTriangles } = parsed;
-    const res = srcTriangles <= 25000 ? 72 : srcTriangles <= 120000 ? 64 : 52;
-    if (onProgress) onProgress(`Building BVH (${srcTriangles.toLocaleString()} tris)...`);
-    await new Promise((r) => setTimeout(r, 0));
-
-    const bvh = buildObjBvh(verts, indices);
-    const { nodeMin, nodeMax, nodeA, nodeB, order, triNrm } = bvh;
-    const stack = new Int32Array(128);
-    const slice = res * res;
-    const rawSdf = new Float32Array(res * res * res);
-    const invRes = 2.0 / res;
-
-    for (let z = 0; z < res; z++) {
-      const pz = -1.0 + (z + 0.5) * invRes;
-      const zOff = z * slice;
-      for (let y = 0; y < res; y++) {
-        const py = -1.0 + (y + 0.5) * invRes;
-        const row = zOff + y * res;
-        for (let x = 0; x < res; x++) {
-          const px = -1.0 + (x + 0.5) * invRes;
-          let bestD2 = Infinity;
-          let bestQx = 0, bestQy = 0, bestQz = 0;
-          let bestTri = 0;
-          let sp = 1;
-          stack[0] = 0;
-
-          while (sp > 0) {
-            const idx = stack[--sp];
-            const i3 = idx * 3;
-            const dBox = aabbDistSq(
-              px, py, pz,
-              nodeMin[i3], nodeMin[i3 + 1], nodeMin[i3 + 2],
-              nodeMax[i3], nodeMax[i3 + 1], nodeMax[i3 + 2]
-            );
-            if (dBox >= bestD2) continue;
-
-            const bVal = nodeB[idx];
-            if (bVal > 0) {
-              const start = nodeA[idx];
-              const end = start + bVal;
-              for (let k = start; k < end; k++) {
-                const t = order[k];
-                const t3 = t * 3;
-                const i0 = indices[t3] * 3;
-                const i1 = indices[t3 + 1] * 3;
-                const i2 = indices[t3 + 2] * 3;
-                const hit = pointTriDistSq(
-                  px, py, pz,
-                  verts[i0], verts[i0 + 1], verts[i0 + 2],
-                  verts[i1], verts[i1 + 1], verts[i1 + 2],
-                  verts[i2], verts[i2 + 1], verts[i2 + 2]
-                );
-                if (hit[0] < bestD2) {
-                  bestD2 = hit[0];
-                  bestQx = hit[1];
-                  bestQy = hit[2];
-                  bestQz = hit[3];
-                  bestTri = t;
-                }
-              }
-            } else {
-              const left = nodeA[idx];
-              const right = -bVal;
-              const l3 = left * 3;
-              const r3 = right * 3;
-              const dl = aabbDistSq(
-                px, py, pz,
-                nodeMin[l3], nodeMin[l3 + 1], nodeMin[l3 + 2],
-                nodeMax[l3], nodeMax[l3 + 1], nodeMax[l3 + 2]
-              );
-              const dr = aabbDistSq(
-                px, py, pz,
-                nodeMin[r3], nodeMin[r3 + 1], nodeMin[r3 + 2],
-                nodeMax[r3], nodeMax[r3 + 1], nodeMax[r3 + 2]
-              );
-              if (dl < dr) {
-                if (dr < bestD2) stack[sp++] = right;
-                if (dl < bestD2) stack[sp++] = left;
-              } else {
-                if (dl < bestD2) stack[sp++] = left;
-                if (dr < bestD2) stack[sp++] = right;
-              }
-            }
+        // Accumulate area-weighted normals of neighboring faces within crease angle
+        let snx = 0.0, sny = 0.0, snz = 0.0;
+        const start = vertOffsets[vid];
+        const end = vertOffsets[vid + 1];
+        for (let k = start; k < end; k++) {
+          const nf = vertFaces[k];
+          const dotN = fnx * faceNx[nf] + fny * faceNy[nf] + fnz * faceNz[nf];
+          if (dotN >= cosCrease) {
+            const w = faceArea[nf];
+            snx += faceNx[nf] * w;
+            sny += faceNy[nf] * w;
+            snz += faceNz[nf] * w;
           }
-
-          const dist = Math.sqrt(bestD2);
-          const n3 = bestTri * 3;
-          const dot = (px - bestQx) * triNrm[n3] + (py - bestQy) * triNrm[n3 + 1] + (pz - bestQz) * triNrm[n3 + 2];
-          rawSdf[row + x] = dot < 0.0 ? -dist : dist;
+        }
+        const sl = Math.hypot(snx, sny, snz);
+        if (sl > 1e-8) {
+          tmp[o + 9 + c * 3 + 0] = snx / sl;
+          tmp[o + 9 + c * 3 + 1] = sny / sl;
+          tmp[o + 9 + c * 3 + 2] = snz / sl;
+        } else {
+          tmp[o + 9 + c * 3 + 0] = fnx;
+          tmp[o + 9 + c * 3 + 1] = fny;
+          tmp[o + 9 + c * 3 + 2] = fnz;
         }
       }
-      if ((z & 3) === 3 || z === res - 1) {
-        if (onProgress) {
-          onProgress(`Baking C\u00b2 B-Spline (${res}\u00b3) ${Math.round(((z + 1) / res) * 100)}%`);
-        }
-        await new Promise((r) => setTimeout(r, 0));
-      }
+      outCount++;
     }
 
-    const coeffs = new Float32Array(rawSdf);
-    prefilterVolume3D(coeffs, res, res, res);
-    const bboxMin = [-1.0, -1.0, -1.0];
-    const bboxMax = [1.0, 1.0, 1.0];
-    const meta = analyzeVolume(rawSdf, res, res, res, bboxMin, bboxMax);
-    return {
-      res: [res, res, res],
-      bboxMin,
-      bboxMax,
-      coeffs,
-      rawSdf,
-      srcTriangles,
-      srcVertices,
-      byteLength: 64 + res * res * res * 2,
-      isProcedural: false,
-      label: fileName || "Dropped Blender .obj",
-      ...meta,
-    };
+    return outCount === triCount ? tmp : tmp.slice(0, outCount * 18);
   }
 
   // -------------------------------------------------------------------------
-  // GLSL ES 3.00 Shaders (Sigg & Hadwiger 8-Tap Fast C^2 Tricubic B-Spline)
+  // Drag & Drop Blender .obj Parser -> Crease-Split PN-Patches
   // -------------------------------------------------------------------------
-  const VERT_SRC = `#version 300 es
-precision highp float;
-const vec2 POS[3] = vec2[3](
-  vec2(-1.0, -1.0),
-  vec2( 3.0, -1.0),
-  vec2(-1.0,  3.0)
-);
-out vec2 vUv;
-void main() {
-  vec2 p = POS[gl_VertexID];
-  vUv = p * 0.5 + 0.5;
-  gl_Position = vec4(p, 0.0, 1.0);
+  function buildPatchesFromObj(label, text, creaseDeg = DEFAULT_CREASE_DEG) {
+    const pos = [];
+    const idx = [];
+    const lines = text.split(/\r?\n/);
+
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li].trim();
+      if (line.length < 2 || line[0] === "#") continue;
+      if (line[0] === "v" && (line[1] === " " || line[1] === "\t")) {
+        const parts = line.split(/\s+/);
+        if (parts.length >= 4) {
+          const x = parseFloat(parts[1]);
+          const y = parseFloat(parts[2]);
+          const z = parseFloat(parts[3]);
+          if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+            pos.push(x, y, z);
+          }
+        }
+      } else if (line[0] === "f" && (line[1] === " " || line[1] === "\t")) {
+        const parts = line.split(/\s+/);
+        const vCount = pos.length / 3;
+        const face = [];
+        for (let i = 1; i < parts.length; i++) {
+          const tok = parts[i].split("/")[0];
+          let vi = parseInt(tok, 10);
+          if (!Number.isFinite(vi) || vi === 0) continue;
+          vi = vi > 0 ? vi - 1 : vCount + vi;
+          if (vi >= 0 && vi < vCount) face.push(vi);
+        }
+        for (let i = 1; i + 1 < face.length; i++) {
+          idx.push(face[0], face[i], face[i + 1]);
+        }
+      }
+    }
+
+    if (idx.length < 3) {
+      throw new Error("OBJ file contains no valid triangles");
+    }
+    const rawTris = Math.floor(idx.length / 3);
+    const patches = computeCreaseSplitPatches(
+      new Float32Array(pos),
+      new Uint32Array(idx),
+      creaseDeg,
+      true
+    );
+    const patchCount = Math.floor(patches.length / 18);
+    return finalizePatchSet(patches, patchCount, {
+      srcHighpolyTris: rawTris,
+      creaseDeg,
+      isProcedural: false,
+      label,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Crisp CNC-Machined Procedural Celestial Gyroscope PN-Patch Fallback
+  // (Sharp 45-deg bevel creases + smooth circular Cubic Bezier loops!)
+  // -------------------------------------------------------------------------
+  function buildProceduralGyroPatches() {
+    const pos = [];
+    const idx = [];
+
+    function pushVert(x, y, z) {
+      const id = pos.length / 3;
+      pos.push(x, y, z);
+      return id;
+    }
+
+    function pushQuad(a, b, c, d) {
+      idx.push(a, b, c, a, c, d);
+    }
+
+    function makeXform(rx, ry, rz) {
+      const cx = Math.cos(rx), sx = Math.sin(rx);
+      const cy = Math.cos(ry), sy = Math.sin(ry);
+      const cz = Math.cos(rz), sz = Math.sin(rz);
+      return (x, y, z) => {
+        const y1 = y * cx - z * sx;
+        const z1 = y * sx + z * cx;
+        const x2 = x * cy + z1 * sy;
+        const z2 = -x * sy + z1 * cy;
+        const x3 = x2 * cz - y1 * sz;
+        const y3 = x2 * sz + y1 * cz;
+        return [x3, y3, z2];
+      };
+    }
+
+    // Precision chamfered CNC ring (sharp >32 deg bevel edges + smooth loop!)
+    function addBeveledRing(majorR, profile, segs, xform, grooveFreq, grooveAmp) {
+      const pLen = profile.length;
+      const base = pos.length / 3;
+      for (let i = 0; i < segs; i++) {
+        const a = (i / segs) * Math.PI * 2.0;
+        const ca = Math.cos(a), sa = Math.sin(a);
+        const mod = grooveAmp ? (1.0 + grooveAmp * Math.cos(a * grooveFreq)) : 1.0;
+        for (let j = 0; j < pLen; j++) {
+          const pr = profile[j][0] * mod;
+          const py = profile[j][1];
+          const r = majorR + pr;
+          const p = xform(ca * r, py, sa * r);
+          pushVert(p[0], p[1], p[2]);
+        }
+      }
+      for (let i = 0; i < segs; i++) {
+        const iNext = (i + 1) % segs;
+        for (let j = 0; j < pLen; j++) {
+          const jNext = (j + 1) % pLen;
+          const v00 = base + i * pLen + j;
+          const v10 = base + iNext * pLen + j;
+          const v11 = base + iNext * pLen + jNext;
+          const v01 = base + i * pLen + jNext;
+          pushQuad(v00, v01, v11, v10);
+        }
+      }
+    }
+
+    // Smooth chamfered box lug (sharp CNC bevels)
+    function addChamferBox(cx0, cy0, cz0, hx, hy, hz, bevel, xform) {
+      const bx = hx - bevel, by = hy - bevel, bz = hz - bevel;
+      const corners = [
+        [-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+        [-1, -1, 1],  [1, -1, 1],  [1, 1, 1],  [-1, 1, 1],
+      ];
+      // 3-ring extruded chamfered prism along Y for crisp 45-deg bevels
+      const rings = [
+        [bx, -hy, bz], [hx, -by, hz], [hx, by, hz], [bx, hy, bz],
+      ];
+      const base = pos.length / 3;
+      const pts8 = (rx, rz) => [
+        [-rx + bevel * 0.4, -rz], [rx - bevel * 0.4, -rz],
+        [rx, -rz + bevel * 0.4],  [rx, rz - bevel * 0.4],
+        [rx - bevel * 0.4, rz],   [-rx + bevel * 0.4, rz],
+        [-rx, rz - bevel * 0.4],  [-rx, -rz + bevel * 0.4],
+      ];
+      for (let ri = 0; ri < rings.length; ri++) {
+        const [rx, ry, rz] = rings[ri];
+        const loop = pts8(rx, rz);
+        for (let k = 0; k < 8; k++) {
+          const p = xform(cx0 + loop[k][0], cy0 + ry, cz0 + loop[k][1]);
+          pushVert(p[0], p[1], p[2]);
+        }
+      }
+      for (let ri = 0; ri < rings.length - 1; ri++) {
+        for (let k = 0; k < 8; k++) {
+          const kn = (k + 1) % 8;
+          pushQuad(
+            base + ri * 8 + k,
+            base + ri * 8 + kn,
+            base + (ri + 1) * 8 + kn,
+            base + (ri + 1) * 8 + k
+          );
+        }
+      }
+      // Caps
+      const botC = xform(cx0, cy0 - hy, cz0);
+      const topC = xform(cx0, cy0 + hy, cz0);
+      const bi = pushVert(botC[0], botC[1], botC[2]);
+      const ti = pushVert(topC[0], topC[1], topC[2]);
+      const topOff = base + (rings.length - 1) * 8;
+      for (let k = 0; k < 8; k++) {
+        const kn = (k + 1) % 8;
+        idx.push(bi, base + kn, base + k);
+        idx.push(ti, topOff + k, topOff + kn);
+      }
+      void corners;
+    }
+
+    // Smooth fluted helical core
+    function addFlutedCore(segsU, segsV) {
+      const base = pos.length / 3;
+      for (let j = 0; j <= segsV; j++) {
+        const t = j / segsV;
+        const theta = 0.04 + t * (Math.PI - 0.08);
+        const st = Math.sin(theta), ct = Math.cos(theta);
+        for (let i = 0; i < segsU; i++) {
+          const phi = (i / segsU) * Math.PI * 2.0;
+          const twist = ct * 5.2;
+          const flute = 0.026 * Math.cos((phi + twist) * 12.0) * st * st;
+          const r = 0.21 + flute;
+          pushVert(r * st * Math.cos(phi), r * ct, r * st * Math.sin(phi));
+        }
+      }
+      for (let j = 0; j < segsV; j++) {
+        for (let i = 0; i < segsU; i++) {
+          const inext = (i + 1) % segsU;
+          pushQuad(
+            base + j * segsU + i,
+            base + (j + 1) * segsU + i,
+            base + (j + 1) * segsU + inext,
+            base + j * segsU + inext
+          );
+        }
+      }
+      const top = pushVert(0, 0.21, 0);
+      const bot = pushVert(0, -0.21, 0);
+      for (let i = 0; i < segsU; i++) {
+        const inext = (i + 1) % segsU;
+        idx.push(top, base + i, base + inext);
+        idx.push(bot, base + segsV * segsU + inext, base + segsV * segsU + i);
+      }
+    }
+
+    // Precision lathe spindle / lotus finial along Y
+    function addLathe(profile, segs, xform) {
+      const pLen = profile.length;
+      const base = pos.length / 3;
+      for (let i = 0; i < segs; i++) {
+        const a = (i / segs) * Math.PI * 2.0;
+        const ca = Math.cos(a), sa = Math.sin(a);
+        for (let j = 0; j < pLen; j++) {
+          const p = xform(ca * profile[j][0], profile[j][1], sa * profile[j][0]);
+          pushVert(p[0], p[1], p[2]);
+        }
+      }
+      for (let i = 0; i < segs; i++) {
+        const iNext = (i + 1) % segs;
+        for (let j = 0; j < pLen - 1; j++) {
+          pushQuad(
+            base + i * pLen + j,
+            base + i * pLen + j + 1,
+            base + iNext * pLen + j + 1,
+            base + iNext * pLen + j
+          );
+        }
+      }
+    }
+
+    // Fine helical precision wire
+    function addHelixWire(turns, radiusFn, wireR, segs, sides) {
+      const base = pos.length / 3;
+      const sample = (t) => {
+        const a = t * turns * Math.PI * 2.0;
+        const [rad, y] = radiusFn(t);
+        return [Math.cos(a) * rad, y, Math.sin(a) * rad];
+      };
+      for (let i = 0; i <= segs; i++) {
+        const t = i / segs;
+        const p = sample(t);
+        const p2 = sample(Math.min(1.0, t + 0.002));
+        let tx = p2[0] - p[0], ty = p2[1] - p[1], tz = p2[2] - p[2];
+        const tl = Math.hypot(tx, ty, tz) || 1;
+        tx /= tl; ty /= tl; tz /= tl;
+        // Normal frame
+        let nx = -tz, ny = 0, nz = tx;
+        const nl = Math.hypot(nx, ny, nz) || 1;
+        nx /= nl; nz /= nl;
+        const bx = ty * nz - tz * ny;
+        const by = tz * nx - tx * nz;
+        const bz = tx * ny - ty * nx;
+        for (let j = 0; j < sides; j++) {
+          const b = (j / sides) * Math.PI * 2.0;
+          const cb = Math.cos(b) * wireR, sb = Math.sin(b) * wireR;
+          pushVert(p[0] + nx * cb + bx * sb, p[1] + ny * cb + by * sb, p[2] + nz * cb + bz * sb);
+        }
+      }
+      for (let i = 0; i < segs; i++) {
+        for (let j = 0; j < sides; j++) {
+          const jn = (j + 1) % sides;
+          pushQuad(
+            base + i * sides + j,
+            base + (i + 1) * sides + j,
+            base + (i + 1) * sides + jn,
+            base + i * sides + jn
+          );
+        }
+      }
+    }
+
+    // Swiss-watch chamfered profile (sharp 45-deg bevel steps!)
+    const makeRingProfile = (hw, hh, ch, groove) => [
+      [-hw + ch, -hh], [hw - ch, -hh],
+      [hw, -hh + ch],  [hw, -groove],
+      [hw - groove * 0.7, 0.0], [hw, groove],
+      [hw, hh - ch],   [hw - ch, hh],
+      [-hw + ch, hh],  [-hw, hh - ch],
+      [-hw, -hh + ch],
+    ];
+
+    const idXform = (x, y, z) => [x, y, z];
+
+    // 1. Outer equatorial gimbal ring (crisp chamfered bevels + smooth loop!)
+    addBeveledRing(0.70, makeRingProfile(0.056, 0.068, 0.016, 0.013), 48, idXform, 0, 0);
+
+    // 4 Cardinal precision clasp lugs on outer ring
+    for (let k = 0; k < 4; k++) {
+      const xf = makeXform(0, (k * Math.PI) * 0.5, 0);
+      addChamferBox(0.70, 0.0, 0.0, 0.072, 0.082, 0.064, 0.018, xf);
+    }
+
+    // 2. Mid tilted gimbal ring
+    addBeveledRing(0.54, makeRingProfile(0.044, 0.054, 0.013, 0.010), 40, makeXform(0.62, 0.0, 0.42), 0, 0);
+
+    // 3. Inner counter-tilted ring
+    addBeveledRing(0.40, makeRingProfile(0.036, 0.044, 0.011, 0.008), 36, makeXform(-0.88, 0.64, 0.0), 0, 0);
+
+    // 4. Twin vertical meridian arch rings
+    addBeveledRing(0.70, makeRingProfile(0.034, 0.040, 0.010, 0.0), 40, makeXform(Math.PI * 0.5, 0.0, 0.0), 0, 0);
+    addBeveledRing(0.70, makeRingProfile(0.034, 0.040, 0.010, 0.0), 40, makeXform(Math.PI * 0.5, Math.PI * 0.5, 0.0), 0, 0);
+
+    // 5. Fine decorative outer crown collar ring
+    addBeveledRing(0.61, makeRingProfile(0.014, 0.018, 0.005, 0.0), 48, makeXform(0.18, 0.0, -0.18), 0, 0);
+
+    // 6. Central 12-lobe helical fluted core
+    addFlutedCore(48, 20);
+
+    // 7. Twin polar machined spires & lotus finials
+    const spireProf = [
+      [0.001, 0.21], [0.068, 0.21], [0.054, 0.27], [0.072, 0.30],
+      [0.048, 0.34], [0.038, 0.56], [0.074, 0.64], [0.056, 0.72],
+      [0.082, 0.75], [0.058, 0.79], [0.018, 0.85], [0.001, 0.87],
+    ];
+    addLathe(spireProf, 24, idXform);
+    addLathe(spireProf, 24, makeXform(Math.PI, 0, 0));
+
+    // 8. Fine Cardan axle rods
+    const axleProf = [[0.001, -0.71], [0.016, -0.71], [0.016, 0.71], [0.001, 0.71]];
+    addLathe(axleProf, 12, makeXform(0, 0, Math.PI * 0.5));
+    addLathe(axleProf, 12, makeXform(Math.PI * 0.5, 0, 0));
+
+    // 9. Twin ultra-thin razor-sharp helical wires orbiting the core
+    const wireFn = (t) => {
+      const y = -0.58 + t * 1.16;
+      const r = 0.29 + 0.08 * Math.sin(t * Math.PI);
+      return [r, y];
+    };
+    addHelixWire(2.5, wireFn, 0.009, 56, 8);
+    addHelixWire(-2.5, (t) => {
+      const [r, y] = wireFn(t);
+      return [r + 0.02, y];
+    }, 0.009, 56, 8);
+
+    const patches = computeCreaseSplitPatches(
+      new Float32Array(pos),
+      new Uint32Array(idx),
+      DEFAULT_CREASE_DEG,
+      true
+    );
+    const patchCount = Math.floor(patches.length / 18);
+    return finalizePatchSet(patches, patchCount, {
+      srcHighpolyTris: patchCount,
+      creaseDeg: DEFAULT_CREASE_DEG,
+      isProcedural: true,
+      label: "Procedural PN-Patch Gyro",
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Shared GLSL ES 3.00 Snippets
+  // -------------------------------------------------------------------------
+  const VLACHOS_PN_GLSL = `
+vec3 safeNorm(vec3 v, vec3 fallback) {
+  float l2 = dot(v, v);
+  if (l2 > 1e-10) return v * inversesqrt(l2);
+  float fl2 = dot(fallback, fallback);
+  return fl2 > 1e-10 ? fallback * inversesqrt(fl2) : vec3(0.0, 1.0, 0.0);
+}
+
+void evalVlachosPN(
+  vec3 p0, vec3 p1, vec3 p2,
+  vec3 n0, vec3 n1, vec3 n2,
+  float u, float v, float w,
+  out vec3 outPos, out vec3 outNrm
+) {
+  vec3 b210 = (2.0 * p0 + p1 - dot(p1 - p0, n0) * n0) / 3.0;
+  vec3 b120 = (2.0 * p1 + p0 - dot(p0 - p1, n1) * n1) / 3.0;
+  vec3 b021 = (2.0 * p1 + p2 - dot(p2 - p1, n1) * n1) / 3.0;
+  vec3 b012 = (2.0 * p2 + p1 - dot(p1 - p2, n2) * n2) / 3.0;
+  vec3 b102 = (2.0 * p2 + p0 - dot(p0 - p2, n2) * n2) / 3.0;
+  vec3 b201 = (2.0 * p0 + p2 - dot(p2 - p0, n0) * n0) / 3.0;
+  vec3 E = (b210 + b120 + b021 + b012 + b102 + b201) / 6.0;
+  vec3 V = (p0 + p1 + p2) / 3.0;
+  vec3 b111 = E + (E - V) * 0.5;
+
+  outPos = p0 * w * w * w + p1 * u * u * u + p2 * v * v * v
+         + 3.0 * (b210 * w * w * u + b120 * w * u * u + b201 * w * w * v
+                + b021 * u * u * v + b102 * w * v * v + b012 * u * v * v)
+         + 6.0 * b111 * w * u * v;
+
+  float v01 = 2.0 * dot(p1 - p0, n0 + n1) / max(dot(p1 - p0, p1 - p0), 1e-8);
+  float v12 = 2.0 * dot(p2 - p1, n1 + n2) / max(dot(p2 - p1, p2 - p1), 1e-8);
+  float v20 = 2.0 * dot(p0 - p2, n2 + n0) / max(dot(p0 - p2, p0 - p2), 1e-8);
+  vec3 n110 = safeNorm(n0 + n1 - v01 * (p1 - p0), n0 + n1);
+  vec3 n011 = safeNorm(n1 + n2 - v12 * (p2 - p1), n1 + n2);
+  vec3 n101 = safeNorm(n2 + n0 - v20 * (p0 - p2), n2 + n0);
+  outNrm = safeNorm(
+    n0 * w * w + n1 * u * u + n2 * v * v
+    + n110 * 2.0 * w * u + n011 * 2.0 * u * v + n101 * 2.0 * w * v,
+    n0 + n1 + n2
+  );
 }
 `;
 
-  const FRAG_SRC = `#version 300 es
+  const OCT_PACK_GLSL = `
+vec2 octEncode(vec3 n) {
+  float inv = 1.0 / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+  vec2 p = n.xy * inv;
+  if (n.z < 0.0) {
+    vec2 s = vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    p = (1.0 - abs(p.yx)) * s;
+  }
+  return p * 0.5 + 0.5;
+}
+
+vec3 octDecode(vec2 f) {
+  f = f * 2.0 - 1.0;
+  vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+  float t = max(-n.z, 0.0);
+  n.x += n.x >= 0.0 ? -t : t;
+  n.y += n.y >= 0.0 ? -t : t;
+  float l2 = dot(n, n);
+  return l2 > 1e-10 ? n * inversesqrt(l2) : vec3(0.0, 1.0, 0.0);
+}
+`;
+
+  // -------------------------------------------------------------------------
+  // Shader 1: Nano-Dot SVG-3D G-Buffer Pass (Pure GPU gl.POINTS on Vlachos PN)
+  // -------------------------------------------------------------------------
+  const DOT_VERT_SRC = `#version 300 es
 precision highp float;
 precision highp int;
-precision highp sampler3D;
 
-uniform sampler3D uVolTex;
-uniform sampler3D uRawVolTex;
-uniform vec3 uRes;
-uniform vec3 uBboxMin;
-uniform vec3 uBboxMax;
+layout(location = 0) in int aPatchId;
+
+uniform sampler2D uPatchTex;
+uniform mat4 uViewProj;
 uniform vec2 uViewport;
 uniform vec3 uCamPos;
-uniform vec3 uCamRight;
-uniform vec3 uCamUp;
-uniform vec3 uCamFwd;
-uniform float uFocal;
+uniform int uSubdiv;
+uniform int uOctNormal;
+uniform int uSliceActive;
+uniform vec3 uSliceNormal;
+uniform float uSliceDist;
+uniform int uMirrorMode;
 uniform float uPedestalY;
-uniform float uTime;
-uniform int uMaterial;
-uniform int uCompareMode;
-uniform float uSplitX;
+uniform float uPointScale;
+
+out vec3 vNormal;
+out vec3 vWorldPos;
+out float vSliceCut;
+out float vMatFlag;
+
+${VLACHOS_PN_GLSL}
+
+void main() {
+  int idx = gl_VertexID;
+  int row = aPatchId >> 8;
+  int col = (aPatchId & 255) * 6;
+
+  vec4 t0 = texelFetch(uPatchTex, ivec2(col + 0, row), 0);
+  vec3 p0 = t0.xyz;
+  float matFlag = t0.w;
+  vec3 p1 = texelFetch(uPatchTex, ivec2(col + 1, row), 0).xyz;
+  vec3 p2 = texelFetch(uPatchTex, ivec2(col + 2, row), 0).xyz;
+  vec3 n0 = texelFetch(uPatchTex, ivec2(col + 3, row), 0).xyz;
+  vec3 n1 = texelFetch(uPatchTex, ivec2(col + 4, row), 0).xyz;
+  vec3 n2 = texelFetch(uPatchTex, ivec2(col + 5, row), 0).xyz;
+
+  // Skip pedestal patches inside mirror reflection pass (pedestal does not reflect itself!)
+  if (uMirrorMode != 0 && matFlag < 0.9) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+    vNormal = vec3(0.0, 1.0, 0.0);
+    vWorldPos = vec3(0.0);
+    vSliceCut = -1.0;
+    vMatFlag = matFlag;
+    return;
+  }
+
+  // Exact integer triangular lattice mapping: 0 <= idx < (S+1)*(S+2)/2
+  int r = int(floor((sqrt(float(8 * idx + 1)) - 1.0) * 0.5));
+  int rowStart = (r * (r + 1)) >> 1;
+  if (rowStart + r + 1 <= idx) {
+    r += 1;
+    rowStart = (r * (r + 1)) >> 1;
+  } else if (rowStart > idx) {
+    r -= 1;
+    rowStart = (r * (r + 1)) >> 1;
+  }
+  int c = idx - rowStart;
+  float invS = 1.0 / float(max(uSubdiv, 1));
+  float u = float(r - c) * invS;
+  float v = float(c) * invS;
+  float w = 1.0 - u - v;
+
+  vec3 pos;
+  vec3 nrm;
+  evalVlachosPN(p0, p1, p2, n0, n1, n2, u, v, w, pos, nrm);
+
+  // Slicer cuts only sculpture (keep obsidian turntable whole underneath!)
+  vSliceCut = (uSliceActive != 0 && matFlag > 0.9) ? (dot(pos, uSliceNormal) - uSliceDist) : -1.0;
+  vMatFlag = matFlag;
+  if (uSliceActive != 0 && matFlag > 0.9 && vSliceCut > 0.0) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+    vNormal = nrm;
+    vWorldPos = pos;
+    return;
+  }
+
+  // Planar mirror reflection pass across pedestal y = uPedestalY
+  if (uMirrorMode != 0) {
+    if (pos.y < uPedestalY) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      vNormal = nrm;
+      vWorldPos = pos;
+      return;
+    }
+    pos.y = 2.0 * uPedestalY - pos.y;
+    nrm.y = -nrm.y;
+    p0.y = 2.0 * uPedestalY - p0.y;
+    p1.y = 2.0 * uPedestalY - p1.y;
+    p2.y = 2.0 * uPedestalY - p2.y;
+  }
+
+  vec4 clipPos = uViewProj * vec4(pos, 1.0);
+  if (clipPos.w <= 0.0005) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+    vNormal = nrm;
+    vWorldPos = pos;
+    return;
+  }
+
+  // Tightly compute screen-space max edge length to auto-fit sub-pixel gl_PointSize
+  vec4 c0 = uViewProj * vec4(p0, 1.0);
+  vec4 c1 = uViewProj * vec4(p1, 1.0);
+  vec4 c2 = uViewProj * vec4(p2, 1.0);
+  vec2 s0 = (c0.xy / max(c0.w, 0.001)) * 0.5 * uViewport;
+  vec2 s1 = (c1.xy / max(c1.w, 0.001)) * 0.5 * uViewport;
+  vec2 s2 = (c2.xy / max(c2.w, 0.001)) * 0.5 * uViewport;
+  float ePx = max(length(s1 - s0), max(length(s2 - s1), length(s0 - s2)));
+  float spacingPx = ePx * invS;
+
+  // Keep points razor-sharp (1.35 - 2.75 px at normal density; zero gaps, zero blobs!)
+  float ptSize = clamp(spacingPx * 1.32 + 0.52, 1.36, 2.75) * uPointScale;
+  bool onEdge = (u < 1e-4) || (v < 1e-4) || (w < 1e-4);
+  if (onEdge) ptSize = max(1.18, ptSize * 0.86);
+
+  gl_Position = clipPos;
+  gl_PointSize = ptSize;
+  vNormal = nrm;
+  vWorldPos = pos;
+}
+`;
+
+  const GBUF_FRAG_SRC = `#version 300 es
+precision highp float;
+
+uniform vec3 uCamPos;
+uniform int uOctNormal;
+uniform int uIsPoints;
 uniform int uSliceActive;
 uniform vec3 uSliceNormal;
 uniform float uSliceDist;
 
+in vec3 vNormal;
+in vec3 vWorldPos;
+in float vSliceCut;
+in float vMatFlag;
+
+layout(location = 0) out vec4 outGbuf;
+
+${OCT_PACK_GLSL}
+
+void main() {
+  if (uSliceActive != 0 && vMatFlag > 0.9 && vSliceCut > 0.0) {
+    discard;
+  }
+  vec3 n = vNormal;
+  float l2 = dot(n, n);
+  n = l2 > 1e-10 ? n * inversesqrt(l2) : vec3(0.0, 1.0, 0.0);
+
+  vec3 viewDir = uCamPos - vWorldPos;
+  float matFlag = vMatFlag;
+
+  if (uIsPoints == 0) {
+    if (!gl_FrontFacing) {
+      n = -n;
+      if (uSliceActive != 0 && matFlag > 0.9) matFlag = 0.5;
+    }
+  } else {
+    if (dot(n, viewDir) < 0.0) {
+      n = -n;
+      if (uSliceActive != 0 && matFlag > 0.9) matFlag = 0.5;
+    }
+  }
+
+  if (uOctNormal != 0) {
+    outGbuf = vec4(octEncode(n), matFlag, 1.0);
+  } else {
+    outGbuf = vec4(n, matFlag);
+  }
+}
+`;
+
+  // -------------------------------------------------------------------------
+  // Shader 2: Raw Blender Triangles G-Buffer Pass (Exact gl.TRIANGLES)
+  // -------------------------------------------------------------------------
+  const TRI_VERT_SRC = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in float aMatFlag;
+
+uniform mat4 uViewProj;
+uniform int uSliceActive;
+uniform vec3 uSliceNormal;
+uniform float uSliceDist;
+uniform int uMirrorMode;
+uniform float uPedestalY;
+
+out vec3 vNormal;
+out vec3 vWorldPos;
+out float vSliceCut;
+out float vMatFlag;
+
+void main() {
+  vec3 pos = aPos;
+  vec3 nrm = aNormal;
+  vMatFlag = aMatFlag;
+  vSliceCut = (uSliceActive != 0 && aMatFlag > 0.9) ? (dot(pos, uSliceNormal) - uSliceDist) : -1.0;
+
+  if (uMirrorMode != 0) {
+    if (aMatFlag < 0.9) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      vNormal = nrm;
+      vWorldPos = pos;
+      return;
+    }
+    pos.y = 2.0 * uPedestalY - pos.y;
+    nrm.y = -nrm.y;
+  }
+
+  vNormal = nrm;
+  vWorldPos = pos;
+  gl_Position = uViewProj * vec4(pos, 1.0);
+}
+`;
+
+  // -------------------------------------------------------------------------
+  // Shader 3: Shadow Map Depth Pass (from Key Light)
+  // -------------------------------------------------------------------------
+  const SHADOW_VERT_SRC = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 aPos;
+layout(location = 2) in float aMatFlag;
+
+uniform mat4 uLightVP;
+uniform int uSliceActive;
+uniform vec3 uSliceNormal;
+uniform float uSliceDist;
+
+out float vSliceCut;
+
+void main() {
+  if (aMatFlag < 0.9) {
+    vSliceCut = -1.0;
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  vSliceCut = uSliceActive != 0 ? (dot(aPos, uSliceNormal) - uSliceDist) : -1.0;
+  gl_Position = uLightVP * vec4(aPos, 1.0);
+}
+`;
+
+  const SHADOW_FRAG_SRC = `#version 300 es
+precision highp float;
+
+uniform int uSliceActive;
+in float vSliceCut;
+
+void main() {
+  if (uSliceActive != 0 && vSliceCut > 0.0) discard;
+}
+`;
+
+  // -------------------------------------------------------------------------
+  // Shader 4: Mirror Reflection Forward Pass (Half-Res Obsidian Pedestal)
+  // -------------------------------------------------------------------------
+  const MIRROR_FRAG_SRC = `#version 300 es
+precision highp float;
+
+uniform vec3 uCamPos;
+uniform int uMaterial;
+uniform int uSliceActive;
+uniform vec3 uSliceNormal;
+uniform float uSliceDist;
+uniform float uPedestalY;
+
+in vec3 vNormal;
+in vec3 vWorldPos;
+in float vSliceCut;
+in float vMatFlag;
+
+out vec4 outColor;
+
+const float PI = 3.14159265359;
+
+vec3 sampleStudioEnvFast(vec3 r, float rough) {
+  vec3 dir = normalize(r);
+  float y = dir.y;
+  vec3 base = mix(vec3(0.020, 0.022, 0.028), vec3(0.085, 0.095, 0.120), smoothstep(-0.25, 0.85, y));
+  vec3 keyDir = normalize(vec3(0.62, 0.68, 0.40));
+  vec3 rimDir = normalize(vec3(-0.78, 0.36, -0.50));
+  float keyBox = smoothstep(0.35 - rough * 0.2, 0.86, dot(dir, keyDir));
+  float rimBox = smoothstep(0.50 - rough * 0.2, 0.90, dot(dir, rimDir));
+  float band = exp(-abs(y - 0.16) * mix(14.0, 3.2, rough));
+  return base + vec3(1.65, 1.48, 1.28) * keyBox * 1.15 + vec3(0.75, 1.05, 1.48) * rimBox * 1.1 + vec3(0.34, 0.37, 0.44) * band * 0.7;
+}
+
+void main() {
+  if (vMatFlag < 0.9) discard;
+  if (uSliceActive != 0 && vSliceCut > 0.0) discard;
+  if (vWorldPos.y > uPedestalY + 0.002) discard;
+
+  vec3 n = normalize(vNormal);
+  vec3 v = normalize(uCamPos - vWorldPos);
+  if (dot(n, v) < 0.0) n = -n;
+
+  // Un-mirror normal Y slightly for studio environment lookup
+  vec3 envN = vec3(n.x, -n.y, n.z);
+  vec3 envV = vec3(v.x, -v.y, v.z);
+  vec3 r = reflect(-envV, envN);
+  float ndv = max(dot(n, v), 0.001);
+
+  vec3 col;
+  if (uMaterial == 0) {
+    vec3 env = sampleStudioEnvFast(r, 0.22);
+    vec3 F = mix(vec3(0.96, 0.72, 0.32), vec3(1.0), pow(1.0 - ndv, 5.0));
+    col = env * F * 0.85 + vec3(0.18, 0.12, 0.05) * max(dot(envN, normalize(vec3(0.62, 0.68, 0.40))), 0.0);
+  } else if (uMaterial == 1) {
+    col = vec3(0.86, 0.84, 0.80) * (0.18 + 0.82 * max(dot(envN, normalize(vec3(0.62, 0.68, 0.40))), 0.0)) + sampleStudioEnvFast(r, 0.24) * 0.08;
+  } else if (uMaterial == 2) {
+    col = sampleStudioEnvFast(r, 0.22) * vec3(0.72, 0.76, 0.82) * 0.90;
+  } else if (uMaterial == 3) {
+    float fres = pow(1.0 - ndv, 3.0);
+    vec3 film = 0.55 + 0.45 * cos(6.28318 * (fres * 0.85 + vec3(0.0, 0.33, 0.67)));
+    col = mix(vec3(0.85, 0.84, 0.88), film, fres * 0.45) * 0.55 + sampleStudioEnvFast(r, 0.12) * 0.35;
+  } else {
+    float z = smoothstep(-0.14, 0.14, sin((r.x * 1.15 + r.y * 0.92 + r.z * 0.65) * 34.0));
+    col = mix(vec3(0.04, 0.05, 0.08), vec3(0.94, 0.97, 1.0), z);
+  }
+
+  float distBelow = max(0.0, uPedestalY - vWorldPos.y);
+  float fade = exp(-distBelow * 1.15);
+  outColor = vec4(col * fade, fade);
+}
+`;
+
+  // -------------------------------------------------------------------------
+  // Shader 5: Full-Screen Resolve Pass
+  //   1px Depth-Aware Gap-Close (Nano-Dot side only!) +
+  //   Identical Studio PBR + 9-Tap PCF Shadows + Crevice SSAO +
+  //   Obsidian Pedestal Planar Reflection + AgX Filmic Tonemap
+  // -------------------------------------------------------------------------
+  const FULLSCREEN_VERT_SRC = `#version 300 es
+precision highp float;
+
+out vec2 vUv;
+
+void main() {
+  vec2 pos = vec2(
+    (gl_VertexID == 1) ? 3.0 : -1.0,
+    (gl_VertexID == 2) ? 3.0 : -1.0
+  );
+  vUv = pos * 0.5 + 0.5;
+  gl_Position = vec4(pos, 0.0, 1.0);
+}
+`;
+
+  const RESOLVE_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+
 in vec2 vUv;
+
+uniform sampler2D uGbufTex;
+uniform sampler2D uDepthTex;
+uniform sampler2D uShadowTex;
+uniform sampler2D uReflTex;
+
+uniform mat4 uInvViewProj;
+uniform mat4 uLightVP;
+uniform vec2 uViewport;
+uniform vec3 uCamPos;
+uniform float uPedestalY;
+uniform int uMaterial;
+uniform int uCompareMode; // 0 = Split Dot|Tri, 1 = Nano-Dot, 2 = Raw Tris
+uniform float uSplitX;
+uniform int uOctNormal;
+uniform int uSliceActive;
+uniform vec3 uSliceNormal;
+uniform float uSliceDist;
+
 out vec4 fragColor;
 
 const float PI = 3.14159265359;
 
-// -------------------------------------------------------------------------
-// World <-> Texture UVW mapping
-// -------------------------------------------------------------------------
-vec3 worldToUvw(vec3 p) {
-  return (p - uBboxMin) / (uBboxMax - uBboxMin);
-}
+${OCT_PACK_GLSL}
 
 // -------------------------------------------------------------------------
-// Sigg & Hadwiger 8-Tap Fast Hardware-Trilinear Tricubic B-Spline (C^2)
-// -------------------------------------------------------------------------
-float sampleTricubic(vec3 uvw) {
-  vec3 coord = uvw * uRes - 0.5;
-  vec3 index = floor(coord);
-  vec3 f = coord - index;
-  vec3 f2 = f * f;
-  vec3 f3 = f2 * f;
-
-  vec3 w0 = (1.0 / 6.0) * (-f3 + 3.0 * f2 - 3.0 * f + 1.0);
-  vec3 w1 = (1.0 / 6.0) * ( 3.0 * f3 - 6.0 * f2 + 4.0);
-  vec3 w2 = (1.0 / 6.0) * (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0);
-  vec3 w3 = (1.0 / 6.0) * f3;
-
-  vec3 g0 = w0 + w1;
-  vec3 g1 = w2 + w3;
-  vec3 h0 = ((w1 / max(g0, vec3(1e-6))) - 0.5 + index) / uRes;
-  vec3 h1 = ((w3 / max(g1, vec3(1e-6))) + 1.5 + index) / uRes;
-
-  float t000 = texture(uVolTex, vec3(h0.x, h0.y, h0.z)).r;
-  float t100 = texture(uVolTex, vec3(h1.x, h0.y, h0.z)).r;
-  float t010 = texture(uVolTex, vec3(h0.x, h1.y, h0.z)).r;
-  float t110 = texture(uVolTex, vec3(h1.x, h1.y, h0.z)).r;
-  float t001 = texture(uVolTex, vec3(h0.x, h0.y, h1.z)).r;
-  float t101 = texture(uVolTex, vec3(h1.x, h0.y, h1.z)).r;
-  float t011 = texture(uVolTex, vec3(h0.x, h1.y, h1.z)).r;
-  float t111 = texture(uVolTex, vec3(h1.x, h1.y, h1.z)).r;
-
-  float t00 = mix(t001, t000, g0.z);
-  float t10 = mix(t101, t100, g0.z);
-  float t01 = mix(t011, t010, g0.z);
-  float t11 = mix(t111, t110, g0.z);
-  float t0  = mix(t01,  t00,  g0.y);
-  float t1  = mix(t11,  t10,  g0.y);
-  return mix(t1, t0, g0.x);
-}
-
-// -------------------------------------------------------------------------
-// Exact Analytical Tricubic B-Spline Value + Gradient (4x4x4 texelFetch)
-// Called ONCE at the hit point -> zero finite-difference noise at 80x zoom!
-// -------------------------------------------------------------------------
-vec4 evalTricubicValGrad(vec3 p) {
-  vec3 uvw = worldToUvw(p);
-  vec3 coord = uvw * uRes - 0.5;
-  vec3 idxf = floor(coord);
-  vec3 f = coord - idxf;
-  vec3 f2 = f * f;
-  vec3 f3 = f2 * f;
-
-  vec3 w0 = (1.0 / 6.0) * (-f3 + 3.0 * f2 - 3.0 * f + 1.0);
-  vec3 w1 = (1.0 / 6.0) * ( 3.0 * f3 - 6.0 * f2 + 4.0);
-  vec3 w2 = (1.0 / 6.0) * (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0);
-  vec3 w3 = (1.0 / 6.0) * f3;
-
-  vec3 omf = 1.0 - f;
-  vec3 dw0 = -0.5 * omf * omf;
-  vec3 dw1 =  0.5 * (3.0 * f2 - 4.0 * f);
-  vec3 dw2 =  0.5 * (-3.0 * f2 + 2.0 * f + 1.0);
-  vec3 dw3 =  0.5 * f2;
-
-  vec4 wx  = vec4(w0.x, w1.x, w2.x, w3.x);
-  vec4 wy  = vec4(w0.y, w1.y, w2.y, w3.y);
-  vec4 wz  = vec4(w0.z, w1.z, w2.z, w3.z);
-  vec4 dwx = vec4(dw0.x, dw1.x, dw2.x, dw3.x);
-  vec4 dwy = vec4(dw0.y, dw1.y, dw2.y, dw3.y);
-  vec4 dwz = vec4(dw0.z, dw1.z, dw2.z, dw3.z);
-
-  ivec3 resI = ivec3(uRes) - ivec3(1);
-  ivec3 base = ivec3(idxf) - ivec3(1);
-  ivec4 xs = clamp(base.x + ivec4(0, 1, 2, 3), 0, resI.x);
-  ivec4 ys = clamp(base.y + ivec4(0, 1, 2, 3), 0, resI.y);
-  ivec4 zs = clamp(base.z + ivec4(0, 1, 2, 3), 0, resI.z);
-
-  vec4 vz   = vec4(0.0);
-  vec4 gx_z = vec4(0.0);
-  vec4 gy_z = vec4(0.0);
-
-  for (int k = 0; k < 4; k++) {
-    int kz = (k == 0) ? zs.x : (k == 1) ? zs.y : (k == 2) ? zs.z : zs.w;
-    vec4 vy   = vec4(0.0);
-    vec4 gx_y = vec4(0.0);
-    for (int j = 0; j < 4; j++) {
-      int jy = (j == 0) ? ys.x : (j == 1) ? ys.y : (j == 2) ? ys.z : ys.w;
-      vec4 row = vec4(
-        texelFetch(uVolTex, ivec3(xs.x, jy, kz), 0).r,
-        texelFetch(uVolTex, ivec3(xs.y, jy, kz), 0).r,
-        texelFetch(uVolTex, ivec3(xs.z, jy, kz), 0).r,
-        texelFetch(uVolTex, ivec3(xs.w, jy, kz), 0).r
-      );
-      float rVal = dot(wx, row);
-      float rDx  = dot(dwx, row);
-      if (j == 0) { vy.x = rVal; gx_y.x = rDx; }
-      else if (j == 1) { vy.y = rVal; gx_y.y = rDx; }
-      else if (j == 2) { vy.z = rVal; gx_y.z = rDx; }
-      else { vy.w = rVal; gx_y.w = rDx; }
-    }
-    float sVal = dot(wy, vy);
-    float sDx  = dot(wy, gx_y);
-    float sDy  = dot(dwy, vy);
-    if (k == 0) { vz.x = sVal; gx_z.x = sDx; gy_z.x = sDy; }
-    else if (k == 1) { vz.y = sVal; gx_z.y = sDx; gy_z.y = sDy; }
-    else if (k == 2) { vz.z = sVal; gx_z.z = sDx; gy_z.z = sDy; }
-    else { vz.w = sVal; gx_z.w = sDx; gy_z.w = sDy; }
-  }
-
-  float val = dot(wz, vz);
-  vec3 grad = vec3(dot(wz, gx_z), dot(wz, gy_z), dot(dwz, vz));
-  vec3 scale = uRes / (uBboxMax - uBboxMin);
-  return vec4(grad * scale, val);
-}
-
-// -------------------------------------------------------------------------
-// Authentic C^0 Trilinear Voxel Value + Exact Piecewise Gradient (2x2x2)
-// -------------------------------------------------------------------------
-float sampleTrilinear(vec3 uvw) {
-  return texture(uRawVolTex, uvw).r;
-}
-
-vec4 evalTrilinearValGrad(vec3 p) {
-  vec3 uvw = worldToUvw(p);
-  vec3 coord = uvw * uRes - 0.5;
-  vec3 idxf = floor(coord);
-  vec3 f = clamp(coord - idxf, 0.0, 1.0);
-  ivec3 resI = ivec3(uRes);
-  int x0 = clamp(int(idxf.x), 0, resI.x - 1);
-  int y0 = clamp(int(idxf.y), 0, resI.y - 1);
-  int z0 = clamp(int(idxf.z), 0, resI.z - 1);
-  int x1 = clamp(x0 + 1, 0, resI.x - 1);
-  int y1 = clamp(y0 + 1, 0, resI.y - 1);
-  int z1 = clamp(z0 + 1, 0, resI.z - 1);
-
-  float c000 = texelFetch(uRawVolTex, ivec3(x0, y0, z0), 0).r;
-  float c100 = texelFetch(uRawVolTex, ivec3(x1, y0, z0), 0).r;
-  float c010 = texelFetch(uRawVolTex, ivec3(x0, y1, z0), 0).r;
-  float c110 = texelFetch(uRawVolTex, ivec3(x1, y1, z0), 0).r;
-  float c001 = texelFetch(uRawVolTex, ivec3(x0, y0, z1), 0).r;
-  float c101 = texelFetch(uRawVolTex, ivec3(x1, y0, z1), 0).r;
-  float c011 = texelFetch(uRawVolTex, ivec3(x0, y1, z1), 0).r;
-  float c111 = texelFetch(uRawVolTex, ivec3(x1, y1, z1), 0).r;
-
-  float c00 = mix(c000, c100, f.x);
-  float c10 = mix(c010, c110, f.x);
-  float c01 = mix(c001, c101, f.x);
-  float c11 = mix(c011, c111, f.x);
-  float c0  = mix(c00, c10, f.y);
-  float c1  = mix(c01, c11, f.y);
-  float val = mix(c0, c1, f.z);
-
-  float dx00 = c100 - c000;
-  float dx10 = c110 - c010;
-  float dx01 = c101 - c001;
-  float dx11 = c111 - c011;
-  float gx = mix(mix(dx00, dx10, f.y), mix(dx01, dx11, f.y), f.z);
-  float gy = mix(c10 - c00, c11 - c01, f.z);
-  float gz = c1 - c0;
-
-  vec3 scale = uRes / (uBboxMax - uBboxMin);
-  return vec4(vec3(gx, gy, gz) * scale, val);
-}
-
-float evalRawField(vec3 p, bool useCubic) {
-  vec3 uvw = worldToUvw(p);
-  return useCubic ? sampleTricubic(uvw) : sampleTrilinear(uvw);
-}
-
-float evalField(vec3 p, bool useCubic) {
-  float d = evalRawField(p, useCubic);
-  if (uSliceActive != 0) {
-    float sd = dot(p, uSliceNormal) - uSliceDist;
-    d = max(d, sd);
-  }
-  return d;
-}
-
-// -------------------------------------------------------------------------
-// Ray-AABB Intersection
-// -------------------------------------------------------------------------
-vec2 intersectBox(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax) {
-  vec3 invD = 1.0 / (rd + vec3(
-    abs(rd.x) < 1e-6 ? 1e-6 : 0.0,
-    abs(rd.y) < 1e-6 ? 1e-6 : 0.0,
-    abs(rd.z) < 1e-6 ? 1e-6 : 0.0
-  ));
-  vec3 t0 = (bmin - ro) * invD;
-  vec3 t1 = (bmax - ro) * invD;
-  vec3 tmin = min(t0, t1);
-  vec3 tmax = max(t0, t1);
-  float enter = max(max(tmin.x, tmin.y), tmin.z);
-  float exitT = min(min(tmax.x, tmax.y), tmax.z);
-  return vec2(enter, exitT);
-}
-
-// -------------------------------------------------------------------------
-// Procedural Noise for Marble Veining & Brushed Titanium Micro-grain
+// Noise / fBM for Marble veining, Gold patina & Brushed Titanium
 // -------------------------------------------------------------------------
 float hash31(vec3 p) {
   p = fract(p * 0.1031);
@@ -1124,94 +1435,190 @@ float fbm3(vec3 p) {
   return v;
 }
 
+vec3 unproject(vec2 uv, float depth) {
+  vec4 ndc = vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+  vec4 wp = uInvViewProj * ndc;
+  return wp.xyz / max(wp.w, 1e-6);
+}
+
+vec3 decodeNormal(vec4 g) {
+  if (uOctNormal != 0) return octDecode(g.rg);
+  float l2 = dot(g.rgb, g.rgb);
+  return l2 > 1e-10 ? g.rgb * inversesqrt(l2) : vec3(0.0, 1.0, 0.0);
+}
+
+float decodeHitFlag(vec4 g) {
+  return uOctNormal != 0 ? g.b : g.a;
+}
+
 // -------------------------------------------------------------------------
-// Studio HDRI Softbox Environment
+// 1-Pixel Depth-Aware Pinhole Gap-Close (Nano-Dot side ONLY!)
+// -------------------------------------------------------------------------
+bool fetchSampleWithGapClose(ivec2 px, ivec2 maxPx, bool enableClose, out vec4 outG, out float outD, out vec2 outUv) {
+  vec4 g = texelFetch(uGbufTex, px, 0);
+  float d = texelFetch(uDepthTex, px, 0).r;
+  float hit = uOctNormal != 0 ? g.a : (g.a > 0.25 ? 1.0 : 0.0);
+  if (hit > 0.5 && d < 0.99999) {
+    outG = g;
+    outD = d;
+    outUv = (vec2(px) + 0.5) / uViewport;
+    return true;
+  }
+  if (!enableClose) {
+    outG = vec4(0.0);
+    outD = 1.0;
+    outUv = vUv;
+    return false;
+  }
+
+  // Only fill an isolated 1px pinhole bordered by >= 2 opposing or >= 3 cardinal neighbors
+  // (keeps razor-sharp outer silhouettes 100% crisp with ZERO fattening!)
+  vec4 gL = texelFetch(uGbufTex, clamp(px + ivec2(-1, 0), ivec2(0), maxPx), 0);
+  vec4 gR = texelFetch(uGbufTex, clamp(px + ivec2( 1, 0), ivec2(0), maxPx), 0);
+  vec4 gD = texelFetch(uGbufTex, clamp(px + ivec2( 0,-1), ivec2(0), maxPx), 0);
+  vec4 gU = texelFetch(uGbufTex, clamp(px + ivec2( 0, 1), ivec2(0), maxPx), 0);
+
+  bool hL = (gL.a > 0.25);
+  bool hR = (gR.a > 0.25);
+  bool hD = (gD.a > 0.25);
+  bool hU = (gU.a > 0.25);
+
+  bool bridgeH = hL && hR;
+  bool bridgeV = hD && hU;
+  int count = (hL ? 1 : 0) + (hR ? 1 : 0) + (hD ? 1 : 0) + (hU ? 1 : 0);
+  if (!bridgeH && !bridgeV && count < 3) {
+    outG = vec4(0.0);
+    outD = 1.0;
+    outUv = vUv;
+    return false;
+  }
+
+  float dL = hL ? texelFetch(uDepthTex, clamp(px + ivec2(-1, 0), ivec2(0), maxPx), 0).r : 1.0;
+  float dR = hR ? texelFetch(uDepthTex, clamp(px + ivec2( 1, 0), ivec2(0), maxPx), 0).r : 1.0;
+  float dD = hD ? texelFetch(uDepthTex, clamp(px + ivec2( 0,-1), ivec2(0), maxPx), 0).r : 1.0;
+  float dU = hU ? texelFetch(uDepthTex, clamp(px + ivec2( 0, 1), ivec2(0), maxPx), 0).r : 1.0;
+
+  // Reject silhouettes bridging foreground across far background
+  float dMin = min(min(dL, dR), min(dD, dU));
+  vec3 sumN = vec3(0.0);
+  float sumD = 0.0;
+  float bestFlag = 1.0;
+  float bestDiff = 1e9;
+  float wSum = 0.0;
+
+  if (hL && abs(dL - dMin) < 0.025) { sumN += decodeNormal(gL); sumD += dL; wSum += 1.0; if (abs(dL - dMin) < bestDiff) { bestDiff = abs(dL - dMin); bestFlag = decodeHitFlag(gL); } }
+  if (hR && abs(dR - dMin) < 0.025) { sumN += decodeNormal(gR); sumD += dR; wSum += 1.0; if (abs(dR - dMin) < bestDiff) { bestDiff = abs(dR - dMin); bestFlag = decodeHitFlag(gR); } }
+  if (hD && abs(dD - dMin) < 0.025) { sumN += decodeNormal(gD); sumD += dD; wSum += 1.0; if (abs(dD - dMin) < bestDiff) { bestDiff = abs(dD - dMin); bestFlag = decodeHitFlag(gD); } }
+  if (hU && abs(dU - dMin) < 0.025) { sumN += decodeNormal(gU); sumD += dU; wSum += 1.0; if (abs(dU - dMin) < bestDiff) { bestDiff = abs(dU - dMin); bestFlag = decodeHitFlag(gU); } }
+
+  if (wSum < 2.0) {
+    outG = vec4(0.0);
+    outD = 1.0;
+    outUv = vUv;
+    return false;
+  }
+
+  vec3 nAvg = sumN / wSum;
+  float nl = length(nAvg);
+  nAvg = nl > 1e-6 ? nAvg / nl : vec3(0.0, 1.0, 0.0);
+  outG = uOctNormal != 0 ? vec4(octEncode(nAvg), bestFlag, 1.0) : vec4(nAvg, bestFlag);
+  outD = sumD / wSum;
+  outUv = (vec2(px) + 0.5) / uViewport;
+  return true;
+}
+
+// -------------------------------------------------------------------------
+// 9-Tap PCF Shadow Map Lookup
+// -------------------------------------------------------------------------
+float sampleShadowPCF(vec3 wp, vec3 n, vec3 L) {
+  float ndl = max(dot(n, L), 0.0);
+  vec4 lp = uLightVP * vec4(wp + n * mix(0.012, 0.004, ndl), 1.0);
+  vec3 proj = lp.xyz / max(lp.w, 1e-6) * 0.5 + 0.5;
+  if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z > 1.0) return 1.0;
+
+  float bias = max(0.0032 * (1.0 - ndl), 0.0012);
+  vec2 texel = vec2(1.0 / 1024.0);
+  float sum = 0.0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      float sd = texture(uShadowTex, proj.xy + vec2(float(x), float(y)) * texel * 1.45).r;
+      sum += (proj.z - bias <= sd) ? 1.0 : 0.0;
+    }
+  }
+  return sum / 9.0;
+}
+
+// -------------------------------------------------------------------------
+// Fast Screen-Space Crevice AO (identical for Dot & Tri G-Buffers!)
+// -------------------------------------------------------------------------
+float calcScreenAO(vec3 wp, vec3 n, vec2 uv) {
+  float occ = 0.0;
+  vec2 pxScale = vec2(1.0) / uViewport;
+  float distCam = max(length(uCamPos - wp), 0.15);
+  float radiusPx = clamp(24.0 / distCam, 4.0, 26.0);
+
+  for (int i = 0; i < 8; i++) {
+    float a = float(i) * 2.3999632 + hash31(wp * 37.0) * 6.28318;
+    float r = radiusPx * sqrt((float(i) + 0.5) / 8.0);
+    vec2 sUv = uv + vec2(cos(a), sin(a)) * r * pxScale;
+    if (sUv.x < 0.0 || sUv.x > 1.0 || sUv.y < 0.0 || sUv.y > 1.0) continue;
+    ivec2 spx = ivec2(sUv * uViewport);
+    vec4 sg = texelFetch(uGbufTex, spx, 0);
+    if (sg.a < 0.25) continue;
+    float sd = texelFetch(uDepthTex, spx, 0).r;
+    vec3 sp = unproject(sUv, sd);
+    vec3 diff = sp - wp;
+    float dist = length(diff);
+    if (dist < 0.0005 || dist > 0.22) continue;
+    float nd = dot(n, diff / dist);
+    float falloff = smoothstep(0.22, 0.02, dist);
+    occ += max(nd - 0.14, 0.0) * falloff;
+  }
+  return clamp(1.0 - occ * 0.42, 0.20, 1.0);
+}
+
+// -------------------------------------------------------------------------
+// Studio HDRI Softbox Environment & Backdrop Cyclorama
 // -------------------------------------------------------------------------
 vec3 sampleStudioEnv(vec3 r, float roughness) {
   vec3 dir = normalize(r);
   float y = dir.y;
-  // Dark obsidian studio cyclorama dome
-  vec3 base = mix(vec3(0.020, 0.022, 0.028), vec3(0.085, 0.095, 0.120), smoothstep(-0.25, 0.85, y));
+  vec3 base = mix(vec3(0.020, 0.022, 0.028), vec3(0.088, 0.098, 0.125), smoothstep(-0.25, 0.85, y));
+  float sharp = mix(30.0, 2.5, roughness * roughness);
 
-  float sharp = mix(28.0, 2.5, roughness * roughness);
-
-  // Main warm overhead-right key softbox strip
   vec3 keyDir = normalize(vec3(0.62, 0.68, 0.40));
   float keyBox = pow(max(dot(dir, keyDir), 0.0), sharp * 0.42);
   vec3 keyCol = vec3(1.65, 1.48, 1.28) * smoothstep(0.32 - roughness * 0.25, 0.85, dot(dir, keyDir));
 
-  // Crisp left cool glacier rim strip softbox
   vec3 rimDir = normalize(vec3(-0.78, 0.36, -0.50));
   float rimStrip = smoothstep(0.50 - roughness * 0.28, 0.90, dot(dir, rimDir));
   vec3 rimCol = vec3(0.75, 1.05, 1.48) * rimStrip * 1.45;
 
-  // Overhead horizontal horizon ring band (automotive photography look)
   float band = exp(-abs(y - 0.16) * mix(16.0, 3.2, roughness));
   vec3 bandCol = vec3(0.36, 0.39, 0.46) * band * 0.85;
 
-  // Subtle front-left vertical fill bar
   vec3 fillDir = normalize(vec3(-0.55, 0.18, 0.82));
   float fillBar = smoothstep(0.65 - roughness * 0.30, 0.94, dot(dir, fillDir));
   vec3 fillCol = vec3(0.90, 0.88, 0.92) * fillBar * 0.72;
 
-  // Warm gold under-bounce floor glow
   float under = smoothstep(0.0, -0.75, y);
   vec3 underCol = vec3(0.055, 0.044, 0.036) * under;
 
-  return base + keyCol * 1.35 + vec3(0.95, 0.82, 0.68) * keyBox * 0.8 + rimCol + bandCol + fillCol + underCol;
+  return base + keyCol * 1.35 + vec3(0.95, 0.82, 0.68) * keyBox * 0.80 + rimCol + bandCol + fillCol + underCol;
 }
 
-// -------------------------------------------------------------------------
-// Studio Backdrop Cyclorama
-// -------------------------------------------------------------------------
 vec3 sampleBackdrop(vec3 rd) {
   float h = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
-  vec3 col = mix(vec3(0.015, 0.016, 0.020), vec3(0.040, 0.044, 0.056), smoothstep(0.25, 0.90, h));
-  // Subtle behind-subject soft spotlight halo
+  vec3 col = mix(vec3(0.015, 0.016, 0.020), vec3(0.042, 0.046, 0.058), smoothstep(0.25, 0.90, h));
   float spot = pow(max(dot(rd, normalize(vec3(0.12, 0.08, -1.0))), 0.0), 4.0);
   col += vec3(0.048, 0.046, 0.058) * spot;
-  // Subtle vignette
   vec2 q = vUv * 2.0 - 1.0;
   col *= clamp(1.0 - dot(q, q) * 0.28, 0.55, 1.0);
   return col;
 }
 
 // -------------------------------------------------------------------------
-// Soft Raymarched Shadows & Multi-tap Cavity AO
-// -------------------------------------------------------------------------
-float calcSoftShadow(vec3 ro, vec3 rd, float maxT, bool useCubic) {
-  vec2 box = intersectBox(ro, rd, uBboxMin, uBboxMax);
-  float t = max(0.022, box.x);
-  float limit = min(maxT, max(box.y, 0.0));
-  if (box.x >= box.y || limit <= t) return 1.0;
-  float res = 1.0;
-  for (int i = 0; i < 28; i++) {
-    vec3 p = ro + rd * t;
-    float h = evalField(p, useCubic);
-    if (h < 0.0012) return 0.0;
-    res = min(res, 11.0 * h / t);
-    t += clamp(h * 0.85, 0.012, 0.14);
-    if (t >= limit) break;
-  }
-  return clamp(res, 0.0, 1.0);
-}
-
-float calcAO(vec3 p, vec3 n, bool useCubic) {
-  float occ = 0.0;
-  float sca = 1.0;
-  for (int i = 1; i <= 5; i++) {
-    float h = 0.018 * float(i * i) * 0.45 + 0.012;
-    vec3 sp = p + n * h;
-    if (any(lessThan(sp, uBboxMin)) || any(greaterThan(sp, uBboxMax))) continue;
-    float d = evalField(sp, useCubic);
-    occ += (h - d) * sca;
-    sca *= 0.62;
-  }
-  return clamp(1.0 - 2.35 * occ, 0.12, 1.0);
-}
-
-// -------------------------------------------------------------------------
-// GGX PBR Microfacet Helper
+// GGX PBR Microfacet Functions
 // -------------------------------------------------------------------------
 vec3 fresnelSchlickRough(float cosTheta, vec3 F0, float roughness) {
   float f = pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
@@ -1234,7 +1641,7 @@ float G_Smith(float ndv, float ndl, float rough) {
 }
 
 // -------------------------------------------------------------------------
-// AgX Filmic Tonemapping (clean studio highlight roll-off)
+// AgX Filmic Tonemapping
 // -------------------------------------------------------------------------
 vec3 agxTonemap(vec3 color) {
   const mat3 agxIn = mat3(
@@ -1251,12 +1658,10 @@ vec3 agxTonemap(vec3 color) {
   color = agxIn * color;
   color = clamp(log2(max(color, vec3(1e-6))), -12.47393, 4.026069);
   color = (color + 12.47393) / (4.026069 + 12.47393);
-  // AgX sigmoid contrast approximation (already display-referred ~gamma 2.2!)
   vec3 x2 = color * color;
   vec3 x4 = x2 * x2;
   color = 15.5 * x4 * x2 - 40.14 * x4 * color + 31.96 * x4 - 6.868 * x2 * color + 0.4298 * x2 + 0.1191 * color - 0.00232;
   color = agxOut * max(color, vec3(0.0));
-  // Subtle AgX studio punch look (rich obsidian blacks + vibrant gold highlights)
   color = pow(clamp(color, 0.0, 1.0), vec3(1.18));
   float lum = dot(color, vec3(0.2126, 0.7152, 0.0722));
   color = mix(vec3(lum), color, 1.08);
@@ -1264,51 +1669,37 @@ vec3 agxTonemap(vec3 color) {
 }
 
 // -------------------------------------------------------------------------
-// Surface Shading for 5 AAA Studio Materials + Slice Interior Iso-contours
+// Identical Studio Surface Shading (5 Materials + Cross-Section Interior)
 // -------------------------------------------------------------------------
-vec3 shadeSurface(vec3 p, vec3 n, vec3 v, bool useCubic, bool onSliceCap) {
+vec3 shadeSurface(vec3 p, vec3 n, vec3 v, float matFlag, vec2 uv) {
   vec3 Lkey = normalize(vec3(0.62, 0.68, 0.40));
   vec3 Lrim = normalize(vec3(-0.78, 0.36, -0.50));
   vec3 Lfill = normalize(vec3(-0.55, 0.18, 0.82));
 
-  // Cross-section volumetric SDF interior cap
-  if (onSliceCap) {
-    float rawD = evalRawField(p, useCubic);
-    float depth = clamp(-rawD * 4.2, 0.0, 1.0);
-    float rings = smoothstep(0.72, 0.96, abs(sin(rawD * 105.0)));
-    float fineRings = smoothstep(0.86, 0.98, abs(sin(rawD * 315.0)));
-    float rimGlow = exp(-max(-rawD, 0.0) * 48.0);
-    vec3 coreCol = mix(vec3(0.16, 0.10, 0.09), vec3(0.045, 0.048, 0.062), depth);
-    vec3 ringCol = mix(vec3(0.95, 0.42, 0.18), vec3(0.32, 0.78, 0.96), depth);
-    vec3 col = coreCol + ringCol * (rings * 0.62 + fineRings * 0.18) + vec3(1.0, 0.84, 0.65) * rimGlow * 1.15;
-    float ndl = max(dot(n, Lkey), 0.0);
-    col *= 0.72 + 0.38 * ndl;
-    return col;
+  // Cross-section interior shell tint
+  if (matFlag < 0.75) {
+    float bands = smoothstep(0.75, 0.96, abs(sin((p.x + p.y + p.z) * 48.0)));
+    vec3 col = mix(vec3(0.18, 0.08, 0.07), vec3(0.95, 0.36, 0.16), bands * 0.65);
+    return col * (0.65 + 0.35 * max(dot(n, Lkey), 0.0));
   }
 
-  // Class-A Zebra Curvature Proof Mode (automotive / CAD reflection proof)
+  float ao = calcScreenAO(p, n, uv);
+  float sh = sampleShadowPCF(p, n, Lkey);
+
   if (uMaterial == 4) {
+    // Class-A Zebra Curvature Proof Mode (exposes flat facets vs smooth Bezier curves!)
     vec3 r = reflect(-v, n);
-    float stripesA = sin((r.x * 1.15 + r.y * 0.92 + r.z * 0.65) * 34.0);
-    float zebra = smoothstep(-0.14, 0.14, stripesA);
-    // Crisp high-frequency secondary horizontal curvature bands
+    float stripes = sin((r.x * 1.15 + r.y * 0.92 + r.z * 0.65) * 34.0);
+    float zebra = smoothstep(-0.14, 0.14, stripes);
     float iso = smoothstep(0.92, 0.99, abs(sin(p.y * 42.0)));
-    float ao = calcAO(p, n, useCubic);
-    float sh = calcSoftShadow(p + n * 0.008, Lkey, 2.2, useCubic);
-    vec3 darkBand = vec3(0.025, 0.032, 0.046);
-    vec3 lightBand = vec3(0.96, 0.98, 1.0);
-    vec3 base = mix(darkBand, lightBand, zebra);
-    base = mix(base, vec3(0.95, 0.25, 0.32), iso * 0.18);
-    // Subtle Fresnel rim so silhouette reads vividly
+    vec3 base = mix(vec3(0.024, 0.030, 0.044), vec3(0.96, 0.98, 1.0), zebra);
+    base = mix(base, vec3(0.95, 0.25, 0.32), iso * 0.16);
     float fres = pow(1.0 - max(dot(n, v), 0.0), 4.0);
     base += vec3(0.22, 0.65, 0.95) * fres * 0.35;
-    return base * (0.48 + 0.52 * ao) * (0.72 + 0.28 * sh);
+    return base * (0.50 + 0.50 * ao) * (0.72 + 0.28 * sh);
   }
 
   float ndv = max(dot(n, v), 0.001);
-  float sh = calcSoftShadow(p + n * 0.008, Lkey, 2.4, useCubic);
-  float ao = calcAO(p, n, useCubic);
-
   vec3 albedo = vec3(0.8);
   vec3 F0 = vec3(0.04);
   float metalness = 0.0;
@@ -1316,25 +1707,24 @@ vec3 shadeSurface(vec3 p, vec3 n, vec3 v, bool useCubic, bool onSliceCap) {
   vec3 extraGlow = vec3(0.0);
 
   if (uMaterial == 0) {
-    // Forged 22k Champagne Gold & dark crevice patina
+    // Forged 22k Champagne Gold & dark antique crevice patina
     float micro = fbm3(p * 32.0);
-    albedo = mix(vec3(0.28, 0.20, 0.10), vec3(1.0, 0.78, 0.36), smoothstep(0.20, 0.85, ao));
+    albedo = mix(vec3(0.28, 0.20, 0.10), vec3(1.0, 0.78, 0.36), smoothstep(0.22, 0.86, ao));
     F0 = mix(vec3(0.96, 0.72, 0.32), vec3(1.0, 0.86, 0.50), micro * 0.35);
     metalness = 0.98;
-    roughness = 0.15 + 0.12 * micro + 0.10 * (1.0 - ao);
+    roughness = 0.14 + 0.11 * micro + 0.08 * (1.0 - ao);
   } else if (uMaterial == 1) {
-    // Sculpted Carrara Marble with subsurface scattering
+    // Sculpted Carrara Marble with subsurface wrap scatter
     float warp = fbm3(p * 4.5);
-    float vein = pow(max(1.0 - abs(sin((p.x * 5.2 + p.y * 3.8 + p.z * 2.9 + warp * 3.6))), 0.0), 9.0);
-    float fineVein = pow(max(1.0 - abs(sin((p.x * 11.0 - p.y * 6.5 + warp * 6.2))), 0.0), 14.0);
+    float vein = pow(max(1.0 - abs(sin(p.x * 5.2 + p.y * 3.8 + p.z * 2.9 + warp * 3.6)), 0.0), 9.0);
+    float fineVein = pow(max(1.0 - abs(sin(p.x * 11.0 - p.y * 6.5 + warp * 6.2)), 0.0), 14.0);
     albedo = mix(vec3(0.90, 0.88, 0.84), vec3(0.42, 0.44, 0.48), clamp(vein * 0.72 + fineVein * 0.38, 0.0, 0.85));
-    // Warm waxy marble subsurface wrap scatter
     float sss = pow(clamp(dot(-v, normalize(Lkey + n * 0.55)), 0.0, 1.0), 3.0);
     float wrap = max((dot(n, Lkey) + 0.55) / 1.55, 0.0);
     extraGlow += vec3(0.98, 0.80, 0.62) * (sss * 0.22 + wrap * 0.06) * (0.4 + 0.6 * ao);
     F0 = vec3(0.055);
     metalness = 0.0;
-    roughness = 0.18 + 0.10 * vein;
+    roughness = 0.17 + 0.10 * vein;
   } else if (uMaterial == 2) {
     // Machined Brushed Aerospace Titanium
     float grain = noise3(vec3(p.x * 18.0, p.y * 190.0, p.z * 18.0));
@@ -1342,9 +1732,9 @@ vec3 shadeSurface(vec3 p, vec3 n, vec3 v, bool useCubic, bool onSliceCap) {
     albedo = mix(vec3(0.48, 0.51, 0.56), vec3(0.76, 0.80, 0.85), 0.55 + 0.45 * ao);
     F0 = albedo * (0.94 + 0.12 * grain);
     metalness = 0.96;
-    roughness = 0.16 + 0.14 * grain + 0.08 * macro;
+    roughness = 0.15 + 0.13 * grain + 0.08 * macro;
   } else {
-    // Iridescent Ceramic Porcelain with thin-film Fresnel shift
+    // Ceramic Porcelain with thin-film Fresnel glaze
     float fres = pow(1.0 - ndv, 3.0);
     vec3 film = 0.55 + 0.45 * cos(6.28318 * (fres * 0.85 + vec3(0.0, 0.33, 0.67)));
     albedo = mix(vec3(0.92, 0.91, 0.94), film * 0.95, fres * 0.52);
@@ -1356,11 +1746,9 @@ vec3 shadeSurface(vec3 p, vec3 n, vec3 v, bool useCubic, bool onSliceCap) {
   vec3 r = reflect(-v, n);
   vec3 envSpec = sampleStudioEnv(r, roughness);
   vec3 envDiff = sampleStudioEnv(n, 0.85);
-
   vec3 Fenv = fresnelSchlickRough(ndv, F0, roughness);
   vec3 kD = (1.0 - Fenv) * (1.0 - metalness);
 
-  // Key light GGX
   vec3 Hk = normalize(Lkey + v);
   float ndlK = max(dot(n, Lkey), 0.0);
   float ndhK = max(dot(n, Hk), 0.0);
@@ -1369,7 +1757,6 @@ vec3 shadeSurface(vec3 p, vec3 n, vec3 v, bool useCubic, bool onSliceCap) {
   vec3 specK = (D_GGX(ndhK, roughness) * G_Smith(ndv, max(ndlK, 0.001), roughness) * Fk) / max(4.0 * ndv * max(ndlK, 0.001), 0.001);
   vec3 keyRadiance = vec3(2.45, 2.22, 1.92) * ndlK * sh;
 
-  // Rim light GGX
   vec3 Hr = normalize(Lrim + v);
   float ndlR = max(dot(n, Lrim), 0.0);
   float ndhR = max(dot(n, Hr), 0.0);
@@ -1377,215 +1764,110 @@ vec3 shadeSurface(vec3 p, vec3 n, vec3 v, bool useCubic, bool onSliceCap) {
   vec3 specR = (D_GGX(ndhR, roughness) * G_Smith(ndv, max(ndlR, 0.001), roughness) * Fr) / max(4.0 * ndv * max(ndlR, 0.001), 0.001);
   vec3 rimRadiance = vec3(0.95, 1.32, 1.85) * ndlR * (0.45 + 0.55 * ao);
 
-  // Fill bounce
   float ndlF = max(dot(n, Lfill), 0.0);
   vec3 fillDiff = (kD * albedo / PI) * vec3(0.45, 0.48, 0.56) * ndlF * ao;
 
   vec3 direct = (kD * albedo / PI + specK) * keyRadiance
               + (kD * albedo / PI * 0.4 + specR) * rimRadiance
               + fillDiff;
-
   vec3 ibl = kD * albedo * envDiff * 0.55 * ao
            + envSpec * Fenv * (0.35 + 0.65 * ao) * mix(0.65, 1.0, sh * 0.5 + 0.5);
 
-  // Subtle studio clearcoat glint on Porcelain
   if (uMaterial == 3) {
-    float cc = D_GGX(ndhK, 0.045) * 0.12 * ndlK * sh;
-    direct += vec3(1.0, 0.98, 0.95) * cc;
+    direct += vec3(1.0, 0.98, 0.95) * (D_GGX(ndhK, 0.045) * 0.12 * ndlK * sh);
   }
-
   return direct + ibl + extraGlow;
 }
 
 // -------------------------------------------------------------------------
-// Sphere-Trace Sculpture inside AABB
+// Reflective Chamfered Obsidian Studio Pedestal (real 3D PN-Patch / Tri geo!)
 // -------------------------------------------------------------------------
-struct TraceHit {
-  bool hit;
-  float t;
-  vec3 pos;
-  vec3 normal;
-  bool onSliceCap;
-};
-
-TraceHit traceVolume(vec3 ro, vec3 rd, bool useCubic) {
-  TraceHit res;
-  res.hit = false;
-  res.t = 1e9;
-  res.pos = vec3(0.0);
-  res.normal = vec3(0.0, 1.0, 0.0);
-  res.onSliceCap = false;
-
-  vec2 box = intersectBox(ro, rd, uBboxMin, uBboxMax);
-  float tStart = max(box.x, 0.0);
-  float tEnd = box.y;
-  if (tStart >= tEnd) return res;
-
-  // Clip ray interval directly against volumetric slicer plane
-  bool startedOnSlice = false;
-  if (uSliceActive != 0) {
-    float num = uSliceDist - dot(ro, uSliceNormal);
-    float den = dot(rd, uSliceNormal);
-    if (abs(den) > 1e-6) {
-      float tSlice = num / den;
-      if (den > 0.0) {
-        // Heading from solid-side into cut-air side
-        tEnd = min(tEnd, tSlice);
-      } else {
-        // Heading from cut-air side into solid side
-        if (tSlice > tStart) {
-          tStart = tSlice;
-          startedOnSlice = true;
-        }
-      }
-    } else if (num < 0.0) {
-      return res;
-    }
-    if (tStart >= tEnd) return res;
-  }
-
-  // If ray enters the slice plane already inside solid -> crisp cross-section cap!
-  if (startedOnSlice) {
-    vec3 sp = ro + rd * (tStart + 0.0005);
-    float sd = evalRawField(sp, useCubic);
-    if (sd <= 0.0) {
-      res.hit = true;
-      res.t = tStart;
-      res.pos = sp;
-      res.normal = normalize(uSliceNormal);
-      res.onSliceCap = true;
-      return res;
-    }
-  }
-
-  // Adaptive Sphere Tracing (Sigg & Hadwiger 8-tap inside loop!)
-  float t = tStart;
-  float bestH = 1e9;
-  float bestT = t;
-  const int MAX_STEPS = 144;
-  for (int i = 0; i < MAX_STEPS; i++) {
-    vec3 p = ro + rd * t;
-    float d = evalRawField(p, useCubic);
-    float eps = max(0.00018, 0.00038 * t);
-    if (d < bestH) {
-      bestH = d;
-      bestT = t;
-    }
-    if (d < eps) {
-      // Bisection polish (2 cheap steps) for razor-sharp surface at 80x zoom
-      float lo = max(tStart, t - max(0.015, d * 2.0));
-      float hi = t;
-      for (int b = 0; b < 3; b++) {
-        float mid = 0.5 * (lo + hi);
-        float dm = evalRawField(ro + rd * mid, useCubic);
-        if (dm < 0.0) hi = mid;
-        else lo = mid;
-      }
-      t = hi;
-      vec3 hp = ro + rd * t;
-      vec4 vg = useCubic ? evalTricubicValGrad(hp) : evalTrilinearValGrad(hp);
-      float gl = length(vg.xyz);
-      res.hit = true;
-      res.t = t;
-      res.pos = hp;
-      res.normal = gl > 1e-6 ? vg.xyz / gl : -rd;
-      return res;
-    }
-    // Slight conservative step (0.82) handles B-Spline overshoot & thin bevels
-    float stepLen = max(d * 0.82, eps * 1.15);
-    t += stepLen;
-    if (t > tEnd) break;
-  }
-
-  // Grazing near-miss snap prevents silhouette pinholes at extreme zoom
-  if (bestH < 0.0012 && bestT < tEnd) {
-    vec3 hp = ro + rd * bestT;
-    vec4 vg = useCubic ? evalTricubicValGrad(hp) : evalTrilinearValGrad(hp);
-    float gl = length(vg.xyz);
-    res.hit = true;
-    res.t = bestT;
-    res.pos = hp;
-    res.normal = gl > 1e-6 ? vg.xyz / gl : -rd;
-  }
-  return res;
-}
-
-// -------------------------------------------------------------------------
-// Obsidian Reflective Studio Pedestal
-// -------------------------------------------------------------------------
-vec3 shadePedestal(vec3 p, vec3 rd, bool useCubic) {
+vec3 shadePedestal(vec3 p, vec3 n, vec3 rd) {
   float rad = length(p.xz);
   vec3 v = -rd;
-  vec3 n = vec3(0.0, 1.0, 0.0);
   vec3 Lkey = normalize(vec3(0.62, 0.68, 0.40));
+  vec3 Lrim = normalize(vec3(-0.78, 0.36, -0.50));
 
-  // Brushed dark obsidian stone turntable disc (r <= 1.28) with subtle chamfer bezel
-  float discMask = smoothstep(1.29, 1.27, rad);
-  float rimRing = smoothstep(0.022, 0.006, abs(rad - 1.22));
-  float innerRing = smoothstep(0.012, 0.003, abs(rad - 0.90));
-  float micro = noise3(vec3(p.xz * 48.0, 1.7));
+  float topMask = smoothstep(0.84, 0.98, n.y);
+  float discMask = smoothstep(1.27, 1.24, rad) * topMask;
+  float rimRing = smoothstep(0.020, 0.005, abs(rad - 1.22)) * topMask;
+  float innerRing = smoothstep(0.012, 0.003, abs(rad - 0.90)) * topMask;
+  float micro = noise3(vec3(p.xz * 48.0, p.y * 12.0 + 1.7));
 
-  vec3 floorAlbedo = mix(vec3(0.014, 0.015, 0.019), vec3(0.028, 0.029, 0.036), discMask);
-  // Subtle concentric lathe rings on turntable
-  floorAlbedo *= 0.92 + 0.08 * sin(rad * 72.0) * discMask;
-  // Subtle brushed gold / obsidian accent trim ring
-  vec3 trimCol = (uMaterial == 0) ? vec3(0.75, 0.56, 0.25) : vec3(0.32, 0.36, 0.44);
-  floorAlbedo = mix(floorAlbedo, trimCol * 0.45, (rimRing * 0.65 + innerRing * 0.30));
+  vec3 floorAlbedo = mix(vec3(0.018, 0.019, 0.024), vec3(0.032, 0.033, 0.042), discMask);
+  // Subtle concentric CNC lathe grooves on turntable top
+  floorAlbedo *= 0.90 + 0.10 * sin(rad * 72.0) * discMask;
+  // Inlaid brushed gold / titanium trim rings
+  vec3 trimCol = (uMaterial == 0) ? vec3(0.95, 0.72, 0.30) : vec3(0.45, 0.50, 0.58);
+  float trimMask = clamp(rimRing * 0.85 + innerRing * 0.55, 0.0, 1.0);
+  floorAlbedo = mix(floorAlbedo, trimCol * 0.58, trimMask);
 
-  // Soft contact shadow directly cast by sculpture onto pedestal
-  float sh = calcSoftShadow(p + n * 0.01, Lkey, 2.8, useCubic);
-  vec3 aoProbe = p + n * 0.02;
-  vec3 aoClamped = clamp(aoProbe, uBboxMin, uBboxMax);
-  float aoDist = length(aoProbe - aoClamped) + max(0.0, evalField(aoClamped, useCubic));
-  float contactAO = smoothstep(0.0, 0.36, aoDist);
-  float baseLit = (0.38 + 0.62 * sh) * (0.28 + 0.72 * contactAO);
+  float sh = sampleShadowPCF(p, n, Lkey);
+  float contactAO = mix(0.62, 1.0, smoothstep(0.05, 0.72, rad));
+  float ndlK = max(dot(n, Lkey), 0.0);
+  float ndlR = max(dot(n, Lrim), 0.0);
+  float baseLit = (0.28 + 0.72 * ndlK * sh) * contactAO + ndlR * 0.22;
 
-  // Real raymarched mirror reflection of sculpture in obsidian surface
+  // Crisp studio GGX specular glint across the 45-deg chamfered obsidian rim!
+  float rough = mix(0.16 + 0.10 * micro, 0.24, trimMask);
+  vec3 F0 = mix(vec3(0.05), trimCol * 0.85, trimMask);
+  float ndv = max(dot(n, v), 0.001);
+  vec3 Hk = normalize(Lkey + v);
+  vec3 Hr = normalize(Lrim + v);
+  float specK = D_GGX(max(dot(n, Hk), 0.0), rough) * G_Smith(ndv, max(ndlK, 0.001), rough) / max(4.0 * ndv * max(ndlK, 0.001), 0.001);
+  float specR = D_GGX(max(dot(n, Hr), 0.0), rough) * G_Smith(ndv, max(ndlR, 0.001), rough) / max(4.0 * ndv * max(ndlR, 0.001), 0.001);
+  vec3 specCol = F0 * (specK * vec3(2.1, 1.9, 1.6) * ndlK * sh + specR * vec3(0.85, 1.15, 1.65) * ndlR);
+
+  // Planar mirror reflection sampled from half-res reflected pass (pure Nano-Dots on Dot side!)
   vec3 reflDir = reflect(rd, n);
-  vec3 reflCol = sampleStudioEnv(reflDir, 0.14 + 0.12 * micro) * 0.35;
-  TraceHit rh = traceVolume(p + n * 0.008, reflDir, useCubic);
-  if (rh.hit) {
-    reflCol = shadeSurface(rh.pos, rh.normal, -reflDir, useCubic, rh.onSliceCap);
-    // Soft distance fade on pedestal reflection
-    reflCol *= exp(-rh.t * 0.85);
+  vec3 reflEnv = sampleStudioEnv(reflDir, rough) * 0.34;
+  vec3 reflCol = reflEnv;
+  if (discMask > 0.01) {
+    vec2 blur = vec2(1.4 / uViewport.x, 1.4 / uViewport.y) * (0.6 + micro * 0.8);
+    vec4 r0 = texture(uReflTex, vUv);
+    vec4 r1 = texture(uReflTex, vUv + vec2( blur.x, 0.0));
+    vec4 r2 = texture(uReflTex, vUv + vec2(-blur.x, 0.0));
+    vec4 r3 = texture(uReflTex, vUv + vec2(0.0,  blur.y));
+    vec4 r4 = texture(uReflTex, vUv + vec2(0.0, -blur.y));
+    vec4 rSum = (r0 * 2.0 + r1 + r2 + r3 + r4) / 6.0;
+    reflCol = mix(reflEnv, rSum.rgb, clamp(rSum.a * 1.25 * discMask, 0.0, 1.0));
   }
 
-  float fres = 0.04 + 0.88 * pow(1.0 - max(dot(n, v), 0.0), 4.2);
-  float reflStrength = mix(0.14, 0.52, discMask);
-  vec3 col = floorAlbedo * baseLit + reflCol * fres * reflStrength;
-
-  // Fade outer studio floor seamlessly into dark cyclorama
-  float fog = exp(-rad * rad * 0.14);
-  vec3 bg = sampleBackdrop(rd);
-  return mix(bg, col, clamp(fog, 0.0, 1.0));
+  float fres = 0.06 + 0.88 * pow(1.0 - ndv, 3.8);
+  float reflStrength = mix(0.28, 0.62, discMask);
+  return floorAlbedo * baseLit + specCol * (0.55 + 0.45 * contactAO) + reflCol * fres * reflStrength;
 }
 
 void main() {
-  vec2 ndc = (vUv - 0.5) * uViewport;
-  vec3 ro = uCamPos;
-  vec3 rd = normalize(uCamFwd * uFocal + uCamRight * ndc.x + uCamUp * ndc.y);
+  ivec2 px = ivec2(gl_FragCoord.xy);
+  ivec2 maxPx = ivec2(uViewport) - ivec2(1);
 
-  bool useCubic = (uCompareMode == 0) || (uCompareMode == 2 && vUv.x < uSplitX);
+  vec3 nearP = unproject(vUv, 0.0);
+  vec3 farP = unproject(vUv, 1.0);
+  vec3 rd = normalize(farP - nearP);
 
-  // Trace sculpture and pedestal plane
-  TraceHit hit = traceVolume(ro, rd, useCubic);
-  float tPed = 1e9;
-  if (rd.y < -1e-4) {
-    float tp = (uPedestalY - ro.y) / rd.y;
-    if (tp > 0.001) tPed = tp;
-  }
+  // Nano-Dot side runs 1px depth-aware pinhole close; Raw Tri side is untouched hardware raster!
+  bool isDotSide = (uCompareMode == 1) || (uCompareMode == 0 && vUv.x < uSplitX);
+
+  vec4 g;
+  float depth;
+  vec2 sUv;
+  bool hit = fetchSampleWithGapClose(px, maxPx, isDotSide, g, depth, sUv);
 
   vec3 col;
-  if (hit.hit && hit.t <= tPed) {
-    col = shadeSurface(hit.pos, hit.normal, -rd, useCubic, hit.onSliceCap);
-  } else if (tPed < 1e8) {
-    vec3 pp = ro + rd * tPed;
-    col = shadePedestal(pp, rd, useCubic);
+  if (hit) {
+    vec3 wp = unproject(sUv, depth);
+    vec3 n = decodeNormal(g);
+    float matFlag = decodeHitFlag(g);
+    if (matFlag > 0.62 && matFlag < 0.88) {
+      col = shadePedestal(wp, n, rd);
+    } else {
+      col = shadeSurface(wp, n, -rd, matFlag, sUv);
+    }
   } else {
     col = sampleBackdrop(rd);
   }
 
-  // Subtle highlight glow lift before AgX
   float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
   if (lum > 1.35) {
     col += (col - vec3(1.35)) * 0.14;
@@ -1593,13 +1875,13 @@ void main() {
 
   vec3 finalRgb = agxTonemap(col);
 
-  // Subtle crisp divider line in Split-Screen comparison mode
-  if (uCompareMode == 2) {
+  // Razor-thin split divider line
+  if (uCompareMode == 0) {
     float pxDist = abs(vUv.x - uSplitX) * uViewport.x;
-    if (pxDist < 1.25) {
-      finalRgb = mix(finalRgb, vec3(0.95, 0.24, 0.34), 0.92);
-    } else if (pxDist < 3.0) {
-      finalRgb *= 0.65;
+    if (pxDist < 1.15) {
+      finalRgb = mix(finalRgb, vec3(0.95, 0.24, 0.34), 0.94);
+    } else if (pxDist < 2.6) {
+      finalRgb *= 0.62;
     }
   }
 
@@ -1619,8 +1901,29 @@ void main() {
     return sh;
   }
 
+  function linkProgram(gl, vsSrc, fsSrc, uniformNames) {
+    const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+    const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      const log = gl.getProgramInfoLog(prog) || "Program link failed";
+      gl.deleteProgram(prog);
+      throw new Error(`GLSL link failed: ${log}`);
+    }
+    const locs = {};
+    for (let i = 0; i < uniformNames.length; i++) {
+      locs[uniformNames[i]] = gl.getUniformLocation(prog, uniformNames[i]);
+    }
+    return { prog, u: locs };
+  }
+
   // -------------------------------------------------------------------------
-  // SVG-3D WebGL2 Controller
+  // SVG-3D v2 WebGL2 Dual-Pipeline Controller (Nano-Dot PN-Patch | Raw Tris)
   // -------------------------------------------------------------------------
   function createController(containerEl) {
     const root = document.createElement("div");
@@ -1631,33 +1934,30 @@ void main() {
     canvas.className = "svg3d-canvas";
     canvas.tabIndex = 0;
     canvas.style.cssText = "width:100%;height:100%;display:block;cursor:grab;";
-    canvas.setAttribute("aria-label", "SVG-3D C2 Tricubic B-Spline Studio Viewport");
+    canvas.setAttribute("aria-label", "SVG-3D v2 Bezier Nano-Dot Viewport");
 
-    // Minimal in-viewport HUD badge (top-left)
     const hudBadge = document.createElement("div");
     hudBadge.style.cssText =
       "position:absolute;top:10px;left:10px;padding:5px 10px;" +
-      "background:rgba(12,12,14,0.82);border:1px solid rgba(255,255,255,0.12);" +
+      "background:rgba(12,12,14,0.84);border:1px solid rgba(255,255,255,0.12);" +
       "border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;" +
       "font-size:11px;color:#f2f1f4;pointer-events:none;white-space:nowrap;" +
       "backdrop-filter:blur(6px);letter-spacing:0.01em;";
 
-    // Split-screen corner tags (shown only when uCompareMode === 2)
     const splitLeftTag = document.createElement("div");
     splitLeftTag.style.cssText =
       "position:absolute;top:40px;left:10px;padding:3px 7px;border-radius:3px;" +
-      "background:rgba(229,30,59,0.82);color:#fff;font:600 10px ui-monospace,monospace;" +
+      "background:rgba(229,30,59,0.84);color:#fff;font:600 10px ui-monospace,monospace;" +
       "pointer-events:none;display:none;";
-    splitLeftTag.textContent = "\u2190 SVG-3D (C\u00b2 Infinite)";
+    splitLeftTag.textContent = "\u2190 Nano-Dot SVG-3D (Cubic B\u00e9zier)";
 
     const splitRightTag = document.createElement("div");
     splitRightTag.style.cssText =
       "position:absolute;top:40px;right:10px;padding:3px 7px;border-radius:3px;" +
-      "background:rgba(20,20,26,0.84);border:1px solid rgba(255,255,255,0.18);color:#c8c8d4;" +
+      "background:rgba(20,20,26,0.86);border:1px solid rgba(255,255,255,0.18);color:#c8c8d4;" +
       "font:600 10px ui-monospace,monospace;pointer-events:none;display:none;";
-    splitRightTag.textContent = "Trilinear Voxel (C\u2070) \u2192";
+    splitRightTag.textContent = "Raw Blender Tris \u2192";
 
-    // Drag & Drop Blender .obj overlay
     const dropOverlay = document.createElement("div");
     dropOverlay.style.cssText =
       "position:absolute;inset:12px;display:none;align-items:center;justify-content:center;" +
@@ -1665,8 +1965,8 @@ void main() {
       "border:2px dashed #e51e3b;border-radius:8px;color:#f2f1f4;" +
       "font-family:ui-sans-serif,system-ui,sans-serif;pointer-events:none;z-index:4;";
     dropOverlay.innerHTML =
-      "<strong style='font-size:15px;'>Drop Blender .obj</strong>" +
-      "<span style='font-size:12px;color:#9898a6;'>Converts live in-browser into C\u00b2 Tricubic B-Spline SVG-3D</span>";
+      "<strong style='font-size:15px;'>Drop Blender .obj or .v3p</strong>" +
+      "<span style='font-size:12px;color:#9898a6;'>Converts live with 32\u00b0 crease-split Cubic B\u00e9zier PN-Patches</span>";
 
     root.appendChild(canvas);
     root.appendChild(hudBadge);
@@ -1676,28 +1976,81 @@ void main() {
     containerEl.appendChild(root);
 
     let gl = null;
-    let program = null;
-    let vao = null;
-    let volTex = null;
-    let rawVolTex = null;
-    let uniforms = {};
-    let currentVol = null;
+    let useOctNormal = false;
+    let dotProg = null;
+    let dotMirrorProg = null;
+    let triProg = null;
+    let shadowProg = null;
+    let mirrorProg = null;
+    let resolveProg = null;
+
+    let patchTex = null;
+    let dotVao = null;
+    let dotInstVbo = null;
+    let triVao = null;
+    let triVbo = null;
+    let fsVao = null;
+
+    let gbufFbo = null;
+    let gbufColorTex = null;
+    let gbufDepthTex = null;
+    let gbufW = 0;
+    let gbufH = 0;
+
+    let reflFbo = null;
+    let reflColorTex = null;
+    let reflDepthRb = null;
+    let reflW = 0;
+    let reflH = 0;
+
+    let shadowFbo = null;
+    let shadowDepthTex = null;
+    let shadowDirty = true;
+
+    let currentSet = null;
+    let tierBuckets = [];
+    let tierCounts = new Int32Array(DOT_TIERS.length);
     let ready = false;
     let initPromise = null;
     let visible = false;
     let heroLoadAttempted = false;
 
-    // Studio State
-    let materialIdx = 0; // Forged Gold & Obsidian
-    let compareIdx = 0;  // SVG-3D C^2 Infinite
+    // Reusable matrix buffers
+    const matView = new Float32Array(16);
+    const matProj = new Float32Array(16);
+    const matVP = new Float32Array(16);
+    const matInvVP = new Float32Array(16);
+    const matLightView = new Float32Array(16);
+    const matLightProj = new Float32Array(16);
+    const matLightVP = new Float32Array(16);
+    const frustumPlanes = new Float32Array(24);
+
+    // Precompute key light ortho matrix
+    const lightDir = [0.62, 0.68, 0.40];
+    const lightLen = Math.hypot(lightDir[0], lightDir[1], lightDir[2]);
+    mat4LookAt(
+      matLightView,
+      [(lightDir[0] / lightLen) * 3.5, (lightDir[1] / lightLen) * 3.5, (lightDir[2] / lightLen) * 3.5],
+      [0, 0, 0],
+      [0, 1, 0]
+    );
+    mat4Ortho(matLightProj, -1.25, 1.25, -1.25, 1.25, 0.5, 7.5);
+    mat4Mul(matLightVP, matLightProj, matLightView);
+
+    // Studio State (Default = Split-Screen Dot | Tri so Cinder sees Dot == Tri immediately!)
+    let materialIdx = 0;
+    let compareIdx = 0; // 0 = Split: Dot | Tri
     let splitX = 0.5;
     let sliceActive = false;
     let showcaseActive = false;
     let showcaseTime = 0.0;
     let animTime = 0.0;
-    let isLoadingObj = false;
+    let isLoading = false;
     let loadingMsg = "";
     let lastFps = 0;
+    let lastDotsDrawn = 0;
+    let lastVisiblePatches = 0;
+    let lastMaxTierS = 0;
     let fpsFrames = 0;
     let fpsAccum = 0;
     let lastHudUpdate = 0;
@@ -1705,13 +2058,13 @@ void main() {
     // Camera Orbit + Extreme Macro Zoom (1x .. 80x)
     let yaw = 0.52;
     let pitch = 0.28;
-    let zoom = 1.0;        // 1.0 = full hero shot, 80.0 = extreme macro bevel
+    let zoom = 1.0;
     let targetZoom = 1.0;
     let macroStepIdx = 0;
-    const MACRO_STEPS = [1.0, 4.0, 12.0, 28.0, 60.0];
+    const MACRO_STEPS = [1.0, 4.0, 12.0, 28.0, 60.0, 80.0];
     let camTarget = [0.0, 0.0, 0.0];
-    let macroAnchor = [0.15, 0.22, 0.62];
-    let macroNormal = [0.22, 0.30, 0.92];
+    let macroAnchor = [0.22, 0.14, 0.62];
+    let macroNormal = [0.32, 0.25, 0.91];
     let pedestalY = -0.80;
 
     function resetCamera() {
@@ -1725,44 +2078,250 @@ void main() {
       splitX = 0.5;
     }
 
-    function uploadVolume(vol) {
+    function ensureRenderTargets(cw, ch) {
+      if (gbufW === cw && gbufH === ch && gbufFbo && reflFbo) return;
+      gbufW = cw;
+      gbufH = ch;
+
+      if (!gbufFbo) gbufFbo = gl.createFramebuffer();
+      if (!gbufColorTex) gbufColorTex = gl.createTexture();
+      if (!gbufDepthTex) gbufDepthTex = gl.createTexture();
+
+      gl.bindTexture(gl.TEXTURE_2D, gbufColorTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      if (!useOctNormal) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, cw, ch, 0, gl.RGBA, gl.HALF_FLOAT, null);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cw, ch, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      }
+
+      gl.bindTexture(gl.TEXTURE_2D, gbufDepthTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.NONE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, cw, ch, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, gbufFbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gbufColorTex, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, gbufDepthTex, 0);
+      if (!useOctNormal && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        useOctNormal = true;
+        gl.bindTexture(gl.TEXTURE_2D, gbufColorTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cw, ch, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      }
+
+      // Half-res planar reflection FBO
+      reflW = Math.max(160, cw >> 1);
+      reflH = Math.max(90, ch >> 1);
+      if (!reflFbo) reflFbo = gl.createFramebuffer();
+      if (!reflColorTex) reflColorTex = gl.createTexture();
+      if (!reflDepthRb) reflDepthRb = gl.createRenderbuffer();
+
+      gl.bindTexture(gl.TEXTURE_2D, reflColorTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        useOctNormal ? gl.RGBA8 : gl.RGBA16F,
+        reflW,
+        reflH,
+        0,
+        gl.RGBA,
+        useOctNormal ? gl.UNSIGNED_BYTE : gl.HALF_FLOAT,
+        null
+      );
+
+      gl.bindRenderbuffer(gl.RENDERBUFFER, reflDepthRb);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, reflW, reflH);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, reflFbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, reflColorTex, 0);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, reflDepthRb);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+
+    function ensureShadowTarget() {
+      if (shadowFbo) return;
+      shadowFbo = gl.createFramebuffer();
+      shadowDepthTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, shadowDepthTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.NONE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, 1024, 1024, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowDepthTex, 0);
+      gl.drawBuffers([gl.NONE]);
+      gl.readBuffer(gl.NONE);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+
+    function uploadPatchSet(set) {
       if (!gl) return;
-      currentVol = vol;
-      pedestalY = vol.pedestalY;
-      macroAnchor = vol.macroAnchor.slice();
-      macroNormal = vol.macroNormal.slice();
+      currentSet = set;
+      pedestalY = set.pedestalY;
+      macroAnchor = set.macroAnchor.slice();
+      macroNormal = set.macroNormal.slice();
+      shadowDirty = true;
 
-      const [rx, ry, rz] = vol.res;
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
+      const pc = set.patchCount;
+      // Allocate per-tier JS bucket arrays
+      tierBuckets = DOT_TIERS.map(() => new Int32Array(pc));
 
-      // Schoenberg variation-diminishing C^2 cubic B-Spline control points (raw SDF):
-      // eliminates Gibbs ringing across thin-tube medial-axis cusps while keeping the
-      // exact same Sigg & Hadwiger 8-tap C^2 tricubic B-Spline reconstruction.
-      const halfRaw = floatsToHalfArray(vol.rawSdf);
+      // 1. Pack patches into RGBA32F Data Texture (PATCHES_PER_ROW * 6 wide; texel0.w = matFlag)
+      const texW = PATCHES_PER_ROW * 6;
+      const texH = Math.ceil(pc / PATCHES_PER_ROW);
+      const texData = new Float32Array(texW * texH * 4);
+      const pArr = set.patches;
+      const mArr = set.matFlags;
+      for (let i = 0; i < pc; i++) {
+        const row = i >> 8;
+        const col = (i & 255) * 6;
+        const srcO = i * 18;
+        const flag = mArr[i];
+        for (let k = 0; k < 6; k++) {
+          const dstO = (row * texW + col + k) * 4;
+          texData[dstO + 0] = pArr[srcO + k * 3 + 0];
+          texData[dstO + 1] = pArr[srcO + k * 3 + 1];
+          texData[dstO + 2] = pArr[srcO + k * 3 + 2];
+          texData[dstO + 3] = flag;
+        }
+      }
 
-      // 1. Variation-diminishing C^2 B-Spline texture (R16F, GL_LINEAR -> 8-tap Sigg & Hadwiger)
-      if (!volTex) volTex = gl.createTexture();
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_3D, volTex);
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
-      gl.texImage3D(gl.TEXTURE_3D, 0, gl.R16F, rx, ry, rz, 0, gl.RED, gl.HALF_FLOAT, halfRaw);
+      if (!patchTex) patchTex = gl.createTexture();
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      gl.bindTexture(gl.TEXTURE_2D, patchTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, texW, texH, 0, gl.RGBA, gl.FLOAT, texData);
 
-      // 2. Raw SDF sample texture (R16F, GL_LINEAR -> authentic C^0 trilinear comparison)
-      if (!rawVolTex) rawVolTex = gl.createTexture();
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_3D, rawVolTex);
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
-      gl.texImage3D(gl.TEXTURE_3D, 0, gl.R16F, rx, ry, rz, 0, gl.RED, gl.HALF_FLOAT, halfRaw);
+      // Dynamic instanced patch-ID buffer for Nano-Dot pass
+      if (!dotVao) dotVao = gl.createVertexArray();
+      if (!dotInstVbo) dotInstVbo = gl.createBuffer();
+      gl.bindVertexArray(dotVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, dotInstVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, pc * 4, gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribIPointer(0, 1, gl.INT, 4, 0);
+      gl.vertexAttribDivisor(0, 1);
 
+      // 2. Pack raw interleaved triangle VBO (pos.xyz, nrm.xyz, matFlag) = 7 floats / vert
+      const triData = new Float32Array(pc * 21);
+      for (let i = 0; i < pc; i++) {
+        const s = i * 18;
+        const flag = mArr[i];
+        for (let v = 0; v < 3; v++) {
+          const d = i * 21 + v * 7;
+          triData[d + 0] = pArr[s + v * 3 + 0];
+          triData[d + 1] = pArr[s + v * 3 + 1];
+          triData[d + 2] = pArr[s + v * 3 + 2];
+          triData[d + 3] = pArr[s + 9 + v * 3 + 0];
+          triData[d + 4] = pArr[s + 9 + v * 3 + 1];
+          triData[d + 5] = pArr[s + 9 + v * 3 + 2];
+          triData[d + 6] = flag;
+        }
+      }
+
+      if (!triVao) triVao = gl.createVertexArray();
+      if (!triVbo) triVbo = gl.createBuffer();
+      gl.bindVertexArray(triVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, triVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, triData, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 28, 12);
+      gl.enableVertexAttribArray(2);
+      gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 28, 24);
+
+      gl.bindVertexArray(null);
       updateHudText(true);
+    }
+
+    // Fast per-frame CPU frustum cull + adaptive zoom density bucketing
+    function cullAndBucketPatches(eye, fwd, focalPx, maxBudget, mirrorMode) {
+      const budget = maxBudget || MAX_TOTAL_DOTS;
+      const pc = mirrorMode ? currentSet.sculpPatchCount : currentSet.patchCount;
+      const aabbs = currentSet.aabbs;
+      const spheres = currentSet.spheres;
+      const p0x = frustumPlanes[0], p0y = frustumPlanes[1], p0z = frustumPlanes[2], p0w = frustumPlanes[3];
+      const p1x = frustumPlanes[4], p1y = frustumPlanes[5], p1z = frustumPlanes[6], p1w = frustumPlanes[7];
+      const p2x = frustumPlanes[8], p2y = frustumPlanes[9], p2z = frustumPlanes[10], p2w = frustumPlanes[11];
+      const p3x = frustumPlanes[12], p3y = frustumPlanes[13], p3z = frustumPlanes[14], p3w = frustumPlanes[15];
+      const p4x = frustumPlanes[16], p4y = frustumPlanes[17], p4z = frustumPlanes[18], p4w = frustumPlanes[19];
+      const p5x = frustumPlanes[20], p5y = frustumPlanes[21], p5z = frustumPlanes[22], p5w = frustumPlanes[23];
+
+      const ex = eye[0], ey = eye[1], ez = eye[2];
+      const fx = fwd[0], fy = fwd[1], fz = fwd[2];
+      const ped2 = 2.0 * pedestalY;
+
+      tierCounts.fill(0);
+      let visibleCount = 0;
+
+      for (let i = 0; i < pc; i++) {
+        const ao = i * 6;
+        const bx0 = aabbs[ao + 0];
+        const by0 = mirrorMode ? (ped2 - aabbs[ao + 4]) : aabbs[ao + 1];
+        const bz0 = aabbs[ao + 2];
+        const bx1 = aabbs[ao + 3];
+        const by1 = mirrorMode ? (ped2 - aabbs[ao + 1]) : aabbs[ao + 4];
+        const bz1 = aabbs[ao + 5];
+
+        if (p0x * (p0x > 0 ? bx1 : bx0) + p0y * (p0y > 0 ? by1 : by0) + p0z * (p0z > 0 ? bz1 : bz0) + p0w < 0) continue;
+        if (p1x * (p1x > 0 ? bx1 : bx0) + p1y * (p1y > 0 ? by1 : by0) + p1z * (p1z > 0 ? bz1 : bz0) + p1w < 0) continue;
+        if (p2x * (p2x > 0 ? bx1 : bx0) + p2y * (p2y > 0 ? by1 : by0) + p2z * (p2z > 0 ? bz1 : bz0) + p2w < 0) continue;
+        if (p3x * (p3x > 0 ? bx1 : bx0) + p3y * (p3y > 0 ? by1 : by0) + p3z * (p3z > 0 ? bz1 : bz0) + p3w < 0) continue;
+        if (p4x * (p4x > 0 ? bx1 : bx0) + p4y * (p4y > 0 ? by1 : by0) + p4z * (p4z > 0 ? bz1 : bz0) + p4w < 0) continue;
+        if (p5x * (p5x > 0 ? bx1 : bx0) + p5y * (p5y > 0 ? by1 : by0) + p5z * (p5z > 0 ? bz1 : bz0) + p5w < 0) continue;
+
+        const so = i * 4;
+        const cx = spheres[so + 0];
+        const cy = mirrorMode ? (ped2 - spheres[so + 1]) : spheres[so + 1];
+        const cz = spheres[so + 2];
+        const maxEdge = spheres[so + 3];
+        const zCam = Math.max(0.02, (cx - ex) * fx + (cy - ey) * fy + (cz - ez) * fz);
+        const edgePx = (maxEdge * focalPx) / zCam;
+
+        let tier = DOT_TIERS.length - 1;
+        for (let t = 0; t < DOT_TIERS.length - 1; t++) {
+          if (edgePx <= DOT_TIERS[t].maxPx) {
+            tier = t;
+            break;
+          }
+        }
+        tierBuckets[tier][tierCounts[tier]++] = i;
+        visibleCount++;
+      }
+
+      let totalDots = 0;
+      for (let t = 0; t < DOT_TIERS.length; t++) {
+        totalDots += tierCounts[t] * DOT_TIERS[t].k;
+      }
+      let tierShift = 0;
+      while (totalDots > budget && tierShift < 4) {
+        tierShift++;
+        totalDots = 0;
+        for (let t = 0; t < DOT_TIERS.length; t++) {
+          const eff = Math.max(0, t - tierShift);
+          totalDots += tierCounts[t] * DOT_TIERS[eff].k;
+        }
+      }
+      if (!maxBudget) lastVisiblePatches = visibleCount;
+      return tierShift;
     }
 
     function updateHudText(force) {
@@ -1770,38 +2329,40 @@ void main() {
       if (!force && now - lastHudUpdate < 160) return;
       lastHudUpdate = now;
 
-      if (isLoadingObj) {
+      if (isLoading) {
         hudBadge.textContent = loadingMsg || "Converting Blender .obj...";
-      } else if (currentVol) {
-        const srcText = currentVol.srcTriangles > 0
-          ? `Blender Source: ${currentVol.srcTriangles.toLocaleString()} tris`
-          : `Procedural ${currentVol.res[0]}\u00b3 B-Spline`;
-        const modeTxt = compareIdx === 0 ? "C\u00b2 Infinite" : compareIdx === 1 ? "Voxel C\u2070" : "Split C\u00b2 | C\u2070";
-        hudBadge.textContent = `${srcText} \u2192 0 runtime tris (${modeTxt}) | Zoom: ${zoom.toFixed(1)}\u00d7 | FPS: ${lastFps || "--"}`;
+      } else if (currentSet) {
+        const srcTxt = currentSet.srcHighpolyTris > currentSet.sculpPatchCount
+          ? `Src ${currentSet.srcHighpolyTris.toLocaleString()}`
+          : `PN ${currentSet.sculpPatchCount.toLocaleString()}p`;
+        const dotsTxt = lastDotsDrawn >= 1e6
+          ? `${(lastDotsDrawn / 1e6).toFixed(2)}M`
+          : `${Math.round(lastDotsDrawn / 1000)}K`;
+        const modeTxt = compareIdx === 0 ? "Split Dot|Tri" : compareIdx === 1 ? "Nano-Dot (0 tris!)" : "Raw Tris";
+        hudBadge.textContent = `${srcTxt} \u2192 ${currentSet.sculpPatchCount.toLocaleString()}+${currentSet.pedestalPatchCount.toLocaleString()}p | ${dotsTxt} dots (S\u2264${lastMaxTierS}) | ${modeTxt} | ${zoom.toFixed(1)}\u00d7 | ${lastFps || "--"} FPS`;
       } else {
-        hudBadge.textContent = "Initializing WebGL2 SVG-3D...";
+        hudBadge.textContent = "Initializing SVG-3D v2 Nano-Dot...";
       }
 
-      const showSplit = compareIdx === 2 && visible;
+      const showSplit = compareIdx === 0 && visible;
       splitLeftTag.style.display = showSplit ? "block" : "none";
       splitRightTag.style.display = showSplit ? "block" : "none";
     }
 
-    async function tryLoadHeroV3D() {
+    async function tryLoadHeroV3P() {
       if (heroLoadAttempted) return;
       heroLoadAttempted = true;
       try {
-        const resp = await fetch("./assets/blender_hero.v3d");
+        const resp = await fetch("./assets/blender_hero.v3p");
         if (!resp.ok) return;
         const buf = await resp.arrayBuffer();
-        const vol = parseV3D(buf);
-        // Only swap if user hasn't already dragged in a custom .obj
-        if (currentVol && currentVol.isProcedural) {
-          uploadVolume(vol);
+        const set = parseV3P(buf, "Blender Hero (.v3p)");
+        if (currentSet && currentSet.isProcedural) {
+          uploadPatchSet(set);
           resetCamera();
         }
       } catch (_err) {
-        // Silent fallback: procedural B-Spline gyroscope stays active cleanly.
+        // Fallback crisp procedural PN-Patch gyroscope stays live cleanly.
       }
     }
 
@@ -1809,47 +2370,72 @@ void main() {
       gl = canvas.getContext("webgl2", {
         antialias: false,
         alpha: false,
-        depth: false,
+        depth: true,
         stencil: false,
         powerPreference: "high-performance",
         preserveDrawingBuffer: false,
       });
       if (!gl) {
-        throw new Error("WebGL2 is required for SVG-3D 3D texture raytracing");
+        throw new Error("WebGL2 is required for SVG-3D v2 Nano-Dot viewer");
       }
 
-      const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
-      const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
-      program = gl.createProgram();
-      gl.attachShader(program, vs);
-      gl.attachShader(program, fs);
-      gl.linkProgram(program);
-      gl.deleteShader(vs);
-      gl.deleteShader(fs);
-      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-        const log = gl.getProgramInfoLog(program) || "Program link failed";
-        throw new Error(`SVG-3D shader link error: ${log}`);
-      }
+      // Check float/half-float FBO support for banding-free G-Buffer normals
+      const hasFloat = Boolean(gl.getExtension("EXT_color_buffer_float"));
+      const hasHalf = Boolean(gl.getExtension("EXT_color_buffer_half_float"));
+      useOctNormal = !(hasFloat || hasHalf);
 
-      vao = gl.createVertexArray();
-      gl.useProgram(program);
+      dotProg = linkProgram(gl, DOT_VERT_SRC, GBUF_FRAG_SRC, [
+        "uPatchTex", "uViewProj", "uViewport", "uCamPos", "uSubdiv",
+        "uOctNormal", "uIsPoints", "uSliceActive", "uSliceNormal",
+        "uSliceDist", "uMirrorMode", "uPedestalY", "uPointScale",
+      ]);
 
-      const uNames = [
-        "uVolTex", "uRawVolTex", "uRes", "uBboxMin", "uBboxMax", "uViewport",
-        "uCamPos", "uCamRight", "uCamUp", "uCamFwd", "uFocal", "uPedestalY",
-        "uTime", "uMaterial", "uCompareMode", "uSplitX", "uSliceActive",
-        "uSliceNormal", "uSliceDist",
-      ];
-      uniforms = {};
-      for (const name of uNames) {
-        uniforms[name] = gl.getUniformLocation(program, name);
-      }
-      gl.uniform1i(uniforms.uVolTex, 0);
-      gl.uniform1i(uniforms.uRawVolTex, 1);
+      dotMirrorProg = linkProgram(gl, DOT_VERT_SRC, MIRROR_FRAG_SRC, [
+        "uPatchTex", "uViewProj", "uViewport", "uCamPos", "uSubdiv",
+        "uMaterial", "uSliceActive", "uSliceNormal", "uSliceDist",
+        "uMirrorMode", "uPedestalY", "uPointScale",
+      ]);
 
-      // Immediately bake and display procedural B-Spline gyroscope so frame 1 is instant
-      const gyro = buildProceduralGyroVolume(96);
-      uploadVolume(gyro);
+      triProg = linkProgram(gl, TRI_VERT_SRC, GBUF_FRAG_SRC, [
+        "uViewProj", "uCamPos", "uOctNormal", "uIsPoints",
+        "uSliceActive", "uSliceNormal", "uSliceDist",
+        "uMirrorMode", "uPedestalY",
+      ]);
+
+      shadowProg = linkProgram(gl, SHADOW_VERT_SRC, SHADOW_FRAG_SRC, [
+        "uLightVP", "uSliceActive", "uSliceNormal", "uSliceDist",
+      ]);
+
+      mirrorProg = linkProgram(gl, TRI_VERT_SRC, MIRROR_FRAG_SRC, [
+        "uViewProj", "uCamPos", "uMaterial", "uSliceActive",
+        "uSliceNormal", "uSliceDist", "uMirrorMode", "uPedestalY",
+      ]);
+
+      resolveProg = linkProgram(gl, FULLSCREEN_VERT_SRC, RESOLVE_FRAG_SRC, [
+        "uGbufTex", "uDepthTex", "uShadowTex", "uReflTex",
+        "uInvViewProj", "uLightVP", "uViewport", "uCamPos",
+        "uPedestalY", "uMaterial", "uCompareMode", "uSplitX",
+        "uOctNormal", "uSliceActive", "uSliceNormal", "uSliceDist",
+      ]);
+
+      gl.useProgram(resolveProg.prog);
+      gl.uniform1i(resolveProg.u.uGbufTex, 0);
+      gl.uniform1i(resolveProg.u.uDepthTex, 1);
+      gl.uniform1i(resolveProg.u.uShadowTex, 2);
+      gl.uniform1i(resolveProg.u.uReflTex, 3);
+
+      gl.useProgram(dotProg.prog);
+      gl.uniform1i(dotProg.u.uPatchTex, 0);
+
+      gl.useProgram(dotMirrorProg.prog);
+      gl.uniform1i(dotMirrorProg.u.uPatchTex, 0);
+
+      fsVao = gl.createVertexArray();
+      ensureShadowTarget();
+
+      // Instant frame 1: crisp procedural CNC-machined PN-Patch gyroscope!
+      const gyro = buildProceduralGyroPatches();
+      uploadPatchSet(gyro);
       ready = true;
     }
 
@@ -1857,13 +2443,13 @@ void main() {
       if (initPromise) return initPromise;
       initPromise = Promise.resolve().then(() => {
         initGl();
-        tryLoadHeroV3D();
+        tryLoadHeroV3P();
         return {
           kind: "webgl2",
           shortLabel: "WebGL2",
-          label: "WebGL2 R16F TEXTURE_3D",
+          label: "WebGL2 PN-Patch Nano-Dot",
           adapterName: gl ? (gl.getParameter(gl.RENDERER) || "WebGL2 GPU") : "GPU",
-          features: "8-Tap C\u00b2 Tricubic B-Spline",
+          features: "Vlachos Cubic B\u00e9zier + Split Dot|Tri",
         };
       });
       return initPromise;
@@ -1875,7 +2461,7 @@ void main() {
       updateHudText(true);
     }
 
-    // Drag & Drop Blender .obj handlers on viewport root
+    // Drag & Drop Blender .obj / .v3p
     let dragDepth = 0;
     root.addEventListener("dragenter", (ev) => {
       ev.preventDefault();
@@ -1897,56 +2483,51 @@ void main() {
       const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
       if (!file) return;
       const lower = file.name.toLowerCase();
-      if (lower.endsWith(".v3d")) {
+      if (lower.endsWith(".v3p")) {
         try {
-          isLoadingObj = true;
+          isLoading = true;
           loadingMsg = `Loading ${file.name}...`;
           updateHudText(true);
           const buf = await file.arrayBuffer();
-          const vol = parseV3D(buf);
-          vol.label = file.name;
-          uploadVolume(vol);
+          const set = parseV3P(buf, file.name);
+          uploadPatchSet(set);
           resetCamera();
         } catch (err) {
-          loadingMsg = `V3D load error: ${err.message}`;
+          loadingMsg = `V3P error: ${err.message}`;
           updateHudText(true);
-          setTimeout(() => { isLoadingObj = false; updateHudText(true); }, 2500);
+          setTimeout(() => { isLoading = false; updateHudText(true); }, 2600);
           return;
         }
-        isLoadingObj = false;
+        isLoading = false;
         updateHudText(true);
         return;
       }
       if (!lower.endsWith(".obj")) {
-        loadingMsg = "Drop a .obj or .v3d file exported from Blender";
-        isLoadingObj = true;
+        isLoading = true;
+        loadingMsg = "Drop a .obj or .v3p file exported from Blender";
         updateHudText(true);
-        setTimeout(() => { isLoadingObj = false; updateHudText(true); }, 2200);
+        setTimeout(() => { isLoading = false; updateHudText(true); }, 2200);
         return;
       }
 
-      isLoadingObj = true;
-      loadingMsg = `Parsing ${file.name}...`;
+      isLoading = true;
+      loadingMsg = `Building 32\u00b0 crease-split PN-Patches for ${file.name}...`;
       updateHudText(true);
       try {
         const text = await file.text();
-        const vol = await convertObjToVolume(file.name, text, (msg) => {
-          loadingMsg = msg;
-          updateHudText(true);
-        });
-        uploadVolume(vol);
+        const set = buildPatchesFromObj(file.name, text, DEFAULT_CREASE_DEG);
+        uploadPatchSet(set);
         resetCamera();
       } catch (err) {
         loadingMsg = `OBJ error: ${err.message}`;
         updateHudText(true);
-        setTimeout(() => { isLoadingObj = false; updateHudText(true); }, 2800);
+        setTimeout(() => { isLoading = false; updateHudText(true); }, 2800);
         return;
       }
-      isLoadingObj = false;
+      isLoading = false;
       updateHudText(true);
     });
 
-    // Mouse wheel macro zoom (1x .. 80x)
     canvas.addEventListener("wheel", (ev) => {
       ev.preventDefault();
       showcaseActive = false;
@@ -1954,9 +2535,8 @@ void main() {
       targetZoom = Math.max(1.0, Math.min(80.0, targetZoom * factor));
     }, { passive: false });
 
-    // Subtle pointer move updates split divider when Shift held in split mode
     canvas.addEventListener("mousemove", (ev) => {
-      if (compareIdx === 2 && ev.shiftKey) {
+      if (compareIdx === 0 && ev.shiftKey) {
         const rect = canvas.getBoundingClientRect();
         if (rect.width > 0) {
           splitX = Math.max(0.05, Math.min(0.95, (ev.clientX - rect.left) / rect.width));
@@ -1967,72 +2547,217 @@ void main() {
     function computeCamera(dtSec) {
       if (showcaseActive) {
         showcaseTime += dtSec;
-        // 12s cinematic orbit + smooth 28x macro dive onto curved bevel & back
-        const phase = (showcaseTime % 12.0) / 12.0;
-        const dive = Math.pow(Math.sin(phase * Math.PI), 2.4);
-        yaw += dtSec * (0.42 * (1.0 - dive * 0.65));
+        const phase = (showcaseTime % 14.0) / 14.0;
+        const dive = Math.pow(Math.sin(phase * Math.PI), 2.2);
+        yaw += dtSec * (0.38 * (1.0 - dive * 0.72));
         pitch = 0.28 + Math.sin(phase * Math.PI * 2.0) * 0.08;
-        targetZoom = 1.0 + dive * 27.0;
+        targetZoom = 1.0 + dive * 34.0;
         zoom += (targetZoom - zoom) * Math.min(1.0, dtSec * 4.5);
       } else {
         zoom += (targetZoom - zoom) * Math.min(1.0, dtSec * 8.5);
       }
 
-      // Smoothly blend camera target from origin (1x hero) to high-curvature bevel macroAnchor (80x)
-      const zoomBlend = Math.min(1.0, Math.max(0.0, (Math.log(zoom) / Math.log(12.0))));
+      const zoomBlend = Math.min(1.0, Math.max(0.0, Math.log(zoom) / Math.log(12.0)));
       camTarget[0] = macroAnchor[0] * zoomBlend;
       camTarget[1] = macroAnchor[1] * zoomBlend;
       camTarget[2] = macroAnchor[2] * zoomBlend;
 
-      // Combine user orbit angles with macroAnchor surface normal direction when diving close
-      const dist = 2.65 / Math.pow(zoom, 0.78);
+      const dist = 2.65 / Math.pow(zoom, 0.84);
       const cp = Math.cos(pitch);
       const sp = Math.sin(pitch);
-      const orbitDir = [
-        Math.sin(yaw) * cp,
-        sp,
-        Math.cos(yaw) * cp,
-      ];
-      // Blend slightly toward outward normal at high zoom so we never dive behind the bevel
-      const nx = macroNormal[0], ny = macroNormal[1], nz = macroNormal[2];
-      let dx = orbitDir[0] * (1.0 - zoomBlend * 0.55) + nx * (zoomBlend * 0.55);
-      let dy = orbitDir[1] * (1.0 - zoomBlend * 0.55) + ny * (zoomBlend * 0.55);
-      let dz = orbitDir[2] * (1.0 - zoomBlend * 0.55) + nz * (zoomBlend * 0.55);
+      let dx = Math.sin(yaw) * cp;
+      let dy = sp;
+      let dz = Math.cos(yaw) * cp;
+      dx = dx * (1.0 - zoomBlend * 0.52) + macroNormal[0] * (zoomBlend * 0.52);
+      dy = dy * (1.0 - zoomBlend * 0.52) + macroNormal[1] * (zoomBlend * 0.52);
+      dz = dz * (1.0 - zoomBlend * 0.52) + macroNormal[2] * (zoomBlend * 0.52);
       const dl = Math.hypot(dx, dy, dz) || 1.0;
       dx /= dl; dy /= dl; dz /= dl;
 
       const eye = [
         camTarget[0] + dx * dist,
-        Math.max(pedestalY + 0.04, camTarget[1] + dy * dist),
+        Math.max(pedestalY + 0.03, camTarget[1] + dy * dist),
         camTarget[2] + dz * dist,
       ];
 
-      // Camera basis
       let fx = camTarget[0] - eye[0];
       let fy = camTarget[1] - eye[1];
       let fz = camTarget[2] - eye[2];
       const fl = Math.hypot(fx, fy, fz) || 1.0;
       fx /= fl; fy /= fl; fz /= fl;
 
-      // right = normalize(cross(fwd, worldUp))
-      let rx = -fz;
-      let ry = 0.0;
-      let rz = fx;
-      const rl = Math.hypot(rx, ry, rz) || 1.0;
-      rx /= rl; rz /= rl;
+      const opticalZoom = zoom > 8.0 ? 1.0 + ((zoom - 8.0) / 72.0) * 1.45 : 1.0;
+      const fovRad = (42.0 * Math.PI) / 180.0 / opticalZoom;
+      return { eye, target: camTarget.slice(), fwd: [fx, fy, fz], dist, fovRad };
+    }
 
-      // up = cross(right, fwd)
-      const ux = ry * fz - rz * fy;
-      const uy = rz * fx - rx * fz;
-      const uz = rx * fy - ry * fx;
+    function renderShadowMap(sliceNormal, sliceDist) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
+      gl.viewport(0, 0, 1024, 1024);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthMask(true);
+      gl.disable(gl.CULL_FACE);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
 
-      // Extra optical focal zoom kicks in gently above 8x so 80x feels microscope-sharp
-      const opticalZoom = zoom > 8.0 ? 1.0 + (zoom - 8.0) / 72.0 * 1.15 : 1.0;
-      return { eye, fwd: [fx, fy, fz], right: [rx, ry, rz], up: [ux, uy, uz], opticalZoom };
+      gl.useProgram(shadowProg.prog);
+      gl.uniformMatrix4fv(shadowProg.u.uLightVP, false, matLightVP);
+      gl.uniform1i(shadowProg.u.uSliceActive, sliceActive ? 1 : 0);
+      gl.uniform3fv(shadowProg.u.uSliceNormal, sliceNormal);
+      gl.uniform1f(shadowProg.u.uSliceDist, sliceDist);
+
+      gl.bindVertexArray(triVao);
+      gl.drawArrays(gl.TRIANGLES, 0, currentSet.patchCount * 3);
+      shadowDirty = false;
+    }
+
+    function drawNanoDotsMirrorPass(cam, sliceNormal, sliceDist, tierShift) {
+      gl.useProgram(dotMirrorProg.prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, patchTex);
+      gl.uniformMatrix4fv(dotMirrorProg.u.uViewProj, false, matVP);
+      gl.uniform2f(dotMirrorProg.u.uViewport, reflW, reflH);
+      gl.uniform3fv(dotMirrorProg.u.uCamPos, cam.eye);
+      gl.uniform1i(dotMirrorProg.u.uMaterial, materialIdx);
+      gl.uniform1i(dotMirrorProg.u.uSliceActive, sliceActive ? 1 : 0);
+      gl.uniform3fv(dotMirrorProg.u.uSliceNormal, sliceNormal);
+      gl.uniform1f(dotMirrorProg.u.uSliceDist, sliceDist);
+      gl.uniform1i(dotMirrorProg.u.uMirrorMode, 1);
+      gl.uniform1f(dotMirrorProg.u.uPedestalY, pedestalY);
+      gl.uniform1f(dotMirrorProg.u.uPointScale, 1.35 + tierShift * 0.25);
+
+      gl.bindVertexArray(dotVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, dotInstVbo);
+
+      for (let t = 0; t < DOT_TIERS.length; t++) {
+        const count = tierCounts[t];
+        if (count === 0) continue;
+        const effTier = Math.max(0, t - tierShift);
+        const s = DOT_TIERS[effTier].s;
+        const k = DOT_TIERS[effTier].k;
+        gl.uniform1i(dotMirrorProg.u.uSubdiv, s);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, tierBuckets[t], 0, count);
+        gl.drawArraysInstanced(gl.POINTS, 0, k, count);
+      }
+    }
+
+    function renderMirrorReflection(cam, sliceNormal, sliceDist, focalPx) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, reflFbo);
+      gl.viewport(0, 0, reflW, reflH);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LESS);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.CULL_FACE);
+
+      const reflSplitPx = Math.max(1, Math.min(reflW - 1, Math.round(reflW * splitX)));
+      const reflFocal = focalPx * 0.5;
+
+      if (compareIdx === 0) {
+        // Mirror left = 100% pure mirrored Nano-Dots; mirror right = Raw Tris
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(0, 0, reflSplitPx, reflH);
+        gl.clearColor(0.0, 0.0, 0.0, 0.0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        const shift = cullAndBucketPatches(cam.eye, cam.fwd, reflFocal, MAX_REFL_DOTS, true);
+        drawNanoDotsMirrorPass(cam, sliceNormal, sliceDist, shift);
+
+        gl.scissor(reflSplitPx, 0, reflW - reflSplitPx, reflH);
+        gl.clearColor(0.0, 0.0, 0.0, 0.0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.useProgram(mirrorProg.prog);
+        gl.uniformMatrix4fv(mirrorProg.u.uViewProj, false, matVP);
+        gl.uniform3fv(mirrorProg.u.uCamPos, cam.eye);
+        gl.uniform1i(mirrorProg.u.uMaterial, materialIdx);
+        gl.uniform1i(mirrorProg.u.uSliceActive, sliceActive ? 1 : 0);
+        gl.uniform3fv(mirrorProg.u.uSliceNormal, sliceNormal);
+        gl.uniform1f(mirrorProg.u.uSliceDist, sliceDist);
+        gl.uniform1i(mirrorProg.u.uMirrorMode, 1);
+        gl.uniform1f(mirrorProg.u.uPedestalY, pedestalY);
+        gl.bindVertexArray(triVao);
+        gl.drawArrays(gl.TRIANGLES, 0, currentSet.patchCount * 3);
+        gl.disable(gl.SCISSOR_TEST);
+      } else if (compareIdx === 1) {
+        // 100% pure Nano-Dot mode: reflection is ALSO 100% pure mirrored Nano-Dots!
+        gl.disable(gl.SCISSOR_TEST);
+        gl.clearColor(0.0, 0.0, 0.0, 0.0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        const shift = cullAndBucketPatches(cam.eye, cam.fwd, reflFocal, MAX_REFL_DOTS, true);
+        drawNanoDotsMirrorPass(cam, sliceNormal, sliceDist, shift);
+      } else {
+        gl.disable(gl.SCISSOR_TEST);
+        gl.clearColor(0.0, 0.0, 0.0, 0.0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.useProgram(mirrorProg.prog);
+        gl.uniformMatrix4fv(mirrorProg.u.uViewProj, false, matVP);
+        gl.uniform3fv(mirrorProg.u.uCamPos, cam.eye);
+        gl.uniform1i(mirrorProg.u.uMaterial, materialIdx);
+        gl.uniform1i(mirrorProg.u.uSliceActive, sliceActive ? 1 : 0);
+        gl.uniform3fv(mirrorProg.u.uSliceNormal, sliceNormal);
+        gl.uniform1f(mirrorProg.u.uSliceDist, sliceDist);
+        gl.uniform1i(mirrorProg.u.uMirrorMode, 1);
+        gl.uniform1f(mirrorProg.u.uPedestalY, pedestalY);
+        gl.bindVertexArray(triVao);
+        gl.drawArrays(gl.TRIANGLES, 0, currentSet.patchCount * 3);
+      }
+    }
+
+    function drawNanoDotsPass(cam, cw, ch, sliceNormal, sliceDist, tierShift) {
+      gl.useProgram(dotProg.prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, patchTex);
+      gl.uniformMatrix4fv(dotProg.u.uViewProj, false, matVP);
+      gl.uniform2f(dotProg.u.uViewport, cw, ch);
+      gl.uniform3fv(dotProg.u.uCamPos, cam.eye);
+      gl.uniform1i(dotProg.u.uOctNormal, useOctNormal ? 1 : 0);
+      gl.uniform1i(dotProg.u.uIsPoints, 1);
+      gl.uniform1i(dotProg.u.uSliceActive, sliceActive ? 1 : 0);
+      gl.uniform3fv(dotProg.u.uSliceNormal, sliceNormal);
+      gl.uniform1f(dotProg.u.uSliceDist, sliceDist);
+      gl.uniform1i(dotProg.u.uMirrorMode, 0);
+      gl.uniform1f(dotProg.u.uPedestalY, pedestalY);
+      gl.uniform1f(dotProg.u.uPointScale, tierShift > 0 ? (1.0 + tierShift * 0.25) : 1.0);
+
+      gl.bindVertexArray(dotVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, dotInstVbo);
+
+      let dotsDrawn = 0;
+      let maxS = 0;
+      for (let t = 0; t < DOT_TIERS.length; t++) {
+        const count = tierCounts[t];
+        if (count === 0) continue;
+        const effTier = Math.max(0, t - tierShift);
+        const s = DOT_TIERS[effTier].s;
+        const k = DOT_TIERS[effTier].k;
+        if (s > maxS) maxS = s;
+
+        gl.uniform1i(dotProg.u.uSubdiv, s);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, tierBuckets[t], 0, count);
+        gl.drawArraysInstanced(gl.POINTS, 0, k, count);
+        dotsDrawn += count * k;
+      }
+      lastDotsDrawn = dotsDrawn;
+      lastMaxTierS = maxS;
+    }
+
+    function drawRawTrisPass(cam, sliceNormal, sliceDist) {
+      gl.useProgram(triProg.prog);
+      gl.uniformMatrix4fv(triProg.u.uViewProj, false, matVP);
+      gl.uniform3fv(triProg.u.uCamPos, cam.eye);
+      gl.uniform1i(triProg.u.uOctNormal, useOctNormal ? 1 : 0);
+      gl.uniform1i(triProg.u.uIsPoints, 0);
+      gl.uniform1i(triProg.u.uSliceActive, sliceActive ? 1 : 0);
+      gl.uniform3fv(triProg.u.uSliceNormal, sliceNormal);
+      gl.uniform1f(triProg.u.uSliceDist, sliceDist);
+      gl.uniform1i(triProg.u.uMirrorMode, 0);
+      gl.uniform1f(triProg.u.uPedestalY, pedestalY);
+
+      gl.bindVertexArray(triVao);
+      gl.drawArrays(gl.TRIANGLES, 0, currentSet.patchCount * 3);
     }
 
     function stepAndRender(dtMs, dragDx, dragDy, rect) {
-      if (!ready || !gl || !currentVol) return null;
+      if (!ready || !gl || !currentSet) return null;
       const dtSec = Math.min(0.05, Math.max(0.001, dtMs * 0.001));
       animTime += dtSec;
 
@@ -2041,7 +2766,6 @@ void main() {
         yaw -= dragDx * 0.0065;
         pitch = Math.max(-0.22, Math.min(1.22, pitch + dragDy * 0.0055));
       } else if (!showcaseActive && zoom < 1.35) {
-        // Gentle museum turntable drift at hero distance
         yaw += dtSec * 0.14;
       }
 
@@ -2052,43 +2776,103 @@ void main() {
         canvas.width = cw;
         canvas.height = ch;
       }
+      ensureRenderTargets(cw, ch);
 
       const cam = computeCamera(dtSec);
-      const focal = (ch * 0.5) / Math.tan((42.0 * Math.PI / 180.0) * 0.5) * cam.opticalZoom;
+      const near = Math.max(0.002, cam.dist * 0.08);
+      const far = cam.dist + 6.0;
+      mat4LookAt(matView, cam.eye, cam.target, [0, 1, 0]);
+      mat4Perspective(matProj, cam.fovRad, cw / ch, near, far);
+      mat4Mul(matVP, matProj, matView);
+      mat4Invert(matInvVP, matVP);
+      extractFrustumPlanes(frustumPlanes, matVP);
 
-      // Animated diagonal volumetric cross-section slicer
+      const focalPx = (ch * 0.5) / Math.tan(cam.fovRad * 0.5);
+
       const sliceNormal = [0.55, 0.24, 0.80];
       const snl = Math.hypot(sliceNormal[0], sliceNormal[1], sliceNormal[2]);
       sliceNormal[0] /= snl; sliceNormal[1] /= snl; sliceNormal[2] /= snl;
       const sliceDist = Math.sin(animTime * 0.75) * 0.62;
 
+      // 1. Key-light shadow map (cached when static, updated live while slicing)
+      if (shadowDirty || sliceActive) {
+        renderShadowMap(sliceNormal, sliceDist);
+      }
+
+      // 2. Half-res planar reflection (mirrored Nano-Dots on Dot side, Raw Tris on Tri side!)
+      renderMirrorReflection(cam, sliceNormal, sliceDist, focalPx);
+
+      // 3. G-Buffer pass (Split Dot | Tri, Nano-Dot only, or Raw Tris only)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, gbufFbo);
       gl.viewport(0, 0, cw, ch);
-      gl.useProgram(program);
-      gl.bindVertexArray(vao);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LESS);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.CULL_FACE);
 
+      const splitPx = Math.max(1, Math.min(cw - 1, Math.round(cw * splitX)));
+
+      if (compareIdx === 0) {
+        gl.enable(gl.SCISSOR_TEST);
+        // Left: Nano-Dot SVG-3D (Cubic Bezier PN-Triangles)
+        gl.scissor(0, 0, splitPx, ch);
+        gl.clearColor(0.0, 0.0, 0.0, 0.0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        const shift = cullAndBucketPatches(cam.eye, cam.fwd, focalPx);
+        drawNanoDotsPass(cam, cw, ch, sliceNormal, sliceDist, shift);
+
+        // Right: Raw Blender Triangles
+        gl.scissor(splitPx, 0, cw - splitPx, ch);
+        gl.clearColor(0.0, 0.0, 0.0, 0.0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        drawRawTrisPass(cam, sliceNormal, sliceDist);
+        gl.disable(gl.SCISSOR_TEST);
+      } else if (compareIdx === 1) {
+        gl.disable(gl.SCISSOR_TEST);
+        gl.clearColor(0.0, 0.0, 0.0, 0.0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        const shift = cullAndBucketPatches(cam.eye, cam.fwd, focalPx);
+        drawNanoDotsPass(cam, cw, ch, sliceNormal, sliceDist, shift);
+      } else {
+        gl.disable(gl.SCISSOR_TEST);
+        gl.clearColor(0.0, 0.0, 0.0, 0.0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        drawRawTrisPass(cam, sliceNormal, sliceDist);
+        lastDotsDrawn = 0;
+        lastMaxTierS = 0;
+      }
+
+      // 4. Full-screen Resolve (1px depth-aware gap close + identical PBR + AgX)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, cw, ch);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.SCISSOR_TEST);
+
+      gl.useProgram(resolveProg.prog);
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_3D, volTex);
+      gl.bindTexture(gl.TEXTURE_2D, gbufColorTex);
       gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_3D, rawVolTex);
+      gl.bindTexture(gl.TEXTURE_2D, gbufDepthTex);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, shadowDepthTex);
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, reflColorTex);
 
-      gl.uniform3f(uniforms.uRes, currentVol.res[0], currentVol.res[1], currentVol.res[2]);
-      gl.uniform3fv(uniforms.uBboxMin, currentVol.bboxMin);
-      gl.uniform3fv(uniforms.uBboxMax, currentVol.bboxMax);
-      gl.uniform2f(uniforms.uViewport, cw, ch);
-      gl.uniform3fv(uniforms.uCamPos, cam.eye);
-      gl.uniform3fv(uniforms.uCamRight, cam.right);
-      gl.uniform3fv(uniforms.uCamUp, cam.up);
-      gl.uniform3fv(uniforms.uCamFwd, cam.fwd);
-      gl.uniform1f(uniforms.uFocal, focal);
-      gl.uniform1f(uniforms.uPedestalY, pedestalY);
-      gl.uniform1f(uniforms.uTime, animTime);
-      gl.uniform1i(uniforms.uMaterial, materialIdx);
-      gl.uniform1i(uniforms.uCompareMode, compareIdx);
-      gl.uniform1f(uniforms.uSplitX, splitX);
-      gl.uniform1i(uniforms.uSliceActive, sliceActive ? 1 : 0);
-      gl.uniform3fv(uniforms.uSliceNormal, sliceNormal);
-      gl.uniform1f(uniforms.uSliceDist, sliceDist);
+      gl.uniformMatrix4fv(resolveProg.u.uInvViewProj, false, matInvVP);
+      gl.uniformMatrix4fv(resolveProg.u.uLightVP, false, matLightVP);
+      gl.uniform2f(resolveProg.u.uViewport, cw, ch);
+      gl.uniform3fv(resolveProg.u.uCamPos, cam.eye);
+      gl.uniform1f(resolveProg.u.uPedestalY, pedestalY);
+      gl.uniform1i(resolveProg.u.uMaterial, materialIdx);
+      gl.uniform1i(resolveProg.u.uCompareMode, compareIdx);
+      gl.uniform1f(resolveProg.u.uSplitX, splitX);
+      gl.uniform1i(resolveProg.u.uOctNormal, useOctNormal ? 1 : 0);
+      gl.uniform1i(resolveProg.u.uSliceActive, sliceActive ? 1 : 0);
+      gl.uniform3fv(resolveProg.u.uSliceNormal, sliceNormal);
+      gl.uniform1f(resolveProg.u.uSliceDist, sliceDist);
 
+      gl.bindVertexArray(fsVao);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
       fpsFrames++;
@@ -2105,11 +2889,14 @@ void main() {
         ch,
         fps: lastFps,
         zoom,
-        srcTris: currentVol.srcTriangles,
-        res: currentVol.res[0],
-        byteLength: currentVol.byteLength,
-        isProcedural: currentVol.isProcedural,
-        modelLabel: currentVol.label,
+        srcTris: currentSet.srcHighpolyTris,
+        res: currentSet.patchCount,
+        patchCount: currentSet.patchCount,
+        dotsDrawn: lastDotsDrawn,
+        visiblePatches: lastVisiblePatches,
+        byteLength: currentSet.byteLength,
+        isProcedural: currentSet.isProcedural,
+        modelLabel: currentSet.label,
         materialName: MATERIALS[materialIdx].name,
         compareName: COMPARE_MODES[compareIdx].short,
         sliceActive,
@@ -2142,6 +2929,7 @@ void main() {
       getCompareShort: () => COMPARE_MODES[compareIdx].short,
       toggleSlice() {
         sliceActive = !sliceActive;
+        shadowDirty = true;
         updateHudText(true);
       },
       isSliceActive: () => sliceActive,
@@ -2163,19 +2951,36 @@ void main() {
         updateHudText(true);
       },
       getZoom: () => zoom,
-      getVolumeInfo: () => currentVol ? {
-        label: currentVol.label,
-        srcTris: currentVol.srcTriangles,
-        res: currentVol.res[0],
-        byteLength: currentVol.byteLength,
-        isProcedural: currentVol.isProcedural,
+      getVolumeInfo: () => currentSet ? {
+        label: currentSet.label,
+        srcTris: currentSet.srcHighpolyTris,
+        res: currentSet.patchCount,
+        patchCount: currentSet.patchCount,
+        byteLength: currentSet.byteLength,
+        isProcedural: currentSet.isProcedural,
       } : null,
       dispose() {
         if (gl) {
-          if (volTex) gl.deleteTexture(volTex);
-          if (rawVolTex) gl.deleteTexture(rawVolTex);
-          if (vao) gl.deleteVertexArray(vao);
-          if (program) gl.deleteProgram(program);
+          if (patchTex) gl.deleteTexture(patchTex);
+          if (dotVao) gl.deleteVertexArray(dotVao);
+          if (dotInstVbo) gl.deleteBuffer(dotInstVbo);
+          if (triVao) gl.deleteVertexArray(triVao);
+          if (triVbo) gl.deleteBuffer(triVbo);
+          if (fsVao) gl.deleteVertexArray(fsVao);
+          if (gbufFbo) gl.deleteFramebuffer(gbufFbo);
+          if (gbufColorTex) gl.deleteTexture(gbufColorTex);
+          if (gbufDepthTex) gl.deleteTexture(gbufDepthTex);
+          if (reflFbo) gl.deleteFramebuffer(reflFbo);
+          if (reflColorTex) gl.deleteTexture(reflColorTex);
+          if (reflDepthRb) gl.deleteRenderbuffer(reflDepthRb);
+          if (shadowFbo) gl.deleteFramebuffer(shadowFbo);
+          if (shadowDepthTex) gl.deleteTexture(shadowDepthTex);
+          if (dotProg) gl.deleteProgram(dotProg.prog);
+          if (dotMirrorProg) gl.deleteProgram(dotMirrorProg.prog);
+          if (triProg) gl.deleteProgram(triProg.prog);
+          if (shadowProg) gl.deleteProgram(shadowProg.prog);
+          if (mirrorProg) gl.deleteProgram(mirrorProg.prog);
+          if (resolveProg) gl.deleteProgram(resolveProg.prog);
         }
         root.remove();
       },
@@ -2185,9 +2990,12 @@ void main() {
   window.VogelleicheSvg3d = {
     MATERIALS,
     COMPARE_MODES,
+    DOT_TIERS,
     createController,
-    parseV3D,
-    buildProceduralGyroVolume,
-    prefilterVolume3D,
+    parseV3P,
+    buildProceduralGyroPatches,
+    buildPedestalPatches,
+    buildPatchesFromObj,
+    computeCreaseSplitPatches,
   };
 })();
