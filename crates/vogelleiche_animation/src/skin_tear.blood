@@ -1,0 +1,193 @@
+namespace vogelleiche_animation
+
+/// Skinned mesh vertex carrying up to 4 bone influences for tear splitting.
+@derive(Copy, Eq)
+pub struct SkinnedVertex {
+    pub position: vogelleiche_math.Vec3
+    pub normal: vogelleiche_math.Vec3
+    pub uv: vogelleiche_math.Vec2
+    pub joints: [u32; 4]
+    pub weights: [f32; 4]
+}
+
+/// Bitmask tracking detached skeleton bones (`0..63`) for clean dismemberment / limb tearing.
+@derive(Copy, Eq)
+pub struct SkinnedTearMask {
+    pub detached_bits: u64
+}
+
+/// Returns an empty `SkinnedTearMask` with all bones intact.
+pub fn SkinnedTearMask.new() -> SkinnedTearMask {
+    SkinnedTearMask { detached_bits: 0 }
+}
+
+/// Returns `true` if `bone_idx` is marked detached.
+pub fn SkinnedTearMask.is_detached(m: SkinnedTearMask, bone_idx: u64) -> bool {
+    if bone_idx >= 64 {
+        return false
+    }
+    (m.detached_bits & (1 << bone_idx)) != 0
+}
+
+/// Marks `bone_idx` as detached.
+pub fn SkinnedTearMask.set_detached(mut m: SkinnedTearMask, bone_idx: u64) {
+    if bone_idx < 64 {
+        m.detached_bits = m.detached_bits | (1 << bone_idx)
+    }
+}
+
+/// Counts how many bones are detached in `m`.
+pub fn SkinnedTearMask.detached_count(m: SkinnedTearMask) -> u64 {
+    let count: u64 = 0
+    for i in 0..64 {
+        if (m.detached_bits & (1 << i)) != 0 {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Detaches `root_bone` and every descendant bone whose parent chain leads to `root_bone`.
+/// Returns the number of bones newly detached.
+pub fn SkinnedTearMask.detach_bone_subtree(
+    mut m: SkinnedTearMask,
+    skeleton: GpuSkeleton,
+    root_bone: u64,
+) -> u64 {
+    let n = skeleton.bones.len()
+    if root_bone >= n || root_bone >= 64 {
+        return 0
+    }
+    let added: u64 = 0
+    if !m.is_detached(root_bone) {
+        m.set_detached(root_bone)
+        added += 1
+    }
+    // Iterate until fixed point so arbitrary parent ordering is handled cleanly.
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..n {
+            if i >= 64 || m.is_detached(i) {
+                continue
+            }
+            if skeleton.bones[i].parent is .Some(p_idx) {
+                if m.is_detached(p_idx) {
+                    m.set_detached(i)
+                    added += 1
+                    changed = true
+                }
+            }
+        }
+    }
+    added
+}
+
+/// Result of splitting a skinned mesh along a `SkinnedTearMask`.
+/// Cross-seam triangles spanning intact and detached bones are omitted (zero rubber-band stretch),
+/// and their boundary vertices are flagged for bleeding sockets / caps.
+pub struct SkinTearSplitResult {
+    pub intact_vertices: Vec<SkinnedVertex>
+    pub intact_indices: Vec<u32>
+    pub detached_vertices: Vec<SkinnedVertex>
+    pub detached_indices: Vec<u32>
+    pub intact_seam_vertices: Vec<u32>
+    pub detached_seam_vertices: Vec<u32>
+    pub dropped_seam_triangles: u64
+}
+
+priv fn vertex_is_detached(v: SkinnedVertex, mask: SkinnedTearMask) -> bool {
+    let w_detached: f32 = 0.0
+    let w_intact: f32 = 0.0
+    for k in 0..4 {
+        let w = v.weights[k]
+        if w <= 0.0 {
+            continue
+        }
+        if mask.is_detached(v.joints[k].to_u64()) {
+            w_detached += w
+        } else {
+            w_intact += w
+        }
+    }
+    w_detached > w_intact
+}
+
+priv fn push_unique_u32(mut list: Vec<u32>, val: u32) {
+    for i in 0..list.len() {
+        if list[i] == val {
+            return
+        }
+    }
+    list.push(val)
+}
+
+/// Cleanly partitions a skinned mesh into intact and detached sub-meshes based on `torn_mask`.
+/// Eliminates all stretched cross-seam triangles and records socket boundary vertices for bleeding.
+pub fn split_skinned_mesh_on_tear(
+    vertices: [SkinnedVertex],
+    indices: [u32],
+    torn_mask: SkinnedTearMask,
+) -> SkinTearSplitResult {
+    let n = vertices.len()
+    let is_det: Vec<bool> = Vec.with_capacity(n)
+    let intact_remap: Vec<u32> = Vec.filled(n, 0xFFFFFFFF)
+    let det_remap: Vec<u32> = Vec.filled(n, 0xFFFFFFFF)
+    let intact_verts: Vec<SkinnedVertex> = []
+    let det_verts: Vec<SkinnedVertex> = []
+    let intact_inds: Vec<u32> = []
+    let det_inds: Vec<u32> = []
+    let intact_seam: Vec<u32> = []
+    let det_seam: Vec<u32> = []
+    let dropped: u64 = 0
+
+    for i in 0..n {
+        let d = vertex_is_detached(vertices[i], torn_mask)
+        is_det.push(d)
+        if d {
+            det_remap[i] = det_verts.len().to_u32()
+            det_verts.push(vertices[i])
+        } else {
+            intact_remap[i] = intact_verts.len().to_u32()
+            intact_verts.push(vertices[i])
+        }
+    }
+
+    let tri_count = indices.len() / 3
+    for t in 0..tri_count {
+        let i0 = indices[t * 3].to_u64()
+        let i1 = indices[t * 3 + 1].to_u64()
+        let i2 = indices[t * 3 + 2].to_u64()
+        if i0 >= n || i1 >= n || i2 >= n {
+            continue
+        }
+        let d0 = is_det[i0]
+        let d1 = is_det[i1]
+        let d2 = is_det[i2]
+        if !d0 && !d1 && !d2 {
+            intact_inds.push(intact_remap[i0])
+            intact_inds.push(intact_remap[i1])
+            intact_inds.push(intact_remap[i2])
+        } else if d0 && d1 && d2 {
+            det_inds.push(det_remap[i0])
+            det_inds.push(det_remap[i1])
+            det_inds.push(det_remap[i2])
+        } else {
+            // Cross-seam triangle dropped; record boundary sockets for bleeding / caps.
+            dropped += 1
+            if d0 { push_unique_u32(mut det_seam, det_remap[i0]) } else { push_unique_u32(mut intact_seam, intact_remap[i0]) }
+            if d1 { push_unique_u32(mut det_seam, det_remap[i1]) } else { push_unique_u32(mut intact_seam, intact_remap[i1]) }
+            if d2 { push_unique_u32(mut det_seam, det_remap[i2]) } else { push_unique_u32(mut intact_seam, intact_remap[i2]) }
+        }
+    }
+
+    SkinTearSplitResult {
+        intact_vertices: move intact_verts
+        intact_indices: move intact_inds
+        detached_vertices: move det_verts
+        detached_indices: move det_inds
+        intact_seam_vertices: move intact_seam
+        detached_seam_vertices: move det_seam
+        dropped_seam_triangles: dropped
+    }
+}

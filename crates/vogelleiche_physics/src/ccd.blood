@@ -1,0 +1,830 @@
+namespace vogelleiche_physics
+
+/// Per-body Continuous Collision Detection (CCD) configuration.
+@derive(Copy, Eq)
+pub struct CcdBodyConfig {
+    pub enabled: bool
+    pub motion_threshold: f32
+    pub max_substeps: u32
+    pub swept_radius: f32
+}
+
+/// Returns a sensible default `CcdBodyConfig`.
+pub fn CcdBodyConfig.default() -> CcdBodyConfig {
+    CcdBodyConfig {
+        enabled: true
+        motion_threshold: 0.05
+        max_substeps: 8
+        swept_radius: 0.1
+    }
+}
+
+/// Result of a continuous collision sweep returning normalized Time-of-Impact `toi` in `[0.0, 1.0]`.
+@derive(Copy, Eq)
+pub struct CcdContact {
+    pub toi: f32
+    pub point: vogelleiche_math.Vec3
+    pub normal: vogelleiche_math.Vec3
+    pub penetration: f32
+    pub body_a: u64
+    pub body_b: u64
+}
+
+priv fn safe_norm3(v: vogelleiche_math.Vec3, fallback: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    let lsq = v.length_squared()
+    if lsq > 1e-12 && std.f32.is_finite(lsq) {
+        v.mul_scalar(1.0 / std.f32.sqrt(lsq))
+    } else {
+        fallback
+    }
+}
+
+priv fn closest_point_on_aabb(p: vogelleiche_math.Vec3, bmin: vogelleiche_math.Vec3, bmax: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    vogelleiche_math.Vec3.new(
+        std.f32.clamp(p.x, bmin.x, bmax.x),
+        std.f32.clamp(p.y, bmin.y, bmax.y),
+        std.f32.clamp(p.z, bmin.z, bmax.z),
+    )
+}
+
+/// Analytic slab ray vs AABB intersection returning `(hit, t_enter, normal)` for `t in [0, 1]`.
+priv fn ray_aabb_slab(
+    origin: vogelleiche_math.Vec3,
+    delta: vogelleiche_math.Vec3,
+    bmin: vogelleiche_math.Vec3,
+    bmax: vogelleiche_math.Vec3,
+) -> (bool, f32, vogelleiche_math.Vec3) {
+    let t_min: f32 = 0.0
+    let t_max: f32 = 1.0
+    let normal = vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+
+    // X slab
+    if std.f32.abs(delta.x) < 1e-8 {
+        if origin.x < bmin.x || origin.x > bmax.x {
+            return (false, 0.0, normal)
+        }
+    } else {
+        let inv = 1.0 / delta.x
+        let t1 = (bmin.x - origin.x) * inv
+        let t2 = (bmax.x - origin.x) * inv
+        let nx: f32 = -1.0
+        if t1 > t2 {
+            let tmp = t1
+            t1 = t2
+            t2 = tmp
+            nx = 1.0
+        }
+        if t1 > t_min {
+            t_min = t1
+            normal = vogelleiche_math.Vec3.new(nx, 0.0, 0.0)
+        }
+        t_max = std.f32.min(t_max, t2)
+        if t_min > t_max {
+            return (false, 0.0, normal)
+        }
+    }
+
+    // Y slab
+    if std.f32.abs(delta.y) < 1e-8 {
+        if origin.y < bmin.y || origin.y > bmax.y {
+            return (false, 0.0, normal)
+        }
+    } else {
+        let inv = 1.0 / delta.y
+        let t1 = (bmin.y - origin.y) * inv
+        let t2 = (bmax.y - origin.y) * inv
+        let ny: f32 = -1.0
+        if t1 > t2 {
+            let tmp = t1
+            t1 = t2
+            t2 = tmp
+            ny = 1.0
+        }
+        if t1 > t_min {
+            t_min = t1
+            normal = vogelleiche_math.Vec3.new(0.0, ny, 0.0)
+        }
+        t_max = std.f32.min(t_max, t2)
+        if t_min > t_max {
+            return (false, 0.0, normal)
+        }
+    }
+
+    // Z slab
+    if std.f32.abs(delta.z) < 1e-8 {
+        if origin.z < bmin.z || origin.z > bmax.z {
+            return (false, 0.0, normal)
+        }
+    } else {
+        let inv = 1.0 / delta.z
+        let t1 = (bmin.z - origin.z) * inv
+        let t2 = (bmax.z - origin.z) * inv
+        let nz: f32 = -1.0
+        if t1 > t2 {
+            let tmp = t1
+            t1 = t2
+            t2 = tmp
+            nz = 1.0
+        }
+        if t1 > t_min {
+            t_min = t1
+            normal = vogelleiche_math.Vec3.new(0.0, 0.0, nz)
+        }
+        t_max = std.f32.min(t_max, t2)
+        if t_min > t_max {
+            return (false, 0.0, normal)
+        }
+    }
+
+    (true, t_min, normal)
+}
+
+/// Sweeps a sphere from `start` along `delta` against an axis-aligned box `[box_min, box_max]`.
+pub fn sweep_sphere_aabb(
+    start: vogelleiche_math.Vec3,
+    delta: vogelleiche_math.Vec3,
+    radius: f32,
+    box_min: vogelleiche_math.Vec3,
+    box_max: vogelleiche_math.Vec3,
+) -> Option<CcdContact> {
+    let r = std.f32.max(radius, 0.0)
+    // Check initial overlap.
+    let cp0 = closest_point_on_aabb(start, box_min, box_max)
+    let diff0 = start.sub(cp0)
+    let dsq0 = diff0.length_squared()
+    if dsq0 <= r * r {
+        let dist0 = std.f32.sqrt(dsq0)
+        let n = if dist0 > 1e-6 {
+            diff0.mul_scalar(1.0 / dist0)
+        } else {
+            // Inside box: push out along nearest face.
+            let dx0 = std.f32.abs(start.x - box_min.x)
+            let dx1 = std.f32.abs(box_max.x - start.x)
+            let dy0 = std.f32.abs(start.y - box_min.y)
+            let dy1 = std.f32.abs(box_max.y - start.y)
+            let dz0 = std.f32.abs(start.z - box_min.z)
+            let dz1 = std.f32.abs(box_max.z - start.z)
+            let best = dx0
+            let bn = vogelleiche_math.Vec3.new(-1.0, 0.0, 0.0)
+            if dx1 < best { best = dx1; bn = vogelleiche_math.Vec3.new(1.0, 0.0, 0.0) }
+            if dy0 < best { best = dy0; bn = vogelleiche_math.Vec3.new(0.0, -1.0, 0.0) }
+            if dy1 < best { best = dy1; bn = vogelleiche_math.Vec3.new(0.0, 1.0, 0.0) }
+            if dz0 < best { best = dz0; bn = vogelleiche_math.Vec3.new(0.0, 0.0, -1.0) }
+            if dz1 < best { bn = vogelleiche_math.Vec3.new(0.0, 0.0, 1.0) }
+            bn
+        }
+        return .Some(CcdContact {
+            toi: 0.0
+            point: cp0
+            normal: n
+            penetration: r - dist0
+            body_a: 0
+            body_b: 0
+        })
+    }
+
+    let rvec = vogelleiche_math.Vec3.splat(r)
+    let (hit, t_hit, slab_n) = ray_aabb_slab(start, delta, box_min.sub(rvec), box_max.add(rvec))
+    if !hit {
+        return .None
+    }
+
+    // Refine corner/edge rounded distance conservatively so corners match exact sphere radius.
+    let center_hit = start.add(delta.mul_scalar(t_hit))
+    let cp_hit = closest_point_on_aabb(center_hit, box_min, box_max)
+    let to_c = center_hit.sub(cp_hit)
+    let lsq = to_c.length_squared()
+    if lsq > r * r + 1e-5 {
+        // Hit the expanded AABB corner shell, not the true rounded box: advance conservatively.
+        let t_cur = t_hit
+        let d_len = delta.length()
+        if d_len < 1e-8 {
+            return .None
+        }
+        let inv_dl = 1.0 / d_len
+        for _iter in 0..8 {
+            let p = start.add(delta.mul_scalar(t_cur))
+            let cp = closest_point_on_aabb(p, box_min, box_max)
+            let dist = p.sub(cp).length()
+            if dist <= r + 1e-4 {
+                let n = safe_norm3(p.sub(cp), slab_n)
+                return .Some(CcdContact {
+                    toi: t_cur
+                    point: cp
+                    normal: n
+                    penetration: std.f32.max(0.0, r - dist)
+                    body_a: 0
+                    body_b: 0
+                })
+            }
+            let step = (dist - r) * inv_dl
+            t_cur = t_cur + step
+            if t_cur > 1.0 {
+                return .None
+            }
+        }
+        return .None
+    }
+
+    let n = safe_norm3(to_c, slab_n)
+    .Some(CcdContact {
+        toi: t_hit
+        point: cp_hit
+        normal: n
+        penetration: 0.0
+        body_a: 0
+        body_b: 0
+    })
+}
+
+/// Sweeps a sphere from `start` along `delta` against an oriented box (OBB).
+pub fn sweep_sphere_obb(
+    start: vogelleiche_math.Vec3,
+    delta: vogelleiche_math.Vec3,
+    radius: f32,
+    obb_center: vogelleiche_math.Vec3,
+    obb_rot: vogelleiche_math.Quat,
+    obb_half: vogelleiche_math.Vec3,
+) -> Option<CcdContact> {
+    let q_inv = obb_rot.conjugate().normalize()
+    let local_start = q_inv.mul_vec3(start.sub(obb_center))
+    let local_delta = q_inv.mul_vec3(delta)
+    let bmin = obb_half.neg()
+    let bmax = obb_half
+    match sweep_sphere_aabb(local_start, local_delta, radius, bmin, bmax) {
+        .Some(c) => .Some(CcdContact {
+            toi: c.toi
+            point: obb_center.add(obb_rot.mul_vec3(c.point))
+            normal: safe_norm3(obb_rot.mul_vec3(c.normal), vogelleiche_math.Vec3.y_axis())
+            penetration: c.penetration
+            body_a: 0
+            body_b: 0
+        })
+        .None => .None
+    }
+}
+
+/// Sweeps a moving sphere against a stationary sphere (`toi in [0.0, 1.0]`).
+pub fn sweep_sphere_sphere(
+    start: vogelleiche_math.Vec3,
+    delta: vogelleiche_math.Vec3,
+    radius_a: f32,
+    center_b: vogelleiche_math.Vec3,
+    radius_b: f32,
+) -> Option<CcdContact> {
+    let r = std.f32.max(radius_a + radius_b, 0.0)
+    let oc = start.sub(center_b)
+    let c = oc.length_squared() - r * r
+    if c <= 0.0 {
+        let dist = oc.length()
+        let n = safe_norm3(oc, vogelleiche_math.Vec3.y_axis())
+        return .Some(CcdContact {
+            toi: 0.0
+            point: center_b.add(n.mul_scalar(radius_b))
+            normal: n
+            penetration: r - dist
+            body_a: 0
+            body_b: 0
+        })
+    }
+    let a = delta.length_squared()
+    if a < 1e-12 {
+        return .None
+    }
+    let b = oc.dot(delta)
+    if b >= 0.0 {
+        return .None
+    }
+    let disc = b * b - a * c
+    if disc < 0.0 {
+        return .None
+    }
+    let t = (-b - std.f32.sqrt(disc)) / a
+    if t < 0.0 || t > 1.0 {
+        return .None
+    }
+    let hit_c = start.add(delta.mul_scalar(t))
+    let n = safe_norm3(hit_c.sub(center_b), vogelleiche_math.Vec3.y_axis())
+    .Some(CcdContact {
+        toi: t
+        point: center_b.add(n.mul_scalar(radius_b))
+        normal: n
+        penetration: 0.0
+        body_a: 0
+        body_b: 0
+    })
+}
+
+/// Sweeps a sphere from `start` along `delta` against a capsule segment `[cap_a, cap_b]` with radius `cap_radius`.
+pub fn sweep_sphere_capsule(
+    start: vogelleiche_math.Vec3,
+    delta: vogelleiche_math.Vec3,
+    radius: f32,
+    cap_a: vogelleiche_math.Vec3,
+    cap_b: vogelleiche_math.Vec3,
+    cap_radius: f32,
+) -> Option<CcdContact> {
+    let best_toi: f32 = 2.0
+    let best_contact = CcdContact {
+        toi: 2.0
+        point: vogelleiche_math.Vec3.zero()
+        normal: vogelleiche_math.Vec3.y_axis()
+        penetration: 0.0
+        body_a: 0
+        body_b: 0
+    }
+
+    // Check endpoint spheres.
+    if sweep_sphere_sphere(start, delta, radius, cap_a, cap_radius) is .Some(ca) {
+        if ca.toi < best_toi {
+            best_toi = ca.toi
+            best_contact = ca
+        }
+    }
+    if sweep_sphere_sphere(start, delta, radius, cap_b, cap_radius) is .Some(cb) {
+        if cb.toi < best_toi {
+            best_toi = cb.toi
+            best_contact = cb
+        }
+    }
+
+    // Check infinite cylinder bounded to segment `[cap_a, cap_b]`.
+    let ab = cap_b.sub(cap_a)
+    let ab_lsq = ab.length_squared()
+    if ab_lsq > 1e-10 {
+        let ab_len = std.f32.sqrt(ab_lsq)
+        let axis = ab.mul_scalar(1.0 / ab_len)
+        let r = std.f32.max(radius + cap_radius, 0.0)
+        let ao = start.sub(cap_a)
+        let ao_dot = ao.dot(axis)
+        let d_dot = delta.dot(axis)
+        let ao_perp = ao.sub(axis.mul_scalar(ao_dot))
+        let d_perp = delta.sub(axis.mul_scalar(d_dot))
+
+        let c = ao_perp.length_squared() - r * r
+        if c <= 0.0 && ao_dot >= 0.0 && ao_dot <= ab_len {
+            let n = safe_norm3(ao_perp, vogelleiche_math.Vec3.x_axis())
+            let pt = cap_a.add(axis.mul_scalar(ao_dot)).add(n.mul_scalar(cap_radius))
+            return .Some(CcdContact {
+                toi: 0.0
+                point: pt
+                normal: n
+                penetration: r - ao_perp.length()
+                body_a: 0
+                body_b: 0
+            })
+        }
+
+        let a = d_perp.length_squared()
+        if a > 1e-12 {
+            let b = ao_perp.dot(d_perp)
+            let disc = b * b - a * c
+            if disc >= 0.0 {
+                let t = (-b - std.f32.sqrt(disc)) / a
+                if t >= 0.0 && t <= 1.0 && t < best_toi {
+                    let s_along = ao_dot + d_dot * t
+                    if s_along >= 0.0 && s_along <= ab_len {
+                        let p_hit = start.add(delta.mul_scalar(t))
+                        let spine_pt = cap_a.add(axis.mul_scalar(s_along))
+                        let n = safe_norm3(p_hit.sub(spine_pt), vogelleiche_math.Vec3.x_axis())
+                        best_toi = t
+                        best_contact = CcdContact {
+                            toi: t
+                            point: spine_pt.add(n.mul_scalar(cap_radius))
+                            normal: n
+                            penetration: 0.0
+                            body_a: 0
+                            body_b: 0
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if best_toi <= 1.0 {
+        .Some(best_contact)
+    } else {
+        .None
+    }
+}
+
+/// Exact Minkowski-difference swept AABB vs AABB intersection on relative motion `delta_a - delta_b`.
+pub fn sweep_aabb_aabb(
+    a_min: vogelleiche_math.Vec3,
+    a_max: vogelleiche_math.Vec3,
+    delta_a: vogelleiche_math.Vec3,
+    b_min: vogelleiche_math.Vec3,
+    b_max: vogelleiche_math.Vec3,
+    delta_b: vogelleiche_math.Vec3,
+) -> Option<CcdContact> {
+    // Expand B by A's half extents and sweep A's center by (delta_a - delta_b).
+    let a_half = a_max.sub(a_min).mul_scalar(0.5)
+    let a_center = a_min.add(a_half)
+    let rel = delta_a.sub(delta_b)
+    let m_min = b_min.sub(a_half)
+    let m_max = b_max.add(a_half)
+
+    // Already overlapping?
+    if a_center.x >= m_min.x && a_center.x <= m_max.x
+        && a_center.y >= m_min.y && a_center.y <= m_max.y
+        && a_center.z >= m_min.z && a_center.z <= m_max.z
+    {
+        let ox = std.f32.min(a_center.x - m_min.x, m_max.x - a_center.x)
+        let oy = std.f32.min(a_center.y - m_min.y, m_max.y - a_center.y)
+        let oz = std.f32.min(a_center.z - m_min.z, m_max.z - a_center.z)
+        let pen = ox
+        let n = if a_center.x - m_min.x < m_max.x - a_center.x {
+            vogelleiche_math.Vec3.new(-1.0, 0.0, 0.0)
+        } else {
+            vogelleiche_math.Vec3.new(1.0, 0.0, 0.0)
+        }
+        if oy < pen {
+            pen = oy
+            n = if a_center.y - m_min.y < m_max.y - a_center.y {
+                vogelleiche_math.Vec3.new(0.0, -1.0, 0.0)
+            } else {
+                vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+            }
+        }
+        if oz < pen {
+            pen = oz
+            n = if a_center.z - m_min.z < m_max.z - a_center.z {
+                vogelleiche_math.Vec3.new(0.0, 0.0, -1.0)
+            } else {
+                vogelleiche_math.Vec3.new(0.0, 0.0, 1.0)
+            }
+        }
+        return .Some(CcdContact {
+            toi: 0.0
+            point: closest_point_on_aabb(a_center, b_min, b_max)
+            normal: n
+            penetration: pen
+            body_a: 0
+            body_b: 0
+        })
+    }
+
+    let (hit, t_hit, normal) = ray_aabb_slab(a_center, rel, m_min, m_max)
+    if !hit {
+        return .None
+    }
+    let a_hit = a_center.add(delta_a.mul_scalar(t_hit))
+    let b_shift = delta_b.mul_scalar(t_hit)
+    let pt = closest_point_on_aabb(a_hit, b_min.add(b_shift), b_max.add(b_shift))
+    .Some(CcdContact {
+        toi: t_hit
+        point: pt
+        normal
+        penetration: 0.0
+        body_a: 0
+        body_b: 0
+    })
+}
+
+priv fn point_in_triangle(p: vogelleiche_math.Vec3, a: vogelleiche_math.Vec3, b: vogelleiche_math.Vec3, c: vogelleiche_math.Vec3) -> bool {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 >= -1e-5 && d2 >= -1e-5 {
+        let bp = p.sub(b)
+        let d3 = ab.dot(bp)
+        let d4 = ac.dot(bp)
+        if d3 <= 1e-5 && d4 <= d3 + 1e-5 {
+            // Fall back to barycentric area test.
+        }
+    }
+    let n = ab.cross(ac)
+    let c0 = b.sub(a).cross(p.sub(a)).dot(n)
+    let c1 = c.sub(b).cross(p.sub(b)).dot(n)
+    let c2 = a.sub(c).cross(p.sub(c)).dot(n)
+    c0 >= -1e-5 && c1 >= -1e-5 && c2 >= -1e-5
+}
+
+/// Sweeps a sphere from `start` along `delta` against a triangle `(v0, v1, v2)`.
+pub fn sweep_sphere_triangle(
+    start: vogelleiche_math.Vec3,
+    delta: vogelleiche_math.Vec3,
+    radius: f32,
+    v0: vogelleiche_math.Vec3,
+    v1: vogelleiche_math.Vec3,
+    v2: vogelleiche_math.Vec3,
+) -> Option<CcdContact> {
+    let n_raw = v1.sub(v0).cross(v2.sub(v0))
+    if n_raw.length_squared() < 1e-12 {
+        return .None
+    }
+    let n_face = n_raw.normalize()
+    let dist0 = start.sub(v0).dot(n_face)
+    let n_eff = if dist0 >= 0.0 { n_face } else { n_face.neg() }
+    let d0 = std.f32.abs(dist0)
+    let denom = delta.dot(n_eff)
+
+    let best_toi: f32 = 2.0
+    let best_contact = CcdContact {
+        toi: 2.0
+        point: vogelleiche_math.Vec3.zero()
+        normal: n_eff
+        penetration: 0.0
+        body_a: 0
+        body_b: 0
+    }
+
+    // Face plane sweep.
+    if d0 <= radius {
+        let proj = start.sub(n_eff.mul_scalar(d0))
+        if point_in_triangle(proj, v0, v1, v2) {
+            return .Some(CcdContact {
+                toi: 0.0
+                point: proj
+                normal: n_eff
+                penetration: radius - d0
+                body_a: 0
+                body_b: 0
+            })
+        }
+    } else if denom < -1e-8 {
+        let t_face = (radius - d0) / denom
+        if t_face >= 0.0 && t_face <= 1.0 {
+            let p_hit = start.add(delta.mul_scalar(t_face)).sub(n_eff.mul_scalar(radius))
+            if point_in_triangle(p_hit, v0, v1, v2) {
+                best_toi = t_face
+                best_contact = CcdContact {
+                    toi: t_face
+                    point: p_hit
+                    normal: n_eff
+                    penetration: 0.0
+                    body_a: 0
+                    body_b: 0
+                }
+            }
+        }
+    }
+
+    // Edge capsule sweeps catch grazing edge/vertex impacts.
+    if sweep_sphere_capsule(start, delta, radius, v0, v1, 0.0) is .Some(c0) {
+        if c0.toi < best_toi { best_toi = c0.toi; best_contact = c0 }
+    }
+    if sweep_sphere_capsule(start, delta, radius, v1, v2, 0.0) is .Some(c1) {
+        if c1.toi < best_toi { best_toi = c1.toi; best_contact = c1 }
+    }
+    if sweep_sphere_capsule(start, delta, radius, v2, v0, 0.0) is .Some(c2) {
+        if c2.toi < best_toi { best_toi = c2.toi; best_contact = c2 }
+    }
+
+    if best_toi <= 1.0 {
+        .Some(best_contact)
+    } else {
+        .None
+    }
+}
+
+priv fn collider_effective_radius(col: Collider3d) -> f32 {
+    match col.shape {
+        .Ball { radius } => std.f32.max(radius, 0.02)
+        .Cuboid { half_extents } => std.f32.max(std.f32.min(half_extents.x, std.f32.min(half_extents.y, half_extents.z)), 0.02)
+        .Capsule { radius, .. } => std.f32.max(radius, 0.02)
+        .Cylinder { radius, .. } => std.f32.max(radius, 0.02)
+        .Segment { .. } => 0.05
+        .TriMesh { .. } => 0.05
+        .Heightfield3d { .. } => 0.05
+    }
+}
+
+priv fn sweep_body_vs_collider(
+    start: vogelleiche_math.Vec3,
+    delta: vogelleiche_math.Vec3,
+    radius_a: f32,
+    col_b: Collider3d,
+    pos_b: vogelleiche_math.Vec3,
+    rot_b: vogelleiche_math.Quat,
+) -> Option<CcdContact> {
+    let (wpos, wrot) = collider_world_pose_3d(col_b, pos_b, rot_b)
+    match col_b.shape {
+        .Ball { radius } => sweep_sphere_sphere(start, delta, radius_a, wpos, radius)
+        .Cuboid { half_extents } => sweep_sphere_obb(start, delta, radius_a, wpos, wrot, half_extents)
+        .Capsule { half_height, radius } => {
+            let axis = wrot.mul_vec3(vogelleiche_math.Vec3.new(0.0, half_height, 0.0))
+            sweep_sphere_capsule(start, delta, radius_a, wpos.sub(axis), wpos.add(axis), radius)
+        }
+        .Cylinder { half_height, radius } => {
+            let axis = wrot.mul_vec3(vogelleiche_math.Vec3.new(0.0, half_height, 0.0))
+            sweep_sphere_capsule(start, delta, radius_a, wpos.sub(axis), wpos.add(axis), radius)
+        }
+        .Segment { a, b } => {
+            let wa = wpos.add(wrot.mul_vec3(a))
+            let wb = wpos.add(wrot.mul_vec3(b))
+            sweep_sphere_capsule(start, delta, radius_a, wa, wb, 0.0)
+        }
+        .TriMesh { vertices, indices } => {
+            let best_toi: f32 = 2.0
+            let best_c = CcdContact {
+                toi: 2.0
+                point: vogelleiche_math.Vec3.zero()
+                normal: vogelleiche_math.Vec3.y_axis()
+                penetration: 0.0
+                body_a: 0
+                body_b: 0
+            }
+            let tri_n = indices.len() / 3
+            for ti in 0..tri_n {
+                let i0 = indices[ti * 3].to_u64()
+                let i1 = indices[ti * 3 + 1].to_u64()
+                let i2 = indices[ti * 3 + 2].to_u64()
+                if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
+                    continue
+                }
+                let v0 = wpos.add(wrot.mul_vec3(vertices[i0]))
+                let v1 = wpos.add(wrot.mul_vec3(vertices[i1]))
+                let v2 = wpos.add(wrot.mul_vec3(vertices[i2]))
+                if sweep_sphere_triangle(start, delta, radius_a, v0, v1, v2) is .Some(tc) {
+                    if tc.toi < best_toi {
+                        best_toi = tc.toi
+                        best_c = tc
+                    }
+                }
+            }
+            if best_toi <= 1.0 { .Some(best_c) } else { .None }
+        }
+        .Heightfield3d { .. } => .None
+    }
+}
+
+priv fn find_body_collider_3d(colliders: [Collider3d], body_id: BodyId) -> Option<u64> {
+    for i in 0..colliders.len() {
+        if colliders[i].body_id == body_id && !colliders[i].is_sensor {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Velocity-adaptive CCD solver advancing `PhysicsWorld3d` up to `max_substeps` per step.
+/// Bodies with `ccd_enabled == true` are swept continuously against all non-sensor colliders
+/// so high-speed vehicles and projectiles never tunnel through thin walls or creature capsules.
+pub fn step_world_ccd(
+    mut world: PhysicsWorld3d,
+    dt: f32,
+    max_substeps: u32,
+) -> Vec<CcdContact> {
+    let contacts: Vec<CcdContact> = []
+    if dt <= 0.0 || !std.f32.is_finite(dt) {
+        return contacts
+    }
+    let limit = if max_substeps == 0 { 8 } else { max_substeps }
+
+    // 1. Integrate gravity & forces into velocities.
+    for i in 0..world.bodies.len() {
+        let b = world.bodies[i]
+        if b.body_type == .Dynamic && !b.sleeping {
+            if b.inv_mass > 0.0 {
+                let acc = world.config.gravity_3d.mul_scalar(b.gravity_scale).add(b.force.mul_scalar(b.inv_mass))
+                let vx = if b.locked_axes.lock_x { 0.0 } else { b.linear_velocity.x + acc.x * dt }
+                let vy = if b.locked_axes.lock_y { 0.0 } else { b.linear_velocity.y + acc.y * dt }
+                let vz = if b.locked_axes.lock_z { 0.0 } else { b.linear_velocity.z + acc.z * dt }
+                let damp = 1.0 / (1.0 + std.f32.max(0.0, b.linear_damping) * dt)
+                b.linear_velocity = vogelleiche_math.Vec3.new(vx * damp, vy * damp, vz * damp)
+            }
+            b.force = vogelleiche_math.Vec3.zero()
+            b.torque = vogelleiche_math.Vec3.zero()
+            world.bodies[i] = b
+        }
+    }
+
+    // 2. Adaptive TOI substepping loop.
+    let rem_t = dt
+    for _step in 0..limit {
+        if rem_t <= 1e-6 {
+            break
+        }
+        let earliest_toi: f32 = 1.0
+        let hit_found = false
+        let best_a_idx: u64 = 0
+        let best_b_idx: u64 = 0
+        let best_contact = CcdContact {
+            toi: 1.0
+            point: vogelleiche_math.Vec3.zero()
+            normal: vogelleiche_math.Vec3.y_axis()
+            penetration: 0.0
+            body_a: 0
+            body_b: 0
+        }
+
+        for ai in 0..world.bodies.len() {
+            let ba = world.bodies[ai]
+            if ba.body_type != .Dynamic || ba.sleeping || !ba.ccd_enabled {
+                continue
+            }
+            let delta_a = ba.linear_velocity.mul_scalar(rem_t)
+            if delta_a.length_squared() < 1e-10 {
+                continue
+            }
+            let .Some(ca_idx) = find_body_collider_3d(world.colliders.view_of(), ba.id) else {
+                continue
+            }
+            let rad_a = collider_effective_radius(world.colliders[ca_idx])
+
+            for ci in 0..world.colliders.len() {
+                let col_b = world.colliders[ci]
+                if col_b.body_id == ba.id || col_b.is_sensor {
+                    continue
+                }
+                if !world.colliders[ca_idx].groups.interacts(col_b.groups) {
+                    continue
+                }
+                let .Some(bi) = find_body_idx_3d(world.bodies.view_of(), col_b.body_id) else {
+                    continue
+                }
+                let bb = world.bodies[bi]
+                let delta_b = if bb.body_type == .Dynamic && !bb.sleeping {
+                    bb.linear_velocity.mul_scalar(rem_t)
+                } else {
+                    vogelleiche_math.Vec3.zero()
+                }
+                let rel_delta = delta_a.sub(delta_b)
+                if sweep_body_vs_collider(ba.position, rel_delta, rad_a, col_b, bb.position, bb.rotation) is .Some(c) {
+                    if c.toi < earliest_toi {
+                        earliest_toi = c.toi
+                        hit_found = true
+                        best_a_idx = ai
+                        best_b_idx = bi
+                        best_contact = CcdContact {
+                            toi: c.toi
+                            point: c.point
+                            normal: c.normal
+                            penetration: c.penetration
+                            body_a: ba.id.raw
+                            body_b: bb.id.raw
+                        }
+                    }
+                }
+            }
+        }
+
+        // Advance all active dynamic bodies to the earliest TOI (or full remaining step).
+        let step_dt = rem_t * earliest_toi
+        for i in 0..world.bodies.len() {
+            let b = world.bodies[i]
+            if b.body_type == .Dynamic && !b.sleeping {
+                b.position = b.position.add(b.linear_velocity.mul_scalar(step_dt))
+                world.bodies[i] = b
+            }
+        }
+
+        if !hit_found {
+            break
+        }
+
+        // Resolve impulse, friction, and positional separation at TOI.
+        let ba = world.bodies[best_a_idx]
+        let bb = world.bodies[best_b_idx]
+        let n = safe_norm3(best_contact.normal, vogelleiche_math.Vec3.y_axis())
+        let sep = std.f32.max(best_contact.penetration, 0.0) + 1e-4
+        let inv_m_sum = ba.effective_inv_mass() + bb.effective_inv_mass()
+        if inv_m_sum > 1e-8 {
+            ba.position = ba.position.add(n.mul_scalar(sep * (ba.effective_inv_mass() / inv_m_sum)))
+            bb.position = bb.position.sub(n.mul_scalar(sep * (bb.effective_inv_mass() / inv_m_sum)))
+
+            let rel_v = ba.linear_velocity.sub(bb.linear_velocity)
+            let vn = rel_v.dot(n)
+            if vn < 0.0 {
+                let rest: f32 = 0.25
+                let j = -(1.0 + rest) * vn / inv_m_sum
+                let imp = n.mul_scalar(j)
+                ba.linear_velocity = ba.linear_velocity.add(imp.mul_scalar(ba.effective_inv_mass()))
+                bb.linear_velocity = bb.linear_velocity.sub(imp.mul_scalar(bb.effective_inv_mass()))
+
+                // Tangential friction.
+                let tang = rel_v.sub(n.mul_scalar(vn))
+                if tang.length_squared() > 1e-10 {
+                    let t_dir = tang.normalize()
+                    let jt = -rel_v.dot(t_dir) / inv_m_sum
+                    let mu: f32 = 0.45
+                    let jt_clamped = std.f32.clamp(jt, -j * mu, j * mu)
+                    let f_imp = t_dir.mul_scalar(jt_clamped)
+                    ba.linear_velocity = ba.linear_velocity.add(f_imp.mul_scalar(ba.effective_inv_mass()))
+                    bb.linear_velocity = bb.linear_velocity.sub(f_imp.mul_scalar(bb.effective_inv_mass()))
+                }
+            }
+            world.bodies[best_a_idx] = ba
+            world.bodies[best_b_idx] = bb
+        }
+
+        // Convert sub-step TOI into full-step normalized TOI before recording.
+        let elapsed_frac = 1.0 - (rem_t / dt)
+        let norm_toi = elapsed_frac + (rem_t / dt) * earliest_toi
+        let rec = best_contact
+        rec.toi = std.f32.clamp(norm_toi, 0.0, 1.0)
+        contacts.push(rec)
+
+        rem_t = rem_t * (1.0 - earliest_toi)
+        if earliest_toi <= 1e-5 {
+            rem_t = std.f32.max(0.0, rem_t - dt * 0.05)
+        }
+    }
+
+    world.step_count += 1
+    contacts
+}
