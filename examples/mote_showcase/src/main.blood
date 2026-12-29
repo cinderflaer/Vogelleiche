@@ -13,6 +13,7 @@ pub enum ShowcaseScene {
     Planet
     Marbles
     Overhang
+    MoteWorld
 }
 
 @derive(Eq)
@@ -42,6 +43,9 @@ pub fn ShowcaseConfig.default() -> ShowcaseConfig {
 
 pub fn parse_scene(name: str) -> ShowcaseScene {
     match name {
+        "mote" => .MoteWorld
+        "moteworld" => .MoteWorld
+        "mote_world" => .MoteWorld
         "planet" => .Planet
         "marbles" => .Marbles
         "overhang" => .Overhang
@@ -55,15 +59,17 @@ pub fn scene_name(scene: ShowcaseScene) -> str {
         .Planet => "planet"
         .Marbles => "marbles"
         .Overhang => "overhang"
+        .MoteWorld => "mote"
     }
 }
 
 pub fn scene_to_mote_kind(scene: ShowcaseScene) -> vogelleiche_mote.MoteSceneKind {
     match scene {
-        .Caldera => .PlanetTerrain
+        .Caldera => .CalderaArch
         .Planet => .PlanetTerrain
         .Marbles => .Marbles
         .Overhang => .OverhangCliff
+        .MoteWorld => .MoteWorld
     }
 }
 
@@ -73,6 +79,7 @@ pub fn scene_seed(scene: ShowcaseScene) -> u32 {
         .Planet => 23
         .Marbles => 11
         .Overhang => 31
+        .MoteWorld => 1337
     }
 }
 
@@ -96,6 +103,11 @@ pub fn camera_for_scene(scene: ShowcaseScene) -> vogelleiche_mote.MoteCamera {
         .Overhang => vogelleiche_mote.MoteCamera.look_at(
             vogelleiche_mote.WorldPlace.from_vec3(vogelleiche_math.Vec3.new(-3.2, 2.2, 10.8)),
             vogelleiche_math.Vec3.new(0.8, 0.5, 0.0),
+            0.88,
+        )
+        .MoteWorld => vogelleiche_mote.MoteCamera.look_at(
+            vogelleiche_mote.mote_world_hero_eye(),
+            vogelleiche_mote.mote_world_hero_target(),
             0.88,
         )
     }
@@ -194,6 +206,38 @@ priv fn save_rgba_image(rgba: [u8], w: u32, h: u32, path: str) -> bool needs { s
     }
 }
 
+priv fn detail_target_px(detail: u32) -> f32 {
+    if detail == 0 {
+        12.0
+    } else if detail == 1 {
+        6.5
+    } else if detail == 2 {
+        4.5
+    } else {
+        3.0
+    }
+}
+
+priv fn make_showcase_tree(scene: ShowcaseScene, detail: u32, refine_budget: u32) -> vogelleiche_mote.MoteOctree {
+    let max_pages: u64 = if detail == 0 { 256 } else if detail == 1 { 512 } else { 768 }
+    let max_splats: u64 = if detail == 0 { 98304 } else { 262144 }
+    let seed = scene_seed(scene)
+    match scene {
+        .Caldera => vogelleiche_mote.MoteOctree.with_budgets(
+            vogelleiche_mote.WorldPlace.from_vec3(vogelleiche_math.Vec3.new(-160.0, -16.0, -160.0)),
+            320.0, max_pages, max_splats, 12, refine_budget, seed,
+        )
+        .MoteWorld => vogelleiche_mote.MoteOctree.with_budgets(
+            vogelleiche_mote.WorldPlace.from_vec3(vogelleiche_math.Vec3.new(-160.0, -24.0, -160.0)),
+            320.0, max_pages, max_splats, 12, refine_budget, seed,
+        )
+        _ => vogelleiche_mote.MoteOctree.with_budgets(
+            vogelleiche_mote.WorldPlace.from_vec3(vogelleiche_math.Vec3.new(-12.0, -6.0, -12.0)),
+            24.0, max_pages, max_splats, 12, refine_budget, seed,
+        )
+    }
+}
+
 priv fn make_showcase_ubo(
     scene: ShowcaseScene,
     cam: vogelleiche_mote.MoteCamera,
@@ -209,66 +253,93 @@ priv fn make_showcase_ubo(
 ) -> Vec<u8> {
     let wf = w.to_f32()
     let hf = h.to_f32()
-    let sun = if scene == .Caldera {
-        vogelleiche_mote.caldera_sun_direction()
-    } else {
-        vogelleiche_mote.day_sun_direction(sun_time)
+    let sun = match scene {
+        .Caldera => vogelleiche_mote.caldera_sun_direction()
+        .MoteWorld => vogelleiche_math.Vec3.new(0.55, 0.48, 0.68).normalize()
+        _ => vogelleiche_mote.day_sun_direction(sun_time)
     }
     let ubo = cam.to_frame_uniform(look, wf, hf, sun, sun_time, frame_idx, temporal)
     ubo.page_count = n_pages
     ubo.splat_count = n_splats
     ubo.hull_count = n_hulls
     ubo.chart_res = 0
-    if scene == .Caldera {
-        // Golden-hour sunset palette + flat-world mode (triggers glacial lake reflection on rd.y < 0)
-        ubo.planet_radius = 0.0
-        ubo.middle = [0.0, 0.0, 0.0]
-        ubo.sky_zenith = [0.08, 0.11, 0.34]
-        ubo.sky_horizon = [1.10, 0.48, 0.22]
-        ubo.haze = 0.85
-        ubo.haze_far = 260.0
-        ubo.exposure = 1.05
-    } else {
-        ubo.exposure = look.exposure
+    match scene {
+        .Caldera => {
+            // Golden-hour sunset palette + flat-world mode (triggers glacial lake reflection on rd.y < 0)
+            ubo.planet_radius = 0.0
+            ubo.middle = [0.0, 0.0, 0.0]
+            ubo.sky_zenith = [0.08, 0.11, 0.34]
+            ubo.sky_horizon = [1.10, 0.48, 0.22]
+            ubo.haze = 0.55
+            ubo.haze_far = 300.0
+            ubo.exposure = 1.00
+        }
+        .MoteWorld => {
+            // Crisp alpine sky + light atmospheric depth haze
+            ubo.planet_radius = 0.0
+            ubo.middle = [0.0, 0.0, 0.0]
+            ubo.sky_zenith = [0.09, 0.27, 0.74]
+            ubo.sky_horizon = [0.62, 0.73, 0.89]
+            ubo.haze = 0.38
+            ubo.haze_far = 380.0
+            ubo.exposure = 1.00
+        }
+        _ => {
+            ubo.exposure = look.exposure
+        }
     }
     ubo.to_bytes()
+}
+
+priv fn step_octree(
+    mut tree: vogelleiche_mote.MoteOctree,
+    scene: ShowcaseScene,
+    cam: vogelleiche_mote.MoteCamera,
+    w: u32,
+    h: u32,
+    detail: u32,
+    frame_idx: u64,
+    dt: f32,
+) -> vogelleiche_mote.MoteOctreeUpdateStats {
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let focal = (hf * 0.5) / std.f32.max(std.f32.tan(cam.fov_y * 0.5), 0.1)
+    tree.update_for_camera(
+        cam.place,
+        cam.ahead,
+        cam.right,
+        cam.up,
+        focal,
+        wf,
+        hf,
+        detail_target_px(detail),
+        scene_to_mote_kind(scene),
+        frame_idx,
+        dt,
+    )
 }
 
 priv fn prepare_scene_octree(
     scene: ShowcaseScene,
     cam: vogelleiche_mote.MoteCamera,
-    look: vogelleiche_mote.MoteLook,
     w: u32,
     h: u32,
     detail: u32,
 ) -> (vogelleiche_mote.MoteOctree, vogelleiche_mote.MoteGpuUpload) {
-    if scene == .Caldera {
-        let tree = vogelleiche_mote.MoteOctree.build_caldera_world(detail, scene_seed(scene))
-        let upload = tree.pack_gpu_buffers_for_eye(cam.place)
-        return (move tree, move upload)
+    let budget: u32 = if detail == 0 { 24 } else if detail == 1 { 64 } else { 96 }
+    let tree = make_showcase_tree(scene, detail, budget)
+    let warmup: u64 = if detail == 0 { 10 } else if detail == 1 { 20 } else { 28 }
+    for step in 0..warmup {
+        // Use dt = 0.25 during initial warmup so slide reaches 1.0 in 1 step per level.
+        let ust = step_octree(mut tree, scene, cam, w, h, detail, step + 1, 0.25)
+        if step >= 4 && ust.refined_this_frame == 0 && ust.split_count == 0 && ust.late_count == 0 {
+            break
+        }
     }
-    let mk = scene_to_mote_kind(scene)
-    let world = vogelleiche_mote.MoteWorld.new(mk, w.to_u64(), h.to_u64(), scene_seed(scene))
-    let wf = w.to_f32()
-    let hf = h.to_f32()
-    let focal = (hf * 0.5) / std.f32.max(std.f32.tan(cam.fov_y * 0.5), 0.1)
-    for step in 0..6 {
-        world.octree.update_cut(
-            cam.place,
-            cam.ahead,
-            cam.right,
-            cam.up,
-            focal,
-            wf,
-            hf,
-            look.detail,
-            mk,
-            step + 1,
-            0.05,
-        )
-    }
-    let upload = world.octree.pack_gpu_buffers_for_eye(cam.place)
-    (move world.octree, move upload)
+    // Lower per-frame budget for smooth interactive refinement in --window mode.
+    tree.refine_budget_per_frame = 8
+    let upload = tree.pack_gpu_buffers_for_eye(cam.place)
+    (move tree, move upload)
 }
 
 pub fn render_cpu_showcase(
@@ -281,24 +352,33 @@ pub fn render_cpu_showcase(
     let cam = camera_for_scene(scene)
     let look = vogelleiche_mote.MoteLook.default_for(mk)
     let temporal = vogelleiche_mote.MoteTemporalState.new(w.to_u64(), h.to_u64())
-    if scene == .Caldera {
-        let tree = vogelleiche_mote.MoteOctree.build_caldera_world(0, scene_seed(scene))
-        let upload = tree.pack_gpu_buffers_for_eye(cam.place)
+    if scene == .Caldera || scene == .MoteWorld {
+        let (tree, upload) = prepare_scene_octree(scene, cam, w, h, 0)
+        let _ = tree
+        let sun = if scene == .Caldera {
+            vogelleiche_mote.caldera_sun_direction()
+        } else {
+            vogelleiche_math.Vec3.new(0.55, 0.48, 0.68).normalize()
+        }
         let charts = vogelleiche_mote.LightChartCascade.build_from_scene(
             mk,
             vogelleiche_math.Vec3.zero(),
-            vogelleiche_mote.caldera_sun_direction(),
+            sun,
             16,
             40.0,
             1,
             scene_seed(scene),
         )
-        let atm = vogelleiche_mote.AtmosphereModel.golden_hour_sunset()
+        let atm = if scene == .Caldera {
+            vogelleiche_mote.AtmosphereModel.golden_hour_sunset()
+        } else {
+            vogelleiche_mote.AtmosphereModel.earth()
+        }
         let ubo = cam.to_frame_uniform(
             look,
             w.to_f32(),
             h.to_f32(),
-            vogelleiche_mote.caldera_sun_direction(),
+            sun,
             0.0,
             0,
             temporal,
@@ -306,8 +386,13 @@ pub fn render_cpu_showcase(
         ubo.page_count = upload.pages.len().to_u32()
         ubo.splat_count = upload.splats.len().to_u32()
         ubo.hull_count = upload.hull_blocks.len().to_u32()
-        ubo.sky_zenith = [0.08, 0.11, 0.34]
-        ubo.sky_horizon = [1.10, 0.48, 0.22]
+        if scene == .Caldera {
+            ubo.sky_zenith = [0.08, 0.11, 0.34]
+            ubo.sky_horizon = [1.10, 0.48, 0.22]
+        } else {
+            ubo.sky_zenith = [0.10, 0.28, 0.72]
+            ubo.sky_horizon = [0.64, 0.74, 0.88]
+        }
         let fb = vogelleiche_mote.render_mote_frame(
             ubo,
             upload.pages.view_of(),
@@ -398,10 +483,11 @@ priv fn run_gpu_showcase(cfg: ShowcaseConfig) -> u8 needs { vogelleiche_gpu_vulk
         }
     }
 
-    let cam = camera_for_scene(cfg.scene)
-    let look = vogelleiche_mote.MoteLook.default_for(scene_to_mote_kind(cfg.scene))
+    let cur_scene = cfg.scene
+    let cam = camera_for_scene(cur_scene)
+    let look = vogelleiche_mote.MoteLook.default_for(scene_to_mote_kind(cur_scene))
     let temporal = vogelleiche_mote.MoteTemporalState.new(cfg.width.to_u64(), cfg.height.to_u64())
-    let (_tree, upload) = prepare_scene_octree(cfg.scene, cam, look, cfg.width, cfg.height, cfg.detail)
+    let (tree, upload) = prepare_scene_octree(cur_scene, cam, cfg.width, cfg.height, cfg.detail)
     let pages_b = upload.pages_bytes()
     let splats_b = upload.splats_bytes()
     let hulls_b = upload.hull_blocks_bytes()
@@ -410,7 +496,9 @@ priv fn run_gpu_showcase(cfg: ShowcaseConfig) -> u8 needs { vogelleiche_gpu_vulk
     let n_splats = upload.splats.len().to_u32()
     let n_hulls = upload.hull_blocks.len().to_u32()
 
-    ctx.upload_mote_scene(
+    let uploader = vogelleiche_gpu_vulkan.MoteSceneUploader.new()
+    let _did_up = uploader.sync(
+        mut ctx,
         pages_b.view_of(),
         n_pages,
         splats_b.view_of(),
@@ -418,6 +506,7 @@ priv fn run_gpu_showcase(cfg: ShowcaseConfig) -> u8 needs { vogelleiche_gpu_vulk
         hulls_b.view_of(),
         n_hulls,
         chart_f32.view_of(),
+        tree.tree_version,
     ) catch {
         err => {
             write_stdout("mote_showcase: upload_mote_scene failed: ${err.message()}\n")
@@ -428,7 +517,7 @@ priv fn run_gpu_showcase(cfg: ShowcaseConfig) -> u8 needs { vogelleiche_gpu_vulk
     if cfg.window {
         let win = vogelleiche_gpu_vulkan.VulkanWindow.create(
             ctx,
-            "Vogelleiche Mote Showcase — ${scene_name(cfg.scene)}",
+            "Vogelleiche Mote Showcase — ${scene_name(cur_scene)}",
             cfg.width,
             cfg.height,
             true,
@@ -442,6 +531,8 @@ priv fn run_gpu_showcase(cfg: ShowcaseConfig) -> u8 needs { vogelleiche_gpu_vulk
         let frame_i: u32 = 0
         let running = true
         while running {
+            let switched = false
+            let next_scene = cur_scene
             let evs = win.poll_platform_events() catch {
                 err => {
                     write_stdout("mote_showcase: poll_platform_events failed: ${err.to_gpu_error().message()}\n")
@@ -455,15 +546,27 @@ priv fn run_gpu_showcase(cfg: ShowcaseConfig) -> u8 needs { vogelleiche_gpu_vulk
                         if state == .Pressed {
                             match key_code {
                                 .Escape => { running = false }
-                                .KeyW => { cam.step_fly(1.0, 0.0, 0.0, 0.35) }
-                                .KeyS => { cam.step_fly(-1.0, 0.0, 0.0, 0.35) }
-                                .KeyA => { cam.step_fly(0.0, -1.0, 0.0, 0.35) }
-                                .KeyD => { cam.step_fly(0.0, 1.0, 0.0, 0.35) }
-                                .KeyQ => { cam.step_fly(0.0, 0.0, -1.0, 0.35) }
-                                .KeyE => { cam.step_fly(0.0, 0.0, 1.0, 0.35) }
-                                .KeyO => { cam.step_orbit_dive(vogelleiche_mote.caldera_hero_target(), 0.25) }
+                                .KeyW => { cam.step_fly(1.0, 0.0, 0.0, 0.75) }
+                                .KeyS => { cam.step_fly(-1.0, 0.0, 0.0, 0.75) }
+                                .KeyA => { cam.step_fly(0.0, -1.0, 0.0, 0.75) }
+                                .KeyD => { cam.step_fly(0.0, 1.0, 0.0, 0.75) }
+                                .KeyQ => { cam.step_fly(0.0, 0.0, -1.0, 0.75) }
+                                .KeyE => { cam.step_fly(0.0, 0.0, 1.0, 0.75) }
+                                .KeyO => {
+                                    let tgt = if cur_scene == .MoteWorld {
+                                        vogelleiche_mote.mote_world_hero_target()
+                                    } else {
+                                        vogelleiche_mote.caldera_hero_target()
+                                    }
+                                    cam.step_orbit_dive(tgt, 0.25)
+                                }
                                 .KeyH => { look.flags = look.flags ^ vogelleiche_shader.MOTE_FLAG_MAGENTA_SKY }
                                 .KeyP => { look.flags = look.flags ^ vogelleiche_shader.MOTE_FLAG_SHOW_PAGES }
+                                .Digit1 => { next_scene = .Caldera; switched = true }
+                                .Digit2 => { next_scene = .Planet; switched = true }
+                                .Digit3 => { next_scene = .Marbles; switched = true }
+                                .Digit4 => { next_scene = .Overhang; switched = true }
+                                .Digit5 => { next_scene = .MoteWorld; switched = true }
                                 _ => ()
                             }
                         }
@@ -471,7 +574,40 @@ priv fn run_gpu_showcase(cfg: ShowcaseConfig) -> u8 needs { vogelleiche_gpu_vulk
                     _ => ()
                 }
             }
-            let ubo_f = make_showcase_ubo(cfg.scene, cam, look, temporal, n_pages, n_splats, n_hulls, cfg.width, cfg.height, frame_i, 0.25 + frame_i.to_f32() * 0.02)
+            if switched && next_scene != cur_scene {
+                cur_scene = next_scene
+                cam = camera_for_scene(cur_scene)
+                look = vogelleiche_mote.MoteLook.default_for(scene_to_mote_kind(cur_scene))
+                let (new_tree, _new_up) = prepare_scene_octree(cur_scene, cam, cfg.width, cfg.height, cfg.detail)
+                tree = move new_tree
+                uploader.invalidate()
+                frame_i = 0
+            }
+            let _ust = step_octree(mut tree, cur_scene, cam, cfg.width, cfg.height, cfg.detail, frame_i.to_u64() + 32, 0.016)
+            if !uploader.has_uploaded || uploader.last_version != tree.tree_version {
+                let up_f = tree.pack_gpu_buffers_for_eye(cam.place)
+                let pb_f = up_f.pages_bytes()
+                let sb_f = up_f.splats_bytes()
+                let hb_f = up_f.hull_blocks_bytes()
+                n_pages = up_f.pages.len().to_u32()
+                n_splats = up_f.splats.len().to_u32()
+                n_hulls = up_f.hull_blocks.len().to_u32()
+                let _s = uploader.sync(
+                    mut ctx,
+                    pb_f.view_of(), n_pages,
+                    sb_f.view_of(), n_splats,
+                    hb_f.view_of(), n_hulls,
+                    chart_f32.view_of(),
+                    tree.tree_version,
+                ) catch {
+                    err => {
+                        write_stdout("mote_showcase: incremental upload failed: ${err.message()}\n")
+                        running = false
+                        break
+                    }
+                }
+            }
+            let ubo_f = make_showcase_ubo(cur_scene, cam, look, temporal, n_pages, n_splats, n_hulls, cfg.width, cfg.height, frame_i, 0.25 + frame_i.to_f32() * 0.02)
             let _ps = ctx.present_mote_frame(win, ubo_f.view_of()) catch {
                 err => {
                     write_stdout("mote_showcase: present_mote_frame failed: ${err.message()}\n")
@@ -491,7 +627,7 @@ priv fn run_gpu_showcase(cfg: ShowcaseConfig) -> u8 needs { vogelleiche_gpu_vulk
     let last_gaps: u32 = 0
     let last_open: u32 = 0
     for fi in 0..frames {
-        let ubo_bytes = make_showcase_ubo(cfg.scene, cam, look, temporal, n_pages, n_splats, n_hulls, cfg.width, cfg.height, fi, 0.25)
+        let ubo_bytes = make_showcase_ubo(cur_scene, cam, look, temporal, n_pages, n_splats, n_hulls, cfg.width, cfg.height, fi, 0.25)
         let st = ctx.render_mote_frame(ubo_bytes.view_of(), mut out.view_of_mut()) catch {
             err => {
                 write_stdout("mote_showcase: render_mote_frame failed: ${err.message()}\n")
@@ -506,7 +642,7 @@ priv fn run_gpu_showcase(cfg: ShowcaseConfig) -> u8 needs { vogelleiche_gpu_vulk
     let avg_us = total_us / frames.to_u64()
     let (mn, mx, avg_l) = image_contrast(out.view_of())
     let dev = ctx.device_info().name
-    write_stdout("mote_showcase gpu (${dev}) scene=${scene_name(cfg.scene)} ${cfg.width}x${cfg.height} detail=${cfg.detail} pages=${n_pages} splats=${n_splats} hulls=${n_hulls} ties=${last_ties} gaps_closed=${last_gaps} open=${last_open} avg_us=${avg_us} lum=${mn}..${mx} avg=${avg_l}\n")
+    write_stdout("mote_showcase gpu (${dev}) scene=${scene_name(cur_scene)} ${cfg.width}x${cfg.height} detail=${cfg.detail} pages=${n_pages} splats=${n_splats} hulls=${n_hulls} ties=${last_ties} gaps_closed=${last_gaps} open=${last_open} avg_us=${avg_us} lum=${mn}..${mx} avg=${avg_l}\n")
     if !cfg.save_path.is_empty() {
         if !save_rgba_image(out.view_of(), cfg.width, cfg.height, cfg.save_path) {
             write_stdout("mote_showcase: failed to save ${cfg.save_path}\n")
