@@ -17,7 +17,7 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vl-spirv-verify.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 mkdir -p "${TMP_DIR}/pkg/src" "${TMP_DIR}/out"
-cp "${SHADER_SRC}"/{preprocessor,shader,spirv,spirv_p2,spirv_p3,spirv_p4,spirv_p5,wgsl_to_spirv}.blood "${TMP_DIR}/pkg/src/"
+cp "${SHADER_SRC}"/{preprocessor,shader,spirv,spirv_p2,spirv_p3,spirv_p4,spirv_p5,spirv_r2,wgsl_to_spirv}.blood "${TMP_DIR}/pkg/src/"
 
 cat > "${TMP_DIR}/pkg/package.blood" <<'EOF'
 Package {
@@ -55,6 +55,16 @@ pub fn main() fails { std.sys.IoError, WgslCompileError } {
         std.sys.Fs.write("\${out}/compute_frustum_cull.comp.spv", compute_frustum_cull_spv())?
         std.sys.Fs.write("\${out}/pbr_3d_skinned.vert.spv", pbr_3d_skinned_vert_spv())?
         std.sys.Fs.write("\${out}/compute_cluster_lights.comp.spv", compute_cluster_lights_spv())?
+        std.sys.Fs.write("\${out}/pbr_3d_full.vert.spv", pbr_3d_full_vert_spv())?
+        std.sys.Fs.write("\${out}/pbr_3d_full.frag.spv", pbr_3d_full_frag_spv())?
+        std.sys.Fs.write("\${out}/ssao.frag.spv", ssao_frag_spv())?
+        std.sys.Fs.write("\${out}/motion_blur.frag.spv", motion_blur_frag_spv())?
+        std.sys.Fs.write("\${out}/smaa_edge.frag.spv", smaa_edge_frag_spv())?
+        std.sys.Fs.write("\${out}/ui_rich.vert.spv", ui_rich_vert_spv())?
+        std.sys.Fs.write("\${out}/ui_rich.frag.spv", ui_rich_frag_spv())?
+        std.sys.Fs.write("\${out}/pbr_3d_skinned_morph.vert.spv", pbr_3d_skinned_morph_vert_spv())?
+        std.sys.Fs.write("\${out}/compute_indirect_cull.comp.spv", compute_indirect_cull_spv())?
+        std.sys.Fs.write("\${out}/compute_solari_restir.comp.spv", compute_solari_restir_spv())?
 
         let wgsl_v = """
 struct SceneUbo { view_proj: mat4x4<f32>, }
@@ -105,6 +115,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         std.sys.Fs.write("\${out}/wgsl_compiled.vert.spv", compile_wgsl_with_defs(wgsl_v, [.Bool("SCALE_UP", true)])?)?
         std.sys.Fs.write("\${out}/wgsl_compiled.frag.spv", compile_wgsl_with_defs(wgsl_f, [.Bool("PBR_MATH", true)])?)?
         std.sys.Fs.write("\${out}/wgsl_compiled.comp.spv", compile_wgsl_to_spirv(wgsl_c)?)?
+
+        let pp_r2 = ShaderPreprocessor.new()
+        pp_r2.add_module("vl::common", "var<private> g_bias: f32 = 0.05;\n")
+        let wgsl_r2 = """
+#import vl::common
+@group(0) @binding(0) var u_tex: texture_2d<f32>;
+@group(0) @binding(1) var u_samp: sampler;
+@fragment
+fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let basis = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+    let n = basis * vec3<f32>(uv.x, uv.y, 1.0);
+    let texel = textureSample(u_tex, u_samp, uv);
+    var acc: f32 = g_bias;
+    for (var i: i32 = 0; i < 4; i += 1) {
+        switch (i) {
+            case 0, 2: { acc += 0.1; }
+            default: { acc += 0.05; }
+        }
+    }
+    return vec4<f32>(texel.rgb * clamp(floor(n.z) + fract(acc), 0.0, 1.0), texel.a);
+}
+"""
+        std.sys.Fs.write("\${out}/wgsl_r2_expanded.frag.spv", compile_wgsl_with_preprocessor(wgsl_r2, pp_r2, [])?)?
     }
 }
 EOF

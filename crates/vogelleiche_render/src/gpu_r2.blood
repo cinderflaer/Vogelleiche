@@ -1,0 +1,482 @@
+namespace vogelleiche_render
+
+/// Byte size of `GpuCsmUniforms` (std140, 3 x mat4 + 2 x vec4 = 224 bytes).
+pub const GPU_CSM_UNIFORMS_SIZE: u64 = 224
+
+/// Byte size of `GpuSsaoUniforms` (std140, 2 x vec4 + uvec4 = 48 bytes).
+pub const GPU_SSAO_UNIFORMS_SIZE: u64 = 48
+
+/// Byte size of `GpuMotionBlurUniforms` (std140, mat4 + vec4 = 80 bytes).
+pub const GPU_MOTION_BLUR_UNIFORMS_SIZE: u64 = 80
+
+/// Byte size of `GpuMorphWeights` (8 x f32 = 32 bytes).
+pub const GPU_MORPH_WEIGHTS_SIZE: u64 = 32
+
+/// Byte size of `GpuSolariReservoir` (std430, 3 x vec4 = 48 bytes).
+pub const GPU_SOLARI_RESERVOIR_SIZE: u64 = 48
+
+/// Byte size of `GpuUiRichQuad` (std140 / `@repr(C)`, 8 x vec4 = 128 bytes).
+pub const GPU_UI_RICH_QUAD_SIZE: u64 = 128
+
+/// Number of directional shadow cascades stored horizontally in the CSM atlas.
+pub const GPU_CSM_CASCADE_COUNT: u64 = 3
+
+/// std140 3-cascade shadow-mapping uniform block (`224` bytes LE, 16-byte aligned).
+///
+/// Field byte offsets:
+/// - `light_view_proj` @ 0: 3 column-major `mat4` matrices (`192` bytes)
+/// - `cascade_splits` @ 192: `[split0, split1, split2, far_plane]` (view-space depth)
+/// - `csm_params` @ 208: `[bias, inv_w, inv_h, pcf_strength]` (`inv_w`/`inv_h` of full atlas)
+@repr(C) @derive(Eq)
+pub struct GpuCsmUniforms {
+    pub light_view_proj: [[f32; 16]; 3]
+    pub cascade_splits: [f32; 4]
+    pub csm_params: [f32; 4]
+}
+
+/// Constructs `GpuCsmUniforms` for a 3-tile horizontal shadow atlas of `(atlas_w, atlas_h)`.
+pub fn GpuCsmUniforms.new(
+    lvps: [vogelleiche_math.Mat4; 3],
+    cascade_splits: [f32; 4],
+    bias: f32,
+    atlas_w: u32,
+    atlas_h: u32,
+    pcf_strength: f32,
+) -> GpuCsmUniforms {
+    let inv_w = if atlas_w > 0 { 1.0 / atlas_w.to_f32() } else { 0.0 }
+    let inv_h = if atlas_h > 0 { 1.0 / atlas_h.to_f32() } else { 0.0 }
+    GpuCsmUniforms {
+        light_view_proj: [
+            mat4_to_col_major_array(lvps[0]),
+            mat4_to_col_major_array(lvps[1]),
+            mat4_to_col_major_array(lvps[2]),
+        ]
+        cascade_splits
+        csm_params: [bias, inv_w, inv_h, pcf_strength]
+    }
+}
+
+/// Returns default disabled 3-cascade shadow uniforms (`pcf_strength = 0.0`).
+pub fn GpuCsmUniforms.disabled() -> GpuCsmUniforms {
+    let id = mat4_to_col_major_array(vogelleiche_math.Mat4.identity())
+    GpuCsmUniforms {
+        light_view_proj: [id, id, id]
+        cascade_splits: [8.0, 24.0, 64.0, 128.0]
+        csm_params: [0.0025, 1.0 / 3072.0, 1.0 / 1024.0, 0.0]
+    }
+}
+
+/// Appends the 224-byte little-endian std140 layout of `c` into `buf`.
+pub fn GpuCsmUniforms.write_bytes(c: GpuCsmUniforms, mut buf: std.bytes.Bytes) {
+    for k in 0..3 {
+        for i in 0..16 {
+            buf.push_u32_le(std.f32.to_bits(c.light_view_proj[k][i]))
+        }
+    }
+    for i in 0..4 {
+        buf.push_u32_le(std.f32.to_bits(c.cascade_splits[i]))
+    }
+    for i in 0..4 {
+        buf.push_u32_le(std.f32.to_bits(c.csm_params[i]))
+    }
+}
+
+/// Encodes `c` into a 224-byte little-endian `Vec<u8>`.
+pub fn GpuCsmUniforms.to_bytes(c: GpuCsmUniforms) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_CSM_UNIFORMS_SIZE)
+    c.write_bytes(mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn read_mat4_le(bytes: [u8], off: u64) -> [f32; 16] {
+    [
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 0)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 4)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 8)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 12)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 16)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 20)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 24)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 28)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 32)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 36)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 40)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 44)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 48)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 52)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 56)),
+        std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 60)),
+    ]
+}
+
+/// Decodes `GpuCsmUniforms` from `bytes` starting at `offset`.
+pub fn GpuCsmUniforms.from_bytes(bytes: [u8], offset: u64) -> Option<GpuCsmUniforms> {
+    if offset + GPU_CSM_UNIFORMS_SIZE > bytes.len() {
+        return .None
+    }
+    .Some(GpuCsmUniforms {
+        light_view_proj: [
+            read_mat4_le(bytes, offset + 0),
+            read_mat4_le(bytes, offset + 64),
+            read_mat4_le(bytes, offset + 128),
+        ]
+        cascade_splits: read_vec4_le(bytes, offset + 192)
+        csm_params: read_vec4_le(bytes, offset + 208)
+    })
+}
+
+/// std140 screen-space ambient occlusion uniform block (`48` bytes LE).
+///
+/// Field byte offsets:
+/// - `screen_params` @ 0: `[inv_w, inv_h, radius, bias]`
+/// - `sample_params` @ 16: `[intensity, power, z_near, z_far]`
+/// - `flags` @ 32: `[sample_count, enable, pad0, pad1]`
+@repr(C) @derive(Copy, Eq)
+pub struct GpuSsaoUniforms {
+    pub screen_params: [f32; 4]
+    pub sample_params: [f32; 4]
+    pub flags: [u32; 4]
+}
+
+/// Returns default SSAO uniforms for a framebuffer of `(width, height)`.
+pub fn GpuSsaoUniforms.default(width: u32, height: u32) -> GpuSsaoUniforms {
+    let inv_w = if width > 0 { 1.0 / width.to_f32() } else { 0.0 }
+    let inv_h = if height > 0 { 1.0 / height.to_f32() } else { 0.0 }
+    GpuSsaoUniforms {
+        screen_params: [inv_w, inv_h, 0.035, 0.002]
+        sample_params: [1.25, 1.5, 0.1, 100.0]
+        flags: [8, 1, 0, 0]
+    }
+}
+
+/// Appends the 48-byte little-endian std140 layout of `u` into `buf`.
+pub fn GpuSsaoUniforms.write_bytes(u: GpuSsaoUniforms, mut buf: std.bytes.Bytes) {
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(u.screen_params[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(u.sample_params[i])) }
+    for i in 0..4 { buf.push_u32_le(u.flags[i]) }
+}
+
+/// Encodes `u` into a 48-byte little-endian `Vec<u8>`.
+pub fn GpuSsaoUniforms.to_bytes(u: GpuSsaoUniforms) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_SSAO_UNIFORMS_SIZE)
+    u.write_bytes(mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes `GpuSsaoUniforms` from `bytes` starting at `offset`.
+pub fn GpuSsaoUniforms.from_bytes(bytes: [u8], offset: u64) -> Option<GpuSsaoUniforms> {
+    if offset + GPU_SSAO_UNIFORMS_SIZE > bytes.len() {
+        return .None
+    }
+    .Some(GpuSsaoUniforms {
+        screen_params: read_vec4_le(bytes, offset + 0)
+        sample_params: read_vec4_le(bytes, offset + 16)
+        flags: [
+            std.bytes.load_u32_le(bytes, offset + 32),
+            std.bytes.load_u32_le(bytes, offset + 36),
+            std.bytes.load_u32_le(bytes, offset + 40),
+            std.bytes.load_u32_le(bytes, offset + 44),
+        ]
+    })
+}
+
+/// std140 motion-blur uniform block (`80` bytes LE).
+///
+/// Field byte offsets:
+/// - `prev_view_proj` @ 0: column-major previous frame view-projection matrix
+/// - `params` @ 64: `[velocity_scale, samples, inv_w, inv_h]`
+@repr(C) @derive(Eq)
+pub struct GpuMotionBlurUniforms {
+    pub prev_view_proj: [f32; 16]
+    pub params: [f32; 4]
+}
+
+/// Constructs `GpuMotionBlurUniforms` for a viewport of `(width, height)`.
+pub fn GpuMotionBlurUniforms.new(
+    prev_view_proj: vogelleiche_math.Mat4,
+    velocity_scale: f32,
+    samples: u32,
+    width: u32,
+    height: u32,
+) -> GpuMotionBlurUniforms {
+    let inv_w = if width > 0 { 1.0 / width.to_f32() } else { 0.0 }
+    let inv_h = if height > 0 { 1.0 / height.to_f32() } else { 0.0 }
+    let clamped = if samples > 0 { samples } else { 1 }
+    GpuMotionBlurUniforms {
+        prev_view_proj: mat4_to_col_major_array(prev_view_proj)
+        params: [velocity_scale, clamped.to_f32(), inv_w, inv_h]
+    }
+}
+
+/// Appends the 80-byte little-endian std140 layout of `u` into `buf`.
+pub fn GpuMotionBlurUniforms.write_bytes(u: GpuMotionBlurUniforms, mut buf: std.bytes.Bytes) {
+    for i in 0..16 { buf.push_u32_le(std.f32.to_bits(u.prev_view_proj[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(u.params[i])) }
+}
+
+/// Encodes `u` into an 80-byte little-endian `Vec<u8>`.
+pub fn GpuMotionBlurUniforms.to_bytes(u: GpuMotionBlurUniforms) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_MOTION_BLUR_UNIFORMS_SIZE)
+    u.write_bytes(mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes `GpuMotionBlurUniforms` from `bytes` starting at `offset`.
+pub fn GpuMotionBlurUniforms.from_bytes(bytes: [u8], offset: u64) -> Option<GpuMotionBlurUniforms> {
+    if offset + GPU_MOTION_BLUR_UNIFORMS_SIZE > bytes.len() {
+        return .None
+    }
+    .Some(GpuMotionBlurUniforms {
+        prev_view_proj: read_mat4_le(bytes, offset + 0)
+        params: read_vec4_le(bytes, offset + 64)
+    })
+}
+
+/// Eight morph-target blend weights (`32` bytes LE, std140/std430).
+@repr(C) @derive(Copy, Eq)
+pub struct GpuMorphWeights {
+    pub weights: [f32; 8]
+}
+
+/// Returns zeroed `GpuMorphWeights`.
+pub fn GpuMorphWeights.zero() -> GpuMorphWeights {
+    GpuMorphWeights { weights: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+}
+
+/// Appends the 32-byte little-endian layout of `m` into `buf`.
+pub fn GpuMorphWeights.write_bytes(m: GpuMorphWeights, mut buf: std.bytes.Bytes) {
+    for i in 0..8 { buf.push_u32_le(std.f32.to_bits(m.weights[i])) }
+}
+
+/// Encodes `m` into a 32-byte little-endian `Vec<u8>`.
+pub fn GpuMorphWeights.to_bytes(m: GpuMorphWeights) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_MORPH_WEIGHTS_SIZE)
+    m.write_bytes(mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes `GpuMorphWeights` from `bytes` starting at `offset`.
+pub fn GpuMorphWeights.from_bytes(bytes: [u8], offset: u64) -> Option<GpuMorphWeights> {
+    if offset + GPU_MORPH_WEIGHTS_SIZE > bytes.len() {
+        return .None
+    }
+    .Some(GpuMorphWeights {
+        weights: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 0)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 4)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 8)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 12)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 16)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 20)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 24)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + 28)),
+        ]
+    })
+}
+
+/// std430 Solari ReSTIR direct-lighting reservoir (`48` bytes LE, `@repr(C)`).
+///
+/// Field byte offsets:
+/// - `light_pos_rad` @ 0: `[pos.x, pos.y, pos.z, radius]`
+/// - `radiance_weight` @ 16: `[r, g, b, weight_sum]`
+/// - `sample_meta` @ 32: `[m_count, target_pdf, w_big, light_index]`
+@repr(C) @derive(Copy, Eq)
+pub struct GpuSolariReservoir {
+    pub light_pos_rad: [f32; 4]
+    pub radiance_weight: [f32; 4]
+    pub sample_meta: [f32; 4]
+}
+
+/// Returns an empty zeroed `GpuSolariReservoir`.
+pub fn GpuSolariReservoir.empty() -> GpuSolariReservoir {
+    GpuSolariReservoir {
+        light_pos_rad: [0.0, 0.0, 0.0, 0.0]
+        radiance_weight: [0.0, 0.0, 0.0, 0.0]
+        sample_meta: [0.0, 0.0, 0.0, 0.0]
+    }
+}
+
+/// Appends the 48-byte little-endian layout of `r` into `buf`.
+pub fn GpuSolariReservoir.write_bytes(r: GpuSolariReservoir, mut buf: std.bytes.Bytes) {
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(r.light_pos_rad[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(r.radiance_weight[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(r.sample_meta[i])) }
+}
+
+/// Encodes `r` into a 48-byte little-endian `Vec<u8>`.
+pub fn GpuSolariReservoir.to_bytes(r: GpuSolariReservoir) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_SOLARI_RESERVOIR_SIZE)
+    r.write_bytes(mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes `GpuSolariReservoir` from `bytes` starting at `offset`.
+pub fn GpuSolariReservoir.from_bytes(bytes: [u8], offset: u64) -> Option<GpuSolariReservoir> {
+    if offset + GPU_SOLARI_RESERVOIR_SIZE > bytes.len() {
+        return .None
+    }
+    .Some(GpuSolariReservoir {
+        light_pos_rad: read_vec4_le(bytes, offset + 0)
+        radiance_weight: read_vec4_le(bytes, offset + 16)
+        sample_meta: read_vec4_le(bytes, offset + 32)
+    })
+}
+
+/// Extended GPU UI quad descriptor (`128` bytes LE, `@repr(C)`): rounded-rect SDF,
+/// 9-slice UV margins, soft box-shadow blur/spread, and linear gradient.
+///
+/// `corner_shadow`: `[radius_px, shadow_blur_px, shadow_spread_px, grad_angle_rad]`.
+/// `flags`: `[border_w_px, kind (0=solid,1=tex,2=glyph,3=shadow,4=nine_slice,5=gradient), tex_id, pad]`.
+@repr(C) @derive(Eq)
+pub struct GpuUiRichQuad {
+    pub rect: [f32; 4]
+    pub uv_rect: [f32; 4]
+    pub color_start: [f32; 4]
+    pub color_end: [f32; 4]
+    pub slice_margins: [f32; 4]
+    pub corner_shadow: [f32; 4]
+    pub border_color: [f32; 4]
+    pub flags: [f32; 4]
+}
+
+/// Promotes a legacy 64-byte `GpuUiQuad` into a `GpuUiRichQuad`.
+pub fn GpuUiRichQuad.from_ui_quad(q: GpuUiQuad) -> GpuUiRichQuad {
+    GpuUiRichQuad {
+        rect: q.rect
+        uv_rect: q.uv_rect
+        color_start: q.color
+        color_end: q.color
+        slice_margins: [0.0, 0.0, 0.0, 0.0]
+        corner_shadow: [q.border_radius_flags[0], 0.0, 0.0, 0.0]
+        border_color: [0.0, 0.0, 0.0, 0.0]
+        flags: [q.border_radius_flags[1], q.border_radius_flags[2], q.border_radius_flags[3], 0.0]
+    }
+}
+
+/// Creates a rounded solid rectangle with optional border.
+pub fn GpuUiRichQuad.rounded(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: [f32; 4],
+    radius_px: f32,
+    border_w_px: f32,
+    border_color: [f32; 4],
+) -> GpuUiRichQuad {
+    GpuUiRichQuad {
+        rect: [x, y, w, h]
+        uv_rect: [0.0, 0.0, 1.0, 1.0]
+        color_start: color
+        color_end: color
+        slice_margins: [0.0, 0.0, 0.0, 0.0]
+        corner_shadow: [radius_px, 0.0, 0.0, 0.0]
+        border_color
+        flags: [border_w_px, 0.0, 0.0, 0.0]
+    }
+}
+
+/// Creates a soft rounded box-shadow quad (`kind = 3`).
+pub fn GpuUiRichQuad.shadow(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: [f32; 4],
+    radius_px: f32,
+    blur_px: f32,
+    spread_px: f32,
+) -> GpuUiRichQuad {
+    GpuUiRichQuad {
+        rect: [x, y, w, h]
+        uv_rect: [0.0, 0.0, 1.0, 1.0]
+        color_start: color
+        color_end: color
+        slice_margins: [0.0, 0.0, 0.0, 0.0]
+        corner_shadow: [radius_px, blur_px, spread_px, 0.0]
+        border_color: [0.0, 0.0, 0.0, 0.0]
+        flags: [0.0, 3.0, 0.0, 0.0]
+    }
+}
+
+/// Creates a linear-gradient rounded rectangle (`kind = 5`, angle in radians).
+pub fn GpuUiRichQuad.gradient(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color_start: [f32; 4],
+    color_end: [f32; 4],
+    grad_angle_rad: f32,
+    radius_px: f32,
+) -> GpuUiRichQuad {
+    GpuUiRichQuad {
+        rect: [x, y, w, h]
+        uv_rect: [0.0, 0.0, 1.0, 1.0]
+        color_start
+        color_end
+        slice_margins: [0.0, 0.0, 0.0, 0.0]
+        corner_shadow: [radius_px, 0.0, 0.0, grad_angle_rad]
+        border_color: [0.0, 0.0, 0.0, 0.0]
+        flags: [0.0, 5.0, 0.0, 0.0]
+    }
+}
+
+/// Creates a 9-slice textured UI panel quad (`kind = 4`).
+pub fn GpuUiRichQuad.nine_slice(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    uv_rect: [f32; 4],
+    slice_margins: [f32; 4],
+    tint: [f32; 4],
+    tex_id: u32,
+) -> GpuUiRichQuad {
+    GpuUiRichQuad {
+        rect: [x, y, w, h]
+        uv_rect
+        color_start: tint
+        color_end: tint
+        slice_margins
+        corner_shadow: [0.0, 0.0, 0.0, 0.0]
+        border_color: [0.0, 0.0, 0.0, 0.0]
+        flags: [0.0, 4.0, tex_id.to_f32(), 0.0]
+    }
+}
+
+/// Appends the 128-byte little-endian layout of `q` into `buf`.
+pub fn GpuUiRichQuad.write_bytes(q: GpuUiRichQuad, mut buf: std.bytes.Bytes) {
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(q.rect[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(q.uv_rect[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(q.color_start[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(q.color_end[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(q.slice_margins[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(q.corner_shadow[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(q.border_color[i])) }
+    for i in 0..4 { buf.push_u32_le(std.f32.to_bits(q.flags[i])) }
+}
+
+/// Encodes `q` into a 128-byte little-endian `Vec<u8>`.
+pub fn GpuUiRichQuad.to_bytes(q: GpuUiRichQuad) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(GPU_UI_RICH_QUAD_SIZE)
+    q.write_bytes(mut buf)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes `GpuUiRichQuad` from `bytes` starting at `offset`.
+pub fn GpuUiRichQuad.from_bytes(bytes: [u8], offset: u64) -> Option<GpuUiRichQuad> {
+    if offset + GPU_UI_RICH_QUAD_SIZE > bytes.len() {
+        return .None
+    }
+    .Some(GpuUiRichQuad {
+        rect: read_vec4_le(bytes, offset + 0)
+        uv_rect: read_vec4_le(bytes, offset + 16)
+        color_start: read_vec4_le(bytes, offset + 32)
+        color_end: read_vec4_le(bytes, offset + 48)
+        slice_margins: read_vec4_le(bytes, offset + 64)
+        corner_shadow: read_vec4_le(bytes, offset + 80)
+        border_color: read_vec4_le(bytes, offset + 96)
+        flags: read_vec4_le(bytes, offset + 112)
+    })
+}

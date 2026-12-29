@@ -1,0 +1,99 @@
+namespace vogelleiche_render
+
+test "r2 uniform and rich ui structs round-trip exact byte sizes" {
+    let csm = GpuCsmUniforms.new(
+        [
+            vogelleiche_math.Mat4.identity(),
+            vogelleiche_math.Mat4.from_translation(vogelleiche_math.Vec3.new(1.0, 2.0, 3.0)),
+            vogelleiche_math.Mat4.from_scale(vogelleiche_math.Vec3.new(2.0, 2.0, 2.0)),
+        ],
+        [6.0, 18.0, 48.0, 120.0],
+        0.002,
+        3072,
+        1024,
+        1.0,
+    )
+    let csm_b = csm.to_bytes()
+    assert(csm_b.len() == GPU_CSM_UNIFORMS_SIZE)
+    let .Some(csm2) = GpuCsmUniforms.from_bytes(csm_b.view_of(), 0) else { assert(false); return }
+    assert(csm2.cascade_splits[1] == 18.0 && csm2.csm_params[3] == 1.0)
+    assert(csm2.light_view_proj[1][12] == 1.0 && csm2.light_view_proj[2][5] == 2.0)
+
+    let ssao = GpuSsaoUniforms.default(1280, 720)
+    let ssao_b = ssao.to_bytes()
+    assert(ssao_b.len() == GPU_SSAO_UNIFORMS_SIZE)
+    let .Some(ssao2) = GpuSsaoUniforms.from_bytes(ssao_b.view_of(), 0) else { assert(false); return }
+    assert(ssao2.flags[0] == 8 && ssao2.flags[1] == 1)
+
+    let mb = GpuMotionBlurUniforms.new(vogelleiche_math.Mat4.identity(), 0.75, 12, 1280, 720)
+    let mb_b = mb.to_bytes()
+    assert(mb_b.len() == GPU_MOTION_BLUR_UNIFORMS_SIZE)
+    let .Some(mb2) = GpuMotionBlurUniforms.from_bytes(mb_b.view_of(), 0) else { assert(false); return }
+    assert(mb2.params[0] == 0.75 && mb2.params[1] == 12.0)
+
+    let mw = GpuMorphWeights { weights: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8] }
+    let mw_b = mw.to_bytes()
+    assert(mw_b.len() == GPU_MORPH_WEIGHTS_SIZE)
+    let .Some(mw2) = GpuMorphWeights.from_bytes(mw_b.view_of(), 0) else { assert(false); return }
+    assert(mw2.weights[3] == 0.4 && mw2.weights[7] == 0.8)
+
+    let res = GpuSolariReservoir {
+        light_pos_rad: [1.0, 2.0, 3.0, 8.0]
+        radiance_weight: [0.9, 0.6, 0.3, 4.5]
+        sample_meta: [16.0, 0.5, 1.2, 2.0]
+    }
+    let res_b = res.to_bytes()
+    assert(res_b.len() == GPU_SOLARI_RESERVOIR_SIZE)
+    let .Some(res2) = GpuSolariReservoir.from_bytes(res_b.view_of(), 0) else { assert(false); return }
+    assert(res2.light_pos_rad[3] == 8.0 && res2.sample_meta[3] == 2.0)
+
+    let grad = GpuUiRichQuad.gradient(10.0, 20.0, 200.0, 80.0, [1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], 1.57, 12.0)
+    let gb = grad.to_bytes()
+    assert(gb.len() == GPU_UI_RICH_QUAD_SIZE)
+    let .Some(g2) = GpuUiRichQuad.from_bytes(gb.view_of(), 0) else { assert(false); return }
+    assert(g2.corner_shadow[0] == 12.0 && g2.flags[1] == 5.0 && g2.color_end[2] == 1.0)
+    let ns = GpuUiRichQuad.nine_slice(0.0, 0.0, 64.0, 64.0, [0.0, 0.0, 1.0, 1.0], [8.0, 8.0, 8.0, 8.0], [1.0, 1.0, 1.0, 1.0], 3)
+    assert(ns.flags[1] == 4.0 && ns.flags[2] == 3.0 && ns.slice_margins[0] == 8.0)
+}
+
+test "render graph compile_gpu_plan orders passes and rejects cycles" {
+    let g = RenderGraph.new()
+    let _ = try g.add_node(RenderGraphNode.new("shadow", noop_node))
+    let _ = try g.add_node(RenderGraphNode.new("scene_hdr_msaa4", noop_node))
+    let _ = try g.add_node(RenderGraphNode.new("ssao", noop_node))
+    let _ = try g.add_node(RenderGraphNode.new("motion_blur", noop_node))
+    let _ = try g.add_node(RenderGraphNode.new("smaa", noop_node))
+    let _ = try g.add_node(RenderGraphNode.new("ui_overlay", noop_node))
+    let _ = try g.add_node_edge("shadow", "scene_hdr_msaa4")
+    let _ = try g.add_node_edge("scene_hdr_msaa4", "ssao")
+    let _ = try g.add_node_edge("ssao", "motion_blur")
+    let _ = try g.add_node_edge("motion_blur", "smaa")
+    let _ = try g.add_node_edge("smaa", "ui_overlay")
+
+    let .Ok(plan) = (try g.compile_gpu_plan()) else { assert(false); return }
+    assert(plan.passes.len() == 6)
+    assert(plan.passes[0] == .ShadowPass)
+    assert(plan.passes[1] == .SceneHdrPass { msaa: 4 })
+    assert(plan.passes[2] == .SsaoPass)
+    assert(plan.passes[3] == .MotionBlurPass)
+    assert(plan.passes[4] == .SmaaPass)
+    assert(plan.passes[5] == .UiOverlayPass)
+
+    let cyc = RenderGraph.new()
+    let _ = try cyc.add_node(RenderGraphNode.new("ssao", noop_node))
+    let _ = try cyc.add_node(RenderGraphNode.new("smaa", noop_node))
+    let _ = try cyc.add_node_edge("ssao", "smaa")
+    let _ = try cyc.add_node_edge("smaa", "ssao")
+    assert((try cyc.compile_gpu_plan()) is .Err(.CycleDetected(_)))
+}
+
+test "procedural normal ao and emissive maps produce expected dimensions" {
+    let n = procedural_normal_map(32)
+    let ao = procedural_ao_map(32)
+    let em = procedural_emissive_map(32)
+    assert(n.width == 32 && n.rgba8.len() == 32 * 32 * 4 && n.format == .Rgba8Unorm)
+    assert(ao.width == 32 && ao.rgba8.len() == 32 * 32 * 4 && ao.format == .Rgba8Unorm)
+    assert(em.width == 32 && em.rgba8.len() == 32 * 32 * 4 && em.format == .Rgba8UnormSrgb)
+    assert(ao.rgba8[0] < ao.rgba8[(10 * 32 + 10) * 4])
+    assert(em.rgba8[0] > 0 && em.rgba8[(10 * 32 + 10) * 4] == 0)
+}
