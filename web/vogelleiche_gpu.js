@@ -6100,6 +6100,9 @@ void main() {
   vec3 off = ray * tHit - v_rel;
   float r2 = dot(off, off) / max(v_rad * v_rad, 1e-8);
   if (r2 >= 1.0) discard;
+  float u = 1.0 - r2;
+  float w = u * u * exp(-2.2 * r2);
+  if (w <= 1e-4) discard;
   float tShell = tHit + clamp(v_rad * 0.68, 0.02, max(0.08, tHit * 0.045));
   gl_FragDepth = clamp(log(1.0 + tShell / zNear) / log(1.0 + zFar / zNear), 0.0, 0.9997);
   o_dummy = vec4(0.0);
@@ -6143,7 +6146,7 @@ void main() {
   if (r2 >= 1.0) discard;
   float u = 1.0 - r2;
   float w = u * u * exp(-2.2 * r2);
-  if (w <= 1e-5) discard;
+  if (w <= 1e-4) discard;
   gl_FragDepth = clamp(log(1.0 + tHit / zNear) / log(1.0 + zFar / zNear), 0.0, 0.9997);
   vec3 nHit = normalize(v_nrm + off * (v_bend * 0.85));
   o_alb_w = vec4(v_col * w, w);
@@ -6200,7 +6203,7 @@ void main() {
   vec4 c0 = texelFetch(u_alb_tex, p, 0);
   vec4 c1 = texelFetch(u_nrm_tex, p, 0);
   vec4 c2 = texelFetch(u_mat_tex, p, 0);
-  const float W_MIN = 0.002;
+  const float W_MIN = 1e-4;
   if (c0.a < W_MIN && closingOn) {
     vec4 s0 = vec4(0.0); vec4 s1 = vec4(0.0); vec4 s2 = vec4(0.0);
     int hits = 0;
