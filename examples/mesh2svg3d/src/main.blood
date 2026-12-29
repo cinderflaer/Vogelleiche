@@ -4,6 +4,9 @@ priv struct CliConfig {
     in_path: str
     out_path: str
     res: u32
+    v3p_mode: bool
+    crease_deg: f32
+    src_tris_override: u32
 }
 
 priv fn write_stdout(s: str) needs { std.sys.Stdio } {
@@ -19,11 +22,20 @@ priv fn parse_u32_or(s: str, fallback: u32, lo: u32, hi: u32) -> u32 {
     if v < lo.to_u64() { lo } else if v > hi.to_u64() { hi } else { v.to_u32() }
 }
 
+priv fn parse_f32_or(s: str, fallback: f32, lo: f32, hi: f32) -> f32 {
+    let parsed: Option<f64> = try std.num.parse_f64(s)
+    let v = (parsed ?? fallback.to_f64()).to_f32()
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
 priv fn parse_args(args: [str]) -> CliConfig {
     let cfg = CliConfig {
         in_path: ""
         out_path: ""
         res: 128
+        v3p_mode: false
+        crease_deg: vogelleiche_svg3d.V3P_DEFAULT_CREASE_DEG
+        src_tris_override: 0
     }
     let i: u64 = 0
     while i < args.len() {
@@ -36,6 +48,15 @@ priv fn parse_args(args: [str]) -> CliConfig {
             i += 2
         } else if a == "--res" && i + 1 < args.len() {
             cfg.res = parse_u32_or(args[i + 1], cfg.res, 8, 256)
+            i += 2
+        } else if a == "--v3p" {
+            cfg.v3p_mode = true
+            i += 1
+        } else if a == "--crease" && i + 1 < args.len() {
+            cfg.crease_deg = parse_f32_or(args[i + 1], cfg.crease_deg, 0.0, 180.0)
+            i += 2
+        } else if a == "--src-tris" && i + 1 < args.len() {
+            cfg.src_tris_override = parse_u32_or(args[i + 1], 0, 0, 4000000000)
             i += 2
         } else {
             i += 1
@@ -56,7 +77,7 @@ priv fn fmt_f32_4(v: f32) -> str {
 
 priv fn run_cli(cfg: CliConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     if cfg.in_path.is_empty() || cfg.out_path.is_empty() {
-        write_stdout("usage: mesh2svg3d --in <model.obj> --out <model.v3d> [--res 128]\n")
+        write_stdout("usage: mesh2svg3d --in <model.obj> --out <model.v3d|model.v3p> [--res 128] [--v3p [--crease 32] [--src-tris N]]\n")
         return 1
     }
 
@@ -81,6 +102,49 @@ priv fn run_cli(cfg: CliConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let n_groups = mesh.groups.len()
     let scale = mesh.normalize_to_box(0.82)
     write_stdout("mesh2svg3d: verts=${src_verts} tris=${src_tris} groups=${n_groups} norm_scale=${fmt_f32_4(scale)}\n")
+
+    if cfg.v3p_mode {
+        let (bmin, bmax) = mesh.bounds()
+        write_stdout("mesh2svg3d: building V3P1 PN-Triangle patches (crease_deg=${fmt_f32_4(cfg.crease_deg)})...\n")
+        let patches = vogelleiche_svg3d.build_v3p_patches(mesh, cfg.crease_deg)
+        let (nans, bad_norms, max_unit_err) = vogelleiche_svg3d.validate_v3p_patches(patches.view_of())
+        write_stdout("mesh2svg3d: patches=${patches.len()} nans=${nans} bad_norms=${bad_norms} max_unit_err=${fmt_f32_4(max_unit_err)}\n")
+        if nans > 0 || bad_norms > 0 {
+            write_stdout("mesh2svg3d: patch validation failed!\n")
+            return 1
+        }
+        let highpoly_tris: u32 = if cfg.src_tris_override > 0 { cfg.src_tris_override } else { src_tris.to_u32() }
+        let hdr = vogelleiche_svg3d.V3pHeader {
+            patch_count: patches.len().to_u32()
+            src_highpoly_tris: highpoly_tris
+            bbox_min: bmin
+            crease_deg: cfg.crease_deg
+        }
+        let out_bytes = vogelleiche_svg3d.encode_v3p(hdr, patches.view_of()) catch {
+            err => {
+                write_stdout("mesh2svg3d: encode_v3p error: ${err.message()}\n")
+                return 1
+            }
+        }
+        let dec = vogelleiche_svg3d.decode_v3p(out_bytes.view_of()) catch {
+            err => {
+                write_stdout("mesh2svg3d: decode_v3p verify error: ${err.message()}\n")
+                return 1
+            }
+        }
+        let (dnans, dbad, _) = vogelleiche_svg3d.validate_v3p_patches(dec.patches.view_of())
+        if dnans > 0 || dbad > 0 {
+            write_stdout("mesh2svg3d: decoded V3P1 validation failed!\n")
+            return 1
+        }
+        let wr = try std.sys.Fs.write(cfg.out_path, out_bytes)
+        if wr.is_err() {
+            write_stdout("mesh2svg3d: failed to write ${cfg.out_path}\n")
+            return 1
+        }
+        write_stdout("mesh2svg3d: wrote ${cfg.out_path} (${out_bytes.len()} bytes, patches=${dec.header.patch_count}, src_highpoly_tris=${dec.header.src_highpoly_tris}, bbox_min=[${fmt_f32_4(bmin.x)}, ${fmt_f32_4(bmin.y)}, ${fmt_f32_4(bmin.z)}], bbox_max=[${fmt_f32_4(bmax.x)}, ${fmt_f32_4(bmax.y)}, ${fmt_f32_4(bmax.z)}])\n")
+        return 0
+    }
 
     write_stdout("mesh2svg3d: building per-component BVH + angle-weighted pseudo-normals...\n")
     let bvh = vogelleiche_svg3d.build_scene_bvh(mesh)

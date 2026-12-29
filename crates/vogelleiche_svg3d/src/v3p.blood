@@ -1,0 +1,452 @@
+namespace vogelleiche_svg3d
+
+// Frozen [Contract-V3P1] binary format (Little-Endian) for Curved Cubic Bezier
+// PN-Triangle patches (Vlachos et al. 2001):
+//   Header (exact 32 bytes):
+//     0..4   magic = "V3P1" (0x31503356 LE)
+//     4..8   version = 1 (u32)
+//     8..12  patch_count (u32)
+//     12..16 src_highpoly_tris (u32)
+//     16..28 bbox_min ([f32; 3], normalized domain [-0.85, +0.85]^3)
+//     28..32 crease_deg (f32, sharp crease angle in degrees, e.g. 32.0)
+//   Payload (patch_count * 72 bytes = 18 * f32 per patch):
+//     [p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, p2.x, p2.y, p2.z,
+//      n0.x, n0.y, n0.z, n1.x, n1.y, n1.z, n2.x, n2.y, n2.z]
+
+pub const V3P_MAGIC: u32 = 0x31503356
+pub const V3P_VERSION: u32 = 1
+pub const V3P_HEADER_BYTES: u64 = 32
+pub const V3P_PATCH_BYTES: u64 = 72
+pub const V3P_DEFAULT_CREASE_DEG: f32 = 32.0
+
+@derive(Eq)
+pub struct PnPatch {
+    pub p0: Vec3f
+    pub p1: Vec3f
+    pub p2: Vec3f
+    pub n0: Vec3f
+    pub n1: Vec3f
+    pub n2: Vec3f
+}
+
+@derive(Copy, Eq)
+pub struct V3pHeader {
+    pub patch_count: u32
+    pub src_highpoly_tris: u32
+    pub bbox_min: Vec3f
+    pub crease_deg: f32
+}
+
+pub struct V3pModel {
+    pub header: V3pHeader
+    pub patches: Vec<PnPatch>
+}
+
+@derive(Copy, Eq, Hash)
+priv struct PosKey {
+    x: i64
+    y: i64
+    z: i64
+}
+
+priv fn quantize_pos(p: Vec3f) -> PosKey {
+    let s: f64 = 100000.0
+    let qx = p.x.to_f64() * s
+    let qy = p.y.to_f64() * s
+    let qz = p.z.to_f64() * s
+    let rx: i64 = if qx >= 0.0 { (qx + 0.5).to_i64() } else { (qx - 0.5).to_i64() }
+    let ry: i64 = if qy >= 0.0 { (qy + 0.5).to_i64() } else { (qy - 0.5).to_i64() }
+    let rz: i64 = if qz >= 0.0 { (qz + 0.5).to_i64() } else { (qz - 0.5).to_i64() }
+    PosKey { x: rx, y: ry, z: rz }
+}
+
+/// Pure-arithmetic cosine for angles in degrees (Taylor series on [0, pi], err < 1e-7).
+pub fn cos_deg(deg: f32) -> f32 {
+    let pi: f64 = 3.141592653589793
+    let a = deg.to_f64() * (pi / 180.0)
+    if a < 0.0 { a = -a }
+    // Fold into [0, 2*pi)
+    let two_pi = 2.0 * pi
+    if a >= two_pi {
+        let turns = (a / two_pi).to_i64()
+        a -= turns.to_f64() * two_pi
+    }
+    if a > pi {
+        a = two_pi - a
+    }
+    // Fold into [0, pi/2]
+    let negate = false
+    let half_pi = 0.5 * pi
+    if a > half_pi {
+        a = pi - a
+        negate = true
+    }
+    let x2 = a * a
+    // 10th-degree Taylor polynomial for cos(a) on [0, pi/2]
+    let term = 1.0 - x2 * (1.0 / 2.0 - x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0 - x2 * (1.0 / 40320.0 - x2 / 3628800.0))))
+    if negate { (-term).to_f32() } else { term.to_f32() }
+}
+
+priv fn put_u32_le_p(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+}
+
+priv fn put_f32_le_p(mut out: Vec<u8>, v: f32) {
+    put_u32_le_p(mut out, std.f32.to_bits(v))
+}
+
+priv fn put_vec3_le(mut out: Vec<u8>, v: Vec3f) {
+    put_f32_le_p(mut out, v.x)
+    put_f32_le_p(mut out, v.y)
+    put_f32_le_p(mut out, v.z)
+}
+
+priv fn load_f32_le_p(bytes: [u8], off: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, off))
+}
+
+priv fn load_vec3_le(bytes: [u8], off: u64) -> Vec3f {
+    vec3f(
+        load_f32_le_p(bytes, off),
+        load_f32_le_p(bytes, off + 4),
+        load_f32_le_p(bytes, off + 8),
+    )
+}
+
+/// Build Curved Cubic Bezier PN-Triangle patches from an `ObjMesh` with
+/// crease-aware split vertex normals:
+///   - Each `ObjGroup` is processed independently so touching parts never bleed normals.
+///   - Coincident vertices inside a group (including Blender `EDGE_SPLIT` duplicates)
+///     are welded by quantized position, then split strictly by dihedral angle `> crease_deg`.
+///   - Faces meeting at `<= crease_deg` share area-weighted smooth normals so Vlachos
+///     PN-Triangles curve seamlessly; faces meeting at `> crease_deg` remain razor-sharp.
+///   - Zero-area degenerate triangles are skipped so every emitted normal is finite & unit-length.
+pub fn build_v3p_patches(mesh: ObjMesh, crease_deg: f32) -> Vec<PnPatch> {
+    let clamped_deg = clamp_f32(crease_deg, 0.0, 180.0)
+    let cos_thresh = cos_deg(clamped_deg)
+    let total_tris = mesh.triangle_count()
+    let patches = Vec.with_capacity<PnPatch>(total_tris)
+
+    // Fallback single group covering entire mesh if caller left `groups` empty
+    let n_groups = mesh.groups.len()
+    let group_count: u64 = if n_groups > 0 { n_groups } else { 1 }
+
+    for gi in 0..group_count {
+        let g_start: u64 = if n_groups > 0 { mesh.groups[gi].tri_start } else { 0 }
+        let g_count: u64 = if n_groups > 0 { mesh.groups[gi].tri_count } else { total_tris }
+        if g_count == 0 { continue }
+
+        // 1. Collect non-degenerate triangles and weld coincident vertex positions
+        let weld_map: Map<PosKey, u32> = Map.new()
+        let tri_w0 = Vec.with_capacity<u32>(g_count)
+        let tri_w1 = Vec.with_capacity<u32>(g_count)
+        let tri_w2 = Vec.with_capacity<u32>(g_count)
+        let tri_p0 = Vec.with_capacity<Vec3f>(g_count)
+        let tri_p1 = Vec.with_capacity<Vec3f>(g_count)
+        let tri_p2 = Vec.with_capacity<Vec3f>(g_count)
+        let tri_raw_n = Vec.with_capacity<Vec3f>(g_count)
+        let tri_unit_n = Vec.with_capacity<Vec3f>(g_count)
+        let num_welded: u64 = 0
+
+        for ti in 0..g_count {
+            let base = (g_start + ti) * 3
+            let p0 = mesh.verts[mesh.tris[base].to_u64()]
+            let p1 = mesh.verts[mesh.tris[base + 1].to_u64()]
+            let p2 = mesh.verts[mesh.tris[base + 2].to_u64()]
+            let raw_n = v3_cross(v3_sub(p1, p0), v3_sub(p2, p0))
+            let l2 = v3_len_sq(raw_n)
+            if l2 <= 1.0e-20 || l2 != l2 { continue }
+            let inv_l = 1.0 / std.f32.sqrt(l2)
+            let unit_n = v3_mul(raw_n, inv_l)
+
+            let k0 = quantize_pos(p0)
+            let w0: u32 = match weld_map.lookup(k0) {
+                .Some(id) => id
+                .None => {
+                    let id = num_welded.to_u32()
+                    weld_map.insert(k0, id)
+                    num_welded += 1
+                    id
+                }
+            }
+            let k1 = quantize_pos(p1)
+            let w1: u32 = match weld_map.lookup(k1) {
+                .Some(id) => id
+                .None => {
+                    let id = num_welded.to_u32()
+                    weld_map.insert(k1, id)
+                    num_welded += 1
+                    id
+                }
+            }
+            let k2 = quantize_pos(p2)
+            let w2: u32 = match weld_map.lookup(k2) {
+                .Some(id) => id
+                .None => {
+                    let id = num_welded.to_u32()
+                    weld_map.insert(k2, id)
+                    num_welded += 1
+                    id
+                }
+            }
+
+            tri_w0.push(w0)
+            tri_w1.push(w1)
+            tri_w2.push(w2)
+            tri_p0.push(p0)
+            tri_p1.push(p1)
+            tri_p2.push(p2)
+            tri_raw_n.push(raw_n)
+            tri_unit_n.push(unit_n)
+        }
+
+        let valid_tris = tri_w0.len()
+        if valid_tris == 0 { continue }
+
+        // 2. Build CSR vertex -> incident triangle adjacency
+        let counts: Vec<u32> = Vec.filled(num_welded, 0)
+        for ti in 0..valid_tris {
+            counts[tri_w0[ti].to_u64()] += 1
+            counts[tri_w1[ti].to_u64()] += 1
+            counts[tri_w2[ti].to_u64()] += 1
+        }
+        let offsets: Vec<u32> = Vec.filled(num_welded + 1, 0)
+        let running: u32 = 0
+        for wi in 0..num_welded {
+            offsets[wi] = running
+            running += counts[wi]
+        }
+        offsets[num_welded] = running
+
+        let cursor: Vec<u32> = Vec.filled(num_welded, 0)
+        for wi in 0..num_welded {
+            cursor[wi] = offsets[wi]
+        }
+        let adj: Vec<u32> = Vec.filled(running.to_u64(), 0)
+        for ti in 0..valid_tris {
+            let t32 = ti.to_u32()
+            let a = tri_w0[ti].to_u64()
+            let b = tri_w1[ti].to_u64()
+            let c = tri_w2[ti].to_u64()
+            adj[cursor[a].to_u64()] = t32
+            cursor[a] += 1
+            adj[cursor[b].to_u64()] = t32
+            cursor[b] += 1
+            adj[cursor[c].to_u64()] = t32
+            cursor[c] += 1
+        }
+
+        // 3. Emit each patch with crease-split area-weighted vertex normals
+        for ti in 0..valid_tris {
+            let ref_n = tri_unit_n[ti]
+
+            let n0 = accum_crease_normal(tri_w0[ti].to_u64(), ref_n, cos_thresh, offsets.view_of(), adj.view_of(), tri_raw_n.view_of(), tri_unit_n.view_of())
+            let n1 = accum_crease_normal(tri_w1[ti].to_u64(), ref_n, cos_thresh, offsets.view_of(), adj.view_of(), tri_raw_n.view_of(), tri_unit_n.view_of())
+            let n2 = accum_crease_normal(tri_w2[ti].to_u64(), ref_n, cos_thresh, offsets.view_of(), adj.view_of(), tri_raw_n.view_of(), tri_unit_n.view_of())
+
+            patches.push(PnPatch {
+                p0: tri_p0[ti]
+                p1: tri_p1[ti]
+                p2: tri_p2[ti]
+                n0: n0
+                n1: n1
+                n2: n2
+            })
+        }
+    }
+
+    patches
+}
+
+priv fn accum_crease_normal(
+    wid: u64,
+    ref_n: Vec3f,
+    cos_thresh: f32,
+    offsets: [u32],
+    adj: [u32],
+    tri_raw_n: [Vec3f],
+    tri_unit_n: [Vec3f],
+) -> Vec3f {
+    let s = offsets[wid].to_u64()
+    let e = offsets[wid + 1].to_u64()
+    let sum = vec3f(0.0, 0.0, 0.0)
+    for k in s..e {
+        let nb = adj[k].to_u64()
+        let d = v3_dot(ref_n, tri_unit_n[nb])
+        if d >= cos_thresh {
+            sum = v3_add(sum, tri_raw_n[nb])
+        }
+    }
+    let l2 = v3_len_sq(sum)
+    if l2 > 1.0e-24 && l2 == l2 {
+        v3_mul(sum, 1.0 / std.f32.sqrt(l2))
+    } else {
+        ref_n
+    }
+}
+
+/// Evaluate exact Vlachos et al. 2001 Cubic Bezier PN-Triangle position & unit normal
+/// at barycentric `(u, v, w = 1 - u - v)` matching `[Contract-V3P1]`.
+pub fn eval_pn_triangle(patch: PnPatch, u: f32, v: f32) -> (Vec3f, Vec3f) {
+    let w = 1.0 - u - v
+    let p0 = patch.p0
+    let p1 = patch.p1
+    let p2 = patch.p2
+    let n0 = patch.n0
+    let n1 = patch.n1
+    let n2 = patch.n2
+
+    let e01 = v3_sub(p1, p0)
+    let e12 = v3_sub(p2, p1)
+    let e20 = v3_sub(p0, p2)
+
+    let b210 = v3_mul(v3_sub(v3_add(v3_mul(p0, 2.0), p1), v3_mul(n0, v3_dot(e01, n0))), 1.0 / 3.0)
+    let b120 = v3_mul(v3_sub(v3_add(v3_mul(p1, 2.0), p0), v3_mul(n1, v3_dot(v3_sub(p0, p1), n1))), 1.0 / 3.0)
+    let b021 = v3_mul(v3_sub(v3_add(v3_mul(p1, 2.0), p2), v3_mul(n1, v3_dot(e12, n1))), 1.0 / 3.0)
+    let b012 = v3_mul(v3_sub(v3_add(v3_mul(p2, 2.0), p1), v3_mul(n2, v3_dot(v3_sub(p1, p2), n2))), 1.0 / 3.0)
+    let b102 = v3_mul(v3_sub(v3_add(v3_mul(p2, 2.0), p0), v3_mul(n2, v3_dot(e20, n2))), 1.0 / 3.0)
+    let b201 = v3_mul(v3_sub(v3_add(v3_mul(p0, 2.0), p2), v3_mul(n0, v3_dot(v3_sub(p2, p0), n0))), 1.0 / 3.0)
+
+    let sum_e = v3_add(v3_add(v3_add(b210, b120), v3_add(b021, b012)), v3_add(b102, b201))
+    let e_avg = v3_mul(sum_e, 1.0 / 6.0)
+    let v_avg = v3_mul(v3_add(v3_add(p0, p1), p2), 1.0 / 3.0)
+    let b111 = v3_add(e_avg, v3_mul(v3_sub(e_avg, v_avg), 0.5))
+
+    let w2 = w * w
+    let u2 = u * u
+    let v2 = v * v
+    let pos_a = v3_add(v3_add(v3_mul(p0, w2 * w), v3_mul(p1, u2 * u)), v3_mul(p2, v2 * v))
+    let pos_b = v3_add(
+        v3_add(v3_mul(b210, w2 * u), v3_mul(b120, w * u2)),
+        v3_add(v3_mul(b201, w2 * v), v3_mul(b021, u2 * v)),
+    )
+    let pos_c = v3_add(v3_mul(b102, w * v2), v3_mul(b012, u * v2))
+    let pos = v3_add(v3_add(pos_a, v3_mul(v3_add(pos_b, pos_c), 3.0)), v3_mul(b111, 6.0 * w * u * v))
+
+    // Quadratic Bezier normal interpolation
+    let l01 = v3_len_sq(e01)
+    let l12 = v3_len_sq(e12)
+    let l20 = v3_len_sq(e20)
+    let d01 = if l01 > 1.0e-8 { l01 } else { 1.0e-8 }
+    let d12 = if l12 > 1.0e-8 { l12 } else { 1.0e-8 }
+    let d20 = if l20 > 1.0e-8 { l20 } else { 1.0e-8 }
+
+    let v01 = 2.0 * v3_dot(e01, v3_add(n0, n1)) / d01
+    let v12 = 2.0 * v3_dot(e12, v3_add(n1, n2)) / d12
+    let v20 = 2.0 * v3_dot(e20, v3_add(n2, n0)) / d20
+
+    let n110 = v3_normalize(v3_sub(v3_add(n0, n1), v3_mul(e01, v01)))
+    let n011 = v3_normalize(v3_sub(v3_add(n1, n2), v3_mul(e12, v12)))
+    let n101 = v3_normalize(v3_sub(v3_add(n2, n0), v3_mul(e20, v20)))
+
+    let n_sum = v3_add(
+        v3_add(v3_mul(n0, w2), v3_add(v3_mul(n1, u2), v3_mul(n2, v2))),
+        v3_add(
+            v3_mul(n110, 2.0 * w * u),
+            v3_add(v3_mul(n011, 2.0 * u * v), v3_mul(n101, 2.0 * w * v)),
+        ),
+    )
+    (pos, v3_normalize(n_sum))
+}
+
+/// Encode `V3P1` header + PN-Triangle patches into canonical little-endian bytes.
+pub fn encode_v3p(header: V3pHeader, patches: [PnPatch]) -> Vec<u8> fails { Svg3dError } {
+    if header.patch_count.to_u64() != patches.len() {
+        fail .InvalidResolution
+    }
+    let total_bytes = V3P_HEADER_BYTES + patches.len() * V3P_PATCH_BYTES
+    let out = Vec.with_capacity<u8>(total_bytes)
+
+    put_u32_le_p(mut out, V3P_MAGIC)
+    put_u32_le_p(mut out, V3P_VERSION)
+    put_u32_le_p(mut out, header.patch_count)
+    put_u32_le_p(mut out, header.src_highpoly_tris)
+    put_vec3_le(mut out, header.bbox_min)
+    put_f32_le_p(mut out, header.crease_deg)
+
+    for i in 0..patches.len() {
+        let p = patches[i]
+        put_vec3_le(mut out, p.p0)
+        put_vec3_le(mut out, p.p1)
+        put_vec3_le(mut out, p.p2)
+        put_vec3_le(mut out, p.n0)
+        put_vec3_le(mut out, p.n1)
+        put_vec3_le(mut out, p.n2)
+    }
+    out
+}
+
+/// Decode `V3P1` little-endian bytes into header + `PnPatch` array.
+pub fn decode_v3p(bytes: [u8]) -> V3pModel fails { Svg3dError } {
+    if bytes.len() < V3P_HEADER_BYTES {
+        fail .TruncatedBuffer
+    }
+    let magic = std.bytes.load_u32_le(bytes, 0)
+    if magic != V3P_MAGIC {
+        fail .InvalidMagic
+    }
+    let version = std.bytes.load_u32_le(bytes, 4)
+    if version != V3P_VERSION {
+        fail .UnsupportedVersion
+    }
+    let patch_count = std.bytes.load_u32_le(bytes, 8)
+    let src_highpoly_tris = std.bytes.load_u32_le(bytes, 12)
+    let bbox_min = load_vec3_le(bytes, 16)
+    let crease_deg = load_f32_le_p(bytes, 28)
+
+    let expected = V3P_HEADER_BYTES + patch_count.to_u64() * V3P_PATCH_BYTES
+    if bytes.len() < expected {
+        fail .TruncatedBuffer
+    }
+    let patches = Vec.with_capacity<PnPatch>(patch_count.to_u64())
+    for i in 0..patch_count.to_u64() {
+        let off = V3P_HEADER_BYTES + i * V3P_PATCH_BYTES
+        patches.push(PnPatch {
+            p0: load_vec3_le(bytes, off)
+            p1: load_vec3_le(bytes, off + 12)
+            p2: load_vec3_le(bytes, off + 24)
+            n0: load_vec3_le(bytes, off + 36)
+            n1: load_vec3_le(bytes, off + 48)
+            n2: load_vec3_le(bytes, off + 60)
+        })
+    }
+
+    V3pModel {
+        header: V3pHeader {
+            patch_count: patch_count
+            src_highpoly_tris: src_highpoly_tris
+            bbox_min: bbox_min
+            crease_deg: crease_deg
+        }
+        patches: move patches
+    }
+}
+
+/// Verify patch integrity: returns `(nan_count, bad_unit_normal_count, max_unit_err)`.
+pub fn validate_v3p_patches(patches: [PnPatch]) -> (u64, u64, f32) {
+    let nans: u64 = 0
+    let bad_norms: u64 = 0
+    let max_err: f32 = 0.0
+    for i in 0..patches.len() {
+        let p = patches[i]
+        let vs = [p.p0, p.p1, p.p2, p.n0, p.n1, p.n2]
+        for j in 0..6 {
+            let v = vs[j]
+            if v.x != v.x || v.y != v.y || v.z != v.z {
+                nans += 1
+            }
+        }
+        let ns = [p.n0, p.n1, p.n2]
+        for j in 0..3 {
+            let err = abs_f32(v3_len(ns[j]) - 1.0)
+            if err > max_err { max_err = err }
+            if err > 1.0e-3 || err != err {
+                bad_norms += 1
+            }
+        }
+    }
+    (nans, bad_norms, max_err)
+}

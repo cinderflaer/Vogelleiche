@@ -140,3 +140,108 @@ test "multi-component overlapping union has zero interior sign flips" {
     let d_out = bvh.signed_distance(vec3f(1.25, 0.0, 0.0), 0.0, mut sc)
     assert(abs_f32(d_out - 0.25) < 1.0e-4)
 }
+
+test "v3p cos_deg accuracy" {
+    assert(abs_f32(cos_deg(0.0) - 1.0) < 1.0e-6)
+    assert(abs_f32(cos_deg(32.0) - 0.8480481) < 1.0e-5)
+    assert(abs_f32(cos_deg(45.0) - 0.7071068) < 1.0e-5)
+    assert(abs_f32(cos_deg(90.0)) < 1.0e-5)
+    assert(abs_f32(cos_deg(180.0) + 1.0) < 1.0e-5)
+}
+
+test "v3p cube preserves 90 deg sharp creases and exact flat planes" {
+    let mesh = parse_obj_str(make_unit_cube_obj())?
+    let _ = mesh.normalize_to_box(0.82)
+    let (mn, _) = mesh.bounds()
+    let patches = build_v3p_patches(mesh, V3P_DEFAULT_CREASE_DEG)
+    assert(patches.len() == 12)
+
+    let (nans, bad_norms, max_err) = validate_v3p_patches(patches.view_of())
+    assert(nans == 0)
+    assert(bad_norms == 0)
+    assert(max_err < 1.0e-5)
+
+    // Every patch on a cube must stay 100% mathematically flat with identical corner normals
+    for i in 0..patches.len() {
+        let p = patches[i]
+        assert(v3_dot(p.n0, p.n1) > 0.9999)
+        assert(v3_dot(p.n1, p.n2) > 0.9999)
+        let (mid_pos, mid_n) = eval_pn_triangle(p, 0.33, 0.33)
+        let lin_pos = v3_add(v3_add(v3_mul(p.p0, 0.34), v3_mul(p.p1, 0.33)), v3_mul(p.p2, 0.33))
+        assert(v3_len(v3_sub(mid_pos, lin_pos)) < 1.0e-5)
+        assert(v3_dot(mid_n, p.n0) > 0.9999)
+    }
+
+    // Roundtrip V3P1 binary contract (32B header + 72B * patch_count)
+    let hdr = V3pHeader {
+        patch_count: patches.len().to_u32()
+        src_highpoly_tris: 1274432
+        bbox_min: mn
+        crease_deg: V3P_DEFAULT_CREASE_DEG
+    }
+    let enc = encode_v3p(hdr, patches.view_of())?
+    assert(enc.len() == 32 + 12 * 72)
+    assert(std.bytes.load_u32_le(enc.view_of(), 0) == 0x31503356)
+    assert(std.bytes.load_u32_le(enc.view_of(), 4) == 1)
+    assert(std.bytes.load_u32_le(enc.view_of(), 8) == 12)
+    assert(std.bytes.load_u32_le(enc.view_of(), 12) == 1274432)
+
+    let dec = decode_v3p(enc.view_of())?
+    assert(dec.header.patch_count == 12)
+    assert(dec.header.src_highpoly_tris == 1274432)
+    assert(abs_f32(dec.header.crease_deg - 32.0) < 1.0e-6)
+    assert(abs_f32(dec.header.bbox_min.y + 0.82) < 1.0e-4)
+    assert(v3_len(v3_sub(dec.patches[5].p1, patches[5].p1)) < 1.0e-6)
+    assert(v3_len(v3_sub(dec.patches[5].n2, patches[5].n2)) < 1.0e-6)
+}
+
+test "v3p pn-triangle smooth arc curvature and C0 shared edge continuity" {
+    // 90-deg quadrant arc on unit circle in XY plane: chord midpoint is at r=0.7071,
+    // true circle is r=1.0, cubic Bezier PN-Triangle must bow smoothly outward toward 1.0!
+    let r: f32 = 1.0
+    let c0 = vec3f(r, 0.0, 0.0)
+    let c1 = vec3f(0.0, r, 0.0)
+    let c2 = vec3f(r, 0.0, 1.0)
+    let c3 = vec3f(0.0, r, 1.0)
+    let n0 = vec3f(1.0, 0.0, 0.0)
+    let n1 = vec3f(0.0, 1.0, 0.0)
+
+    let patch_a = PnPatch { p0: c0, p1: c1, p2: c2, n0: n0, n1: n1, n2: n0 }
+    let patch_b = PnPatch { p0: c1, p1: c0, p2: c3, n0: n1, n1: n0, n2: n1 }
+
+    // Corner exactness
+    let (pa0, na0) = eval_pn_triangle(patch_a, 0.0, 0.0)
+    assert(v3_len(v3_sub(pa0, c0)) < 1.0e-5)
+    assert(v3_dot(na0, n0) > 0.9999)
+
+    // Smooth outward bow on edge midpoint (u=0.5, v=0.0): exact Vlachos value is (5/8)*sqrt(2) = 0.8838835
+    let (mid_a, mid_na) = eval_pn_triangle(patch_a, 0.5, 0.0)
+    let rad_mid = std.f32.sqrt(mid_a.x * mid_a.x + mid_a.y * mid_a.y)
+    assert(abs_f32(rad_mid - 0.8838835) < 1.0e-5)
+    assert(abs_f32(v3_len(mid_na) - 1.0) < 1.0e-5)
+
+    // Shared edge C0 continuity: patch_a(u, 0) == patch_b(1 - u, 0)
+    let (ea, _) = eval_pn_triangle(patch_a, 0.25, 0.0)
+    let (eb, _) = eval_pn_triangle(patch_b, 0.75, 0.0)
+    assert(v3_len(v3_sub(ea, eb)) < 1.0e-5)
+}
+
+test "v3p welds EDGE_SPLIT duplicates and splits bevel creases accurately" {
+    // Two coplanar quads separated by a 45-degree bevel bend (> 32 deg crease).
+    // Even with duplicated vertices (simulating Blender EDGE_SPLIT), coincident
+    // positions within the same flat strip stay smooth while the 45-deg edge splits cleanly.
+    let s = std.f32.sqrt(0.5)
+    let obj = "o bevel_strip\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 1 0\nv 1 1 0\nv 1 ${1.0 + s} ${s}\nv 0 ${1.0 + s} ${s}\nf 1 2 3 4\nf 5 6 7 8\n"
+    let mesh = parse_obj_str(obj)?
+    let patches = build_v3p_patches(mesh, 32.0)
+    assert(patches.len() == 4)
+    // First quad normal is +Z (0,0,1); bevel quad normal is (0, -s, s) -> angle 45 deg > 32 deg
+    // Compare at the exact same shared welded vertex (1, 1, 0): patches[0].n2 and patches[2].n1
+    let flat_n = patches[0].n2
+    let bevel_n = patches[2].n1
+    assert(v3_dot(flat_n, vec3f(0.0, 0.0, 1.0)) > 0.9999)
+    assert(v3_dot(flat_n, bevel_n) < 0.75)
+    // At crease_deg = 60 deg, the 45 deg bend welds & blends identically at (1, 1, 0)!
+    let smooth_patches = build_v3p_patches(mesh, 60.0)
+    assert(v3_dot(smooth_patches[0].n2, smooth_patches[2].n1) > 0.9999)
+}
