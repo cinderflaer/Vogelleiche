@@ -1,0 +1,1726 @@
+namespace vogelleiche_shader
+
+// Mote Vulkan 1.2 / SPIR-V 1.3 Compute Pipeline emitters.
+// All 4 shaders share a single descriptor set layout (set = 0, bindings 0..10):
+//   0: UNIFORM_BUFFER  MoteFrameUniform (256B, uvec4[16])
+//   1: STORAGE_BUFFER  pages            (64B/page, uvec4[])
+//   2: STORAGE_BUFFER  splats           (32B/splat, uvec4[])
+//   3: STORAGE_BUFFER  hull_blocks      (32B/block, uvec4[], camera-relative min_rel/max_rel)
+//   4: STORAGE_BUFFER  seen             (u32[2 * W * H]: [id | PUT_BIT, nearness_f32_bits])
+//   5: STORAGE_BUFFER  hull_depth       (u32[W * H]: max nearness_f32_bits of solid hull)
+//   6: STORAGE_BUFFER  ties_stats       (u32[4 + 2*max_ties]: [ties, overflow, gaps, open, ...])
+//   7: STORAGE_BUFFER  chart            (f32[chart_res * chart_res] sun shadow/height chart)
+//   8: STORAGE_BUFFER  history_prev     (vec4[W * H] previous linear HDR accumulation)
+//   9: STORAGE_BUFFER  history_next     (vec4[W * H] current linear HDR accumulation)
+//  10: STORAGE_BUFFER  out_rgba         (u32[W * H] packed RGBA8)
+
+pub const MOTE_PUT_BIT: u32 = 0x80000000
+pub const MOTE_FLAG_PLAIN_LIGHT: u32 = 1
+pub const MOTE_FLAG_NO_SHADOWS: u32 = 2
+pub const MOTE_FLAG_NO_CLOSING: u32 = 4
+pub const MOTE_FLAG_NO_FILTER: u32 = 8
+pub const MOTE_FLAG_NO_SLIDING: u32 = 16
+pub const MOTE_FLAG_MAGENTA_SKY: u32 = 32
+pub const MOTE_FLAG_SHOW_PAGES: u32 = 64
+pub const MOTE_FLAG_COLOURED_BOUNCE: u32 = 128
+pub const MOTE_FLAG_TWELVE_BANDS: u32 = 256
+pub const MOTE_FLAG_TEMPORAL_AA: u32 = 512
+
+pub const MOTE_LOCAL_SIZE_CLEAR: u32 = 64
+pub const MOTE_LOCAL_SIZE_HULL: u32 = 64
+pub const MOTE_LOCAL_SIZE_SPLAT: u32 = 64
+pub const MOTE_LOCAL_SIZE_SHADE_X: u32 = 8
+pub const MOTE_LOCAL_SIZE_SHADE_Y: u32 = 8
+pub const MOTE_SPLAT_PUSH_SIZE: u64 = 8
+
+priv const MOTE_GLSL_LOG2: u32 = 30
+
+// Verified SPIR-V 1.3 opcodes not exposed in spirv.blood
+priv const MOTE_OP_CONVERT_F_TO_U: u32 = 109
+priv const MOTE_OP_CONVERT_F_TO_S: u32 = 110
+priv const MOTE_OP_BITCAST: u32 = 124
+priv const MOTE_OP_U_GT: u32 = 172
+priv const MOTE_OP_S_GT: u32 = 173
+priv const MOTE_OP_U_GTE: u32 = 174
+priv const MOTE_OP_S_GTE: u32 = 175
+priv const MOTE_OP_U_LTE: u32 = 178
+priv const MOTE_OP_SHIFT_RIGHT_ARITH: u32 = 195
+priv const MOTE_OP_ATOMIC_LOAD: u32 = 227
+priv const MOTE_OP_ATOMIC_STORE: u32 = 228
+priv const MOTE_OP_ATOMIC_CMP_EXCH: u32 = 230
+priv const MOTE_OP_ATOMIC_U_MAX: u32 = 239
+
+priv const MOTE_SCOPE_DEVICE: u32 = 1
+priv const MOTE_SEM_RELAXED: u32 = 0
+
+// Shared type/binding handles for Mote compute shaders.
+priv struct MoteTypes {
+    void_ty: u32
+    bool_ty: u32
+    fn_ty: u32
+    u32_ty: u32
+    i32_ty: u32
+    f32_ty: u32
+    vec2_ty: u32
+    vec3_ty: u32
+    vec4_ty: u32
+    uvec3_ty: u32
+    uvec4_ty: u32
+    ptr_ubo_uvec4: u32
+    ptr_ubo_u32: u32
+    ptr_ssbo_uvec4: u32
+    ptr_ssbo_u32: u32
+    ptr_ssbo_f32: u32
+    ptr_ssbo_vec4: u32
+    ptr_in_uvec3: u32
+    ptr_in_u32: u32
+    ptr_fn_u32: u32
+    ptr_fn_i32: u32
+    ptr_fn_f32: u32
+    ptr_fn_vec3: u32
+    ptr_fn_vec4: u32
+    ubo_var: u32
+    pages_var: u32
+    splats_var: u32
+    hulls_var: u32
+    seen_var: u32
+    hull_depth_var: u32
+    ties_var: u32
+    chart_var: u32
+    hist_prev_var: u32
+    hist_next_var: u32
+    out_rgba_var: u32
+    gl_gid: u32
+}
+
+priv fn mote_op_bitcast(mut b: SpirvBuilder, ty: u32, val: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, MOTE_OP_BITCAST, [ty, id, val])
+    id
+}
+
+priv fn mote_op_ftou(mut b: SpirvBuilder, u32_ty: u32, val: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, MOTE_OP_CONVERT_F_TO_U, [u32_ty, id, val])
+    id
+}
+
+priv fn mote_op_ftos(mut b: SpirvBuilder, i32_ty: u32, val: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, MOTE_OP_CONVERT_F_TO_S, [i32_ty, id, val])
+    id
+}
+
+priv fn mote_op_ugt(mut b: SpirvBuilder, bool_ty: u32, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, MOTE_OP_U_GT, [bool_ty, id, a, c])
+    id
+}
+
+priv fn mote_op_ugte(mut b: SpirvBuilder, bool_ty: u32, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, MOTE_OP_U_GTE, [bool_ty, id, a, c])
+    id
+}
+
+priv fn mote_op_ulte(mut b: SpirvBuilder, bool_ty: u32, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, MOTE_OP_U_LTE, [bool_ty, id, a, c])
+    id
+}
+
+priv fn mote_op_sgt(mut b: SpirvBuilder, bool_ty: u32, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, MOTE_OP_S_GT, [bool_ty, id, a, c])
+    id
+}
+
+priv fn mote_op_sgte(mut b: SpirvBuilder, bool_ty: u32, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, MOTE_OP_S_GTE, [bool_ty, id, a, c])
+    id
+}
+
+priv fn mote_op_sra(mut b: SpirvBuilder, i32_ty: u32, a: u32, shift: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, MOTE_OP_SHIFT_RIGHT_ARITH, [i32_ty, id, a, shift])
+    id
+}
+
+priv fn mote_op_atomic_load(mut b: SpirvBuilder, u32_ty: u32, ptr: u32, scope: u32, sem: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, MOTE_OP_ATOMIC_LOAD, [u32_ty, id, ptr, scope, sem])
+    id
+}
+
+priv fn mote_op_atomic_store(mut b: SpirvBuilder, ptr: u32, scope: u32, sem: u32, val: u32) {
+    push_instr(mut b.fn_words, MOTE_OP_ATOMIC_STORE, [ptr, scope, sem, val])
+}
+
+priv fn mote_op_atomic_umax(mut b: SpirvBuilder, u32_ty: u32, ptr: u32, scope: u32, sem: u32, val: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, MOTE_OP_ATOMIC_U_MAX, [u32_ty, id, ptr, scope, sem, val])
+    id
+}
+
+priv fn mote_op_atomic_cmp_exch(
+    mut b: SpirvBuilder,
+    u32_ty: u32,
+    ptr: u32,
+    scope: u32,
+    eq_sem: u32,
+    neq_sem: u32,
+    val: u32,
+    cmp: u32,
+) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, MOTE_OP_ATOMIC_CMP_EXCH, [u32_ty, id, ptr, scope, eq_sem, neq_sem, val, cmp])
+    id
+}
+
+priv fn mote_declare_ssbo_uvec4(mut b: SpirvBuilder, uvec4_ty: u32, binding: u32, sname: str) -> u32 {
+    let arr_ty = b.type_runtime_array(uvec4_ty)
+    b.decorate1(arr_ty, DECO_ARRAY_STRIDE, 16)
+    let st = b.type_struct([arr_ty])
+    b.name(st, sname)
+    b.decorate(st, DECO_BLOCK)
+    b.member_decorate1(st, 0, DECO_OFFSET, 0)
+    let ptr_st = b.type_ptr(SC_STORAGE_BUFFER, st)
+    let v = b.global_var(ptr_st, SC_STORAGE_BUFFER)
+    b.decorate1(v, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(v, DECO_BINDING, binding)
+    v
+}
+
+priv fn mote_declare_ssbo_u32(mut b: SpirvBuilder, u32_ty: u32, binding: u32, sname: str) -> u32 {
+    let arr_ty = b.type_runtime_array(u32_ty)
+    b.decorate1(arr_ty, DECO_ARRAY_STRIDE, 4)
+    let st = b.type_struct([arr_ty])
+    b.name(st, sname)
+    b.decorate(st, DECO_BLOCK)
+    b.member_decorate1(st, 0, DECO_OFFSET, 0)
+    let ptr_st = b.type_ptr(SC_STORAGE_BUFFER, st)
+    let v = b.global_var(ptr_st, SC_STORAGE_BUFFER)
+    b.decorate1(v, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(v, DECO_BINDING, binding)
+    v
+}
+
+priv fn mote_declare_ssbo_f32(mut b: SpirvBuilder, f32_ty: u32, binding: u32, sname: str) -> u32 {
+    let arr_ty = b.type_runtime_array(f32_ty)
+    b.decorate1(arr_ty, DECO_ARRAY_STRIDE, 4)
+    let st = b.type_struct([arr_ty])
+    b.name(st, sname)
+    b.decorate(st, DECO_BLOCK)
+    b.member_decorate1(st, 0, DECO_OFFSET, 0)
+    let ptr_st = b.type_ptr(SC_STORAGE_BUFFER, st)
+    let v = b.global_var(ptr_st, SC_STORAGE_BUFFER)
+    b.decorate1(v, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(v, DECO_BINDING, binding)
+    v
+}
+
+priv fn mote_declare_ssbo_vec4(mut b: SpirvBuilder, vec4_ty: u32, binding: u32, sname: str) -> u32 {
+    let arr_ty = b.type_runtime_array(vec4_ty)
+    b.decorate1(arr_ty, DECO_ARRAY_STRIDE, 16)
+    let st = b.type_struct([arr_ty])
+    b.name(st, sname)
+    b.decorate(st, DECO_BLOCK)
+    b.member_decorate1(st, 0, DECO_OFFSET, 0)
+    let ptr_st = b.type_ptr(SC_STORAGE_BUFFER, st)
+    let v = b.global_var(ptr_st, SC_STORAGE_BUFFER)
+    b.decorate1(v, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(v, DECO_BINDING, binding)
+    v
+}
+
+priv fn mote_init_types(
+    mut b: SpirvBuilder,
+    use_b1: bool,
+    use_b2: bool,
+    use_b3: bool,
+    use_b4: bool,
+    use_b5: bool,
+    use_b6: bool,
+    use_b7: bool,
+    use_b8: bool,
+    use_b9: bool,
+    use_b10: bool,
+) -> MoteTypes {
+    let void_ty = b.type_void()
+    let bool_ty = b.type_bool()
+    let fn_ty = b.type_fn_void(void_ty)
+    let u32_ty = b.type_int(32, 0)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+    let uvec3_ty = b.type_vec(u32_ty, 3)
+    let uvec4_ty = b.type_vec(u32_ty, 4)
+
+    let ptr_ubo_uvec4 = b.type_ptr(SC_UNIFORM, uvec4_ty)
+    let ptr_ubo_u32 = b.type_ptr(SC_UNIFORM, u32_ty)
+    let ptr_ssbo_uvec4 = b.type_ptr(SC_STORAGE_BUFFER, uvec4_ty)
+    let ptr_ssbo_u32 = b.type_ptr(SC_STORAGE_BUFFER, u32_ty)
+    let ptr_ssbo_f32 = b.type_ptr(SC_STORAGE_BUFFER, f32_ty)
+    let ptr_ssbo_vec4 = b.type_ptr(SC_STORAGE_BUFFER, vec4_ty)
+    let ptr_in_uvec3 = b.type_ptr(SC_INPUT, uvec3_ty)
+    let ptr_in_u32 = b.type_ptr(SC_INPUT, u32_ty)
+    let ptr_fn_u32 = b.type_ptr(SC_FUNCTION, u32_ty)
+    let ptr_fn_i32 = b.type_ptr(SC_FUNCTION, i32_ty)
+    let ptr_fn_f32 = b.type_ptr(SC_FUNCTION, f32_ty)
+    let ptr_fn_vec3 = b.type_ptr(SC_FUNCTION, vec3_ty)
+    let ptr_fn_vec4 = b.type_ptr(SC_FUNCTION, vec4_ty)
+
+    let c16 = b.const_u32(u32_ty, 16)
+    let ubo_arr_ty = b.type_array(uvec4_ty, c16)
+    b.decorate1(ubo_arr_ty, DECO_ARRAY_STRIDE, 16)
+    let ubo_st = b.type_struct([ubo_arr_ty])
+    b.name(ubo_st, "MoteFrameUniform")
+    b.decorate(ubo_st, DECO_BLOCK)
+    b.member_decorate1(ubo_st, 0, DECO_OFFSET, 0)
+    let ptr_ubo = b.type_ptr(SC_UNIFORM, ubo_st)
+    let ubo_var = b.global_var(ptr_ubo, SC_UNIFORM)
+    b.name(ubo_var, "u_mote")
+    b.decorate1(ubo_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(ubo_var, DECO_BINDING, 0)
+
+    let pages_var = if use_b1 { mote_declare_ssbo_uvec4(mut b, uvec4_ty, 1, "MotePages") } else { 0 }
+    let splats_var = if use_b2 { mote_declare_ssbo_uvec4(mut b, uvec4_ty, 2, "MoteSplats") } else { 0 }
+    let hulls_var = if use_b3 { mote_declare_ssbo_uvec4(mut b, uvec4_ty, 3, "MoteHullBlocks") } else { 0 }
+    let seen_var = if use_b4 { mote_declare_ssbo_u32(mut b, u32_ty, 4, "MoteSeen") } else { 0 }
+    let hull_depth_var = if use_b5 { mote_declare_ssbo_u32(mut b, u32_ty, 5, "MoteHullDepth") } else { 0 }
+    let ties_var = if use_b6 { mote_declare_ssbo_u32(mut b, u32_ty, 6, "MoteTiesStats") } else { 0 }
+    let chart_var = if use_b7 { mote_declare_ssbo_f32(mut b, f32_ty, 7, "MoteChart") } else { 0 }
+    let hist_prev_var = if use_b8 { mote_declare_ssbo_vec4(mut b, vec4_ty, 8, "MoteHistPrev") } else { 0 }
+    let hist_next_var = if use_b9 { mote_declare_ssbo_vec4(mut b, vec4_ty, 9, "MoteHistNext") } else { 0 }
+    let out_rgba_var = if use_b10 { mote_declare_ssbo_u32(mut b, u32_ty, 10, "MoteOutRgba") } else { 0 }
+
+    let gl_gid = b.global_var(ptr_in_uvec3, SC_INPUT)
+    b.decorate1(gl_gid, DECO_BUILT_IN, BUILTIN_GLOBAL_INVOCATION_ID)
+
+    MoteTypes {
+        void_ty, bool_ty, fn_ty, u32_ty, i32_ty, f32_ty,
+        vec2_ty, vec3_ty, vec4_ty, uvec3_ty, uvec4_ty,
+        ptr_ubo_uvec4, ptr_ubo_u32, ptr_ssbo_uvec4, ptr_ssbo_u32, ptr_ssbo_f32, ptr_ssbo_vec4,
+        ptr_in_uvec3, ptr_in_u32, ptr_fn_u32, ptr_fn_i32, ptr_fn_f32, ptr_fn_vec3, ptr_fn_vec4,
+        ubo_var, pages_var, splats_var, hulls_var, seen_var, hull_depth_var,
+        ties_var, chart_var, hist_prev_var, hist_next_var, out_rgba_var, gl_gid,
+    }
+}
+
+priv fn mote_load_ubo_uvec4(mut b: SpirvBuilder, t: MoteTypes, c_i0: u32, row_idx: u32) -> u32 {
+    b.op_load(t.uvec4_ty, b.op_access_chain(t.ptr_ubo_uvec4, t.ubo_var, [c_i0, row_idx]))
+}
+
+priv fn mote_load_ubo_u32(mut b: SpirvBuilder, t: MoteTypes, c_i0: u32, row_idx: u32, lane_idx: u32) -> u32 {
+    b.op_load(t.u32_ty, b.op_access_chain(t.ptr_ubo_u32, t.ubo_var, [c_i0, row_idx, lane_idx]))
+}
+
+priv fn mote_load_ubo_f32(mut b: SpirvBuilder, t: MoteTypes, c_i0: u32, row_idx: u32, lane_idx: u32) -> u32 {
+    let raw = mote_load_ubo_u32(mut b, t, c_i0, row_idx, lane_idx)
+    mote_op_bitcast(mut b, t.f32_ty, raw)
+}
+
+priv fn mote_ubo_xyz_f32(mut b: SpirvBuilder, t: MoteTypes, uvec4_val: u32) -> u32 {
+    let x = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, uvec4_val, 0))
+    let y = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, uvec4_val, 1))
+    let z = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, uvec4_val, 2))
+    b.op_composite_construct(t.vec3_ty, [x, y, z])
+}
+
+priv fn mote_ubo_xyz_i32(mut b: SpirvBuilder, t: MoteTypes, uvec4_val: u32) -> (u32, u32, u32) {
+    let x = mote_op_bitcast(mut b, t.i32_ty, b.op_extract(t.u32_ty, uvec4_val, 0))
+    let y = mote_op_bitcast(mut b, t.i32_ty, b.op_extract(t.u32_ty, uvec4_val, 1))
+    let z = mote_op_bitcast(mut b, t.i32_ty, b.op_extract(t.u32_ty, uvec4_val, 2))
+    (x, y, z)
+}
+
+priv fn mote_select_vec3(
+    mut b: SpirvBuilder,
+    bvec3_ty: u32,
+    vec3_ty: u32,
+    cond: u32,
+    t_val: u32,
+    f_val: u32,
+) -> u32 {
+    let cv = b.op_composite_construct(bvec3_ty, [cond, cond, cond])
+    b.op_select(vec3_ty, cv, t_val, f_val)
+}
+
+priv fn mote_vec3_extract(mut b: SpirvBuilder, f32_ty: u32, v: u32) -> (u32, u32, u32) {
+    (
+        b.op_extract(f32_ty, v, 0),
+        b.op_extract(f32_ty, v, 1),
+        b.op_extract(f32_ty, v, 2),
+    )
+}
+
+priv fn mote_unpack_oct_normal(
+    mut b: SpirvBuilder,
+    ext: u32,
+    t: MoteTypes,
+    nr_word: u32,
+    c_u12: u32,
+    c_u4095: u32,
+    c_f0: u32,
+    c_f1: u32,
+    c_f2: u32,
+    c_f4095: u32,
+    c_fn1: u32,
+) -> u32 {
+    let ox_u = b.op_bit_and(t.u32_ty, nr_word, c_u4095)
+    let oy_u = b.op_bit_and(t.u32_ty, b.op_shr(t.u32_ty, nr_word, c_u12), c_u4095)
+    let ox0 = b.op_fsub(t.f32_ty, b.op_fmul(t.f32_ty, b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, ox_u), c_f4095), c_f2), c_f1)
+    let oy0 = b.op_fsub(t.f32_ty, b.op_fmul(t.f32_ty, b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, oy_u), c_f4095), c_f2), c_f1)
+    let abs_ox = b.op_ext1(t.f32_ty, ext, GLSL_F_ABS, ox0)
+    let abs_oy = b.op_ext1(t.f32_ty, ext, GLSL_F_ABS, oy0)
+    let oz = b.op_fsub(t.f32_ty, b.op_fsub(t.f32_ty, c_f1, abs_ox), abs_oy)
+    let fold = b.op_ford_lt(t.bool_ty, oz, c_f0)
+    let sx = b.op_select(t.f32_ty, b.op_ford_gte(t.bool_ty, ox0, c_f0), c_f1, c_fn1)
+    let sy = b.op_select(t.f32_ty, b.op_ford_gte(t.bool_ty, oy0, c_f0), c_f1, c_fn1)
+    let fx = b.op_fmul(t.f32_ty, b.op_fsub(t.f32_ty, c_f1, abs_oy), sx)
+    let fy = b.op_fmul(t.f32_ty, b.op_fsub(t.f32_ty, c_f1, abs_ox), sy)
+    let nx = b.op_select(t.f32_ty, fold, fx, ox0)
+    let ny = b.op_select(t.f32_ty, fold, fy, oy0)
+    let n_raw = b.op_composite_construct(t.vec3_ty, [nx, ny, oz])
+    let n_len = b.op_ext1(t.f32_ty, ext, GLSL_LENGTH, n_raw)
+    let safe_len = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, n_len, b.const_f32(t.f32_ty, 0.00001))
+    b.op_vec_scale(t.vec3_ty, n_raw, b.op_fdiv(t.f32_ty, c_f1, safe_len))
+}
+
+priv fn mote_unpack_splat_pos(
+    mut b: SpirvBuilder,
+    ext: u32,
+    t: MoteTypes,
+    splat_id: u32,
+    eye_at: (u32, u32, u32),
+    eye_rest: u32,
+    unit: u32,
+    flags: u32,
+    c_i0: u32,
+    c_i1: u32,
+    c_i2: u32,
+    c_i3: u32,
+    c_u0: u32,
+    c_u1: u32,
+    c_u2: u32,
+    c_u4: u32,
+    c_u8: u32,
+    c_u12: u32,
+    c_u16: u32,
+    c_u24: u32,
+    c_u255: u32,
+    c_u4095: u32,
+    c_i24: u32,
+    c_f0: u32,
+    c_f05: u32,
+    c_f1: u32,
+    c_f2: u32,
+    c_f256: u32,
+    c_f4095: u32,
+    c_f127: u32,
+    c_f2p5: u32,
+    c_fn1: u32,
+    c_flag_no_slide: u32,
+) -> (u32, u32, u32, u32, u32, u32, u32) {
+    // Returns (pos_rel, normal, s0, s1, page_idx, spacing, page_slide)
+    let s_base = b.op_imul(t.u32_ty, splat_id, c_u2)
+    let s0 = b.op_load(t.uvec4_ty, b.op_access_chain(t.ptr_ssbo_uvec4, t.splats_var, [c_i0, s_base]))
+    let s1 = b.op_load(t.uvec4_ty, b.op_access_chain(t.ptr_ssbo_uvec4, t.splats_var, [c_i0, b.op_iadd(t.u32_ty, s_base, c_u1)]))
+    let place_slide = b.op_extract(t.u32_ty, s0, 0)
+    let normal_rough = b.op_extract(t.u32_ty, s0, 1)
+    let page_idx = b.op_extract(t.u32_ty, s1, 0)
+
+    let p_base = b.op_imul(t.u32_ty, page_idx, c_u4)
+    let p0 = b.op_load(t.uvec4_ty, b.op_access_chain(t.ptr_ssbo_uvec4, t.pages_var, [c_i0, p_base]))
+    let p3 = b.op_load(t.uvec4_ty, b.op_access_chain(t.ptr_ssbo_uvec4, t.pages_var, [c_i0, b.op_iadd(t.u32_ty, p_base, b.const_u32(t.u32_ty, 3))]))
+
+    let (ex, ey, ez) = eye_at
+    let ox_i = mote_op_bitcast(mut b, t.i32_ty, b.op_extract(t.u32_ty, p0, 0))
+    let oy_i = mote_op_bitcast(mut b, t.i32_ty, b.op_extract(t.u32_ty, p0, 1))
+    let oz_i = mote_op_bitcast(mut b, t.i32_ty, b.op_extract(t.u32_ty, p0, 2))
+    let page_size = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, p0, 3))
+
+    let dx_i = b.op_isub(t.i32_ty, ox_i, ex)
+    let dy_i = b.op_isub(t.i32_ty, oy_i, ey)
+    let dz_i = b.op_isub(t.i32_ty, oz_i, ez)
+    let rel_org_i = b.op_composite_construct(t.vec3_ty, [
+        b.op_convert_s_to_f(t.f32_ty, dx_i),
+        b.op_convert_s_to_f(t.f32_ty, dy_i),
+        b.op_convert_s_to_f(t.f32_ty, dz_i),
+    ])
+    let rel_org = b.op_fsub(t.vec3_ty, b.op_vec_scale(t.vec3_ty, rel_org_i, unit), eye_rest)
+
+    let qx = b.op_bit_and(t.u32_ty, place_slide, c_u255)
+    let qy = b.op_bit_and(t.u32_ty, b.op_shr(t.u32_ty, place_slide, c_u8), c_u255)
+    let qz = b.op_bit_and(t.u32_ty, b.op_shr(t.u32_ty, place_slide, c_u16), c_u255)
+    let lx = b.op_fdiv(t.f32_ty, b.op_fadd(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, qx), c_f05), c_f256)
+    let ly = b.op_fdiv(t.f32_ty, b.op_fadd(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, qy), c_f05), c_f256)
+    let lz = b.op_fdiv(t.f32_ty, b.op_fadd(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, qz), c_f05), c_f256)
+    let local_pos = b.op_vec_scale(t.vec3_ty, b.op_composite_construct(t.vec3_ty, [lx, ly, lz]), page_size)
+
+    let spacing = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, p3, 0))
+    let raw_slide = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, p3, 1))
+    let page_slide = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, raw_slide, c_f0, c_f1)
+
+    let normal = mote_unpack_oct_normal(
+        mut b, ext, t, normal_rough, c_u12, c_u4095, c_f0, c_f1, c_f2, c_f4095, c_fn1,
+    )
+
+    // Signed slide_i8 in [-128..127] mapped to [-2.5..+2.5] cells along normal
+    let slide_i = mote_op_sra(mut b, t.i32_ty, mote_op_bitcast(mut b, t.i32_ty, place_slide), c_i24)
+    let slide_cells = b.op_fmul(t.f32_ty, b.op_fdiv(t.f32_ty, b.op_convert_s_to_f(t.f32_ty, slide_i), c_f127), c_f2p5)
+    let no_slide = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, c_flag_no_slide), c_u0)
+    let slide_amt = b.op_select(
+        t.f32_ty,
+        no_slide,
+        c_f0,
+        b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, slide_cells, spacing), b.op_fsub(t.f32_ty, c_f1, page_slide)),
+    )
+    let pos_rel = b.op_fadd(t.vec3_ty, b.op_fadd(t.vec3_ty, rel_org, local_pos), b.op_vec_scale(t.vec3_ty, normal, slide_amt))
+    let _ = c_i1
+    let _ = c_i2
+    let _ = c_u24
+    (pos_rel, normal, s0, s1, page_idx, spacing, page_slide)
+}
+
+/// Emits SPIR-V 1.3 compute shader clearing `seen` (2x u32/px), `hull_depth` (u32/px),
+/// and `ties_stats[0..4]`. LocalSize: `(64, 1, 1)`.
+pub fn mote_clear_comp_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+    let t = mote_init_types(mut b, false, false, false, true, true, true, false, false, false, false)
+
+    let c_u0 = b.const_u32(t.u32_ty, 0)
+    let c_u1 = b.const_u32(t.u32_ty, 1)
+    let c_u2 = b.const_u32(t.u32_ty, 2)
+    let c_u4 = b.const_u32(t.u32_ty, 4)
+    let c_i0 = b.const_i32(t.i32_ty, 0)
+    let c_i2 = b.const_i32(t.i32_ty, 2)
+    let c_i3 = b.const_i32(t.i32_ty, 3)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [t.gl_gid])
+    b.exec_mode_local_size(main_id, MOTE_LOCAL_SIZE_CLEAR, 1, 1)
+
+    let entry_lbl = b.alloc_id()
+    let clear_hdr_lbl = b.alloc_id()
+    let clear_hdr_merge = b.alloc_id()
+    let clear_px_lbl = b.alloc_id()
+    let done_lbl = b.alloc_id()
+
+    b.begin_fn(t.void_ty, t.fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let idx = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_in_u32, t.gl_gid, [c_u0]))
+    let is_hdr = b.op_ult(t.bool_ty, idx, c_u4)
+    b.op_selection_merge(clear_hdr_merge)
+    b.op_branch_cond(is_hdr, clear_hdr_lbl, clear_hdr_merge)
+
+    b.label(clear_hdr_lbl)
+    b.op_store(b.op_access_chain(t.ptr_ssbo_u32, t.ties_var, [c_i0, idx]), c_u0)
+    b.op_branch(clear_hdr_merge)
+
+    b.label(clear_hdr_merge)
+    let w_f = mote_load_ubo_f32(mut b, t, c_i0, c_i2, c_i3)
+    let h_f = mote_load_ubo_f32(mut b, t, c_i0, c_i3, c_i3)
+    let w_u = mote_op_ftou(mut b, t.u32_ty, w_f)
+    let h_u = mote_op_ftou(mut b, t.u32_ty, h_f)
+    let px_count = b.op_imul(t.u32_ty, w_u, h_u)
+    let in_bounds = b.op_ult(t.bool_ty, idx, px_count)
+
+    b.op_selection_merge(done_lbl)
+    b.op_branch_cond(in_bounds, clear_px_lbl, done_lbl)
+
+    b.label(clear_px_lbl)
+    let s_off = b.op_imul(t.u32_ty, idx, c_u2)
+    b.op_store(b.op_access_chain(t.ptr_ssbo_u32, t.seen_var, [c_i0, s_off]), c_u0)
+    b.op_store(b.op_access_chain(t.ptr_ssbo_u32, t.seen_var, [c_i0, b.op_iadd(t.u32_ty, s_off, c_u1)]), c_u0)
+    b.op_store(b.op_access_chain(t.ptr_ssbo_u32, t.hull_depth_var, [c_i0, idx]), c_u0)
+    b.op_branch(done_lbl)
+
+    b.label(done_lbl)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits SPIR-V 1.3 compute shader rasterizing solid hidden hull AABBs (`MoteGpuHullBlock`,
+/// camera-relative `min_rel` / `max_rel`) into `hull_depth` using conservative far-corner
+/// nearness (`1 / max_z`) via `OpAtomicUMax`. LocalSize: `(64, 1, 1)`.
+pub fn mote_hull_comp_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    let ext = b.ext_inst_import("GLSL.std.450")
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+    let t = mote_init_types(mut b, false, false, true, false, true, false, false, false, false, false)
+
+    let c_u0 = b.const_u32(t.u32_ty, 0)
+    let c_u1 = b.const_u32(t.u32_ty, 1)
+    let c_u2 = b.const_u32(t.u32_ty, 2)
+    let c_u3 = b.const_u32(t.u32_ty, 3)
+    let c_u8 = b.const_u32(t.u32_ty, 8)
+    let c_i0 = b.const_i32(t.i32_ty, 0)
+    let c_i1 = b.const_i32(t.i32_ty, 1)
+    let c_i2 = b.const_i32(t.i32_ty, 2)
+    let c_i3 = b.const_i32(t.i32_ty, 3)
+    let c_i4 = b.const_i32(t.i32_ty, 4)
+    let c_i12 = b.const_i32(t.i32_ty, 12)
+    let c_i64 = b.const_i32(t.i32_ty, 64)
+    let c_f0 = b.const_f32(t.f32_ty, 0.0)
+    let c_f05 = b.const_f32(t.f32_ty, 0.5)
+    let c_f1 = b.const_f32(t.f32_ty, 1.0)
+    let c_f_big = b.const_f32(t.f32_ty, 1000000000.0)
+    let c_f_nbig = b.const_f32(t.f32_ty, -1000000000.0)
+    let c_f_eps = b.const_f32(t.f32_ty, 0.001)
+    let c_scope = b.const_u32(t.u32_ty, MOTE_SCOPE_DEVICE)
+    let c_sem = b.const_u32(t.u32_ty, MOTE_SEM_RELAXED)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [t.gl_gid])
+    b.exec_mode_local_size(main_id, MOTE_LOCAL_SIZE_HULL, 1, 1)
+
+    let entry_lbl = b.alloc_id()
+    let active_lbl = b.alloc_id()
+    let cloop_hdr = b.alloc_id()
+    let cloop_body = b.alloc_id()
+    let cloop_cont = b.alloc_id()
+    let cloop_after = b.alloc_id()
+    let vis_lbl = b.alloc_id()
+    let yloop_hdr = b.alloc_id()
+    let yloop_body = b.alloc_id()
+    let xloop_hdr = b.alloc_id()
+    let xloop_body = b.alloc_id()
+    let xloop_cont = b.alloc_id()
+    let xloop_after = b.alloc_id()
+    let yloop_cont = b.alloc_id()
+    let yloop_after = b.alloc_id()
+    let done_lbl = b.alloc_id()
+
+    let ci_v = b.alloc_id()
+    let min_x_v = b.alloc_id()
+    let max_x_v = b.alloc_id()
+    let min_y_v = b.alloc_id()
+    let max_y_v = b.alloc_id()
+    let min_z_v = b.alloc_id()
+    let max_z_v = b.alloc_id()
+    let px_y_v = b.alloc_id()
+    let px_x_v = b.alloc_id()
+
+    b.begin_fn(t.void_ty, t.fn_ty, main_id)
+    b.label(entry_lbl)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_u32, ci_v)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_f32, min_x_v)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_f32, max_x_v)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_f32, min_y_v)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_f32, max_y_v)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_f32, min_z_v)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_f32, max_z_v)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_i32, px_y_v)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_i32, px_x_v)
+
+    let bid = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_in_u32, t.gl_gid, [c_u0]))
+    let hull_count = mote_load_ubo_u32(mut b, t, c_i0, c_i12, c_i3)
+    let in_bounds = b.op_ult(t.bool_ty, bid, hull_count)
+
+    b.op_selection_merge(done_lbl)
+    b.op_branch_cond(in_bounds, active_lbl, done_lbl)
+
+    b.label(active_lbl)
+    let focal = mote_load_ubo_f32(mut b, t, c_i0, c_i0, c_i3)
+    let u2 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i2)
+    let u3 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i3)
+    let u4 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i4)
+    let right = mote_ubo_xyz_f32(mut b, t, u2)
+    let up = mote_ubo_xyz_f32(mut b, t, u3)
+    let ahead = mote_ubo_xyz_f32(mut b, t, u4)
+    let width_f = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u2, 3))
+    let height_f = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u3, 3))
+    let near_f = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u4, 3)), c_f_eps)
+    let w_i = mote_op_ftos(mut b, t.i32_ty, width_f)
+    let h_i = mote_op_ftos(mut b, t.i32_ty, height_f)
+    let w_u = mote_op_ftou(mut b, t.u32_ty, width_f)
+    let half_w = b.op_fmul(t.f32_ty, width_f, c_f05)
+    let half_h = b.op_fmul(t.f32_ty, height_f, c_f05)
+
+    let h_base = b.op_imul(t.u32_ty, bid, c_u2)
+    let h0 = b.op_load(t.uvec4_ty, b.op_access_chain(t.ptr_ssbo_uvec4, t.hulls_var, [c_i0, h_base]))
+    let h1 = b.op_load(t.uvec4_ty, b.op_access_chain(t.ptr_ssbo_uvec4, t.hulls_var, [c_i0, b.op_iadd(t.u32_ty, h_base, c_u1)]))
+    let bmin = mote_ubo_xyz_f32(mut b, t, h0)
+    let bmax = mote_ubo_xyz_f32(mut b, t, h1)
+    let (mnx, mny, mnz) = mote_vec3_extract(mut b, t.f32_ty, bmin)
+    let (mxx, mxy, mxz) = mote_vec3_extract(mut b, t.f32_ty, bmax)
+
+    b.op_store(ci_v, c_u0)
+    b.op_store(min_x_v, c_f_big)
+    b.op_store(max_x_v, c_f_nbig)
+    b.op_store(min_y_v, c_f_big)
+    b.op_store(max_y_v, c_f_nbig)
+    b.op_store(min_z_v, c_f_big)
+    b.op_store(max_z_v, c_f_nbig)
+    b.op_branch(cloop_hdr)
+
+    b.label(cloop_hdr)
+    let ci = b.op_load(t.u32_ty, ci_v)
+    let ccond = b.op_ult(t.bool_ty, ci, c_u8)
+    b.op_loop_merge(cloop_after, cloop_cont)
+    b.op_branch_cond(ccond, cloop_body, cloop_after)
+
+    b.label(cloop_body)
+    let bx = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, ci, c_u1), c_u0)
+    let by = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, ci, c_u2), c_u0)
+    let bz = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, ci, b.const_u32(t.u32_ty, 4)), c_u0)
+    let corner = b.op_composite_construct(t.vec3_ty, [
+        b.op_select(t.f32_ty, bx, mxx, mnx),
+        b.op_select(t.f32_ty, by, mxy, mny),
+        b.op_select(t.f32_ty, bz, mxz, mnz),
+    ])
+    let cz = b.op_dot(t.f32_ty, corner, ahead)
+    let safe_cz = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, cz, c_f_eps)
+    let inv_z = b.op_fdiv(t.f32_ty, c_f1, safe_cz)
+    let sx = b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, b.op_dot(t.f32_ty, corner, right), focal), inv_z), half_w)
+    let sy = b.op_fsub(t.f32_ty, half_h, b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, b.op_dot(t.f32_ty, corner, up), focal), inv_z))
+
+    b.op_store(min_x_v, b.op_ext2(t.f32_ty, ext, GLSL_F_MIN, b.op_load(t.f32_ty, min_x_v), sx))
+    b.op_store(max_x_v, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_load(t.f32_ty, max_x_v), sx))
+    b.op_store(min_y_v, b.op_ext2(t.f32_ty, ext, GLSL_F_MIN, b.op_load(t.f32_ty, min_y_v), sy))
+    b.op_store(max_y_v, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_load(t.f32_ty, max_y_v), sy))
+    b.op_store(min_z_v, b.op_ext2(t.f32_ty, ext, GLSL_F_MIN, b.op_load(t.f32_ty, min_z_v), cz))
+    b.op_store(max_z_v, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_load(t.f32_ty, max_z_v), cz))
+    b.op_branch(cloop_cont)
+
+    b.label(cloop_cont)
+    b.op_store(ci_v, b.op_iadd(t.u32_ty, ci, c_u1))
+    b.op_branch(cloop_hdr)
+
+    b.label(cloop_after)
+    let min_z = b.op_load(t.f32_ty, min_z_v)
+    let max_z = b.op_load(t.f32_ty, max_z_v)
+    let all_front = b.op_ford_gt(t.bool_ty, min_z, near_f)
+    let vis_merge = b.alloc_id()
+    b.op_selection_merge(vis_merge)
+    b.op_branch_cond(all_front, vis_lbl, vis_merge)
+
+    b.label(vis_lbl)
+    // Conservative inner-box shrink by 0 px, clamped to screen and capped at 64x64 px per hull block
+    let x0_f = b.op_ext1(t.f32_ty, ext, GLSL_FLOOR, b.op_load(t.f32_ty, min_x_v))
+    let x1_f = b.op_ext1(t.f32_ty, ext, GLSL_FLOOR, b.op_load(t.f32_ty, max_x_v))
+    let y0_f = b.op_ext1(t.f32_ty, ext, GLSL_FLOOR, b.op_load(t.f32_ty, min_y_v))
+    let y1_f = b.op_ext1(t.f32_ty, ext, GLSL_FLOOR, b.op_load(t.f32_ty, max_y_v))
+
+    let x0_c = b.op_select(t.i32_ty, b.op_slt(t.bool_ty, mote_op_ftos(mut b, t.i32_ty, x0_f), c_i0), c_i0, mote_op_ftos(mut b, t.i32_ty, x0_f))
+    let y0_c = b.op_select(t.i32_ty, b.op_slt(t.bool_ty, mote_op_ftos(mut b, t.i32_ty, y0_f), c_i0), c_i0, mote_op_ftos(mut b, t.i32_ty, y0_f))
+    let x1_raw = mote_op_ftos(mut b, t.i32_ty, x1_f)
+    let y1_raw = mote_op_ftos(mut b, t.i32_ty, y1_f)
+    let w_m1 = b.op_isub(t.i32_ty, w_i, c_i1)
+    let h_m1 = b.op_isub(t.i32_ty, h_i, c_i1)
+    let x1_s = b.op_select(t.i32_ty, mote_op_sgt(mut b, t.bool_ty, x1_raw, w_m1), w_m1, x1_raw)
+    let y1_s = b.op_select(t.i32_ty, mote_op_sgt(mut b, t.bool_ty, y1_raw, h_m1), h_m1, y1_raw)
+    let x_cap = b.op_iadd(t.i32_ty, x0_c, c_i64)
+    let y_cap = b.op_iadd(t.i32_ty, y0_c, c_i64)
+    let x1_c = b.op_select(t.i32_ty, mote_op_sgt(mut b, t.bool_ty, x1_s, x_cap), x_cap, x1_s)
+    let y1_c = b.op_select(t.i32_ty, mote_op_sgt(mut b, t.bool_ty, y1_s, y_cap), y_cap, y1_s)
+
+    let far_near = b.op_fdiv(t.f32_ty, c_f1, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, max_z, near_f))
+    let far_key = mote_op_bitcast(mut b, t.u32_ty, far_near)
+    let _ = c_f0
+    let _ = c_u3
+
+    b.op_store(px_y_v, y0_c)
+    b.op_branch(yloop_hdr)
+
+    b.label(yloop_hdr)
+    let py = b.op_load(t.i32_ty, px_y_v)
+    let ycond = b.op_logical_and(t.bool_ty, mote_op_sgte(mut b, t.bool_ty, py, c_i0), b.op_slt(t.bool_ty, py, b.op_iadd(t.i32_ty, y1_c, c_i1)))
+    b.op_loop_merge(yloop_after, yloop_cont)
+    b.op_branch_cond(ycond, yloop_body, yloop_after)
+
+    b.label(yloop_body)
+    b.op_store(px_x_v, x0_c)
+    b.op_branch(xloop_hdr)
+
+    b.label(xloop_hdr)
+    let px = b.op_load(t.i32_ty, px_x_v)
+    let xcond = b.op_logical_and(t.bool_ty, mote_op_sgte(mut b, t.bool_ty, px, c_i0), b.op_slt(t.bool_ty, px, b.op_iadd(t.i32_ty, x1_c, c_i1)))
+    b.op_loop_merge(xloop_after, xloop_cont)
+    b.op_branch_cond(xcond, xloop_body, xloop_after)
+
+    b.label(xloop_body)
+    let pix = b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, mote_op_bitcast(mut b, t.u32_ty, py), w_u), mote_op_bitcast(mut b, t.u32_ty, px))
+    let hd_ptr = b.op_access_chain(t.ptr_ssbo_u32, t.hull_depth_var, [c_i0, pix])
+    let _old = mote_op_atomic_umax(mut b, t.u32_ty, hd_ptr, c_scope, c_sem, far_key)
+    b.op_branch(xloop_cont)
+
+    b.label(xloop_cont)
+    b.op_store(px_x_v, b.op_iadd(t.i32_ty, px, c_i1))
+    b.op_branch(xloop_hdr)
+
+    b.label(xloop_after)
+    b.op_branch(yloop_cont)
+
+    b.label(yloop_cont)
+    b.op_store(px_y_v, b.op_iadd(t.i32_ty, py, c_i1))
+    b.op_branch(yloop_hdr)
+
+    b.label(yloop_after)
+    b.op_branch(vis_merge)
+
+    b.label(vis_merge)
+    b.op_branch(done_lbl)
+
+    b.label(done_lbl)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits SPIR-V 1.3 compute shader projecting `MoteGpuSplat` records onto the screen using
+/// lock-free 2-phase `nearest32` atomicMax + tie recording (bit-exact match to `nearest64`).
+/// Push constant (8B): `{ phase: u32 (0 = max nearness, 1 = max id on winner + ties), max_ties: u32 }`.
+/// LocalSize: `(64, 1, 1)`.
+pub fn mote_splat_comp_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    let ext = b.ext_inst_import("GLSL.std.450")
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+    let t = mote_init_types(mut b, true, true, false, true, true, true, false, false, false, false)
+
+    // Push constant: { phase: u32, max_ties: u32 }
+    let pc_st = b.type_struct([t.u32_ty, t.u32_ty])
+    b.name(pc_st, "MoteSplatPush")
+    b.decorate(pc_st, DECO_BLOCK)
+    b.member_decorate1(pc_st, 0, DECO_OFFSET, 0)
+    b.member_decorate1(pc_st, 1, DECO_OFFSET, 4)
+    let ptr_pc = b.type_ptr(SC_PUSH_CONSTANT, pc_st)
+    let ptr_pc_u32 = b.type_ptr(SC_PUSH_CONSTANT, t.u32_ty)
+    let pc_var = b.global_var(ptr_pc, SC_PUSH_CONSTANT)
+
+    let c_u0 = b.const_u32(t.u32_ty, 0)
+    let c_u1 = b.const_u32(t.u32_ty, 1)
+    let c_u2 = b.const_u32(t.u32_ty, 2)
+    let c_u4 = b.const_u32(t.u32_ty, 4)
+    let c_u8 = b.const_u32(t.u32_ty, 8)
+    let c_u12 = b.const_u32(t.u32_ty, 12)
+    let c_u16 = b.const_u32(t.u32_ty, 16)
+    let c_u24 = b.const_u32(t.u32_ty, 24)
+    let c_u255 = b.const_u32(t.u32_ty, 255)
+    let c_u4095 = b.const_u32(t.u32_ty, 4095)
+    let c_u_put = b.const_u32(t.u32_ty, MOTE_PUT_BIT)
+    let c_flag_no_slide = b.const_u32(t.u32_ty, MOTE_FLAG_NO_SLIDING)
+    let c_i0 = b.const_i32(t.i32_ty, 0)
+    let c_i1 = b.const_i32(t.i32_ty, 1)
+    let c_i2 = b.const_i32(t.i32_ty, 2)
+    let c_i3 = b.const_i32(t.i32_ty, 3)
+    let c_i4 = b.const_i32(t.i32_ty, 4)
+    let c_i5 = b.const_i32(t.i32_ty, 5)
+    let c_i7 = b.const_i32(t.i32_ty, 7)
+    let c_i12 = b.const_i32(t.i32_ty, 12)
+    let c_i24 = b.const_i32(t.i32_ty, 24)
+    let c_f0 = b.const_f32(t.f32_ty, 0.0)
+    let c_f05 = b.const_f32(t.f32_ty, 0.5)
+    let c_f075 = b.const_f32(t.f32_ty, 0.75)
+    let c_f1 = b.const_f32(t.f32_ty, 1.0)
+    let c_f1p25 = b.const_f32(t.f32_ty, 1.25)
+    let c_f2 = b.const_f32(t.f32_ty, 2.0)
+    let c_f2p5 = b.const_f32(t.f32_ty, 2.5)
+    let c_f16 = b.const_f32(t.f32_ty, 16.0)
+    let c_f127 = b.const_f32(t.f32_ty, 127.0)
+    let c_f256 = b.const_f32(t.f32_ty, 256.0)
+    let c_f4095 = b.const_f32(t.f32_ty, 4095.0)
+    let c_fn1 = b.const_f32(t.f32_ty, -1.0)
+    let c_f_eps = b.const_f32(t.f32_ty, 0.001)
+    let c_scope = b.const_u32(t.u32_ty, MOTE_SCOPE_DEVICE)
+    let c_sem = b.const_u32(t.u32_ty, MOTE_SEM_RELAXED)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [t.gl_gid])
+    b.exec_mode_local_size(main_id, MOTE_LOCAL_SIZE_SPLAT, 1, 1)
+
+    let entry_lbl = b.alloc_id()
+    let active_lbl = b.alloc_id()
+    let front_lbl = b.alloc_id()
+    let yloop_hdr = b.alloc_id()
+    let yloop_body = b.alloc_id()
+    let xloop_hdr = b.alloc_id()
+    let xloop_body = b.alloc_id()
+    let hit_lbl = b.alloc_id()
+    let unoccluded_lbl = b.alloc_id()
+    let phase0_lbl = b.alloc_id()
+    let phase0_upd_lbl = b.alloc_id()
+    let phase1_lbl = b.alloc_id()
+    let phase1_win_lbl = b.alloc_id()
+    let tie_lbl = b.alloc_id()
+    let tie_store_lbl = b.alloc_id()
+    let tie_ovf_lbl = b.alloc_id()
+    let tie_merge = b.alloc_id()
+    let phase1_merge = b.alloc_id()
+    let phase0_merge = b.alloc_id()
+    let phase_merge = b.alloc_id()
+    let unocc_merge = b.alloc_id()
+    let hit_merge = b.alloc_id()
+    let front_merge = b.alloc_id()
+    let xloop_cont = b.alloc_id()
+    let xloop_after = b.alloc_id()
+    let yloop_cont = b.alloc_id()
+    let yloop_after = b.alloc_id()
+    let done_lbl = b.alloc_id()
+
+    let px_y_v = b.alloc_id()
+    let px_x_v = b.alloc_id()
+
+    b.begin_fn(t.void_ty, t.fn_ty, main_id)
+    b.label(entry_lbl)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_i32, px_y_v)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_i32, px_x_v)
+
+    let sid = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_in_u32, t.gl_gid, [c_u0]))
+    let splat_count = mote_load_ubo_u32(mut b, t, c_i0, c_i12, c_i1)
+    let in_bounds = b.op_ult(t.bool_ty, sid, splat_count)
+
+    b.op_selection_merge(done_lbl)
+    b.op_branch_cond(in_bounds, active_lbl, done_lbl)
+
+    b.label(active_lbl)
+    let phase = b.op_load(t.u32_ty, b.op_access_chain(ptr_pc_u32, pc_var, [c_i0]))
+    let max_ties = b.op_load(t.u32_ty, b.op_access_chain(ptr_pc_u32, pc_var, [c_i1]))
+
+    let u0 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i0)
+    let u1 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i1)
+    let u2 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i2)
+    let u3 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i3)
+    let u4 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i4)
+    let u5 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i5)
+    let u7 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i7)
+    let flags = mote_load_ubo_u32(mut b, t, c_i0, c_i12, c_i0)
+
+    let eye_at = mote_ubo_xyz_i32(mut b, t, u0)
+    let focal = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u0, 3))
+    let eye_rest = mote_ubo_xyz_f32(mut b, t, u1)
+    let unit = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u1, 3))
+    let right = mote_ubo_xyz_f32(mut b, t, u2)
+    let width_f = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u2, 3))
+    let up = mote_ubo_xyz_f32(mut b, t, u3)
+    let height_f = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u3, 3))
+    let ahead = mote_ubo_xyz_f32(mut b, t, u4)
+    let near_f = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u4, 3)), c_f_eps)
+    let radius_mult = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u5, 3)), c_f05)
+    let shift_x = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u7, 0))
+    let shift_y = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u7, 1))
+
+    let w_i = mote_op_ftos(mut b, t.i32_ty, width_f)
+    let h_i = mote_op_ftos(mut b, t.i32_ty, height_f)
+    let w_u = mote_op_ftou(mut b, t.u32_ty, width_f)
+    let half_w = b.op_fmul(t.f32_ty, width_f, c_f05)
+    let half_h = b.op_fmul(t.f32_ty, height_f, c_f05)
+
+    let (pos_rel, _normal, _s0, _s1, _page_idx, spacing, _page_slide) = mote_unpack_splat_pos(
+        mut b, ext, t, sid, eye_at, eye_rest, unit, flags,
+        c_i0, c_i1, c_i2, c_i3, c_u0, c_u1, c_u2, c_u4, c_u8, c_u12, c_u16, c_u24,
+        c_u255, c_u4095, c_i24, c_f0, c_f05, c_f1, c_f2, c_f256, c_f4095, c_f127, c_f2p5, c_fn1, c_flag_no_slide,
+    )
+
+    let z = b.op_dot(t.f32_ty, pos_rel, ahead)
+    let in_front = b.op_ford_gt(t.bool_ty, z, near_f)
+    b.op_selection_merge(front_merge)
+    b.op_branch_cond(in_front, front_lbl, front_merge)
+
+    b.label(front_lbl)
+    let inv_z = b.op_fdiv(t.f32_ty, c_f1, z)
+    let key = mote_op_bitcast(mut b, t.u32_ty, inv_z)
+    let sx = b.op_fadd(t.f32_ty, b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, b.op_dot(t.f32_ty, pos_rel, right), focal), inv_z), half_w), shift_x)
+    let sy = b.op_fadd(t.f32_ty, b.op_fsub(t.f32_ty, half_h, b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, b.op_dot(t.f32_ty, pos_rel, up), focal), inv_z)), shift_y)
+
+    let px_r_raw = b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, spacing, radius_mult), focal), inv_z)
+    let px_r = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, px_r_raw, c_f075, c_f16)
+    let px_r2 = b.op_fmul(t.f32_ty, px_r, px_r)
+    let is_small = b.op_ford_lt(t.bool_ty, px_r, c_f1p25)
+
+    let x0_f = b.op_ext1(t.f32_ty, ext, GLSL_FLOOR, b.op_fsub(t.f32_ty, sx, px_r))
+    let x1_f = b.op_ext1(t.f32_ty, ext, GLSL_FLOOR, b.op_fadd(t.f32_ty, sx, px_r))
+    let y0_f = b.op_ext1(t.f32_ty, ext, GLSL_FLOOR, b.op_fsub(t.f32_ty, sy, px_r))
+    let y1_f = b.op_ext1(t.f32_ty, ext, GLSL_FLOOR, b.op_fadd(t.f32_ty, sy, px_r))
+    let cx_i = mote_op_ftos(mut b, t.i32_ty, b.op_ext1(t.f32_ty, ext, GLSL_FLOOR, sx))
+    let cy_i = mote_op_ftos(mut b, t.i32_ty, b.op_ext1(t.f32_ty, ext, GLSL_FLOOR, sy))
+
+    let x0_b = b.op_select(t.i32_ty, is_small, cx_i, mote_op_ftos(mut b, t.i32_ty, x0_f))
+    let x1_b = b.op_select(t.i32_ty, is_small, cx_i, mote_op_ftos(mut b, t.i32_ty, x1_f))
+    let y0_b = b.op_select(t.i32_ty, is_small, cy_i, mote_op_ftos(mut b, t.i32_ty, y0_f))
+    let y1_b = b.op_select(t.i32_ty, is_small, cy_i, mote_op_ftos(mut b, t.i32_ty, y1_f))
+
+    let x0_c = b.op_select(t.i32_ty, b.op_slt(t.bool_ty, x0_b, c_i0), c_i0, x0_b)
+    let y0_c = b.op_select(t.i32_ty, b.op_slt(t.bool_ty, y0_b, c_i0), c_i0, y0_b)
+    let w_m1 = b.op_isub(t.i32_ty, w_i, c_i1)
+    let h_m1 = b.op_isub(t.i32_ty, h_i, c_i1)
+    let x1_c = b.op_select(t.i32_ty, mote_op_sgt(mut b, t.bool_ty, x1_b, w_m1), w_m1, x1_b)
+    let y1_c = b.op_select(t.i32_ty, mote_op_sgt(mut b, t.bool_ty, y1_b, h_m1), h_m1, y1_b)
+    let tagged_id = b.op_bit_or(t.u32_ty, sid, c_u_put)
+    let is_phase0 = b.op_ieq(t.bool_ty, phase, c_u0)
+
+    b.op_store(px_y_v, y0_c)
+    b.op_branch(yloop_hdr)
+
+    b.label(yloop_hdr)
+    let py = b.op_load(t.i32_ty, px_y_v)
+    let ycond = b.op_logical_and(t.bool_ty, mote_op_sgte(mut b, t.bool_ty, py, c_i0), b.op_slt(t.bool_ty, py, b.op_iadd(t.i32_ty, y1_c, c_i1)))
+    b.op_loop_merge(yloop_after, yloop_cont)
+    b.op_branch_cond(ycond, yloop_body, yloop_after)
+
+    b.label(yloop_body)
+    b.op_store(px_x_v, x0_c)
+    b.op_branch(xloop_hdr)
+
+    b.label(xloop_hdr)
+    let px = b.op_load(t.i32_ty, px_x_v)
+    let xcond = b.op_logical_and(t.bool_ty, mote_op_sgte(mut b, t.bool_ty, px, c_i0), b.op_slt(t.bool_ty, px, b.op_iadd(t.i32_ty, x1_c, c_i1)))
+    b.op_loop_merge(xloop_after, xloop_cont)
+    b.op_branch_cond(xcond, xloop_body, xloop_after)
+
+    b.label(xloop_body)
+    let fx = b.op_fsub(t.f32_ty, b.op_fadd(t.f32_ty, b.op_convert_s_to_f(t.f32_ty, px), c_f05), sx)
+    let fy = b.op_fsub(t.f32_ty, b.op_fadd(t.f32_ty, b.op_convert_s_to_f(t.f32_ty, py), c_f05), sy)
+    let d2 = b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, fx, fx), b.op_fmul(t.f32_ty, fy, fy))
+    let disc_ok = b.op_logical_or(t.bool_ty, is_small, b.op_ford_lte(t.bool_ty, d2, px_r2))
+    let disc_merge = b.alloc_id()
+    b.op_selection_merge(disc_merge)
+    b.op_branch_cond(disc_ok, hit_lbl, disc_merge)
+
+    b.label(hit_lbl)
+    let pix = b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, mote_op_bitcast(mut b, t.u32_ty, py), w_u), mote_op_bitcast(mut b, t.u32_ty, px))
+    let hd = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_ssbo_u32, t.hull_depth_var, [c_i0, pix]))
+    let not_occluded = mote_op_ugte(mut b, t.bool_ty, key, hd)
+    b.op_selection_merge(unocc_merge)
+    b.op_branch_cond(not_occluded, unoccluded_lbl, unocc_merge)
+
+    b.label(unoccluded_lbl)
+    let s_off = b.op_imul(t.u32_ty, pix, c_u2)
+    let id_ptr = b.op_access_chain(t.ptr_ssbo_u32, t.seen_var, [c_i0, s_off])
+    let nr_ptr = b.op_access_chain(t.ptr_ssbo_u32, t.seen_var, [c_i0, b.op_iadd(t.u32_ty, s_off, c_u1)])
+    b.op_selection_merge(phase_merge)
+    b.op_branch_cond(is_phase0, phase0_lbl, phase1_lbl)
+
+    b.label(phase0_lbl)
+    let cur_nr = mote_op_atomic_load(mut b, t.u32_ty, nr_ptr, c_scope, c_sem)
+    let better = b.op_ult(t.bool_ty, cur_nr, key)
+    b.op_selection_merge(phase0_merge)
+    b.op_branch_cond(better, phase0_upd_lbl, phase0_merge)
+
+    b.label(phase0_upd_lbl)
+    let _old_nr = mote_op_atomic_umax(mut b, t.u32_ty, nr_ptr, c_scope, c_sem, key)
+    b.op_branch(phase0_merge)
+
+    b.label(phase0_merge)
+    b.op_branch(phase_merge)
+
+    b.label(phase1_lbl)
+    let win_nr = mote_op_atomic_load(mut b, t.u32_ty, nr_ptr, c_scope, c_sem)
+    let is_win = b.op_ieq(t.bool_ty, win_nr, key)
+    b.op_selection_merge(phase1_merge)
+    b.op_branch_cond(is_win, phase1_win_lbl, phase1_merge)
+
+    b.label(phase1_win_lbl)
+    let prev_id = mote_op_atomic_umax(mut b, t.u32_ty, id_ptr, c_scope, c_sem, tagged_id)
+    let is_tie = b.op_logical_and(t.bool_ty, b.op_ine(t.bool_ty, prev_id, c_u0), b.op_ine(t.bool_ty, prev_id, tagged_id))
+    b.op_selection_merge(tie_merge)
+    b.op_branch_cond(is_tie, tie_lbl, tie_merge)
+
+    b.label(tie_lbl)
+    let tie_cnt_ptr = b.op_access_chain(t.ptr_ssbo_u32, t.ties_var, [c_i0, c_i0])
+    let slot = b.op_atomic_iadd(t.u32_ty, tie_cnt_ptr, c_scope, c_sem, c_u1)
+    let fits = b.op_ult(t.bool_ty, slot, max_ties)
+    let tie_inner_merge = b.alloc_id()
+    b.op_selection_merge(tie_inner_merge)
+    b.op_branch_cond(fits, tie_store_lbl, tie_ovf_lbl)
+
+    b.label(tie_store_lbl)
+    let t_off = b.op_iadd(t.u32_ty, c_u4, b.op_imul(t.u32_ty, slot, c_u2))
+    b.op_store(b.op_access_chain(t.ptr_ssbo_u32, t.ties_var, [c_i0, t_off]), pix)
+    b.op_store(b.op_access_chain(t.ptr_ssbo_u32, t.ties_var, [c_i0, b.op_iadd(t.u32_ty, t_off, c_u1)]), sid)
+    b.op_branch(tie_inner_merge)
+
+    b.label(tie_ovf_lbl)
+    let ovf_ptr = b.op_access_chain(t.ptr_ssbo_u32, t.ties_var, [c_i0, c_i1])
+    let _ovf = b.op_atomic_iadd(t.u32_ty, ovf_ptr, c_scope, c_sem, c_u1)
+    b.op_branch(tie_inner_merge)
+
+    b.label(tie_inner_merge)
+    b.op_branch(tie_merge)
+
+    b.label(tie_merge)
+    b.op_branch(phase1_merge)
+
+    b.label(phase1_merge)
+    b.op_branch(phase_merge)
+
+    b.label(phase_merge)
+    b.op_branch(unocc_merge)
+
+    b.label(unocc_merge)
+    b.op_branch(hit_merge)
+
+    b.label(hit_merge)
+    b.op_branch(disc_merge)
+
+    b.label(disc_merge)
+    b.op_branch(xloop_cont)
+
+    b.label(xloop_cont)
+    b.op_store(px_x_v, b.op_iadd(t.i32_ty, px, c_i1))
+    b.op_branch(xloop_hdr)
+
+    b.label(xloop_after)
+    b.op_branch(yloop_cont)
+
+    b.label(yloop_cont)
+    b.op_store(px_y_v, b.op_iadd(t.i32_ty, py, c_i1))
+    b.op_branch(yloop_hdr)
+
+    b.label(yloop_after)
+    b.op_branch(front_merge)
+
+    b.label(front_merge)
+    b.op_branch(done_lbl)
+
+    b.label(done_lbl)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits SPIR-V 1.3 compute shader resolving `seen`, closing micro-gaps against `hull_depth`,
+/// shading splats with octahedral normals, elder-slide blending, shadow chart lookup,
+/// sky dome + colored terrain bounce + Rayleigh/Mie haze, temporal accumulation, AgX tone
+/// mapping, and sRGB RGBA8 packing. LocalSize: `(8, 8, 1)`.
+pub fn mote_shade_filter_comp_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    let ext = b.ext_inst_import("GLSL.std.450")
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+    let t = mote_init_types(mut b, true, true, false, true, true, true, true, true, true, true)
+    let bvec3_ty = b.type_vec(t.bool_ty, 3)
+
+    let c_u0 = b.const_u32(t.u32_ty, 0)
+    let c_u1 = b.const_u32(t.u32_ty, 1)
+    let c_u2 = b.const_u32(t.u32_ty, 2)
+    let c_u4 = b.const_u32(t.u32_ty, 4)
+    let c_u8 = b.const_u32(t.u32_ty, 8)
+    let c_u12 = b.const_u32(t.u32_ty, 12)
+    let c_u14 = b.const_u32(t.u32_ty, 14)
+    let c_u16 = b.const_u32(t.u32_ty, 16)
+    let c_u20 = b.const_u32(t.u32_ty, 20)
+    let c_u24 = b.const_u32(t.u32_ty, 24)
+    let c_u26 = b.const_u32(t.u32_ty, 26)
+    let c_u7 = b.const_u32(t.u32_ty, 7)
+    let c_u63 = b.const_u32(t.u32_ty, 63)
+    let c_u127 = b.const_u32(t.u32_ty, 127)
+    let c_u255 = b.const_u32(t.u32_ty, 255)
+    let c_u4095 = b.const_u32(t.u32_ty, 4095)
+    let c_u_id_mask = b.const_u32(t.u32_ty, 0x7FFFFFFF)
+    let c_u_alpha = b.const_u32(t.u32_ty, 0xFF000000)
+    let c_u_h1 = b.const_u32(t.u32_ty, 2654435761)
+    let c_u_h2 = b.const_u32(t.u32_ty, 2246822519)
+    let c_u_h3 = b.const_u32(t.u32_ty, 3266489917)
+
+    let c_flag_plain = b.const_u32(t.u32_ty, MOTE_FLAG_PLAIN_LIGHT)
+    let c_flag_no_shadow = b.const_u32(t.u32_ty, MOTE_FLAG_NO_SHADOWS)
+    let c_flag_no_close = b.const_u32(t.u32_ty, MOTE_FLAG_NO_CLOSING)
+    let c_flag_no_slide = b.const_u32(t.u32_ty, MOTE_FLAG_NO_SLIDING)
+    let c_flag_magenta = b.const_u32(t.u32_ty, MOTE_FLAG_MAGENTA_SKY)
+    let c_flag_pages = b.const_u32(t.u32_ty, MOTE_FLAG_SHOW_PAGES)
+    let c_flag_bounce = b.const_u32(t.u32_ty, MOTE_FLAG_COLOURED_BOUNCE)
+    let c_flag_taa = b.const_u32(t.u32_ty, MOTE_FLAG_TEMPORAL_AA)
+
+    let c_i0 = b.const_i32(t.i32_ty, 0)
+    let c_i1 = b.const_i32(t.i32_ty, 1)
+    let c_i2 = b.const_i32(t.i32_ty, 2)
+    let c_i3 = b.const_i32(t.i32_ty, 3)
+    let c_i4 = b.const_i32(t.i32_ty, 4)
+    let c_i5 = b.const_i32(t.i32_ty, 5)
+    let c_i6 = b.const_i32(t.i32_ty, 6)
+    let c_i7 = b.const_i32(t.i32_ty, 7)
+    let c_i8 = b.const_i32(t.i32_ty, 8)
+    let c_i11 = b.const_i32(t.i32_ty, 11)
+    let c_i12 = b.const_i32(t.i32_ty, 12)
+    let c_i13 = b.const_i32(t.i32_ty, 13)
+    let c_i14 = b.const_i32(t.i32_ty, 14)
+    let c_i15 = b.const_i32(t.i32_ty, 15)
+    let c_i24 = b.const_i32(t.i32_ty, 24)
+    let c_in1 = b.const_i32(t.i32_ty, -1)
+
+    let c_f0 = b.const_f32(t.f32_ty, 0.0)
+    let c_f005 = b.const_f32(t.f32_ty, 0.05)
+    let c_f025 = b.const_f32(t.f32_ty, 0.25)
+    let c_f035 = b.const_f32(t.f32_ty, 0.35)
+    let c_f045 = b.const_f32(t.f32_ty, 0.45)
+    let c_f05 = b.const_f32(t.f32_ty, 0.5)
+    let c_f055 = b.const_f32(t.f32_ty, 0.55)
+    let c_f065 = b.const_f32(t.f32_ty, 0.65)
+    let c_f085 = b.const_f32(t.f32_ty, 0.85)
+    let c_f1 = b.const_f32(t.f32_ty, 1.0)
+    let c_f2 = b.const_f32(t.f32_ty, 2.0)
+    let c_f2p5 = b.const_f32(t.f32_ty, 2.5)
+    let c_f3 = b.const_f32(t.f32_ty, 3.0)
+    let c_f16 = b.const_f32(t.f32_ty, 16.0)
+    let c_f31 = b.const_f32(t.f32_ty, 31.0)
+    let c_f63 = b.const_f32(t.f32_ty, 63.0)
+    let c_f127 = b.const_f32(t.f32_ty, 127.0)
+    let c_f255 = b.const_f32(t.f32_ty, 255.0)
+    let c_f256 = b.const_f32(t.f32_ty, 256.0)
+    let c_f4095 = b.const_f32(t.f32_ty, 4095.0)
+    let c_fn1 = b.const_f32(t.f32_ty, -1.0)
+    let c_f_eps = b.const_f32(t.f32_ty, 0.0001)
+    let c_f_inv_gamma = b.const_f32(t.f32_ty, 0.45454545)
+    let c_f_sun_min = b.const_f32(t.f32_ty, 0.9985)
+    let c_f_sun_max = b.const_f32(t.f32_ty, 0.9996)
+    let c_f_sun_pow = b.const_f32(t.f32_ty, 4.0)
+    let c_f_log2_min = b.const_f32(t.f32_ty, -12.47393)
+    let c_f_log2_span = b.const_f32(t.f32_ty, 16.5)
+    let c_f_agx_p6 = b.const_f32(t.f32_ty, 15.5)
+    let c_f_agx_p5 = b.const_f32(t.f32_ty, -40.14)
+    let c_f_agx_p4 = b.const_f32(t.f32_ty, 31.96)
+    let c_f_agx_p3 = b.const_f32(t.f32_ty, -6.868)
+    let c_f_agx_p2 = b.const_f32(t.f32_ty, 0.4298)
+    let c_f_agx_p1 = b.const_f32(t.f32_ty, 0.1191)
+    let c_f_agx_p0 = b.const_f32(t.f32_ty, -0.00232)
+    let c_f_agx_in0 = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 0.84247906),
+        b.const_f32(t.f32_ty, 0.0784336),
+        b.const_f32(t.f32_ty, 0.07922375),
+    ])
+    let c_f_agx_in1 = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 0.04232824),
+        b.const_f32(t.f32_ty, 0.87846864),
+        b.const_f32(t.f32_ty, 0.07916613),
+    ])
+    let c_f_agx_in2 = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 0.04237565),
+        b.const_f32(t.f32_ty, 0.0784336),
+        b.const_f32(t.f32_ty, 0.87914297),
+    ])
+    let c_f_agx_out0 = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 1.1968790),
+        b.const_f32(t.f32_ty, -0.09802088),
+        b.const_f32(t.f32_ty, -0.09902975),
+    ])
+    let c_f_agx_out1 = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, -0.05289685),
+        b.const_f32(t.f32_ty, 1.15190313),
+        b.const_f32(t.f32_ty, -0.09896118),
+    ])
+    let c_f_agx_out2 = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, -0.05297163),
+        b.const_f32(t.f32_ty, -0.09804345),
+        b.const_f32(t.f32_ty, 1.15107367),
+    ])
+    let c_f_zero3 = b.const_composite(t.vec3_ty, [c_f0, c_f0, c_f0])
+    let c_f_one3 = b.const_composite(t.vec3_ty, [c_f1, c_f1, c_f1])
+    let c_f_magenta = b.const_composite(t.vec3_ty, [c_f1, c_f0, c_f1])
+    let c_f_sun_col = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 1.0),
+        b.const_f32(t.f32_ty, 0.93),
+        b.const_f32(t.f32_ty, 0.80),
+    ])
+    let c_f_earth_bounce = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 0.38),
+        b.const_f32(t.f32_ty, 0.32),
+        b.const_f32(t.f32_ty, 0.24),
+    ])
+    let c_f_default_zenith = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 0.10),
+        b.const_f32(t.f32_ty, 0.28),
+        b.const_f32(t.f32_ty, 0.72),
+    ])
+    let c_f_default_horizon = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 0.58),
+        b.const_f32(t.f32_ty, 0.72),
+        b.const_f32(t.f32_ty, 0.88),
+    ])
+    let c_scope = b.const_u32(t.u32_ty, MOTE_SCOPE_DEVICE)
+    let c_sem = b.const_u32(t.u32_ty, MOTE_SEM_RELAXED)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [t.gl_gid])
+    b.exec_mode_local_size(main_id, MOTE_LOCAL_SIZE_SHADE_X, MOTE_LOCAL_SIZE_SHADE_Y, 1)
+
+    let entry_lbl = b.alloc_id()
+    let active_lbl = b.alloc_id()
+    let close_try_lbl = b.alloc_id()
+    let dy_hdr = b.alloc_id()
+    let dy_body = b.alloc_id()
+    let dx_hdr = b.alloc_id()
+    let dx_body = b.alloc_id()
+    let nb_ok_lbl = b.alloc_id()
+    let nb_upd_lbl = b.alloc_id()
+    let nb_upd_merge = b.alloc_id()
+    let nb_ok_merge = b.alloc_id()
+    let dx_cont = b.alloc_id()
+    let dx_after = b.alloc_id()
+    let dy_cont = b.alloc_id()
+    let dy_after = b.alloc_id()
+    let gap_healed_lbl = b.alloc_id()
+    let gap_open_lbl = b.alloc_id()
+    let gap_stat_merge = b.alloc_id()
+    let close_done_lbl = b.alloc_id()
+    let sky_lbl = b.alloc_id()
+    let splat_lbl = b.alloc_id()
+    let shadow_lbl = b.alloc_id()
+    let shadow_done_lbl = b.alloc_id()
+    let shade_done_lbl = b.alloc_id()
+    let taa_lbl = b.alloc_id()
+    let taa_blend_lbl = b.alloc_id()
+    let taa_inner_merge = b.alloc_id()
+    let taa_done_lbl = b.alloc_id()
+    let done_lbl = b.alloc_id()
+
+    let id_v = b.alloc_id()
+    let nr_v = b.alloc_id()
+    let dy_v = b.alloc_id()
+    let dx_v = b.alloc_id()
+    let rgb_v = b.alloc_id()
+    let shadow_v = b.alloc_id()
+
+    b.begin_fn(t.void_ty, t.fn_ty, main_id)
+    b.label(entry_lbl)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_u32, id_v)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_u32, nr_v)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_i32, dy_v)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_i32, dx_v)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_vec3, rgb_v)
+    SpirvBuilder.fn_var_into(mut b.fn_words, t.ptr_fn_f32, shadow_v)
+
+    let px_x = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_in_u32, t.gl_gid, [c_u0]))
+    let px_y = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_in_u32, t.gl_gid, [c_u1]))
+
+    let u2 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i2)
+    let u3 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i3)
+    let width_f = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u2, 3))
+    let height_f = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u3, 3))
+    let w_u = mote_op_ftou(mut b, t.u32_ty, width_f)
+    let h_u = mote_op_ftou(mut b, t.u32_ty, height_f)
+    let in_bounds = b.op_logical_and(t.bool_ty, b.op_ult(t.bool_ty, px_x, w_u), b.op_ult(t.bool_ty, px_y, h_u))
+
+    b.op_selection_merge(done_lbl)
+    b.op_branch_cond(in_bounds, active_lbl, done_lbl)
+
+    b.label(active_lbl)
+    let u0 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i0)
+    let u1 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i1)
+    let u4 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i4)
+    let u5 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i5)
+    let u6 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i6)
+    let u7 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i7)
+    let u8 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i8)
+    let u11 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i11)
+    let u12 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i12)
+    let u13 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i13)
+    let u14 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i14)
+    let u15 = mote_load_ubo_uvec4(mut b, t, c_i0, c_i15)
+
+    let eye_at = mote_ubo_xyz_i32(mut b, t, u0)
+    let focal = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u0, 3)), c_f_eps)
+    let eye_rest = mote_ubo_xyz_f32(mut b, t, u1)
+    let unit = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u1, 3))
+    let right = mote_ubo_xyz_f32(mut b, t, u2)
+    let up = mote_ubo_xyz_f32(mut b, t, u3)
+    let ahead = mote_ubo_xyz_f32(mut b, t, u4)
+    let sun_raw = mote_ubo_xyz_f32(mut b, t, u5)
+    let sun_len = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_ext1(t.f32_ty, ext, GLSL_LENGTH, sun_raw), c_f_eps)
+    let sun_dir = b.op_vec_scale(t.vec3_ty, sun_raw, b.op_fdiv(t.f32_ty, c_f1, sun_len))
+    let middle = mote_ubo_xyz_f32(mut b, t, u6)
+    let exp_raw = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u6, 3))
+    let exposure = b.op_select(t.f32_ty, b.op_ford_gt(t.bool_ty, exp_raw, c_f0), exp_raw, c_f1)
+    let haze = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u7, 3)), c_f0)
+    let bounce_amt = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u8, 3)), c_f0)
+    let eye_delta = mote_ubo_xyz_f32(mut b, t, u11)
+    let planet_r = mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u11, 3))
+    let flags = b.op_extract(t.u32_ty, u12, 0)
+    let frame_idx = b.op_extract(t.u32_ty, u13, 0)
+    let chart_res = b.op_extract(t.u32_ty, u13, 1)
+    let chart_ext = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, mote_op_bitcast(mut b, t.f32_ty, b.op_extract(t.u32_ty, u13, 2)), c_f1)
+
+    let z_raw = mote_ubo_xyz_f32(mut b, t, u14)
+    let h_raw = mote_ubo_xyz_f32(mut b, t, u15)
+    let z_len = b.op_ext1(t.f32_ty, ext, GLSL_LENGTH, z_raw)
+    let h_len = b.op_ext1(t.f32_ty, ext, GLSL_LENGTH, h_raw)
+    let has_sky_col = b.op_logical_and(t.bool_ty, b.op_ford_gt(t.bool_ty, z_len, c_f_eps), b.op_ford_gt(t.bool_ty, h_len, c_f_eps))
+    let sky_zenith = mote_select_vec3(mut b, bvec3_ty, t.vec3_ty, has_sky_col, z_raw, c_f_default_zenith)
+    let sky_horizon = mote_select_vec3(mut b, bvec3_ty, t.vec3_ty, has_sky_col, h_raw, c_f_default_horizon)
+
+    let pix = b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, px_y, w_u), px_x)
+    let s_off = b.op_imul(t.u32_ty, pix, c_u2)
+    let raw_id = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_ssbo_u32, t.seen_var, [c_i0, s_off]))
+    let raw_nr = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_ssbo_u32, t.seen_var, [c_i0, b.op_iadd(t.u32_ty, s_off, c_u1)]))
+    let hd = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_ssbo_u32, t.hull_depth_var, [c_i0, pix]))
+
+    b.op_store(id_v, raw_id)
+    b.op_store(nr_v, raw_nr)
+
+    // Gap closing: if empty pixel lies over solid hull and NO_CLOSING is unset, heal from 3x3 max-nearness neighbor.
+    let no_close = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, c_flag_no_close), c_u0)
+    let should_close = b.op_logical_and(
+        t.bool_ty,
+        b.op_logical_and(t.bool_ty, b.op_ieq(t.bool_ty, raw_id, c_u0), mote_op_ugt(mut b, t.bool_ty, hd, c_u0)),
+        b.op_logical_not(t.bool_ty, no_close),
+    )
+    b.op_selection_merge(close_done_lbl)
+    b.op_branch_cond(should_close, close_try_lbl, close_done_lbl)
+
+    b.label(close_try_lbl)
+    let px_xi = mote_op_bitcast(mut b, t.i32_ty, px_x)
+    let px_yi = mote_op_bitcast(mut b, t.i32_ty, px_y)
+    let w_i = mote_op_bitcast(mut b, t.i32_ty, w_u)
+    let h_i = mote_op_bitcast(mut b, t.i32_ty, h_u)
+    b.op_store(dy_v, c_in1)
+    b.op_branch(dy_hdr)
+
+    b.label(dy_hdr)
+    let dy = b.op_load(t.i32_ty, dy_v)
+    let dy_cond = b.op_slt(t.bool_ty, dy, c_i2)
+    b.op_loop_merge(dy_after, dy_cont)
+    b.op_branch_cond(dy_cond, dy_body, dy_after)
+
+    b.label(dy_body)
+    b.op_store(dx_v, c_in1)
+    b.op_branch(dx_hdr)
+
+    b.label(dx_hdr)
+    let dx = b.op_load(t.i32_ty, dx_v)
+    let dx_cond = b.op_slt(t.bool_ty, dx, c_i2)
+    b.op_loop_merge(dx_after, dx_cont)
+    b.op_branch_cond(dx_cond, dx_body, dx_after)
+
+    b.label(dx_body)
+    let nx_i = b.op_iadd(t.i32_ty, px_xi, dx)
+    let ny_i = b.op_iadd(t.i32_ty, px_yi, dy)
+    let nb_in = b.op_logical_and(
+        t.bool_ty,
+        b.op_logical_and(t.bool_ty, mote_op_sgte(mut b, t.bool_ty, nx_i, c_i0), b.op_slt(t.bool_ty, nx_i, w_i)),
+        b.op_logical_and(t.bool_ty, mote_op_sgte(mut b, t.bool_ty, ny_i, c_i0), b.op_slt(t.bool_ty, ny_i, h_i)),
+    )
+    b.op_selection_merge(nb_ok_merge)
+    b.op_branch_cond(nb_in, nb_ok_lbl, nb_ok_merge)
+
+    b.label(nb_ok_lbl)
+    let npix = b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, mote_op_bitcast(mut b, t.u32_ty, ny_i), w_u), mote_op_bitcast(mut b, t.u32_ty, nx_i))
+    let ns_off = b.op_imul(t.u32_ty, npix, c_u2)
+    let nid = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_ssbo_u32, t.seen_var, [c_i0, ns_off]))
+    let nnr = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_ssbo_u32, t.seen_var, [c_i0, b.op_iadd(t.u32_ty, ns_off, c_u1)]))
+    let cur_best = b.op_load(t.u32_ty, nr_v)
+    let better = b.op_logical_and(t.bool_ty, b.op_ine(t.bool_ty, nid, c_u0), mote_op_ugt(mut b, t.bool_ty, nnr, cur_best))
+    b.op_selection_merge(nb_upd_merge)
+    b.op_branch_cond(better, nb_upd_lbl, nb_upd_merge)
+
+    b.label(nb_upd_lbl)
+    b.op_store(id_v, nid)
+    b.op_store(nr_v, nnr)
+    b.op_branch(nb_upd_merge)
+
+    b.label(nb_upd_merge)
+    b.op_branch(nb_ok_merge)
+
+    b.label(nb_ok_merge)
+    b.op_branch(dx_cont)
+
+    b.label(dx_cont)
+    b.op_store(dx_v, b.op_iadd(t.i32_ty, dx, c_i1))
+    b.op_branch(dx_hdr)
+
+    b.label(dx_after)
+    b.op_branch(dy_cont)
+
+    b.label(dy_cont)
+    b.op_store(dy_v, b.op_iadd(t.i32_ty, dy, c_i1))
+    b.op_branch(dy_hdr)
+
+    b.label(dy_after)
+    let healed = b.op_ine(t.bool_ty, b.op_load(t.u32_ty, id_v), c_u0)
+    b.op_selection_merge(gap_stat_merge)
+    b.op_branch_cond(healed, gap_healed_lbl, gap_open_lbl)
+
+    b.label(gap_healed_lbl)
+    let _gc = b.op_atomic_iadd(t.u32_ty, b.op_access_chain(t.ptr_ssbo_u32, t.ties_var, [c_i0, c_i2]), c_scope, c_sem, c_u1)
+    b.op_branch(gap_stat_merge)
+
+    b.label(gap_open_lbl)
+    let _go = b.op_atomic_iadd(t.u32_ty, b.op_access_chain(t.ptr_ssbo_u32, t.ties_var, [c_i0, c_i3]), c_scope, c_sem, c_u1)
+    b.op_branch(gap_stat_merge)
+
+    b.label(gap_stat_merge)
+    b.op_branch(close_done_lbl)
+
+    b.label(close_done_lbl)
+    // View ray direction & planet-relative up
+    let rx_p = b.op_fdiv(t.f32_ty, b.op_fsub(t.f32_ty, b.op_fadd(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, px_x), c_f05), b.op_fmul(t.f32_ty, width_f, c_f05)), focal)
+    let ry_p = b.op_fdiv(t.f32_ty, b.op_fsub(t.f32_ty, b.op_fmul(t.f32_ty, height_f, c_f05), b.op_fadd(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, px_y), c_f05)), focal)
+    let rd_raw = b.op_fadd(t.vec3_ty, b.op_fadd(t.vec3_ty, b.op_vec_scale(t.vec3_ty, right, rx_p), b.op_vec_scale(t.vec3_ty, up, ry_p)), ahead)
+    let rd_len = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_ext1(t.f32_ty, ext, GLSL_LENGTH, rd_raw), c_f_eps)
+    let rd = b.op_vec_scale(t.vec3_ty, rd_raw, b.op_fdiv(t.f32_ty, c_f1, rd_len))
+
+    let mid_len = b.op_ext1(t.f32_ty, ext, GLSL_LENGTH, middle)
+    let use_planet_up = b.op_logical_and(t.bool_ty, b.op_ford_gt(t.bool_ty, planet_r, c_f0), b.op_ford_gt(t.bool_ty, mid_len, c_f1))
+    let p_up = b.op_vec_scale(t.vec3_ty, b.op_fneg(t.vec3_ty, middle), b.op_fdiv(t.f32_ty, c_f1, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, mid_len, c_f1)))
+    let world_up = mote_select_vec3(mut b, bvec3_ty, t.vec3_ty, use_planet_up, p_up, b.const_composite(t.vec3_ty, [c_f0, c_f1, c_f0]))
+
+    let final_id = b.op_load(t.u32_ty, id_v)
+    let is_sky = b.op_ieq(t.bool_ty, final_id, c_u0)
+    b.op_selection_merge(shade_done_lbl)
+    b.op_branch_cond(is_sky, sky_lbl, splat_lbl)
+
+    b.label(sky_lbl)
+    let mag_on = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, c_flag_magenta), c_u0)
+    let elev = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_dot(t.f32_ty, rd, world_up), c_f0, c_f1)
+    let sky_t = b.op_ext2(t.f32_ty, ext, GLSL_POW, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, elev, c_f_eps), c_f055)
+    let sky_base = b.op_ext3(t.vec3_ty, ext, GLSL_F_MIX, sky_horizon, sky_zenith, b.op_composite_construct(t.vec3_ty, [sky_t, sky_t, sky_t]))
+    let sdot = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_dot(t.f32_ty, rd, sun_dir), c_f0)
+    let mie = b.op_fmul(t.f32_ty, b.op_ext2(t.f32_ty, ext, GLSL_POW, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, sdot, c_f_eps), c_f16), c_f045)
+    let disc = b.op_fmul(t.f32_ty, b.op_ext3(t.f32_ty, ext, GLSL_SMOOTHSTEP, c_f_sun_min, c_f_sun_max, sdot), c_f_sun_pow)
+    let sky_col = b.op_fadd(t.vec3_ty, sky_base, b.op_vec_scale(t.vec3_ty, c_f_sun_col, b.op_fadd(t.f32_ty, mie, disc)))
+    b.op_store(rgb_v, mote_select_vec3(mut b, bvec3_ty, t.vec3_ty, mag_on, c_f_magenta, sky_col))
+    b.op_branch(shade_done_lbl)
+
+    b.label(splat_lbl)
+    let splat_id = b.op_bit_and(t.u32_ty, final_id, c_u_id_mask)
+    let (pos_rel, n_own, s0, s1, page_idx, _spacing, page_slide) = mote_unpack_splat_pos(
+        mut b, ext, t, splat_id, eye_at, eye_rest, unit, flags,
+        c_i0, c_i1, c_i2, c_i3, c_u0, c_u1, c_u2, c_u4, c_u8, c_u12, c_u16, c_u24,
+        c_u255, c_u4095, c_i24, c_f0, c_f05, c_f1, c_f2, c_f256, c_f4095, c_f127, c_f2p5, c_fn1, c_flag_no_slide,
+    )
+    let cb = b.op_extract(t.u32_ty, s0, 2)
+    let el = b.op_extract(t.u32_ty, s0, 3)
+    let ao_raw = b.op_bit_and(t.u32_ty, b.op_extract(t.u32_ty, s1, 1), c_u255)
+    let ao = b.op_select(t.f32_ty, b.op_ieq(t.bool_ty, ao_raw, c_u0), c_f1, b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, ao_raw), c_f255))
+
+    let cr0 = b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, b.op_bit_and(t.u32_ty, cb, c_u255)), c_f255)
+    let cg0 = b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, b.op_bit_and(t.u32_ty, b.op_shr(t.u32_ty, cb, c_u8), c_u255)), c_f255)
+    let cb0 = b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, b.op_bit_and(t.u32_ty, b.op_shr(t.u32_ty, cb, c_u16), c_u255)), c_f255)
+    let col_own = b.op_composite_construct(t.vec3_ty, [
+        b.op_fmul(t.f32_ty, cr0, cr0),
+        b.op_fmul(t.f32_ty, cg0, cg0),
+        b.op_fmul(t.f32_ty, cb0, cb0),
+    ])
+
+    // Elder-slide normal & tint blend
+    let no_slide = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, c_flag_no_slide), c_u0)
+    let el_w = b.op_select(t.f32_ty, no_slide, c_f0, b.op_fsub(t.f32_ty, c_f1, page_slide))
+    let lx_u = b.op_bit_and(t.u32_ty, el, c_u127)
+    let ly_u = b.op_bit_and(t.u32_ty, b.op_shr(t.u32_ty, el, c_u7), c_u127)
+    let tr_u = b.op_bit_and(t.u32_ty, b.op_shr(t.u32_ty, el, c_u14), c_u63)
+    let tg_u = b.op_bit_and(t.u32_ty, b.op_shr(t.u32_ty, el, c_u20), c_u63)
+    let tb_u = b.op_bit_and(t.u32_ty, b.op_shr(t.u32_ty, el, c_u26), c_u63)
+
+    let lean_x = b.op_fsub(t.f32_ty, b.op_fmul(t.f32_ty, b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, lx_u), c_f127), c_f2), c_f1)
+    let lean_y = b.op_fsub(t.f32_ty, b.op_fmul(t.f32_ty, b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, ly_u), c_f127), c_f2), c_f1)
+    let n_shift = b.op_fadd(t.vec3_ty, n_own, b.op_vec_scale(t.vec3_ty, b.op_composite_construct(t.vec3_ty, [lean_x, lean_y, c_f0]), b.op_fmul(t.f32_ty, el_w, c_f025)))
+    let n_len = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_ext1(t.f32_ty, ext, GLSL_LENGTH, n_shift), c_f_eps)
+    let n_world = b.op_vec_scale(t.vec3_ty, n_shift, b.op_fdiv(t.f32_ty, c_f1, n_len))
+
+    let tint_delta = b.op_composite_construct(t.vec3_ty, [
+        b.op_fsub(t.f32_ty, b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, tr_u), c_f63), c_f05),
+        b.op_fsub(t.f32_ty, b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, tg_u), c_f63), c_f05),
+        b.op_fsub(t.f32_ty, b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, tb_u), c_f63), c_f05),
+    ])
+    let base_alb = b.op_ext3(t.vec3_ty, ext, GLSL_F_CLAMP, b.op_fadd(t.vec3_ty, col_own, b.op_vec_scale(t.vec3_ty, tint_delta, b.op_fmul(t.f32_ty, el_w, c_f035))), c_f_zero3, c_f_one3)
+
+    // SHOW_PAGES deterministic tint
+    let ph1 = b.op_imul(t.u32_ty, b.op_iadd(t.u32_ty, page_idx, c_u1), c_u_h1)
+    let ph2 = b.op_imul(t.u32_ty, b.op_iadd(t.u32_ty, page_idx, c_u1), c_u_h2)
+    let ph3 = b.op_imul(t.u32_ty, b.op_iadd(t.u32_ty, page_idx, c_u1), c_u_h3)
+    let pg_col = b.op_composite_construct(t.vec3_ty, [
+        b.op_fadd(t.f32_ty, c_f035, b.op_fmul(t.f32_ty, c_f065, b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, b.op_bit_and(t.u32_ty, b.op_shr(t.u32_ty, ph1, c_u24), c_u255)), c_f255))),
+        b.op_fadd(t.f32_ty, c_f035, b.op_fmul(t.f32_ty, c_f065, b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, b.op_bit_and(t.u32_ty, b.op_shr(t.u32_ty, ph2, c_u24), c_u255)), c_f255))),
+        b.op_fadd(t.f32_ty, c_f035, b.op_fmul(t.f32_ty, c_f065, b.op_fdiv(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, b.op_bit_and(t.u32_ty, b.op_shr(t.u32_ty, ph3, c_u24), c_u255)), c_f255))),
+    ])
+    let show_pages = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, c_flag_pages), c_u0)
+    let alb = mote_select_vec3(mut b, bvec3_ty, t.vec3_ty, show_pages, b.op_fmul(t.vec3_ty, base_alb, pg_col), base_alb)
+
+    // Optional shadow height-chart lookup
+    b.op_store(shadow_v, c_f1)
+    let no_sh = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, c_flag_no_shadow), c_u0)
+    let do_sh = b.op_logical_and(t.bool_ty, mote_op_ugt(mut b, t.bool_ty, chart_res, c_u0), b.op_logical_not(t.bool_ty, no_sh))
+    b.op_selection_merge(shadow_done_lbl)
+    b.op_branch_cond(do_sh, shadow_lbl, shadow_done_lbl)
+
+    b.label(shadow_lbl)
+    let (prx, pry, prz) = mote_vec3_extract(mut b, t.f32_ty, pos_rel)
+    let u_sh = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fadd(t.f32_ty, c_f05, b.op_fdiv(t.f32_ty, prx, b.op_fmul(t.f32_ty, chart_ext, c_f2))), c_f0, c_f1)
+    let v_sh = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fadd(t.f32_ty, c_f05, b.op_fdiv(t.f32_ty, prz, b.op_fmul(t.f32_ty, chart_ext, c_f2))), c_f0, c_f1)
+    let cr_m1 = b.op_convert_u_to_f(t.f32_ty, b.op_isub(t.u32_ty, chart_res, c_u1))
+    let cx_sh = mote_op_ftou(mut b, t.u32_ty, b.op_fmul(t.f32_ty, u_sh, cr_m1))
+    let cy_sh = mote_op_ftou(mut b, t.u32_ty, b.op_fmul(t.f32_ty, v_sh, cr_m1))
+    let c_idx = b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, cy_sh, chart_res), cx_sh)
+    let ch_h = b.op_load(t.f32_ty, b.op_access_chain(t.ptr_ssbo_f32, t.chart_var, [c_i0, c_idx]))
+    let sh_diff = b.op_fsub(t.f32_ty, ch_h, pry)
+    let sh_fac = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fsub(t.f32_ty, c_f1, b.op_fmul(t.f32_ty, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fsub(t.f32_ty, sh_diff, c_f025), c_f0), c_f065)), c_f025, c_f1)
+    b.op_store(shadow_v, sh_fac)
+    b.op_branch(shadow_done_lbl)
+
+    b.label(shadow_done_lbl)
+    let sh = b.op_load(t.f32_ty, shadow_v)
+    let ndotl = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_dot(t.f32_ty, n_world, sun_dir), c_f0)
+    let up_dot = b.op_dot(t.f32_ty, n_world, world_up)
+    let hemi = b.op_fadd(t.f32_ty, c_f05, b.op_fmul(t.f32_ty, c_f05, up_dot))
+    let sky_irr = b.op_vec_scale(t.vec3_ty, b.op_ext3(t.vec3_ty, ext, GLSL_F_MIX, sky_horizon, sky_zenith, b.op_composite_construct(t.vec3_ty, [hemi, hemi, hemi])), b.op_fmul(t.f32_ty, b.op_fadd(t.f32_ty, c_f025, b.op_fmul(t.f32_ty, c_f045, hemi)), ao))
+
+    let plain_on = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, c_flag_plain), c_u0)
+    let bounce_on = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, c_flag_bounce), c_u0)
+    let b_fac = b.op_select(t.f32_ty, bounce_on, b.op_fmul(t.f32_ty, b.op_fsub(t.f32_ty, c_f1, hemi), b.op_fadd(t.f32_ty, c_f025, bounce_amt)), c_f0)
+    let sun_lit = b.op_vec_scale(t.vec3_ty, c_f_sun_col, b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, ndotl, sh), b.op_fadd(t.f32_ty, c_f085, c_f085)))
+    let bounce_lit = b.op_vec_scale(t.vec3_ty, c_f_earth_bounce, b.op_fmul(t.f32_ty, b_fac, ao))
+    let full_irr = b.op_fadd(t.vec3_ty, b.op_fadd(t.vec3_ty, sun_lit, sky_irr), bounce_lit)
+    let plain_s = b.op_fadd(t.f32_ty, c_f025, b.op_fmul(t.f32_ty, c_f085, ndotl))
+    let irr = mote_select_vec3(mut b, bvec3_ty, t.vec3_ty, plain_on, b.op_composite_construct(t.vec3_ty, [plain_s, plain_s, plain_s]), full_irr)
+    let lit = b.op_fmul(t.vec3_ty, alb, irr)
+
+    // Aerial perspective haze
+    let nr_f = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, mote_op_bitcast(mut b, t.f32_ty, b.op_load(t.u32_ty, nr_v)), c_f_eps)
+    let dist = b.op_fdiv(t.f32_ty, c_f1, nr_f)
+    let fog = b.op_select(
+        t.f32_ty,
+        plain_on,
+        c_f0,
+        b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fsub(t.f32_ty, c_f1, b.op_ext1(t.f32_ty, ext, GLSL_EXP, b.op_fneg(t.f32_ty, b.op_fmul(t.f32_ty, dist, haze)))), c_f0, c_f085),
+    )
+    let hazed = b.op_ext3(t.vec3_ty, ext, GLSL_F_MIX, lit, sky_horizon, b.op_composite_construct(t.vec3_ty, [fog, fog, fog]))
+    b.op_store(rgb_v, hazed)
+    b.op_branch(shade_done_lbl)
+
+    b.label(shade_done_lbl)
+    // Temporal accumulation (ping-pong history_prev -> history_next)
+    let taa_on = b.op_logical_and(
+        t.bool_ty,
+        b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, c_flag_taa), c_u0),
+        mote_op_ugt(mut b, t.bool_ty, frame_idx, c_u0),
+    )
+    let moved = b.op_ford_gt(t.bool_ty, b.op_ext1(t.f32_ty, ext, GLSL_LENGTH, eye_delta), c_f005)
+    let do_taa = b.op_logical_and(t.bool_ty, taa_on, b.op_logical_not(t.bool_ty, moved))
+    b.op_selection_merge(taa_done_lbl)
+    b.op_branch_cond(do_taa, taa_lbl, taa_done_lbl)
+
+    b.label(taa_lbl)
+    let prev4 = b.op_load(t.vec4_ty, b.op_access_chain(t.ptr_ssbo_vec4, t.hist_prev_var, [c_i0, pix]))
+    let prev_ok = b.op_ford_gt(t.bool_ty, b.op_extract(t.f32_ty, prev4, 3), c_f0)
+    b.op_selection_merge(taa_inner_merge)
+    b.op_branch_cond(prev_ok, taa_blend_lbl, taa_inner_merge)
+
+    b.label(taa_blend_lbl)
+    let prev3 = b.op_composite_construct(t.vec3_ty, [
+        b.op_extract(t.f32_ty, prev4, 0),
+        b.op_extract(t.f32_ty, prev4, 1),
+        b.op_extract(t.f32_ty, prev4, 2),
+    ])
+    let blended = b.op_ext3(t.vec3_ty, ext, GLSL_F_MIX, prev3, b.op_load(t.vec3_ty, rgb_v), b.op_composite_construct(t.vec3_ty, [c_f025, c_f025, c_f025]))
+    b.op_store(rgb_v, blended)
+    b.op_branch(taa_inner_merge)
+
+    b.label(taa_inner_merge)
+    b.op_branch(taa_done_lbl)
+
+    b.label(taa_done_lbl)
+    let cur_rgb = b.op_load(t.vec3_ty, rgb_v)
+    let (rr, rg, rb) = mote_vec3_extract(mut b, t.f32_ty, cur_rgb)
+    b.op_store(b.op_access_chain(t.ptr_ssbo_vec4, t.hist_next_var, [c_i0, pix]), b.op_composite_construct(t.vec4_ty, [rr, rg, rb, c_f1]))
+
+    // Exposure + AgX filmic tone map (inset matrix -> log2 -> 6th-order contrast -> outset matrix) -> sRGB RGBA8
+    let exp_rgb = b.op_ext2(t.vec3_ty, ext, GLSL_F_MAX, b.op_vec_scale(t.vec3_ty, cur_rgb, exposure), c_f_zero3)
+    let agx_in = b.op_composite_construct(t.vec3_ty, [
+        b.op_dot(t.f32_ty, c_f_agx_in0, exp_rgb),
+        b.op_dot(t.f32_ty, c_f_agx_in1, exp_rgb),
+        b.op_dot(t.f32_ty, c_f_agx_in2, exp_rgb),
+    ])
+    let agx_eps3 = b.const_composite(t.vec3_ty, [c_f_eps, c_f_eps, c_f_eps])
+    let agx_log = b.op_ext1(t.vec3_ty, ext, MOTE_GLSL_LOG2, b.op_ext2(t.vec3_ty, ext, GLSL_F_MAX, agx_in, agx_eps3))
+    let agx_norm = b.op_ext3(
+        t.vec3_ty,
+        ext,
+        GLSL_F_CLAMP,
+        b.op_fdiv(
+            t.vec3_ty,
+            b.op_fsub(t.vec3_ty, agx_log, b.const_composite(t.vec3_ty, [c_f_log2_min, c_f_log2_min, c_f_log2_min])),
+            b.const_composite(t.vec3_ty, [c_f_log2_span, c_f_log2_span, c_f_log2_span]),
+        ),
+        c_f_zero3,
+        c_f_one3,
+    )
+    // Horner evaluation of AgX default contrast approximation per channel
+    let ax2 = b.op_fmul(t.vec3_ty, agx_norm, agx_norm)
+    let ax4 = b.op_fmul(t.vec3_ty, ax2, ax2)
+    let p_c0 = b.const_composite(t.vec3_ty, [c_f_agx_p0, c_f_agx_p0, c_f_agx_p0])
+    let p_c1 = b.const_composite(t.vec3_ty, [c_f_agx_p1, c_f_agx_p1, c_f_agx_p1])
+    let p_c2 = b.const_composite(t.vec3_ty, [c_f_agx_p2, c_f_agx_p2, c_f_agx_p2])
+    let p_c3 = b.const_composite(t.vec3_ty, [c_f_agx_p3, c_f_agx_p3, c_f_agx_p3])
+    let p_c4 = b.const_composite(t.vec3_ty, [c_f_agx_p4, c_f_agx_p4, c_f_agx_p4])
+    let p_c5 = b.const_composite(t.vec3_ty, [c_f_agx_p5, c_f_agx_p5, c_f_agx_p5])
+    let p_c6 = b.const_composite(t.vec3_ty, [c_f_agx_p6, c_f_agx_p6, c_f_agx_p6])
+    let agx_sig = b.op_fadd(
+        t.vec3_ty,
+        b.op_fadd(
+            t.vec3_ty,
+            b.op_fadd(t.vec3_ty, b.op_fmul(t.vec3_ty, p_c6, b.op_fmul(t.vec3_ty, ax4, ax2)), b.op_fmul(t.vec3_ty, p_c5, b.op_fmul(t.vec3_ty, ax4, agx_norm))),
+            b.op_fadd(t.vec3_ty, b.op_fmul(t.vec3_ty, p_c4, ax4), b.op_fmul(t.vec3_ty, p_c3, b.op_fmul(t.vec3_ty, ax2, agx_norm))),
+        ),
+        b.op_fadd(
+            t.vec3_ty,
+            b.op_fadd(t.vec3_ty, b.op_fmul(t.vec3_ty, p_c2, ax2), b.op_fmul(t.vec3_ty, p_c1, agx_norm)),
+            p_c0,
+        ),
+    )
+    let agx_out = b.op_composite_construct(t.vec3_ty, [
+        b.op_dot(t.f32_ty, c_f_agx_out0, agx_sig),
+        b.op_dot(t.f32_ty, c_f_agx_out1, agx_sig),
+        b.op_dot(t.f32_ty, c_f_agx_out2, agx_sig),
+    ])
+    let agx_mapped = b.op_ext3(t.vec3_ty, ext, GLSL_F_CLAMP, agx_out, c_f_zero3, c_f_one3)
+    // Preserve literal (255, 0, 255) for MAGENTA_SKY hole-check sky pixels (bypass AgX desaturation)
+    let raw_mag_sky = b.op_logical_and(t.bool_ty, is_sky, b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, c_flag_magenta), c_u0))
+    let mapped = mote_select_vec3(mut b, bvec3_ty, t.vec3_ty, raw_mag_sky, c_f_magenta, agx_mapped)
+
+    // AgX contrast polynomial outputs perceptual/gamma-encoded values; apply gentle linear sRGB safety clamp
+    let _ = c_f_inv_gamma
+    let (sr, sg, sb) = mote_vec3_extract(mut b, t.f32_ty, mapped)
+
+    let r8 = mote_op_ftou(mut b, t.u32_ty, b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, sr, c_f255), c_f05), c_f0, c_f255))
+    let g8 = mote_op_ftou(mut b, t.u32_ty, b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, sg, c_f255), c_f05), c_f0, c_f255))
+    let b8 = mote_op_ftou(mut b, t.u32_ty, b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, sb, c_f255), c_f05), c_f0, c_f255))
+    let packed = b.op_bit_or(
+        t.u32_ty,
+        b.op_bit_or(t.u32_ty, r8, b.op_shl(t.u32_ty, g8, c_u8)),
+        b.op_bit_or(t.u32_ty, b.op_shl(t.u32_ty, b8, c_u16), c_u_alpha),
+    )
+    b.op_store(b.op_access_chain(t.ptr_ssbo_u32, t.out_rgba_var, [c_i0, pix]), packed)
+    b.op_branch(done_lbl)
+
+    b.label(done_lbl)
+    b.op_return()
+    b.end_fn()
+    let _ = c_f3
+    let _ = c_f31
+    let _ = c_i6
+    let _ = c_i11
+    b.finish()
+}
+
+/// Returns `mote_clear_comp_spv()` wrapped as a `Shader`.
+pub fn mote_clear_comp_shader() -> Shader {
+    Shader.from_spirv(mote_clear_comp_spv(), "shaders/builtin/mote_clear.comp.spv")
+}
+
+/// Returns `mote_hull_comp_spv()` wrapped as a `Shader`.
+pub fn mote_hull_comp_shader() -> Shader {
+    Shader.from_spirv(mote_hull_comp_spv(), "shaders/builtin/mote_hull.comp.spv")
+}
+
+/// Returns `mote_splat_comp_spv()` wrapped as a `Shader`.
+pub fn mote_splat_comp_shader() -> Shader {
+    Shader.from_spirv(mote_splat_comp_spv(), "shaders/builtin/mote_splat.comp.spv")
+}
+
+/// Returns `mote_shade_filter_comp_spv()` wrapped as a `Shader`.
+pub fn mote_shade_filter_comp_shader() -> Shader {
+    Shader.from_spirv(mote_shade_filter_comp_spv(), "shaders/builtin/mote_shade_filter.comp.spv")
+}

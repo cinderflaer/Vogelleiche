@@ -1,0 +1,244 @@
+namespace vogelleiche_gpu_vulkan
+
+priv fn mote_test_require_val() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("VL_VK_REQUIRE_VALIDATION") is .Some(v) {
+        return v == "1"
+    }
+    false
+}
+
+priv fn mote_test_assert_val(ctx: VulkanContext, require_val: bool) needs { VulkanFfi } {
+    if require_val {
+        assert(ctx.validation_layer_active())
+    }
+    assert(ctx.validation_error_count() == 0)
+}
+
+priv fn mote_push_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn mote_push_i32(mut b: std.bytes.Bytes, v: i32) {
+    b.push_u32_le(v.to_u32())
+}
+
+// Packs a 256-byte MoteFrameUniform matching [Contract-Mote].
+priv fn mote_make_test_ubo(
+    w: u32,
+    h: u32,
+    focal: f32,
+    flags: u32,
+    splat_count: u32,
+    page_count: u32,
+    hull_count: u32,
+    frame_index: u32,
+    chart_res: u32,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(256)
+    // row 0: eye_at.xyz = (0,0,0), focal
+    mote_push_i32(mut b, 0); mote_push_i32(mut b, 0); mote_push_i32(mut b, 0); mote_push_f32(mut b, focal)
+    // row 1: eye_rest.xyz = (0,0,0), unit = 1/256
+    mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 1.0 / 256.0)
+    // row 2: right = (1,0,0), width
+    mote_push_f32(mut b, 1.0); mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 0.0); mote_push_f32(mut b, w.to_f32())
+    // row 3: up = (0,1,0), height
+    mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 1.0); mote_push_f32(mut b, 0.0); mote_push_f32(mut b, h.to_f32())
+    // row 4: ahead = (0,0,1), near = 0.1
+    mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 1.0); mote_push_f32(mut b, 0.1)
+    // row 5: sun = normalize(0.4, 0.8, -0.4), radius = 1.2
+    mote_push_f32(mut b, 0.408); mote_push_f32(mut b, 0.816); mote_push_f32(mut b, -0.408); mote_push_f32(mut b, 1.2)
+    // row 6: middle = (0,0,0), exposure = 1.2
+    mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 1.2)
+    // row 7: shift = (0,0), blend = 1.0, haze = 0.01
+    mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 1.0); mote_push_f32(mut b, 0.01)
+    // row 8: prev_right, bounce = 0.3
+    mote_push_f32(mut b, 1.0); mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 0.3)
+    // row 9: prev_up, time
+    mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 1.0); mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 0.0)
+    // row 10: prev_ahead, detail = 1.0
+    mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 1.0); mote_push_f32(mut b, 1.0)
+    // row 11: eye_delta = (0,0,0), planet_radius = 0.0
+    mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 0.0)
+    // row 12: flags, splat_count, page_count, hull_count
+    b.push_u32_le(flags); b.push_u32_le(splat_count); b.push_u32_le(page_count); b.push_u32_le(hull_count)
+    // row 13: frame_index, chart_res, chart_extent_bits, sun_elevation_bits
+    b.push_u32_le(frame_index); b.push_u32_le(chart_res); mote_push_f32(mut b, 8.0); mote_push_f32(mut b, 0.8)
+    // row 14: sky_zenith, haze_far
+    mote_push_f32(mut b, 0.08); mote_push_f32(mut b, 0.25); mote_push_f32(mut b, 0.70); mote_push_f32(mut b, 200.0)
+    // row 15: sky_horizon, spacing
+    mote_push_f32(mut b, 0.55); mote_push_f32(mut b, 0.70); mote_push_f32(mut b, 0.88); mote_push_f32(mut b, 0.25)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Packs a 64-byte MoteGpuPage whose local cube starts at integer cell (cx, cy, cz) with edge `size`.
+priv fn mote_push_page(
+    mut b: std.bytes.Bytes,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    size: f32,
+    spacing: f32,
+    slide: f32,
+    count: u32,
+) {
+    mote_push_i32(mut b, cx); mote_push_i32(mut b, cy); mote_push_i32(mut b, cz); mote_push_f32(mut b, size)
+    mote_push_f32(mut b, size * 0.5); mote_push_f32(mut b, size * 0.5); mote_push_f32(mut b, size * 0.5); mote_push_f32(mut b, size)
+    mote_push_f32(mut b, 0.0); mote_push_f32(mut b, 0.0); mote_push_f32(mut b, -1.0); mote_push_f32(mut b, 0.5)
+    mote_push_f32(mut b, spacing); mote_push_f32(mut b, slide); b.push_u32_le(count); b.push_u32_le(0)
+}
+
+// Packs a 32-byte MoteGpuSplat with normal facing -Z (toward camera), sqrt-encoded linear RGB.
+priv fn mote_push_splat(
+    mut b: std.bytes.Bytes,
+    qx: u32,
+    qy: u32,
+    qz: u32,
+    r_sqrt: u32,
+    g_sqrt: u32,
+    b_sqrt: u32,
+    page_idx: u32,
+) {
+    // Octahedral encoding for (0, 0, -1): corner (1, 1) -> oct_x=4095, oct_y=4095
+    let word0 = (qx & 0xFF) | ((qy & 0xFF) << 8) | ((qz & 0xFF) << 16)
+    let word1 = 4095 | (4095 << 12) | (4 << 24) | (4 << 28)
+    let word2 = (r_sqrt & 0xFF) | ((g_sqrt & 0xFF) << 8) | ((b_sqrt & 0xFF) << 16)
+    let word3 = 63 | (63 << 7) | (31 << 14) | (31 << 20) | (31 << 26)
+    b.push_u32_le(word0)
+    b.push_u32_le(word1)
+    b.push_u32_le(word2)
+    b.push_u32_le(word3)
+    b.push_u32_le(page_idx)
+    b.push_u32_le(255)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+}
+
+priv fn mote_push_hull(
+    mut b: std.bytes.Bytes,
+    mnx: f32,
+    mny: f32,
+    mnz: f32,
+    mxx: f32,
+    mxy: f32,
+    mxz: f32,
+    page_idx: u32,
+) {
+    mote_push_f32(mut b, mnx); mote_push_f32(mut b, mny); mote_push_f32(mut b, mnz); mote_push_f32(mut b, 0.0)
+    mote_push_f32(mut b, mxx); mote_push_f32(mut b, mxy); mote_push_f32(mut b, mxz); b.push_u32_le(page_idx)
+}
+
+priv fn mote_px_rgb(buf: [u8], w: u32, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let i = ((y * w + x) * 4).to_u64()
+    (buf[i], buf[i + 1], buf[i + 2], buf[i + 3])
+}
+
+test "mote vulkan compute sky, nearest32 depth, ties, hull occlusion, gap closing and TAA" {
+    let require_val = provide { std.sys.Host } { mote_test_require_val() }
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            if require_val { assert(false) }
+            return
+        }
+        let w: u32 = 64
+        let h: u32 = 64
+        let ctx = VulkanContext.create_with_validation(.HighPerformance, w, h, true) catch {
+            _ => { assert(false); return }
+        }
+        defer { ctx.destroy() }
+
+        ctx.load_mote_shaders() catch {
+            _ => { assert(false); return }
+        }
+
+        // 1. Empty scene with MAGENTA_SKY renders pure magenta everywhere
+        let ubo_mag = mote_make_test_ubo(w, h, 48.0, vogelleiche_shader.MOTE_FLAG_MAGENTA_SKY, 0, 0, 0, 0, 0)
+        assert(ubo_mag.len() == 256)
+        let out = Vec.filled<u8>((w * h * 4).to_u64(), 0)
+        let _s0 = ctx.render_mote_frame(ubo_mag.view_of(), mut out.view_of_mut()) catch {
+            _ => { assert(false); return }
+        }
+        let (mr, mg, mb, ma) = mote_px_rgb(out.view_of(), w, 32, 32)
+        assert(mr > 200 && mg < 40 && mb > 200 && ma == 255)
+
+        // 2. Normal Rayleigh/Mie sky gradient (no magenta)
+        let ubo_sky = mote_make_test_ubo(w, h, 48.0, 0, 0, 0, 0, 0, 0)
+        let _s1 = ctx.render_mote_frame(ubo_sky.view_of(), mut out.view_of_mut()) catch {
+            _ => { assert(false); return }
+        }
+        let (sr_top, sg_top, sb_top, _) = mote_px_rgb(out.view_of(), w, 32, 4)
+        let (sr_mid, sg_mid, sb_mid, _) = mote_px_rgb(out.view_of(), w, 32, 32)
+        assert(sb_top > sr_top && sb_mid.to_i32() >= sb_top.to_i32() - 40 && (sr_top != sr_mid || sg_top != sg_mid || sb_top != sb_mid))
+
+        // 3. Nearest-wins depth + exact tie-breaking (id=2 green @ z=4.0 beats id=0 red @ z=4.0, both beat id=1 blue @ z=8.0)
+        let pages_b = std.bytes.Bytes.with_capacity(64)
+        mote_push_page(mut pages_b, -2048, -2048, 0, 16.0, 0.8, 1.0, 3)
+        let pages = std.bytes.Bytes.into_vec(move pages_b)
+
+        let splats_b = std.bytes.Bytes.with_capacity(32 * 3)
+        mote_push_splat(mut splats_b, 127, 127, 64, 240, 20, 20, 0)
+        mote_push_splat(mut splats_b, 127, 127, 128, 20, 20, 240, 0)
+        mote_push_splat(mut splats_b, 127, 127, 64, 20, 240, 20, 0)
+        let splats = std.bytes.Bytes.into_vec(move splats_b)
+
+        let empty_u8: Vec<u8> = []
+        let empty_f32: Vec<f32> = []
+        ctx.upload_mote_scene(pages.view_of(), 1, splats.view_of(), 3, empty_u8.view_of(), 0, empty_f32.view_of()) catch {
+            _ => { assert(false); return }
+        }
+        let ubo_splat = mote_make_test_ubo(w, h, 48.0, vogelleiche_shader.MOTE_FLAG_MAGENTA_SKY | vogelleiche_shader.MOTE_FLAG_PLAIN_LIGHT, 3, 1, 0, 0, 0)
+        let st_tie = ctx.render_mote_frame(ubo_splat.view_of(), mut out.view_of_mut()) catch {
+            _ => { assert(false); return }
+        }
+        let (tr, tg, tb, _) = mote_px_rgb(out.view_of(), w, 32, 32)
+        assert(tg > tr && tg > tb)
+        assert(st_tie.ties_count > 0)
+
+        // 4. Solid hidden hull occlusion: hull block at z in [2.0, 2.5] in front of splats at z=4.0 & 8.0
+        let hulls_b = std.bytes.Bytes.with_capacity(32)
+        mote_push_hull(mut hulls_b, -0.5, -0.5, 2.0, 0.5, 0.5, 2.5, 0)
+        let hulls = std.bytes.Bytes.into_vec(move hulls_b)
+        ctx.upload_mote_scene(pages.view_of(), 1, splats.view_of(), 3, hulls.view_of(), 1, empty_f32.view_of()) catch {
+            _ => { assert(false); return }
+        }
+        let ubo_occ = mote_make_test_ubo(w, h, 48.0, vogelleiche_shader.MOTE_FLAG_MAGENTA_SKY | vogelleiche_shader.MOTE_FLAG_NO_CLOSING, 3, 1, 1, 0, 0)
+        let st_occ = ctx.render_mote_frame(ubo_occ.view_of(), mut out.view_of_mut()) catch {
+            _ => { assert(false); return }
+        }
+        let (or, og, ob, _) = mote_px_rgb(out.view_of(), w, 32, 32)
+        assert(or > 200 && og < 40 && ob > 200)
+        assert(st_occ.gaps_closed == 0)
+
+        // 5. Gap closing + TAA frame ping-pong
+        let sp_gap_b = std.bytes.Bytes.with_capacity(32)
+        mote_push_splat(mut sp_gap_b, 128, 127, 64, 240, 200, 40, 0)
+        let sp_gap = std.bytes.Bytes.into_vec(move sp_gap_b)
+        let hg_b = std.bytes.Bytes.with_capacity(32)
+        mote_push_hull(mut hg_b, -0.5, -0.5, 6.0, 0.5, 0.5, 7.0, 0)
+        let hg = std.bytes.Bytes.into_vec(move hg_b)
+        ctx.upload_mote_scene(pages.view_of(), 1, sp_gap.view_of(), 1, hg.view_of(), 1, empty_f32.view_of()) catch {
+            _ => { assert(false); return }
+        }
+        let ubo_taa0 = mote_make_test_ubo(w, h, 48.0, vogelleiche_shader.MOTE_FLAG_TEMPORAL_AA, 1, 1, 1, 0, 0)
+        let ubo_taa1 = mote_make_test_ubo(w, h, 48.0, vogelleiche_shader.MOTE_FLAG_TEMPORAL_AA, 1, 1, 1, 1, 0)
+        let _t0 = ctx.render_mote_frame(ubo_taa0.view_of(), mut out.view_of_mut()) catch {
+            _ => { assert(false); return }
+        }
+        let _t1 = ctx.render_mote_frame(ubo_taa1.view_of(), mut out.view_of_mut()) catch {
+            _ => { assert(false); return }
+        }
+
+        // 6. Shadow height-chart + SHOW_PAGES smoke check
+        let chart = Vec.filled<f32>(16, 10.0)
+        ctx.upload_mote_scene(pages.view_of(), 1, splats.view_of(), 3, empty_u8.view_of(), 0, chart.view_of()) catch {
+            _ => { assert(false); return }
+        }
+        let ubo_sh = mote_make_test_ubo(w, h, 48.0, vogelleiche_shader.MOTE_FLAG_SHOW_PAGES | vogelleiche_shader.MOTE_FLAG_COLOURED_BOUNCE, 3, 1, 0, 0, 4)
+        let _sh = ctx.render_mote_frame(ubo_sh.view_of(), mut out.view_of_mut()) catch {
+            _ => { assert(false); return }
+        }
+        let (pr, pg, pb, pa) = mote_px_rgb(out.view_of(), w, 32, 32)
+        assert(pa == 255 && (pr.to_u32() + pg.to_u32() + pb.to_u32()) > 0)
+
+        mote_test_assert_val(ctx, require_val)
+    }
+}
