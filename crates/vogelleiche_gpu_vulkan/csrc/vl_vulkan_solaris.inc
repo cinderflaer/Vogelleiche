@@ -1327,7 +1327,8 @@ int32_t vl_vk_solaris_window_present(uint64_t handle, uint64_t win_handle,
     int rc = vl_sol_ensure_targets(c, s, w, h);
     if (rc != VL_VK_OK) return rc;
 
-    if (!win->swapchain) {
+    if (!win->swapchain ||
+        (win->width > 0u && win->height > 0u && (win->width != win->sc_w || win->height != win->sc_h))) {
         rc = vl_create_swapchain_resources(c, win);
         if (rc != VL_VK_OK) return rc;
     }

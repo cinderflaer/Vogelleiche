@@ -4282,8 +4282,10 @@ uint32_t vl_vk_window_backend(uint64_t win_handle) {
 int32_t vl_vk_window_get_size(uint64_t win_handle, uint32_t* out_w, uint32_t* out_h) {
     VLWindow* w = vl_get_win(win_handle);
     if (!w) return VL_VK_ERR_INVALID_HANDLE;
-    if (out_w) *out_w = w->width;
-    if (out_h) *out_h = w->height;
+    uint32_t cur_w = (w->sc_w > 0u) ? w->sc_w : w->width;
+    uint32_t cur_h = (w->sc_h > 0u) ? w->sc_h : w->height;
+    if (out_w) *out_w = cur_w;
+    if (out_h) *out_h = cur_h;
     return VL_VK_OK;
 }
 
