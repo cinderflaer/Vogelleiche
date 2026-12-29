@@ -326,13 +326,13 @@ fn eval_light(
   let f = fresnel_schlick(h_dot_v, f0);
   let spec = (ndf * g * f) / max(4.0 * n_dot_v * n_dot_l, 0.001);
   let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
-  return (kd * albedo / PI + spec) * radiance * n_dot_l;
+  return (kd * albedo * (1.0 / PI) + spec) * radiance * n_dot_l;
 }
 
 fn sample_csm_tile(tile_idx: i32, lvp: mat4x4<f32>, world_pos: vec3<f32>, n_dot_l: f32) -> f32 {
   let light_clip = lvp * vec4<f32>(world_pos, 1.0);
   if (light_clip.w <= 0.0001) { return 1.0; }
-  let ndc = light_clip.xyz / light_clip.w;
+  let ndc = light_clip.xyz * (1.0 / light_clip.w);
   let u_local = ndc.x * 0.5 + 0.5;
   let v_local = 0.5 - ndc.y * 0.5;
   let depth = ndc.z;
@@ -378,7 +378,7 @@ fn perturb_normal(geom_n: vec3<f32>, wp: vec3<f32>, uv: vec2<f32>, map_n: vec3<f
   let t = dp2perp * duv1.x + dp1perp * duv2.x;
   let b = dp2perp * duv1.y + dp1perp * duv2.y;
   let invmax = inverseSqrt(max(max(dot(t, t), dot(b, b)), 1e-6));
-  let tn = map_n * 2.0 - 1.0;
+  let tn = map_n * 2.0 - vec3<f32>(1.0);
   let perturbed = t * (tn.x * invmax * 0.65) + b * (tn.y * invmax * 0.65) + geom_n * max(tn.z, 0.2);
   return normalize(perturbed);
 }
@@ -460,26 +460,7 @@ fn fs_wire_hdr(inp: VsOut) -> @location(0) vec4<f32> {
 }
 `;
 
-  const WGSL_POST = /* wgsl */ `
-struct PostUniforms {
-  screen_params: vec4<f32>,
-  tone_params: vec4<f32>,
-  vignette_aberration: vec4<f32>,
-  flags: vec4<u32>,
-};
-
-struct SsaoUniforms {
-  screen_params: vec4<f32>,
-  sample_params: vec4<f32>,
-  flags: vec4<u32>,
-};
-
-struct MotionBlurUniforms {
-  inv_view_proj: mat4x4<f32>,
-  prev_view_proj: mat4x4<f32>,
-  params: vec4<f32>,
-};
-
+  const WGSL_FULLSCREEN_VS = /* wgsl */ `
 struct FsOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) uv: vec2<f32>,
@@ -494,6 +475,14 @@ fn vs_full(@builtin(vertex_index) vid: u32) -> FsOut {
   out.uv = vec2<f32>(x, y);
   return out;
 }
+`;
+
+  const WGSL_SSAO = WGSL_FULLSCREEN_VS + /* wgsl */ `
+struct SsaoUniforms {
+  screen_params: vec4<f32>,
+  sample_params: vec4<f32>,
+  flags: vec4<u32>,
+};
 
 @group(0) @binding(0) var t_ssao_depth: texture_depth_2d;
 @group(0) @binding(1) var<uniform> ssao_u: SsaoUniforms;
@@ -520,7 +509,7 @@ fn fs_ssao(inp: FsOut) -> @location(0) vec4<f32> {
   let bias = ssao_u.screen_params.w * 2.4;
 
   var occ: f32 = 0.0;
-  let dirs = array<vec2<f32>, 8>(
+  var dirs = array<vec2<f32>, 8>(
     vec2<f32>( 1.0,  0.0), vec2<f32>(-1.0,  0.0),
     vec2<f32>( 0.0,  1.0), vec2<f32>( 0.0, -1.0),
     vec2<f32>( 0.707,  0.707), vec2<f32>(-0.707,  0.707),
@@ -540,6 +529,15 @@ fn fs_ssao(inp: FsOut) -> @location(0) vec4<f32> {
   let ao = pow(clamp(1.0 - (occ / 8.0) * ssao_u.sample_params.x * 0.78, 0.35, 1.0), ssao_u.sample_params.y);
   return vec4<f32>(ao, ao, ao, 1.0);
 }
+`;
+
+  const WGSL_BLOOM_EXTRACT = WGSL_FULLSCREEN_VS + /* wgsl */ `
+struct PostUniforms {
+  screen_params: vec4<f32>,
+  tone_params: vec4<f32>,
+  vignette_aberration: vec4<f32>,
+  flags: vec4<u32>,
+};
 
 @group(0) @binding(0) var t_in: texture_2d<f32>;
 @group(0) @binding(1) var s_lin: sampler;
@@ -547,7 +545,7 @@ fn fs_ssao(inp: FsOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_bloom_extract(inp: FsOut) -> @location(0) vec4<f32> {
-  let col = textureSample(t_in, s_lin, inp.uv).rgb;
+  let col = textureSampleLevel(t_in, s_lin, inp.uv, 0.0).rgb;
   let lum = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
   let thresh = pp.screen_params.z;
   let knee = max(0.08, thresh * 0.35);
@@ -556,7 +554,9 @@ fn fs_bloom_extract(inp: FsOut) -> @location(0) vec4<f32> {
   let scale = contrib / max(lum, 0.0001);
   return vec4<f32>(col * scale, 1.0);
 }
+`;
 
+  const WGSL_BLOOM_BLUR = WGSL_FULLSCREEN_VS + /* wgsl */ `
 @group(0) @binding(0) var t_blur: texture_2d<f32>;
 @group(0) @binding(1) var s_blur: sampler;
 @group(0) @binding(2) var<uniform> blur_dir: vec4<f32>;
@@ -564,13 +564,28 @@ fn fs_bloom_extract(inp: FsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_bloom_blur(inp: FsOut) -> @location(0) vec4<f32> {
   let step_uv = blur_dir.xy;
-  var acc = textureSample(t_blur, s_blur, inp.uv).rgb * 0.227027;
-  acc += textureSample(t_blur, s_blur, inp.uv + step_uv * 1.384615).rgb * 0.316216;
-  acc += textureSample(t_blur, s_blur, inp.uv - step_uv * 1.384615).rgb * 0.316216;
-  acc += textureSample(t_blur, s_blur, inp.uv + step_uv * 3.230769).rgb * 0.070270;
-  acc += textureSample(t_blur, s_blur, inp.uv - step_uv * 3.230769).rgb * 0.070270;
+  var acc = textureSampleLevel(t_blur, s_blur, inp.uv, 0.0).rgb * 0.227027;
+  acc += textureSampleLevel(t_blur, s_blur, inp.uv + step_uv * 1.384615, 0.0).rgb * 0.316216;
+  acc += textureSampleLevel(t_blur, s_blur, inp.uv - step_uv * 1.384615, 0.0).rgb * 0.316216;
+  acc += textureSampleLevel(t_blur, s_blur, inp.uv + step_uv * 3.230769, 0.0).rgb * 0.070270;
+  acc += textureSampleLevel(t_blur, s_blur, inp.uv - step_uv * 3.230769, 0.0).rgb * 0.070270;
   return vec4<f32>(acc, 1.0);
 }
+`;
+
+  const WGSL_COMPOSITE = WGSL_FULLSCREEN_VS + /* wgsl */ `
+struct PostUniforms {
+  screen_params: vec4<f32>,
+  tone_params: vec4<f32>,
+  vignette_aberration: vec4<f32>,
+  flags: vec4<u32>,
+};
+
+struct MotionBlurUniforms {
+  inv_view_proj: mat4x4<f32>,
+  prev_view_proj: mat4x4<f32>,
+  params: vec4<f32>,
+};
 
 @group(0) @binding(0) var t_hdr: texture_2d<f32>;
 @group(0) @binding(1) var t_bloom: texture_2d<f32>;
@@ -591,7 +606,7 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
 fn agx_contrast(x: vec3<f32>) -> vec3<f32> {
   let x2 = x * x;
   let x4 = x2 * x2;
-  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - vec3<f32>(0.00232);
 }
 
 fn agx_tonemap(col: vec3<f32>) -> vec3<f32> {
@@ -607,7 +622,7 @@ fn agx_tonemap(col: vec3<f32>) -> vec3<f32> {
   );
   var c = inset * max(col, vec3<f32>(0.0));
   c = clamp(log2(max(c, vec3<f32>(1e-6))), vec3<f32>(-12.47393), vec3<f32>(4.026069));
-  c = (c - vec3<f32>(-12.47393)) / (4.026069 + 12.47393);
+  c = (c - vec3<f32>(-12.47393)) * (1.0 / (4.026069 + 12.47393));
   c = agx_contrast(c);
   c = outset * max(c, vec3<f32>(0.0));
   return clamp(pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -616,36 +631,36 @@ fn agx_tonemap(col: vec3<f32>) -> vec3<f32> {
 fn sample_hdr_aa(uv: vec2<f32>) -> vec3<f32> {
   let ca = pc.vignette_aberration.z;
   let inv = pc.screen_params.xy;
-  let base_r = textureSample(t_hdr, s_post, uv + vec2<f32>(ca, 0.0)).r;
-  let base_g = textureSample(t_hdr, s_post, uv).g;
-  let base_b = textureSample(t_hdr, s_post, uv - vec2<f32>(ca, 0.0)).b;
+  let base_r = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>(ca, 0.0), 0.0).r;
+  let base_g = textureSampleLevel(t_hdr, s_post, uv, 0.0).g;
+  let base_b = textureSampleLevel(t_hdr, s_post, uv - vec2<f32>(ca, 0.0), 0.0).b;
   var hdr = vec3<f32>(base_r, base_g, base_b);
   let mode = pc.flags.y;
   if (mode == 2u) {
     // SMAA-style luma edge detection + orthogonal neighborhood blend.
-    let c_l = textureSample(t_hdr, s_post, uv + vec2<f32>(-inv.x, 0.0)).rgb;
-    let c_r = textureSample(t_hdr, s_post, uv + vec2<f32>( inv.x, 0.0)).rgb;
-    let c_u = textureSample(t_hdr, s_post, uv + vec2<f32>(0.0, -inv.y)).rgb;
-    let c_d = textureSample(t_hdr, s_post, uv + vec2<f32>(0.0,  inv.y)).rgb;
+    let c_l = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>(-inv.x, 0.0), 0.0).rgb;
+    let c_r = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>( inv.x, 0.0), 0.0).rgb;
+    let c_u = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>(0.0, -inv.y), 0.0).rgb;
+    let c_d = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>(0.0,  inv.y), 0.0).rgb;
     let lm = luma(hdr);
     let edge_h = abs(lm - luma(c_l)) + abs(lm - luma(c_r));
     let edge_v = abs(lm - luma(c_u)) + abs(lm - luma(c_d));
     if (max(edge_h, edge_v) > 0.06) {
       let w_h = clamp(edge_v / max(edge_h + edge_v, 0.001), 0.0, 1.0);
       let blend_dir = mix(vec2<f32>(inv.x, 0.0), vec2<f32>(0.0, inv.y), step(edge_h, edge_v));
-      let s1 = textureSample(t_hdr, s_post, uv + blend_dir * 0.5).rgb;
-      let s2 = textureSample(t_hdr, s_post, uv - blend_dir * 0.5).rgb;
-      let s3 = textureSample(t_hdr, s_post, uv + blend_dir * 1.5).rgb;
-      let s4 = textureSample(t_hdr, s_post, uv - blend_dir * 1.5).rgb;
+      let s1 = textureSampleLevel(t_hdr, s_post, uv + blend_dir * 0.5, 0.0).rgb;
+      let s2 = textureSampleLevel(t_hdr, s_post, uv - blend_dir * 0.5, 0.0).rgb;
+      let s3 = textureSampleLevel(t_hdr, s_post, uv + blend_dir * 1.5, 0.0).rgb;
+      let s4 = textureSampleLevel(t_hdr, s_post, uv - blend_dir * 1.5, 0.0).rgb;
       let sm = hdr * 0.44 + (s1 + s2) * 0.20 + (s3 + s4) * 0.08;
       hdr = mix(hdr, sm, clamp(max(edge_h, edge_v) * 1.6 * max(w_h, 0.45), 0.0, 0.85));
     }
   } else if (mode == 1u) {
     // Classic FXAA neighborhood span filter.
-    let nw = textureSample(t_hdr, s_post, uv + vec2<f32>(-inv.x, -inv.y)).rgb;
-    let ne = textureSample(t_hdr, s_post, uv + vec2<f32>(inv.x, -inv.y)).rgb;
-    let sw = textureSample(t_hdr, s_post, uv + vec2<f32>(-inv.x, inv.y)).rgb;
-    let se = textureSample(t_hdr, s_post, uv + vec2<f32>(inv.x, inv.y)).rgb;
+    let nw = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>(-inv.x, -inv.y), 0.0).rgb;
+    let ne = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>(inv.x, -inv.y), 0.0).rgb;
+    let sw = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>(-inv.x, inv.y), 0.0).rgb;
+    let se = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>(inv.x, inv.y), 0.0).rgb;
     let lm = luma(hdr);
     let lnw = luma(nw); let lne = luma(ne); let lsw = luma(sw); let lse = luma(se);
     let lmin = min(lm, min(min(lnw, lne), min(lsw, lse)));
@@ -656,8 +671,8 @@ fn sample_hdr_aa(uv: vec2<f32>) -> vec3<f32> {
       let rcp = 1.0 / (min(abs(dir_raw.x), abs(dir_raw.y)) + reduce);
       let span = pc.tone_params.z;
       let dir = clamp(dir_raw * rcp, vec2<f32>(-span), vec2<f32>(span)) * inv;
-      let a = 0.5 * (textureSample(t_hdr, s_post, uv + dir * (1.0 / 3.0 - 0.5)).rgb + textureSample(t_hdr, s_post, uv + dir * (2.0 / 3.0 - 0.5)).rgb);
-      let b = a * 0.5 + 0.25 * (textureSample(t_hdr, s_post, uv + dir * -0.5).rgb + textureSample(t_hdr, s_post, uv + dir * 0.5).rgb);
+      let a = 0.5 * (textureSampleLevel(t_hdr, s_post, uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb + textureSampleLevel(t_hdr, s_post, uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb);
+      let b = a * 0.5 + 0.25 * (textureSampleLevel(t_hdr, s_post, uv + dir * -0.5, 0.0).rgb + textureSampleLevel(t_hdr, s_post, uv + dir * 0.5, 0.0).rgb);
       let lb = luma(b);
       hdr = select(b, a, lb < lmin || lb > lmax);
     }
@@ -674,8 +689,8 @@ fn fs_composite(inp: FsOut) -> @location(0) vec4<f32> {
     let d = textureLoad(t_mb_depth, px, 0);
     let ndc = vec4<f32>(inp.uv.x * 2.0 - 1.0, 1.0 - inp.uv.y * 2.0, d, 1.0);
     let wp = mb.inv_view_proj * ndc;
-    let prev_clip = mb.prev_view_proj * (wp / max(abs(wp.w), 0.0001));
-    let prev_ndc = prev_clip.xy / max(abs(prev_clip.w), 0.0001);
+    let prev_clip = mb.prev_view_proj * (wp * (1.0 / max(abs(wp.w), 0.0001)));
+    let prev_ndc = prev_clip.xy * (1.0 / max(abs(prev_clip.w), 0.0001));
     let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
     var vel = (inp.uv - prev_uv) * mb.params.x;
     let vl = length(vel);
@@ -684,15 +699,15 @@ fn fs_composite(inp: FsOut) -> @location(0) vec4<f32> {
       var acc = hdr;
       for (var i: i32 = 1; i < 6; i = i + 1) {
         let t = f32(i) / 5.0 - 0.5;
-        acc += textureSample(t_hdr, s_post, clamp(inp.uv + vel * t, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+        acc += textureSampleLevel(t_hdr, s_post, clamp(inp.uv + vel * t, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
       }
-      hdr = acc / 6.0;
+      hdr = acc * (1.0 / 6.0);
     }
   }
-  let ao = textureSample(t_ssao, s_post, inp.uv).r;
+  let ao = textureSampleLevel(t_ssao, s_post, inp.uv, 0.0).r;
   hdr *= ao;
   if (pc.flags.x != 0u) {
-    hdr += textureSample(t_bloom, s_post, inp.uv).rgb * pc.screen_params.w;
+    hdr += textureSampleLevel(t_bloom, s_post, inp.uv, 0.0).rgb * pc.screen_params.w;
   }
   let exposed = hdr * pc.tone_params.x;
   var mapped = select(aces_tonemap(exposed), agx_tonemap(exposed), pc.flags.z == 1u);
@@ -1711,27 +1726,71 @@ void main() {
     const isSoftware = SOFTWARE_HINT_RE.test(adapterName) || Boolean(info && info.isFallbackAdapter);
 
     const device = await adapter.requestDevice();
-    if (typeof onLost === "function") {
-      device.lost.then((lostInfo) => {
-        if (lostInfo && lostInfo.reason !== "destroyed") onLost(lostInfo.message || "WebGPU device lost");
+    let disposed = false;
+    let failed = false;
+    const triggerFallback = (reason) => {
+      if (disposed || failed) return;
+      failed = true;
+      if (typeof onLost === "function") onLost(reason);
+    };
+    if (typeof device.addEventListener === "function") {
+      device.addEventListener("uncapturederror", (ev) => {
+        const msg = (ev && ev.error && ev.error.message) ? ev.error.message : "WebGPU uncaptured error";
+        console.error("[Vogelleiche WebGPU]", msg);
+        triggerFallback(msg);
       });
     }
+    device.lost.then((lostInfo) => {
+      if (lostInfo && lostInfo.reason !== "destroyed") {
+        triggerFallback(lostInfo.message || "WebGPU device lost");
+      }
+    });
 
     const context = canvas.getContext("webgpu");
-    if (!context) throw new Error("Failed to acquire WebGPU canvas context");
+    if (!context) {
+      device.destroy();
+      throw new Error("Failed to acquire WebGPU canvas context");
+    }
     let format = navigator.gpu.getPreferredCanvasFormat();
     if (format.endsWith("-srgb")) format = format.replace(/-srgb$/, "");
     context.configure({ device, format, alphaMode: "opaque" });
 
-    const shaderShadow = device.createShaderModule({ code: WGSL_SHADOW });
-    const shaderDepth = device.createShaderModule({ code: WGSL_DEPTH_PRE });
-    const shader3d = device.createShaderModule({ code: WGSL_3D });
-    const shaderInst = device.createShaderModule({ code: WGSL_INST });
-    const shaderCompute = device.createShaderModule({ code: WGSL_COMPUTE_PARTICLES });
-    const shaderPost = device.createShaderModule({ code: WGSL_POST });
-    const shaderUiRich = device.createShaderModule({ code: WGSL_UI_RICH });
-    const shaderFont = device.createShaderModule({ code: WGSL_FONT_SDF });
-    const shader2d = device.createShaderModule({ code: WGSL_2D });
+    const hasErrorScope = typeof device.pushErrorScope === "function" && typeof device.popErrorScope === "function";
+    if (hasErrorScope) device.pushErrorScope("validation");
+
+    const shaderShadow = device.createShaderModule({ label: "vl_shadow", code: WGSL_SHADOW });
+    const shaderDepth = device.createShaderModule({ label: "vl_depth", code: WGSL_DEPTH_PRE });
+    const shader3d = device.createShaderModule({ label: "vl_3d", code: WGSL_3D });
+    const shaderInst = device.createShaderModule({ label: "vl_inst", code: WGSL_INST });
+    const shaderCompute = device.createShaderModule({ label: "vl_compute", code: WGSL_COMPUTE_PARTICLES });
+    const shaderSsao = device.createShaderModule({ label: "vl_ssao", code: WGSL_SSAO });
+    const shaderExtract = device.createShaderModule({ label: "vl_bloom_extract", code: WGSL_BLOOM_EXTRACT });
+    const shaderBlur = device.createShaderModule({ label: "vl_bloom_blur", code: WGSL_BLOOM_BLUR });
+    const shaderComp = device.createShaderModule({ label: "vl_composite", code: WGSL_COMPOSITE });
+    const shaderUiRich = device.createShaderModule({ label: "vl_ui_rich", code: WGSL_UI_RICH });
+    const shaderFont = device.createShaderModule({ label: "vl_font_sdf", code: WGSL_FONT_SDF });
+    const shader2d = device.createShaderModule({ label: "vl_2d", code: WGSL_2D });
+
+    const allShaders = [
+      ["vl_shadow", shaderShadow], ["vl_depth", shaderDepth], ["vl_3d", shader3d],
+      ["vl_inst", shaderInst], ["vl_compute", shaderCompute], ["vl_ssao", shaderSsao],
+      ["vl_bloom_extract", shaderExtract], ["vl_bloom_blur", shaderBlur], ["vl_composite", shaderComp],
+      ["vl_ui_rich", shaderUiRich], ["vl_font_sdf", shaderFont], ["vl_2d", shader2d],
+    ];
+    for (const [label, mod] of allShaders) {
+      if (typeof mod.getCompilationInfo === "function") {
+        const compInfo = await mod.getCompilationInfo();
+        const errs = compInfo.messages.filter((m) => m.type === "error");
+        if (errs.length > 0) {
+          const detail = errs.map((m) => `L${m.lineNum}:${m.linePos} ${m.message}`).join("; ");
+          console.error(`[Vogelleiche WebGPU] WGSL error in ${label}: ${detail}`);
+          if (hasErrorScope) await device.popErrorScope().catch(() => null);
+          disposed = true;
+          device.destroy();
+          throw new Error(`WGSL ${label}: ${detail}`);
+        }
+      }
+    }
 
     const v3dLayout = {
       arrayStride: VERT_3D_SIZE,
@@ -1833,7 +1892,15 @@ void main() {
 
     const scenePipes1x = makeScenePipelines(1);
     let scenePipes4x = null;
+    if (hasErrorScope) device.pushErrorScope("validation");
     try { scenePipes4x = makeScenePipelines(4); } catch (_err) { scenePipes4x = null; }
+    if (hasErrorScope) {
+      const msaaErr = await device.popErrorScope();
+      if (msaaErr) {
+        console.warn("[Vogelleiche WebGPU] MSAA 4x unavailable, falling back to 1x:", msaaErr.message);
+        scenePipes4x = null;
+      }
+    }
 
     const computeStage = typeof GPUShaderStage !== "undefined" && GPUShaderStage.COMPUTE ? GPUShaderStage.COMPUTE : 4;
     const bglCompute = device.createBindGroupLayout({
@@ -1857,8 +1924,8 @@ void main() {
     });
     const pipelineSsao = device.createRenderPipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [bglSsao] }),
-      vertex: { module: shaderPost, entryPoint: "vs_full" },
-      fragment: { module: shaderPost, entryPoint: "fs_ssao", targets: [{ format: "rgba8unorm" }] },
+      vertex: { module: shaderSsao, entryPoint: "vs_full" },
+      fragment: { module: shaderSsao, entryPoint: "fs_ssao", targets: [{ format: "rgba8unorm" }] },
       primitive: { topology: "triangle-list" },
     });
 
@@ -1871,8 +1938,8 @@ void main() {
     });
     const pipelineExtract = device.createRenderPipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [bglExtract] }),
-      vertex: { module: shaderPost, entryPoint: "vs_full" },
-      fragment: { module: shaderPost, entryPoint: "fs_bloom_extract", targets: [{ format: hdrFmt }] },
+      vertex: { module: shaderExtract, entryPoint: "vs_full" },
+      fragment: { module: shaderExtract, entryPoint: "fs_bloom_extract", targets: [{ format: hdrFmt }] },
       primitive: { topology: "triangle-list" },
     });
 
@@ -1885,8 +1952,8 @@ void main() {
     });
     const pipelineBlur = device.createRenderPipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [bglBlur] }),
-      vertex: { module: shaderPost, entryPoint: "vs_full" },
-      fragment: { module: shaderPost, entryPoint: "fs_bloom_blur", targets: [{ format: hdrFmt }] },
+      vertex: { module: shaderBlur, entryPoint: "vs_full" },
+      fragment: { module: shaderBlur, entryPoint: "fs_bloom_blur", targets: [{ format: hdrFmt }] },
       primitive: { topology: "triangle-list" },
     });
 
@@ -1903,8 +1970,8 @@ void main() {
     });
     const pipelineComp = device.createRenderPipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [bglComp] }),
-      vertex: { module: shaderPost, entryPoint: "vs_full" },
-      fragment: { module: shaderPost, entryPoint: "fs_composite", targets: [{ format }] },
+      vertex: { module: shaderComp, entryPoint: "vs_full" },
+      fragment: { module: shaderComp, entryPoint: "fs_composite", targets: [{ format }] },
       primitive: { topology: "triangle-list" },
     });
 
@@ -2135,6 +2202,16 @@ void main() {
       });
     }
 
+    if (hasErrorScope) {
+      const initErr = await device.popErrorScope();
+      if (initErr) {
+        console.error("[Vogelleiche WebGPU] Pipeline validation failed:", initErr.message);
+        disposed = true;
+        device.destroy();
+        throw new Error(`WebGPU validation: ${initErr.message}`);
+      }
+    }
+
     return {
       kind: "webgpu",
       shortLabel: "WebGPU",
@@ -2143,9 +2220,12 @@ void main() {
       isSoftware,
       features: `5-Map PBR • CSM3 • ${scenePipes4x ? "MSAA4 • " : ""}SSAO • MBlur • SMAA • SDF UI`,
       render(frame) {
-        const w = Math.max(1, canvas.width); const h = Math.max(1, canvas.height);
+        if (disposed || failed) return { draws: 0, tris: 0 };
+        const swapTex = context.getCurrentTexture();
+        const w = Math.max(1, swapTex.width || canvas.width);
+        const h = Math.max(1, swapTex.height || canvas.height);
         ensureTargets(w, h);
-        const swapView = context.getCurrentTexture().createView();
+        const swapView = swapTex.createView();
         const pp = frame.postUniforms || DEFAULT_POST;
         const ppFlags = frame.postFlags || DEFAULT_POST_U32;
         const bloomOn = ppFlags[12] !== 0;
@@ -2209,6 +2289,7 @@ void main() {
               depthStencilAttachment: { view: csmView, depthClearValue: 1.0, depthLoadOp: t === 0 ? "clear" : "load", depthStoreOp: "store" },
             });
             if (typeof sp.setViewport === "function") sp.setViewport(t * CSM_TILE_SIZE, 0, CSM_TILE_SIZE, CSM_TILE_SIZE, 0, 1);
+            if (typeof sp.setScissorRect === "function") sp.setScissorRect(t * CSM_TILE_SIZE, 0, CSM_TILE_SIZE, CSM_TILE_SIZE);
             sp.setPipeline(pipelineShadow); sp.setBindGroup(0, csmTileBgs[t]);
             sp.setVertexBuffer(0, vbo3d); sp.setIndexBuffer(ibo3d, "uint32");
             sp.drawIndexed(frame.idx3dCount); sp.end();
@@ -2320,6 +2401,7 @@ void main() {
         return { draws, tris };
       },
       dispose() {
+        disposed = true;
         [depthTex, depthPreTex, msaaColorTex, msaaDepthTex, hdrTex, ssaoTex, bloomA, bloomB].forEach((t) => t && t.destroy());
         [csmTex, texAlbedo, texNormal, texMr, texAo, texEmissive, texFont].forEach((t) => t.destroy());
         [uniformBuf, csmBuf, ssaoBuf, mblurBuf, postBuf, blurHBuf, blurVBuf, uiVpBuf, cubeVbo, cubeIbo, instVbo, terrainVbo, particleBuf, simBuf, fontVbo, fontIbo, vbo3d, ibo3d, iboWire, vbo2d, ibo2d].forEach((b) => b.destroy());
