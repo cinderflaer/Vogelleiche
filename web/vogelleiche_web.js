@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const WASM_URL = "dist/vogelleiche_demos.wasm?v=solaris2";
+  const WASM_URL = "dist/vogelleiche_demos.wasm?v=solaris3";
 
   const BTN_JUMP = 1;
   const BTN_FIRE = 2;
