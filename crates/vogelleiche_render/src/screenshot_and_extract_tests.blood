@@ -1,0 +1,77 @@
+namespace vogelleiche_render
+
+test "extract_visible_scene_draws enforces frustum, NoFrustumCulling, VisibilityRange, and NotShadowCaster" {
+    let proj = vogelleiche_math.Mat4.perspective_rh(1.0472, 1.0, 0.1, 200.0)
+    let view = vogelleiche_math.Mat4.look_at_rh(
+        vogelleiche_math.Vec3.new(0.0, 0.0, 0.0),
+        vogelleiche_math.Vec3.new(0.0, 0.0, -1.0),
+        vogelleiche_math.Vec3.new(0.0, 1.0, 0.0),
+    )
+    let frustum = vogelleiche_camera.Frustum.from_clip_from_world(proj.mul_mat4(view))
+    let cam = vogelleiche_math.Vec3.new(0.0, 0.0, 0.0)
+
+    let items: Vec<SceneMeshCandidate> = [
+        // 0: visible in front, casts shadow, within fade range
+        SceneMeshCandidate {
+            entity_id: 1, mesh_id: 1, material_id: 1,
+            world_center: vogelleiche_math.Vec3.new(0.0, 0.0, -20.0), bounding_radius: 1.0,
+            visible: true, no_frustum_culling: false,
+            visibility_range: .Some(vogelleiche_camera.VisibilityRange.new(0.0, 10.0, 40.0, 60.0, false)),
+            casts_shadows: true, receives_shadows: true,
+        },
+        // 1: behind camera -> culled from main, still casts shadow!
+        SceneMeshCandidate {
+            entity_id: 2, mesh_id: 2, material_id: 1,
+            world_center: vogelleiche_math.Vec3.new(0.0, 0.0, 25.0), bounding_radius: 1.0,
+            visible: true, no_frustum_culling: false,
+            visibility_range: .None,
+            casts_shadows: true, receives_shadows: true,
+        },
+        // 2: behind camera with NoFrustumCulling & NotShadowCaster -> kept in main, excluded from shadow
+        SceneMeshCandidate {
+            entity_id: 3, mesh_id: 3, material_id: 1,
+            world_center: vogelleiche_math.Vec3.new(0.0, 0.0, 40.0), bounding_radius: 1.0,
+            visible: true, no_frustum_culling: true,
+            visibility_range: .None,
+            casts_shadows: false, receives_shadows: false,
+        },
+        // 3: out of VisibilityRange -> culled from both
+        SceneMeshCandidate {
+            entity_id: 4, mesh_id: 4, material_id: 1,
+            world_center: vogelleiche_math.Vec3.new(0.0, 0.0, -90.0), bounding_radius: 1.0,
+            visible: true, no_frustum_culling: false,
+            visibility_range: .Some(vogelleiche_camera.VisibilityRange.abrupt(0.0, 50.0)),
+            casts_shadows: true, receives_shadows: true,
+        },
+    ]
+
+    let ext = extract_visible_scene_draws(items.view_of(), cam, frustum)
+    assert(ext.main_draws.len() == 2)
+    assert(ext.main_draws[0].entity_id == 1)
+    assert(ext.main_draws[1].entity_id == 3)
+    assert(ext.shadow_draws.len() == 2)
+    assert(ext.culled_by_frustum == 1)
+    assert(ext.culled_by_range == 1)
+    assert(ext.main_lod_fade[0] > 0.99)
+}
+
+test "AaaPostProcessParams packs 128-byte std140 UBO and screenshot encodes PNG" {
+    let params = AaaPostProcessParams.default()
+    let ubo = params.to_ubo_bytes()
+    assert(ubo.len() == 128)
+
+    let pixels: Vec<u8> = [255, 128, 64, 255, 32, 64, 128, 255, 0, 255, 0, 255, 255, 255, 255, 255]
+    let img = vogelleiche_image.Image.new(
+        vogelleiche_image.Extent3d.new_2d(2, 2),
+        .D2,
+        move pixels,
+        .Rgba8UnormSrgb,
+    )
+    let cap = ScreenshotCaptured { image: img }
+    provide { std.sys.MemFs } {
+        save_screenshot_to_disk(cap, "/shot.png") catch { _ => { assert(false); return } }
+        let saved = std.sys.Fs.read("/shot.png") catch { _ => { assert(false); return } }
+        assert(saved.len() > 16)
+        assert(saved[0] == 137 && saved[1] == 80 && saved[2] == 78 && saved[3] == 71)
+    }
+}

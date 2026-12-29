@@ -1,0 +1,64 @@
+namespace vogelleiche_gpu_vulkan
+
+test "gpu AAA HDR atmosphere, 4-mip Karis bloom, AgX vs ACES tonemapping, and screenshot readback" {
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            return
+        }
+        let ctx = VulkanContext.create_with_validation(.HighPerformance, 128, 128, true)?
+        ctx.init_aaa_postprocess_pipeline()?
+
+        let atmo = AaaAtmosphereParams.default(1.0)
+        let post_agx = vogelleiche_render.AaaPostProcessParams.default()
+
+        let (rgba_agx, stats) = ctx.render_aaa_atmosphere_postprocess(atmo, post_agx)?
+        assert(rgba_agx.len() == 128 * 128 * 4)
+        assert(stats.draw_calls == 9)
+
+        // Verify Rayleigh blue sky at zenith (top-left pixel has B > R)
+        let top_r = rgba_agx[0].to_u32()
+        let top_b = rgba_agx[2].to_u32()
+        assert(top_b > top_r)
+
+        // Bright solar disc + Mie aureole + 4-mip Karis bloom produces high peak luminance
+        let max_luma: u32 = 0
+        for i in 0..(128 * 128) {
+            let p = i * 4
+            let l = rgba_agx[p].to_u32() + rgba_agx[p + 1].to_u32() + rgba_agx[p + 2].to_u32()
+            if l > max_luma { max_luma = l }
+        }
+        assert(max_luma > 550)
+
+        // Compare ACES tonemapping + boosted exposure against AgX -> must visibly differ
+        let post_aces = vogelleiche_render.AaaPostProcessParams.default()
+        post_aces.tonemap_mode = 3 // AcesFitted
+        post_aces.color_grading.global.exposure = 0.65
+        let (rgba_aces, _) = ctx.render_aaa_atmosphere_postprocess(atmo, post_aces)?
+        let diff_pixels: u64 = 0
+        for i in 0..(128 * 128) {
+            let p = i * 4
+            if rgba_agx[p] != rgba_aces[p] || rgba_agx[p + 1] != rgba_aces[p + 1] {
+                diff_pixels += 1
+            }
+        }
+        assert(diff_pixels > 4000)
+
+        // Generic GPU screenshot capture + PNG encoding
+        let cap = ctx.capture_screenshot()?
+        assert(cap.image.width() == 128 && cap.image.height() == 128)
+        provide { std.sys.MemFs } {
+            vogelleiche_render.save_screenshot_to_disk(cap, "/aaa_sky.png") catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            let png_bytes = std.sys.Fs.read("/aaa_sky.png") catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            assert(png_bytes.len() > 256)
+            assert(png_bytes[0] == 137 && png_bytes[1] == 80 && png_bytes[2] == 78 && png_bytes[3] == 71)
+        }
+
+        let val_errs = ctx.validation_error_count()
+        ctx.destroy()
+        assert(val_errs == 0)
+    }
+}

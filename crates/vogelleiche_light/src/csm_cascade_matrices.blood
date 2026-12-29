@@ -1,0 +1,101 @@
+namespace vogelleiche_light
+
+/// Precomputed 4-cascade directional shadow view-projection matrices + split far distances
+/// with texel-grid snapping to prevent shadow edge swimming during camera motion.
+@derive(Eq)
+pub struct Csm4Matrices {
+    pub cascade_count: u32
+    pub view_proj_0: vogelleiche_math.Mat4
+    pub view_proj_1: vogelleiche_math.Mat4
+    pub view_proj_2: vogelleiche_math.Mat4
+    pub view_proj_3: vogelleiche_math.Mat4
+    pub split_far: vogelleiche_math.Vec4
+}
+
+priv fn build_single_cascade_vp(
+    cam_pos: vogelleiche_math.Vec3,
+    cam_fwd: vogelleiche_math.Vec3,
+    sun_dir_to_light: vogelleiche_math.Vec3,
+    near_d: f32,
+    far_d: f32,
+    shadow_size: u32,
+) -> vogelleiche_math.Mat4 {
+    let dir = sun_dir_to_light.normalize_or_zero()
+    let fwd = cam_fwd.normalize_or_zero()
+    let center_d = 0.5 * (near_d + far_d)
+    let center = cam_pos.add(fwd.mul_scalar(center_d))
+    let radius = vogelleiche_math.max_f32((far_d - near_d) * 0.65, 2.0)
+
+    let up_ref = if vogelleiche_math.abs(dir.y) > 0.98 {
+        vogelleiche_math.Vec3.new(1.0, 0.0, 0.0)
+    } else {
+        vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+    }
+    let right = up_ref.cross(dir).normalize_or_zero()
+    let up = dir.cross(right).normalize_or_zero()
+
+    // Texel-space snapping in light space eliminates shadow shimmering.
+    let res = if shadow_size > 0 { shadow_size.to_f32() } else { 1024.0 }
+    let world_units_per_texel = (2.0 * radius) / res
+    let snap_x = vogelleiche_math.floor(center.dot(right) / world_units_per_texel) * world_units_per_texel
+    let snap_y = vogelleiche_math.floor(center.dot(up) / world_units_per_texel) * world_units_per_texel
+    let snap_z = center.dot(dir)
+    let snapped_center = right.mul_scalar(snap_x).add(up.mul_scalar(snap_y)).add(dir.mul_scalar(snap_z))
+
+    let eye = snapped_center.add(dir.mul_scalar(radius * 2.5))
+    let view = vogelleiche_math.Mat4.look_at_rh(eye, snapped_center, up)
+    let proj = vogelleiche_math.Mat4.orthographic_rh(
+        -radius,
+        radius,
+        -radius,
+        radius,
+        0.1,
+        radius * 5.0,
+    )
+    proj.mul_mat4(view)
+}
+
+/// Computes up to 4 frustum-fitted directional shadow cascade matrices from `CascadeShadowConfig`.
+pub fn compute_csm_4_matrices(
+    cam_pos: vogelleiche_math.Vec3,
+    cam_fwd: vogelleiche_math.Vec3,
+    sun_dir_to_light: vogelleiche_math.Vec3,
+    cfg: CascadeShadowConfig,
+    shadow_size: u32,
+) -> Csm4Matrices {
+    let n = cfg.bounds.len()
+    let count: u32 = if n == 0 { 1 } else if n > 4 { 4 } else { n.to_u32() }
+    let b0 = if n >= 1 { cfg.bounds[0] } else { 15.0 }
+    let b1 = if n >= 2 { cfg.bounds[1] } else { b0 * 2.5 }
+    let b2 = if n >= 3 { cfg.bounds[2] } else { b1 * 2.5 }
+    let b3 = if n >= 4 { cfg.bounds[3] } else { b2 * 2.5 }
+
+    let m0 = build_single_cascade_vp(cam_pos, cam_fwd, sun_dir_to_light, cfg.minimum_distance, b0, shadow_size)
+    let m1 = build_single_cascade_vp(cam_pos, cam_fwd, sun_dir_to_light, b0 * (1.0 - cfg.overlap_proportion), b1, shadow_size)
+    let m2 = build_single_cascade_vp(cam_pos, cam_fwd, sun_dir_to_light, b1 * (1.0 - cfg.overlap_proportion), b2, shadow_size)
+    let m3 = build_single_cascade_vp(cam_pos, cam_fwd, sun_dir_to_light, b2 * (1.0 - cfg.overlap_proportion), b3, shadow_size)
+
+    Csm4Matrices {
+        cascade_count: count
+        view_proj_0: m0
+        view_proj_1: m1
+        view_proj_2: m2
+        view_proj_3: m3
+        split_far: vogelleiche_math.Vec4.new(b0, b1, b2, b3)
+    }
+}
+
+test "compute_csm_4_matrices produces 4 finite snapped cascade matrices" {
+    let cfg = CascadeShadowConfigBuilder.default().build()
+    let csm = compute_csm_4_matrices(
+        vogelleiche_math.Vec3.new(10.0, 5.0, 20.0),
+        vogelleiche_math.Vec3.new(0.0, 0.0, -1.0),
+        vogelleiche_math.Vec3.new(0.4, 0.85, 0.3),
+        cfg,
+        2048,
+    )
+    assert(csm.cascade_count == 4)
+    assert(csm.split_far.x > 0.0 && csm.split_far.y > csm.split_far.x)
+    assert(csm.split_far.z > csm.split_far.y && csm.split_far.w > csm.split_far.z)
+    assert(csm.view_proj_0.w_axis.w != 0.0 && csm.view_proj_3.w_axis.w != 0.0)
+}
