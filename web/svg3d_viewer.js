@@ -2198,6 +2198,14 @@ vec3 shadeSurface(vec3 p, vec3 n, vec3 v, float matFlag, vec2 uv) {
 // Reflective Chamfered Obsidian Studio Pedestal (real 3D PN-Patch / Tri geo!)
 // -------------------------------------------------------------------------
 vec3 shadePedestal(vec3 p, vec3 n, vec3 rd) {
+  // On the flat turntable top (n.y > 0.95), intersect y = uPedestalY analytically
+  // so macro-zoom depth buffer quantization never steps the inlaid gold rings!
+  if (n.y > 0.95 && abs(rd.y) > 0.005) {
+    float tPlane = (uPedestalY - uCamPos.y) / rd.y;
+    if (tPlane > 0.0) {
+      p = uCamPos + rd * tPlane;
+    }
+  }
   float rad = length(p.xz);
   vec3 v = -rd;
   vec3 Lkey = normalize(vec3(0.62, 0.68, 0.40));
@@ -3384,8 +3392,8 @@ void main() {
       ensureRenderTargets(cw, ch);
 
       const cam = computeCamera(dtSec);
-      const near = Math.max(0.002, cam.dist * 0.08);
-      const far = cam.dist + 6.0;
+      const near = Math.max(0.008, cam.dist * 0.16);
+      const far = cam.dist + 3.4;
       mat4LookAt(matView, cam.eye, cam.target, [0, 1, 0]);
       mat4Perspective(matProj, cam.fovRad, cw / ch, near, far);
       mat4Mul(matVP, matProj, matView);
