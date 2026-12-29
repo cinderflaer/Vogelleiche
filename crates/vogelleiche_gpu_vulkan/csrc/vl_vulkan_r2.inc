@@ -57,6 +57,7 @@
 #define VL_R2_RELOAD_INDIRECT_CULL   12u
 #define VL_R2_RELOAD_CLUSTER_LIGHTS  13u
 #define VL_R2_RELOAD_SOLARI_RESTIR   14u
+#define VL_R2_RELOAD_COMP_R2_FRAG    15u
 
 typedef struct {
     uint32_t tex_id;
@@ -115,13 +116,17 @@ typedef struct {
     VkPipeline            pbr_full_msaa_pipe, pbr_full_1x_pipe;
     VLBuffer              csm_ubo_buf;
 
-    /* Fullscreen post-process passes: SSAO, MotionBlur, SMAA */
-    VkShaderModule        fs_v_mod, ssao_f_mod, mblur_f_mod, smaa_f_mod;
-    VkDescriptorSetLayout ssao_dsl, mblur_dsl, smaa_dsl;
-    VkDescriptorSet       ssao_ds, mblur_ds, smaa_ds;
-    VkPipelineLayout      ssao_layout, mblur_layout, smaa_layout;
-    VkPipeline            ssao_pipe, mblur_pipe, smaa_pipe;
+    /* Fullscreen post-process passes: SSAO, MotionBlur, CompositeR2, SMAA */
+    VkShaderModule        fs_v_mod, ssao_f_mod, mblur_f_mod, comp_r2_f_mod, smaa_f_mod;
+    VkDescriptorSetLayout ssao_dsl, mblur_dsl, comp_r2_dsl, smaa_dsl;
+    VkDescriptorSet       ssao_ds, mblur_ds, comp_r2_ds, smaa_ds;
+    VkPipelineLayout      ssao_layout, mblur_layout, comp_r2_layout, smaa_layout;
+    VkPipeline            ssao_pipe, mblur_pipe, comp_r2_pipe, comp_r2_final_pipe, smaa_pipe;
     VLBuffer              ssao_ubo_buf, mblur_ubo_buf, smaa_ubo_buf;
+    VkImage               zero_img;
+    VkDeviceMemory        zero_mem;
+    VkImageView           zero_view;
+    VkFramebuffer         zero_fb;
 
     /* Rich UI (dynamic UBO stride 256B + per-texture descriptor set) */
     VkShaderModule        ui_rich_v_mod, ui_rich_f_mod;
@@ -286,6 +291,8 @@ static void vl_cleanup_r2_slot(VLContext* c) {
         if (r->csm_pipe)           g_vk.vkDestroyPipeline(d, r->csm_pipe, NULL);
         if (r->ssao_pipe)          g_vk.vkDestroyPipeline(d, r->ssao_pipe, NULL);
         if (r->mblur_pipe)         g_vk.vkDestroyPipeline(d, r->mblur_pipe, NULL);
+        if (r->comp_r2_pipe)       g_vk.vkDestroyPipeline(d, r->comp_r2_pipe, NULL);
+        if (r->comp_r2_final_pipe) g_vk.vkDestroyPipeline(d, r->comp_r2_final_pipe, NULL);
         if (r->smaa_pipe)          g_vk.vkDestroyPipeline(d, r->smaa_pipe, NULL);
         if (r->ui_rich_pipe)       g_vk.vkDestroyPipeline(d, r->ui_rich_pipe, NULL);
         if (r->icull_pipe)         g_vk.vkDestroyPipeline(d, r->icull_pipe, NULL);
@@ -297,6 +304,7 @@ static void vl_cleanup_r2_slot(VLContext* c) {
         if (r->csm_layout)      g_vk.vkDestroyPipelineLayout(d, r->csm_layout, NULL);
         if (r->ssao_layout)     g_vk.vkDestroyPipelineLayout(d, r->ssao_layout, NULL);
         if (r->mblur_layout)    g_vk.vkDestroyPipelineLayout(d, r->mblur_layout, NULL);
+        if (r->comp_r2_layout)  g_vk.vkDestroyPipelineLayout(d, r->comp_r2_layout, NULL);
         if (r->smaa_layout)     g_vk.vkDestroyPipelineLayout(d, r->smaa_layout, NULL);
         if (r->ui_rich_layout)  g_vk.vkDestroyPipelineLayout(d, r->ui_rich_layout, NULL);
         if (r->icull_layout)    g_vk.vkDestroyPipelineLayout(d, r->icull_layout, NULL);
@@ -308,6 +316,7 @@ static void vl_cleanup_r2_slot(VLContext* c) {
         if (r->csm_dsl)      g_vk.vkDestroyDescriptorSetLayout(d, r->csm_dsl, NULL);
         if (r->ssao_dsl)     g_vk.vkDestroyDescriptorSetLayout(d, r->ssao_dsl, NULL);
         if (r->mblur_dsl)    g_vk.vkDestroyDescriptorSetLayout(d, r->mblur_dsl, NULL);
+        if (r->comp_r2_dsl)  g_vk.vkDestroyDescriptorSetLayout(d, r->comp_r2_dsl, NULL);
         if (r->smaa_dsl)     g_vk.vkDestroyDescriptorSetLayout(d, r->smaa_dsl, NULL);
         if (r->ui_rich_dsl)  g_vk.vkDestroyDescriptorSetLayout(d, r->ui_rich_dsl, NULL);
         if (r->icull_dsl)    g_vk.vkDestroyDescriptorSetLayout(d, r->icull_dsl, NULL);
@@ -321,6 +330,7 @@ static void vl_cleanup_r2_slot(VLContext* c) {
         if (r->fs_v_mod)       g_vk.vkDestroyShaderModule(d, r->fs_v_mod, NULL);
         if (r->ssao_f_mod)     g_vk.vkDestroyShaderModule(d, r->ssao_f_mod, NULL);
         if (r->mblur_f_mod)    g_vk.vkDestroyShaderModule(d, r->mblur_f_mod, NULL);
+        if (r->comp_r2_f_mod)  g_vk.vkDestroyShaderModule(d, r->comp_r2_f_mod, NULL);
         if (r->smaa_f_mod)     g_vk.vkDestroyShaderModule(d, r->smaa_f_mod, NULL);
         if (r->ui_rich_v_mod)  g_vk.vkDestroyShaderModule(d, r->ui_rich_v_mod, NULL);
         if (r->ui_rich_f_mod)  g_vk.vkDestroyShaderModule(d, r->ui_rich_f_mod, NULL);
@@ -332,6 +342,8 @@ static void vl_cleanup_r2_slot(VLContext* c) {
 
         vl_r2_destroy_targets(c, r);
         vl_r2_destroy_csm_target(c, r);
+        if (r->zero_fb) g_vk.vkDestroyFramebuffer(d, r->zero_fb, NULL);
+        vl_r2_destroy_img(d, &r->zero_img, &r->zero_mem, &r->zero_view);
 
         if (r->csm_rp)        g_vk.vkDestroyRenderPass(d, r->csm_rp, NULL);
         if (r->msaa_rp)       g_vk.vkDestroyRenderPass(d, r->msaa_rp, NULL);
@@ -904,7 +916,11 @@ static int vl_r2_create_dsl_and_layout(VLContext* c, const VkDescriptorSetLayout
     }
     if (alloc_sets > 0 && out_sets) {
         VkDescriptorSetLayout layouts[8];
-        if (alloc_sets > 8) return VL_VK_ERR_INVALID_ARG;
+        if (alloc_sets > 8) {
+            g_vk.vkDestroyDescriptorSetLayout(c->device, *out_dsl, NULL);
+            *out_dsl = 0;
+            return VL_VK_ERR_INVALID_ARG;
+        }
         for (uint32_t i = 0; i < alloc_sets; i++) layouts[i] = *out_dsl;
         VkDescriptorSetAllocateInfo dsai = {0};
         dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -936,6 +952,7 @@ int32_t vl_vk_set_r2_pipelines(uint64_t handle,
                                const uint8_t* fs_v, uint32_t fs_v_len,
                                const uint8_t* ssao_f, uint32_t ssao_f_len,
                                const uint8_t* mblur_f, uint32_t mblur_f_len,
+                               const uint8_t* comp_r2_f, uint32_t comp_r2_f_len,
                                const uint8_t* smaa_f, uint32_t smaa_f_len,
                                const uint8_t* ui_v, uint32_t ui_v_len,
                                const uint8_t* ui_f, uint32_t ui_f_len,
@@ -963,14 +980,26 @@ int32_t vl_vk_set_r2_pipelines(uint64_t handle,
 
     if ((rc = vl_r2_ensure_csm_target(c, r, csm_size)) != VL_VK_OK) return rc;
     if ((rc = vl_r2_ensure_targets(c, r)) != VL_VK_OK) return rc;
+    if (!r->zero_fb) {
+        if ((rc = vl_r2_create_image(c, 1, 1, r->hdr_fmt, VK_SAMPLE_COUNT_1_BIT,
+                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                     VK_IMAGE_ASPECT_COLOR_BIT,
+                                     &r->zero_img, &r->zero_mem, &r->zero_view)) != VL_VK_OK) return rc;
+        VkFramebufferCreateInfo zfb = {0};
+        zfb.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        zfb.renderPass = r->fs_hdr_rp; zfb.attachmentCount = 1; zfb.pAttachments = &r->zero_view;
+        zfb.width = 1; zfb.height = 1; zfb.layers = 1;
+        if (g_vk.vkCreateFramebuffer(c->device, &zfb, NULL, &r->zero_fb) != VK_SUCCESS) return VL_VK_ERR_INTERNAL;
+    }
 
-    VkShaderModule mcsm = 0, mpv = 0, mpf = 0, mfs = 0, mssao = 0, mmb = 0, msmaa = 0, muiv = 0, muif = 0;
+    VkShaderModule mcsm = 0, mpv = 0, mpf = 0, mfs = 0, mssao = 0, mmb = 0, mcr2 = 0, msmaa = 0, muiv = 0, muif = 0;
     if ((rc = vl_create_shader_mod(c->device, shadow_v, shadow_v_len, &mcsm)) != VL_VK_OK) return rc;
     if ((rc = vl_create_shader_mod(c->device, pbr_v, pbr_v_len, &mpv)) != VL_VK_OK) goto fail_mods;
     if ((rc = vl_create_shader_mod(c->device, pbr_f, pbr_f_len, &mpf)) != VL_VK_OK) goto fail_mods;
     if ((rc = vl_create_shader_mod(c->device, fs_v, fs_v_len, &mfs)) != VL_VK_OK) goto fail_mods;
     if ((rc = vl_create_shader_mod(c->device, ssao_f, ssao_f_len, &mssao)) != VL_VK_OK) goto fail_mods;
     if ((rc = vl_create_shader_mod(c->device, mblur_f, mblur_f_len, &mmb)) != VL_VK_OK) goto fail_mods;
+    if ((rc = vl_create_shader_mod(c->device, comp_r2_f, comp_r2_f_len, &mcr2)) != VL_VK_OK) goto fail_mods;
     if ((rc = vl_create_shader_mod(c->device, smaa_f, smaa_f_len, &msmaa)) != VL_VK_OK) goto fail_mods;
     if ((rc = vl_create_shader_mod(c->device, ui_v, ui_v_len, &muiv)) != VL_VK_OK) goto fail_mods;
     if ((rc = vl_create_shader_mod(c->device, ui_f, ui_f_len, &muif)) != VL_VK_OK) goto fail_mods;
@@ -1010,6 +1039,15 @@ int32_t vl_vk_set_r2_pipelines(uint64_t handle,
         };
         if ((rc = vl_r2_create_dsl_and_layout(c, b, 3, 1, &r->mblur_dsl, &r->mblur_ds, &r->mblur_layout)) != VL_VK_OK) goto fail_mods;
     }
+    if (!r->comp_r2_dsl) {
+        VkDescriptorSetLayoutBinding b[4] = {
+            { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+            { 3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+        };
+        if ((rc = vl_r2_create_dsl_and_layout(c, b, 4, 1, &r->comp_r2_dsl, &r->comp_r2_ds, &r->comp_r2_layout)) != VL_VK_OK) goto fail_mods;
+    }
     if (!r->smaa_dsl) {
         VkDescriptorSetLayoutBinding b[2] = {
             { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
@@ -1025,7 +1063,7 @@ int32_t vl_vk_set_r2_pipelines(uint64_t handle,
         if ((rc = vl_r2_create_dsl_and_layout(c, b, 2, 0, &r->ui_rich_dsl, NULL, &r->ui_rich_layout)) != VL_VK_OK) goto fail_mods;
     }
 
-    VkPipeline pcsm = 0, pdpre = 0, ppmsaa = 0, pp1x = 0, pssao = 0, pmb = 0, psmaa = 0, pui = 0;
+    VkPipeline pcsm = 0, pdpre = 0, ppmsaa = 0, pp1x = 0, pssao = 0, pmb = 0, pcr2 = 0, pcr2f = 0, psmaa = 0, pui = 0;
     if ((rc = vl_r2_build_depth_pipe(c, mcsm, r->csm_layout, r->csm_rp, &pcsm)) != VL_VK_OK) goto fail_pipes;
     if ((rc = vl_r2_build_depth_pipe(c, mcsm, r->csm_layout, r->depth_only_rp, &pdpre)) != VL_VK_OK) goto fail_pipes;
     if (c->supports_msaa4 && r->msaa_rp) {
@@ -1034,6 +1072,8 @@ int32_t vl_vk_set_r2_pipelines(uint64_t handle,
     if ((rc = vl_r2_build_pbr_full_pipe(c, mpv, mpf, r->pbr_full_layout, r->hdr_1x_rp, VK_SAMPLE_COUNT_1_BIT, &pp1x)) != VL_VK_OK) goto fail_pipes;
     if ((rc = vl_r2_build_fs_pipe(c, mfs, mssao, r->ssao_layout, r->fs_hdr_rp, &pssao)) != VL_VK_OK) goto fail_pipes;
     if ((rc = vl_r2_build_fs_pipe(c, mfs, mmb, r->mblur_layout, r->fs_hdr_rp, &pmb)) != VL_VK_OK) goto fail_pipes;
+    if ((rc = vl_r2_build_fs_pipe(c, mfs, mcr2, r->comp_r2_layout, r->fs_rgba_rp, &pcr2)) != VL_VK_OK) goto fail_pipes;
+    if ((rc = vl_r2_build_fs_pipe(c, mfs, mcr2, r->comp_r2_layout, r->final_rp, &pcr2f)) != VL_VK_OK) goto fail_pipes;
     if ((rc = vl_r2_build_fs_pipe(c, mfs, msmaa, r->smaa_layout, r->final_rp, &psmaa)) != VL_VK_OK) goto fail_pipes;
     if ((rc = vl_r2_build_ui_rich_pipe(c, muiv, muif, r->ui_rich_layout, r->ui_overlay_rp, &pui)) != VL_VK_OK) goto fail_pipes;
 
@@ -1044,6 +1084,8 @@ int32_t vl_vk_set_r2_pipelines(uint64_t handle,
     if (r->pbr_full_1x_pipe)   g_vk.vkDestroyPipeline(c->device, r->pbr_full_1x_pipe, NULL);
     if (r->ssao_pipe)          g_vk.vkDestroyPipeline(c->device, r->ssao_pipe, NULL);
     if (r->mblur_pipe)         g_vk.vkDestroyPipeline(c->device, r->mblur_pipe, NULL);
+    if (r->comp_r2_pipe)       g_vk.vkDestroyPipeline(c->device, r->comp_r2_pipe, NULL);
+    if (r->comp_r2_final_pipe) g_vk.vkDestroyPipeline(c->device, r->comp_r2_final_pipe, NULL);
     if (r->smaa_pipe)          g_vk.vkDestroyPipeline(c->device, r->smaa_pipe, NULL);
     if (r->ui_rich_pipe)       g_vk.vkDestroyPipeline(c->device, r->ui_rich_pipe, NULL);
     if (r->csm_v_mod)          g_vk.vkDestroyShaderModule(c->device, r->csm_v_mod, NULL);
@@ -1052,16 +1094,18 @@ int32_t vl_vk_set_r2_pipelines(uint64_t handle,
     if (r->fs_v_mod)           g_vk.vkDestroyShaderModule(c->device, r->fs_v_mod, NULL);
     if (r->ssao_f_mod)         g_vk.vkDestroyShaderModule(c->device, r->ssao_f_mod, NULL);
     if (r->mblur_f_mod)        g_vk.vkDestroyShaderModule(c->device, r->mblur_f_mod, NULL);
+    if (r->comp_r2_f_mod)      g_vk.vkDestroyShaderModule(c->device, r->comp_r2_f_mod, NULL);
     if (r->smaa_f_mod)         g_vk.vkDestroyShaderModule(c->device, r->smaa_f_mod, NULL);
     if (r->ui_rich_v_mod)      g_vk.vkDestroyShaderModule(c->device, r->ui_rich_v_mod, NULL);
     if (r->ui_rich_f_mod)      g_vk.vkDestroyShaderModule(c->device, r->ui_rich_f_mod, NULL);
 
     r->csm_v_mod = mcsm; r->pbr_full_v_mod = mpv; r->pbr_full_f_mod = mpf;
-    r->fs_v_mod = mfs; r->ssao_f_mod = mssao; r->mblur_f_mod = mmb; r->smaa_f_mod = msmaa;
-    r->ui_rich_v_mod = muiv; r->ui_rich_f_mod = muif;
+    r->fs_v_mod = mfs; r->ssao_f_mod = mssao; r->mblur_f_mod = mmb; r->comp_r2_f_mod = mcr2;
+    r->smaa_f_mod = msmaa; r->ui_rich_v_mod = muiv; r->ui_rich_f_mod = muif;
     r->csm_pipe = pcsm; r->depth_prepass_pipe = pdpre;
     r->pbr_full_msaa_pipe = ppmsaa; r->pbr_full_1x_pipe = pp1x;
-    r->ssao_pipe = pssao; r->mblur_pipe = pmb; r->smaa_pipe = psmaa; r->ui_rich_pipe = pui;
+    r->ssao_pipe = pssao; r->mblur_pipe = pmb; r->comp_r2_pipe = pcr2; r->comp_r2_final_pipe = pcr2f;
+    r->smaa_pipe = psmaa; r->ui_rich_pipe = pui;
     r->has_r2_pipelines = 1;
     return VL_VK_OK;
 
@@ -1072,6 +1116,8 @@ fail_pipes:
     if (pp1x)   g_vk.vkDestroyPipeline(c->device, pp1x, NULL);
     if (pssao)  g_vk.vkDestroyPipeline(c->device, pssao, NULL);
     if (pmb)    g_vk.vkDestroyPipeline(c->device, pmb, NULL);
+    if (pcr2)   g_vk.vkDestroyPipeline(c->device, pcr2, NULL);
+    if (pcr2f)  g_vk.vkDestroyPipeline(c->device, pcr2f, NULL);
     if (psmaa)  g_vk.vkDestroyPipeline(c->device, psmaa, NULL);
     if (pui)    g_vk.vkDestroyPipeline(c->device, pui, NULL);
 fail_mods:
@@ -1081,6 +1127,7 @@ fail_mods:
     if (mfs)   g_vk.vkDestroyShaderModule(c->device, mfs, NULL);
     if (mssao) g_vk.vkDestroyShaderModule(c->device, mssao, NULL);
     if (mmb)   g_vk.vkDestroyShaderModule(c->device, mmb, NULL);
+    if (mcr2)  g_vk.vkDestroyShaderModule(c->device, mcr2, NULL);
     if (msmaa) g_vk.vkDestroyShaderModule(c->device, msmaa, NULL);
     if (muiv)  g_vk.vkDestroyShaderModule(c->device, muiv, NULL);
     if (muif)  g_vk.vkDestroyShaderModule(c->device, muif, NULL);
@@ -1275,45 +1322,67 @@ int32_t vl_vk_render_r2_frame(uint64_t handle,
     /* Default pass order if caller passed none */
     static const uint32_t default_order[7] = {
         VL_R2_ORD_CSM, VL_R2_ORD_PBR, VL_R2_ORD_SSAO,
-        VL_R2_ORD_MBLUR, VL_R2_ORD_SMAA, VL_R2_ORD_UI_RICH, 0u
+        VL_R2_ORD_MBLUR, VL_R2_ORD_COMPOSITE, VL_R2_ORD_SMAA, VL_R2_ORD_UI_RICH
     };
     const uint32_t* order = (pass_order && pass_order_count > 0) ? pass_order : default_order;
-    uint32_t order_n = (pass_order && pass_order_count > 0) ? pass_order_count : 6u;
+    uint32_t order_n = (pass_order && pass_order_count > 0) ? pass_order_count : 7u;
+
+    /* Validate DAG dependency order before recording any commands */
+    int want_csm = 0, want_pbr = 0, want_ssao = 0, want_mblur = 0;
+    int want_bloom = 0, want_comp = 0, want_smaa = 0;
+    for (uint32_t p = 0; p < order_n; p++) {
+        uint32_t op = order[p];
+        if (op == VL_R2_ORD_CSM) want_csm = 1;
+        else if (op == VL_R2_ORD_PBR) want_pbr = 1;
+        else if (op == VL_R2_ORD_SSAO) want_ssao = 1;
+        else if (op == VL_R2_ORD_MBLUR) want_mblur = 1;
+        else if (op == VL_R2_ORD_BLOOM) want_bloom = 1;
+        else if (op == VL_R2_ORD_COMPOSITE) want_comp = 1;
+        else if (op == VL_R2_ORD_SMAA) want_smaa = 1;
+    }
+    int seen_pbr = 0, seen_ssao = 0, seen_mblur = 0, seen_bloom = 0, seen_comp = 0;
+    for (uint32_t p = 0; p < order_n; p++) {
+        uint32_t op = order[p];
+        if (op == VL_R2_ORD_PBR) { seen_pbr = 1; }
+        else if (op == VL_R2_ORD_SSAO) {
+            if (want_pbr && !seen_pbr) { vl_set_err("SSAO pass scheduled before PBR/depth pass"); return VL_VK_ERR_INVALID_ARG; }
+            seen_ssao = 1;
+        } else if (op == VL_R2_ORD_MBLUR) {
+            if (want_pbr && !seen_pbr) { vl_set_err("MotionBlur pass scheduled before PBR pass"); return VL_VK_ERR_INVALID_ARG; }
+            seen_mblur = 1;
+        } else if (op == VL_R2_ORD_BLOOM) {
+            if (want_pbr && !seen_pbr) { vl_set_err("Bloom pass scheduled before PBR pass"); return VL_VK_ERR_INVALID_ARG; }
+            seen_bloom = 1;
+        } else if (op == VL_R2_ORD_COMPOSITE) {
+            if ((want_pbr && !seen_pbr) || (want_ssao && !seen_ssao) ||
+                (want_mblur && !seen_mblur) || (want_bloom && !seen_bloom)) {
+                vl_set_err("Composite pass scheduled before upstream PBR/SSAO/Bloom/MotionBlur pass");
+                return VL_VK_ERR_INVALID_ARG;
+            }
+            seen_comp = 1;
+        } else if (op == VL_R2_ORD_SMAA) {
+            if ((want_comp && !seen_comp) || (!want_comp && want_mblur && !seen_mblur) || (!want_comp && want_pbr && !seen_pbr)) {
+                vl_set_err("SMAA pass scheduled before upstream color pass");
+                return VL_VK_ERR_INVALID_ARG;
+            }
+        }
+    }
 
     int has_csm_written = 0;
     int has_hdr_written = 0;
     int has_depth_written = 0;
+    int has_ssao_written = 0;
     int has_bloom_written = 0;
     int has_mblur_written = 0;
+    int has_comp_written = 0;
     int has_color_written = 0;
 
-    /* Pre-wire SSAO / MotionBlur / SMAA descriptors based on requested order */
-    VkImageView smaa_src_view = r->hdr_view;
-    for (uint32_t p = 0; p < order_n; p++) {
-        if (order[p] == VL_R2_ORD_MBLUR) smaa_src_view = r->mblur_view;
+    int do_p3 = (want_bloom && c->has_p3_pipelines);
+    if (want_bloom && !c->has_p3_pipelines) {
+        vl_set_err("Bloom pass requested before load_p3_shaders");
+        return VL_VK_ERR_PIPELINE;
     }
-    VkDescriptorImageInfo ii_smaa_src = { r->lin_sampler, smaa_src_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY };
-    VkWriteDescriptorSet pws[7];
-    memset(pws, 0, sizeof(pws));
-    for (int i = 0; i < 7; i++) { pws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; pws[i].descriptorCount = 1; }
-    pws[0].dstSet = r->ssao_ds; pws[0].dstBinding = 0; pws[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; pws[0].pImageInfo = &ii_depth;
-    pws[1].dstSet = r->ssao_ds; pws[1].dstBinding = 1; pws[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; pws[1].pBufferInfo = &ssao_bi;
-    pws[2].dstSet = r->mblur_ds; pws[2].dstBinding = 0; pws[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; pws[2].pImageInfo = &ii_hdr;
-    pws[3].dstSet = r->mblur_ds; pws[3].dstBinding = 1; pws[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; pws[3].pImageInfo = &ii_depth;
-    pws[4].dstSet = r->mblur_ds; pws[4].dstBinding = 2; pws[4].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; pws[4].pBufferInfo = &mblur_bi;
-    pws[5].dstSet = r->smaa_ds; pws[5].dstBinding = 0; pws[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; pws[5].pImageInfo = &ii_smaa_src;
-    pws[6].dstSet = r->smaa_ds; pws[6].dstBinding = 1; pws[6].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; pws[6].pBufferInfo = &smaa_bi;
-    g_vk.vkUpdateDescriptorSets(c->device, 7, pws, 0, NULL);
-
-    /* Ensure CSM & depth images are initialized cleanly even if caller omits CSM/PBR */
-    int want_csm = 0, want_pbr = 0, want_p3 = 0;
-    for (uint32_t p = 0; p < order_n; p++) {
-        if (order[p] == VL_R2_ORD_CSM) want_csm = 1;
-        if (order[p] == VL_R2_ORD_PBR) want_pbr = 1;
-        if (order[p] == VL_R2_ORD_BLOOM || order[p] == VL_R2_ORD_COMPOSITE) want_p3 = 1;
-    }
-    int do_p3 = (want_p3 && c->has_p3_pipelines);
-    if (do_p3) {
+    if (do_p3 || (want_comp && c->has_p3_pipelines)) {
         if ((rc = vl_ensure_p3_targets(c)) != VL_VK_OK) return rc;
         if ((rc = vl_ensure_buffer(c, &c->post_ubo_buf, 64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) != VL_VK_OK) return rc;
         if ((rc = vl_ensure_buffer(c, &c->post_h_ubo_buf, 64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) != VL_VK_OK) return rc;
@@ -1325,25 +1394,47 @@ int32_t vl_vk_render_r2_frame(uint64_t handle,
         pv[0] = 0.0f; pv[1] = 1.0f / (float)c->bloom_h;
         memcpy(c->post_h_ubo_buf.mapped, ph, 64);
         memcpy(c->post_v_ubo_buf.mapped, pv, 64);
+    }
 
+    VkImageView comp_scene_view = want_mblur ? r->mblur_view : r->hdr_view;
+    VkImageView comp_bloom_view = (do_p3 && c->bloom_a_view) ? c->bloom_a_view : r->zero_view;
+    VkImageView smaa_src_view = want_comp ? r->comp_view : comp_scene_view;
+    VkDescriptorImageInfo ii_comp_scene = { r->lin_sampler, comp_scene_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY };
+    VkDescriptorImageInfo ii_comp_bloom = { r->lin_sampler, comp_bloom_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY };
+    VkDescriptorImageInfo ii_comp_ssao  = { r->lin_sampler, r->ssao_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY };
+    VkDescriptorImageInfo ii_smaa_src   = { r->lin_sampler, smaa_src_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY };
+    VkWriteDescriptorSet pws[11];
+    memset(pws, 0, sizeof(pws));
+    for (int i = 0; i < 11; i++) { pws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; pws[i].descriptorCount = 1; }
+    pws[0].dstSet = r->ssao_ds; pws[0].dstBinding = 0; pws[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; pws[0].pImageInfo = &ii_depth;
+    pws[1].dstSet = r->ssao_ds; pws[1].dstBinding = 1; pws[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; pws[1].pBufferInfo = &ssao_bi;
+    pws[2].dstSet = r->mblur_ds; pws[2].dstBinding = 0; pws[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; pws[2].pImageInfo = &ii_hdr;
+    pws[3].dstSet = r->mblur_ds; pws[3].dstBinding = 1; pws[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; pws[3].pImageInfo = &ii_depth;
+    pws[4].dstSet = r->mblur_ds; pws[4].dstBinding = 2; pws[4].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; pws[4].pBufferInfo = &mblur_bi;
+    pws[5].dstSet = r->comp_r2_ds; pws[5].dstBinding = 0; pws[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; pws[5].pImageInfo = &ii_comp_scene;
+    pws[6].dstSet = r->comp_r2_ds; pws[6].dstBinding = 1; pws[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; pws[6].pImageInfo = &ii_comp_bloom;
+    pws[7].dstSet = r->comp_r2_ds; pws[7].dstBinding = 2; pws[7].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; pws[7].pImageInfo = &ii_comp_ssao;
+    pws[8].dstSet = r->comp_r2_ds; pws[8].dstBinding = 3; pws[8].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; pws[8].pBufferInfo = &smaa_bi;
+    pws[9].dstSet = r->smaa_ds; pws[9].dstBinding = 0; pws[9].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; pws[9].pImageInfo = &ii_smaa_src;
+    pws[10].dstSet = r->smaa_ds; pws[10].dstBinding = 1; pws[10].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; pws[10].pBufferInfo = &smaa_bi;
+    g_vk.vkUpdateDescriptorSets(c->device, 11, pws, 0, NULL);
+
+    if (do_p3) {
         VkDescriptorImageInfo ba_ii = { c->hdr_sampler, c->bloom_a_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY };
         VkDescriptorImageInfo bb_ii = { c->hdr_sampler, c->bloom_b_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY };
         VkDescriptorBufferInfo pu_bi = { c->post_ubo_buf.buf, 0, 64 };
         VkDescriptorBufferInfo ph_bi = { c->post_h_ubo_buf.buf, 0, 64 };
         VkDescriptorBufferInfo pv_bi = { c->post_v_ubo_buf.buf, 0, 64 };
-        VkWriteDescriptorSet bws[9];
+        VkWriteDescriptorSet bws[6];
         memset(bws, 0, sizeof(bws));
-        for (int i = 0; i < 9; i++) { bws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; bws[i].descriptorCount = 1; }
+        for (int i = 0; i < 6; i++) { bws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; bws[i].descriptorCount = 1; }
         bws[0].dstSet = c->bloom_ext_ds; bws[0].dstBinding = 0; bws[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; bws[0].pImageInfo = &ii_hdr;
         bws[1].dstSet = c->bloom_ext_ds; bws[1].dstBinding = 1; bws[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; bws[1].pBufferInfo = &pu_bi;
         bws[2].dstSet = c->bloom_blur_h_ds; bws[2].dstBinding = 0; bws[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; bws[2].pImageInfo = &ba_ii;
         bws[3].dstSet = c->bloom_blur_h_ds; bws[3].dstBinding = 1; bws[3].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; bws[3].pBufferInfo = &ph_bi;
         bws[4].dstSet = c->bloom_blur_v_ds; bws[4].dstBinding = 0; bws[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; bws[4].pImageInfo = &bb_ii;
         bws[5].dstSet = c->bloom_blur_v_ds; bws[5].dstBinding = 1; bws[5].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; bws[5].pBufferInfo = &pv_bi;
-        bws[6].dstSet = c->comp_fxaa_ds; bws[6].dstBinding = 0; bws[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; bws[6].pImageInfo = &ii_smaa_src;
-        bws[7].dstSet = c->comp_fxaa_ds; bws[7].dstBinding = 1; bws[7].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; bws[7].pImageInfo = &ba_ii;
-        bws[8].dstSet = c->comp_fxaa_ds; bws[8].dstBinding = 2; bws[8].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; bws[8].pBufferInfo = &pu_bi;
-        g_vk.vkUpdateDescriptorSets(c->device, 9, bws, 0, NULL);
+        g_vk.vkUpdateDescriptorSets(c->device, 6, bws, 0, NULL);
     }
 
     g_vk.vkResetCommandBuffer(c->cmd_buf, 0);
@@ -1491,7 +1582,11 @@ int32_t vl_vk_render_r2_frame(uint64_t handle,
             g_vk.vkCmdEndRenderPass(c->cmd_buf);
             has_hdr_written = 1;
         } else if (op == VL_R2_ORD_SSAO) {
-            (void)has_depth_written;
+            if (!has_depth_written) {
+                vl_set_err("SSAO requires initialized depth buffer");
+                g_vk.vkEndCommandBuffer(c->cmd_buf);
+                return VL_VK_ERR_INVALID_ARG;
+            }
             VkClearValue bc = {0};
             VkRenderPassBeginInfo rpbi = {0};
             rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -1506,8 +1601,13 @@ int32_t vl_vk_render_r2_frame(uint64_t handle,
             g_vk.vkCmdDraw(c->cmd_buf, 3, 1, 0, 0);
             g_vk.vkCmdEndRenderPass(c->cmd_buf);
             stats.draw_calls += 1u;
+            has_ssao_written = 1;
         } else if (op == VL_R2_ORD_MBLUR) {
-            (void)has_hdr_written;
+            if (!has_hdr_written || !has_depth_written) {
+                vl_set_err("MotionBlur requires initialized HDR and depth buffers");
+                g_vk.vkEndCommandBuffer(c->cmd_buf);
+                return VL_VK_ERR_INVALID_ARG;
+            }
             VkClearValue bc = {0};
             VkRenderPassBeginInfo rpbi = {0};
             rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -1557,13 +1657,31 @@ int32_t vl_vk_render_r2_frame(uint64_t handle,
             g_vk.vkCmdEndRenderPass(c->cmd_buf);
             stats.draw_calls += 3u;
             has_bloom_written = 1;
-        } else if (op == VL_R2_ORD_COMPOSITE && do_p3) {
+        } else if (op == VL_R2_ORD_COMPOSITE) {
+            if (!has_ssao_written) {
+                VkClearValue sc1 = {0};
+                sc1.color.float32[0] = 1.0f; sc1.color.float32[1] = 1.0f;
+                sc1.color.float32[2] = 1.0f; sc1.color.float32[3] = 1.0f;
+                VkRenderPassBeginInfo srp = {0};
+                srp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+                srp.renderPass = r->fs_hdr_rp; srp.framebuffer = r->ssao_fb;
+                srp.renderArea.extent.width = c->width; srp.renderArea.extent.height = c->height;
+                srp.clearValueCount = 1; srp.pClearValues = &sc1;
+                g_vk.vkCmdBeginRenderPass(c->cmd_buf, &srp, 0);
+                g_vk.vkCmdEndRenderPass(c->cmd_buf);
+                has_ssao_written = 1;
+            }
             if (!has_bloom_written) {
                 VkClearValue bc0 = {0};
                 VkRenderPassBeginInfo brp0 = {0};
                 brp0.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-                brp0.renderPass = c->bloom_rp; brp0.framebuffer = c->bloom_a_fb;
-                brp0.renderArea.extent.width = c->bloom_w; brp0.renderArea.extent.height = c->bloom_h;
+                if (do_p3 && c->bloom_a_fb) {
+                    brp0.renderPass = c->bloom_rp; brp0.framebuffer = c->bloom_a_fb;
+                    brp0.renderArea.extent.width = c->bloom_w; brp0.renderArea.extent.height = c->bloom_h;
+                } else {
+                    brp0.renderPass = r->fs_hdr_rp; brp0.framebuffer = r->zero_fb;
+                    brp0.renderArea.extent.width = 1; brp0.renderArea.extent.height = 1;
+                }
                 brp0.clearValueCount = 1; brp0.pClearValues = &bc0;
                 g_vk.vkCmdBeginRenderPass(c->cmd_buf, &brp0, 0);
                 g_vk.vkCmdEndRenderPass(c->cmd_buf);
@@ -1572,20 +1690,31 @@ int32_t vl_vk_render_r2_frame(uint64_t handle,
             VkClearValue bc = {0};
             VkRenderPassBeginInfo crp = {0};
             crp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-            crp.renderPass = c->comp_rp; crp.framebuffer = c->comp_fb;
+            crp.renderPass = want_smaa ? r->fs_rgba_rp : r->final_rp;
+            crp.framebuffer = want_smaa ? r->comp_fb : r->final_fb;
             crp.renderArea.extent.width = c->width; crp.renderArea.extent.height = c->height;
             crp.clearValueCount = 1; crp.pClearValues = &bc;
             g_vk.vkCmdBeginRenderPass(c->cmd_buf, &crp, 0);
             g_vk.vkCmdSetViewport(c->cmd_buf, 0, 1, &vp);
             g_vk.vkCmdSetScissor(c->cmd_buf, 0, 1, &sc);
-            g_vk.vkCmdBindPipeline(c->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, c->comp_fxaa_pipe);
-            g_vk.vkCmdBindDescriptorSets(c->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, c->comp_fxaa_layout, 0, 1, &c->comp_fxaa_ds, 0, NULL);
+            g_vk.vkCmdBindPipeline(c->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                   want_smaa ? r->comp_r2_pipe : r->comp_r2_final_pipe);
+            g_vk.vkCmdBindDescriptorSets(c->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, r->comp_r2_layout, 0, 1, &r->comp_r2_ds, 0, NULL);
             g_vk.vkCmdDraw(c->cmd_buf, 3, 1, 0, 0);
             g_vk.vkCmdEndRenderPass(c->cmd_buf);
             stats.draw_calls += 1u;
-            has_color_written = 1;
+            if (want_smaa) { has_comp_written = 1; } else { has_color_written = 1; }
         } else if (op == VL_R2_ORD_SMAA) {
-            (void)has_mblur_written;
+            if (want_comp && !has_comp_written) {
+                vl_set_err("SMAA requires composite target");
+                g_vk.vkEndCommandBuffer(c->cmd_buf);
+                return VL_VK_ERR_INVALID_ARG;
+            }
+            if (!want_comp && !has_hdr_written && !has_mblur_written) {
+                vl_set_err("SMAA requires initialized color input");
+                g_vk.vkEndCommandBuffer(c->cmd_buf);
+                return VL_VK_ERR_INVALID_ARG;
+            }
             VkClearValue bc = {0};
             VkRenderPassBeginInfo rpbi = {0};
             rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -1848,6 +1977,21 @@ int32_t vl_vk_reload_shader_spv(uint64_t handle, uint32_t slot_kind,
         g_vk.vkDestroyPipeline(c->device, r->mblur_pipe, NULL);
         g_vk.vkDestroyShaderModule(c->device, r->mblur_f_mod, NULL);
         r->mblur_pipe = np; r->mblur_f_mod = nm;
+        return VL_VK_OK;
+    }
+    if (slot_kind == VL_R2_RELOAD_COMP_R2_FRAG) {
+        VkPipeline np = 0, npf = 0;
+        if ((rc = vl_r2_build_fs_pipe(c, r->fs_v_mod, nm, r->comp_r2_layout, r->fs_rgba_rp, &np)) != VL_VK_OK) {
+            g_vk.vkDestroyShaderModule(c->device, nm, NULL); return rc;
+        }
+        if ((rc = vl_r2_build_fs_pipe(c, r->fs_v_mod, nm, r->comp_r2_layout, r->final_rp, &npf)) != VL_VK_OK) {
+            g_vk.vkDestroyPipeline(c->device, np, NULL);
+            g_vk.vkDestroyShaderModule(c->device, nm, NULL); return rc;
+        }
+        g_vk.vkDestroyPipeline(c->device, r->comp_r2_pipe, NULL);
+        g_vk.vkDestroyPipeline(c->device, r->comp_r2_final_pipe, NULL);
+        g_vk.vkDestroyShaderModule(c->device, r->comp_r2_f_mod, NULL);
+        r->comp_r2_pipe = np; r->comp_r2_final_pipe = npf; r->comp_r2_f_mod = nm;
         return VL_VK_OK;
     }
     if (slot_kind == VL_R2_RELOAD_SMAA_FRAG) {
@@ -2182,6 +2326,12 @@ int32_t vl_vk_render_skinned_morph(uint64_t handle,
     }
     int vrc = vl_validate_draw_inputs(VL_SKIN_VERTEX_STRIDE, sv3d, sv3d_bytes, i3d, i3d_count, NULL, 0);
     if (vrc != VL_VK_OK) return vrc;
+    uint64_t vert_count = (uint64_t)(sv3d_bytes / VL_SKIN_VERTEX_STRIDE);
+    uint64_t min_morph_bytes = vert_count * 64ULL;
+    if ((uint64_t)morph_deltas_bytes < min_morph_bytes) {
+        vl_set_err("morph_deltas buffer smaller than vertex_count * 64 bytes");
+        return VL_VK_ERR_INVALID_ARG;
+    }
 
     uint64_t t0 = vl_now_us();
     int rc;
