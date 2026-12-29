@@ -7,7 +7,7 @@
       name: "Aether Caldera",
       eye: [-8.5, 6.4, 26.5],
       target: [0.5, 8.6, -6.0],
-      sunDir: [0.72, 0.33, 0.61],
+      sunDir: [0.58, 0.56, 0.59],
       exposure: 1.15,
       fovDeg: 52,
       waterLevel: 0.0,
@@ -281,7 +281,7 @@ float sdCapsule(vec3 p, vec3 a, vec3 b, float r) {
 // Returns vec2(distance, materialId)
 //   mat 0 = rock/cliff, 1 = boulder/basalt, 2 = canyon sandstone, 3 = alpine horn
 // =========================================================================
-vec2 mapCaldera(vec3 p, bool fast) {
+vec2 mapCaldera(vec3 p, bool fast, bool conePad) {
   int oct = fast ? 3 : 5;
   vec2 xz = p.xz;
   float r = length(xz);
@@ -290,8 +290,9 @@ vec2 mapCaldera(vec3 p, bool fast) {
   float basin = smoothstep(24.0, 56.0, r) * 24.0;
   float rimPeak = smoothstep(48.0, 120.0, r) * (34.0 + 30.0 * ridged2(xz * 0.015 + vec2(3.1, 1.7), oct));
   float backRange = smoothstep(28.0, 135.0, -p.z) * (46.0 * ridged2(xz * 0.018 + vec2(7.4, -2.3), oct) + 12.0);
-  // Keep front camera corridor open toward the lagoon.
-  float frontOpen = 1.0 - 0.80 * smoothstep(20.0, 48.0, p.z) * exp(-(p.x * p.x) * 0.0009);
+  // Keep front camera corridor & front-right sun notch open so golden sunlight pours onto the arch & lagoon.
+  float sunNotch = smoothstep(0.0, 28.0, p.x) * smoothstep(-4.0, 32.0, p.z) * 0.88;
+  float frontOpen = 1.0 - max(0.80 * smoothstep(20.0, 48.0, p.z) * exp(-(p.x * p.x) * 0.0009), sunNotch);
   float baseH = -3.8 + (basin + rimPeak) * frontOpen + backRange;
   // Soft undulating hills & shoreline ledges.
   baseH += (fbm2(xz * 0.045 + vec2(1.2, 4.1), oct) - 0.35) * (4.0 + 0.14 * r);
@@ -306,16 +307,16 @@ vec2 mapCaldera(vec3 p, bool fast) {
   float dUnder = 1.0 - smoothstep(-10.0, 12.0, ap.y);
   float archStrata = fast ? 0.0 : (sin(ap.y * 1.65 + noise2(ap.xz * 0.16) * 2.2) * 0.28);
   dArch = dArch * 0.72 + warp * 0.55 + archStrata;
-  // Conservative lower bound in fast mode so Pass 1 never misses arch displacement.
-  if (fast) dArch -= 2.4;
+  // Conservative lower bound ONLY in conePad mode so Pass 1 never misses arch displacement.
+  if (conePad) dArch -= 2.4;
   // Anchor twin rocky buttresses dipping cleanly into the lagoon.
   vec3 bpL = p - vec3(-17.8, 3.0, -6.5);
   vec3 bpR = p - vec3(17.8, 3.5, -5.5);
   float buttL = sdEllipsoid(bpL, vec3(7.5, 11.0, 7.2)) * 0.78;
   float buttR = sdEllipsoid(bpR, vec3(8.0, 12.0, 7.5)) * 0.78;
   float dHero = smin(dArch, smin(buttL, buttR, 3.5), 2.8);
-  dHero = max(dHero, -sdEllipsoid(p - vec3(0.0, 4.2, -6.0), vec3(12.2, 11.8, 12.0)) + (fast ? -1.4 : warp * 0.28));
-  if (fast) dHero -= 0.4 * dUnder;
+  dHero = max(dHero, -sdEllipsoid(p - vec3(0.0, 4.2, -6.0), vec3(12.2, 11.8, 12.0)) + (conePad ? -1.4 : (fast ? 0.0 : warp * 0.28)));
+  if (conePad) dHero -= 0.4 * dUnder;
 
   // Foreground weathered mossy boulders for depth parallax & lagoon reflections.
   float b1 = sdEllipsoid(p - vec3(-12.5, 0.35, 18.5), vec3(4.2, 2.35, 3.3)) * 0.75;
@@ -325,18 +326,18 @@ vec2 mapCaldera(vec3 p, bool fast) {
   float dBoulders = min(min(b1, b2), min(b3, b4));
   if (!fast) {
     dBoulders += (fbm3(p * 0.35, 2) - 0.5) * 0.95;
-  } else {
+  } else if (conePad) {
     dBoulders -= 0.85;
   }
 
   float d = smin(dTerr, dHero, 2.6);
   float mat = (dBoulders < d) ? 1.0 : 0.0;
   d = smin(d, dBoulders, 1.0);
-  if (fast) d -= 1.35;
+  if (conePad) d -= 1.35;
   return vec2(d, mat);
 }
 
-vec2 mapMatterhorn(vec3 p, bool fast) {
+vec2 mapMatterhorn(vec3 p, bool fast, bool conePad) {
   int oct = fast ? 3 : 6;
   vec2 xz = p.xz;
 
@@ -374,16 +375,16 @@ vec2 mapMatterhorn(vec3 p, bool fast) {
   float dB = min(b1, b2);
   if (!fast) {
     dB += (fbm3(p * 0.36, 2) - 0.5) * 0.85;
-  } else {
+  } else if (conePad) {
     dB -= 1.65;
   }
   float mat = (dB < d) ? 1.0 : 3.0;
   d = smin(d, dB, 0.9);
-  if (fast) d -= 1.1;
+  if (conePad) d -= 1.1;
   return vec2(d, mat);
 }
 
-vec2 mapCanyon(vec3 p, bool fast) {
+vec2 mapCanyon(vec3 p, bool fast, bool conePad) {
   int oct = fast ? 3 : 5;
   vec2 xz = p.xz;
 
@@ -412,28 +413,28 @@ vec2 mapCanyon(vec3 p, bool fast) {
   if (!fast) {
     float strata = sin(p.y * 2.1 + noise2(p.xz * 0.14) * 2.0) * 0.32;
     heroArch += (fbm3(p * 0.14, 3) - 0.5) * 2.1 + strata;
-  } else {
+  } else if (conePad) {
     heroArch -= 1.8;
   }
 
   // Secondary smaller canyon bridge further back.
   vec3 ap2 = p - vec3(10.0, 5.5, -42.0);
   float arch2 = sdTorus(vec3(ap2.x * 0.85, ap2.z * 1.2, ap2.y * 0.9), vec2(11.5, 2.8)) * 0.75;
-  if (fast) arch2 -= 1.2;
+  if (conePad) arch2 -= 1.2;
 
   // Scattered red-rock boulders.
   float rb1 = sdEllipsoid(p - vec3(-9.0, 1.3, 22.0), vec3(3.4, 2.1, 2.8)) * 0.76;
   float rb2 = sdEllipsoid(p - vec3(11.5, 1.8, 16.0), vec3(4.2, 2.6, 3.2)) * 0.76;
   float dRocks = min(rb1, rb2);
-  if (!fast) dRocks += (fbm3(p * 0.35, 2) - 0.5) * 0.7; else dRocks -= 0.6;
+  if (!fast) dRocks += (fbm3(p * 0.35, 2) - 0.5) * 0.7; else if (conePad) dRocks -= 0.6;
 
   d = smin(d, min(heroArch, arch2), 2.2);
   d = smin(d, dRocks, 0.9);
-  if (fast) d -= 1.55;
+  if (conePad) d -= 1.55;
   return vec2(d, 2.0);
 }
 
-float sdFloatingIsland(vec3 p, vec3 center, vec3 rad, float rootLen, bool fast) {
+float sdFloatingIsland(vec3 p, vec3 center, vec3 rad, float rootLen, bool fast, bool conePad) {
   vec3 q = p - center;
   // Flat mossy crown.
   float top = sdEllipsoid(vec3(q.x, max(q.y, 0.0) * 2.1, q.z), rad);
@@ -450,36 +451,36 @@ float sdFloatingIsland(vec3 p, vec3 center, vec3 rad, float rootLen, bool fast) 
   }
   if (!fast) {
     d += (fbm3(p * 0.12, 3) - 0.5) * 2.4;
-  } else {
+  } else if (conePad) {
     d -= 1.85;
   }
   return d * 0.68;
 }
 
-vec2 mapArchipelago(vec3 p, bool fast) {
+vec2 mapArchipelago(vec3 p, bool fast, bool conePad) {
   // Main central monolith spire island.
-  float i0 = sdFloatingIsland(p, vec3(0.0, 18.0, -8.0), vec3(13.5, 5.5, 11.5), 24.0, fast);
+  float i0 = sdFloatingIsland(p, vec3(0.0, 18.0, -8.0), vec3(13.5, 5.5, 11.5), 24.0, fast, conePad);
   // Side sanctuary island linked by a natural basalt arch bridge.
-  float i1 = sdFloatingIsland(p, vec3(24.0, 14.5, -2.0), vec3(8.5, 4.2, 7.8), 18.0, fast);
-  float i2 = sdFloatingIsland(p, vec3(-22.0, 22.0, -24.0), vec3(9.5, 4.8, 8.2), 20.0, fast);
-  float i3 = sdFloatingIsland(p, vec3(8.0, 26.0, -48.0), vec3(12.0, 5.5, 10.0), 26.0, fast);
+  float i1 = sdFloatingIsland(p, vec3(24.0, 14.5, -2.0), vec3(8.5, 4.2, 7.8), 18.0, fast, conePad);
+  float i2 = sdFloatingIsland(p, vec3(-22.0, 22.0, -24.0), vec3(9.5, 4.8, 8.2), 20.0, fast, conePad);
+  float i3 = sdFloatingIsland(p, vec3(8.0, 26.0, -48.0), vec3(12.0, 5.5, 10.0), 26.0, fast, conePad);
   // Smaller floating rock shards catching golden rim light.
-  float s1 = sdFloatingIsland(p, vec3(-11.0, 13.0, 16.0), vec3(3.4, 2.2, 3.0), 7.5, fast);
-  float s2 = sdFloatingIsland(p, vec3(14.0, 23.0, 10.0), vec3(2.8, 1.8, 2.6), 6.5, fast);
-  float s3 = sdFloatingIsland(p, vec3(-5.0, 29.0, 12.0), vec3(2.2, 1.4, 2.0), 5.0, fast);
+  float s1 = sdFloatingIsland(p, vec3(-11.0, 13.0, 16.0), vec3(3.4, 2.2, 3.0), 7.5, fast, conePad);
+  float s2 = sdFloatingIsland(p, vec3(14.0, 23.0, 10.0), vec3(2.8, 1.8, 2.6), 6.5, fast, conePad);
+  float s3 = sdFloatingIsland(p, vec3(-5.0, 29.0, 12.0), vec3(2.2, 1.4, 2.0), 5.0, fast, conePad);
   // Natural basalt arch bridge connecting main island & side sanctuary.
   float brArc = 2.8 * sin(clamp((p.x - 9.5) / 8.0, 0.0, 1.0) * PI);
   float bridge = abs(p.y - (15.2 + brArc * 0.45)) - 1.1;
   bridge = max(bridge, sdCapsule(p, vec3(9.5, 16.2, -5.0), vec3(17.5, 14.2, -2.5), 2.8));
-  if (!fast) bridge += (fbm3(p * 0.35, 2) - 0.5) * 0.6; else bridge -= 0.5;
+  if (!fast) bridge += (fbm3(p * 0.35, 2) - 0.5) * 0.6; else if (conePad) bridge -= 0.5;
 
   float d = min(min(min(i0, i1), min(i2, i3)), min(min(s1, s2), s3));
   d = smin(d, bridge, 1.6);
-  if (fast) d -= 0.6;
+  if (conePad) d -= 0.6;
   return vec2(d, 1.0);
 }
 
-vec2 mapFjord(vec3 p, bool fast) {
+vec2 mapFjord(vec3 p, bool fast, bool conePad) {
   int oct = fast ? 3 : 5;
   vec2 xz = p.xz;
   // Winding dramatic fjord channel around x = sin(z * 0.025) * 10.
@@ -502,23 +503,27 @@ vec2 mapFjord(vec3 p, bool fast) {
   // Taper sea stack tops flat with basalt column grooves.
   if (!fast) {
     dStacks += (fbm3(p * 0.22, 3) - 0.5) * 1.6 + sin(p.x * 2.3 + p.z * 2.3) * 0.34;
-  } else {
+  } else if (conePad) {
     dStacks -= 1.45;
   }
 
   float mat = (dStacks < d) ? 1.0 : 0.0;
   d = smin(d, dStacks, 1.8);
-  if (fast) d -= 1.35;
+  if (conePad) d -= 1.35;
   return vec2(d, mat);
 }
 
-vec2 mapScene(vec3 p, bool fast) {
+vec2 mapSceneEx(vec3 p, bool fast, bool conePad) {
   int sc = int(u11.x + 0.5);
-  if (sc == 1) return mapMatterhorn(p, fast);
-  if (sc == 2) return mapCanyon(p, fast);
-  if (sc == 3) return mapArchipelago(p, fast);
-  if (sc == 4) return mapFjord(p, fast);
-  return mapCaldera(p, fast);
+  if (sc == 1) return mapMatterhorn(p, fast, conePad);
+  if (sc == 2) return mapCanyon(p, fast, conePad);
+  if (sc == 3) return mapArchipelago(p, fast, conePad);
+  if (sc == 4) return mapFjord(p, fast, conePad);
+  return mapCaldera(p, fast, conePad);
+}
+
+vec2 mapScene(vec3 p, bool fast) {
+  return mapSceneEx(p, fast, false);
 }
 
 float getWaterLevel() {
@@ -770,7 +775,7 @@ void main() {
 
   for (int i = 0; i < 68; i++) {
     if (i >= maxSteps || t >= marchLimit) break;
-    float d = mapScene(eye + rd * t, true).x;
+    float d = mapSceneEx(eye + rd * t, true, true).x;
     float coneR = t * coneK + 0.18;
     if (d <= coneR) {
       tSafe = max(0.0, t - coneR * 1.45 - 0.55);
@@ -838,7 +843,7 @@ vec3 microBump(vec3 p, vec3 n, float t, int sc, out float crackAO) {
 // Soft penumbra raymarched sun shadow using coarse 3-octave SDF.
 float softShadow(vec3 ro, vec3 rd, float maxT, int steps) {
   float res = 1.0;
-  float t = 0.12;
+  float t = 0.45;
   float ph = 1e10;
   float k = 12.0;
   for (int i = 0; i < 14; i++) {
@@ -849,7 +854,7 @@ float softShadow(vec3 ro, vec3 rd, float maxT, int steps) {
     float d = sqrt(max(h * h - y * y, 0.0));
     res = min(res, k * d / max(0.001, t - y));
     ph = h;
-    t += clamp(h * 1.15, 0.16, 3.2);
+    t += clamp(h * 1.15, 0.28, 3.6);
   }
   return clamp(res, 0.0, 1.0);
 }
@@ -987,7 +992,7 @@ vec3 shadeSolid(vec3 p, vec3 rd, float t, float matId, vec3 sunDir, int sc, floa
   vec3 skyAmb = mix(vec3(0.28, 0.44, 0.74), vec3(0.30, 0.36, 0.58), golden);
   vec3 bounceCol = (sc == 2) ? vec3(0.32, 0.16, 0.09) : (sc == 3) ? vec3(0.48, 0.22, 0.09) : vec3(0.18, 0.16, 0.13);
 
-  float sh = (ndl > 0.001) ? softShadow(p + geomN * 0.10, sunDir, 64.0, shSteps) : 0.0;
+  float sh = (ndl > 0.001) ? softShadow(p + geomN * 0.35, sunDir, 68.0, shSteps) : 0.0;
   float ao = calcAO(p, geomN) * crackAO;
 
   // GGX specular microfacet (strictly matte on dry rock, sharp on snow & wet waterline).
@@ -1009,7 +1014,7 @@ vec3 shadeSolid(vec3 p, vec3 rd, float t, float matId, vec3 sunDir, int sc, floa
 
   vec3 diff = mat.albedo * sunCol * ndl * sh;
   float skyWrap = 0.22 + 0.78 * clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-  vec3 hemi = mix(bounceCol, skyAmb, skyWrap);
+  vec3 hemi = mix(bounceCol, skyAmb, skyWrap) * 1.35;
   // Subtle directional skylight keeps shadowed rock facets chiseled instead of flat dark cutouts.
   vec3 rimSky = skyAmb * (0.25 * max(dot(n, normalize(vec3(-sunDir.x, 0.65, -sunDir.z))), 0.0));
   vec3 ambient = mat.albedo * (hemi + rimSky) * pow(max(ao, 0.0), 1.25) + sss;
@@ -1019,7 +1024,7 @@ vec3 shadeSolid(vec3 p, vec3 rd, float t, float matId, vec3 sunDir, int sc, floa
 
 // Smooth rotated FBM wave height (zero periodic grid Moire!).
 float waterHeight(vec2 p, float time, int sc, float dist) {
-  float amp = (sc == 4) ? 0.085 : 0.052;
+  float amp = (sc == 4) ? 0.119 : 0.073;
   float h = 0.0;
   float f = 0.24;
   float a = amp;
@@ -1545,14 +1550,15 @@ fn sdCapsule(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f32) -> f32 {
   return length(pa - ba * h) - r;
 }
 
-fn mapCaldera(p: vec3<f32>, fast: bool) -> vec2<f32> {
+fn mapCaldera(p: vec3<f32>, fast: bool, conePad: bool) -> vec2<f32> {
   let oct = select(5, 3, fast);
   let xz = p.xz;
   let r = length(xz);
   let basin = smoothstep(24.0, 56.0, r) * 24.0;
   let rimPeak = smoothstep(48.0, 120.0, r) * (34.0 + 30.0 * ridged2(xz * 0.015 + vec2<f32>(3.1, 1.7), oct));
   let backRange = smoothstep(28.0, 135.0, -p.z) * (46.0 * ridged2(xz * 0.018 + vec2<f32>(7.4, -2.3), oct) + 12.0);
-  let frontOpen = 1.0 - 0.80 * smoothstep(20.0, 48.0, p.z) * exp(-(p.x * p.x) * 0.0009);
+  let sunNotch = smoothstep(0.0, 28.0, p.x) * smoothstep(-4.0, 32.0, p.z) * 0.88;
+  let frontOpen = 1.0 - max(0.80 * smoothstep(20.0, 48.0, p.z) * exp(-(p.x * p.x) * 0.0009), sunNotch);
   var baseH = -3.8 + (basin + rimPeak) * frontOpen + backRange;
   baseH = baseH + (fbm2(xz * 0.045 + vec2<f32>(1.2, 4.1), oct) - 0.35) * (4.0 + 0.14 * r);
   let dTerr = (p.y - baseH) * 0.54;
@@ -1563,27 +1569,28 @@ fn mapCaldera(p: vec3<f32>, fast: bool) -> vec2<f32> {
   var dArch = sdTorus(vec3<f32>(arcP.x, arcP.z, arcP.y), vec2<f32>(16.2, 4.6));
   let dUnder = 1.0 - smoothstep(-10.0, 12.0, ap.y);
   let archStrata = select(sin(ap.y * 1.65 + noise2(ap.xz * 0.16) * 2.2) * 0.28, 0.0, fast);
-  dArch = dArch * 0.72 + warp * 0.55 + archStrata - select(0.0, 2.4, fast);
+  dArch = dArch * 0.72 + warp * 0.55 + archStrata - select(0.0, 2.4, conePad);
   let buttL = sdEllipsoid(p - vec3<f32>(-17.8, 3.0, -6.5), vec3<f32>(7.5, 11.0, 7.2)) * 0.78;
   let buttR = sdEllipsoid(p - vec3<f32>(17.8, 3.5, -5.5), vec3<f32>(8.0, 12.0, 7.5)) * 0.78;
   var dHero = smin(dArch, smin(buttL, buttR, 3.5), 2.8);
-  dHero = max(dHero, -sdEllipsoid(p - vec3<f32>(0.0, 4.2, -6.0), vec3<f32>(12.2, 11.8, 12.0)) + select(warp * 0.28, -1.4, fast));
-  if (fast) { dHero = dHero - 0.4 * dUnder; }
+  let cutPad = select(select(warp * 0.28, 0.0, fast), -1.4, conePad);
+  dHero = max(dHero, -sdEllipsoid(p - vec3<f32>(0.0, 4.2, -6.0), vec3<f32>(12.2, 11.8, 12.0)) + cutPad);
+  if (conePad) { dHero = dHero - 0.4 * dUnder; }
 
   let b1 = sdEllipsoid(p - vec3<f32>(-12.5, 0.35, 18.5), vec3<f32>(4.2, 2.35, 3.3)) * 0.75;
   let b2 = sdEllipsoid(p - vec3<f32>(10.8, 0.5, 16.5), vec3<f32>(5.0, 2.8, 3.8)) * 0.75;
   let b3 = sdEllipsoid(p - vec3<f32>(15.5, 1.0, 6.0), vec3<f32>(6.2, 4.2, 5.0)) * 0.75;
   let b4 = sdEllipsoid(p - vec3<f32>(-16.0, 0.1, 10.5), vec3<f32>(3.4, 1.65, 2.8)) * 0.75;
   var dBoulders = min(min(b1, b2), min(b3, b4));
-  dBoulders = dBoulders + select((fbm3(p * 0.35, 2) - 0.5) * 0.95, -0.85, fast);
+  dBoulders = dBoulders + select(select((fbm3(p * 0.35, 2) - 0.5) * 0.95, 0.0, fast), -0.85, conePad);
 
   var d = smin(dTerr, dHero, 2.6);
   let mat = select(0.0, 1.0, dBoulders < d);
-  d = smin(d, dBoulders, 1.0) - select(0.0, 1.35, fast);
+  d = smin(d, dBoulders, 1.0) - select(0.0, 1.35, conePad);
   return vec2<f32>(d, mat);
 }
 
-fn mapMatterhorn(p: vec3<f32>, fast: bool) -> vec2<f32> {
+fn mapMatterhorn(p: vec3<f32>, fast: bool, conePad: bool) -> vec2<f32> {
   let oct = select(6, 3, fast);
   let xz = p.xz;
   let dv = xz - vec2<f32>(-4.0, 32.0);
@@ -1607,13 +1614,13 @@ fn mapMatterhorn(p: vec3<f32>, fast: bool) -> vec2<f32> {
   var d = (p.y - h) * 0.44;
   let b1 = sdEllipsoid(p - vec3<f32>(-16.0, 1.8, 38.0), vec3<f32>(4.5, 2.1, 3.4)) * 0.72;
   let b2 = sdEllipsoid(p - vec3<f32>(14.0, 1.7, 30.0), vec3<f32>(5.2, 2.4, 3.8)) * 0.72;
-  var dB = min(b1, b2) + select((fbm3(p * 0.36, 2) - 0.5) * 0.85, -1.65, fast);
+  var dB = min(b1, b2) + select(select((fbm3(p * 0.36, 2) - 0.5) * 0.85, 0.0, fast), -1.65, conePad);
   let mat = select(3.0, 1.0, dB < d);
-  d = smin(d, dB, 0.9) - select(0.0, 1.1, fast);
+  d = smin(d, dB, 0.9) - select(0.0, 1.1, conePad);
   return vec2<f32>(d, mat);
 }
 
-fn mapCanyon(p: vec3<f32>, fast: bool) -> vec2<f32> {
+fn mapCanyon(p: vec3<f32>, fast: bool, conePad: bool) -> vec2<f32> {
   let oct = select(5, 3, fast);
   let xz = p.xz;
   let dune = sin(xz.x * 0.09 + noise2(xz * 0.04) * 3.0) * 1.15 + fbm2(xz * 0.035, oct) * 2.8;
@@ -1632,18 +1639,18 @@ fn mapCanyon(p: vec3<f32>, fast: bool) -> vec2<f32> {
   let pL = sdRoundBox(p - vec3<f32>(-16.5, 8.0, -10.0), vec3<f32>(4.5, 11.0, 5.2), 1.6);
   let pR = sdRoundBox(p - vec3<f32>(14.5, 7.5, -10.0), vec3<f32>(5.0, 10.5, 5.5), 1.8);
   var heroArch = smin(dArch, min(pL, pR), 2.8);
-  heroArch = heroArch + select((fbm3(p * 0.14, 3) - 0.5) * 2.1 + sin(p.y * 2.1 + noise2(p.xz * 0.14) * 2.0) * 0.32, -1.8, fast);
+  heroArch = heroArch + select(select((fbm3(p * 0.14, 3) - 0.5) * 2.1 + sin(p.y * 2.1 + noise2(p.xz * 0.14) * 2.0) * 0.32, 0.0, fast), -1.8, conePad);
   let ap2 = p - vec3<f32>(10.0, 5.5, -42.0);
-  let arch2 = sdTorus(vec3<f32>(ap2.x * 0.85, ap2.z * 1.2, ap2.y * 0.9), vec2<f32>(11.5, 2.8)) * 0.75 - select(0.0, 1.2, fast);
+  let arch2 = sdTorus(vec3<f32>(ap2.x * 0.85, ap2.z * 1.2, ap2.y * 0.9), vec2<f32>(11.5, 2.8)) * 0.75 - select(0.0, 1.2, conePad);
   let rb1 = sdEllipsoid(p - vec3<f32>(-9.0, 1.3, 22.0), vec3<f32>(3.4, 2.1, 2.8)) * 0.76;
   let rb2 = sdEllipsoid(p - vec3<f32>(11.5, 1.8, 16.0), vec3<f32>(4.2, 2.6, 3.2)) * 0.76;
-  let dRocks = min(rb1, rb2) + select((fbm3(p * 0.35, 2) - 0.5) * 0.7, -0.6, fast);
+  let dRocks = min(rb1, rb2) + select(select((fbm3(p * 0.35, 2) - 0.5) * 0.7, 0.0, fast), -0.6, conePad);
   d = smin(d, min(heroArch, arch2), 2.2);
-  d = smin(d, dRocks, 0.9) - select(0.0, 1.55, fast);
+  d = smin(d, dRocks, 0.9) - select(0.0, 1.55, conePad);
   return vec2<f32>(d, 2.0);
 }
 
-fn sdFloatingIsland(p: vec3<f32>, center: vec3<f32>, rad: vec3<f32>, rootLen: f32, fast: bool) -> f32 {
+fn sdFloatingIsland(p: vec3<f32>, center: vec3<f32>, rad: vec3<f32>, rootLen: f32, fast: bool, conePad: bool) -> f32 {
   let q = p - center;
   let top = sdEllipsoid(vec3<f32>(q.x, max(q.y, 0.0) * 2.1, q.z), rad);
   let taper = clamp(1.0 + q.y / max(rootLen, 1.0), 0.14, 1.0);
@@ -1654,27 +1661,27 @@ fn sdFloatingIsland(p: vec3<f32>, center: vec3<f32>, rad: vec3<f32>, rootLen: f3
     let ang = atan2(q.z, q.x);
     d = d + sin(ang * 5.0 + center.x) * 0.45 * clamp(-q.y / rootLen, 0.0, 1.0);
   }
-  d = d + select((fbm3(p * 0.12, 3) - 0.5) * 2.4, -1.85, fast);
+  d = d + select(select((fbm3(p * 0.12, 3) - 0.5) * 2.4, 0.0, fast), -1.85, conePad);
   return d * 0.68;
 }
 
-fn mapArchipelago(p: vec3<f32>, fast: bool) -> vec2<f32> {
-  let i0 = sdFloatingIsland(p, vec3<f32>(0.0, 18.0, -8.0), vec3<f32>(13.5, 5.5, 11.5), 24.0, fast);
-  let i1 = sdFloatingIsland(p, vec3<f32>(24.0, 14.5, -2.0), vec3<f32>(8.5, 4.2, 7.8), 18.0, fast);
-  let i2 = sdFloatingIsland(p, vec3<f32>(-22.0, 22.0, -24.0), vec3<f32>(9.5, 4.8, 8.2), 20.0, fast);
-  let i3 = sdFloatingIsland(p, vec3<f32>(8.0, 26.0, -48.0), vec3<f32>(12.0, 5.5, 10.0), 26.0, fast);
-  let s1 = sdFloatingIsland(p, vec3<f32>(-11.0, 13.0, 16.0), vec3<f32>(3.4, 2.2, 3.0), 7.5, fast);
-  let s2 = sdFloatingIsland(p, vec3<f32>(14.0, 23.0, 10.0), vec3<f32>(2.8, 1.8, 2.6), 6.5, fast);
-  let s3 = sdFloatingIsland(p, vec3<f32>(-5.0, 29.0, 12.0), vec3<f32>(2.2, 1.4, 2.0), 5.0, fast);
+fn mapArchipelago(p: vec3<f32>, fast: bool, conePad: bool) -> vec2<f32> {
+  let i0 = sdFloatingIsland(p, vec3<f32>(0.0, 18.0, -8.0), vec3<f32>(13.5, 5.5, 11.5), 24.0, fast, conePad);
+  let i1 = sdFloatingIsland(p, vec3<f32>(24.0, 14.5, -2.0), vec3<f32>(8.5, 4.2, 7.8), 18.0, fast, conePad);
+  let i2 = sdFloatingIsland(p, vec3<f32>(-22.0, 22.0, -24.0), vec3<f32>(9.5, 4.8, 8.2), 20.0, fast, conePad);
+  let i3 = sdFloatingIsland(p, vec3<f32>(8.0, 26.0, -48.0), vec3<f32>(12.0, 5.5, 10.0), 26.0, fast, conePad);
+  let s1 = sdFloatingIsland(p, vec3<f32>(-11.0, 13.0, 16.0), vec3<f32>(3.4, 2.2, 3.0), 7.5, fast, conePad);
+  let s2 = sdFloatingIsland(p, vec3<f32>(14.0, 23.0, 10.0), vec3<f32>(2.8, 1.8, 2.6), 6.5, fast, conePad);
+  let s3 = sdFloatingIsland(p, vec3<f32>(-5.0, 29.0, 12.0), vec3<f32>(2.2, 1.4, 2.0), 5.0, fast, conePad);
   let brArc = 2.8 * sin(clamp((p.x - 9.5) / 8.0, 0.0, 1.0) * PI);
   var bridge = max(abs(p.y - (15.2 + brArc * 0.45)) - 1.1, sdCapsule(p, vec3<f32>(9.5, 16.2, -5.0), vec3<f32>(17.5, 14.2, -2.5), 2.8));
-  bridge = bridge + select((fbm3(p * 0.35, 2) - 0.5) * 0.6, -0.5, fast);
+  bridge = bridge + select(select((fbm3(p * 0.35, 2) - 0.5) * 0.6, 0.0, fast), -0.5, conePad);
   var d = min(min(min(i0, i1), min(i2, i3)), min(min(s1, s2), s3));
-  d = smin(d, bridge, 1.6) - select(0.0, 0.6, fast);
+  d = smin(d, bridge, 1.6) - select(0.0, 0.6, conePad);
   return vec2<f32>(d, 1.0);
 }
 
-fn mapFjord(p: vec3<f32>, fast: bool) -> vec2<f32> {
+fn mapFjord(p: vec3<f32>, fast: bool, conePad: bool) -> vec2<f32> {
   let oct = select(5, 3, fast);
   let xz = p.xz;
   let chan = abs(xz.x - sin(xz.y * 0.024) * 9.0);
@@ -1689,19 +1696,23 @@ fn mapFjord(p: vec3<f32>, fast: bool) -> vec2<f32> {
   let st3 = sdCapsule(p, vec3<f32>(-16.0, -2.0, -48.0), vec3<f32>(-15.5, 34.0, -47.0), 6.5);
   let st4 = sdCapsule(p, vec3<f32>(5.5, -2.0, 14.0), vec3<f32>(5.5, 6.2, 14.0), 2.8);
   var dStacks = min(min(st1, st2), min(st3, st4));
-  dStacks = dStacks + select((fbm3(p * 0.22, 3) - 0.5) * 1.6 + sin(p.x * 2.3 + p.z * 2.3) * 0.34, -1.45, fast);
+  dStacks = dStacks + select(select((fbm3(p * 0.22, 3) - 0.5) * 1.6 + sin(p.x * 2.3 + p.z * 2.3) * 0.34, 0.0, fast), -1.45, conePad);
   let mat = select(0.0, 1.0, dStacks < d);
-  d = smin(d, dStacks, 1.8) - select(0.0, 1.35, fast);
+  d = smin(d, dStacks, 1.8) - select(0.0, 1.35, conePad);
   return vec2<f32>(d, mat);
 }
 
-fn mapScene(p: vec3<f32>, fast: bool) -> vec2<f32> {
+fn mapSceneEx(p: vec3<f32>, fast: bool, conePad: bool) -> vec2<f32> {
   let sc = i32(U.u11.x + 0.5);
-  if (sc == 1) { return mapMatterhorn(p, fast); }
-  if (sc == 2) { return mapCanyon(p, fast); }
-  if (sc == 3) { return mapArchipelago(p, fast); }
-  if (sc == 4) { return mapFjord(p, fast); }
-  return mapCaldera(p, fast);
+  if (sc == 1) { return mapMatterhorn(p, fast, conePad); }
+  if (sc == 2) { return mapCanyon(p, fast, conePad); }
+  if (sc == 3) { return mapArchipelago(p, fast, conePad); }
+  if (sc == 4) { return mapFjord(p, fast, conePad); }
+  return mapCaldera(p, fast, conePad);
+}
+
+fn mapScene(p: vec3<f32>, fast: bool) -> vec2<f32> {
+  return mapSceneEx(p, fast, false);
 }
 
 fn getWaterLevel() -> f32 {
@@ -1905,7 +1916,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var tSafe = marchLimit;
   for (var i: i32 = 0; i < 68; i = i + 1) {
     if (i >= maxSteps || t >= marchLimit) { break; }
-    let d = mapScene(eye + rd * t, true).x;
+    let d = mapSceneEx(eye + rd * t, true, true).x;
     let coneR = t * coneK + 0.18;
     if (d <= coneR) {
       tSafe = max(0.0, t - coneR * 1.45 - 0.55);
@@ -1959,7 +1970,7 @@ fn microBump(p: vec3<f32>, n: vec3<f32>, t: f32, sc: i32) -> vec4<f32> {
 
 fn softShadow(ro: vec3<f32>, rd: vec3<f32>, maxT: f32, steps: i32) -> f32 {
   var res: f32 = 1.0;
-  var t: f32 = 0.12;
+  var t: f32 = 0.45;
   var ph: f32 = 1e10;
   for (var i: i32 = 0; i < 14; i = i + 1) {
     if (i >= steps || t > maxT) { break; }
@@ -1969,7 +1980,7 @@ fn softShadow(ro: vec3<f32>, rd: vec3<f32>, maxT: f32, steps: i32) -> f32 {
     let d = sqrt(max(h * h - y * y, 0.0));
     res = min(res, 12.0 * d / max(0.001, t - y));
     ph = h;
-    t = t + clamp(h * 1.15, 0.16, 3.2);
+    t = t + clamp(h * 1.15, 0.28, 3.6);
   }
   return clamp(res, 0.0, 1.0);
 }
@@ -2083,7 +2094,7 @@ fn shadeSolid(p: vec3<f32>, rd: vec3<f32>, t: f32, matId: f32, sunDir: vec3<f32>
   let sunCol = mix(vec3<f32>(2.95, 2.65, 2.25), vec3<f32>(3.55, 1.92, 0.98), golden);
   let skyAmb = mix(vec3<f32>(0.28, 0.44, 0.74), vec3<f32>(0.30, 0.36, 0.58), golden);
   let bounceCol = select(select(vec3<f32>(0.18, 0.16, 0.13), vec3<f32>(0.48, 0.22, 0.09), sc == 3), vec3<f32>(0.32, 0.16, 0.09), sc == 2);
-  let sh = select(0.0, softShadow(p + geomN * 0.10, sunDir, 64.0, shSteps), ndl > 0.001);
+  let sh = select(0.0, softShadow(p + geomN * 0.35, sunDir, 68.0, shSteps), ndl > 0.001);
   let ao = calcAO(p, geomN) * crackAO;
   let alpha = mat.roughness * mat.roughness;
   let a2 = alpha * alpha;
@@ -2099,13 +2110,13 @@ fn shadeSolid(p: vec3<f32>, rd: vec3<f32>, t: f32, matId: f32, sunDir: vec3<f32>
     spec = spec + sunCol * glint * mat.snowMask * sh * 4.5;
   }
   let skyWrap = 0.22 + 0.78 * clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-  let hemi = mix(bounceCol, skyAmb, skyWrap);
+  let hemi = mix(bounceCol, skyAmb, skyWrap) * 1.35;
   let rimSky = skyAmb * (0.25 * max(dot(n, normalize(vec3<f32>(-sunDir.x, 0.65, -sunDir.z))), 0.0));
   return mat.albedo * sunCol * ndl * sh + spec + mat.albedo * (hemi + rimSky) * pow(max(ao, 0.0), 1.25) + sss;
 }
 
 fn waterHeight(p_in: vec2<f32>, time: f32, sc: i32, dist: f32) -> f32 {
-  let amp = select(0.052, 0.085, sc == 4);
+  let amp = select(0.073, 0.119, sc == 4);
   var h: f32 = 0.0;
   let f: f32 = 0.24;
   var a: f32 = amp;
