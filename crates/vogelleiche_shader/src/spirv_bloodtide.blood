@@ -1,0 +1,795 @@
+namespace vogelleiche_shader
+
+// Bloodtide Fluid Flux (Virtual Pipe-Model 2.5D Shallow Water Equations)
+// SPIR-V 1.3 Compute Shader Emitters.
+//
+// All 3 shaders share a single descriptor set layout (set = 0, bindings 0..6):
+//   0: UNIFORM_BUFFER  BloodtideUniforms (64B = 4 x uvec4, exact match to [Contract-Bloodtide])
+//        [0]: (width: u32, height: u32, boundary_mode: u32, flags: u32)
+//        [1]: (dt: f32, dx: f32, gravity: f32, damping: f32)
+//        [2]: (pipe_area: f32, foam_decay: f32, max_speed: f32, evap_rate: f32)
+//        [3]: (brush_x: f32, brush_y: f32, brush_radius: f32, brush_strength: f32)
+//   1: STORAGE_BUFFER  terrain    (f32[width * height])
+//   2: STORAGE_BUFFER  state_in   (vec4[width * height]: h, vx, vz, foam)
+//   3: STORAGE_BUFFER  state_out  (vec4[width * height]: h, vx, vz, foam)
+//   4: STORAGE_BUFFER  flux_in    (vec4[width * height]: fL, fR, fT, fB)
+//   5: STORAGE_BUFFER  flux_out   (vec4[width * height]: fL, fR, fT, fB)
+//   6: STORAGE_BUFFER  out_rgba   (u32[out_w * out_h]: packed RGBA8)
+//
+// Push constants (8B, compute stage): (out_w: u32, out_h: u32)
+
+pub const BLOODTIDE_LOCAL_SIZE_X: u32 = 8
+pub const BLOODTIDE_LOCAL_SIZE_Y: u32 = 8
+pub const BLOODTIDE_UBO_SIZE: u64 = 64
+pub const BLOODTIDE_PUSH_SIZE: u64 = 8
+
+// BloodtideUniforms.flags bits
+pub const BLOODTIDE_FLAG_BRUSH_ADD_WATER: u32 = 1
+pub const BLOODTIDE_FLAG_TOPDOWN_VIEW: u32 = 256
+
+// Verified SPIR-V 1.3 opcodes not exposed as public methods on SpirvBuilder
+priv const BT_OP_CONVERT_F_TO_U: u32 = 109
+priv const BT_OP_CONVERT_F_TO_S: u32 = 110
+priv const BT_OP_BITCAST: u32 = 124
+priv const BT_OP_U_GTE: u32 = 174
+priv const BT_OP_S_GTE: u32 = 175
+
+priv struct BtTypes {
+    void_ty: u32
+    bool_ty: u32
+    fn_ty: u32
+    u32_ty: u32
+    i32_ty: u32
+    f32_ty: u32
+    vec2_ty: u32
+    vec3_ty: u32
+    vec4_ty: u32
+    uvec3_ty: u32
+    uvec4_ty: u32
+    ptr_ubo_u32: u32
+    ptr_pc_u32: u32
+    ptr_ssbo_f32: u32
+    ptr_ssbo_u32: u32
+    ptr_ssbo_vec4: u32
+    ptr_in_uvec3: u32
+    ptr_in_u32: u32
+    ubo_var: u32
+    pc_var: u32
+    terrain_var: u32
+    state_in_var: u32
+    state_out_var: u32
+    flux_in_var: u32
+    flux_out_var: u32
+    out_rgba_var: u32
+    gl_gid: u32
+}
+
+priv fn bt_op_bitcast(mut b: SpirvBuilder, ty: u32, val: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, BT_OP_BITCAST, [ty, id, val])
+    id
+}
+
+priv fn bt_op_ftou(mut b: SpirvBuilder, u32_ty: u32, val: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, BT_OP_CONVERT_F_TO_U, [u32_ty, id, val])
+    id
+}
+
+priv fn bt_op_ftos(mut b: SpirvBuilder, i32_ty: u32, val: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, BT_OP_CONVERT_F_TO_S, [i32_ty, id, val])
+    id
+}
+
+priv fn bt_op_ugte(mut b: SpirvBuilder, bool_ty: u32, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, BT_OP_U_GTE, [bool_ty, id, a, c])
+    id
+}
+
+priv fn bt_op_sgte(mut b: SpirvBuilder, bool_ty: u32, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, BT_OP_S_GTE, [bool_ty, id, a, c])
+    id
+}
+
+priv fn bt_declare_ssbo_array(
+    mut b: SpirvBuilder,
+    elem_ty: u32,
+    stride: u32,
+    binding: u32,
+    sname: str,
+) -> u32 {
+    let arr_ty = b.type_runtime_array(elem_ty)
+    b.decorate1(arr_ty, DECO_ARRAY_STRIDE, stride)
+    let st = b.type_struct([arr_ty])
+    b.name(st, sname)
+    b.decorate(st, DECO_BLOCK)
+    b.member_decorate1(st, 0, DECO_OFFSET, 0)
+    let ptr_st = b.type_ptr(SC_STORAGE_BUFFER, st)
+    let v = b.global_var(ptr_st, SC_STORAGE_BUFFER)
+    b.decorate1(v, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(v, DECO_BINDING, binding)
+    v
+}
+
+priv fn bt_init_module(mut b: SpirvBuilder) -> (u32, BtTypes) {
+    b.capability(CAP_SHADER)
+    let ext = b.ext_inst_import("GLSL.std.450")
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let bool_ty = b.type_bool()
+    let fn_ty = b.type_fn_void(void_ty)
+    let u32_ty = b.type_int(32, 0)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+    let uvec3_ty = b.type_vec(u32_ty, 3)
+    let uvec4_ty = b.type_vec(u32_ty, 4)
+
+    // binding 0: BloodtideUniforms (64B = 4 x uvec4)
+    let ubo_st = b.type_struct([uvec4_ty, uvec4_ty, uvec4_ty, uvec4_ty])
+    b.name(ubo_st, "BloodtideUniforms")
+    b.decorate(ubo_st, DECO_BLOCK)
+    b.member_decorate1(ubo_st, 0, DECO_OFFSET, 0)
+    b.member_decorate1(ubo_st, 1, DECO_OFFSET, 16)
+    b.member_decorate1(ubo_st, 2, DECO_OFFSET, 32)
+    b.member_decorate1(ubo_st, 3, DECO_OFFSET, 48)
+    let ptr_ubo_st = b.type_ptr(SC_UNIFORM, ubo_st)
+    let ptr_ubo_u32 = b.type_ptr(SC_UNIFORM, u32_ty)
+    let ubo_var = b.global_var(ptr_ubo_st, SC_UNIFORM)
+    b.name(ubo_var, "u_bt")
+    b.decorate1(ubo_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(ubo_var, DECO_BINDING, 0)
+
+    // push constant block: (out_w: u32, out_h: u32)
+    let pc_st = b.type_struct([u32_ty, u32_ty])
+    b.name(pc_st, "BloodtidePush")
+    b.decorate(pc_st, DECO_BLOCK)
+    b.member_decorate1(pc_st, 0, DECO_OFFSET, 0)
+    b.member_decorate1(pc_st, 1, DECO_OFFSET, 4)
+    let ptr_pc_st = b.type_ptr(SC_PUSH_CONSTANT, pc_st)
+    let ptr_pc_u32 = b.type_ptr(SC_PUSH_CONSTANT, u32_ty)
+    let pc_var = b.global_var(ptr_pc_st, SC_PUSH_CONSTANT)
+    b.name(pc_var, "pc")
+
+    let terrain_var = bt_declare_ssbo_array(mut b, f32_ty, 4, 1, "BtTerrain")
+    let state_in_var = bt_declare_ssbo_array(mut b, vec4_ty, 16, 2, "BtStateIn")
+    let state_out_var = bt_declare_ssbo_array(mut b, vec4_ty, 16, 3, "BtStateOut")
+    let flux_in_var = bt_declare_ssbo_array(mut b, vec4_ty, 16, 4, "BtFluxIn")
+    let flux_out_var = bt_declare_ssbo_array(mut b, vec4_ty, 16, 5, "BtFluxOut")
+    let out_rgba_var = bt_declare_ssbo_array(mut b, u32_ty, 4, 6, "BtOutRgba")
+
+    let ptr_ssbo_f32 = b.type_ptr(SC_STORAGE_BUFFER, f32_ty)
+    let ptr_ssbo_u32 = b.type_ptr(SC_STORAGE_BUFFER, u32_ty)
+    let ptr_ssbo_vec4 = b.type_ptr(SC_STORAGE_BUFFER, vec4_ty)
+    let ptr_in_uvec3 = b.type_ptr(SC_INPUT, uvec3_ty)
+    let ptr_in_u32 = b.type_ptr(SC_INPUT, u32_ty)
+
+    let gl_gid = b.global_var(ptr_in_uvec3, SC_INPUT)
+    b.decorate1(gl_gid, DECO_BUILT_IN, BUILTIN_GLOBAL_INVOCATION_ID)
+
+    let t = BtTypes {
+        void_ty
+        bool_ty
+        fn_ty
+        u32_ty
+        i32_ty
+        f32_ty
+        vec2_ty
+        vec3_ty
+        vec4_ty
+        uvec3_ty
+        uvec4_ty
+        ptr_ubo_u32
+        ptr_pc_u32
+        ptr_ssbo_f32
+        ptr_ssbo_u32
+        ptr_ssbo_vec4
+        ptr_in_uvec3
+        ptr_in_u32
+        ubo_var
+        pc_var
+        terrain_var
+        state_in_var
+        state_out_var
+        flux_in_var
+        flux_out_var
+        out_rgba_var
+        gl_gid
+    }
+    (ext, t)
+}
+
+priv fn bt_ubo_u32(mut b: SpirvBuilder, t: BtTypes, row: u32, col: u32) -> u32 {
+    let r = b.const_i32(t.i32_ty, row.to_i32())
+    let c = b.const_i32(t.i32_ty, col.to_i32())
+    b.op_load(t.u32_ty, b.op_access_chain(t.ptr_ubo_u32, t.ubo_var, [r, c]))
+}
+
+priv fn bt_ubo_f32(mut b: SpirvBuilder, t: BtTypes, row: u32, col: u32) -> u32 {
+    let u = bt_ubo_u32(mut b, t, row, col)
+    bt_op_bitcast(mut b, t.f32_ty, u)
+}
+
+priv fn bt_load_f32(mut b: SpirvBuilder, t: BtTypes, buf: u32, idx: u32, c_i0: u32) -> u32 {
+    b.op_load(t.f32_ty, b.op_access_chain(t.ptr_ssbo_f32, buf, [c_i0, idx]))
+}
+
+priv fn bt_load_v4(mut b: SpirvBuilder, t: BtTypes, buf: u32, idx: u32, c_i0: u32) -> u32 {
+    b.op_load(t.vec4_ty, b.op_access_chain(t.ptr_ssbo_vec4, buf, [c_i0, idx]))
+}
+
+priv fn bt_store_v4(mut b: SpirvBuilder, t: BtTypes, buf: u32, idx: u32, c_i0: u32, val: u32) {
+    b.op_store(b.op_access_chain(t.ptr_ssbo_vec4, buf, [c_i0, idx]), val)
+}
+
+priv fn bt_store_u32(mut b: SpirvBuilder, t: BtTypes, buf: u32, idx: u32, c_i0: u32, val: u32) {
+    b.op_store(b.op_access_chain(t.ptr_ssbo_u32, buf, [c_i0, idx]), val)
+}
+
+priv fn bt_surface_h(
+    mut b: SpirvBuilder,
+    ext: u32,
+    t: BtTypes,
+    idx: u32,
+    c_i0: u32,
+    c_f0: u32,
+) -> u32 {
+    let bed = bt_load_f32(mut b, t, t.terrain_var, idx, c_i0)
+    let st = bt_load_v4(mut b, t, t.state_in_var, idx, c_i0)
+    let h = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_extract(t.f32_ty, st, 0), c_f0)
+    b.op_fadd(t.f32_ty, bed, h)
+}
+
+/// Emits SPIR-V 1.3 GLCompute shader for Bloodtide Pass 1 (Virtual Pipe-Model Outflow Flux).
+/// LocalSize: `(8, 8, 1)`. Reads `terrain`, `state_in`, `flux_in`; writes `flux_out`.
+pub fn bloodtide_flux_comp_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    let (ext, t) = bt_init_module(mut b)
+
+    let c_u0 = b.const_u32(t.u32_ty, 0)
+    let c_u1 = b.const_u32(t.u32_ty, 1)
+    let c_i0 = b.const_i32(t.i32_ty, 0)
+    let c_f0 = b.const_f32(t.f32_ty, 0.0)
+    let c_f_half = b.const_f32(t.f32_ty, 0.5)
+    let c_f1 = b.const_f32(t.f32_ty, 1.0)
+    let c_f_eps = b.const_f32(t.f32_ty, 0.000001)
+    let c_f_dxmin = b.const_f32(t.f32_ty, 0.0001)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [t.gl_gid])
+    b.exec_mode_local_size(main_id, BLOODTIDE_LOCAL_SIZE_X, BLOODTIDE_LOCAL_SIZE_Y, 1)
+
+    let entry_lbl = b.alloc_id()
+    let active_lbl = b.alloc_id()
+    let done_lbl = b.alloc_id()
+
+    b.begin_fn(t.void_ty, t.fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let gx = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_in_u32, t.gl_gid, [c_u0]))
+    let gy = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_in_u32, t.gl_gid, [c_u1]))
+
+    let w = bt_ubo_u32(mut b, t, 0, 0)
+    let h_grid = bt_ubo_u32(mut b, t, 0, 1)
+    let bmode = bt_ubo_u32(mut b, t, 0, 2)
+    let flags = bt_ubo_u32(mut b, t, 0, 3)
+
+    let ok_x = b.op_ult(t.bool_ty, gx, w)
+    let ok_y = b.op_ult(t.bool_ty, gy, h_grid)
+    let in_bounds = b.op_logical_and(t.bool_ty, ok_x, ok_y)
+
+    b.op_selection_merge(done_lbl)
+    b.op_branch_cond(in_bounds, active_lbl, done_lbl)
+
+    b.label(active_lbl)
+    let dt = bt_ubo_f32(mut b, t, 1, 0)
+    let dx = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, bt_ubo_f32(mut b, t, 1, 1), c_f_dxmin)
+    let gravity = bt_ubo_f32(mut b, t, 1, 2)
+    let damping = bt_ubo_f32(mut b, t, 1, 3)
+    let pipe_area = bt_ubo_f32(mut b, t, 2, 0)
+    let brush_x = bt_ubo_f32(mut b, t, 3, 0)
+    let brush_y = bt_ubo_f32(mut b, t, 3, 1)
+    let brush_r = bt_ubo_f32(mut b, t, 3, 2)
+    let brush_s = bt_ubo_f32(mut b, t, 3, 3)
+
+    let idx = b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, gy, w), gx)
+    let st = bt_load_v4(mut b, t, t.state_in_var, idx, c_i0)
+    let h_cell = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_extract(t.f32_ty, st, 0), c_f0)
+    let bed = bt_load_f32(mut b, t, t.terrain_var, idx, c_i0)
+    let surf_c = b.op_fadd(t.f32_ty, bed, h_cell)
+
+    let at_l = b.op_ieq(t.bool_ty, gx, c_u0)
+    let wm1 = b.op_isub(t.u32_ty, w, c_u1)
+    let at_r = bt_op_ugte(mut b, t.bool_ty, gx, wm1)
+    let at_t = b.op_ieq(t.bool_ty, gy, c_u0)
+    let hm1 = b.op_isub(t.u32_ty, h_grid, c_u1)
+    let at_b = bt_op_ugte(mut b, t.bool_ty, gy, hm1)
+
+    let idx_l = b.op_select(t.u32_ty, at_l, idx, b.op_isub(t.u32_ty, idx, c_u1))
+    let idx_r = b.op_select(t.u32_ty, at_r, idx, b.op_iadd(t.u32_ty, idx, c_u1))
+    let idx_t = b.op_select(t.u32_ty, at_t, idx, b.op_isub(t.u32_ty, idx, w))
+    let idx_b = b.op_select(t.u32_ty, at_b, idx, b.op_iadd(t.u32_ty, idx, w))
+
+    let surf_l = bt_surface_h(mut b, ext, t, idx_l, c_i0, c_f0)
+    let surf_r = bt_surface_h(mut b, ext, t, idx_r, c_i0, c_f0)
+    let surf_t = bt_surface_h(mut b, ext, t, idx_t, c_i0, c_f0)
+    let surf_b = bt_surface_h(mut b, ext, t, idx_b, c_i0, c_f0)
+
+    let accel = b.op_fmul(t.f32_ty, dt, b.op_fmul(t.f32_ty, pipe_area, b.op_fdiv(t.f32_ty, gravity, dx)))
+    let fp = bt_load_v4(mut b, t, t.flux_in_var, idx, c_i0)
+
+    let f_l0 = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, b.op_extract(t.f32_ty, fp, 0), damping), b.op_fmul(t.f32_ty, accel, b.op_fsub(t.f32_ty, surf_c, surf_l))), c_f0)
+    let f_r0 = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, b.op_extract(t.f32_ty, fp, 1), damping), b.op_fmul(t.f32_ty, accel, b.op_fsub(t.f32_ty, surf_c, surf_r))), c_f0)
+    let f_t0 = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, b.op_extract(t.f32_ty, fp, 2), damping), b.op_fmul(t.f32_ty, accel, b.op_fsub(t.f32_ty, surf_c, surf_t))), c_f0)
+    let f_b0 = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, b.op_extract(t.f32_ty, fp, 3), damping), b.op_fmul(t.f32_ty, accel, b.op_fsub(t.f32_ty, surf_c, surf_b))), c_f0)
+
+    // Interactive mass-conserving ripple/wake brush (when flag BLOODTIDE_FLAG_BRUSH_ADD_WATER is clear)
+    let add_mode = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, c_u1), c_u0)
+    let br_pos = b.op_ford_gt(t.bool_ty, brush_r, c_f0)
+    let br_mag = b.op_ford_gt(t.bool_ty, b.op_ext1(t.f32_ty, ext, GLSL_F_ABS, brush_s), c_f0)
+    let use_ripple = b.op_logical_and(t.bool_ty, b.op_logical_not(t.bool_ty, add_mode), b.op_logical_and(t.bool_ty, br_pos, br_mag))
+
+    let cell_x = b.op_fadd(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, gx), c_f_half)
+    let cell_y = b.op_fadd(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, gy), c_f_half)
+    let bdx = b.op_fsub(t.f32_ty, cell_x, brush_x)
+    let bdy = b.op_fsub(t.f32_ty, cell_y, brush_y)
+    let bdist = b.op_ext1(t.f32_ty, ext, GLSL_LENGTH, b.op_composite_construct(t.vec2_ty, [bdx, bdy]))
+    let safe_br = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, brush_r, c_f_eps)
+    let fall = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fsub(t.f32_ty, c_f1, b.op_fdiv(t.f32_ty, bdist, safe_br)), c_f0, c_f1)
+    let imp = b.op_select(t.f32_ty, use_ripple, b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, brush_s, fall), dt), pipe_area), c_f0)
+    let push_l = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fmul(t.f32_ty, imp, b.op_fdiv(t.f32_ty, b.op_fneg(t.f32_ty, bdx), b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, bdist, c_f_half))), c_f0)
+    let push_r = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fmul(t.f32_ty, imp, b.op_fdiv(t.f32_ty, bdx, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, bdist, c_f_half))), c_f0)
+    let push_t = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fmul(t.f32_ty, imp, b.op_fdiv(t.f32_ty, b.op_fneg(t.f32_ty, bdy), b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, bdist, c_f_half))), c_f0)
+    let push_b = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fmul(t.f32_ty, imp, b.op_fdiv(t.f32_ty, bdy, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, bdist, c_f_half))), c_f0)
+
+    let f_l1 = b.op_fadd(t.f32_ty, f_l0, push_l)
+    let f_r1 = b.op_fadd(t.f32_ty, f_r0, push_r)
+    let f_t1 = b.op_fadd(t.f32_ty, f_t0, push_t)
+    let f_b1 = b.op_fadd(t.f32_ty, f_b0, push_b)
+
+    // Boundary handling: mode 0 = closed wall (zero outflow); mode 1 = open drain (outflow ~ depth)
+    let is_open = b.op_ine(t.bool_ty, bmode, c_u0)
+    let drain_l = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, b.op_extract(t.f32_ty, fp, 0), damping), b.op_fmul(t.f32_ty, accel, h_cell)), c_f0)
+    let drain_r = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, b.op_extract(t.f32_ty, fp, 1), damping), b.op_fmul(t.f32_ty, accel, h_cell)), c_f0)
+    let drain_t = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, b.op_extract(t.f32_ty, fp, 2), damping), b.op_fmul(t.f32_ty, accel, h_cell)), c_f0)
+    let drain_b = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, b.op_extract(t.f32_ty, fp, 3), damping), b.op_fmul(t.f32_ty, accel, h_cell)), c_f0)
+
+    let f_l = b.op_select(t.f32_ty, at_l, b.op_select(t.f32_ty, is_open, drain_l, c_f0), f_l1)
+    let f_r = b.op_select(t.f32_ty, at_r, b.op_select(t.f32_ty, is_open, drain_r, c_f0), f_r1)
+    let f_t = b.op_select(t.f32_ty, at_t, b.op_select(t.f32_ty, is_open, drain_t, c_f0), f_t1)
+    let f_b = b.op_select(t.f32_ty, at_b, b.op_select(t.f32_ty, is_open, drain_b, c_f0), f_b1)
+
+    // Mass-conservation scaling factor K = min(1.0, (h * dx * dx) / max(sum_f * dt, 1e-6))
+    let f_sum = b.op_fadd(t.f32_ty, b.op_fadd(t.f32_ty, f_l, f_r), b.op_fadd(t.f32_ty, f_t, f_b))
+    let cell_vol = b.op_fmul(t.f32_ty, h_cell, b.op_fmul(t.f32_ty, dx, dx))
+    let denom = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fmul(t.f32_ty, f_sum, dt), c_f_eps)
+    let k_scale = b.op_ext2(t.f32_ty, ext, GLSL_F_MIN, c_f1, b.op_fdiv(t.f32_ty, cell_vol, denom))
+
+    let fout = b.op_composite_construct(t.vec4_ty, [
+        b.op_fmul(t.f32_ty, f_l, k_scale),
+        b.op_fmul(t.f32_ty, f_r, k_scale),
+        b.op_fmul(t.f32_ty, f_t, k_scale),
+        b.op_fmul(t.f32_ty, f_b, k_scale),
+    ])
+    bt_store_v4(mut b, t, t.flux_out_var, idx, c_i0, fout)
+    b.op_branch(done_lbl)
+
+    b.label(done_lbl)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits SPIR-V 1.3 GLCompute shader for Bloodtide Pass 2 (Depth, Velocity & Foam Update).
+/// LocalSize: `(8, 8, 1)`. Reads `state_in`, `flux_out`; writes `state_out`.
+pub fn bloodtide_depth_comp_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    let (ext, t) = bt_init_module(mut b)
+
+    let c_u0 = b.const_u32(t.u32_ty, 0)
+    let c_u1 = b.const_u32(t.u32_ty, 1)
+    let c_i0 = b.const_i32(t.i32_ty, 0)
+    let c_i1 = b.const_i32(t.i32_ty, 1)
+    let c_f0 = b.const_f32(t.f32_ty, 0.0)
+    let c_f_half = b.const_f32(t.f32_ty, 0.5)
+    let c_f1 = b.const_f32(t.f32_ty, 1.0)
+    let c_f_eps = b.const_f32(t.f32_ty, 0.000001)
+    let c_f_dxmin = b.const_f32(t.f32_ty, 0.0001)
+    let c_f_havg_min = b.const_f32(t.f32_ty, 0.02)
+    let c_f_wet = b.const_f32(t.f32_ty, 0.01)
+    let c_f_spd_th = b.const_f32(t.f32_ty, 0.85)
+    let c_f_div_th = b.const_f32(t.f32_ty, 0.5)
+    let c_f_shore_h = b.const_f32(t.f32_ty, 0.25)
+    let c_f_shore_v = b.const_f32(t.f32_ty, 0.35)
+    let c_f_spd_k = b.const_f32(t.f32_ty, 0.55)
+    let c_f_div_k = b.const_f32(t.f32_ty, 0.45)
+    let c_f_shore_k = b.const_f32(t.f32_ty, 1.4)
+    let c_f_spawn_k = b.const_f32(t.f32_ty, 2.5)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [t.gl_gid])
+    b.exec_mode_local_size(main_id, BLOODTIDE_LOCAL_SIZE_X, BLOODTIDE_LOCAL_SIZE_Y, 1)
+
+    let entry_lbl = b.alloc_id()
+    let active_lbl = b.alloc_id()
+    let done_lbl = b.alloc_id()
+
+    b.begin_fn(t.void_ty, t.fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let gx = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_in_u32, t.gl_gid, [c_u0]))
+    let gy = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_in_u32, t.gl_gid, [c_u1]))
+
+    let w = bt_ubo_u32(mut b, t, 0, 0)
+    let h_grid = bt_ubo_u32(mut b, t, 0, 1)
+    let flags = bt_ubo_u32(mut b, t, 0, 3)
+
+    let in_bounds = b.op_logical_and(t.bool_ty, b.op_ult(t.bool_ty, gx, w), b.op_ult(t.bool_ty, gy, h_grid))
+    b.op_selection_merge(done_lbl)
+    b.op_branch_cond(in_bounds, active_lbl, done_lbl)
+
+    b.label(active_lbl)
+    let dt = bt_ubo_f32(mut b, t, 1, 0)
+    let dx = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, bt_ubo_f32(mut b, t, 1, 1), c_f_dxmin)
+    let dx2 = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fmul(t.f32_ty, dx, dx), c_f_eps)
+    let foam_decay = bt_ubo_f32(mut b, t, 2, 1)
+    let max_speed = bt_ubo_f32(mut b, t, 2, 2)
+    let evap_rate = bt_ubo_f32(mut b, t, 2, 3)
+    let brush_x = bt_ubo_f32(mut b, t, 3, 0)
+    let brush_y = bt_ubo_f32(mut b, t, 3, 1)
+    let brush_r = bt_ubo_f32(mut b, t, 3, 2)
+    let brush_s = bt_ubo_f32(mut b, t, 3, 3)
+
+    let idx = b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, gy, w), gx)
+    let st_c = bt_load_v4(mut b, t, t.state_in_var, idx, c_i0)
+    let h_old = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_extract(t.f32_ty, st_c, 0), c_f0)
+    let my_f = bt_load_v4(mut b, t, t.flux_out_var, idx, c_i0)
+    let f_l = b.op_extract(t.f32_ty, my_f, 0)
+    let f_r = b.op_extract(t.f32_ty, my_f, 1)
+    let f_t = b.op_extract(t.f32_ty, my_f, 2)
+    let f_b = b.op_extract(t.f32_ty, my_f, 3)
+
+    let wm1 = b.op_isub(t.u32_ty, w, c_u1)
+    let hm1 = b.op_isub(t.u32_ty, h_grid, c_u1)
+    let has_l = b.op_ine(t.bool_ty, gx, c_u0)
+    let has_r = b.op_ult(t.bool_ty, gx, wm1)
+    let has_t = b.op_ine(t.bool_ty, gy, c_u0)
+    let has_b = b.op_ult(t.bool_ty, gy, hm1)
+
+    let idx_l = b.op_select(t.u32_ty, has_l, b.op_isub(t.u32_ty, idx, c_u1), idx)
+    let idx_r = b.op_select(t.u32_ty, has_r, b.op_iadd(t.u32_ty, idx, c_u1), idx)
+    let idx_t = b.op_select(t.u32_ty, has_t, b.op_isub(t.u32_ty, idx, w), idx)
+    let idx_b = b.op_select(t.u32_ty, has_b, b.op_iadd(t.u32_ty, idx, w), idx)
+
+    let in_l = b.op_select(t.f32_ty, has_l, b.op_extract(t.f32_ty, bt_load_v4(mut b, t, t.flux_out_var, idx_l, c_i0), 1), c_f0)
+    let in_r = b.op_select(t.f32_ty, has_r, b.op_extract(t.f32_ty, bt_load_v4(mut b, t, t.flux_out_var, idx_r, c_i0), 0), c_f0)
+    let in_t = b.op_select(t.f32_ty, has_t, b.op_extract(t.f32_ty, bt_load_v4(mut b, t, t.flux_out_var, idx_t, c_i0), 3), c_f0)
+    let in_b = b.op_select(t.f32_ty, has_b, b.op_extract(t.f32_ty, bt_load_v4(mut b, t, t.flux_out_var, idx_b, c_i0), 2), c_f0)
+
+    let inflow = b.op_fadd(t.f32_ty, b.op_fadd(t.f32_ty, in_l, in_r), b.op_fadd(t.f32_ty, in_t, in_b))
+    let outflow = b.op_fadd(t.f32_ty, b.op_fadd(t.f32_ty, f_l, f_r), b.op_fadd(t.f32_ty, f_t, f_b))
+
+    // Optional additive source/drain brush when BLOODTIDE_FLAG_BRUSH_ADD_WATER is set
+    let add_mode = b.op_ine(t.bool_ty, b.op_bit_and(t.u32_ty, flags, c_u1), c_u0)
+    let br_pos = b.op_ford_gt(t.bool_ty, brush_r, c_f0)
+    let use_src = b.op_logical_and(t.bool_ty, add_mode, br_pos)
+    let cell_x = b.op_fadd(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, gx), c_f_half)
+    let cell_y = b.op_fadd(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, gy), c_f_half)
+    let bdist = b.op_ext1(t.f32_ty, ext, GLSL_LENGTH, b.op_composite_construct(t.vec2_ty, [
+        b.op_fsub(t.f32_ty, cell_x, brush_x),
+        b.op_fsub(t.f32_ty, cell_y, brush_y),
+    ]))
+    let safe_br = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, brush_r, c_f_eps)
+    let bfall = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fsub(t.f32_ty, c_f1, b.op_fdiv(t.f32_ty, bdist, safe_br)), c_f0, c_f1)
+    let src_dt = b.op_select(t.f32_ty, use_src, b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, brush_s, bfall), dt), c_f0)
+
+    let dv = b.op_fdiv(t.f32_ty, b.op_fmul(t.f32_ty, dt, b.op_fsub(t.f32_ty, inflow, outflow)), dx2)
+    let evap_dt = b.op_fmul(t.f32_ty, evap_rate, dt)
+    let h_raw = b.op_fsub(t.f32_ty, b.op_fadd(t.f32_ty, b.op_fadd(t.f32_ty, h_old, dv), src_dt), evap_dt)
+    let h_new = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, h_raw, c_f0)
+
+    // Depth-averaged velocity (vx, vz)
+    let qx = b.op_fmul(t.f32_ty, c_f_half, b.op_fsub(t.f32_ty, b.op_fadd(t.f32_ty, b.op_fsub(t.f32_ty, in_l, f_l), f_r), in_r))
+    let qz = b.op_fmul(t.f32_ty, c_f_half, b.op_fsub(t.f32_ty, b.op_fadd(t.f32_ty, b.op_fsub(t.f32_ty, in_t, f_t), f_b), in_b))
+    let h_avg = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fmul(t.f32_ty, c_f_half, b.op_fadd(t.f32_ty, h_old, h_new)), c_f_havg_min)
+    let vel_den = b.op_fmul(t.f32_ty, dx, h_avg)
+    let neg_ms = b.op_fneg(t.f32_ty, max_speed)
+    let is_wet = b.op_ford_gt(t.bool_ty, h_new, c_f_wet)
+    let vx_raw = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fdiv(t.f32_ty, qx, vel_den), neg_ms, max_speed)
+    let vz_raw = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fdiv(t.f32_ty, qz, vel_den), neg_ms, max_speed)
+    let vx = b.op_select(t.f32_ty, is_wet, vx_raw, c_f0)
+    let vz = b.op_select(t.f32_ty, is_wet, vz_raw, c_f0)
+
+    // Backtrace foam advection
+    let sx_f = b.op_fsub(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, gx), b.op_fdiv(t.f32_ty, b.op_fmul(t.f32_ty, vx, dt), dx))
+    let sy_f = b.op_fsub(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, gy), b.op_fdiv(t.f32_ty, b.op_fmul(t.f32_ty, vz, dt), dx))
+    let ax_i = bt_op_ftos(mut b, t.i32_ty, b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fadd(t.f32_ty, sx_f, c_f_half), c_f0, b.op_convert_u_to_f(t.f32_ty, wm1)))
+    let ay_i = bt_op_ftos(mut b, t.i32_ty, b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fadd(t.f32_ty, sy_f, c_f_half), c_f0, b.op_convert_u_to_f(t.f32_ty, hm1)))
+    let ax_c = b.op_select(t.i32_ty, bt_op_sgte(mut b, t.bool_ty, ax_i, c_i0), ax_i, c_i0)
+    let ay_c = b.op_select(t.i32_ty, bt_op_sgte(mut b, t.bool_ty, ay_i, c_i0), ay_i, c_i0)
+    let ax_u = bt_op_bitcast(mut b, t.u32_ty, ax_c)
+    let ay_u = bt_op_bitcast(mut b, t.u32_ty, ay_c)
+    let a_idx = b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, ay_u, w), ax_u)
+    let foam_adv = b.op_extract(t.f32_ty, bt_load_v4(mut b, t, t.state_in_var, a_idx, c_i0), 3)
+
+    // Foam generation: speed + hydraulic jump convergence + shallow shore crest
+    let spd = b.op_ext1(t.f32_ty, ext, GLSL_SQRT, b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, vx, vx), b.op_fmul(t.f32_ty, vz, vz)))
+    let vl_x = b.op_extract(t.f32_ty, bt_load_v4(mut b, t, t.state_in_var, idx_l, c_i0), 1)
+    let vr_x = b.op_extract(t.f32_ty, bt_load_v4(mut b, t, t.state_in_var, idx_r, c_i0), 1)
+    let vt_z = b.op_extract(t.f32_ty, bt_load_v4(mut b, t, t.state_in_var, idx_t, c_i0), 2)
+    let vb_z = b.op_extract(t.f32_ty, bt_load_v4(mut b, t, t.state_in_var, idx_b, c_i0), 2)
+    let div_v = b.op_fdiv(t.f32_ty, b.op_fmul(t.f32_ty, c_f_half, b.op_fadd(t.f32_ty, b.op_fsub(t.f32_ty, vr_x, vl_x), b.op_fsub(t.f32_ty, vb_z, vt_z))), dx)
+
+    let sp_spd = b.op_fmul(t.f32_ty, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fsub(t.f32_ty, spd, c_f_spd_th), c_f0), c_f_spd_k)
+    let sp_jmp = b.op_fmul(t.f32_ty, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fsub(t.f32_ty, b.op_fneg(t.f32_ty, div_v), c_f_div_th), c_f0), c_f_div_k)
+    let is_shore = b.op_logical_and(t.bool_ty, b.op_ford_lt(t.bool_ty, h_new, c_f_shore_h), b.op_ford_gt(t.bool_ty, spd, c_f_shore_v))
+    let sp_sh = b.op_select(t.f32_ty, is_shore, b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, b.op_fsub(t.f32_ty, c_f_shore_h, h_new), spd), c_f_shore_k), c_f0)
+    let sp_sum = b.op_fmul(t.f32_ty, b.op_fmul(t.f32_ty, b.op_fadd(t.f32_ty, b.op_fadd(t.f32_ty, sp_spd, sp_jmp), sp_sh), dt), c_f_spawn_k)
+    let spawn = b.op_select(t.f32_ty, is_wet, sp_sum, c_f0)
+
+    let decay = b.op_ext1(t.f32_ty, ext, GLSL_EXP, b.op_fneg(t.f32_ty, b.op_fmul(t.f32_ty, foam_decay, dt)))
+    let foam_new = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fadd(t.f32_ty, b.op_fmul(t.f32_ty, foam_adv, decay), spawn), c_f0, c_f1)
+    let _ = c_i1
+
+    bt_store_v4(mut b, t, t.state_out_var, idx, c_i0, b.op_composite_construct(t.vec4_ty, [h_new, vx, vz, foam_new]))
+    b.op_branch(done_lbl)
+
+    b.label(done_lbl)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits SPIR-V 1.3 GLCompute shader for Bloodtide Pass 3 (Water Surface & Caustics Renderer).
+/// LocalSize: `(8, 8, 1)`. Reads `terrain` and `state_in`; writes packed RGBA8 to `out_rgba`.
+/// Push constants: `(out_w: u32, out_h: u32)`.
+/// Renders canyon rock bed, Beer-Lambert depth absorption (turquoise shallows -> deep indigo),
+/// analytical refracted caustics from surface curvature `laplacian(H)`, Schlick Fresnel sky
+/// reflection, golden-hour sun specular glint, and sunlit white foam crests.
+pub fn bloodtide_render_comp_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    let (ext, t) = bt_init_module(mut b)
+
+    let c_u0 = b.const_u32(t.u32_ty, 0)
+    let c_u1 = b.const_u32(t.u32_ty, 1)
+    let c_u8 = b.const_u32(t.u32_ty, 8)
+    let c_u16 = b.const_u32(t.u32_ty, 16)
+    let c_u24 = b.const_u32(t.u32_ty, 24)
+    let c_u255 = b.const_u32(t.u32_ty, 255)
+    let c_i0 = b.const_i32(t.i32_ty, 0)
+    let c_i1 = b.const_i32(t.i32_ty, 1)
+    let c_f0 = b.const_f32(t.f32_ty, 0.0)
+    let c_f_half = b.const_f32(t.f32_ty, 0.5)
+    let c_f1 = b.const_f32(t.f32_ty, 1.0)
+    let c_f2 = b.const_f32(t.f32_ty, 2.0)
+    let c_f_eps = b.const_f32(t.f32_ty, 0.0001)
+    let c_f_255 = b.const_f32(t.f32_ty, 255.0)
+    let c_f_wet = b.const_f32(t.f32_ty, 0.015)
+
+    // Precomputed normalized sun direction ~ normalize(0.55, 0.72, -0.42)
+    let c_sun = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 0.551),
+        b.const_f32(t.f32_ty, 0.722),
+        b.const_f32(t.f32_ty, -0.421),
+    ])
+    let c_view = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 0.0),
+        b.const_f32(t.f32_ty, 0.86),
+        b.const_f32(t.f32_ty, 0.51),
+    ])
+    let c_sky_zen = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 0.08),
+        b.const_f32(t.f32_ty, 0.22),
+        b.const_f32(t.f32_ty, 0.52),
+    ])
+    let c_sky_hor = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 0.96),
+        b.const_f32(t.f32_ty, 0.56),
+        b.const_f32(t.f32_ty, 0.30),
+    ])
+    let c_rock_lo = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 0.19),
+        b.const_f32(t.f32_ty, 0.16),
+        b.const_f32(t.f32_ty, 0.14),
+    ])
+    let c_rock_hi = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 0.56),
+        b.const_f32(t.f32_ty, 0.38),
+        b.const_f32(t.f32_ty, 0.24),
+    ])
+    let c_shallow = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 0.09),
+        b.const_f32(t.f32_ty, 0.62),
+        b.const_f32(t.f32_ty, 0.64),
+    ])
+    let c_deep = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 0.02),
+        b.const_f32(t.f32_ty, 0.10),
+        b.const_f32(t.f32_ty, 0.26),
+    ])
+    let c_foam_col = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 0.96),
+        b.const_f32(t.f32_ty, 0.97),
+        b.const_f32(t.f32_ty, 0.99),
+    ])
+    let c_sun_tint = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 1.0),
+        b.const_f32(t.f32_ty, 0.88),
+        b.const_f32(t.f32_ty, 0.68),
+    ])
+    let c_absorb = b.const_composite(t.vec3_ty, [
+        b.const_f32(t.f32_ty, 1.35),
+        b.const_f32(t.f32_ty, 0.48),
+        b.const_f32(t.f32_ty, 0.24),
+    ])
+    let c_strata_freq = b.const_f32(t.f32_ty, 4.2)
+    let c_amb = b.const_f32(t.f32_ty, 0.28)
+    let c_diff_k = b.const_f32(t.f32_ty, 0.90)
+    let c_caust_k = b.const_f32(t.f32_ty, 1.85)
+    let c_f0_water = b.const_f32(t.f32_ty, 0.04)
+    let c_f_pow5 = b.const_f32(t.f32_ty, 5.0)
+    let c_f_spec_pow = b.const_f32(t.f32_ty, 96.0)
+    let c_f_spec_k = b.const_f32(t.f32_ty, 1.6)
+    let c_f_gamma = b.const_f32(t.f32_ty, 0.4545)
+    let c_f_edge = b.const_f32(t.f32_ty, 0.08)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [t.gl_gid])
+    b.exec_mode_local_size(main_id, BLOODTIDE_LOCAL_SIZE_X, BLOODTIDE_LOCAL_SIZE_Y, 1)
+
+    let entry_lbl = b.alloc_id()
+    let active_lbl = b.alloc_id()
+    let done_lbl = b.alloc_id()
+
+    b.begin_fn(t.void_ty, t.fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let px = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_in_u32, t.gl_gid, [c_u0]))
+    let py = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_in_u32, t.gl_gid, [c_u1]))
+    let out_w = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_pc_u32, t.pc_var, [c_i0]))
+    let out_h = b.op_load(t.u32_ty, b.op_access_chain(t.ptr_pc_u32, t.pc_var, [c_i1]))
+
+    let in_bounds = b.op_logical_and(t.bool_ty, b.op_ult(t.bool_ty, px, out_w), b.op_ult(t.bool_ty, py, out_h))
+    b.op_selection_merge(done_lbl)
+    b.op_branch_cond(in_bounds, active_lbl, done_lbl)
+
+    b.label(active_lbl)
+    let w = bt_ubo_u32(mut b, t, 0, 0)
+    let h_grid = bt_ubo_u32(mut b, t, 0, 1)
+    let dx = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, bt_ubo_f32(mut b, t, 1, 1), c_f_eps)
+    let two_dx = b.op_fmul(t.f32_ty, c_f2, dx)
+    let wm1 = b.op_isub(t.u32_ty, w, c_u1)
+    let hm1 = b.op_isub(t.u32_ty, h_grid, c_u1)
+
+    let ow_f = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_convert_u_to_f(t.f32_ty, out_w), c_f1)
+    let oh_f = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_convert_u_to_f(t.f32_ty, out_h), c_f1)
+    let u = b.op_fdiv(t.f32_ty, b.op_fadd(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, px), c_f_half), ow_f)
+    let v = b.op_fdiv(t.f32_ty, b.op_fadd(t.f32_ty, b.op_convert_u_to_f(t.f32_ty, py), c_f_half), oh_f)
+
+    // Map pixel UV -> simulation grid cell (gx, gy)
+    let gx_f = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fmul(t.f32_ty, u, b.op_convert_u_to_f(t.f32_ty, wm1)), c_f0, b.op_convert_u_to_f(t.f32_ty, wm1))
+    let gy_f = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fmul(t.f32_ty, v, b.op_convert_u_to_f(t.f32_ty, hm1)), c_f0, b.op_convert_u_to_f(t.f32_ty, hm1))
+    let gx = bt_op_ftou(mut b, t.u32_ty, b.op_fadd(t.f32_ty, gx_f, c_f_half))
+    let gy = bt_op_ftou(mut b, t.u32_ty, b.op_fadd(t.f32_ty, gy_f, c_f_half))
+    let gx_c = b.op_select(t.u32_ty, b.op_ult(t.bool_ty, gx, w), gx, wm1)
+    let gy_c = b.op_select(t.u32_ty, b.op_ult(t.bool_ty, gy, h_grid), gy, hm1)
+
+    let idx = b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, gy_c, w), gx_c)
+    let idx_l = b.op_select(t.u32_ty, b.op_ine(t.bool_ty, gx_c, c_u0), b.op_isub(t.u32_ty, idx, c_u1), idx)
+    let idx_r = b.op_select(t.u32_ty, b.op_ult(t.bool_ty, gx_c, wm1), b.op_iadd(t.u32_ty, idx, c_u1), idx)
+    let idx_t = b.op_select(t.u32_ty, b.op_ine(t.bool_ty, gy_c, c_u0), b.op_isub(t.u32_ty, idx, w), idx)
+    let idx_b = b.op_select(t.u32_ty, b.op_ult(t.bool_ty, gy_c, hm1), b.op_iadd(t.u32_ty, idx, w), idx)
+
+    let bed_c = bt_load_f32(mut b, t, t.terrain_var, idx, c_i0)
+    let bed_l = bt_load_f32(mut b, t, t.terrain_var, idx_l, c_i0)
+    let bed_r = bt_load_f32(mut b, t, t.terrain_var, idx_r, c_i0)
+    let bed_t = bt_load_f32(mut b, t, t.terrain_var, idx_t, c_i0)
+    let bed_b = bt_load_f32(mut b, t, t.terrain_var, idx_b, c_i0)
+
+    let st_c = bt_load_v4(mut b, t, t.state_in_var, idx, c_i0)
+    let st_l = bt_load_v4(mut b, t, t.state_in_var, idx_l, c_i0)
+    let st_r = bt_load_v4(mut b, t, t.state_in_var, idx_r, c_i0)
+    let st_t = bt_load_v4(mut b, t, t.state_in_var, idx_t, c_i0)
+    let st_b = bt_load_v4(mut b, t, t.state_in_var, idx_b, c_i0)
+
+    let h_c = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_extract(t.f32_ty, st_c, 0), c_f0)
+    let foam = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_extract(t.f32_ty, st_c, 3), c_f0, c_f1)
+    let surf_c = b.op_fadd(t.f32_ty, bed_c, h_c)
+    let surf_l = b.op_fadd(t.f32_ty, bed_l, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_extract(t.f32_ty, st_l, 0), c_f0))
+    let surf_r = b.op_fadd(t.f32_ty, bed_r, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_extract(t.f32_ty, st_r, 0), c_f0))
+    let surf_t = b.op_fadd(t.f32_ty, bed_t, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_extract(t.f32_ty, st_t, 0), c_f0))
+    let surf_b = b.op_fadd(t.f32_ty, bed_b, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_extract(t.f32_ty, st_b, 0), c_f0))
+
+    // Bed normal & shading (strata canyon rock)
+    let bed_n = b.op_ext1(t.vec3_ty, ext, GLSL_NORMALIZE, b.op_composite_construct(t.vec3_ty, [
+        b.op_fsub(t.f32_ty, bed_l, bed_r),
+        two_dx,
+        b.op_fsub(t.f32_ty, bed_t, bed_b),
+    ]))
+    let strata = b.op_fmul(t.f32_ty, c_f_half, b.op_fadd(t.f32_ty, c_f1, b.op_ext1(t.f32_ty, ext, GLSL_SIN, b.op_fmul(t.f32_ty, bed_c, c_strata_freq))))
+    let rock_base = b.op_ext3(t.vec3_ty, ext, GLSL_F_MIX, c_rock_lo, c_rock_hi, b.op_composite_construct(t.vec3_ty, [strata, strata, strata]))
+    let bed_ndotl = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_dot(t.f32_ty, bed_n, c_sun), c_f0)
+    let bed_col = b.op_vec_scale(t.vec3_ty, rock_base, b.op_fadd(t.f32_ty, c_amb, b.op_fmul(t.f32_ty, c_diff_k, bed_ndotl)))
+
+    // Water surface normal
+    let w_n = b.op_ext1(t.vec3_ty, ext, GLSL_NORMALIZE, b.op_composite_construct(t.vec3_ty, [
+        b.op_fsub(t.f32_ty, surf_l, surf_r),
+        two_dx,
+        b.op_fsub(t.f32_ty, surf_t, surf_b),
+    ]))
+
+    // Analytical caustics from surface curvature laplacian(H)
+    let lap = b.op_fsub(t.f32_ty, b.op_fadd(t.f32_ty, b.op_fadd(t.f32_ty, surf_l, surf_r), b.op_fadd(t.f32_ty, surf_t, surf_b)), b.op_fmul(t.f32_ty, b.const_f32(t.f32_ty, 4.0), surf_c))
+    let caust = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fmul(t.f32_ty, b.op_fneg(t.f32_ty, lap), b.op_fdiv(t.f32_ty, c_caust_k, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, dx, c_f_eps))), c_f0, c_f1)
+    let bed_lit = b.op_fadd(t.vec3_ty, bed_col, b.op_vec_scale(t.vec3_ty, c_sun_tint, b.op_fmul(t.f32_ty, caust, b.const_f32(t.f32_ty, 0.55))))
+
+    // Beer-Lambert depth absorption: turquoise shallows -> deep indigo
+    let tr_r = b.op_ext1(t.f32_ty, ext, GLSL_EXP, b.op_fneg(t.f32_ty, b.op_fmul(t.f32_ty, b.op_extract(t.f32_ty, c_absorb, 0), h_c)))
+    let tr_g = b.op_ext1(t.f32_ty, ext, GLSL_EXP, b.op_fneg(t.f32_ty, b.op_fmul(t.f32_ty, b.op_extract(t.f32_ty, c_absorb, 1), h_c)))
+    let tr_b = b.op_ext1(t.f32_ty, ext, GLSL_EXP, b.op_fneg(t.f32_ty, b.op_fmul(t.f32_ty, b.op_extract(t.f32_ty, c_absorb, 2), h_c)))
+    let trans = b.op_composite_construct(t.vec3_ty, [tr_r, tr_g, tr_b])
+    let deep_t = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fsub(t.f32_ty, c_f1, tr_g), c_f0, c_f1)
+    let body_col = b.op_ext3(t.vec3_ty, ext, GLSL_F_MIX, c_shallow, c_deep, b.op_composite_construct(t.vec3_ty, [deep_t, deep_t, deep_t]))
+    let c_v1 = b.const_composite(t.vec3_ty, [c_f1, c_f1, c_f1])
+    let refr = b.op_fadd(t.vec3_ty, b.op_fmul(t.vec3_ty, bed_lit, trans), b.op_fmul(t.vec3_ty, body_col, b.op_fsub(t.vec3_ty, c_v1, trans)))
+
+    // Schlick Fresnel reflection + golden-hour sky gradient + sun specular glint
+    let ndotv = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_dot(t.f32_ty, w_n, c_view), c_f0, c_f1)
+    let fres = b.op_fadd(t.f32_ty, c_f0_water, b.op_fmul(t.f32_ty, b.op_fsub(t.f32_ty, c_f1, c_f0_water), b.op_ext2(t.f32_ty, ext, GLSL_POW, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_fsub(t.f32_ty, c_f1, ndotv), c_f_eps), c_f_pow5)))
+    let sky_t = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fsub(t.f32_ty, c_f1, v), c_f0, c_f1)
+    let sky_col = b.op_ext3(t.vec3_ty, ext, GLSL_F_MIX, c_sky_hor, c_sky_zen, b.op_composite_construct(t.vec3_ty, [sky_t, sky_t, sky_t]))
+    let water_base = b.op_ext3(t.vec3_ty, ext, GLSL_F_MIX, refr, sky_col, b.op_composite_construct(t.vec3_ty, [fres, fres, fres]))
+
+    let half_v = b.op_ext1(t.vec3_ty, ext, GLSL_NORMALIZE, b.op_fadd(t.vec3_ty, c_sun, c_view))
+    let ndoth = b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_dot(t.f32_ty, w_n, half_v), c_f_eps)
+    let spec = b.op_fmul(t.f32_ty, b.op_ext2(t.f32_ty, ext, GLSL_POW, ndoth, c_f_spec_pow), c_f_spec_k)
+    let water_lit = b.op_fadd(t.vec3_ty, water_base, b.op_vec_scale(t.vec3_ty, c_sun_tint, spec))
+
+    // Foam crests & soft shoreline blend
+    let w_foam = b.op_ext3(t.vec3_ty, ext, GLSL_F_MIX, water_lit, c_foam_col, b.op_composite_construct(t.vec3_ty, [foam, foam, foam]))
+    let shore_alpha = b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_fdiv(t.f32_ty, b.op_fsub(t.f32_ty, h_c, c_f_wet), c_f_edge), c_f0, c_f1)
+    let final_lin = b.op_ext3(t.vec3_ty, ext, GLSL_F_MIX, bed_col, w_foam, b.op_composite_construct(t.vec3_ty, [shore_alpha, shore_alpha, shore_alpha]))
+
+    // Gamma encode + pack RGBA8
+    let r_f = b.op_fmul(t.f32_ty, b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_ext2(t.f32_ty, ext, GLSL_POW, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_extract(t.f32_ty, final_lin, 0), c_f_eps), c_f_gamma), c_f0, c_f1), c_f_255)
+    let g_f = b.op_fmul(t.f32_ty, b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_ext2(t.f32_ty, ext, GLSL_POW, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_extract(t.f32_ty, final_lin, 1), c_f_eps), c_f_gamma), c_f0, c_f1), c_f_255)
+    let b_f = b.op_fmul(t.f32_ty, b.op_ext3(t.f32_ty, ext, GLSL_F_CLAMP, b.op_ext2(t.f32_ty, ext, GLSL_POW, b.op_ext2(t.f32_ty, ext, GLSL_F_MAX, b.op_extract(t.f32_ty, final_lin, 2), c_f_eps), c_f_gamma), c_f0, c_f1), c_f_255)
+
+    let r_u = b.op_bit_and(t.u32_ty, bt_op_ftou(mut b, t.u32_ty, r_f), c_u255)
+    let g_u = b.op_bit_and(t.u32_ty, bt_op_ftou(mut b, t.u32_ty, g_f), c_u255)
+    let b_u = b.op_bit_and(t.u32_ty, bt_op_ftou(mut b, t.u32_ty, b_f), c_u255)
+    let packed = b.op_bit_or(t.u32_ty, b.op_bit_or(t.u32_ty, r_u, b.op_shl(t.u32_ty, g_u, c_u8)), b.op_bit_or(t.u32_ty, b.op_shl(t.u32_ty, b_u, c_u16), b.op_shl(t.u32_ty, c_u255, c_u24)))
+
+    let out_idx = b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, py, out_w), px)
+    bt_store_u32(mut b, t, t.out_rgba_var, out_idx, c_i0, packed)
+    b.op_branch(done_lbl)
+
+    b.label(done_lbl)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Returns `bloodtide_flux_comp_spv()` wrapped as a `Shader`.
+pub fn bloodtide_flux_comp_shader() -> Shader {
+    Shader.from_spirv(bloodtide_flux_comp_spv(), "shaders/builtin/bloodtide_flux.comp.spv")
+}
+
+/// Returns `bloodtide_depth_comp_spv()` wrapped as a `Shader`.
+pub fn bloodtide_depth_comp_shader() -> Shader {
+    Shader.from_spirv(bloodtide_depth_comp_spv(), "shaders/builtin/bloodtide_depth.comp.spv")
+}
+
+/// Returns `bloodtide_render_comp_spv()` wrapped as a `Shader`.
+pub fn bloodtide_render_comp_shader() -> Shader {
+    Shader.from_spirv(bloodtide_render_comp_spv(), "shaders/builtin/bloodtide_render.comp.spv")
+}

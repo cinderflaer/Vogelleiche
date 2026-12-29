@@ -1,0 +1,175 @@
+namespace vogelleiche_gpu_vulkan
+
+priv fn bt_test_require_val() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("VL_VK_REQUIRE_VALIDATION") is .Some(v) {
+        return v == "1"
+    }
+    false
+}
+
+priv fn bt_test_assert_val(ctx: VulkanContext, require_val: bool) needs { VulkanFfi } {
+    if require_val {
+        assert(ctx.validation_layer_active())
+    }
+    assert(ctx.validation_error_count() == 0)
+}
+
+priv fn bt_push_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+// Packs a 64-byte BloodtideUniforms block matching [Contract-Bloodtide].
+priv fn bt_make_ubo(
+    w: u32,
+    h: u32,
+    boundary_mode: u32,
+    flags: u32,
+    dt: f32,
+    dx: f32,
+    gravity: f32,
+    damping: f32,
+    pipe_area: f32,
+    foam_decay: f32,
+    max_speed: f32,
+    evap_rate: f32,
+    brush_x: f32,
+    brush_y: f32,
+    brush_radius: f32,
+    brush_strength: f32,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_u32_le(w); b.push_u32_le(h); b.push_u32_le(boundary_mode); b.push_u32_le(flags)
+    bt_push_f32(mut b, dt); bt_push_f32(mut b, dx); bt_push_f32(mut b, gravity); bt_push_f32(mut b, damping)
+    bt_push_f32(mut b, pipe_area); bt_push_f32(mut b, foam_decay); bt_push_f32(mut b, max_speed); bt_push_f32(mut b, evap_rate)
+    bt_push_f32(mut b, brush_x); bt_push_f32(mut b, brush_y); bt_push_f32(mut b, brush_radius); bt_push_f32(mut b, brush_strength)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn bt_total_vol(state: [f32], cells: u64, dx: f64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..cells {
+        sum += state[i * 4].to_f64()
+    }
+    sum * dx * dx
+}
+
+test "bloodtide vulkan compute mass conservation, wave propagation, foam, render, and bounds checks" {
+    let require_val = provide { std.sys.Host } { bt_test_require_val() }
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            if require_val { assert(false) }
+            return
+        }
+        let gw: u32 = 32
+        let gh: u32 = 32
+        let cells: u64 = (gw * gh).to_u64()
+        let out_w: u32 = 64
+        let out_h: u32 = 64
+        let ctx = VulkanContext.create_with_validation(.HighPerformance, out_w, out_h, true) catch {
+            _ => { assert(false); return }
+        }
+        defer { ctx.destroy() }
+
+        ctx.load_bloodtide_shaders() catch {
+            _ => { assert(false); return }
+        }
+
+        // Closed sloped basin with a dam-break column on the left side (x < 10)
+        let terrain = Vec.filled<f32>(cells, 0.0)
+        let init_state = Vec.filled<f32>(cells * 4, 0.0)
+        for y in 0..gh {
+            for x in 0..gw {
+                let idx = (y * gw + x).to_u64()
+                // Small rocky bump in the middle to generate surface curvature & foam
+                let dx_r = x.to_f32() - 20.0
+                let dy_r = y.to_f32() - 16.0
+                let d2 = dx_r * dx_r + dy_r * dy_r
+                let rock = if d2 < 9.0 { 1.4 - d2 * 0.14 } else { 0.0 }
+                terrain[idx] = rock
+                let h = if x < 10 { 2.0 } else { 0.4 }
+                init_state[idx * 4] = h
+            }
+        }
+        let v_before = bt_total_vol(init_state.view_of(), cells, 1.0)
+        assert(v_before > 0.0)
+
+        ctx.init_bloodtide_grid(gw, gh, terrain.view_of(), init_state.view_of()) catch {
+            _ => { assert(false); return }
+        }
+
+        // Run 80 substeps strictly in VRAM on closed basin with zero evaporation/brush
+        let ubo = bt_make_ubo(gw, gh, 0, 0, 0.03, 1.0, 9.81, 0.985, 0.5, 0.35, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        assert(ubo.len() == 64)
+        let step_st = ctx.step_bloodtide(ubo.view_of(), 80) catch {
+            _ => { assert(false); return }
+        }
+        assert(step_st.draw_calls == 160)
+
+        let after = Vec.filled<f32>(cells * 4, 0.0)
+        ctx.readback_bloodtide_state(mut after.view_of_mut()) catch {
+            _ => { assert(false); return }
+        }
+
+        let max_foam: f32 = 0.0
+        for i in 0..cells {
+            let h = after[i * 4]
+            let vx = after[i * 4 + 1]
+            let vz = after[i * 4 + 2]
+            let foam = after[i * 4 + 3]
+            // No NaNs or negatives
+            assert(h == h && h >= 0.0)
+            assert(vx == vx && vz == vz)
+            assert(foam == foam && foam >= 0.0 && foam <= 1.0)
+            if foam > max_foam { max_foam = foam }
+        }
+
+        let v_after = bt_total_vol(after.view_of(), cells, 1.0)
+        let rel_err = (v_after - v_before).abs() / v_before
+        assert(rel_err < 0.0001)
+
+        // Dam-break wave must have propagated from left (x=5) toward right (x=18..28)
+        let h_left = after[(16 * gw + 4).to_u64() * 4]
+        let h_mid = after[(16 * gw + 15).to_u64() * 4]
+        let h_right = after[(16 * gw + 27).to_u64() * 4]
+        assert(h_left < 1.95 && (h_mid > 0.45 || h_right > 0.41))
+        assert(max_foam > 0.0)
+
+        // Interactive wake/ripple brush must remain finite and mass-conserving on closed basin
+        let ubo_wake = bt_make_ubo(gw, gh, 0, 0, 0.02, 1.0, 9.81, 0.98, 0.5, 0.35, 12.0, 0.0, 16.0, 16.0, 5.0, 6.0)
+        let _w = ctx.step_bloodtide(ubo_wake.view_of(), 20) catch {
+            _ => { assert(false); return }
+        }
+        ctx.readback_bloodtide_state(mut after.view_of_mut()) catch {
+            _ => { assert(false); return }
+        }
+        let v_wake = bt_total_vol(after.view_of(), cells, 1.0)
+        assert((v_wake - v_before).abs() / v_before < 0.0001)
+
+        // Render RGBA8 frame and confirm non-trivial color + full alpha
+        let rgba = Vec.filled<u8>((out_w * out_h * 4).to_u64(), 0)
+        let _rs = ctx.render_bloodtide_frame(ubo.view_of(), mut rgba.view_of_mut()) catch {
+            _ => { assert(false); return }
+        }
+        let r0 = rgba[0]
+        let g0 = rgba[1]
+        let b0 = rgba[2]
+        let a0 = rgba[3]
+        let mid_i = ((32 * out_w + 32) * 4).to_u64()
+        assert(a0 == 255 && rgba[mid_i + 3] == 255)
+        assert((r0.to_u32() + g0.to_u32() + b0.to_u32()) > 0)
+
+        // FFI bounds checks: truncated buffers must fail cleanly
+        let short_t = Vec.filled<f32>(4, 0.0)
+        assert((try ctx.init_bloodtide_grid(gw, gh, short_t.view_of(), init_state.view_of())).is_err())
+        let short_s = Vec.filled<f32>(16, 0.0)
+        assert((try ctx.init_bloodtide_grid(gw, gh, terrain.view_of(), short_s.view_of())).is_err())
+        let short_ubo = Vec.filled<u8>(32, 0)
+        assert((try ctx.step_bloodtide(short_ubo.view_of(), 1)).is_err())
+        let short_out = Vec.filled<f32>(16, 0.0)
+        assert((try ctx.readback_bloodtide_state(mut short_out.view_of_mut())).is_err())
+        let short_rgba = Vec.filled<u8>(16, 0)
+        assert((try ctx.render_bloodtide_frame(ubo.view_of(), mut short_rgba.view_of_mut())).is_err())
+
+        bt_test_assert_val(ctx, require_val)
+    }
+}

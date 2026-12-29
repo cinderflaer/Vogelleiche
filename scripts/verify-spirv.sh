@@ -17,7 +17,7 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vl-spirv-verify.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 mkdir -p "${TMP_DIR}/pkg/src" "${TMP_DIR}/out"
-cp "${SHADER_SRC}"/{preprocessor,shader,spirv,spirv_mote,spirv_p2,spirv_p3,spirv_p4,spirv_p5,spirv_r2,spirv_rt,wgsl_to_spirv}.blood "${TMP_DIR}/pkg/src/"
+cp "${SHADER_SRC}"/{preprocessor,shader,spirv,spirv_bloodtide,spirv_mote,spirv_p2,spirv_p3,spirv_p4,spirv_p5,spirv_r2,spirv_rt,wgsl_to_spirv}.blood "${TMP_DIR}/pkg/src/"
 
 cat > "${TMP_DIR}/pkg/package.blood" <<'EOF'
 Package {
@@ -72,6 +72,9 @@ pub fn main() fails { std.sys.IoError, WgslCompileError } {
         std.sys.Fs.write("\${out}/mote_shade_filter.comp.spv", mote_shade_filter_comp_spv())?
         std.sys.Fs.write("\${out}/rt_ray_query_shadow.comp.spv", rt_ray_query_shadow_comp_spv())?
         std.sys.Fs.write("\${out}/rt_ray_query_gi.comp.spv", rt_ray_query_gi_comp_spv())?
+        std.sys.Fs.write("\${out}/bloodtide_flux.comp.spv", bloodtide_flux_comp_spv())?
+        std.sys.Fs.write("\${out}/bloodtide_depth.comp.spv", bloodtide_depth_comp_spv())?
+        std.sys.Fs.write("\${out}/bloodtide_render.comp.spv", bloodtide_render_comp_spv())?
 
         let wgsl_v = """
 struct SceneUbo { view_proj: mat4x4<f32>, }
