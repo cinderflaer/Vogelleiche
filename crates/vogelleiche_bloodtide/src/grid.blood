@@ -1,0 +1,535 @@
+namespace vogelleiche_bloodtide
+
+// Frozen GPU ABI byte size ([Contract-Bloodtide]: 4 x vec4 = 64 bytes).
+pub const BLOODTIDE_UNIFORMS_BYTES: u64 = 64
+
+// Boundary mode codes matching BloodtideUniforms.boundary_mode.
+pub const BOUNDARY_CLOSED: u32 = 0
+pub const BOUNDARY_OPEN: u32 = 1
+
+// Feature flags matching BloodtideUniforms.flags.
+pub const FLAG_CAUSTICS: u32 = 1 << 0
+pub const FLAG_FOAM: u32 = 1 << 1
+pub const FLAG_SOURCES: u32 = 1 << 2
+pub const FLAG_WAKE_BRUSH: u32 = 1 << 3
+
+pub const DEFAULT_GRAVITY: f32 = 9.81
+pub const DEFAULT_WATER_DENSITY: f32 = 1000.0
+
+// ---------- Byte Encoding Helpers ----------
+
+priv fn push_f32_le(mut buf: std.bytes.Bytes, v: f32) {
+    buf.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+priv fn read_f32_le(b: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(b, off))
+}
+
+// ---------- Configuration & Uniform ABI ----------
+
+/// Edge boundary condition for the shallow water pipe grid.
+@derive(Copy, Eq)
+pub enum BloodtideBoundary {
+    Closed
+    Open
+}
+
+pub fn BloodtideBoundary.to_u32(b: BloodtideBoundary) -> u32 {
+    match b {
+        .Closed => BOUNDARY_CLOSED
+        .Open => BOUNDARY_OPEN
+    }
+}
+
+pub fn BloodtideBoundary.from_u32(code: u32) -> BloodtideBoundary {
+    if code == BOUNDARY_OPEN { .Open } else { .Closed }
+}
+
+/// Simulation parameters for a `BloodtideGrid`.
+@derive(Copy, Eq)
+pub struct BloodtideConfig {
+    pub width: u32
+    pub height: u32
+    pub dx: f32
+    pub gravity: f32
+    pub damping: f32
+    pub pipe_area: f32
+    pub pipe_len: f32
+    pub foam_decay: f32
+    pub foam_thresh: f32
+    pub jump_thresh: f32
+    pub max_speed: f32
+    pub evap_rate: f32
+    pub boundary: BloodtideBoundary
+    pub origin: vogelleiche_math.Vec3
+}
+
+/// Returns standard tuned SWE configuration for a `width x height` grid.
+pub fn BloodtideConfig.default(width: u32, height: u32) -> BloodtideConfig {
+    let w = if width < 2 { 2 } else { width }
+    let h = if height < 2 { 2 } else { height }
+    BloodtideConfig {
+        width: w
+        height: h
+        dx: 1.0
+        gravity: DEFAULT_GRAVITY
+        damping: 0.992
+        pipe_area: 1.0
+        pipe_len: 1.0
+        foam_decay: 0.85
+        foam_thresh: 0.65
+        jump_thresh: 0.45
+        max_speed: 12.0
+        evap_rate: 0.0
+        boundary: .Closed
+        origin: vogelleiche_math.Vec3.zero()
+    }
+}
+
+/// Packed 64-byte uniform block matching `[Contract-Bloodtide]` (`4 x vec4`).
+@derive(Copy, Eq)
+pub struct BloodtideUniforms {
+    // 0..16
+    pub width: u32
+    pub height: u32
+    pub boundary_mode: u32
+    pub flags: u32
+    // 16..32
+    pub dt: f32
+    pub dx: f32
+    pub gravity: f32
+    pub damping: f32
+    // 32..48
+    pub pipe_area: f32
+    pub foam_decay: f32
+    pub max_speed: f32
+    pub evap_rate: f32
+    // 48..64
+    pub brush_x: f32
+    pub brush_y: f32
+    pub brush_radius: f32
+    pub brush_strength: f32
+}
+
+/// Constructs a zero-brush `BloodtideUniforms` from a `BloodtideConfig`.
+pub fn BloodtideUniforms.from_config(cfg: BloodtideConfig, dt: f32, flags: u32) -> BloodtideUniforms {
+    BloodtideUniforms {
+        width: cfg.width
+        height: cfg.height
+        boundary_mode: cfg.boundary.to_u32()
+        flags
+        dt
+        dx: cfg.dx
+        gravity: cfg.gravity
+        damping: cfg.damping
+        pipe_area: cfg.pipe_area
+        foam_decay: cfg.foam_decay
+        max_speed: cfg.max_speed
+        evap_rate: cfg.evap_rate
+        brush_x: 0.0
+        brush_y: 0.0
+        brush_radius: 0.0
+        brush_strength: 0.0
+    }
+}
+
+/// Serializes `BloodtideUniforms` to exact 64-byte little-endian GPU layout.
+pub fn BloodtideUniforms.to_bytes(u: BloodtideUniforms) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(BLOODTIDE_UNIFORMS_BYTES)
+    buf.push_u32_le(u.width)
+    buf.push_u32_le(u.height)
+    buf.push_u32_le(u.boundary_mode)
+    buf.push_u32_le(u.flags)
+    push_f32_le(mut buf, u.dt)
+    push_f32_le(mut buf, u.dx)
+    push_f32_le(mut buf, u.gravity)
+    push_f32_le(mut buf, u.damping)
+    push_f32_le(mut buf, u.pipe_area)
+    push_f32_le(mut buf, u.foam_decay)
+    push_f32_le(mut buf, u.max_speed)
+    push_f32_le(mut buf, u.evap_rate)
+    push_f32_le(mut buf, u.brush_x)
+    push_f32_le(mut buf, u.brush_y)
+    push_f32_le(mut buf, u.brush_radius)
+    push_f32_le(mut buf, u.brush_strength)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Deserializes a 64-byte little-endian slice into `BloodtideUniforms`.
+pub fn BloodtideUniforms.from_bytes(b: [u8]) -> Option<BloodtideUniforms> {
+    if b.len() < BLOODTIDE_UNIFORMS_BYTES {
+        return .None
+    }
+    .Some(BloodtideUniforms {
+        width: read_u32_le(b, 0)
+        height: read_u32_le(b, 4)
+        boundary_mode: read_u32_le(b, 8)
+        flags: read_u32_le(b, 12)
+        dt: read_f32_le(b, 16)
+        dx: read_f32_le(b, 20)
+        gravity: read_f32_le(b, 24)
+        damping: read_f32_le(b, 28)
+        pipe_area: read_f32_le(b, 32)
+        foam_decay: read_f32_le(b, 36)
+        max_speed: read_f32_le(b, 40)
+        evap_rate: read_f32_le(b, 44)
+        brush_x: read_f32_le(b, 48)
+        brush_y: read_f32_le(b, 52)
+        brush_radius: read_f32_le(b, 56)
+        brush_strength: read_f32_le(b, 60)
+    })
+}
+
+// ---------- Cells, Sources & Samples ----------
+
+/// Complete snapshot of a single fluid grid cell.
+@derive(Copy, Eq)
+pub struct FluidCell {
+    pub terrain: f32
+    pub depth: f32
+    pub vx: f32
+    pub vz: f32
+    pub foam: f32
+    pub caustics: f32
+    pub flux_l: f32
+    pub flux_r: f32
+    pub flux_t: f32
+    pub flux_b: f32
+}
+
+pub fn FluidCell.surface_height(c: FluidCell) -> f32 {
+    c.terrain + c.depth
+}
+
+/// Bilinearly interpolated fluid state at a continuous grid or world position.
+@derive(Copy, Eq)
+pub struct FluidSample {
+    pub terrain: f32
+    pub depth: f32
+    pub surface: f32
+    pub vx: f32
+    pub vz: f32
+    pub foam: f32
+    pub caustics: f32
+}
+
+/// Type of fluid emitter or sink attached to a `BloodtideGrid`.
+@derive(Copy, Eq)
+pub enum FluidSourceKind {
+    Waterfall
+    RiverInflow
+    WaveMaker
+    Drain
+}
+
+/// Point or disc fluid emitter/sink operating in grid coordinates.
+@derive(Copy, Eq)
+pub struct FluidSource {
+    pub kind: FluidSourceKind
+    pub x: f32
+    pub z: f32
+    pub radius: f32
+    pub rate: f32
+    pub phase: f32
+    pub frequency: f32
+    pub dir_x: f32
+    pub dir_z: f32
+}
+
+pub fn FluidSource.waterfall(x: f32, z: f32, radius: f32, rate: f32) -> FluidSource {
+    FluidSource {
+        kind: .Waterfall
+        x
+        z
+        radius: std.f32.max(radius, 0.5)
+        rate: std.f32.max(rate, 0.0)
+        phase: 0.0
+        frequency: 0.0
+        dir_x: 0.0
+        dir_z: 0.0
+    }
+}
+
+pub fn FluidSource.river_inflow(
+    x: f32,
+    z: f32,
+    radius: f32,
+    rate: f32,
+    dir_x: f32,
+    dir_z: f32,
+) -> FluidSource {
+    let mag = std.f32.sqrt(dir_x * dir_x + dir_z * dir_z)
+    let nx = if mag > 1e-6 { dir_x / mag } else { 0.0 }
+    let nz = if mag > 1e-6 { dir_z / mag } else { 0.0 }
+    FluidSource {
+        kind: .RiverInflow
+        x
+        z
+        radius: std.f32.max(radius, 0.5)
+        rate: std.f32.max(rate, 0.0)
+        phase: 0.0
+        frequency: 0.0
+        dir_x: nx
+        dir_z: nz
+    }
+}
+
+pub fn FluidSource.wave_maker(
+    x: f32,
+    z: f32,
+    radius: f32,
+    rate: f32,
+    frequency: f32,
+) -> FluidSource {
+    FluidSource {
+        kind: .WaveMaker
+        x
+        z
+        radius: std.f32.max(radius, 0.5)
+        rate
+        phase: 0.0
+        frequency: std.f32.max(frequency, 0.0)
+        dir_x: 0.0
+        dir_z: 0.0
+    }
+}
+
+pub fn FluidSource.drain(x: f32, z: f32, radius: f32, rate: f32) -> FluidSource {
+    FluidSource {
+        kind: .Drain
+        x
+        z
+        radius: std.f32.max(radius, 0.5)
+        rate: std.f32.max(rate, 0.0)
+        phase: 0.0
+        frequency: 0.0
+        dir_x: 0.0
+        dir_z: 0.0
+    }
+}
+
+// ---------- Simulation Grid ----------
+
+/// SoA virtual pipe-model shallow water grid matching `[Contract-Bloodtide]`.
+pub struct BloodtideGrid {
+    pub config: BloodtideConfig
+    pub terrain: Vec<f32>
+    pub depth: Vec<f32>
+    pub vx: Vec<f32>
+    pub vz: Vec<f32>
+    pub foam: Vec<f32>
+    pub caustics: Vec<f32>
+    pub flux_l: Vec<f32>
+    pub flux_r: Vec<f32>
+    pub flux_t: Vec<f32>
+    pub flux_b: Vec<f32>
+    pub scratch_flux_l: Vec<f32>
+    pub scratch_flux_r: Vec<f32>
+    pub scratch_flux_t: Vec<f32>
+    pub scratch_flux_b: Vec<f32>
+    pub scratch_foam: Vec<f32>
+    pub sources: Vec<FluidSource>
+    pub time_sec: f32
+    pub step_count: u64
+    pub sun_dir: vogelleiche_math.Vec3
+}
+
+/// Allocates a dry, flat `BloodtideGrid` from `config`.
+pub fn BloodtideGrid.new(config: BloodtideConfig) -> BloodtideGrid {
+    let w = if config.width < 2 { 2 } else { config.width }
+    let h = if config.height < 2 { 2 } else { config.height }
+    let dx = if config.dx > 1e-6 && std.f32.is_finite(config.dx) { config.dx } else { 1.0 }
+    let pipe_len = if config.pipe_len > 1e-6 && std.f32.is_finite(config.pipe_len) { config.pipe_len } else { dx }
+    let cfg = BloodtideConfig {
+        width: w
+        height: h
+        dx
+        pipe_len
+        ..config
+    }
+    let n = w.to_u64() * h.to_u64()
+    BloodtideGrid {
+        config: cfg
+        terrain: Vec.filled(n, 0.0)
+        depth: Vec.filled(n, 0.0)
+        vx: Vec.filled(n, 0.0)
+        vz: Vec.filled(n, 0.0)
+        foam: Vec.filled(n, 0.0)
+        caustics: Vec.filled(n, 0.0)
+        flux_l: Vec.filled(n, 0.0)
+        flux_r: Vec.filled(n, 0.0)
+        flux_t: Vec.filled(n, 0.0)
+        flux_b: Vec.filled(n, 0.0)
+        scratch_flux_l: Vec.filled(n, 0.0)
+        scratch_flux_r: Vec.filled(n, 0.0)
+        scratch_flux_t: Vec.filled(n, 0.0)
+        scratch_flux_b: Vec.filled(n, 0.0)
+        scratch_foam: Vec.filled(n, 0.0)
+        sources: []
+        time_sec: 0.0
+        step_count: 0
+        sun_dir: vogelleiche_math.Vec3.new(0.42, 0.82, 0.39).normalize()
+    }
+}
+
+pub fn BloodtideGrid.len(g: BloodtideGrid) -> u64 {
+    g.config.width.to_u64() * g.config.height.to_u64()
+}
+
+pub fn BloodtideGrid.idx(g: BloodtideGrid, x: u64, y: u64) -> u64 {
+    y * g.config.width.to_u64() + x
+}
+
+pub fn BloodtideGrid.in_bounds(g: BloodtideGrid, x: i64, y: i64) -> bool {
+    x >= 0 && y >= 0 && x < g.config.width.to_i64() && y < g.config.height.to_i64()
+}
+
+pub fn BloodtideGrid.cell(g: BloodtideGrid, x: u64, y: u64) -> FluidCell {
+    let i = g.idx(x, y)
+    FluidCell {
+        terrain: g.terrain[i]
+        depth: g.depth[i]
+        vx: g.vx[i]
+        vz: g.vz[i]
+        foam: g.foam[i]
+        caustics: g.caustics[i]
+        flux_l: g.flux_l[i]
+        flux_r: g.flux_r[i]
+        flux_t: g.flux_t[i]
+        flux_b: g.flux_b[i]
+    }
+}
+
+pub fn BloodtideGrid.set_terrain(mut g: BloodtideGrid, x: u64, y: u64, elevation: f32) {
+    if x < g.config.width.to_u64() && y < g.config.height.to_u64() && std.f32.is_finite(elevation) {
+        g.terrain[g.idx(x, y)] = elevation
+    }
+}
+
+pub fn BloodtideGrid.set_depth(mut g: BloodtideGrid, x: u64, y: u64, h: f32) {
+    if x < g.config.width.to_u64() && y < g.config.height.to_u64() && std.f32.is_finite(h) {
+        g.depth[g.idx(x, y)] = std.f32.max(h, 0.0)
+    }
+}
+
+/// Fills every cell below `surface_level` with water up to `surface_level` and zeros velocity/flux.
+pub fn BloodtideGrid.set_water_level(mut g: BloodtideGrid, surface_level: f32) {
+    let n = g.len()
+    for i in 0..n {
+        let h = surface_level - g.terrain[i]
+        g.depth[i] = if h > 0.0 { h } else { 0.0 }
+        g.vx[i] = 0.0
+        g.vz[i] = 0.0
+        g.foam[i] = 0.0
+        g.caustics[i] = 0.0
+        g.flux_l[i] = 0.0
+        g.flux_r[i] = 0.0
+        g.flux_t[i] = 0.0
+        g.flux_b[i] = 0.0
+    }
+}
+
+pub fn BloodtideGrid.add_source(mut g: BloodtideGrid, src: FluidSource) {
+    g.sources.push(src)
+}
+
+pub fn BloodtideGrid.clear_sources(mut g: BloodtideGrid) {
+    g.sources.clear()
+}
+
+pub fn BloodtideGrid.clear_fluid(mut g: BloodtideGrid) {
+    let n = g.len()
+    for i in 0..n {
+        g.depth[i] = 0.0
+        g.vx[i] = 0.0
+        g.vz[i] = 0.0
+        g.foam[i] = 0.0
+        g.caustics[i] = 0.0
+        g.flux_l[i] = 0.0
+        g.flux_r[i] = 0.0
+        g.flux_t[i] = 0.0
+        g.flux_b[i] = 0.0
+    }
+    g.time_sec = 0.0
+    g.step_count = 0
+}
+
+/// Converts world `(x, z)` coordinates to continuous grid coordinates `(gx, gz)`.
+pub fn BloodtideGrid.world_to_grid(g: BloodtideGrid, world_x: f32, world_z: f32) -> (f32, f32) {
+    let gx = (world_x - g.config.origin.x) / g.config.dx
+    let gz = (world_z - g.config.origin.z) / g.config.dx
+    (gx, gz)
+}
+
+/// Converts continuous grid coordinates `(gx, gz)` to world `(x, z)` coordinates.
+pub fn BloodtideGrid.grid_to_world(g: BloodtideGrid, gx: f32, gz: f32) -> (f32, f32) {
+    let wx = g.config.origin.x + gx * g.config.dx
+    let wz = g.config.origin.z + gz * g.config.dx
+    (wx, wz)
+}
+
+/// Packs water state as interleaved `vec4<f32>` (`[h, vx, vz, foam]`) matching GPU ABI.
+pub fn BloodtideGrid.pack_state_f32(g: BloodtideGrid) -> Vec<f32> {
+    let n = g.len()
+    let out: Vec<f32> = Vec.with_capacity(n * 4)
+    for i in 0..n {
+        out.push(g.depth[i])
+        out.push(g.vx[i])
+        out.push(g.vz[i])
+        out.push(g.foam[i])
+    }
+    out
+}
+
+/// Packs outflow pipe fluxes as interleaved `vec4<f32>` (`[fL, fR, fT, fB]`) matching GPU ABI.
+pub fn BloodtideGrid.pack_flux_f32(g: BloodtideGrid) -> Vec<f32> {
+    let n = g.len()
+    let out: Vec<f32> = Vec.with_capacity(n * 4)
+    for i in 0..n {
+        out.push(g.flux_l[i])
+        out.push(g.flux_r[i])
+        out.push(g.flux_t[i])
+        out.push(g.flux_b[i])
+    }
+    out
+}
+
+/// Builds a `BloodtideUniforms` block populated from this grid's config and optional wake brush.
+pub fn BloodtideGrid.to_uniforms(
+    g: BloodtideGrid,
+    dt: f32,
+    brush_x: f32,
+    brush_y: f32,
+    brush_radius: f32,
+    brush_strength: f32,
+) -> BloodtideUniforms {
+    let flags = FLAG_CAUSTICS | FLAG_FOAM
+        | (if g.sources.len() > 0 { FLAG_SOURCES } else { 0 })
+        | (if brush_radius > 0.0 && std.f32.abs(brush_strength) > 0.0 { FLAG_WAKE_BRUSH } else { 0 })
+    BloodtideUniforms {
+        width: g.config.width
+        height: g.config.height
+        boundary_mode: g.config.boundary.to_u32()
+        flags
+        dt
+        dx: g.config.dx
+        gravity: g.config.gravity
+        damping: g.config.damping
+        pipe_area: g.config.pipe_area
+        foam_decay: g.config.foam_decay
+        max_speed: g.config.max_speed
+        evap_rate: g.config.evap_rate
+        brush_x
+        brush_y
+        brush_radius
+        brush_strength
+    }
+}

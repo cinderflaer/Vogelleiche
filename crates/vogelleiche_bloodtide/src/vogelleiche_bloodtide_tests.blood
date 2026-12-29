@@ -1,0 +1,278 @@
+namespace vogelleiche_bloodtide
+
+priv fn assert_f32_finite_nonneg(v: f32) -> bool {
+    std.f32.is_finite(v) && v >= 0.0
+}
+
+priv fn check_grid_clean(g: BloodtideGrid) -> bool {
+    let n = g.len()
+    for i in 0..n {
+        if !assert_f32_finite_nonneg(g.depth[i]) { return false }
+        if !std.f32.is_finite(g.vx[i]) || !std.f32.is_finite(g.vz[i]) { return false }
+        if !std.f32.is_finite(g.foam[i]) || g.foam[i] < 0.0 || g.foam[i] > 1.0001 { return false }
+        if !assert_f32_finite_nonneg(g.caustics[i]) { return false }
+        if !assert_f32_finite_nonneg(g.flux_l[i]) || !assert_f32_finite_nonneg(g.flux_r[i]) { return false }
+        if !assert_f32_finite_nonneg(g.flux_t[i]) || !assert_f32_finite_nonneg(g.flux_b[i]) { return false }
+    }
+    true
+}
+
+test "uniforms pack exact 64 bytes roundtrip" {
+    let cfg = BloodtideConfig.default(64, 48)
+    let u = BloodtideUniforms.from_config(cfg, 0.016, FLAG_CAUSTICS | FLAG_FOAM)
+    u.brush_x = 12.5
+    u.brush_y = 24.25
+    u.brush_radius = 4.0
+    u.brush_strength = 1.75
+
+    let bytes = u.to_bytes()
+    assert(bytes.len() == BLOODTIDE_UNIFORMS_BYTES)
+
+    let decoded = match BloodtideUniforms.from_bytes(bytes.view_of()) {
+        .Some(v) => v
+        .None => {
+            assert(false)
+            return
+        }
+    }
+    assert(decoded.width == 64)
+    assert(decoded.height == 48)
+    assert(decoded.boundary_mode == BOUNDARY_CLOSED)
+    assert(decoded.flags == (FLAG_CAUSTICS | FLAG_FOAM))
+    assert(std.f32.abs(decoded.dt - 0.016) < 1e-6)
+    assert(std.f32.abs(decoded.gravity - DEFAULT_GRAVITY) < 1e-5)
+    assert(std.f32.abs(decoded.brush_x - 12.5) < 1e-6)
+    assert(std.f32.abs(decoded.brush_y - 24.25) < 1e-6)
+    assert(std.f32.abs(decoded.brush_radius - 4.0) < 1e-6)
+    assert(std.f32.abs(decoded.brush_strength - 1.75) < 1e-6)
+    let short_bytes: Vec<u8> = [0, 1, 2, 3]
+    assert(BloodtideUniforms.from_bytes(short_bytes.view_of()).is_none())
+}
+
+test "closed basin mass conservation 120 steps" {
+    let g = caldera_basin_bed(24, 24, 1.0)
+    // Perturb water column in the center-left so waves actively slosh across the basin.
+    inject_fluid(mut g, 7.0, 12.0, 3.0, 18.0)
+    let v_before = total_volume(g)
+    assert(v_before > 50.0)
+
+    for _ in 0..120 {
+        step_flux_pass(mut g, 0.016)
+        step_depth_vel_foam_pass(mut g, 0.016)
+        g.time_sec += 0.016
+        g.step_count += 1
+    }
+
+    assert(check_grid_clean(g))
+    let v_after = total_volume(g)
+    let rel_err = std.f64.abs(v_after - v_before) / v_before
+    assert(rel_err < 1e-4)
+}
+
+test "dam break propagates and stays stable" {
+    let cfg = BloodtideConfig.default(32, 16)
+    let g = BloodtideGrid.new(cfg)
+    for y in 0..16 {
+        for x in 0..8 {
+            g.set_depth(x, y, 2.5)
+        }
+    }
+    let v0 = total_volume(g)
+    let far_initial = g.cell(26, 8).depth
+    assert(far_initial == 0.0)
+
+    for _ in 0..240 {
+        step_bloodtide(mut g, 0.025)
+    }
+
+    assert(check_grid_clean(g))
+    let far_after = g.cell(26, 8).depth
+    assert(far_after > 0.05)
+    let v1 = total_volume(g)
+    let rel_err = std.f64.abs(v1 - v0) / v0
+    assert(rel_err < 1e-4)
+}
+
+test "river inflow flows around obstacle and generates foam" {
+    let cfg = BloodtideConfig.default(32, 20)
+    cfg.dx = 1.0
+    cfg.foam_thresh = 0.35
+    let g = BloodtideGrid.new(cfg)
+
+    // Mild downstream bed slope + central rock obstacle blocking x=14..16, y=8..11.
+    for y in 0..20 {
+        for x in 0..32 {
+            g.set_terrain(x, y, (32 - x).to_f32() * 0.06)
+        }
+    }
+    for y in 8..=11 {
+        for x in 14..=16 {
+            g.set_terrain(x, y, 8.0)
+        }
+    }
+    g.set_water_level(1.1)
+    g.add_source(FluidSource.river_inflow(3.0, 10.0, 3.0, 2.2, 1.0, 0.0))
+
+    for _ in 0..80 {
+        step_bloodtide(mut g, 0.03)
+    }
+
+    assert(check_grid_clean(g))
+    let max_foam: f32 = 0.0
+    for i in 0..g.len() {
+        if g.foam[i] > max_foam {
+            max_foam = g.foam[i]
+        }
+    }
+    assert(max_foam > 0.05)
+    // Confirm water diverted around the obstacle (north/south channels have positive speed).
+    let north_s = sample_surface(g, 15.0, 5.0)
+    let south_s = sample_surface(g, 15.0, 14.0)
+    let flank_speed = std.f32.max(
+        std.f32.sqrt(north_s.vx * north_s.vx + north_s.vz * north_s.vz),
+        std.f32.sqrt(south_s.vx * south_s.vx + south_s.vz * south_s.vz),
+    )
+    assert(flank_speed > 0.05)
+}
+
+test "wake impulse creates expanding ripples and caustics" {
+    let cfg = BloodtideConfig.default(28, 28)
+    let g = BloodtideGrid.new(cfg)
+    g.set_water_level(1.5)
+    update_caustics(mut g)
+    let calm_caustics = sample_caustics(g, 14.0, 14.0)
+    assert(calm_caustics < 1e-4)
+
+    let v_before = total_volume(g)
+    apply_wake_impulse(mut g, 14.0, 14.0, 2.5, 12.0)
+    for _ in 0..36 {
+        step_bloodtide(mut g, 0.02)
+    }
+
+    assert(check_grid_clean(g))
+    let v_after = total_volume(g)
+    let rel_err = std.f64.abs(v_after - v_before) / v_before
+    assert(rel_err < 1e-4)
+
+    let ring_diff = std.f32.abs(sample_surface(g, 19.0, 14.0).depth - 1.5)
+        + std.f32.abs(sample_surface(g, 9.0, 14.0).depth - 1.5)
+        + std.f32.abs(sample_surface(g, 14.0, 19.0).depth - 1.5)
+        + std.f32.abs(sample_surface(g, 14.0, 9.0).depth - 1.5)
+    assert(ring_diff > 0.02)
+
+    let peak_caustic: f32 = 0.0
+    for i in 0..g.len() {
+        if g.caustics[i] > peak_caustic {
+            peak_caustic = g.caustics[i]
+        }
+    }
+    assert(peak_caustic > 0.01)
+}
+
+test "buoyancy floats light body and sinks heavy body" {
+    let cfg = BloodtideConfig.default(20, 20)
+    let g = BloodtideGrid.new(cfg)
+    g.set_water_level(4.0)
+
+    let spec = BuoyantBody.box_raft(vogelleiche_math.Vec3.new(0.8, 0.4, 0.8), 1.0)
+    // Light raft (500 kg -> density 500 kg/m^3, half that of water -> floats near y=4.0).
+    let light_body = vogelleiche_physics.RigidBody3d.dynamic(vogelleiche_math.Vec3.new(10.0, 3.6, 10.0))
+    light_body.set_box_inertia(500.0, vogelleiche_math.Vec3.new(0.8, 0.4, 0.8))
+
+    // Heavy anchor block (2200 kg -> denser than water -> sinks toward bed y=0.0).
+    let heavy_body = vogelleiche_physics.RigidBody3d.dynamic(vogelleiche_math.Vec3.new(10.0, 3.8, 10.0))
+    heavy_body.set_box_inertia(2200.0, vogelleiche_math.Vec3.new(0.8, 0.4, 0.8))
+
+    for _ in 0..180 {
+        let _ = step_buoyant_rigid_body(mut g, mut light_body, spec, -DEFAULT_GRAVITY, 0.02)
+        let _ = step_buoyant_rigid_body(mut g, mut heavy_body, spec, -DEFAULT_GRAVITY, 0.02)
+    }
+
+    assert(std.f32.abs(light_body.position.y - 4.0) < 0.25)
+    assert(heavy_body.position.y < 1.5)
+    assert(check_grid_clean(g))
+}
+
+test "buoyancy current pushes body downstream and generates wake" {
+    let cfg = BloodtideConfig.default(24, 16)
+    let g = BloodtideGrid.new(cfg)
+    g.set_water_level(2.5)
+    // Set steady +X current across the grid.
+    for i in 0..g.len() {
+        g.vx[i] = 2.0
+    }
+
+    let spec = BuoyantBody.single_sphere(0.45)
+    let body = vogelleiche_physics.RigidBody3d.dynamic(vogelleiche_math.Vec3.new(10.0, 2.5, 8.0))
+    body.set_sphere_inertia(180.0, 0.45)
+
+    let res = compute_buoyancy_forces(
+        g,
+        body.position,
+        body.linear_velocity,
+        body.angular_velocity,
+        body.rotation,
+        spec,
+    )
+    assert(res.force.x > 10.0)
+    assert(res.force.y > 0.0)
+    assert(res.submerged_count == 1)
+
+    let _ = step_buoyant_rigid_body(mut g, mut body, spec, -DEFAULT_GRAVITY, 0.05)
+    assert(body.position.x > 10.0)
+    let peak_flux: f32 = 0.0
+    for i in 0..g.len() {
+        let f = g.flux_l[i] + g.flux_r[i] + g.flux_t[i] + g.flux_b[i]
+        if f > peak_flux {
+            peak_flux = f
+        }
+    }
+    assert(peak_flux > 0.0)
+}
+
+test "terrain bridge imports heightfield" {
+    let terrain = vogelleiche_terrain.Terrain.new(1, 1, 9, 9, 2.0, vogelleiche_math.Vec3.zero())
+    for z in 0..9 {
+        for x in 0..9 {
+            terrain.chunks[0].set_height(x, z, (x + z).to_f32() * 0.5)
+        }
+    }
+
+    let g = BloodtideGrid.new(BloodtideConfig.default(17, 17))
+    load_bed_from_terrain(mut g, terrain, 0.0, 0.0, 16.0, 16.0)
+
+    assert(std.f32.abs(g.config.dx - 1.0) < 1e-5)
+    assert(std.f32.abs(g.cell(0, 0).terrain - 0.0) < 1e-4)
+    assert(std.f32.abs(g.cell(16, 16).terrain - 8.0) < 1e-4)
+    assert(std.f32.abs(g.cell(8, 8).terrain - 4.0) < 1e-4)
+}
+
+test "presets and open boundary drain" {
+    let canyon = canyon_waterfall_bed(24, 24, 1.0)
+    let shore = coastal_shore_bed(24, 24, 1.0)
+    step_bloodtide(mut canyon, 0.04)
+    step_bloodtide(mut shore, 0.04)
+    assert(check_grid_clean(canyon))
+    assert(check_grid_clean(shore))
+
+    // Open-boundary tank should drain volume out the edges.
+    let cfg = BloodtideConfig.default(16, 16)
+    cfg.boundary = .Open
+    let open_g = BloodtideGrid.new(cfg)
+    open_g.set_water_level(1.5)
+    let v_start = total_volume(open_g)
+    for _ in 0..40 {
+        step_bloodtide(mut open_g, 0.025)
+    }
+    let v_end = total_volume(open_g)
+    assert(v_end < v_start * 0.95)
+}
+
+test "ecs bloodtide plugin steps counter" {
+    let app = vogelleiche_app.App.new()
+    app.add_plugin(bloodtide_plugin())?
+    app.update()?
+    app.update()?
+    app.update()?
+    assert(bloodtide_step_count(app.main.world) == 3)
+}
