@@ -409,3 +409,66 @@ test "aether caldera arch geometry materials shadow march octree and sunset" {
     assert(zenith.z > zenith.x)
     assert(horizon.x > horizon.z)
 }
+
+test "mote world field and adaptive octree split coarsen budgets" {
+    // Scene ID ABI round-trip for all 5 scenes.
+    for id in 0..5 {
+        let sk = MoteSceneKind.from_id(id.to_u32())
+        assert(sk.to_id() == id.to_u32())
+    }
+
+    // MoteWorldField (ported from field.wgsl): deep bedrock solid, high sky air, snow on high peaks.
+    let mw = MoteWorldField.default(42)
+    assert(mw.density(vogelleiche_math.Vec3.new(0.0, -80.0, 0.0), 0) > 5.0)
+    assert(mw.density(vogelleiche_math.Vec3.new(0.0, 120.0, 0.0), 0) < -5.0)
+    let (snow_c, snow_r) = mw.material(vogelleiche_math.Vec3.new(0.0, 62.0, 0.0), vogelleiche_math.Vec3.y_axis(), 0.25)
+    assert(snow_c.x > 0.65 && snow_c.z > 0.7 && snow_r < 0.65)
+    let (rock_c, rock_r) = mw.material(vogelleiche_math.Vec3.new(4.0, 4.0, 4.0), vogelleiche_math.Vec3.x_axis(), 0.25)
+    assert(rock_r > 0.7 && rock_c.x < 0.8)
+
+    // Real camera-driven adaptive splitting & coarsening + strict max_splats budget.
+    let origin = WorldPlace.from_vec3(vogelleiche_math.Vec3.new(-16.0, -8.0, -16.0))
+    let tree = MoteOctree.with_budgets(origin, 32.0, 64, 12000, 4, 12, 42)
+    let v0 = tree.tree_version
+    let near_eye = WorldPlace.from_vec3(vogelleiche_math.Vec3.new(0.0, 1.5, 6.0))
+    let ahead = vogelleiche_math.Vec3.new(0.0, -0.15, -0.98).normalize()
+    let right = vogelleiche_math.Vec3.new(1.0, 0.0, 0.0)
+    let up = vogelleiche_math.Vec3.new(0.0, 0.98, -0.15).normalize()
+
+    let split_seen = false
+    for f in 1..6 {
+        let st = tree.update_for_camera(near_eye, ahead, right, up, 480.0, 640.0, 360.0, 14.0, .Marbles, f, 0.25)
+        if st.split_count > 0 { split_seen = true }
+        assert(st.active_splats.to_u64() <= tree.max_splats || st.visible_pages <= 1)
+    }
+    assert(split_seen)
+    assert(tree.tree_version > v0)
+
+    // Verify curvature bend is computed & packed on curved marbles.
+    let upload = tree.pack_gpu_buffers_for_eye(near_eye)
+    let nonzero_bend = false
+    for i in 0..upload.splats.len() {
+        if unpack_bend(upload.splats[i].colour_bend) > 0.01 {
+            nonzero_bend = true
+            break
+        }
+    }
+    assert(nonzero_bend)
+
+    // Turn camera completely away -> off-screen subtrees coarsen and release pages to free_pages!
+    let away_st = tree.update_for_camera(
+        WorldPlace.from_vec3(vogelleiche_math.Vec3.new(0.0, 40.0, 180.0)),
+        vogelleiche_math.Vec3.new(0.0, 0.0, 1.0),
+        vogelleiche_math.Vec3.new(-1.0, 0.0, 0.0),
+        vogelleiche_math.Vec3.new(0.0, 1.0, 0.0),
+        480.0,
+        640.0,
+        360.0,
+        14.0,
+        .Marbles,
+        10,
+        0.25,
+    )
+    assert(away_st.coarsened_count > 0)
+    assert(!tree.free_pages.is_empty())
+}

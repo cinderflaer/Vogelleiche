@@ -5,12 +5,37 @@ pub const BRICK_CELLS: u64 = 4096
 pub const BRICK_WORDS: u64 = 2048
 pub const HULL_GRID_SIDE: u64 = 4
 
-/// Procedural density-field scene selector.
+/// Procedural density-field scene selector matching `[Contract]` IDs `0..4`.
 @derive(Copy, Eq)
 pub enum MoteSceneKind {
+    CalderaArch
     PlanetTerrain
-    OverhangCliff
     Marbles
+    OverhangCliff
+    MoteWorld
+}
+
+/// Converts a numeric scene ID (`0..4`) into `MoteSceneKind` (defaults to `CalderaArch`).
+pub fn MoteSceneKind.from_id(id: u32) -> MoteSceneKind {
+    match id {
+        0 => .CalderaArch
+        1 => .PlanetTerrain
+        2 => .Marbles
+        3 => .OverhangCliff
+        4 => .MoteWorld
+        _ => .CalderaArch
+    }
+}
+
+/// Converts a `MoteSceneKind` into its ABI scene ID (`0..4`).
+pub fn MoteSceneKind.to_id(scene: MoteSceneKind) -> u32 {
+    match scene {
+        .CalderaArch => 0
+        .PlanetTerrain => 1
+        .Marbles => 2
+        .OverhangCliff => 3
+        .MoteWorld => 4
+    }
 }
 
 /// 16×16×16 signed density brick packed as two IEEE-754 f16 values per `u32` (2048 words).
@@ -282,6 +307,7 @@ pub fn marbles_density(p: vogelleiche_math.Vec3, seed: u32) -> f32 {
 /// Evaluates the procedural density field for any `MoteSceneKind`.
 pub fn sample_field_density(scene: MoteSceneKind, p: vogelleiche_math.Vec3, level: u32, seed: u32) -> f32 {
     match scene {
+        .CalderaArch => caldera_arch_density(p, seed)
         .PlanetTerrain => {
             let base = planet_terrain_density(p, seed)
             // Add high-frequency micro-grit on deeper LOD levels
@@ -294,6 +320,7 @@ pub fn sample_field_density(scene: MoteSceneKind, p: vogelleiche_math.Vec3, leve
         }
         .OverhangCliff => overhang_cliff_density(p, seed)
         .Marbles => marbles_density(p, seed)
+        .MoteWorld => mote_world_density(p, level, seed)
     }
 }
 
@@ -306,6 +333,8 @@ pub fn sample_field_material(
 ) -> (vogelleiche_math.Vec3, f32) {
     let slope = std.f32.clamp(normal.y, 0.0, 1.0)
     match scene {
+        .CalderaArch => caldera_arch_material(p, normal, seed)
+        .MoteWorld => mote_world_material(p, normal, 0.5, seed)
         .PlanetTerrain => {
             let grit = value_noise3(p.mul_scalar(2.5), seed + 503) * 0.08
             // Snow on high flat peaks, rock on steep slopes, meadow on gentle lower slopes, gravel in hollows
@@ -463,11 +492,36 @@ priv fn brick_curvature(b: MoteBrick, x: u64, y: u64, z: u64) -> f32 {
     let zm = if z > 0 { z - 1 } else { 0 }
     let zp = if z + 1 < BRICK_SIDE { z + 1 } else { BRICK_SIDE - 1 }
     let c = b.get_density(x, y, z)
+    let gx = b.get_density(xm, y, z) - b.get_density(xp, y, z)
+    let gy = b.get_density(x, ym, z) - b.get_density(x, yp, z)
+    let gz = b.get_density(x, y, zm) - b.get_density(x, y, zp)
+    let grad_len = std.f32.max(std.f32.sqrt(gx * gx + gy * gy + gz * gz) * 0.5, 0.08 * b.cell_size)
     let lap = b.get_density(xm, y, z) + b.get_density(xp, y, z)
         + b.get_density(x, ym, z) + b.get_density(x, yp, z)
         + b.get_density(x, y, zm) + b.get_density(x, y, zp)
         - 6.0 * c
-    std.f32.clamp(std.f32.abs(lap) * 0.6, 0.0, 1.0)
+    // Mean curvature proxy (1 / radius in cells), normalized cleanly into [0, 1].
+    let kappa = std.f32.abs(lap) / grad_len
+    std.f32.clamp(kappa * 0.5, 0.0, 1.0)
+}
+
+priv fn brick_cavity_ao(b: MoteBrick, x: u64, y: u64, z: u64, normal: vogelleiche_math.Vec3) -> u32 {
+    let step = std.f32.max(b.cell_size, 0.01)
+    let p1 = vogelleiche_math.Vec3.new(
+        std.f32.clamp(x.to_f32() + normal.x * 1.6, 0.0, 15.0),
+        std.f32.clamp(y.to_f32() + normal.y * 1.6, 0.0, 15.0),
+        std.f32.clamp(z.to_f32() + normal.z * 1.6, 0.0, 15.0),
+    )
+    let p2 = vogelleiche_math.Vec3.new(
+        std.f32.clamp(x.to_f32() + normal.x * 3.2, 0.0, 15.0),
+        std.f32.clamp(y.to_f32() + normal.y * 3.2, 0.0, 15.0),
+        std.f32.clamp(z.to_f32() + normal.z * 3.2, 0.0, 15.0),
+    )
+    // Negative density is open air; positive density near normal means occluded cavity.
+    let occ1 = std.f32.clamp(b.sample_trilinear(p1.x, p1.y, p1.z) / (step * 1.4), -1.0, 1.0)
+    let occ2 = std.f32.clamp(b.sample_trilinear(p2.x, p2.y, p2.z) / (step * 2.8), -1.0, 1.0)
+    let ao_f = std.f32.clamp(0.92 - std.f32.max(0.0, occ1) * 0.42 - std.f32.max(0.0, occ2) * 0.30, 0.22, 1.0)
+    (ao_f * 255.0 + 0.5).to_u32()
 }
 
 /// Emits packed splats (up to 512 per page), page bounds/cone, and solid hull blocks from a `MoteBrick`.
@@ -481,6 +535,7 @@ pub fn emit_brick_splats(
     let edge = brick.cell_size * (BRICK_SIDE - 1).to_f32()
     let inv_edge = if edge > 1e-8 { 1.0 / edge } else { 1.0 }
     let soa = MoteSplatSoA.with_capacity(256)
+    let ao_list: Vec<u32> = Vec.with_capacity(256)
     let mean_n = vogelleiche_math.Vec3.zero()
     let min_l = vogelleiche_math.Vec3.splat(1.0)
     let max_l = vogelleiche_math.Vec3.splat(0.0)
@@ -569,6 +624,7 @@ pub fn emit_brick_splats(
                 let w2 = pack_colour_bend(own_col, own_bend, p_bend)
                 let w3 = pack_elder(normal, p_normal, own_col, p_col)
                 soa.push(w0, w1, w2, w3, page_idx)
+                ao_list.push(brick_cavity_ao(brick, x, y, z, normal))
 
                 mean_n = mean_n.add(normal)
                 min_l = min_l.min(local)
@@ -648,6 +704,9 @@ pub fn emit_brick_splats(
         hull_lo: brick.hull_mask_lo
     }
     let splats = soa.to_gpu_splats(255, brick.level)
+    for i in 0..splats.len() {
+        splats[i].light_ao = ao_list[i]
+    }
     MoteBrickEmission {
         page
         hull_hi: brick.hull_mask_hi
@@ -655,6 +714,295 @@ pub fn emit_brick_splats(
         splats: move splats
         hull_blocks: move hull_blocks
     }
+}
+
+// ---------- MoteWorldField (Port of 3merillon/mote field.wgsl, MIT License) ----------
+// Copyright (c) 2026 3merillon
+
+/// Configuration for the `3merillon/mote` procedural alpine & stratified bedrock field (`scene_kind = 4`).
+@derive(Copy, Eq)
+pub struct MoteWorldField {
+    pub seed: u32
+    pub mountain_height: f32
+    pub snow_height: f32
+    pub arid_belt: f32
+}
+
+/// Returns the default `MoteWorldField` configuration.
+pub fn MoteWorldField.default(seed: u32) -> MoteWorldField {
+    MoteWorldField {
+        seed
+        mountain_height: 85.0
+        snow_height: 52.0
+        arid_belt: 0.25
+    }
+}
+
+/// Canonical hero eye overlooking the stratified alpine valley & faulted ridge cliffs.
+pub fn mote_world_hero_eye() -> WorldPlace {
+    WorldPlace.from_vec3(vogelleiche_math.Vec3.new(-36.0, 26.0, 58.0))
+}
+
+/// Canonical hero look-at target centered on the faulted canyon spur.
+pub fn mote_world_hero_target() -> vogelleiche_math.Vec3 {
+    vogelleiche_math.Vec3.new(4.0, 12.0, -8.0)
+}
+
+@overflow(wrap)
+priv fn mote_mw_corner_hash(ix: i32, iy: i32, iz: i32, seed: u32) -> u32 {
+    hash(
+        (std.i32.cast_unsigned(ix) * 73856093)
+            ^ (std.i32.cast_unsigned(iy) * 19349663)
+            ^ (std.i32.cast_unsigned(iz) * 83492791)
+            ^ (seed * 2654435761),
+    )
+}
+
+priv fn mote_mw_along_slope(way: u32, fx: f32, fy: f32, fz: f32) -> f32 {
+    let k = way & 15
+    let u = if k < 8 { fx } else { fy }
+    let v = if k < 4 { fy } else if k >= 4 && k < 8 { fz } else { fx }
+    let su = if (way & 16) != 0 { -u } else { u }
+    let sv = if (way & 32) != 0 { -v } else { v }
+    su + sv
+}
+
+priv fn mote_mw_slope_at(ix: i32, iy: i32, iz: i32, seed: u32, fx: f32, fy: f32, fz: f32) -> f32 {
+    let h = mote_mw_corner_hash(ix, iy, iz, seed)
+    let way = (h % 12) | (h & 48)
+    mote_mw_along_slope(way, fx, fy, fz)
+}
+
+/// Quintic-interpolated 12-slope gradient noise matching `field.wgsl` `noise()`.
+priv fn mote_mw_grad_noise(p: vogelleiche_math.Vec3, seed: u32) -> f32 {
+    let flx = std.f32.floor(p.x)
+    let fly = std.f32.floor(p.y)
+    let flz = std.f32.floor(p.z)
+    let ix = flx.to_i32()
+    let iy = fly.to_i32()
+    let iz = flz.to_i32()
+    let fx = p.x - flx
+    let fy = p.y - fly
+    let fz = p.z - flz
+    let wx = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+    let wy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
+    let wz = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0)
+
+    let v00 = mote_mw_slope_at(ix, iy, iz, seed, fx, fy, fz)
+    let v10 = mote_mw_slope_at(ix + 1, iy, iz, seed, fx - 1.0, fy, fz)
+    let x00 = v00 + (v10 - v00) * wx
+
+    let v01 = mote_mw_slope_at(ix, iy + 1, iz, seed, fx, fy - 1.0, fz)
+    let v11 = mote_mw_slope_at(ix + 1, iy + 1, iz, seed, fx - 1.0, fy - 1.0, fz)
+    let x01 = v01 + (v11 - v01) * wx
+
+    let v02 = mote_mw_slope_at(ix, iy, iz + 1, seed, fx, fy, fz - 1.0)
+    let v12 = mote_mw_slope_at(ix + 1, iy, iz + 1, seed, fx - 1.0, fy, fz - 1.0)
+    let x10 = v02 + (v12 - v02) * wx
+
+    let v03 = mote_mw_slope_at(ix, iy + 1, iz + 1, seed, fx, fy - 1.0, fz - 1.0)
+    let v13 = mote_mw_slope_at(ix + 1, iy + 1, iz + 1, seed, fx - 1.0, fy - 1.0, fz - 1.0)
+    let x11 = v03 + (v13 - v03) * wx
+
+    let y0 = x00 + (x01 - x00) * wy
+    let y1 = x10 + (x11 - x10) * wy
+    y0 + (y1 - y0) * wz
+}
+
+priv fn mote_mw_wave(p: vogelleiche_math.Vec3, wave_m: f32, seed: u32) -> f32 {
+    let sf = seed.to_f32()
+    let ox = sf * 0.618 - std.f32.floor(sf * 0.618)
+    let oy = sf * 0.414 - std.f32.floor(sf * 0.414)
+    let oz = sf * 0.732 - std.f32.floor(sf * 0.732)
+    let inv = 1.0 / std.f32.max(wave_m, 0.004)
+    mote_mw_grad_noise(
+        vogelleiche_math.Vec3.new(p.x * inv + ox, p.y * inv + oy, p.z * inv + oz),
+        seed,
+    )
+}
+
+priv fn mote_mw_relief(p: vogelleiche_math.Vec3, seed: u32) -> f32 {
+    let n0 = mote_mw_wave(p, 180.0, seed + 11)
+    let n1 = mote_mw_wave(p, 84.0, seed + 12)
+    let n2 = mote_mw_wave(p, 38.0, seed + 15)
+    std.f32.smoothstep(0.02, 0.40, n0 + 0.5 * n1 + 0.35 * n2 + 0.14)
+}
+
+priv fn mote_mw_arid(p: vogelleiche_math.Vec3, seed: u32) -> f32 {
+    let n0 = mote_mw_wave(p, 220.0, seed + 13)
+    let n1 = mote_mw_wave(p, 76.0, seed + 14)
+    std.f32.smoothstep(0.0, 0.32, n0 + 0.5 * n1 - 0.12)
+}
+
+priv fn mote_mw_rock_kind(p: vogelleiche_math.Vec3, seed: u32) -> (f32, f32, f32) {
+    let nx = mote_mw_wave(p, 96.0, seed + 71)
+    let ny = mote_mw_wave(p, 32.0, seed + 72)
+    let nz = mote_mw_wave(p, 64.0, seed + 73)
+    let nw = mote_mw_wave(p, 24.0, seed + 74)
+    (std.f32.smoothstep(-0.02, 0.16, nx + 0.55 * ny), nz - 0.06, nw + 0.05)
+}
+
+priv fn mote_mw_bed(d: f32, seed: u32, soft: f32) -> (f32, f32) {
+    let fl = std.f32.floor(d)
+    let i0 = fl.to_i32()
+    let f = d - fl
+    let h0 = hash2(std.i32.cast_unsigned(i0), seed)
+    let h1 = hash2(std.i32.cast_unsigned(i0 + 1), seed)
+    let end0 = 0.12 + 0.76 * ((h0 >> 8).to_f32() / 16777216.0)
+    let raw0 = ((hash(h0 + 1) >> 8).to_f32() / 16777216.0) * 2.0 - 1.0
+    let raw1 = ((hash(h1 + 1) >> 8).to_f32() / 16777216.0) * 2.0 - 1.0
+    let s0: f32 = if raw0 < 0.0 { -1.0 } else { 1.0 }
+    let s1: f32 = if raw1 < 0.0 { -1.0 } else { 1.0 }
+    let t0 = s0 * std.f32.sqrt(std.f32.abs(raw0))
+    let t1 = s1 * std.f32.sqrt(std.f32.abs(raw1))
+    let b0 = (hash(h0 + 2) >> 8).to_f32() / 16777216.0
+    let b1 = (hash(h1 + 2) >> 8).to_f32() / 16777216.0
+    let w = std.f32.smoothstep(end0 - soft, end0 + soft, f)
+    (t0 + (t1 - t0) * w, b0 + (b1 - b0) * w)
+}
+
+priv fn mote_mw_ledge(d: f32, bedded: f32, f1: f32, f2: f32, seed: u32) -> f32 {
+    if bedded <= 0.01 {
+        return 0.0
+    }
+    let p1 = std.f32.smoothstep(-0.08, 0.08, f1)
+    let p2 = std.f32.smoothstep(-0.10, 0.10, f2)
+    let thick: f32 = 3.8
+    let sum: f32 = 0.0
+    for j in 0..4 {
+        let slip = (if (j & 1) != 0 { 2.4 } else { 0.0 }) + (if j > 1 { 0.9 } else { 0.0 })
+        let w1 = if (j & 1) != 0 { p1 } else { 1.0 - p1 }
+        let w2 = if j > 1 { p2 } else { 1.0 - p2 }
+        let (bt, _) = mote_mw_bed((d + slip) / thick, seed + 70, 0.05)
+        let (_, bm) = mote_mw_bed((d + slip) / 13.2, seed + 71, 0.04)
+        sum += w1 * w2 * bt * (0.12 + 1.13 * bm)
+    }
+    bedded * sum * 0.65
+}
+
+/// Evaluates the `MoteWorldField` 3D density (positive = solid, negative = air),
+/// capturing `field.wgsl`'s uplifted ridged mountains, 3D rock overhangs, faulted sedimentary beds, and micro-detail.
+pub fn mote_world_density(p: vogelleiche_math.Vec3, level: u32, seed: u32) -> f32 {
+    let relief = mote_mw_relief(p, seed)
+    let rock = std.f32.smoothstep(
+        -0.05,
+        0.30,
+        mote_mw_wave(p, 16.0, seed + 91) + 0.4 * mote_mw_wave(p, 8.0, seed + 92) + 0.4 * (relief - 0.4),
+    )
+    let (bedded, f1, f2) = mote_mw_rock_kind(p, seed)
+
+    // Broad uplifted mountain ranges + smooth valley floor.
+    let lift_h = 26.0 * relief * relief
+    let q0 = mote_mw_wave(vogelleiche_math.Vec3.new(p.x, 0.0, p.z), 128.0, seed + 20)
+    let q1 = mote_mw_wave(vogelleiche_math.Vec3.new(p.x, 0.0, p.z), 64.0, seed + 21)
+    let q2 = mote_mw_wave(vogelleiche_math.Vec3.new(p.x, 0.0, p.z), 32.0, seed + 22)
+    let q3 = mote_mw_wave(vogelleiche_math.Vec3.new(p.x, 0.0, p.z), 16.0, seed + 23)
+    let r0 = 0.34 - std.f32.abs(q0) * 1.5
+    let r1 = 0.34 - std.f32.abs(q1) * 1.5
+    let r2 = 0.34 - std.f32.abs(q2) * 1.5
+    let r3 = 0.34 - std.f32.abs(q3) * 1.5
+    let h_base = lift_h
+        + (0.4 + relief * 1.4) * (24.0 * (q0 + (r0 - q0) * 0.75 * relief))
+        + (0.3 + relief * 1.1) * (13.0 * (q1 + (r1 - q1) * 0.75 * relief))
+        + (0.25 + rock * 0.85) * (6.2 * (q2 + (r2 - q2) * 0.65 * rock))
+        + (0.20 + rock * 0.65) * (2.6 * (q3 + (r3 - q3) * 0.65 * rock))
+    let ground_d = (h_base + 2.0) - p.y
+
+    // 3D overhanging strata deformation and faulted rock ledges.
+    let fold = 6.5 * mote_mw_wave(p, 48.0, seed + 60) + 1.4 * mote_mw_wave(p, 14.0, seed + 61)
+    let strata_d = p.y + fold + 0.3 * mote_mw_wave(p, 4.0, seed + 33)
+    let ledge_out = mote_mw_ledge(strata_d, bedded, f1, f2, seed)
+    let overhang = mote_mw_wave(p, 12.0, seed + 109) * (0.6 + 1.4 * rock)
+        * std.f32.smoothstep(-3.0, 2.5, p.y - h_base + 1.0)
+    let d = ground_d + ledge_out + overhang
+
+    // Scale-adaptive high-frequency rocky micro-octaves (mirrors `field.wgsl` pyramid).
+    if level >= 3 {
+        let wave_m = std.f32.max(0.05, 8.0 / (1 << (level - 3)).to_f32())
+        let amp = (0.04 + 0.06 * rock) * wave_m
+        let mn = mote_mw_wave(p, wave_m, seed + 140 + level * 13)
+        let mr = 0.34 - std.f32.abs(mn) * 1.5
+        return d + amp * (mn + (mr - mn) * 0.75 * rock)
+    }
+    d
+}
+
+/// Evaluates `MoteWorldField` linear RGB albedo and roughness `[0, 1]` matching `field.wgsl` `ground_colour()`.
+pub fn mote_world_material(
+    p: vogelleiche_math.Vec3,
+    normal: vogelleiche_math.Vec3,
+    cell_h: f32,
+    seed: u32,
+) -> (vogelleiche_math.Vec3, f32) {
+    let relief = mote_mw_relief(p, seed)
+    let arid = mote_mw_arid(p, seed)
+    let (bedded, f1, f2) = mote_mw_rock_kind(p, seed)
+    let rock = std.f32.smoothstep(
+        -0.05,
+        0.30,
+        mote_mw_wave(p, 16.0, seed + 91) + 0.4 * mote_mw_wave(p, 8.0, seed + 92) + 0.4 * (relief - 0.4),
+    )
+    let grain = std.f32.clamp(
+        (mote_mw_wave(p, 24.0, seed + 300) + mote_mw_wave(p, 6.0, seed + 304) + mote_mw_wave(p, 1.5, seed + 308)) * 0.28,
+        -1.0,
+        1.0,
+    )
+    let fold = 6.5 * mote_mw_wave(p, 48.0, seed + 60) + 1.4 * mote_mw_wave(p, 14.0, seed + 61)
+    let depth = p.y + fold
+    let p1 = std.f32.smoothstep(-0.08, 0.08, f1)
+    let p2 = std.f32.smoothstep(-0.10, 0.10, f2)
+    let bed_tone: f32 = 0.0
+    let rust_tone: f32 = 0.0
+    if bedded > 0.01 {
+        let keep_fade = std.f32.clamp((6.0 / std.f32.max(cell_h, 0.05) - 0.5), 0.0, 1.0)
+        for j in 0..4 {
+            let slip = (if (j & 1) != 0 { 2.4 } else { 0.0 }) + (if j > 1 { 0.9 } else { 0.0 })
+            let w = (if (j & 1) != 0 { p1 } else { 1.0 - p1 }) * (if j > 1 { p2 } else { 1.0 - p2 })
+            let (bt, _) = mote_mw_bed((depth + slip) / 3.8, seed + 70, 0.04)
+            let (rt, _) = mote_mw_bed((depth + slip) / 13.2 + 7.3, seed + 80, 0.08)
+            bed_tone += w * bt * bedded * keep_fade * 0.7
+            rust_tone += w * rt * bedded * 0.6
+        }
+    }
+    let moss_n = 0.5 + 0.5 * mote_mw_wave(p, 3.0, seed + 34)
+    let sort = vogelleiche_math.Vec3.new(0.262, 0.248, 0.232).lerp(
+        vogelleiche_math.Vec3.new(0.318, 0.238, 0.166),
+        0.5 + 0.5 * std.f32.clamp(rust_tone, -1.0, 1.0),
+    )
+    let stone = sort.mul_scalar((1.0 + 0.58 * std.f32.clamp(bed_tone, -1.3, 1.5)) * (1.0 + 0.55 * grain))
+    let soil = vogelleiche_math.Vec3.new(0.155, 0.100, 0.060).mul_scalar(1.0 + 0.6 * grain)
+    let moss = vogelleiche_math.Vec3.new(0.085, 0.130, 0.035).lerp(
+        vogelleiche_math.Vec3.new(0.175, 0.190, 0.060),
+        moss_n,
+    ).mul_scalar(1.0 + 0.7 * grain)
+    let level_up = std.f32.clamp(normal.y, 0.0, 1.0)
+    let alpine = std.f32.smoothstep(22.0, 44.0, p.y)
+    let flat_w = std.f32.smoothstep(0.62, 0.86, level_up + 0.12 * grain) * (1.0 - 0.75 * alpine)
+    let ground = stone.lerp(soil, 0.35 * (1.0 - rock)).lerp(moss, flat_w * (1.0 - 0.8 * rock))
+    let snow_amt = p.y / 36.0
+    let snow_w = std.f32.smoothstep(0.80, 1.05, snow_amt + 0.15 * grain) * std.f32.smoothstep(0.5, 0.75, level_up)
+    let sand_w = arid * (1.0 - 0.8 * relief) * std.f32.smoothstep(0.55, 0.8, level_up)
+    let sand = vogelleiche_math.Vec3.new(0.46, 0.35, 0.21).mul_scalar(1.0 + 0.25 * grain)
+    let all = ground.lerp(sand, sand_w).lerp(vogelleiche_math.Vec3.new(0.80, 0.83, 0.88), snow_w)
+    let rough = std.f32.clamp(0.88 - snow_w * 0.38 - flat_w * 0.08, 0.12, 0.96)
+    (
+        vogelleiche_math.Vec3.new(
+            std.f32.clamp(all.x, 0.02, 0.98),
+            std.f32.clamp(all.y, 0.02, 0.98),
+            std.f32.clamp(all.z, 0.02, 0.98),
+        ),
+        rough,
+    )
+}
+
+/// Evaluates `MoteWorldField` density at `p` and octree `level`.
+pub fn MoteWorldField.density(f: MoteWorldField, p: vogelleiche_math.Vec3, level: u32) -> f32 {
+    mote_world_density(p, level, f.seed)
+}
+
+/// Evaluates `MoteWorldField` material `(linear_rgb, roughness)` at `p`.
+pub fn MoteWorldField.material(f: MoteWorldField, p: vogelleiche_math.Vec3, normal: vogelleiche_math.Vec3, cell_h: f32) -> (vogelleiche_math.Vec3, f32) {
+    mote_world_material(p, normal, cell_h, f.seed)
 }
 
 // ---------- Aether Caldera (True 3D Overhang Stone Arch & Alpine Ring) ----------
@@ -954,6 +1302,7 @@ pub fn emit_caldera_brick_splats(
     let edge = brick.cell_size * (BRICK_SIDE - 1).to_f32()
     let inv_edge = if edge > 1e-8 { 1.0 / edge } else { 1.0 }
     let soa = MoteSplatSoA.with_capacity(256)
+    let ao_list: Vec<u32> = Vec.with_capacity(256)
     let mean_n = vogelleiche_math.Vec3.zero()
     let min_l = vogelleiche_math.Vec3.splat(1.0)
     let max_l = vogelleiche_math.Vec3.splat(0.0)
@@ -994,6 +1343,7 @@ pub fn emit_caldera_brick_splats(
                 let w2 = pack_colour_bend(own_col, own_bend, own_bend)
                 let w3 = pack_elder(normal, normal, own_col, own_col)
                 soa.push(w0, w1, w2, w3, page_idx)
+                ao_list.push(brick_cavity_ao(brick, x, y, z, normal))
                 mean_n = mean_n.add(normal)
                 min_l = min_l.min(local)
                 max_l = max_l.max(local)
@@ -1054,6 +1404,9 @@ pub fn emit_caldera_brick_splats(
         hull_lo: brick.hull_mask_lo
     }
     let splats = soa.to_gpu_splats(255, brick.level)
+    for i in 0..splats.len() {
+        splats[i].light_ao = ao_list[i]
+    }
     MoteBrickEmission {
         page
         hull_hi: brick.hull_mask_hi

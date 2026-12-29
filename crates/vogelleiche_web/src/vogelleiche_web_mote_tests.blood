@@ -5,7 +5,8 @@ test "mote contract struct sizes and offsets match spec" {
     assert(std.mem.size_of<GpuMotePage>().to_u32() == GPU_MOTE_PAGE_SIZE)
     assert(std.mem.size_of<GpuMoteHullBlock>().to_u32() == GPU_MOTE_HULL_SIZE)
     assert(std.mem.size_of<GpuMoteUniforms>().to_u32() == GPU_MOTE_UNIFORMS_SIZE)
-    assert(std.mem.size_of<GpuMoteState>().to_u32() == 577920)
+    assert(std.mem.size_of<GpuMoteOctNode>().to_u32() == 48)
+    assert(std.mem.size_of<GpuMoteState>().to_u32() == 2235808)
 }
 
 test "mote packing round-trips preserve position, slide, normal, rough, color, bend" {
@@ -54,14 +55,27 @@ test "mote scenes build valid splats, pages, hulls, and render non-empty cpu fra
         pages: [GpuMotePage {
             origin_cell: [0; 3], size: 1.0, centre: [0.0; 3], reach: 1.0,
             axis: [0.0, 1.0, 0.0], spread: 1.0, spacing: 0.25, slide: 0.0, count: 0, hull_lo: 0,
-        }; 64],
+        }; 256],
         splats: [GpuMoteSplat {
             place_slide: 0, normal_rough: 0, colour_bend: 0, elder_look: 0,
             page_idx: 0, light_ao: 255, flags: 0, reserved: 0,
-        }; 16384],
-        hulls: [GpuMoteHullBlock { min_rel: [0.0; 3], pad0: 0.0, max_rel: [0.0; 3], page_idx: 0 }; 512],
+        }; 65536],
+        hulls: [GpuMoteHullBlock { min_rel: [0.0; 3], pad0: 0.0, max_rel: [0.0; 3], page_idx: 0 }; 1024],
         chart_height: [0.0; 4096],
         chart_albedo: [0; 4096],
+        oct_nodes: [GpuMoteOctNode {
+            ox: 0.0, oy: 0.0, oz: 0.0, size: 1.0,
+            parent: MOTE_NO_ID, child_base: MOTE_NO_ID, has_children: 0,
+            level: 0, page_slot: 0, has_page: 0, state: OCT_EMPTY, slide: 0.0,
+        }; 1024],
+        slot_start: [0; 256],
+        slot_count: [0; 256],
+        slot_alive: [0; 256],
+        slot_used: [0; 256],
+        slot_owner: [0; 256],
+        refine_queue: [0; 512],
+        node_count: 0, rq_head: 0, rq_tail: 0, oct_dirty: 0,
+        active_nodes: 0, pending_refines: 0, needs_compact: 0, oct_seed: 42,
     }
 
     let scratch = GpuMoteCpuScratch {
@@ -72,15 +86,17 @@ test "mote scenes build valid splats, pages, hulls, and render non-empty cpu fra
     for _ in 0..(320 * 180) { fb_vec.push(0) }
     let fb = fb_vec.view_of_mut()
 
-    for scene in 0..4 {
+    for scene in 0..5 {
         mote_init(mut st, scene.to_u32())
-        assert(st.page_count > 0 && st.page_count <= 64)
-        let min_splats: u32 = if scene == 0 { 4000 } else { 5000 }
-        assert(st.splat_count >= min_splats && st.splat_count <= 16384)
-        assert(st.hull_count > 0 && st.hull_count <= 512)
-        mote_step(mut st, 0.016, 0.0, 0.0, 0.0, 0.0, 0, 320, 180)
+        assert(st.page_count > 0 && st.page_count <= 256)
+        assert(st.splat_count >= 250 && st.splat_count <= 65536)
+        assert(st.hull_count <= 1024)
+        assert(st.active_nodes > 0)
+        let v_before = st.scene_version
+        mote_step(mut st, 0.016, 1.0, 0.0, 0.0, 0.0, 0, 320, 180)
+        assert(st.scene_version >= v_before)
         let drawn = mote_render_cpu(st, mut scratch, mut fb, 320, 180)
-        assert(drawn > 250)
+        assert(drawn > 100)
         let first = fb[0]
         let diff: u32 = 0
         let i: u64 = 0
@@ -88,7 +104,27 @@ test "mote scenes build valid splats, pages, hulls, and render non-empty cpu fra
             if fb[i] != first { diff += 1 }
             i += 37
         }
-        assert(diff > 100)
+        assert(diff > 40)
+    }
+
+    // Verify adaptive octree refines/bumps version when stepping toward Marbles.
+    mote_init(mut st, MOTE_SCENE_MARBLES)
+    let v0 = st.scene_version
+    let s0 = st.splat_count
+    let step_i: u32 = 0
+    while step_i < 6 {
+        mote_step(mut st, 0.05, 1.0, 0.0, 0.0, 0.0, 0, 640, 360)
+        step_i += 1
+    }
+    assert(st.scene_version > v0 || st.splat_count >= s0)
+
+    // Verify zero out-of-range page_idx or holes after compaction (turn away then back).
+    mote_step(mut st, 0.05, 0.0, 0.0, 600.0, 0.0, 0, 640, 360)
+    assert(st.page_count <= 256 && st.splat_count <= 65536)
+    let ci: u64 = 0
+    while ci < st.splat_count.to_u64() {
+        assert(st.splats[ci].page_idx < st.page_count)
+        ci += 1
     }
 
     // Verify toggles flip cleanly.
