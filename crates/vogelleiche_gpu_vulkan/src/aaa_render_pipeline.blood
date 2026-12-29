@@ -1,0 +1,155 @@
+namespace vogelleiche_gpu_vulkan
+
+/// Physically-based Rayleigh + Mie atmosphere sky parameters uploaded to the HDR16F sky pass.
+@derive(Eq)
+pub struct AaaAtmosphereParams {
+    pub sun_direction: vogelleiche_math.Vec3
+    pub mie_turbidity: f32
+    pub zenith_color: vogelleiche_math.Vec3
+    pub sky_exposure: f32
+    pub horizon_color: vogelleiche_math.Vec3
+    pub fog_density: f32
+    pub camera_forward: vogelleiche_math.Vec3
+    pub tan_half_fov: f32
+    pub camera_right: vogelleiche_math.Vec3
+    pub aspect: f32
+    pub camera_up: vogelleiche_math.Vec3
+}
+
+pub fn AaaAtmosphereParams.default(aspect: f32) -> AaaAtmosphereParams {
+    AaaAtmosphereParams {
+        sun_direction: vogelleiche_math.Vec3.new(0.0, 0.28, -0.96).normalize_or_zero()
+        mie_turbidity: 2.2
+        zenith_color: vogelleiche_math.Vec3.new(0.10, 0.28, 0.68)
+        sky_exposure: 1.4
+        horizon_color: vogelleiche_math.Vec3.new(0.68, 0.78, 0.90)
+        fog_density: 0.002
+        camera_forward: vogelleiche_math.Vec3.new(0.0, 0.15, -0.988).normalize_or_zero()
+        tan_half_fov: 0.57735
+        camera_right: vogelleiche_math.Vec3.new(1.0, 0.0, 0.0)
+        aspect
+        camera_up: vogelleiche_math.Vec3.new(0.0, 0.988, 0.15).normalize_or_zero()
+    }
+}
+
+priv fn aaa_push_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+/// Packs `AaaAtmosphereParams` into a 96-byte std140 UBO buffer.
+pub fn AaaAtmosphereParams.to_ubo_bytes(a: AaaAtmosphereParams) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(96)
+    aaa_push_f32(mut b, a.sun_direction.x)
+    aaa_push_f32(mut b, a.sun_direction.y)
+    aaa_push_f32(mut b, a.sun_direction.z)
+    aaa_push_f32(mut b, a.mie_turbidity)
+
+    aaa_push_f32(mut b, a.zenith_color.x)
+    aaa_push_f32(mut b, a.zenith_color.y)
+    aaa_push_f32(mut b, a.zenith_color.z)
+    aaa_push_f32(mut b, a.sky_exposure)
+
+    aaa_push_f32(mut b, a.horizon_color.x)
+    aaa_push_f32(mut b, a.horizon_color.y)
+    aaa_push_f32(mut b, a.horizon_color.z)
+    aaa_push_f32(mut b, a.fog_density)
+
+    aaa_push_f32(mut b, a.camera_forward.x)
+    aaa_push_f32(mut b, a.camera_forward.y)
+    aaa_push_f32(mut b, a.camera_forward.z)
+    aaa_push_f32(mut b, a.tan_half_fov)
+
+    aaa_push_f32(mut b, a.camera_right.x)
+    aaa_push_f32(mut b, a.camera_right.y)
+    aaa_push_f32(mut b, a.camera_right.z)
+    aaa_push_f32(mut b, a.aspect)
+
+    aaa_push_f32(mut b, a.camera_up.x)
+    aaa_push_f32(mut b, a.camera_up.y)
+    aaa_push_f32(mut b, a.camera_up.z)
+    aaa_push_f32(mut b, 0.0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Compiles and uploads the AAA HDR16F Atmosphere + 4-Mip Karis Bloom + ColorGrading/AgX/ACES/FXAA
+/// Vulkan pipelines onto this `VulkanContext`.
+pub fn VulkanContext.init_aaa_postprocess_pipeline(
+    ctx: VulkanContext,
+) needs { VulkanFfi } fails { VulkanError } {
+    let vs = vogelleiche_shader.aaa_fullscreen_vert_spv() catch { _ => { fail .InvalidSpirv("aaa_fs_vert") } }
+    let down = vogelleiche_shader.aaa_bloom_downsample_frag_spv() catch { _ => { fail .InvalidSpirv("aaa_bloom_down") } }
+    let up = vogelleiche_shader.aaa_bloom_upsample_frag_spv() catch { _ => { fail .InvalidSpirv("aaa_bloom_up") } }
+    let post = vogelleiche_shader.aaa_post_composite_frag_spv() catch { _ => { fail .InvalidSpirv("aaa_post") } }
+    let atmo = vogelleiche_shader.aaa_atmosphere_sky_frag_spv() catch { _ => { fail .InvalidSpirv("aaa_atmo") } }
+
+    let rc = VulkanFfi.aaa_init_pipelines(
+        ctx.handle,
+        vs.view_of(),
+        vs.len().to_u32(),
+        down.view_of(),
+        down.len().to_u32(),
+        up.view_of(),
+        up.len().to_u32(),
+        post.view_of(),
+        post.len().to_u32(),
+        atmo.view_of(),
+        atmo.len().to_u32(),
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+}
+
+/// Runs the full 9-pass GPU AAA HDR Atmosphere + 4-Mip Karis Bloom + ColorGrading/Tonemapping/FXAA
+/// pipeline and returns the rendered RGBA8 framebuffer and GPU timing stats.
+pub fn VulkanContext.render_aaa_atmosphere_postprocess(
+    ctx: VulkanContext,
+    atmo: AaaAtmosphereParams,
+    post: vogelleiche_render.AaaPostProcessParams,
+) -> (Vec<u8>, VulkanRenderStats) needs { VulkanFfi } fails { VulkanError } {
+    let atmo_ubo = atmo.to_ubo_bytes()
+    let post_ubo = post.to_ubo_bytes()
+    let byte_len = ctx.width.to_u64() * ctx.height.to_u64() * 4
+    let out = Vec.filled<u8>(byte_len, 0)
+    let raw = RawRenderStats.zero()
+    let rc = VulkanFfi.aaa_render_hdr_atmo_post(
+        ctx.handle,
+        atmo_ubo.view_of(),
+        atmo_ubo.len().to_u32(),
+        post_ubo.view_of(),
+        post_ubo.len().to_u32(),
+        post.bloom_threshold,
+        post.bloom_softness,
+        mut out.view_of_mut(),
+        byte_len.to_u32(),
+        mut raw,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    (move out, raw_stats_to_public(raw))
+}
+
+/// Reads back the latest rendered GPU framebuffer into a `ScreenshotCaptured` (`Image`),
+/// implementing Bevy 0.19 `Screenshot` capture parity.
+pub fn VulkanContext.capture_screenshot(
+    ctx: VulkanContext,
+) -> vogelleiche_render.ScreenshotCaptured needs { VulkanFfi } fails { VulkanError } {
+    let byte_len = ctx.width.to_u64() * ctx.height.to_u64() * 4
+    let pixels = Vec.filled<u8>(byte_len, 0)
+    let rc = VulkanFfi.capture_screenshot(
+        ctx.handle,
+        mut pixels.view_of_mut(),
+        byte_len.to_u32(),
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    let img = vogelleiche_image.Image.new(
+        vogelleiche_image.Extent3d.new_2d(ctx.width, ctx.height),
+        .D2,
+        move pixels,
+        .Rgba8UnormSrgb,
+    )
+    vogelleiche_render.ScreenshotCaptured { image: img }
+}

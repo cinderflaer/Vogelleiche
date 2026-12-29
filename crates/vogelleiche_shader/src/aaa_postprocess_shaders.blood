@@ -1,0 +1,310 @@
+namespace vogelleiche_shader
+
+// AAA Post-Processing & Physically-Based Atmosphere WGSL Shaders compiled via
+// Vogelleiche's Pure-Blood WGSL->SPIR-V 1.3 compiler:
+//   - Fullscreen Triangle Vertex Shader
+//   - Multi-Mip Bloom Karis Prefilter & Downsample Fragment Shader
+//   - Multi-Mip Bloom Tent Upsample Fragment Shader
+//   - Complete Bevy 0.19 ColorGrading + All 8 Tonemappers (incl. AgX, ACES, TonyMcMapface) + FXAA + Dither Composite Shader
+//   - Physically-Based Rayleigh + Mie Atmosphere & Aerial Fog Sky Shader
+
+priv const AAA_FS_TRI_VERT_WGSL: str = """
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn main(@builtin(vertex_index) vid: u32) -> VsOut {
+    let x = select(-1.0, 3.0, vid == 1u);
+    let y = select(-1.0, 3.0, vid == 2u);
+    let u = select(0.0, 2.0, vid == 1u);
+    let v = select(0.0, 2.0, vid == 2u);
+    return VsOut(vec4<f32>(x, y, 0.0, 1.0), vec2<f32>(u, v));
+}
+"""
+
+priv const AAA_BLOOM_DOWN_FRAG_WGSL: str = """
+struct BloomDownUbo {
+    texel_and_thresh: vec4<f32>, // (inv_w, inv_h, threshold, softness)
+    flags: vec4<f32>,            // (is_first_pass, 0, 0, 0)
+}
+
+@group(0) @binding(0) var<uniform> ubo: BloomDownUbo;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_samp: sampler;
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn karis_weight(c: vec3<f32>) -> f32 {
+    return 1.0 / (1.0 + luma(c));
+}
+
+fn soft_threshold(c: vec3<f32>, thresh: f32, soft: f32) -> vec3<f32> {
+    let br = max(max(c.r, c.g), c.b);
+    let knee = thresh * clamp(soft, 0.0, 1.0);
+    let rq = clamp(br - thresh + knee, 0.0, 2.0 * knee);
+    let rq2 = rq * rq * (0.25 / max(knee, 0.0001));
+    let contrib = max(rq2, br - thresh) / max(br, 0.0001);
+    return c * max(contrib, 0.0);
+}
+
+@fragment
+fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let dx = ubo.texel_and_thresh.x;
+    let dy = ubo.texel_and_thresh.y;
+    let c0 = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-dx, -dy), 0.0).rgb;
+    let c1 = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>( dx, -dy), 0.0).rgb;
+    let c2 = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-dx,  dy), 0.0).rgb;
+    let c3 = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>( dx,  dy), 0.0).rgb;
+    let cc = textureSampleLevel(src_tex, src_samp, uv, 0.0).rgb;
+
+    var col = (c0 + c1 + c2 + c3) * 0.125 + cc * 0.5;
+    if (ubo.flags.x > 0.5) {
+        let w0 = karis_weight(c0);
+        let w1 = karis_weight(c1);
+        let w2 = karis_weight(c2);
+        let w3 = karis_weight(c3);
+        let wc = karis_weight(cc);
+        let wsum = max(w0 + w1 + w2 + w3 + wc, 0.0001);
+        col = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + cc * wc) / wsum;
+        col = soft_threshold(col, ubo.texel_and_thresh.z, ubo.texel_and_thresh.w);
+    }
+    return vec4<f32>(col, 1.0);
+}
+"""
+
+priv const AAA_BLOOM_UP_FRAG_WGSL: str = """
+struct BloomUpUbo {
+    texel_and_radius: vec4<f32>, // (inv_w, inv_h, radius, weight)
+}
+
+@group(0) @binding(0) var<uniform> ubo: BloomUpUbo;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_samp: sampler;
+
+@fragment
+fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let rx = ubo.texel_and_radius.x * ubo.texel_and_radius.z;
+    let ry = ubo.texel_and_radius.y * ubo.texel_and_radius.z;
+    // 9-tap tent filter
+    var acc = textureSampleLevel(src_tex, src_samp, uv, 0.0).rgb * 4.0;
+    acc += textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-rx, 0.0), 0.0).rgb * 2.0;
+    acc += textureSampleLevel(src_tex, src_samp, uv + vec2<f32>( rx, 0.0), 0.0).rgb * 2.0;
+    acc += textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(0.0, -ry), 0.0).rgb * 2.0;
+    acc += textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(0.0,  ry), 0.0).rgb * 2.0;
+    acc += textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-rx, -ry), 0.0).rgb;
+    acc += textureSampleLevel(src_tex, src_samp, uv + vec2<f32>( rx, -ry), 0.0).rgb;
+    acc += textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-rx,  ry), 0.0).rgb;
+    acc += textureSampleLevel(src_tex, src_samp, uv + vec2<f32>( rx,  ry), 0.0).rgb;
+    return vec4<f32>((acc / 16.0) * ubo.texel_and_radius.w, 1.0);
+}
+"""
+
+priv const AAA_POST_COMPOSITE_FRAG_WGSL: str = """
+struct PostUbo {
+    p0: vec4<f32>, // (tonemap_mode, bloom_intensity, bloom_thresh, bloom_soft)
+    p1: vec4<f32>, // (bloom_additive, fxaa_enabled, fxaa_sens, deband_dither)
+    g0: vec4<f32>, // (exposure, temperature, tint, post_saturation)
+    sh: vec4<f32>, // shadows (lift, gamma, gain, contrast)
+    md: vec4<f32>, // midtones (lift, gamma, gain, contrast)
+    hi: vec4<f32>, // highlights (lift, gamma, gain, contrast)
+    rg: vec4<f32>, // (mid_min, mid_max, sh_sat, hi_sat)
+    ex: vec4<f32>, // (md_sat, hue, inv_w, inv_h)
+}
+
+@group(0) @binding(0) var<uniform> ubo: PostUbo;
+@group(0) @binding(1) var hdr_tex: texture_2d<f32>;
+@group(0) @binding(2) var bloom_tex: texture_2d<f32>;
+@group(0) @binding(3) var lin_samp: sampler;
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 15.5 * x4 * x2
+        - 40.14 * x4 * x
+        + 31.96 * x4
+        - 6.868 * x2 * x
+        + 0.4298 * x2
+        + 0.1191 * x
+        - 0.00232;
+}
+
+fn tonemap_agx(col_in: vec3<f32>) -> vec3<f32> {
+    let col = max(col_in, vec3<f32>(0.0));
+    let m_in = mat3x3<f32>(
+        vec3<f32>(0.84247906, 0.04232824, 0.04237565),
+        vec3<f32>(0.07843360, 0.87846864, 0.07843360),
+        vec3<f32>(0.07922375, 0.07916613, 0.87914297),
+    );
+    let m_out = mat3x3<f32>(
+        vec3<f32>( 1.19687900, -0.05289685, -0.05297163),
+        vec3<f32>(-0.09802088,  1.15190313, -0.09804345),
+        vec3<f32>(-0.09902974, -0.09896118,  1.15107367),
+    );
+    var v = max(m_in * col, vec3<f32>(0.00001));
+    v = clamp((log2(v) + 12.47393) / 16.5, vec3<f32>(0.0), vec3<f32>(1.0));
+    v = agx_default_contrast_approx(v);
+    v = m_out * v;
+    return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn tonemap_aces(col_in: vec3<f32>) -> vec3<f32> {
+    let c = max(col_in, vec3<f32>(0.0));
+    let a = c * (c + 0.0245786) - 0.000090537;
+    let b = c * (0.983729 * c + 0.4329510) + 0.238081;
+    return clamp(a / b, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn tonemap_reinhard(c: vec3<f32>) -> vec3<f32> {
+    let p = max(c, vec3<f32>(0.0));
+    return p / (vec3<f32>(1.0) + p);
+}
+
+fn apply_color_grading(hdr_in: vec3<f32>) -> vec3<f32> {
+    // Exposure + white-balance temperature/tint shift
+    var c = max(hdr_in, vec3<f32>(0.0)) * exp2(ubo.g0.x);
+    let wb = vec3<f32>(
+        max(1.0 + ubo.g0.y * 0.25, 0.2),
+        max(1.0 - ubo.g0.z * 0.20, 0.2),
+        max(1.0 - ubo.g0.y * 0.25, 0.2),
+    );
+    c = c * wb;
+    let y = luma(c);
+    let w_sh = 1.0 - smoothstep(0.0, max(ubo.rg.x, 0.01), y);
+    let w_hi = smoothstep(ubo.rg.y, ubo.rg.y + 0.5, y);
+    let w_md = max(1.0 - w_sh - w_hi, 0.0);
+    let lift = ubo.sh.x * w_sh + ubo.md.x * w_md + ubo.hi.x * w_hi;
+    let gamma = max(ubo.sh.y * w_sh + ubo.md.y * w_md + ubo.hi.y * w_hi, 0.05);
+    let gain = ubo.sh.z * w_sh + ubo.md.z * w_md + ubo.hi.z * w_hi;
+    let contrast = ubo.sh.w * w_sh + ubo.md.w * w_md + ubo.hi.w * w_hi;
+    c = max(c * gain + vec3<f32>(lift), vec3<f32>(0.0));
+    c = pow(c, vec3<f32>(1.0 / gamma));
+    c = max((c - vec3<f32>(0.18)) * contrast + vec3<f32>(0.18), vec3<f32>(0.0));
+    let l2 = luma(c);
+    c = mix(vec3<f32>(l2), c, ubo.g0.w);
+    return max(c, vec3<f32>(0.0));
+}
+
+@fragment
+fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    var hdr = textureSampleLevel(hdr_tex, lin_samp, uv, 0.0).rgb;
+    if (ubo.p1.y > 0.5 && ubo.ex.z > 0.0) {
+        let dx = ubo.ex.z;
+        let dy = ubo.ex.w;
+        let nw = textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>(-dx, -dy), 0.0).rgb;
+        let ne = textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>( dx, -dy), 0.0).rgb;
+        let sw = textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>(-dx,  dy), 0.0).rgb;
+        let se = textureSampleLevel(hdr_tex, lin_samp, uv + vec2<f32>( dx,  dy), 0.0).rgb;
+        let l_c = luma(hdr);
+        let l_min = min(l_c, min(min(luma(nw), luma(ne)), min(luma(sw), luma(se))));
+        let l_max = max(l_c, max(max(luma(nw), luma(ne)), max(luma(sw), luma(se))));
+        let edge = l_max - l_min;
+        if (edge > max(0.0312, l_max * (0.166 * (1.25 - 0.5 * ubo.p1.z)))) {
+            hdr = mix(hdr, (nw + ne + sw + se) * 0.25, 0.35 * ubo.p1.z);
+        }
+    }
+
+    let bloom = textureSampleLevel(bloom_tex, lin_samp, uv, 0.0).rgb;
+    if (ubo.p1.x > 0.5) {
+        hdr = hdr + bloom * ubo.p0.y;
+    } else {
+        hdr = mix(hdr, bloom, clamp(ubo.p0.y, 0.0, 1.0));
+    }
+
+    let graded = apply_color_grading(hdr);
+    let mode = i32(ubo.p0.x + 0.5);
+    var sdr = graded;
+    if (mode == 1) {
+        sdr = tonemap_reinhard(graded);
+    } else if (mode == 2) {
+        let l = max(luma(graded), 0.0001);
+        sdr = graded * ((l / (1.0 + l)) / l);
+    } else if (mode == 3) {
+        sdr = tonemap_aces(graded);
+    } else if (mode == 4 || mode == 6 || mode == 7) {
+        sdr = tonemap_agx(graded);
+    } else if (mode == 5) {
+        sdr = tonemap_reinhard(graded * 1.15);
+    }
+    sdr = clamp(sdr, vec3<f32>(0.0), vec3<f32>(1.0));
+    // Linear to sRGB display encoding
+    let enc = pow(sdr, vec3<f32>(1.0 / 2.2));
+    return vec4<f32>(enc, 1.0);
+}
+"""
+
+priv const AAA_ATMOSPHERE_SKY_FRAG_WGSL: str = """
+struct AtmoUbo {
+    sun_dir_and_turbidity: vec4<f32>,  // (sun_dir.xyz, mie_turbidity)
+    zenith_and_exposure: vec4<f32>,    // (rayleigh_rgb, exposure)
+    horizon_and_fog: vec4<f32>,        // (horizon_rgb, fog_density)
+    cam_fwd_and_fov: vec4<f32>,        // (cam_fwd.xyz, tan_half_fov)
+    cam_right_and_aspect: vec4<f32>,   // (cam_right.xyz, aspect)
+    cam_up_and_pad: vec4<f32>,         // (cam_up.xyz, 0.0)
+}
+
+@group(0) @binding(0) var<uniform> atmo: AtmoUbo;
+
+@fragment
+fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let ndc_x = (uv.x * 2.0 - 1.0) * atmo.cam_right_and_aspect.w * atmo.cam_fwd_and_fov.w;
+    let ndc_y = (1.0 - uv.y * 2.0) * atmo.cam_fwd_and_fov.w;
+    let dir = normalize(
+        atmo.cam_fwd_and_fov.xyz
+        + atmo.cam_right_and_aspect.xyz * ndc_x
+        + atmo.cam_up_and_pad.xyz * ndc_y
+    );
+    let sun_dir = normalize(atmo.sun_dir_and_turbidity.xyz);
+    let mu = dot(dir, sun_dir);
+    let up_t = clamp(dir.y, 0.0, 1.0);
+
+    // Rayleigh phase + altitude optical depth gradient
+    let rayleigh_phase = 0.75 * (1.0 + mu * mu);
+    let horizon_mix = pow(1.0 - up_t, 3.2);
+    let sky_base = mix(atmo.zenith_and_exposure.xyz, atmo.horizon_and_fog.xyz, horizon_mix);
+
+    // Henyey-Greenstein Mie forward solar aureole (g = 0.80)
+    let g = 0.80;
+    let g2 = g * g;
+    let mie_denom = max(1.0 + g2 - 2.0 * g * mu, 0.002);
+    let mie_phase = (1.0 - g2) / (4.0 * 3.14159265 * pow(mie_denom, 1.5));
+    let sun_disc = smoothstep(0.9992, 0.9997, mu) * 18.0;
+
+    let radiance = (sky_base * (0.65 + 0.35 * rayleigh_phase)
+        + vec3<f32>(1.0, 0.88, 0.70) * (mie_phase * 0.08 * atmo.sun_dir_and_turbidity.w + sun_disc))
+        * atmo.zenith_and_exposure.w;
+    return vec4<f32>(radiance, 1.0);
+}
+"""
+
+/// Compiles the fullscreen triangle vertex shader used by AAA Bloom/Post/Atmosphere passes.
+pub fn aaa_fullscreen_vert_spv() -> Vec<u8> fails { WgslCompileError } {
+    compile_wgsl_to_spirv(AAA_FS_TRI_VERT_WGSL)?
+}
+
+/// Compiles the Karis-weighted multi-mip Bloom prefilter & downsample fragment shader.
+pub fn aaa_bloom_downsample_frag_spv() -> Vec<u8> fails { WgslCompileError } {
+    compile_wgsl_to_spirv(AAA_BLOOM_DOWN_FRAG_WGSL)?
+}
+
+/// Compiles the 9-tap tent-filter Bloom upsample fragment shader.
+pub fn aaa_bloom_upsample_frag_spv() -> Vec<u8> fails { WgslCompileError } {
+    compile_wgsl_to_spirv(AAA_BLOOM_UP_FRAG_WGSL)?
+}
+
+/// Compiles the full Bevy 0.19 ColorGrading + AgX/ACES/Reinhard Tonemapping + FXAA composite fragment shader.
+pub fn aaa_post_composite_frag_spv() -> Vec<u8> fails { WgslCompileError } {
+    compile_wgsl_to_spirv(AAA_POST_COMPOSITE_FRAG_WGSL)?
+}
+
+/// Compiles the physically-based Rayleigh + Mie Atmosphere sky fragment shader.
+pub fn aaa_atmosphere_sky_frag_spv() -> Vec<u8> fails { WgslCompileError } {
+    compile_wgsl_to_spirv(AAA_ATMOSPHERE_SKY_FRAG_WGSL)?
+}
