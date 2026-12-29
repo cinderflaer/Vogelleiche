@@ -1735,7 +1735,12 @@ void main() {
       const [rx, ry, rz] = vol.res;
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
 
-      // 1. Prefiltered B-Spline coefficient texture (R16F, GL_LINEAR -> 8-tap Sigg & Hadwiger!)
+      // Schoenberg variation-diminishing C^2 cubic B-Spline control points (raw SDF):
+      // eliminates Gibbs ringing across thin-tube medial-axis cusps while keeping the
+      // exact same Sigg & Hadwiger 8-tap C^2 tricubic B-Spline reconstruction.
+      const halfRaw = floatsToHalfArray(vol.rawSdf);
+
+      // 1. Variation-diminishing C^2 B-Spline texture (R16F, GL_LINEAR -> 8-tap Sigg & Hadwiger)
       if (!volTex) volTex = gl.createTexture();
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_3D, volTex);
@@ -1744,9 +1749,9 @@ void main() {
       gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
-      gl.texImage3D(gl.TEXTURE_3D, 0, gl.R16F, rx, ry, rz, 0, gl.RED, gl.HALF_FLOAT, floatsToHalfArray(vol.coeffs));
+      gl.texImage3D(gl.TEXTURE_3D, 0, gl.R16F, rx, ry, rz, 0, gl.RED, gl.HALF_FLOAT, halfRaw);
 
-      // 2. Raw SDF sample texture (R16F, GL_LINEAR -> authentic C^0 trilinear comparison!)
+      // 2. Raw SDF sample texture (R16F, GL_LINEAR -> authentic C^0 trilinear comparison)
       if (!rawVolTex) rawVolTex = gl.createTexture();
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_3D, rawVolTex);
@@ -1755,7 +1760,7 @@ void main() {
       gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
-      gl.texImage3D(gl.TEXTURE_3D, 0, gl.R16F, rx, ry, rz, 0, gl.RED, gl.HALF_FLOAT, floatsToHalfArray(vol.rawSdf));
+      gl.texImage3D(gl.TEXTURE_3D, 0, gl.R16F, rx, ry, rz, 0, gl.RED, gl.HALF_FLOAT, halfRaw);
 
       updateHudText(true);
     }
