@@ -583,6 +583,64 @@ vec3 evalSky(vec3 rd, vec3 sunDir, int sc) {
   return max(sky, vec3(0.0));
 }
 
+// Crisp fog-scatter color WITHOUT the solar disc blowout (eliminates milky halo washout).
+vec3 evalFogSky(vec3 rd, vec3 sunDir, int sc) {
+  float mu = max(dot(rd, sunDir), 0.0);
+  float elev = clamp(rd.y, 0.0, 1.0);
+  float golden = 1.0 - smoothstep(0.02, 0.48, clamp(sunDir.y, -0.1, 1.0));
+  vec3 zenithCol = mix(vec3(0.08, 0.22, 0.56), vec3(0.09, 0.14, 0.36), golden);
+  vec3 horizonCol = mix(vec3(0.38, 0.54, 0.78), vec3(0.76, 0.42, 0.24), golden);
+  if (sc == 1) {
+    zenithCol = vec3(0.06, 0.20, 0.60);
+    horizonCol = vec3(0.46, 0.64, 0.86);
+  } else if (sc == 2) {
+    zenithCol = vec3(0.10, 0.22, 0.50);
+    horizonCol = vec3(0.82, 0.46, 0.26);
+  } else if (sc == 3) {
+    zenithCol = vec3(0.07, 0.10, 0.26);
+    horizonCol = vec3(0.95, 0.40, 0.18);
+  } else if (sc == 4) {
+    zenithCol = vec3(0.05, 0.11, 0.24);
+    horizonCol = vec3(0.48, 0.32, 0.30);
+  }
+  float hCurve = pow(max(1.0 - elev, 0.0), 3.0);
+  vec3 fog = mix(zenithCol, horizonCol, hCurve);
+  vec3 sunTint = mix(vec3(1.0, 0.92, 0.80), vec3(1.15, 0.58, 0.26), golden);
+  fog += sunTint * pow(mu, 6.0) * 0.18 * (0.35 + 0.65 * hCurve);
+  return max(fog, vec3(0.0));
+}
+
+// Fast 3D Worley/Voronoi F2-F1 cellular angular rock fracture (evaluated ONLY at final surface hit).
+vec3 hash33(vec3 p) {
+  p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.xxy + p.yxx) * p.zyx);
+}
+
+float voronoiCracks(vec3 p) {
+  vec3 n = floor(p);
+  vec3 f = fract(p);
+  float d1 = 8.0;
+  float d2 = 8.0;
+  for (int k = 0; k < 2; k++) {
+    for (int j = 0; j < 2; j++) {
+      for (int i = 0; i < 2; i++) {
+        vec3 g = vec3(float(i), float(j), float(k)) - 0.5;
+        vec3 o = hash33(n + g + 0.5);
+        vec3 r = g + o * 0.88 - f + 0.5;
+        float d = dot(r, r);
+        if (d < d1) {
+          d2 = d1;
+          d1 = d;
+        } else if (d < d2) {
+          d2 = d;
+        }
+      }
+    }
+  }
+  return clamp(sqrt(max(d2, 0.0)) - sqrt(max(d1, 0.0)), 0.0, 1.0);
+}
+
 // =========================================================================
 // Volumetric 2-Layer FBM Clouds (Beer-Powder + Silver Lining)
 // =========================================================================
@@ -749,51 +807,64 @@ vec3 calcNormal(vec3 p, float t) {
   return normalize(n + vec3(1e-7));
 }
 
-// Distance-attenuated 3D micro-fracture & strata normal perturbation for hyper-crisp closeups.
-vec3 microBump(vec3 p, vec3 n, float t, int sc) {
-  float att = 1.0 - smoothstep(14.0, 120.0, t);
-  if (att <= 0.01) return n;
-  float freq = (sc == 2) ? 1.85 : 2.35;
-  float e = 0.035;
-  float h0 = fbm3(p * freq, 3) + sin(p.y * ((sc == 2) ? 6.4 : 4.2) + noise2(p.xz * 0.4) * 2.0) * 0.14;
-  float hx = fbm3((p + vec3(e, 0.0, 0.0)) * freq, 3) + sin(p.y * ((sc == 2) ? 6.4 : 4.2) + noise2((p.xz + vec2(e, 0.0)) * 0.4) * 2.0) * 0.14;
-  float hy = fbm3((p + vec3(0.0, e, 0.0)) * freq, 3) + sin((p.y + e) * ((sc == 2) ? 6.4 : 4.2) + noise2(p.xz * 0.4) * 2.0) * 0.14;
-  float hz = fbm3((p + vec3(0.0, 0.0, e)) * freq, 3) + sin(p.y * ((sc == 2) ? 6.4 : 4.2) + noise2((p.xz + vec2(0.0, e)) * 0.4) * 2.0) * 0.14;
-  vec3 g = (vec3(hx, hy, hz) - h0) / e;
-  float strength = (sc == 2) ? 0.34 : 0.28;
+// Fast surface detail height evaluated ONCE at the hit point (Voronoi angular fractures + ridged crags + strata).
+vec2 surfaceDetail(vec3 p, int sc) {
+  float freq = (sc == 2) ? 0.95 : 1.15;
+  float vc = voronoiCracks(p * freq);
+  float crack = 1.0 - smoothstep(0.0, 0.28, vc);
+  float crag = ridged2(p.xz * 0.95 + vec2(p.y * 0.35, -p.y * 0.25), 3);
+  float strata = sin(p.y * ((sc == 2) ? 5.8 : 4.1) + noise2(p.xz * 0.38) * 2.4) * 0.14;
+  return vec2(-crack * 0.55 + crag * 0.48 + strata, vc);
+}
+
+// Distance-attenuated fractured granite/basalt normal perturbation (zero clay, crisp angular facets).
+vec3 microBump(vec3 p, vec3 n, float t, int sc, out float crackAO) {
+  float att = 1.0 - smoothstep(18.0, 150.0, t);
+  if (att <= 0.01) {
+    crackAO = 1.0;
+    return n;
+  }
+  float e = 0.028 + 0.0005 * t;
+  vec2 s0 = surfaceDetail(p, sc);
+  crackAO = mix(1.0, smoothstep(0.0, 0.22, s0.y) * 0.62 + 0.38, clamp(att * 1.25, 0.0, 1.0));
+  float hx = surfaceDetail(p + vec3(e, 0.0, 0.0), sc).x;
+  float hy = surfaceDetail(p + vec3(0.0, e, 0.0), sc).x;
+  float hz = surfaceDetail(p + vec3(0.0, 0.0, e), sc).x;
+  vec3 g = (vec3(hx, hy, hz) - s0.x) / e;
+  float strength = (sc == 2) ? 0.46 : 0.42;
   return normalize(n - (g - n * dot(g, n)) * (strength * att));
 }
 
-// True soft penumbra raymarched sun shadow.
+// Soft penumbra raymarched sun shadow using coarse 3-octave SDF.
 float softShadow(vec3 ro, vec3 rd, float maxT, int steps) {
   float res = 1.0;
-  float t = 0.08;
+  float t = 0.12;
   float ph = 1e10;
   float k = 12.0;
-  for (int i = 0; i < 22; i++) {
+  for (int i = 0; i < 14; i++) {
     if (i >= steps || t > maxT) break;
-    float h = mapScene(ro + rd * t, false).x;
-    if (h < 0.002) return 0.0;
+    float h = mapScene(ro + rd * t, true).x;
+    if (h < 0.01) return 0.0;
     float y = h * h / (2.0 * ph);
     float d = sqrt(max(h * h - y * y, 0.0));
     res = min(res, k * d / max(0.001, t - y));
     ph = h;
-    t += clamp(h, 0.06, 2.2);
+    t += clamp(h * 1.15, 0.16, 3.2);
   }
   return clamp(res, 0.0, 1.0);
 }
 
-// 5-tap multi-scale ambient occlusion.
+// Fast 4-tap multi-scale ambient occlusion using coarse SDF.
 float calcAO(vec3 p, vec3 n) {
   float occ = 0.0;
   float sca = 1.0;
-  for (int i = 1; i <= 5; i++) {
-    float h = 0.12 + 0.36 * float(i * i) * 0.26;
-    float d = mapScene(p + n * h, false).x;
+  for (int i = 1; i <= 4; i++) {
+    float h = 0.18 + 0.42 * float(i * i) * 0.30;
+    float d = mapScene(p + n * h, true).x;
     occ += (h - d) * sca;
-    sca *= 0.72;
+    sca *= 0.68;
   }
-  return clamp(1.0 - 1.35 * occ, 0.06, 1.0);
+  return clamp(1.0 - 1.65 * occ, 0.04, 1.0);
 }
 
 // Triplanar procedural PBR material system.
@@ -804,46 +875,46 @@ struct MatInfo {
   float snowMask;
 };
 
-MatInfo evalMaterial(vec3 p, vec3 n, vec3 geomN, float matId, int sc, float waterY) {
+MatInfo evalMaterial(vec3 p, vec3 n, vec3 geomN, float matId, int sc, float waterY, float crackAO) {
   vec3 bw = abs(geomN);
   bw = pow(max(bw, vec3(1e-4)), vec3(4.0));
   bw /= (bw.x + bw.y + bw.z);
 
-  // Triplanar strata & micro-fracture grain.
-  float grainXY = fbm2(p.xy * 0.55, 3);
-  float grainYZ = fbm2(p.zy * 0.55, 3);
-  float grainXZ = fbm2(p.xz * 0.55, 3);
+  // Triplanar strata & micro-fracture grain (high-octave angular detail evaluated ONCE at hit!).
+  float grainXY = ridged2(p.xy * 0.72, 4);
+  float grainYZ = ridged2(p.zy * 0.72, 4);
+  float grainXZ = ridged2(p.xz * 0.72, 4);
   float grain = grainXY * bw.z + grainYZ * bw.x + grainXZ * bw.y;
-  float cracks = ridged2(p.xz * 0.35 + vec2(0.0, p.y * 0.4), 3);
+  float cracks = ridged2(p.xz * 0.48 + vec2(0.0, p.y * 0.52), 4);
+  float speckle = hash31(floor(p * 14.0));
 
-  float strataCoord = p.y * ((sc == 2) ? 1.35 : 0.95) + grain * 1.45;
+  float strataCoord = p.y * ((sc == 2) ? 1.45 : 1.05) + grain * 1.35;
   float strata = 0.5 + 0.5 * sin(strataCoord * 3.14159);
-  float fineStrata = 0.5 + 0.5 * sin(strataCoord * 9.5 + cracks * 2.0);
+  float fineStrata = 0.5 + 0.5 * sin(strataCoord * 10.5 + cracks * 2.4);
   float upDot = clamp(geomN.y, 0.0, 1.0);
 
   MatInfo m;
   m.snowMask = 0.0;
 
   if (sc == 2) {
-    // Navajo stratified red-ochre sandstone.
-    vec3 c1 = vec3(0.46, 0.14, 0.07);
-    vec3 c2 = vec3(0.72, 0.30, 0.14);
-    vec3 c3 = vec3(0.84, 0.56, 0.34);
+    // Navajo stratified red-ochre sandstone (matte fractured desert rock).
+    vec3 c1 = vec3(0.36, 0.10, 0.05);
+    vec3 c2 = vec3(0.62, 0.24, 0.10);
+    vec3 c3 = vec3(0.76, 0.48, 0.28);
     vec3 rock = mix(c1, c2, strata);
-    rock = mix(rock, c3, fineStrata * 0.45);
-    // Vertical desert varnish streaks on cliff walls.
+    rock = mix(rock, c3, fineStrata * 0.42);
     float varnish = smoothstep(0.45, 0.85, noise2(vec2(p.x * 0.45 + p.z * 0.45, p.y * 0.06)));
-    rock *= mix(1.0, 0.62, varnish * (1.0 - upDot));
-    vec3 sand = vec3(0.76, 0.48, 0.28) * (0.85 + 0.25 * grain);
+    rock *= mix(1.0, 0.52, varnish * (1.0 - upDot));
+    vec3 sand = vec3(0.68, 0.42, 0.24) * (0.82 + 0.24 * grain);
     float sandMask = smoothstep(0.76, 0.94, upDot) * (1.0 - smoothstep(12.0, 26.0, p.y));
-    m.albedo = mix(rock, sand, sandMask);
-    m.roughness = mix(0.84, 0.92, sandMask);
-    m.spec = 0.04;
+    m.albedo = mix(rock, sand, sandMask) * crackAO;
+    m.roughness = mix(0.88, 0.95, sandMask);
+    m.spec = 0.025;
   } else if (sc == 1) {
-    // Matterhorn granite + alpine meadow + dazzling wind-carved snow.
-    vec3 rock = mix(vec3(0.11, 0.11, 0.13), vec3(0.28, 0.27, 0.26), grain * 0.7 + fineStrata * 0.3);
-    rock *= (0.78 + 0.44 * cracks);
-    vec3 meadow = mix(vec3(0.10, 0.22, 0.06), vec3(0.22, 0.32, 0.09), grain);
+    // Matterhorn dark fractured granite + alpine meadow + crisp wind-carved snow.
+    vec3 rock = mix(vec3(0.08, 0.085, 0.10), vec3(0.24, 0.23, 0.22), grain * 0.72 + fineStrata * 0.28);
+    rock *= (0.68 + 0.42 * cracks) * (0.90 + 0.18 * speckle) * crackAO;
+    vec3 meadow = mix(vec3(0.08, 0.18, 0.045), vec3(0.18, 0.28, 0.075), grain);
     float grassM = smoothstep(0.58, 0.86, upDot) * (1.0 - smoothstep(12.0, 22.0, p.y));
     vec3 baseCol = mix(rock, meadow, grassM);
     float snowAlt = smoothstep(18.0, 32.0, p.y + (grain - 0.5) * 9.0);
@@ -851,94 +922,94 @@ MatInfo evalMaterial(vec3 p, vec3 n, vec3 geomN, float matId, int sc, float wate
     float snow = clamp(snowAlt * snowSlope + smoothstep(46.0, 62.0, p.y) * smoothstep(0.18, 0.45, upDot), 0.0, 1.0);
     vec3 snowCol = vec3(0.88, 0.92, 0.98) * (0.94 + 0.08 * grain);
     m.albedo = mix(baseCol, snowCol, snow);
-    m.roughness = mix(mix(0.82, 0.90, grassM), 0.48, snow);
-    m.spec = mix(0.04, 0.09, snow);
+    m.roughness = mix(mix(0.88, 0.94, grassM), 0.52, snow);
+    m.spec = mix(0.03, 0.08, snow);
     m.snowMask = snow;
   } else if (sc == 3) {
-    // Obsidian fractured basalt + vibrant golden-lit emerald island crowns.
-    vec3 basalt = mix(vec3(0.05, 0.05, 0.065), vec3(0.15, 0.14, 0.17), grain * 0.6 + fineStrata * 0.4);
-    basalt *= (0.72 + 0.48 * cracks);
-    vec3 turf = mix(vec3(0.09, 0.22, 0.06), vec3(0.26, 0.34, 0.09), grain);
+    // Obsidian fractured matte basalt + golden-lit emerald island crowns.
+    vec3 basalt = mix(vec3(0.04, 0.042, 0.055), vec3(0.14, 0.13, 0.16), grain * 0.65 + fineStrata * 0.35);
+    basalt *= (0.62 + 0.48 * cracks) * (0.90 + 0.16 * speckle) * crackAO;
+    vec3 turf = mix(vec3(0.07, 0.19, 0.05), vec3(0.22, 0.30, 0.08), grain);
     float topMask = smoothstep(0.58, 0.84, upDot) * smoothstep(10.0, 18.0, p.y);
     m.albedo = mix(basalt, turf, topMask);
-    m.roughness = mix(0.56, 0.88, topMask);
-    m.spec = mix(0.09, 0.03, topMask);
+    m.roughness = mix(0.82, 0.93, topMask);
+    m.spec = mix(0.035, 0.025, topMask);
   } else if (sc == 4) {
     // Nordic dark columnar basalt + emerald tundra caps.
-    vec3 basalt = mix(vec3(0.06, 0.065, 0.08), vec3(0.17, 0.18, 0.21), grain * 0.55 + fineStrata * 0.45);
-    basalt *= (0.75 + 0.40 * cracks);
-    vec3 tundra = mix(vec3(0.08, 0.20, 0.08), vec3(0.20, 0.29, 0.10), grain);
+    vec3 basalt = mix(vec3(0.045, 0.05, 0.065), vec3(0.15, 0.16, 0.19), grain * 0.6 + fineStrata * 0.4);
+    basalt *= (0.66 + 0.42 * cracks) * (0.90 + 0.16 * speckle) * crackAO;
+    vec3 tundra = mix(vec3(0.07, 0.18, 0.065), vec3(0.18, 0.27, 0.085), grain);
     float topMask = smoothstep(0.60, 0.86, upDot) * smoothstep(5.0, 15.0, p.y);
     m.albedo = mix(basalt, tundra, topMask);
-    m.roughness = mix(0.68, 0.90, topMask);
-    m.spec = 0.06;
+    m.roughness = mix(0.85, 0.94, topMask);
+    m.spec = 0.03;
   } else {
-    // Aether Caldera: stratified warm sandstone/granite + alpine moss + high snow peaks.
-    vec3 darkGranite = vec3(0.13, 0.12, 0.12);
-    vec3 warmRock = mix(vec3(0.28, 0.21, 0.16), vec3(0.42, 0.32, 0.23), strata);
-    vec3 rock = mix(darkGranite, warmRock, 0.42 + 0.58 * fineStrata);
-    rock *= (0.76 + 0.44 * cracks);
-    vec3 moss = mix(vec3(0.09, 0.22, 0.07), vec3(0.21, 0.32, 0.09), grain);
-    float mossMask = smoothstep(0.52, 0.82, upDot) * (1.0 - smoothstep(18.0, 34.0, p.y)) * smoothstep(0.6, 2.2, p.y - waterY);
-    if (matId > 0.5) mossMask = max(mossMask, smoothstep(0.42, 0.72, upDot) * 0.88);
+    // Aether Caldera: matte fractured granite/sandstone + alpine moss + high snow peaks.
+    vec3 darkGranite = vec3(0.09, 0.085, 0.085);
+    vec3 warmRock = mix(vec3(0.24, 0.17, 0.12), vec3(0.38, 0.28, 0.19), strata);
+    vec3 rock = mix(darkGranite, warmRock, 0.36 + 0.64 * fineStrata);
+    rock *= (0.62 + 0.46 * cracks) * (0.88 + 0.20 * speckle) * crackAO;
+    vec3 moss = mix(vec3(0.07, 0.19, 0.055), vec3(0.18, 0.28, 0.075), grain);
+    float mossMask = smoothstep(0.56, 0.84, upDot) * (1.0 - smoothstep(18.0, 34.0, p.y)) * smoothstep(0.45, 1.5, p.y - waterY);
+    if (matId > 0.5) mossMask = max(mossMask, smoothstep(0.46, 0.76, upDot) * 0.84 * crackAO);
     vec3 col = mix(rock, moss, mossMask);
     float snow = smoothstep(32.0, 50.0, p.y + (grain - 0.5) * 10.0) * smoothstep(0.26, 0.60, upDot);
     col = mix(col, vec3(0.89, 0.92, 0.97), snow);
     m.albedo = col;
-    m.roughness = mix(mix(0.76, 0.90, mossMask), 0.48, snow);
-    m.spec = mix(0.05, 0.09, snow);
+    m.roughness = mix(mix(0.86, 0.94, mossMask), 0.52, snow);
+    m.spec = mix(0.028, 0.08, snow);
     m.snowMask = snow;
   }
 
-  // Wet dark glossy shoreline basalt near water level.
+  // Tight wet shoreline band strictly right at the waterline (no glossy plastic boulders!).
   if (waterY > -100.0) {
-    float wet = 1.0 - smoothstep(waterY - 0.3, waterY + 1.85, p.y);
-    m.albedo *= mix(1.0, 0.38, wet);
-    m.roughness = mix(m.roughness, 0.14, wet);
-    m.spec = mix(m.spec, 0.18, wet);
+    float wet = 1.0 - smoothstep(waterY - 0.15, waterY + 0.72, p.y);
+    m.albedo *= mix(1.0, 0.42, wet);
+    m.roughness = mix(m.roughness, 0.22, wet);
+    m.spec = mix(m.spec, 0.14, wet);
   }
   return m;
 }
 
-vec3 shadeSolid(vec3 p, vec3 rd, float t, float matId, vec3 sunDir, int sc, float waterY, int shSteps) {
+vec3 shadeSolid(vec3 p, vec3 rd, float t, float matId, vec3 sunDir, int sc, float waterY, int shSteps, bool hiDetail) {
   vec3 geomN = calcNormal(p, t);
-  vec3 n = microBump(p, geomN, t, sc);
-  MatInfo mat = evalMaterial(p, n, geomN, matId, sc, waterY);
+  float crackAO = 1.0;
+  vec3 n = hiDetail ? microBump(p, geomN, t, sc, crackAO) : geomN;
+  MatInfo mat = evalMaterial(p, n, geomN, matId, sc, waterY, crackAO);
 
   vec3 v = -rd;
   vec3 h = normalize(sunDir + v);
   float ndl = max(dot(n, sunDir), 0.0);
-  float ndv = max(dot(n, v), 0.001);
   float ndh = max(dot(n, h), 0.0);
 
   float golden = 1.0 - smoothstep(0.02, 0.48, clamp(sunDir.y, 0.0, 1.0));
-  vec3 sunCol = mix(vec3(2.85, 2.55, 2.20), vec3(3.35, 1.82, 0.95), golden);
-  vec3 skyAmb = mix(vec3(0.24, 0.38, 0.66), vec3(0.28, 0.30, 0.48), golden);
-  vec3 bounceCol = (sc == 2) ? vec3(0.32, 0.16, 0.09) : (sc == 3) ? vec3(0.52, 0.24, 0.10) : vec3(0.18, 0.17, 0.14);
+  vec3 sunCol = mix(vec3(2.95, 2.65, 2.25), vec3(3.55, 1.92, 0.98), golden);
+  vec3 skyAmb = mix(vec3(0.18, 0.30, 0.56), vec3(0.20, 0.22, 0.38), golden);
+  vec3 bounceCol = (sc == 2) ? vec3(0.24, 0.11, 0.06) : (sc == 3) ? vec3(0.42, 0.18, 0.07) : vec3(0.11, 0.10, 0.085);
 
-  float sh = (ndl > 0.001) ? softShadow(p + geomN * 0.08, sunDir, 68.0, shSteps) : 0.0;
-  float ao = calcAO(p, geomN);
+  float sh = (ndl > 0.001) ? softShadow(p + geomN * 0.10, sunDir, 64.0, shSteps) : 0.0;
+  float ao = calcAO(p, geomN) * crackAO;
 
-  // GGX specular microfacet.
+  // GGX specular microfacet (strictly matte on dry rock, sharp on snow & wet waterline).
   float alpha = mat.roughness * mat.roughness;
   float a2 = alpha * alpha;
   float denom = ndh * ndh * (a2 - 1.0) + 1.0;
   float D = a2 / max(PI * denom * denom, 1e-5);
   float F = mat.spec + (1.0 - mat.spec) * pow(max(1.0 - max(dot(h, v), 0.0), 0.0), 5.0);
-  vec3 spec = sunCol * (D * F * 0.35) * ndl * sh;
+  vec3 spec = sunCol * (D * F * 0.28) * ndl * sh;
 
   // Cool subsurface snow scatter + diamond micro-glints.
   vec3 sss = vec3(0.0);
   if (mat.snowMask > 0.05) {
     float wrap = max(0.0, (dot(n, sunDir) + 0.55) / 1.55);
-    sss += vec3(0.26, 0.44, 0.72) * wrap * mat.snowMask * (0.35 + 0.65 * ao);
+    sss += vec3(0.24, 0.40, 0.68) * wrap * mat.snowMask * (0.35 + 0.65 * ao);
     float glint = pow(max(hash31(floor(p * 18.0)), 0.0), 28.0) * smoothstep(0.6, 0.95, ndh);
     spec += sunCol * glint * mat.snowMask * sh * 4.5;
   }
 
   vec3 diff = mat.albedo * sunCol * ndl * sh;
   vec3 hemi = mix(bounceCol, skyAmb, clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
-  vec3 ambient = mat.albedo * hemi * ao + sss;
+  vec3 ambient = mat.albedo * hemi * pow(max(ao, 0.0), 1.35) + sss;
 
   return diff + spec + ambient;
 }
@@ -969,8 +1040,8 @@ vec3 shadeWater(vec3 wp, vec3 rd, vec3 sunDir, float time, int sc, float waterY,
   vec3 v = -rd;
   float fres = 0.02 + 0.98 * pow(max(1.0 - max(dot(wn, v), 0.0), 0.0), 5.0);
 
-  // Measure bed depth beneath waterline via fast SDF sample (distance to rock/bottom).
-  float bedDist = max(0.0, mapScene(wp + vec3(0.0, -0.5, 0.0), false).x + 0.5);
+  // Measure bed depth beneath waterline via fast coarse SDF sample.
+  float bedDist = max(0.0, mapScene(wp + vec3(0.0, -0.5, 0.0), true).x + 0.5);
   float depth = clamp(bedDist * 1.4, 0.0, 14.0);
   // Beer-Lambert exponential absorption (turquoise shallows -> deep alpine sapphire).
   vec3 absorb = (sc == 4) ? vec3(0.32, 0.14, 0.09) : vec3(0.45, 0.11, 0.05);
@@ -980,38 +1051,37 @@ vec3 shadeWater(vec3 wp, vec3 rd, vec3 sunDir, float time, int sc, float waterY,
   vec3 waterBody = mix(deepCol, shallowCol, trans.g);
 
   // Subtle shoreline caustics/foam edge where SDF touches water.
-  float foamEdge = (1.0 - smoothstep(0.05, 0.75, bedDist)) * (0.45 + 0.55 * noise2(wp.xz * 2.1 + time * 0.35));
-  waterBody = mix(waterBody, vec3(0.75, 0.85, 0.90), foamEdge * 0.36);
+  float foamEdge = (1.0 - smoothstep(0.05, 0.65, bedDist)) * (0.45 + 0.55 * noise2(wp.xz * 2.1 + time * 0.35));
+  waterBody = mix(waterBody, vec3(0.75, 0.85, 0.90), foamEdge * 0.28);
 
-  // True secondary reflection ray against the 3D SDF world + sky + clouds!
+  // Fast secondary reflection ray against coarse 3D SDF world + sky + clouds (12-16 steps!).
   vec3 rRd = reflect(rd, wn);
   if (rRd.y < 0.01) rRd = normalize(vec3(rRd.x, 0.01, rRd.z));
-  vec3 rRo = wp + vec3(0.0, 0.12, 0.0);
-  float rt = 0.25;
-  int rSteps = isFast ? 24 : 44;
+  vec3 rRo = wp + vec3(0.0, 0.15, 0.0);
+  float rt = 0.35;
+  int rSteps = isFast ? 12 : 16;
   float rHit = -1.0;
   float rMat = 0.0;
-  for (int i = 0; i < 44; i++) {
-    if (i >= rSteps || rt > 210.0) break;
-    vec2 h = mapScene(rRo + rRd * rt, false);
-    if (h.x < max(0.015, 0.002 * rt)) {
+  for (int i = 0; i < 16; i++) {
+    if (i >= rSteps || rt > 180.0) break;
+    vec2 h = mapScene(rRo + rRd * rt, true);
+    if (h.x < max(0.08, 0.008 * rt)) {
       rHit = rt;
       rMat = h.y;
       break;
     }
-    rt += max(h.x * 0.88, 0.12);
+    rt += max(h.x * 1.15, 0.45);
   }
 
   vec3 refl;
   if (rHit > 0.0) {
     vec3 rp = rRo + rRd * rHit;
-    refl = shadeSolid(rp, rRd, rHit, rMat, sunDir, sc, waterY, isFast ? 6 : 10);
-    // Atmospheric aerial perspective on reflected cliffs.
-    float fog = 1.0 - exp(-rHit * 0.0042);
-    refl = mix(refl, evalSky(rRd, sunDir, sc), fog);
+    refl = shadeSolid(rp, rRd, rHit, rMat, sunDir, sc, waterY, isFast ? 6 : 8, false);
+    float fog = 1.0 - exp(-rHit * 0.0018);
+    refl = mix(refl, evalFogSky(rRd, sunDir, sc), clamp(fog, 0.0, 0.55));
   } else {
     refl = evalSky(rRd, sunDir, sc);
-    vec4 cl = raymarchClouds(rRo, rRd, sunDir, time, sc, isFast ? 6 : 10);
+    vec4 cl = raymarchClouds(rRo, rRd, sunDir, time, sc, isFast ? 4 : 6);
     refl = refl * (1.0 - cl.a) + cl.rgb;
   }
 
@@ -1028,40 +1098,37 @@ vec3 shadeWater(vec3 wp, vec3 rd, vec3 sunDir, float time, int sc, float waterY,
   vec3 glitter = sunCol * D * fres * 0.22 * ndl;
 
   // Sun shadow cast onto the water surface by the arch & cliffs!
-  float wSh = softShadow(wp + vec3(0.0, 0.15, 0.0), sunDir, 75.0, isFast ? 10 : 16);
-  return mix(waterBody * (0.45 + 0.55 * wSh), refl, clamp(fres * 1.12, 0.06, 0.96)) + glitter * wSh;
+  float wSh = softShadow(wp + vec3(0.0, 0.15, 0.0), sunDir, 68.0, isFast ? 8 : 12);
+  return mix(waterBody * (0.42 + 0.58 * wSh), refl, clamp(fres * 1.12, 0.06, 0.96)) + glitter * wSh;
 }
 
-// Volumetric sun shafts (god rays) through the cathedral arch & canyon passes!
+// Focused volumetric sun shafts (god rays) — zero milky washout!
 vec3 evalGodRays(vec3 ro, vec3 rd, float maxT, vec3 sunDir, float time, int sc, int steps) {
   float mu = dot(rd, sunDir);
-  if (mu < -0.15) return vec3(0.0);
-  float marchT = min(maxT, 95.0);
+  if (mu < 0.05) return vec3(0.0);
+  float marchT = min(maxT, 84.0);
   float dt = marchT / float(steps);
   float t = dt * hash21(gl_FragCoord.xy + fract(time * 7.3) * 100.0);
-  float phase = pow(max(mu * 0.5 + 0.5, 0.0), 5.0);
+  float phase = pow(max(mu * 0.5 + 0.5, 0.0), 8.0);
   float golden = 1.0 - smoothstep(0.02, 0.48, clamp(sunDir.y, 0.0, 1.0));
   vec3 rayCol = (sc == 2)
-    ? vec3(1.55, 0.84, 0.36)
+    ? vec3(1.50, 0.80, 0.34)
     : (sc == 3)
-    ? vec3(1.65, 0.72, 0.30)
-    : mix(vec3(1.15, 1.08, 0.95), vec3(1.65, 0.92, 0.46), golden);
+    ? vec3(1.55, 0.68, 0.28)
+    : mix(vec3(1.10, 1.02, 0.90), vec3(1.55, 0.84, 0.40), golden);
 
   float accum = 0.0;
-  for (int i = 0; i < 18; i++) {
+  for (int i = 0; i < 12; i++) {
     if (i >= steps) break;
     vec3 p = ro + rd * t;
-    // Fast visibility probe toward sun using conservative mapScene.
-    float v = 1.0;
-    float d1 = mapScene(p + sunDir * 4.5, true).x;
-    float d2 = mapScene(p + sunDir * 14.0, true).x;
-    float d3 = mapScene(p + sunDir * 28.0, true).x;
-    v = smoothstep(-0.5, 1.4, min(min(d1, d2), d3));
-    float hFog = exp(-max(p.y - 1.5, 0.0) * 0.055);
+    float d1 = mapScene(p + sunDir * 6.0, true).x;
+    float d2 = mapScene(p + sunDir * 19.0, true).x;
+    float v = smoothstep(-0.3, 1.2, min(d1, d2));
+    float hFog = exp(-max(p.y - 1.5, 0.0) * 0.075);
     accum += v * hFog * dt;
     t += dt;
   }
-  return rayCol * (accum * 0.0145 * phase);
+  return rayCol * (accum * 0.0056 * phase);
 }
 
 void main() {
@@ -1120,33 +1187,33 @@ void main() {
   if (hitT > 0.0 && hitT < tWater) {
     vec3 wp = eye + rd * hitT;
     outDepth = hitT;
-    col = shadeSolid(wp, rd, hitT, hitMat, sunDir, sc, waterY, isFast ? 12 : 20);
-    // Physically grounded exponential height-fog aerial perspective.
-    float fogAmt = 1.0 - exp(-hitT * ((sc == 4) ? 0.0056 : 0.0036));
-    float heightAtt = exp(-max(wp.y, 0.0) * 0.025);
-    vec3 fogCol = evalSky(normalize(vec3(rd.x, max(rd.y, 0.02), rd.z)), sunDir, sc);
-    col = mix(col, fogCol, clamp(fogAmt * (0.55 + 0.45 * heightAtt), 0.0, 0.90));
+    col = shadeSolid(wp, rd, hitT, hitMat, sunDir, sc, waterY, isFast ? 10 : 12, !isFast);
+    // Crisp, low-washout exponential height-fog aerial perspective (no solar disc bleach!).
+    float fogAmt = 1.0 - exp(-hitT * ((sc == 4) ? 0.0022 : 0.0014));
+    float heightAtt = exp(-max(wp.y, 0.0) * 0.032);
+    vec3 fogCol = evalFogSky(normalize(vec3(rd.x, max(rd.y, 0.02), rd.z)), sunDir, sc);
+    col = mix(col, fogCol, clamp(fogAmt * (0.50 + 0.50 * heightAtt), 0.0, 0.55));
   } else if (waterY > -100.0 && rd.y < -0.0008 && eye.y > waterY && tWater < farDist) {
     vec3 wp = eye + rd * tWater;
     outDepth = tWater;
     col = shadeWater(wp, rd, sunDir, time, sc, waterY, isFast);
-    float fogAmt = 1.0 - exp(-tWater * ((sc == 4) ? 0.0058 : 0.0038));
-    vec3 fogCol = evalSky(normalize(vec3(rd.x, max(rd.y, 0.02), rd.z)), sunDir, sc);
-    col = mix(col, fogCol, clamp(fogAmt, 0.0, 0.88));
+    float fogAmt = 1.0 - exp(-tWater * ((sc == 4) ? 0.0024 : 0.0016));
+    vec3 fogCol = evalFogSky(normalize(vec3(rd.x, max(rd.y, 0.02), rd.z)), sunDir, sc);
+    col = mix(col, fogCol, clamp(fogAmt, 0.0, 0.52));
   } else {
     col = evalSky(rd, sunDir, sc);
     if (rd.y > 0.025) {
-      vec4 cl = raymarchClouds(eye, rd, sunDir, time, sc, isFast ? 12 : 22);
+      vec4 cl = raymarchClouds(eye, rd, sunDir, time, sc, isFast ? 8 : 14);
       col = col * (1.0 - cl.a) + cl.rgb;
     } else if (sc == 3 && rd.y < -0.01) {
-      vec4 cs = raymarchCloudSea(eye, rd, sunDir, time, isFast ? 10 : 18);
+      vec4 cs = raymarchCloudSea(eye, rd, sunDir, time, isFast ? 8 : 12);
       col = mix(col, cs.rgb, cs.a);
     }
   }
 
   // Volumetric sun shafts (god rays) through arches & mountain passes!
   if (godRaysOn) {
-    col += evalGodRays(eye, rd, outDepth, sunDir, time, sc, isFast ? 8 : 16);
+    col += evalGodRays(eye, rd, outDepth, sunDir, time, sc, isFast ? 8 : 10);
   }
 
   // Guard against any NaN/Inf from extreme grazing angles before TAA.
@@ -1282,18 +1349,31 @@ void main() {
   int tm = int(u11.z + 0.5);
   vec2 texel = 1.0 / max(u9.xy, vec2(1.0));
 
-  vec3 e = mapDisplay(texture(uSrcTex, vUv).rgb, expVal, tm);
-  vec3 n = mapDisplay(texture(uSrcTex, vUv + vec2(0.0,  texel.y)).rgb, expVal, tm);
-  vec3 s = mapDisplay(texture(uSrcTex, vUv + vec2(0.0, -texel.y)).rgb, expVal, tm);
-  vec3 w = mapDisplay(texture(uSrcTex, vUv + vec2(-texel.x, 0.0)).rgb, expVal, tm);
-  vec3 r = mapDisplay(texture(uSrcTex, vUv + vec2( texel.x, 0.0)).rgb, expVal, tm);
+  vec4 se = texture(uSrcTex, vUv);
+  vec4 sn = texture(uSrcTex, vUv + vec2(0.0,  texel.y));
+  vec4 ss = texture(uSrcTex, vUv + vec2(0.0, -texel.y));
+  vec4 sw = texture(uSrcTex, vUv + vec2(-texel.x, 0.0));
+  vec4 sr = texture(uSrcTex, vUv + vec2( texel.x, 0.0));
 
-  // FidelityFX-style Contrast-Adaptive Sharpening (CAS) in display space (no HDR ringing!).
+  vec3 e = mapDisplay(se.rgb, expVal, tm);
+  vec3 n = mapDisplay(sn.rgb, expVal, tm);
+  vec3 s = mapDisplay(ss.rgb, expVal, tm);
+  vec3 w = mapDisplay(sw.rgb, expVal, tm);
+  vec3 r = mapDisplay(sr.rgb, expVal, tm);
+
+  // Depth-gated CAS sharpening: kills white 1-2px silhouette halos at rock-to-sky edges!
+  float de = max(se.a, 0.1);
+  float dMax = max(max(abs(sn.a - se.a), abs(ss.a - se.a)), max(abs(sw.a - se.a), abs(sr.a - se.a)));
+  float edgeGate = 1.0 - smoothstep(0.04, 0.09, dMax / de);
+  float farEdge = getFarDist() * 0.85;
+  bool anySky = (sn.a > farEdge) || (ss.a > farEdge) || (sw.a > farEdge) || (sr.a > farEdge);
+  if ((se.a < farEdge && anySky) || (se.a >= farEdge)) edgeGate = 0.0;
+
   vec3 mn = min(min(min(n, s), min(w, r)), e);
   vec3 mx = max(max(max(n, s), max(w, r)), e);
   vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), vec3(0.0), vec3(1.0));
   amp = sqrt(amp);
-  float sharp = (u11.y > 0.5) ? 0.24 : 0.16;
+  float sharp = ((u11.y > 0.5) ? 0.22 : 0.15) * edgeGate;
   vec3 wt = amp * (-sharp);
   vec3 cas = (e + (n + s + w + r) * wt) / max(vec3(1.0) + 4.0 * wt, vec3(1e-4));
 
@@ -1652,6 +1732,60 @@ fn evalSky(rd: vec3<f32>, sunDir: vec3<f32>, sc: i32) -> vec3<f32> {
   return max(sky, vec3<f32>(0.0));
 }
 
+fn evalFogSky(rd: vec3<f32>, sunDir: vec3<f32>, sc: i32) -> vec3<f32> {
+  let mu = max(dot(rd, sunDir), 0.0);
+  let elev = clamp(rd.y, 0.0, 1.0);
+  let golden = 1.0 - smoothstep(0.02, 0.48, clamp(sunDir.y, -0.1, 1.0));
+  var zenithCol = mix(vec3<f32>(0.08, 0.22, 0.56), vec3<f32>(0.09, 0.14, 0.36), golden);
+  var horizonCol = mix(vec3<f32>(0.38, 0.54, 0.78), vec3<f32>(0.76, 0.42, 0.24), golden);
+  if (sc == 1) {
+    zenithCol = vec3<f32>(0.06, 0.20, 0.60);
+    horizonCol = vec3<f32>(0.46, 0.64, 0.86);
+  } else if (sc == 2) {
+    zenithCol = vec3<f32>(0.10, 0.22, 0.50);
+    horizonCol = vec3<f32>(0.82, 0.46, 0.26);
+  } else if (sc == 3) {
+    zenithCol = vec3<f32>(0.07, 0.10, 0.26);
+    horizonCol = vec3<f32>(0.95, 0.40, 0.18);
+  } else if (sc == 4) {
+    zenithCol = vec3<f32>(0.05, 0.11, 0.24);
+    horizonCol = vec3<f32>(0.48, 0.32, 0.30);
+  }
+  let hCurve = pow(max(1.0 - elev, 0.0), 3.0);
+  let sunTint = mix(vec3<f32>(1.0, 0.92, 0.80), vec3<f32>(1.15, 0.58, 0.26), golden);
+  return max(mix(zenithCol, horizonCol, hCurve) + sunTint * pow(mu, 6.0) * 0.18 * (0.35 + 0.65 * hCurve), vec3<f32>(0.0));
+}
+
+fn hash33(p_in: vec3<f32>) -> vec3<f32> {
+  var p = fract(p_in * vec3<f32>(0.1031, 0.1030, 0.0973));
+  p = p + dot(p, p.yxz + 33.33);
+  return fract((p.xxy + p.yxx) * p.zyx);
+}
+
+fn voronoiCracks(p: vec3<f32>) -> f32 {
+  let n = floor(p);
+  let f = fract(p);
+  var d1: f32 = 8.0;
+  var d2: f32 = 8.0;
+  for (var k: i32 = 0; k < 2; k = k + 1) {
+    for (var j: i32 = 0; j < 2; j = j + 1) {
+      for (var i: i32 = 0; i < 2; i = i + 1) {
+        let g = vec3<f32>(f32(i), f32(j), f32(k)) - 0.5;
+        let o = hash33(n + g + 0.5);
+        let r = g + o * 0.88 - f + 0.5;
+        let d = dot(r, r);
+        if (d < d1) {
+          d2 = d1;
+          d1 = d;
+        } else if (d < d2) {
+          d2 = d;
+        }
+      }
+    }
+  }
+  return clamp(sqrt(max(d2, 0.0)) - sqrt(max(d1, 0.0)), 0.0, 1.0);
+}
+
 fn cloudDensity(p: vec3<f32>, time: f32, sc: i32) -> f32 {
   let drift = vec2<f32>(time * 1.45, time * 0.62);
   let uv = p.xz * 0.0068 + drift * 0.004;
@@ -1779,34 +1913,43 @@ fn calcNormal(p: vec3<f32>, t: f32) -> vec3<f32> {
   return normalize(n + vec3<f32>(1e-7));
 }
 
-fn microBump(p: vec3<f32>, n: vec3<f32>, t: f32, sc: i32) -> vec3<f32> {
-  let att = 1.0 - smoothstep(14.0, 120.0, t);
-  if (att <= 0.01) { return n; }
-  let freq = select(2.35, 1.85, sc == 2);
-  let sf = select(4.2, 6.4, sc == 2);
-  let e: f32 = 0.035;
-  let h0 = fbm3(p * freq, 3) + sin(p.y * sf + noise2(p.xz * 0.4) * 2.0) * 0.14;
-  let hx = fbm3((p + vec3<f32>(e, 0.0, 0.0)) * freq, 3) + sin(p.y * sf + noise2((p.xz + vec2<f32>(e, 0.0)) * 0.4) * 2.0) * 0.14;
-  let hy = fbm3((p + vec3<f32>(0.0, e, 0.0)) * freq, 3) + sin((p.y + e) * sf + noise2(p.xz * 0.4) * 2.0) * 0.14;
-  let hz = fbm3((p + vec3<f32>(0.0, 0.0, e)) * freq, 3) + sin(p.y * sf + noise2((p.xz + vec2<f32>(0.0, e)) * 0.4) * 2.0) * 0.14;
-  let g = (vec3<f32>(hx, hy, hz) - h0) / e;
-  let strength = select(0.28, 0.34, sc == 2);
-  return normalize(n - (g - n * dot(g, n)) * (strength * att));
+fn surfaceDetail(p: vec3<f32>, sc: i32) -> vec2<f32> {
+  let freq = select(1.15, 0.95, sc == 2);
+  let vc = voronoiCracks(p * freq);
+  let crack = 1.0 - smoothstep(0.0, 0.28, vc);
+  let crag = ridged2(p.xz * 0.95 + vec2<f32>(p.y * 0.35, -p.y * 0.25), 3);
+  let sf = select(4.1, 5.8, sc == 2);
+  let strata = sin(p.y * sf + noise2(p.xz * 0.38) * 2.4) * 0.14;
+  return vec2<f32>(-crack * 0.55 + crag * 0.48 + strata, vc);
+}
+
+fn microBump(p: vec3<f32>, n: vec3<f32>, t: f32, sc: i32) -> vec4<f32> {
+  let att = 1.0 - smoothstep(18.0, 150.0, t);
+  if (att <= 0.01) { return vec4<f32>(n, 1.0); }
+  let e = 0.028 + 0.0005 * t;
+  let s0 = surfaceDetail(p, sc);
+  let crackAO = mix(1.0, smoothstep(0.0, 0.22, s0.y) * 0.62 + 0.38, clamp(att * 1.25, 0.0, 1.0));
+  let hx = surfaceDetail(p + vec3<f32>(e, 0.0, 0.0), sc).x;
+  let hy = surfaceDetail(p + vec3<f32>(0.0, e, 0.0), sc).x;
+  let hz = surfaceDetail(p + vec3<f32>(0.0, 0.0, e), sc).x;
+  let g = (vec3<f32>(hx, hy, hz) - s0.x) / e;
+  let strength = select(0.42, 0.46, sc == 2);
+  return vec4<f32>(normalize(n - (g - n * dot(g, n)) * (strength * att)), crackAO);
 }
 
 fn softShadow(ro: vec3<f32>, rd: vec3<f32>, maxT: f32, steps: i32) -> f32 {
   var res: f32 = 1.0;
-  var t: f32 = 0.08;
+  var t: f32 = 0.12;
   var ph: f32 = 1e10;
-  for (var i: i32 = 0; i < 22; i = i + 1) {
+  for (var i: i32 = 0; i < 14; i = i + 1) {
     if (i >= steps || t > maxT) { break; }
-    let h = mapScene(ro + rd * t, false).x;
-    if (h < 0.002) { return 0.0; }
+    let h = mapScene(ro + rd * t, true).x;
+    if (h < 0.01) { return 0.0; }
     let y = h * h / (2.0 * ph);
     let d = sqrt(max(h * h - y * y, 0.0));
     res = min(res, 12.0 * d / max(0.001, t - y));
     ph = h;
-    t = t + clamp(h, 0.06, 2.2);
+    t = t + clamp(h * 1.15, 0.16, 3.2);
   }
   return clamp(res, 0.0, 1.0);
 }
@@ -1814,14 +1957,14 @@ fn softShadow(ro: vec3<f32>, rd: vec3<f32>, maxT: f32, steps: i32) -> f32 {
 fn calcAO(p: vec3<f32>, n: vec3<f32>) -> f32 {
   var occ: f32 = 0.0;
   var sca: f32 = 1.0;
-  for (var i: i32 = 1; i <= 5; i = i + 1) {
+  for (var i: i32 = 1; i <= 4; i = i + 1) {
     let fi = f32(i);
-    let h = 0.12 + 0.36 * (fi * fi) * 0.26;
-    let d = mapScene(p + n * h, false).x;
+    let h = 0.18 + 0.42 * (fi * fi) * 0.30;
+    let d = mapScene(p + n * h, true).x;
     occ = occ + (h - d) * sca;
-    sca = sca * 0.72;
+    sca = sca * 0.68;
   }
-  return clamp(1.0 - 1.35 * occ, 0.06, 1.0);
+  return clamp(1.0 - 1.65 * occ, 0.04, 1.0);
 }
 
 struct MatInfo {
@@ -1831,106 +1974,112 @@ struct MatInfo {
   snowMask: f32,
 };
 
-fn evalMaterial(p: vec3<f32>, geomN: vec3<f32>, matId: f32, sc: i32, waterY: f32) -> MatInfo {
+fn evalMaterial(p: vec3<f32>, geomN: vec3<f32>, matId: f32, sc: i32, waterY: f32, crackAO: f32) -> MatInfo {
   var bw = pow(max(abs(geomN), vec3<f32>(1e-4)), vec3<f32>(4.0));
   bw = bw / (bw.x + bw.y + bw.z);
-  let grain = fbm2(p.xy * 0.55, 3) * bw.z + fbm2(p.zy * 0.55, 3) * bw.x + fbm2(p.xz * 0.55, 3) * bw.y;
-  let cracks = ridged2(p.xz * 0.35 + vec2<f32>(0.0, p.y * 0.4), 3);
-  let strataCoord = p.y * select(0.95, 1.35, sc == 2) + grain * 1.45;
+  let grain = ridged2(p.xy * 0.72, 4) * bw.z + ridged2(p.zy * 0.72, 4) * bw.x + ridged2(p.xz * 0.72, 4) * bw.y;
+  let cracks = ridged2(p.xz * 0.48 + vec2<f32>(0.0, p.y * 0.52), 4);
+  let speckle = hash31(floor(p * 14.0));
+  let strataCoord = p.y * select(1.05, 1.45, sc == 2) + grain * 1.35;
   let strata = 0.5 + 0.5 * sin(strataCoord * PI);
-  let fineStrata = 0.5 + 0.5 * sin(strataCoord * 9.5 + cracks * 2.0);
+  let fineStrata = 0.5 + 0.5 * sin(strataCoord * 10.5 + cracks * 2.4);
   let upDot = clamp(geomN.y, 0.0, 1.0);
 
   var m: MatInfo;
   m.snowMask = 0.0;
 
   if (sc == 2) {
-    var rock = mix(vec3<f32>(0.46, 0.14, 0.07), vec3<f32>(0.72, 0.30, 0.14), strata);
-    rock = mix(rock, vec3<f32>(0.84, 0.56, 0.34), fineStrata * 0.45);
+    var rock = mix(vec3<f32>(0.36, 0.10, 0.05), vec3<f32>(0.62, 0.24, 0.10), strata);
+    rock = mix(rock, vec3<f32>(0.76, 0.48, 0.28), fineStrata * 0.42);
     let varnish = smoothstep(0.45, 0.85, noise2(vec2<f32>(p.x * 0.45 + p.z * 0.45, p.y * 0.06)));
-    rock = rock * mix(1.0, 0.62, varnish * (1.0 - upDot));
-    let sand = vec3<f32>(0.76, 0.48, 0.28) * (0.85 + 0.25 * grain);
+    rock = rock * mix(1.0, 0.52, varnish * (1.0 - upDot));
+    let sand = vec3<f32>(0.68, 0.42, 0.24) * (0.82 + 0.24 * grain);
     let sm = smoothstep(0.76, 0.94, upDot) * (1.0 - smoothstep(12.0, 26.0, p.y));
-    m.albedo = mix(rock, sand, sm);
-    m.roughness = mix(0.84, 0.92, sm);
-    m.spec = 0.04;
+    m.albedo = mix(rock, sand, sm) * crackAO;
+    m.roughness = mix(0.88, 0.95, sm);
+    m.spec = 0.025;
   } else if (sc == 1) {
-    var rock = mix(vec3<f32>(0.11, 0.11, 0.13), vec3<f32>(0.28, 0.27, 0.26), grain * 0.7 + fineStrata * 0.3);
-    rock = rock * (0.78 + 0.44 * cracks);
-    let meadow = mix(vec3<f32>(0.10, 0.22, 0.06), vec3<f32>(0.22, 0.32, 0.09), grain);
+    let rock = mix(vec3<f32>(0.08, 0.085, 0.10), vec3<f32>(0.24, 0.23, 0.22), grain * 0.72 + fineStrata * 0.28) * (0.68 + 0.42 * cracks) * (0.90 + 0.18 * speckle) * crackAO;
+    let meadow = mix(vec3<f32>(0.08, 0.18, 0.045), vec3<f32>(0.18, 0.28, 0.075), grain);
     let gm = smoothstep(0.58, 0.86, upDot) * (1.0 - smoothstep(12.0, 22.0, p.y));
     let baseCol = mix(rock, meadow, gm);
     let snowAlt = smoothstep(18.0, 32.0, p.y + (grain - 0.5) * 9.0);
     let snowSlope = smoothstep(0.32, 0.66, upDot + (grain - 0.45) * 0.28);
     let snow = clamp(snowAlt * snowSlope + smoothstep(46.0, 62.0, p.y) * smoothstep(0.18, 0.45, upDot), 0.0, 1.0);
     m.albedo = mix(baseCol, vec3<f32>(0.88, 0.92, 0.98) * (0.94 + 0.08 * grain), snow);
-    m.roughness = mix(mix(0.82, 0.90, gm), 0.48, snow);
-    m.spec = mix(0.04, 0.09, snow);
+    m.roughness = mix(mix(0.88, 0.94, gm), 0.52, snow);
+    m.spec = mix(0.03, 0.08, snow);
     m.snowMask = snow;
   } else if (sc == 3) {
-    let basalt = mix(vec3<f32>(0.05, 0.05, 0.065), vec3<f32>(0.15, 0.14, 0.17), grain * 0.6 + fineStrata * 0.4) * (0.72 + 0.48 * cracks);
-    let turf = mix(vec3<f32>(0.09, 0.22, 0.06), vec3<f32>(0.26, 0.34, 0.09), grain);
+    let basalt = mix(vec3<f32>(0.04, 0.042, 0.055), vec3<f32>(0.14, 0.13, 0.16), grain * 0.65 + fineStrata * 0.35) * (0.62 + 0.48 * cracks) * (0.90 + 0.16 * speckle) * crackAO;
+    let turf = mix(vec3<f32>(0.07, 0.19, 0.05), vec3<f32>(0.22, 0.30, 0.08), grain);
     let tm = smoothstep(0.58, 0.84, upDot) * smoothstep(10.0, 18.0, p.y);
     m.albedo = mix(basalt, turf, tm);
-    m.roughness = mix(0.56, 0.88, tm);
-    m.spec = mix(0.09, 0.03, tm);
+    m.roughness = mix(0.82, 0.93, tm);
+    m.spec = mix(0.035, 0.025, tm);
   } else if (sc == 4) {
-    let basalt = mix(vec3<f32>(0.06, 0.065, 0.08), vec3<f32>(0.17, 0.18, 0.21), grain * 0.55 + fineStrata * 0.45) * (0.75 + 0.40 * cracks);
-    let tundra = mix(vec3<f32>(0.08, 0.20, 0.08), vec3<f32>(0.20, 0.29, 0.10), grain);
+    let basalt = mix(vec3<f32>(0.045, 0.05, 0.065), vec3<f32>(0.15, 0.16, 0.19), grain * 0.6 + fineStrata * 0.4) * (0.66 + 0.42 * cracks) * (0.90 + 0.16 * speckle) * crackAO;
+    let tundra = mix(vec3<f32>(0.07, 0.18, 0.065), vec3<f32>(0.18, 0.27, 0.085), grain);
     let tm = smoothstep(0.60, 0.86, upDot) * smoothstep(5.0, 15.0, p.y);
     m.albedo = mix(basalt, tundra, tm);
-    m.roughness = mix(0.68, 0.90, tm);
-    m.spec = 0.06;
+    m.roughness = mix(0.85, 0.94, tm);
+    m.spec = 0.03;
   } else {
-    let warmRock = mix(vec3<f32>(0.28, 0.21, 0.16), vec3<f32>(0.42, 0.32, 0.23), strata);
-    let rock = mix(vec3<f32>(0.13, 0.12, 0.12), warmRock, 0.42 + 0.58 * fineStrata) * (0.76 + 0.44 * cracks);
-    let moss = mix(vec3<f32>(0.09, 0.22, 0.07), vec3<f32>(0.21, 0.32, 0.09), grain);
-    var mm = smoothstep(0.52, 0.82, upDot) * (1.0 - smoothstep(18.0, 34.0, p.y)) * smoothstep(0.6, 2.2, p.y - waterY);
-    if (matId > 0.5) { mm = max(mm, smoothstep(0.42, 0.72, upDot) * 0.88); }
+    let warmRock = mix(vec3<f32>(0.24, 0.17, 0.12), vec3<f32>(0.38, 0.28, 0.19), strata);
+    let rock = mix(vec3<f32>(0.09, 0.085, 0.085), warmRock, 0.36 + 0.64 * fineStrata) * (0.62 + 0.46 * cracks) * (0.88 + 0.20 * speckle) * crackAO;
+    let moss = mix(vec3<f32>(0.07, 0.19, 0.055), vec3<f32>(0.18, 0.28, 0.075), grain);
+    var mm = smoothstep(0.56, 0.84, upDot) * (1.0 - smoothstep(18.0, 34.0, p.y)) * smoothstep(0.45, 1.5, p.y - waterY);
+    if (matId > 0.5) { mm = max(mm, smoothstep(0.46, 0.76, upDot) * 0.84 * crackAO); }
     let snow = smoothstep(32.0, 50.0, p.y + (grain - 0.5) * 10.0) * smoothstep(0.26, 0.60, upDot);
     m.albedo = mix(mix(rock, moss, mm), vec3<f32>(0.89, 0.92, 0.97), snow);
-    m.roughness = mix(mix(0.76, 0.90, mm), 0.48, snow);
-    m.spec = mix(0.05, 0.09, snow);
+    m.roughness = mix(mix(0.86, 0.94, mm), 0.52, snow);
+    m.spec = mix(0.028, 0.08, snow);
     m.snowMask = snow;
   }
   if (waterY > -100.0) {
-    let wet = 1.0 - smoothstep(waterY - 0.3, waterY + 1.85, p.y);
-    m.albedo = m.albedo * mix(1.0, 0.38, wet);
-    m.roughness = mix(m.roughness, 0.14, wet);
-    m.spec = mix(m.spec, 0.18, wet);
+    let wet = 1.0 - smoothstep(waterY - 0.15, waterY + 0.72, p.y);
+    m.albedo = m.albedo * mix(1.0, 0.42, wet);
+    m.roughness = mix(m.roughness, 0.22, wet);
+    m.spec = mix(m.spec, 0.14, wet);
   }
   return m;
 }
 
-fn shadeSolid(p: vec3<f32>, rd: vec3<f32>, t: f32, matId: f32, sunDir: vec3<f32>, sc: i32, waterY: f32, shSteps: i32) -> vec3<f32> {
+fn shadeSolid(p: vec3<f32>, rd: vec3<f32>, t: f32, matId: f32, sunDir: vec3<f32>, sc: i32, waterY: f32, shSteps: i32, hiDetail: bool) -> vec3<f32> {
   let geomN = calcNormal(p, t);
-  let n = microBump(p, geomN, t, sc);
-  let mat = evalMaterial(p, geomN, matId, sc, waterY);
+  var n = geomN;
+  var crackAO: f32 = 1.0;
+  if (hiDetail) {
+    let bm = microBump(p, geomN, t, sc);
+    n = bm.xyz;
+    crackAO = bm.w;
+  }
+  let mat = evalMaterial(p, geomN, matId, sc, waterY, crackAO);
   let v = -rd;
   let h = normalize(sunDir + v);
   let ndl = max(dot(n, sunDir), 0.0);
   let ndh = max(dot(n, h), 0.0);
   let golden = 1.0 - smoothstep(0.02, 0.48, clamp(sunDir.y, 0.0, 1.0));
-  let sunCol = mix(vec3<f32>(2.85, 2.55, 2.20), vec3<f32>(3.35, 1.82, 0.95), golden);
-  let skyAmb = mix(vec3<f32>(0.24, 0.38, 0.66), vec3<f32>(0.28, 0.30, 0.48), golden);
-  let bounceCol = select(select(vec3<f32>(0.18, 0.17, 0.14), vec3<f32>(0.52, 0.24, 0.10), sc == 3), vec3<f32>(0.32, 0.16, 0.09), sc == 2);
-  let sh = select(0.0, softShadow(p + geomN * 0.08, sunDir, 68.0, shSteps), ndl > 0.001);
-  let ao = calcAO(p, geomN);
+  let sunCol = mix(vec3<f32>(2.95, 2.65, 2.25), vec3<f32>(3.55, 1.92, 0.98), golden);
+  let skyAmb = mix(vec3<f32>(0.18, 0.30, 0.56), vec3<f32>(0.20, 0.22, 0.38), golden);
+  let bounceCol = select(select(vec3<f32>(0.11, 0.10, 0.085), vec3<f32>(0.42, 0.18, 0.07), sc == 3), vec3<f32>(0.24, 0.11, 0.06), sc == 2);
+  let sh = select(0.0, softShadow(p + geomN * 0.10, sunDir, 64.0, shSteps), ndl > 0.001);
+  let ao = calcAO(p, geomN) * crackAO;
   let alpha = mat.roughness * mat.roughness;
   let a2 = alpha * alpha;
   let denom = ndh * ndh * (a2 - 1.0) + 1.0;
   let D = a2 / max(PI * denom * denom, 1e-5);
   let F = mat.spec + (1.0 - mat.spec) * pow(max(1.0 - max(dot(h, v), 0.0), 0.0), 5.0);
-  var spec = sunCol * (D * F * 0.35) * ndl * sh;
+  var spec = sunCol * (D * F * 0.28) * ndl * sh;
   var sss = vec3<f32>(0.0);
   if (mat.snowMask > 0.05) {
     let wrap = max(0.0, (dot(n, sunDir) + 0.55) / 1.55);
-    sss = vec3<f32>(0.26, 0.44, 0.72) * wrap * mat.snowMask * (0.35 + 0.65 * ao);
+    sss = vec3<f32>(0.24, 0.40, 0.68) * wrap * mat.snowMask * (0.35 + 0.65 * ao);
     let glint = pow(max(hash31(floor(p * 18.0)), 0.0), 28.0) * smoothstep(0.6, 0.95, ndh);
     spec = spec + sunCol * glint * mat.snowMask * sh * 4.5;
   }
   let hemi = mix(bounceCol, skyAmb, clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
-  return mat.albedo * sunCol * ndl * sh + spec + mat.albedo * hemi * ao + sss;
+  return mat.albedo * sunCol * ndl * sh + spec + mat.albedo * hemi * pow(max(ao, 0.0), 1.35) + sss;
 }
 
 fn waterNormal(p_in: vec2<f32>, time: f32, sc: i32) -> vec3<f32> {
@@ -1957,40 +2106,40 @@ fn shadeWater(wp: vec3<f32>, rd: vec3<f32>, sunDir: vec3<f32>, time: f32, sc: i3
   let wn = waterNormal(wp.xz, time, sc);
   let v = -rd;
   let fres = 0.02 + 0.98 * pow(max(1.0 - max(dot(wn, v), 0.0), 0.0), 5.0);
-  let bedDist = max(0.0, mapScene(wp + vec3<f32>(0.0, -0.5, 0.0), false).x + 0.5);
+  let bedDist = max(0.0, mapScene(wp + vec3<f32>(0.0, -0.5, 0.0), true).x + 0.5);
   let depth = clamp(bedDist * 1.4, 0.0, 14.0);
   let absorb = select(vec3<f32>(0.45, 0.11, 0.05), vec3<f32>(0.32, 0.14, 0.09), sc == 4);
   let trans = exp(-absorb * depth * 0.72);
   let shallowCol = select(vec3<f32>(0.08, 0.36, 0.38), vec3<f32>(0.04, 0.12, 0.15), sc == 4);
   let deepCol = select(vec3<f32>(0.015, 0.08, 0.16), vec3<f32>(0.015, 0.04, 0.07), sc == 4);
   var waterBody = mix(deepCol, shallowCol, trans.g);
-  let foamEdge = (1.0 - smoothstep(0.05, 0.75, bedDist)) * (0.45 + 0.55 * noise2(wp.xz * 2.1 + time * 0.35));
-  waterBody = mix(waterBody, vec3<f32>(0.75, 0.85, 0.90), foamEdge * 0.36);
+  let foamEdge = (1.0 - smoothstep(0.05, 0.65, bedDist)) * (0.45 + 0.55 * noise2(wp.xz * 2.1 + time * 0.35));
+  waterBody = mix(waterBody, vec3<f32>(0.75, 0.85, 0.90), foamEdge * 0.28);
 
   var rRd = reflect(rd, wn);
   if (rRd.y < 0.01) { rRd = normalize(vec3<f32>(rRd.x, 0.01, rRd.z)); }
-  let rRo = wp + vec3<f32>(0.0, 0.12, 0.0);
-  var rt: f32 = 0.25;
-  let rSteps = select(44, 24, isFast);
+  let rRo = wp + vec3<f32>(0.0, 0.15, 0.0);
+  var rt: f32 = 0.35;
+  let rSteps = select(16, 12, isFast);
   var rHit: f32 = -1.0;
   var rMat: f32 = 0.0;
-  for (var i: i32 = 0; i < 44; i = i + 1) {
-    if (i >= rSteps || rt > 210.0) { break; }
-    let h = mapScene(rRo + rRd * rt, false);
-    if (h.x < max(0.015, 0.002 * rt)) {
+  for (var i: i32 = 0; i < 16; i = i + 1) {
+    if (i >= rSteps || rt > 180.0) { break; }
+    let h = mapScene(rRo + rRd * rt, true);
+    if (h.x < max(0.08, 0.008 * rt)) {
       rHit = rt;
       rMat = h.y;
       break;
     }
-    rt = rt + max(h.x * 0.88, 0.12);
+    rt = rt + max(h.x * 1.15, 0.45);
   }
   var refl: vec3<f32>;
   if (rHit > 0.0) {
-    refl = shadeSolid(rRo + rRd * rHit, rRd, rHit, rMat, sunDir, sc, waterY, select(10, 6, isFast));
-    refl = mix(refl, evalSky(rRd, sunDir, sc), 1.0 - exp(-rHit * 0.0042));
+    refl = shadeSolid(rRo + rRd * rHit, rRd, rHit, rMat, sunDir, sc, waterY, select(8, 6, isFast), false);
+    refl = mix(refl, evalFogSky(rRd, sunDir, sc), clamp(1.0 - exp(-rHit * 0.0018), 0.0, 0.55));
   } else {
     refl = evalSky(rRd, sunDir, sc);
-    let cl = raymarchClouds(rRo, rRd, sunDir, time, sc, select(10, 6, isFast));
+    let cl = raymarchClouds(rRo, rRd, sunDir, time, sc, select(6, 4, isFast));
     refl = refl * (1.0 - cl.a) + cl.rgb;
   }
   let h = normalize(sunDir + v);
@@ -2002,31 +2151,30 @@ fn shadeWater(wp: vec3<f32>, rd: vec3<f32>, sunDir: vec3<f32>, time: f32, sc: i3
   let golden = 1.0 - smoothstep(0.02, 0.48, clamp(sunDir.y, 0.0, 1.0));
   let sunCol = mix(vec3<f32>(2.8, 2.5, 2.1), vec3<f32>(3.4, 1.75, 0.85), golden);
   let glitter = sunCol * D * fres * 0.22 * ndl;
-  let wSh = softShadow(wp + vec3<f32>(0.0, 0.15, 0.0), sunDir, 75.0, select(16, 10, isFast));
-  return mix(waterBody * (0.45 + 0.55 * wSh), refl, clamp(fres * 1.12, 0.06, 0.96)) + glitter * wSh;
+  let wSh = softShadow(wp + vec3<f32>(0.0, 0.15, 0.0), sunDir, 68.0, select(12, 8, isFast));
+  return mix(waterBody * (0.42 + 0.58 * wSh), refl, clamp(fres * 1.12, 0.06, 0.96)) + glitter * wSh;
 }
 
 fn evalGodRays(ro: vec3<f32>, rd: vec3<f32>, maxT: f32, sunDir: vec3<f32>, time: f32, sc: i32, steps: i32, fc: vec2<f32>) -> vec3<f32> {
   let mu = dot(rd, sunDir);
-  if (mu < -0.15) { return vec3<f32>(0.0); }
-  let marchT = min(maxT, 95.0);
+  if (mu < 0.05) { return vec3<f32>(0.0); }
+  let marchT = min(maxT, 84.0);
   let dt = marchT / f32(steps);
   var t = dt * hash21(fc + fract(time * 7.3) * 100.0);
-  let phase = pow(max(mu * 0.5 + 0.5, 0.0), 5.0);
+  let phase = pow(max(mu * 0.5 + 0.5, 0.0), 8.0);
   let golden = 1.0 - smoothstep(0.02, 0.48, clamp(sunDir.y, 0.0, 1.0));
-  let rayCol = select(select(mix(vec3<f32>(1.15, 1.08, 0.95), vec3<f32>(1.65, 0.92, 0.46), golden), vec3<f32>(1.65, 0.72, 0.30), sc == 3), vec3<f32>(1.55, 0.84, 0.36), sc == 2);
+  let rayCol = select(select(mix(vec3<f32>(1.10, 1.02, 0.90), vec3<f32>(1.55, 0.84, 0.40), golden), vec3<f32>(1.55, 0.68, 0.28), sc == 3), vec3<f32>(1.50, 0.80, 0.34), sc == 2);
   var accum: f32 = 0.0;
-  for (var i: i32 = 0; i < 18; i = i + 1) {
+  for (var i: i32 = 0; i < 12; i = i + 1) {
     if (i >= steps) { break; }
     let p = ro + rd * t;
-    let d1 = mapScene(p + sunDir * 4.5, true).x;
-    let d2 = mapScene(p + sunDir * 14.0, true).x;
-    let d3 = mapScene(p + sunDir * 28.0, true).x;
-    let v = smoothstep(-0.5, 1.4, min(min(d1, d2), d3));
-    accum = accum + v * exp(-max(p.y - 1.5, 0.0) * 0.055) * dt;
+    let d1 = mapScene(p + sunDir * 6.0, true).x;
+    let d2 = mapScene(p + sunDir * 19.0, true).x;
+    let v = smoothstep(-0.3, 1.2, min(d1, d2));
+    accum = accum + v * exp(-max(p.y - 1.5, 0.0) * 0.075) * dt;
     t = t + dt;
   }
-  return rayCol * (accum * 0.0145 * phase);
+  return rayCol * (accum * 0.0056 * phase);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -2076,28 +2224,28 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (hitT > 0.0 && hitT < tWater) {
     let wp = eye + rd * hitT;
     outDepth = hitT;
-    col = shadeSolid(wp, rd, hitT, hitMat, sunDir, sc, waterY, select(20, 12, isFast));
-    let fogAmt = 1.0 - exp(-hitT * select(0.0036, 0.0056, sc == 4));
-    let hAtt = exp(-max(wp.y, 0.0) * 0.025);
-    col = mix(col, evalSky(normalize(vec3<f32>(rd.x, max(rd.y, 0.02), rd.z)), sunDir, sc), clamp(fogAmt * (0.55 + 0.45 * hAtt), 0.0, 0.90));
+    col = shadeSolid(wp, rd, hitT, hitMat, sunDir, sc, waterY, select(12, 10, isFast), !isFast);
+    let fogAmt = 1.0 - exp(-hitT * select(0.0014, 0.0022, sc == 4));
+    let hAtt = exp(-max(wp.y, 0.0) * 0.032);
+    col = mix(col, evalFogSky(normalize(vec3<f32>(rd.x, max(rd.y, 0.02), rd.z)), sunDir, sc), clamp(fogAmt * (0.50 + 0.50 * hAtt), 0.0, 0.55));
   } else if (waterY > -100.0 && rd.y < -0.0008 && eye.y > waterY && tWater < farDist) {
     let wp = eye + rd * tWater;
     outDepth = tWater;
     col = shadeWater(wp, rd, sunDir, time, sc, waterY, isFast);
-    let fogAmt = 1.0 - exp(-tWater * select(0.0038, 0.0058, sc == 4));
-    col = mix(col, evalSky(normalize(vec3<f32>(rd.x, max(rd.y, 0.02), rd.z)), sunDir, sc), clamp(fogAmt, 0.0, 0.88));
+    let fogAmt = 1.0 - exp(-tWater * select(0.0016, 0.0024, sc == 4));
+    col = mix(col, evalFogSky(normalize(vec3<f32>(rd.x, max(rd.y, 0.02), rd.z)), sunDir, sc), clamp(fogAmt, 0.0, 0.52));
   } else {
     col = evalSky(rd, sunDir, sc);
     if (rd.y > 0.025) {
-      let cl = raymarchClouds(eye, rd, sunDir, time, sc, select(22, 12, isFast));
+      let cl = raymarchClouds(eye, rd, sunDir, time, sc, select(14, 8, isFast));
       col = col * (1.0 - cl.a) + cl.rgb;
     } else if (sc == 3 && rd.y < -0.01) {
-      let cs = raymarchCloudSea(eye, rd, sunDir, time, select(18, 10, isFast));
+      let cs = raymarchCloudSea(eye, rd, sunDir, time, select(12, 8, isFast));
       col = mix(col, cs.rgb, cs.a);
     }
   }
   if (godRaysOn) {
-    col = col + evalGodRays(eye, rd, outDepth, sunDir, time, sc, select(16, 8, isFast), fc);
+    col = col + evalGodRays(eye, rd, outDepth, sunDir, time, sc, select(10, 8, isFast), fc);
   }
   col = clamp(col, vec3<f32>(0.0), vec3<f32>(64.0));
   textureStore(outHdr, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(col, outDepth));
@@ -2235,15 +2383,26 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
   let expVal = U.u8.w;
   let tm = i32(U.u11.z + 0.5);
   let texel = 1.0 / max(U.u9.xy, vec2<f32>(1.0));
-  let e = mapDisplay(textureSampleLevel(srcTex, linSamp, in.uv, 0.0).rgb, expVal, tm);
-  let n = mapDisplay(textureSampleLevel(srcTex, linSamp, in.uv + vec2<f32>(0.0, -texel.y), 0.0).rgb, expVal, tm);
-  let s = mapDisplay(textureSampleLevel(srcTex, linSamp, in.uv + vec2<f32>(0.0,  texel.y), 0.0).rgb, expVal, tm);
-  let w = mapDisplay(textureSampleLevel(srcTex, linSamp, in.uv + vec2<f32>(-texel.x, 0.0), 0.0).rgb, expVal, tm);
-  let r = mapDisplay(textureSampleLevel(srcTex, linSamp, in.uv + vec2<f32>( texel.x, 0.0), 0.0).rgb, expVal, tm);
+  let se = textureSampleLevel(srcTex, linSamp, in.uv, 0.0);
+  let sn = textureSampleLevel(srcTex, linSamp, in.uv + vec2<f32>(0.0, -texel.y), 0.0);
+  let ss = textureSampleLevel(srcTex, linSamp, in.uv + vec2<f32>(0.0,  texel.y), 0.0);
+  let sw = textureSampleLevel(srcTex, linSamp, in.uv + vec2<f32>(-texel.x, 0.0), 0.0);
+  let sr = textureSampleLevel(srcTex, linSamp, in.uv + vec2<f32>( texel.x, 0.0), 0.0);
+  let e = mapDisplay(se.rgb, expVal, tm);
+  let n = mapDisplay(sn.rgb, expVal, tm);
+  let s = mapDisplay(ss.rgb, expVal, tm);
+  let w = mapDisplay(sw.rgb, expVal, tm);
+  let r = mapDisplay(sr.rgb, expVal, tm);
+  let de = max(se.a, 0.1);
+  let dMax = max(max(abs(sn.a - se.a), abs(ss.a - se.a)), max(abs(sw.a - se.a), abs(sr.a - se.a)));
+  var edgeGate = 1.0 - smoothstep(0.04, 0.09, dMax / de);
+  let farEdge: f32 = 270.0;
+  let anySky = (sn.a > farEdge) || (ss.a > farEdge) || (sw.a > farEdge) || (sr.a > farEdge);
+  if ((se.a < farEdge && anySky) || (se.a >= farEdge)) { edgeGate = 0.0; }
   let mn = min(min(min(n, s), min(w, r)), e);
   let mx = max(max(max(n, s), max(w, r)), e);
   let amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(1.0)));
-  let wt = amp * select(-0.16, -0.24, U.u11.y > 0.5);
+  let wt = amp * (select(-0.15, -0.22, U.u11.y > 0.5) * edgeGate);
   var cas = (e + (n + s + w + r) * wt) / max(vec3<f32>(1.0) + 4.0 * wt, vec3<f32>(1e-4));
   let q = in.uv - 0.5;
   cas = cas * (1.0 - dot(q, q) * 0.24);

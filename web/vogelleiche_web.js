@@ -477,12 +477,18 @@
     if (!aetherCtrl) {
       aetherCtrl = window.AetherAaa.createController(viewportFrame);
     }
+    const isAetherActive = currentDemo === 5;
+    aetherCtrl.setVisible(isAetherActive);
+    if (isAetherActive && canvas) canvas.style.display = "none";
     const targetMode = mode || (preferredBackend === "cpu" ? "auto" : preferredBackend);
     aetherReady = false;
     aetherErr = "";
     aetherInitPromise = aetherCtrl.init(targetMode).then((b) => {
       aetherReady = true;
-      if (currentDemo === 5 && b) {
+      const showNow = currentDemo === 5;
+      aetherCtrl.setVisible(showNow);
+      if (showNow && canvas) canvas.style.display = "none";
+      if (showNow && b) {
         updateBackendUi(b.shortLabel, `${b.label} — ${b.adapterName} [${b.features}]`, false);
         syncButtonsUi();
       }
