@@ -1718,6 +1718,7 @@ static void vl_cleanup_bloodtide_slot(VLContext* c);
 static void vl_cleanup_aether_slot(VLContext* c);
 static void vl_cleanup_svg3d_slot(VLContext* c);
 static void vl_cleanup_solaris_slot(VLContext* c);
+static void vl_cleanup_custom_mat_slot(VLContext* c);
 
 typedef struct {
     int            in_use;
@@ -3613,6 +3614,7 @@ static void vl_cleanup_ctx_slot(VLContext* c) {
         vl_cleanup_aether_slot(c);
         vl_cleanup_svg3d_slot(c);
         vl_cleanup_solaris_slot(c);
+        vl_cleanup_custom_mat_slot(c);
         vl_cleanup_r2_slot(c);
         vl_cleanup_p34_slot(c);
         /* Wave 1 cleanup */
@@ -6163,3 +6165,4 @@ int32_t vl_vk_render_frame_p2(uint64_t handle,
 #include "vl_vulkan_aether.inc"
 #include "vl_vulkan_svg3d.inc"
 #include "vl_vulkan_solaris.inc"
+#include "vl_vulkan_custom_material.inc"

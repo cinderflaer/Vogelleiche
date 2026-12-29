@@ -1,0 +1,712 @@
+namespace vogelleiche_shader
+
+// Recursive-descent WGSL parser supporting Bevy 0.19 & Alagaesia shaders:
+// structs, module `const`, `var<uniform|storage|private>`, helper `fn`, multiple
+// `@vertex`/`@fragment`/`@compute` entry points, `texture_2d_array`/`texture_3d`/`texture_cube`,
+// fixed-size `array<T, N>(...)`, `@interpolate(flat)`, `discard`, `while`, `for`, `switch`.
+
+priv struct WgslParser {
+    toks: Vec<Token>
+    pos: u64
+}
+
+priv fn WgslParser.peek(p: WgslParser) -> view TokKind {
+    p.toks[p.pos].kind
+}
+
+priv fn WgslParser.cur_pos(p: WgslParser) -> u64 {
+    p.toks[p.pos].pos
+}
+
+priv fn WgslParser.advance(mut p: WgslParser) -> TokKind {
+    let k = p.toks[p.pos].kind.clone()
+    if p.pos + 1 < p.toks.len() {
+        p.pos += 1
+    }
+    k
+}
+
+priv fn WgslParser.expect_ident(mut p: WgslParser) -> str fails { WgslCompileError } {
+    let pos = p.cur_pos()
+    match p.advance() {
+        .Ident(s) => s
+        _ => fail wgsl_err("expected identifier", pos)
+    }
+}
+
+priv fn WgslParser.expect_u32(mut p: WgslParser) -> u32 fails { WgslCompileError } {
+    let pos = p.cur_pos()
+    match p.advance() {
+        .Uint(v) => v
+        .Int(v) => v.to_u32()
+        _ => fail wgsl_err("expected integer literal", pos)
+    }
+}
+
+priv fn WgslParser.expect(mut p: WgslParser, want: TokKind) fails { WgslCompileError } {
+    let pos = p.cur_pos()
+    let got = p.advance()
+    if got != want {
+        fail wgsl_err("unexpected token", pos)
+    }
+}
+
+priv fn WgslParser.parse_type(mut p: WgslParser) -> WgslType fails { WgslCompileError } {
+    let name = p.expect_ident()?
+    if name == "f32" { return .F32 }
+    if name == "i32" { return .I32 }
+    if name == "u32" { return .U32 }
+    if name == "bool" { return .Bool }
+    if name == "vec2f" { return .Vec2F }
+    if name == "vec3f" { return .Vec3F }
+    if name == "vec4f" { return .Vec4F }
+    if name == "vec2i" { return .Vec2I }
+    if name == "vec2u" { return .Vec2U }
+    if name == "vec3i" { return .Vec3I }
+    if name == "vec3u" { return .Vec3U }
+    if name == "vec4i" { return .Vec4I }
+    if name == "vec4u" { return .Vec4U }
+    if name == "mat3x3f" { return .Mat3F }
+    if name == "mat4x4f" { return .Mat4F }
+    if name == "sampler" || name == "sampler_comparison" { return .Sampler }
+    if name == "texture_depth_2d_array" { return .TextureDepth2DArray }
+
+    if name == "vec2" || name == "vec3" || name == "vec4"
+        || name == "mat3x3" || name == "mat4x4"
+        || name == "texture_2d" || name == "texture_2d_array"
+        || name == "texture_3d" || name == "texture_cube"
+        || name == "array"
+    {
+        if p.peek() == .Lt {
+            let _ = p.advance()
+            let inner = p.expect_ident()?
+            if name == "array" && p.peek() == .Comma {
+                let _ = p.advance()
+                let len = p.expect_u32()?
+                p.expect(.Gt)?
+                return .FixedArray { elem: inner, len }
+            }
+            p.expect(.Gt)?
+            if name == "vec2" && inner == "f32" { return .Vec2F }
+            if name == "vec3" && inner == "f32" { return .Vec3F }
+            if name == "vec4" && inner == "f32" { return .Vec4F }
+            if name == "vec2" && inner == "i32" { return .Vec2I }
+            if name == "vec2" && inner == "u32" { return .Vec2U }
+            if name == "vec3" && inner == "i32" { return .Vec3I }
+            if name == "vec3" && inner == "u32" { return .Vec3U }
+            if name == "vec4" && inner == "i32" { return .Vec4I }
+            if name == "vec4" && inner == "u32" { return .Vec4U }
+            if name == "mat3x3" && inner == "f32" { return .Mat3F }
+            if name == "mat4x4" && inner == "f32" { return .Mat4F }
+            if name == "texture_2d" && inner == "f32" { return .Texture2DF }
+            if name == "texture_2d_array" && inner == "f32" { return .Texture2DArrayF }
+            if name == "texture_3d" && inner == "f32" { return .Texture3DF }
+            if name == "texture_cube" && inner == "f32" { return .TextureCubeF }
+            if name == "array" { return .RuntimeArray(inner) }
+            fail wgsl_err("unsupported generic type $name<$inner>", p.cur_pos())
+        }
+    }
+    .Struct(name)
+}
+
+@derive(Copy)
+priv struct ParsedAttrs {
+    stage: Option<ShaderStage>
+    wg_x: u32
+    wg_y: u32
+    wg_z: u32
+    group: Option<u32>
+    binding: Option<u32>
+    location: Option<u32>
+    builtin: WgslBuiltin
+    flat: bool
+}
+
+priv fn parse_builtin_name(name: str) -> WgslBuiltin {
+    if name == "position" { .Position }
+    else if name == "vertex_index" { .VertexIndex }
+    else if name == "instance_index" { .InstanceIndex }
+    else if name == "global_invocation_id" { .GlobalInvocationId }
+    else if name == "front_facing" { .FrontFacing }
+    else { .None }
+}
+
+priv fn WgslParser.parse_attrs(mut p: WgslParser) -> ParsedAttrs fails { WgslCompileError } {
+    let a = ParsedAttrs {
+        stage: .None
+        wg_x: 1
+        wg_y: 1
+        wg_z: 1
+        group: .None
+        binding: .None
+        location: .None
+        builtin: .None
+        flat: false
+    }
+    while p.peek() == .At {
+        let _ = p.advance()
+        let name = p.expect_ident()?
+        if name == "vertex" {
+            a.stage = .Some(.Vertex)
+        } else if name == "fragment" {
+            a.stage = .Some(.Fragment)
+        } else if name == "compute" {
+            a.stage = .Some(.Compute)
+        } else if name == "workgroup_size" {
+            p.expect(.LParen)?
+            a.wg_x = p.expect_u32()?
+            if p.peek() == .Comma {
+                let _ = p.advance()
+                a.wg_y = p.expect_u32()?
+            }
+            if p.peek() == .Comma {
+                let _ = p.advance()
+                a.wg_z = p.expect_u32()?
+            }
+            p.expect(.RParen)?
+        } else if name == "group" {
+            p.expect(.LParen)?
+            a.group = .Some(p.expect_u32()?)
+            p.expect(.RParen)?
+        } else if name == "binding" {
+            p.expect(.LParen)?
+            a.binding = .Some(p.expect_u32()?)
+            p.expect(.RParen)?
+        } else if name == "location" {
+            p.expect(.LParen)?
+            a.location = .Some(p.expect_u32()?)
+            p.expect(.RParen)?
+        } else if name == "builtin" {
+            p.expect(.LParen)?
+            let bn = p.expect_ident()?
+            a.builtin = parse_builtin_name(bn)
+            p.expect(.RParen)?
+        } else if name == "interpolate" {
+            p.expect(.LParen)?
+            while p.peek() != .RParen && p.peek() != .Eof {
+                if p.peek() == .Ident("flat") {
+                    a.flat = true
+                }
+                let _ = p.advance()
+            }
+            p.expect(.RParen)?
+        } else if p.peek() == .LParen {
+            let _ = p.advance()
+            while p.peek() != .RParen && p.peek() != .Eof {
+                let _ = p.advance()
+            }
+            p.expect(.RParen)?
+        }
+    }
+    a
+}
+
+priv fn WgslParser.parse_arg_list(mut p: WgslParser) -> Vec<WgslExpr> fails { WgslCompileError } {
+    p.expect(.LParen)?
+    let args: Vec<WgslExpr> = []
+    while p.peek() != .RParen && p.peek() != .Eof {
+        args.push(p.parse_expr()?)
+        if p.peek() == .Comma {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    p.expect(.RParen)?
+    args
+}
+
+priv fn WgslParser.parse_primary(mut p: WgslParser) -> WgslExpr fails { WgslCompileError } {
+    let pos = p.cur_pos()
+    match p.peek() {
+        .Float(v) => { let _ = p.advance(); .FloatLit(v) }
+        .Int(v) => { let _ = p.advance(); .IntLit(v) }
+        .Uint(v) => { let _ = p.advance(); .UintLit(v) }
+        .LParen => {
+            let _ = p.advance()
+            let e = p.parse_expr()?
+            p.expect(.RParen)?
+            e
+        }
+        .Ident(s) => {
+            let name = s.clone()
+            let _ = p.advance()
+            if name == "true" { return .BoolLit(true) }
+            if name == "false" { return .BoolLit(false) }
+
+            // Fixed-size array constructor: array<f32, 7>(...)
+            if name == "array" && p.peek() == .Lt {
+                let _ = p.advance()
+                let elem = p.expect_ident()?
+                p.expect(.Comma)?
+                let len = p.expect_u32()?
+                p.expect(.Gt)?
+                let items = p.parse_arg_list()?
+                return .FixedArrayInit { elem, len, items }
+            }
+
+            // Generic constructors: vec2<f32>(...), mat3x3<f32>(...), bitcast<u32>(...)
+            let call_name = name.clone()
+            if (name == "vec2" || name == "vec3" || name == "vec4"
+                || name == "mat3x3" || name == "mat4x4" || name == "bitcast")
+                && p.peek() == .Lt
+            {
+                let _ = p.advance()
+                let inner = p.expect_ident()?
+                p.expect(.Gt)?
+                call_name = "${name}_$inner"
+            }
+            if p.peek() == .LParen {
+                let args = p.parse_arg_list()?
+                .Call { name: call_name, args }
+            } else {
+                .Ident(call_name)
+            }
+        }
+        _ => fail wgsl_err("expected expression", pos)
+    }
+}
+
+priv fn WgslParser.parse_postfix(mut p: WgslParser) -> WgslExpr fails { WgslCompileError } {
+    let expr = p.parse_primary()?
+    loop {
+        if p.peek() == .Dot {
+            let _ = p.advance()
+            let field = p.expect_ident()?
+            expr = .Member { base: Box.new(move expr), field }
+        } else if p.peek() == .LBracket {
+            let _ = p.advance()
+            let idx = p.parse_expr()?
+            p.expect(.RBracket)?
+            expr = .Index { base: Box.new(move expr), index: Box.new(move idx) }
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+priv fn WgslParser.parse_unary(mut p: WgslParser) -> WgslExpr fails { WgslCompileError } {
+    if p.peek() == .Minus {
+        let _ = p.advance()
+        let e = p.parse_unary()?
+        return .Unary { op: 45, operand: Box.new(move e) }
+    }
+    if p.peek() == .Bang {
+        let _ = p.advance()
+        let e = p.parse_unary()?
+        return .Unary { op: 33, operand: Box.new(move e) }
+    }
+    p.parse_postfix()?
+}
+
+priv fn tok_bin_op(k: TokKind) -> Option<(str, u32)> {
+    match k {
+        .OrOr => .Some(("||", 1))
+        .AndAnd => .Some(("&&", 2))
+        .Pipe => .Some(("|", 3))
+        .Caret => .Some(("^", 4))
+        .Amp => .Some(("&", 5))
+        .EqEq => .Some(("==", 6))
+        .Ne => .Some(("!=", 6))
+        .Lt => .Some(("<", 7))
+        .Le => .Some(("<=", 7))
+        .Gt => .Some((">", 7))
+        .Ge => .Some((">=", 7))
+        .Shl => .Some(("<<", 8))
+        .Shr => .Some((">>", 8))
+        .Plus => .Some(("+", 9))
+        .Minus => .Some(("-", 9))
+        .Star => .Some(("*", 10))
+        .Slash => .Some(("/", 10))
+        .Percent => .Some(("%", 10))
+        _ => .None
+    }
+}
+
+priv fn WgslParser.parse_bin_rhs(mut p: WgslParser, min_prec: u32) -> WgslExpr fails { WgslCompileError } {
+    let lhs = p.parse_unary()?
+    loop {
+        let .Some((op, prec)) = tok_bin_op(p.peek()) else { break }
+        if prec < min_prec {
+            break
+        }
+        let _ = p.advance()
+        let rhs = p.parse_bin_rhs(prec + 1)?
+        lhs = .Binary { op, lhs: Box.new(move lhs), rhs: Box.new(move rhs) }
+    }
+    lhs
+}
+
+priv fn WgslParser.parse_expr(mut p: WgslParser) -> WgslExpr fails { WgslCompileError } {
+    p.parse_bin_rhs(1)?
+}
+
+priv fn WgslParser.parse_block(mut p: WgslParser) -> Vec<WgslStmt> fails { WgslCompileError } {
+    p.expect(.LBrace)?
+    let stmts: Vec<WgslStmt> = []
+    while p.peek() != .RBrace && p.peek() != .Eof {
+        stmts.push(p.parse_stmt()?)
+    }
+    p.expect(.RBrace)?
+    stmts
+}
+
+priv fn WgslParser.parse_assign_or_expr(mut p: WgslParser, require_semi: bool) -> WgslStmt fails { WgslCompileError } {
+    let lhs = p.parse_expr()?
+    let stmt: WgslStmt = match p.peek() {
+        .Eq => {
+            let _ = p.advance()
+            let rhs = p.parse_expr()?
+            .Assign { target: move lhs, value: move rhs }
+        }
+        .PlusEq => {
+            let _ = p.advance()
+            let rhs = p.parse_expr()?
+            .CompoundAssign { op: "+", target: move lhs, value: move rhs }
+        }
+        .MinusEq => {
+            let _ = p.advance()
+            let rhs = p.parse_expr()?
+            .CompoundAssign { op: "-", target: move lhs, value: move rhs }
+        }
+        .StarEq => {
+            let _ = p.advance()
+            let rhs = p.parse_expr()?
+            .CompoundAssign { op: "*", target: move lhs, value: move rhs }
+        }
+        .SlashEq => {
+            let _ = p.advance()
+            let rhs = p.parse_expr()?
+            .CompoundAssign { op: "/", target: move lhs, value: move rhs }
+        }
+        .PlusPlus => {
+            let _ = p.advance()
+            .CompoundAssign { op: "+", target: move lhs, value: .IntLit(1) }
+        }
+        .MinusMinus => {
+            let _ = p.advance()
+            .CompoundAssign { op: "-", target: move lhs, value: .IntLit(1) }
+        }
+        _ => .Expr(move lhs)
+    }
+    if require_semi {
+        p.expect(.Semi)?
+    }
+    stmt
+}
+
+priv fn WgslParser.parse_stmt(mut p: WgslParser) -> WgslStmt fails { WgslCompileError } {
+    if p.peek() == .Ident("let") || p.peek() == .Ident("const") {
+        let _ = p.advance()
+        let name = p.expect_ident()?
+        let ty: Option<WgslType> = .None
+        if p.peek() == .Colon {
+            let _ = p.advance()
+            ty = .Some(p.parse_type()?)
+        }
+        p.expect(.Eq)?
+        let init = p.parse_expr()?
+        p.expect(.Semi)?
+        return .Let { name, ty, init }
+    }
+    if p.peek() == .Ident("var") {
+        let _ = p.advance()
+        let name = p.expect_ident()?
+        let ty: Option<WgslType> = .None
+        if p.peek() == .Colon {
+            let _ = p.advance()
+            ty = .Some(p.parse_type()?)
+        }
+        let init: Option<WgslExpr> = .None
+        if p.peek() == .Eq {
+            let _ = p.advance()
+            init = .Some(p.parse_expr()?)
+        }
+        p.expect(.Semi)?
+        return .Var { name, ty, init }
+    }
+    if p.peek() == .Ident("discard") {
+        let _ = p.advance()
+        p.expect(.Semi)?
+        return .Discard
+    }
+    if p.peek() == .Ident("break") {
+        let _ = p.advance()
+        p.expect(.Semi)?
+        return .Break
+    }
+    if p.peek() == .Ident("continue") {
+        let _ = p.advance()
+        p.expect(.Semi)?
+        return .Continue
+    }
+    if p.peek() == .Ident("return") {
+        let _ = p.advance()
+        if p.peek() == .Semi {
+            let _ = p.advance()
+            return .Return(.None)
+        }
+        let e = p.parse_expr()?
+        p.expect(.Semi)?
+        return .Return(.Some(move e))
+    }
+    if p.peek() == .Ident("if") {
+        let _ = p.advance()
+        let has_paren = false
+        if p.peek() == .LParen {
+            has_paren = true
+            let _ = p.advance()
+        }
+        let cond = p.parse_expr()?
+        if has_paren {
+            p.expect(.RParen)?
+        }
+        let then_body = p.parse_block()?
+        let else_body: Vec<WgslStmt> = []
+        if p.peek() == .Ident("else") {
+            let _ = p.advance()
+            if p.peek() == .Ident("if") {
+                else_body.push(p.parse_stmt()?)
+            } else {
+                else_body = p.parse_block()?
+            }
+        }
+        return .If { cond, then_body, else_body }
+    }
+    if p.peek() == .Ident("while") {
+        let _ = p.advance()
+        let has_paren = false
+        if p.peek() == .LParen {
+            has_paren = true
+            let _ = p.advance()
+        }
+        let cond = p.parse_expr()?
+        if has_paren {
+            p.expect(.RParen)?
+        }
+        let body = p.parse_block()?
+        return .While { cond, body }
+    }
+    if p.peek() == .Ident("for") {
+        let _ = p.advance()
+        p.expect(.LParen)?
+        let init: Option<Box<WgslStmt>> = .None
+        if p.peek() == .Semi {
+            let _ = p.advance()
+        } else {
+            init = .Some(Box.new(p.parse_stmt()?))
+        }
+        let cond: Option<WgslExpr> = .None
+        if p.peek() != .Semi {
+            cond = .Some(p.parse_expr()?)
+        }
+        p.expect(.Semi)?
+        let update: Option<Box<WgslStmt>> = .None
+        if p.peek() != .RParen {
+            let upd = p.parse_assign_or_expr(false)?
+            update = .Some(Box.new(move upd))
+        }
+        p.expect(.RParen)?
+        let body = p.parse_block()?
+        return .For { init, cond, update, body }
+    }
+    if p.peek() == .Ident("switch") {
+        let _ = p.advance()
+        let has_paren = false
+        if p.peek() == .LParen {
+            has_paren = true
+            let _ = p.advance()
+        }
+        let expr = p.parse_expr()?
+        if has_paren { p.expect(.RParen)? }
+        p.expect(.LBrace)?
+        let cases: Vec<(Vec<i32>, Vec<WgslStmt>)> = []
+        let default_body: Vec<WgslStmt> = []
+        while p.peek() != .RBrace && p.peek() != .Eof {
+            if p.peek() == .Ident("case") {
+                let _ = p.advance()
+                let vals: Vec<i32> = []
+                loop {
+                    let neg = false
+                    if p.peek() == .Minus {
+                        neg = true
+                        let _ = p.advance()
+                    }
+                    let tok = p.advance()
+                    let v: i32 = match tok {
+                        .Int(iv) => iv
+                        .Uint(uv) => uv.to_i32()
+                        _ => fail wgsl_err("expected integer case selector", p.cur_pos())
+                    }
+                    vals.push(if neg { -v } else { v })
+                    if p.peek() == .Comma {
+                        let _ = p.advance()
+                    } else {
+                        break
+                    }
+                }
+                if p.peek() == .Colon { let _ = p.advance() }
+                let cbody = p.parse_block()?
+                cases.push((vals, cbody))
+            } else if p.peek() == .Ident("default") {
+                let _ = p.advance()
+                if p.peek() == .Colon { let _ = p.advance() }
+                default_body = p.parse_block()?
+            } else {
+                fail wgsl_err("expected case or default in switch", p.cur_pos())
+            }
+        }
+        p.expect(.RBrace)?
+        return .Switch { expr, cases, default_body }
+    }
+
+    p.parse_assign_or_expr(true)?
+}
+
+priv fn parse_wgsl_module(src: str) -> WgslModule fails { WgslCompileError } {
+    let toks = tokenize_wgsl(src)?
+    let p = WgslParser { toks, pos: 0 }
+    let mod_ast = WgslModule { structs: [], consts: [], globals: [], helpers: [], entries: [] }
+
+    while p.peek() != .Eof {
+        let attrs = p.parse_attrs()?
+        if p.peek() == .Ident("struct") {
+            let _ = p.advance()
+            let name = p.expect_ident()?
+            p.expect(.LBrace)?
+            let fields: Vec<WgslField> = []
+            while p.peek() != .RBrace && p.peek() != .Eof {
+                let fa = p.parse_attrs()?
+                let fname = p.expect_ident()?
+                p.expect(.Colon)?
+                let fty = p.parse_type()?
+                if p.peek() == .Comma {
+                    let _ = p.advance()
+                }
+                fields.push(WgslField {
+                    name: fname
+                    ty: fty
+                    location: fa.location
+                    builtin: fa.builtin
+                    flat: fa.flat
+                })
+            }
+            p.expect(.RBrace)?
+            if p.peek() == .Semi { let _ = p.advance() }
+            mod_ast.structs.push(WgslStruct { name, fields })
+            continue
+        }
+        if p.peek() == .Ident("const") {
+            let _ = p.advance()
+            let cname = p.expect_ident()?
+            let cty: Option<WgslType> = .None
+            if p.peek() == .Colon {
+                let _ = p.advance()
+                cty = .Some(p.parse_type()?)
+            }
+            p.expect(.Eq)?
+            let cinit = p.parse_expr()?
+            p.expect(.Semi)?
+            mod_ast.consts.push(WgslConst { name: cname, ty: cty, init: cinit })
+            continue
+        }
+        if p.peek() == .Ident("var") {
+            let _ = p.advance()
+            let addr: WgslAddrSpace = .Uniform
+            if p.peek() == .Lt {
+                let _ = p.advance()
+                let sp = p.expect_ident()?
+                if sp == "storage" {
+                    addr = .Storage
+                } else if sp == "private" {
+                    addr = .Private
+                }
+                if p.peek() == .Comma {
+                    let _ = p.advance()
+                    let _ = p.expect_ident()?
+                }
+                p.expect(.Gt)?
+            }
+            let gname = p.expect_ident()?
+            p.expect(.Colon)?
+            let gty = p.parse_type()?
+            let ginit: Option<WgslExpr> = .None
+            if p.peek() == .Eq {
+                let _ = p.advance()
+                ginit = .Some(p.parse_expr()?)
+            }
+            p.expect(.Semi)?
+            mod_ast.globals.push(WgslGlobal {
+                name: gname
+                addr
+                group: attrs.group.unwrap_or(0)
+                binding: attrs.binding.unwrap_or(0)
+                ty: gty
+                init: ginit
+            })
+            continue
+        }
+        if p.peek() == .Ident("fn") {
+            let _ = p.advance()
+            let fname = p.expect_ident()?
+            p.expect(.LParen)?
+            let params: Vec<WgslParam> = []
+            while p.peek() != .RParen && p.peek() != .Eof {
+                let pa = p.parse_attrs()?
+                let pname = p.expect_ident()?
+                p.expect(.Colon)?
+                let pty = p.parse_type()?
+                params.push(WgslParam {
+                    name: pname
+                    ty: pty
+                    location: pa.location
+                    builtin: pa.builtin
+                    flat: pa.flat
+                })
+                if p.peek() == .Comma {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+            p.expect(.RParen)?
+            let ret_ty: WgslType = .Void
+            let ret_loc: Option<u32> = .None
+            let ret_builtin: WgslBuiltin = .None
+            if p.peek() == .Arrow {
+                let _ = p.advance()
+                let ra = p.parse_attrs()?
+                ret_loc = ra.location
+                ret_builtin = ra.builtin
+                ret_ty = p.parse_type()?
+            }
+            let body = p.parse_block()?
+            if attrs.stage is .Some(st) {
+                mod_ast.entries.push(WgslEntry {
+                    stage: st
+                    wg_x: attrs.wg_x
+                    wg_y: attrs.wg_y
+                    wg_z: attrs.wg_z
+                    name: fname
+                    params
+                    ret_ty
+                    ret_loc
+                    ret_builtin
+                    body
+                })
+            } else {
+                mod_ast.helpers.push(WgslHelperFn {
+                    name: fname
+                    params
+                    ret_ty
+                    body
+                })
+            }
+            continue
+        }
+        fail wgsl_err("unexpected top-level declaration", p.cur_pos())
+    }
+
+    mod_ast
+}

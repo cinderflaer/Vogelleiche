@@ -1,0 +1,205 @@
+namespace vogelleiche_gpu_vulkan
+
+priv fn push_mat4_identity(mut buf: std.bytes.Bytes) {
+    let cols: Vec<f32> = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    for f in cols {
+        buf.push_u32_le(std.f32.to_bits(f))
+    }
+}
+
+priv fn build_identity_view_ubo() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_mat4_identity(mut b) // clip_from_world
+    push_mat4_identity(mut b) // view_from_world
+    push_mat4_identity(mut b) // world_from_view
+    // world_position (vec3) + exposure (f32)
+    b.push_u32_le(std.f32.to_bits(0.0))
+    b.push_u32_le(std.f32.to_bits(0.0))
+    b.push_u32_le(std.f32.to_bits(2.0))
+    b.push_u32_le(std.f32.to_bits(1.0))
+    // viewport (vec4)
+    b.push_u32_le(std.f32.to_bits(0.0))
+    b.push_u32_le(std.f32.to_bits(0.0))
+    b.push_u32_le(std.f32.to_bits(64.0))
+    b.push_u32_le(std.f32.to_bits(64.0))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_identity_mesh_ubo() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_mat4_identity(mut b) // world_from_local
+    push_mat4_identity(mut b) // previous_world_from_local
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn push_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn build_fullscreen_quad_48b() -> (Vec<u8>, Vec<u32>) {
+    let b = std.bytes.Bytes.new()
+    let corners: Vec<(f32, f32, f32, f32)> = [
+        (-1.0, -1.0, 0.0, 0.0),
+        ( 1.0, -1.0, 1.0, 0.0),
+        ( 1.0,  1.0, 1.0, 1.0),
+        (-1.0,  1.0, 0.0, 1.0),
+    ]
+    for c in corners {
+        push_f32(mut b, c.0)
+        push_f32(mut b, c.1)
+        push_f32(mut b, 0.0)
+        // normal
+        push_f32(mut b, 0.0)
+        push_f32(mut b, 0.0)
+        push_f32(mut b, 1.0)
+        // uv
+        push_f32(mut b, c.2)
+        push_f32(mut b, c.3)
+        // color
+        push_f32(mut b, 1.0)
+        push_f32(mut b, 1.0)
+        push_f32(mut b, 1.0)
+        push_f32(mut b, 1.0)
+    }
+    let idxs: Vec<u32> = [0, 1, 2, 0, 2, 3]
+    (std.bytes.Bytes.into_vec(move b), move idxs)
+}
+
+test "custom Bevy PBR WGSL material with Texture2DArray, Texture3D, dpdx/dpdy and textureSampleGrad renders on Vulkan GPU" {
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            return
+        }
+        let ctx = VulkanContext.create_with_validation(.HighPerformance, 64, 64, true)?
+
+        // Upload 2-layer 2x2 RGBA8 Texture2DArray: layer 0 = bright green, layer 1 = bright cyan-blue
+        let arr_pixels: Vec<u8> = [
+            // Layer 0 (4 pixels: R=40, G=220, B=80, A=255)
+            40, 220, 80, 255,   40, 220, 80, 255,
+            40, 220, 80, 255,   40, 220, 80, 255,
+            // Layer 1 (4 pixels: R=60, G=160, B=240, A=255)
+            60, 160, 240, 255,  60, 160, 240, 255,
+            60, 160, 240, 255,  60, 160, 240, 255,
+        ]
+        let arr_tex = ctx.upload_texture_array(2, 2, 2, 1, CustomSamplerConfig.linear_repeat(), arr_pixels.view_of())?
+
+        // Also test 2x2x2 Texture3D upload (used by volumetric clouds)
+        let vol_pixels = Vec.filled<u8>(2 * 2 * 2 * 4, 200)
+        let vol_tex = ctx.upload_texture_3d(2, 2, 2, 1, CustomSamplerConfig.linear_repeat(), vol_pixels.view_of())?
+
+        let wgsl = """
+#import bevy_pbr::{
+    mesh_bindings::mesh,
+    mesh_functions,
+    mesh_view_bindings::{view, lights, globals},
+    forward_io::{Vertex, VertexOutput},
+    view_transformations::position_world_to_clip,
+}
+
+struct TerrainTestUniforms {
+    tint_and_layer: vec4<f32>,
+}
+
+@group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> mat: TerrainTestUniforms;
+@group(#{MATERIAL_BIND_GROUP}) @binding(1) var biome_arr: texture_2d_array<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(2) var biome_samp: sampler;
+
+@vertex
+fn vertex(vertex: Vertex) -> VertexOutput {
+    let m = get_world_from_local(0u);
+    let wp = mesh_position_local_to_world(m, vec4<f32>(vertex.position, 1.0));
+    let clip = position_world_to_clip(wp.xyz);
+    let wn = mesh_normal_local_to_world(vertex.normal, 0u);
+    return VertexOutput(clip, wp, wn, vertex.uv, vertex.color);
+}
+
+@fragment
+fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+    let dx = dpdx(in.uv);
+    let dy = dpdy(in.uv);
+    let layer = i32(mat.tint_and_layer.w);
+    let sample = textureSampleGrad(biome_arr, biome_samp, in.uv, layer, dx, dy);
+    return vec4<f32>(sample.rgb * mat.tint_and_layer.rgb, 1.0);
+}
+"""
+        let defs = vogelleiche_shader.bevy_default_shader_defs()
+        let attrs = bevy_standard_vertex_attrs()
+        let g2_binds: Vec<RawCustomBindEntry> = [
+            RawCustomBindEntry { binding: 0, kind: VL_CM_BIND_UNIFORM },
+            RawCustomBindEntry { binding: 1, kind: VL_CM_BIND_TEXTURE },
+            RawCustomBindEntry { binding: 2, kind: VL_CM_BIND_SAMPLER },
+        ]
+
+        let pipe = ctx.create_custom_material_from_wgsl(
+            wgsl,
+            "vertex",
+            "fragment",
+            defs.view_of(),
+            .Opaque,
+            .None,
+            CustomDepthConfig.standard(),
+            48,
+            attrs.view_of(),
+            g2_binds.view_of(),
+        )?
+
+        let view_ubo = build_identity_view_ubo()
+        let globals_ubo = Vec.filled<u8>(16, 0)
+        let lights_ubo = Vec.filled<u8>(64, 0)
+        let mesh_ubo = build_identity_mesh_ubo()
+
+        // Render with layer 1 (bright cyan-blue R=60, G=160, B=240)
+        let mat_b = std.bytes.Bytes.new()
+        push_f32(mut mat_b, 1.0)
+        push_f32(mut mat_b, 1.0)
+        push_f32(mut mat_b, 1.0)
+        push_f32(mut mat_b, 1.0) // layer = 1
+        let mat_ubo = std.bytes.Bytes.into_vec(move mat_b)
+
+        let (verts, idxs) = build_fullscreen_quad_48b()
+        let clear: Vec<f32> = [0.0, 0.0, 0.0, 1.0]
+        let tex_b: Vec<u32> = [1]
+        let tex_i: Vec<u32> = [arr_tex]
+        let samp_b: Vec<u32> = [2]
+        let samp_i: Vec<u32> = [arr_tex]
+
+        let (rgba, stats) = ctx.draw_custom_material_offscreen(
+            pipe,
+            clear.view_of(),
+            view_ubo.view_of(),
+            globals_ubo.view_of(),
+            lights_ubo.view_of(),
+            mesh_ubo.view_of(),
+            mat_ubo.view_of(),
+            tex_b.view_of(),
+            tex_i.view_of(),
+            samp_b.view_of(),
+            samp_i.view_of(),
+            verts.view_of(),
+            idxs.view_of(),
+        )?
+
+        assert(stats.draw_calls == 1 && stats.triangles == 2)
+        // Check center pixel (32, 32) sampled layer 1 (R~60, G~160, B~240, A=255)
+        let center = (32 * 64 + 32) * 4
+        assert(rgba[center] >= 40 && rgba[center] <= 80)
+        assert(rgba[center + 1] >= 140 && rgba[center + 1] <= 180)
+        assert(rgba[center + 2] >= 220)
+        assert(rgba[center + 3] == 255)
+        assert(ctx.validation_error_count() == 0)
+
+        ctx.destroy_custom_material_pipeline(pipe)?
+        ctx.destroy_custom_texture(arr_tex)?
+        ctx.destroy_custom_texture(vol_tex)?
+        ctx.destroy()
+    }
+}

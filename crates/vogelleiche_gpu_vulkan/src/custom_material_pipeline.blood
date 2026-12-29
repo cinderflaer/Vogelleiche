@@ -1,0 +1,275 @@
+namespace vogelleiche_gpu_vulkan
+
+/// Blend mode matching Bevy `AlphaMode` / custom `Material::specialize` `BlendState`.
+@derive(Copy, Eq, Hash)
+pub enum CustomBlendMode {
+    Opaque
+    AlphaBlend
+    Premultiplied
+    Additive
+}
+
+/// Face culling mode for custom material pipelines.
+@derive(Copy, Eq, Hash)
+pub enum CustomCullMode {
+    None
+    Front
+    Back
+}
+
+/// Sampler filtering and address mode configuration for custom textures.
+@derive(Copy, Eq, Hash)
+pub struct CustomSamplerConfig {
+    pub linear_filter: bool
+    pub repeat_address: bool
+}
+
+pub fn CustomSamplerConfig.linear_repeat() -> CustomSamplerConfig {
+    CustomSamplerConfig { linear_filter: true, repeat_address: true }
+}
+
+/// Depth buffer test/write configuration for custom material pipelines.
+@derive(Copy, Eq, Hash)
+pub struct CustomDepthConfig {
+    pub depth_test: bool
+    pub depth_write: bool
+}
+
+pub fn CustomDepthConfig.standard() -> CustomDepthConfig {
+    CustomDepthConfig { depth_test: true, depth_write: true }
+}
+
+/// Uploads a GPU `Texture2DArray` (`VK_IMAGE_VIEW_TYPE_2D_ARRAY`) with custom sampler filtering & addressing.
+pub fn VulkanContext.upload_texture_array(
+    ctx: VulkanContext,
+    width: u32,
+    height: u32,
+    layers: u32,
+    fmt_code: u32,
+    sampler: CustomSamplerConfig,
+    pixels: [u8],
+) -> u32 needs { VulkanFfi } fails { VulkanError } {
+    let f: u32 = if sampler.linear_filter { 1 } else { 0 }
+    let a: u32 = if sampler.repeat_address { 1 } else { 0 }
+    let out_id: u32 = 0
+    let rc = VulkanFfi.upload_texture_array(
+        ctx.handle,
+        width,
+        height,
+        layers,
+        fmt_code,
+        f,
+        f,
+        f,
+        a,
+        a,
+        pixels,
+        pixels.len().to_u32(),
+        mut out_id,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    out_id
+}
+
+/// Uploads a GPU 3D volumetric texture (`VK_IMAGE_TYPE_3D` / `VK_IMAGE_VIEW_TYPE_3D`) for volumetric clouds/LUTs.
+pub fn VulkanContext.upload_texture_3d(
+    ctx: VulkanContext,
+    width: u32,
+    height: u32,
+    depth: u32,
+    fmt_code: u32,
+    sampler: CustomSamplerConfig,
+    pixels: [u8],
+) -> u32 needs { VulkanFfi } fails { VulkanError } {
+    let f: u32 = if sampler.linear_filter { 1 } else { 0 }
+    let a: u32 = if sampler.repeat_address { 1 } else { 0 }
+    let out_id: u32 = 0
+    let rc = VulkanFfi.upload_texture_3d(
+        ctx.handle,
+        width,
+        height,
+        depth,
+        fmt_code,
+        f,
+        f,
+        a,
+        a,
+        a,
+        pixels,
+        pixels.len().to_u32(),
+        mut out_id,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    out_id
+}
+
+/// Destroys a custom 2D-Array / 3D texture handle created on `ctx`.
+pub fn VulkanContext.destroy_custom_texture(
+    ctx: VulkanContext,
+    tex_id: u32,
+) needs { VulkanFfi } fails { VulkanError } {
+    let rc = VulkanFfi.destroy_custom_texture(ctx.handle, tex_id)
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+}
+
+/// Standard Bevy 48-byte interleaved 3D vertex layout (`position: vec3f`, `normal: vec3f`, `uv: vec2f`, `color: vec4f`).
+pub fn bevy_standard_vertex_attrs() -> Vec<RawCustomVertexAttr> {
+    [
+        RawCustomVertexAttr { location: 0, format_code: VL_CM_VATTR_VEC3F, offset: 0 },
+        RawCustomVertexAttr { location: 1, format_code: VL_CM_VATTR_VEC3F, offset: 12 },
+        RawCustomVertexAttr { location: 2, format_code: VL_CM_VATTR_VEC2F, offset: 24 },
+        RawCustomVertexAttr { location: 3, format_code: VL_CM_VATTR_VEC4F, offset: 32 },
+    ]
+}
+
+/// Compiles a Bevy-compatible WGSL shader (supporting `#import bevy_pbr::{...}` and `#{MATERIAL_BIND_GROUP}`)
+/// and creates a dynamic Vulkan graphics pipeline with custom blend/cull/depth/vertex/bind-group layout.
+pub fn VulkanContext.create_custom_material_from_wgsl(
+    ctx: VulkanContext,
+    wgsl_source: str,
+    vert_entry: str,
+    frag_entry: str,
+    shader_defs: [vogelleiche_shader.ShaderDefVal],
+    blend_mode: CustomBlendMode,
+    cull_mode: CustomCullMode,
+    depth: CustomDepthConfig,
+    vertex_stride: u32,
+    attrs: [RawCustomVertexAttr],
+    g2_binds: [RawCustomBindEntry],
+) -> u32 needs { VulkanFfi } fails { VulkanError } {
+    let pp = vogelleiche_shader.ShaderPreprocessor.with_bevy_pbr_defaults()
+    let v_spv = vogelleiche_shader.compile_wgsl_stage_with_preprocessor(
+        wgsl_source,
+        .Vertex,
+        pp,
+        shader_defs,
+    ) catch {
+        err => fail .InvalidSpirv(err.message)
+    }
+    let f_spv = vogelleiche_shader.compile_wgsl_stage_with_preprocessor(
+        wgsl_source,
+        .Fragment,
+        pp,
+        shader_defs,
+    ) catch {
+        err => fail .InvalidSpirv(err.message)
+    }
+
+    let blend_code: u32 = match blend_mode {
+        .Opaque => 0
+        .AlphaBlend => 1
+        .Premultiplied => 2
+        .Additive => 3
+    }
+    let cull_code: u32 = match cull_mode {
+        .None => 0
+        .Front => 1
+        .Back => 2
+    }
+    let desc = RawCustomMatDesc {
+        blend_mode: blend_code
+        cull_mode: cull_code
+        depth_test: if depth.depth_test { 1 } else { 0 }
+        depth_write: if depth.depth_write { 1 } else { 0 }
+        depth_compare: 1 // LessOrEqual
+        topology: 0      // TriangleList
+        depth_only: 0
+        vertex_stride
+    }
+
+    let ve = std.bytes.of_str(vert_entry)
+    let fe = std.bytes.of_str(frag_entry)
+    let pipe_id: u32 = 0
+    let rc = VulkanFfi.create_custom_material_pipeline(
+        ctx.handle,
+        v_spv.view_of(),
+        v_spv.len().to_u32(),
+        ve.view_of(),
+        ve.len().to_u32(),
+        f_spv.view_of(),
+        f_spv.len().to_u32(),
+        fe.view_of(),
+        fe.len().to_u32(),
+        desc,
+        attrs,
+        attrs.len().to_u32(),
+        g2_binds,
+        g2_binds.len().to_u32(),
+        mut pipe_id,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    pipe_id
+}
+
+/// Renders an offscreen frame using a dynamic custom material pipeline and returns RGBA8 pixels + stats.
+pub fn VulkanContext.draw_custom_material_offscreen(
+    ctx: VulkanContext,
+    pipe_id: u32,
+    clear_rgba: [f32],
+    view_ubo: [u8],
+    globals_ubo: [u8],
+    lights_ubo: [u8],
+    mesh_ubo: [u8],
+    mat_ubo: [u8],
+    tex_bindings: [u32],
+    tex_ids: [u32],
+    samp_bindings: [u32],
+    samp_tex_ids: [u32],
+    verts: [u8],
+    indices: [u32],
+) -> (Vec<u8>, VulkanRenderStats) needs { VulkanFfi } fails { VulkanError } {
+    let out_len = ctx.width.to_u64() * ctx.height.to_u64() * 4
+    let out_rgba = Vec.filled<u8>(out_len, 0)
+    let stats = RawRenderStats.zero()
+    let rc = VulkanFfi.draw_custom_material_offscreen(
+        ctx.handle,
+        pipe_id,
+        clear_rgba,
+        view_ubo,
+        view_ubo.len().to_u32(),
+        globals_ubo,
+        globals_ubo.len().to_u32(),
+        lights_ubo,
+        lights_ubo.len().to_u32(),
+        mesh_ubo,
+        mesh_ubo.len().to_u32(),
+        mat_ubo,
+        mat_ubo.len().to_u32(),
+        tex_bindings,
+        tex_ids,
+        tex_ids.len().to_u32(),
+        samp_bindings,
+        samp_tex_ids,
+        samp_tex_ids.len().to_u32(),
+        verts,
+        verts.len().to_u32(),
+        indices,
+        indices.len().to_u32(),
+        mut out_rgba.view_of_mut(),
+        out_len.to_u32(),
+        mut stats,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    (move out_rgba, raw_stats_to_public(stats))
+}
+
+/// Destroys a dynamic custom material pipeline.
+pub fn VulkanContext.destroy_custom_material_pipeline(
+    ctx: VulkanContext,
+    pipe_id: u32,
+) needs { VulkanFfi } fails { VulkanError } {
+    let rc = VulkanFfi.destroy_custom_material_pipeline(ctx.handle, pipe_id)
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+}
