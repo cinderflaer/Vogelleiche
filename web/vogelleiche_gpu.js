@@ -1178,7 +1178,7 @@ fn mote_caldera_shadow(wpos: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
     }
     t = t + 2.6 + f32(i) * 0.45;
   }
-  return mix(1.0, 0.16, occ);
+  return mix(1.0, 0.08, occ);
 }
 
 fn mote_pack_oct_rough(n: vec3<f32>, rough: f32, erough: f32) -> u32 {
@@ -1212,26 +1212,27 @@ fn mote_sunset_sky(u: MoteUniforms, dir: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(1.0, 0.0, 1.0);
   }
   let y = clamp(dir.y, -0.02, 1.0);
-  let horizon_band = pow(max(1e-5, 1.0 - max(0.0, y)), 3.2);
-  let mid_band = smoothstep(0.02, 0.34, y) * (1.0 - smoothstep(0.32, 0.85, y));
-  let zenith_col = u.sky_zenith_hfar.xyz;
-  let mid_col = mix(vec3<f32>(0.38, 0.14, 0.34), vec3<f32>(0.22, 0.42, 0.78), clamp(u.sun_radius.y * 1.4, 0.0, 1.0));
-  let hor_col = u.sky_horizon_sp.xyz;
+  let horizon_band = pow(max(1e-5, 1.0 - max(0.0, y)), 4.8);
+  let mid_band = smoothstep(0.02, 0.28, y) * (1.0 - smoothstep(0.28, 0.72, y));
+  let day_f = clamp(u.sun_radius.y * 1.4, 0.0, 1.0);
+  let zenith_col = mix(vec3<f32>(0.025, 0.055, 0.21), vec3<f32>(0.08, 0.22, 0.56), day_f * 0.45);
+  let mid_col = mix(vec3<f32>(0.24, 0.11, 0.30), vec3<f32>(0.18, 0.34, 0.68), day_f * 0.45);
+  let hor_col = mix(vec3<f32>(1.05, 0.38, 0.10), vec3<f32>(0.88, 0.58, 0.36), day_f * 0.30);
   var col = mix(zenith_col, mid_col, mid_band * 0.85);
   col = mix(col, hor_col, horizon_band);
 
   let sun_dir = normalize(u.sun_radius.xyz);
   let sdot = max(1e-5, dot(dir, sun_dir));
-  let mie = pow(sdot, 6.0) * 0.55 + pow(sdot, 36.0) * 1.9 + pow(sdot, 220.0) * 4.5;
-  let disc = smoothstep(0.9988, 0.9996, sdot) * 12.0;
-  let sun_tint = mix(vec3<f32>(1.15, 0.42, 0.16), vec3<f32>(1.05, 0.94, 0.78), clamp(sun_dir.y * 2.0, 0.0, 1.0));
-  col = col + sun_tint * (mie + disc) * (0.45 + horizon_band * 0.85);
+  let mie = pow(sdot, 20.0) * 0.42 + pow(sdot, 96.0) * 1.65 + pow(sdot, 360.0) * 4.5;
+  let disc = smoothstep(0.9990, 0.9997, sdot) * 14.0;
+  let sun_tint = mix(vec3<f32>(1.25, 0.44, 0.12), vec3<f32>(1.08, 0.92, 0.74), clamp(sun_dir.y * 2.0, 0.0, 1.0));
+  col = col + sun_tint * (mie + disc) * (0.38 + horizon_band * 0.92);
   return col;
 }
 
-// Real AgX filmic tone map (inset -> log2 -> 6th-order sigmoid -> outset -> sRGB).
+// Real AgX filmic tone map with crisp golden-hour contrast punch (no milky shadow lift).
 fn mote_agx_real(color: vec3<f32>) -> vec3<f32> {
-  let c0 = max(color, vec3<f32>(0.0));
+  let c0 = pow(max(color, vec3<f32>(0.0)), vec3<f32>(1.14));
   let m_in = mat3x3<f32>(
     vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
     vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
@@ -1781,12 +1782,12 @@ fn cs_mote_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
         let fres = 0.03 + 0.94 * pow(max(1e-5, 1.0 - max(0.0, dot(-ray_dir, wn))), 5.0);
         let sun_dir = normalize(u.sun_radius.xyz);
         let lsh = mote_caldera_shadow(lp, sun_dir);
-        let water_base = vec3<f32>(0.012, 0.048, 0.056) * (0.45 + 0.55 * lsh);
+        let water_base = vec3<f32>(0.005, 0.024, 0.036) * (0.28 + 0.72 * lsh);
         let h_glit = normalize(sun_dir - ray_dir + vec3<f32>(0.0, 1e-5, 0.0));
-        let spec = pow(max(1e-5, dot(wn, h_glit)), 180.0) * 8.0 * lsh * vec3<f32>(1.15, 0.58, 0.28);
-        bg_col = mix(water_base, sky_ref * (0.58 + 0.42 * lsh), fres) + spec;
-        let hz = clamp(1.0 - exp(-t_lake * u.shift_blend_haze.w * 0.65), 0.0, 0.72);
-        bg_col = mix(bg_col, u.sky_horizon_sp.xyz * 0.55, hz);
+        let spec = pow(max(1e-5, dot(wn, h_glit)), 320.0) * 14.0 * lsh * vec3<f32>(1.25, 0.56, 0.22);
+        bg_col = mix(water_base, sky_ref * (0.36 + 0.64 * lsh), fres * 0.88) + spec;
+        let hz = clamp(1.0 - exp(-max(0.0, t_lake - 78.0) * 0.0042), 0.0, 0.58);
+        bg_col = mix(bg_col, vec3<f32>(0.34, 0.16, 0.24), hz);
         bg_depth = t_lake;
       }
     }
@@ -1833,10 +1834,10 @@ fn cs_mote_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
   if ((u.counts.x & MOTE_FLAG_PLAIN_LIGHT) == 0u) {
     let ndl = max(0.0, dot(n, sun_dir));
     let sh_raw = select(mote_shadow(wpos, sun_dir), mote_caldera_shadow(wpos, sun_dir), is_caldera);
-    let shadow = select(0.22, sh_raw, ndl > 0.01);
-    let sun_tint = mix(vec3<f32>(1.25, 0.48, 0.22), vec3<f32>(1.05, 0.94, 0.80), clamp(sun_dir.y * 2.2, 0.0, 1.0));
+    let shadow = select(0.10, sh_raw, ndl > 0.01);
+    let sun_tint = mix(vec3<f32>(1.38, 0.46, 0.14), vec3<f32>(1.08, 0.92, 0.76), clamp(sun_dir.y * 2.2, 0.0, 1.0));
 
-    // GGX microfacet specular lobe + warm sunset rim highlight.
+    // GGX microfacet specular lobe + punchy warm sunset rim highlight.
     let hvec = normalize(sun_dir + view_dir + vec3<f32>(0.0, 1e-5, 0.0));
     let ndh = max(0.0, dot(n, hvec));
     let ndv = max(0.001, dot(n, view_dir));
@@ -1845,29 +1846,32 @@ fn cs_mote_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
     let denom = ndh * ndh * (a2 - 1.0) + 1.0;
     let d_ggx = a2 * (1.0 / max(3.14159265 * denom * denom, 0.0001));
     let fres = 0.04 + 0.96 * pow(max(1e-5, 1.0 - max(0.0, dot(hvec, view_dir))), 5.0);
-    let spec = sun_tint * (d_ggx * fres * ndl * shadow * 0.35 * (1.0 / max(ndv, 0.22)));
-    let rim = pow(max(1e-5, 1.0 - ndv), 3.0) * pow(max(1e-5, dot(sun_dir, ray_dir)), 2.0) * sun_tint * 0.42 * ao;
+    let spec = sun_tint * (d_ggx * fres * ndl * shadow * 0.42 * (1.0 / max(ndv, 0.22)));
+    let rim = pow(max(1e-5, 1.0 - ndv), 2.8) * pow(max(1e-5, dot(sun_dir, ray_dir)), 2.5) * sun_tint * 0.58 * ao;
 
     let sky_f = clamp(0.5 + n.y * 0.5, 0.0, 1.0) * ao;
-    let sky_amb = mix(vec3<f32>(0.24, 0.14, 0.28), u.sky_zenith_hfar.xyz * 2.2, sky_f) * (sky_f * 0.55);
+    let sky_amb = mix(vec3<f32>(0.035, 0.045, 0.12), vec3<f32>(0.075, 0.14, 0.36), sky_f) * 0.52;
 
-    var bounce_col = vec3<f32>(0.12, 0.10, 0.14);
+    var bounce_col = vec3<f32>(0.05, 0.035, 0.03);
     if ((u.counts.x & MOTE_FLAG_COLOURED_BOUNCE) != 0u) {
       let c_rgb = sample_chart_rgb(wpos.x, wpos.z);
-      bounce_col = select(c_rgb * (u.prev_right_bounce.w * 1.15), u.sky_horizon_sp.xyz * 0.22, is_caldera);
+      bounce_col = select(c_rgb * (u.prev_right_bounce.w * 0.65), vec3<f32>(0.10, 0.045, 0.025), is_caldera);
     }
     let ground_f = clamp(0.5 - n.y * 0.5, 0.0, 1.0) * ao;
-    let direct = sun_tint * (ndl * shadow * 1.95);
-    col = albedo * (direct + sky_amb + bounce_col * ground_f) + spec + rim;
+    let direct = sun_tint * (ndl * shadow * 2.15);
+    let grain = select(1.0, 1.0 + (mote_hash_f(wpos.xz * 7.3 + vec2<f32>(wpos.y * 5.1, 0.0)) - 0.5) * 0.14, is_caldera);
+    col = (albedo * grain) * (direct + sky_amb + bounce_col * ground_f) + spec + rim;
 
-    // Aerial perspective Rayleigh/Mie haze.
-    let haze_d = 1.0 - exp(-z_dist * u.shift_blend_haze.w);
-    let fog_col = mix(u.sky_horizon_sp.xyz * 0.62, sun_tint * 0.85, pow(max(1e-5, dot(ray_dir, sun_dir)), 5.0) * 0.55);
+    // Distance-gated aerial haze: razor-crisp foreground/arch, layered dusk mist only on distant peaks!
+    let hz_start = select(0.0, 68.0, is_caldera);
+    let hz_rate = select(u.shift_blend_haze.w * 0.45, 0.0042, is_caldera);
+    let haze_d = 1.0 - exp(-max(0.0, z_dist - hz_start) * hz_rate);
+    let fog_col = mix(vec3<f32>(0.24, 0.13, 0.24), sun_tint * 0.52, pow(max(1e-5, dot(ray_dir, sun_dir)), 8.0) * 0.55);
     if ((u.counts.x & MOTE_FLAG_TWELVE_BANDS) != 0u) {
       let band = vec3<f32>(0.92, 1.0, 1.10);
-      col = mix(col, fog_col * band, clamp(haze_d, 0.0, 0.84));
+      col = mix(col, fog_col * band, clamp(haze_d, 0.0, 0.62));
     } else {
-      col = mix(col, fog_col, clamp(haze_d, 0.0, 0.84));
+      col = mix(col, fog_col, clamp(haze_d, 0.0, 0.62));
     }
   }
   hdr_buf[pidx] = vec4<f32>(col, z_dist);
@@ -4304,24 +4308,27 @@ float m_caldera_shadow(vec3 wpos, vec3 sunDir) {
     }
     t += 2.8 + float(i) * 0.55;
   }
-  return mix(1.0, 0.16, occ);
+  return mix(1.0, 0.08, occ);
 }
 vec3 m_sunset_sky(vec3 dir, vec3 sunDir, vec3 skyZen, vec3 skyHor, float magenta) {
   if (magenta > 0.5) return vec3(1.0, 0.0, 1.0);
   float y = clamp(dir.y, -0.02, 1.0);
-  float hBand = pow(max(1e-5, 1.0 - max(0.0, y)), 3.2);
-  float mBand = smoothstep(0.02, 0.34, y) * (1.0 - smoothstep(0.32, 0.85, y));
-  vec3 midCol = mix(vec3(0.38, 0.14, 0.34), vec3(0.22, 0.42, 0.78), clamp(sunDir.y * 1.4, 0.0, 1.0));
-  vec3 col = mix(skyZen, midCol, mBand * 0.85);
-  col = mix(col, skyHor, hBand);
+  float hBand = pow(max(1e-5, 1.0 - max(0.0, y)), 4.8);
+  float mBand = smoothstep(0.02, 0.28, y) * (1.0 - smoothstep(0.28, 0.72, y));
+  float dayF = clamp(sunDir.y * 1.4, 0.0, 1.0);
+  vec3 zenCol = mix(vec3(0.025, 0.055, 0.21), vec3(0.08, 0.22, 0.56), dayF * 0.45);
+  vec3 midCol = mix(vec3(0.24, 0.11, 0.30), vec3(0.18, 0.34, 0.68), dayF * 0.45);
+  vec3 horCol = mix(vec3(1.05, 0.38, 0.10), vec3(0.88, 0.58, 0.36), dayF * 0.30);
+  vec3 col = mix(zenCol, midCol, mBand * 0.85);
+  col = mix(col, horCol, hBand);
   float sdot = max(1e-5, dot(dir, sunDir));
-  float mie = pow(sdot, 6.0) * 0.55 + pow(sdot, 36.0) * 1.9 + pow(sdot, 220.0) * 4.5;
-  float disc = smoothstep(0.9988, 0.9996, sdot) * 12.0;
-  vec3 sunTint = mix(vec3(1.15, 0.42, 0.16), vec3(1.05, 0.94, 0.78), clamp(sunDir.y * 2.0, 0.0, 1.0));
-  return col + sunTint * (mie + disc) * (0.45 + hBand * 0.85);
+  float mie = pow(sdot, 20.0) * 0.42 + pow(sdot, 96.0) * 1.65 + pow(sdot, 360.0) * 4.5;
+  float disc = smoothstep(0.9990, 0.9997, sdot) * 14.0;
+  vec3 sunTint = mix(vec3(1.25, 0.44, 0.12), vec3(1.08, 0.92, 0.74), clamp(sunDir.y * 2.0, 0.0, 1.0));
+  return col + sunTint * (mie + disc) * (0.38 + hBand * 0.92);
 }
 vec3 m_agx(vec3 color) {
-  vec3 c0 = max(color, vec3(0.0));
+  vec3 c0 = pow(max(color, vec3(0.0)), vec3(1.14));
   mat3 mIn = mat3(
     vec3(0.84247906, 0.04232824, 0.04237565),
     vec3(0.07843360, 0.87846864, 0.07843360),
@@ -4382,12 +4389,12 @@ void main() {
       vec3 skyRef = m_sunset_sky(vec3(rdir.x, max(0.01, rdir.y), rdir.z), sunDir, u_sky_zen, u_sky_hor, u_dims.w);
       float fres = 0.03 + 0.94 * pow(max(1e-5, 1.0 - max(0.0, dot(-rayDir, wn))), 5.0);
       float lsh = m_caldera_shadow(lp, sunDir);
-      vec3 waterBase = vec3(0.012, 0.048, 0.056) * (0.45 + 0.55 * lsh);
+      vec3 waterBase = vec3(0.005, 0.024, 0.036) * (0.28 + 0.72 * lsh);
       vec3 hG = normalize(sunDir - rayDir + vec3(0.0, 1e-5, 0.0));
-      vec3 spec = pow(max(1e-5, dot(wn, hG)), 180.0) * 8.0 * lsh * vec3(1.15, 0.58, 0.28);
-      col = mix(waterBase, skyRef * (0.58 + 0.42 * lsh), fres) + spec;
-      float hz = clamp(1.0 - exp(-tLake * u_params.z * 0.65), 0.0, 0.72);
-      col = mix(col, u_sky_hor * 0.55, hz);
+      vec3 spec = pow(max(1e-5, dot(wn, hG)), 320.0) * 14.0 * lsh * vec3(1.25, 0.56, 0.22);
+      col = mix(waterBase, skyRef * (0.36 + 0.64 * lsh), fres * 0.88) + spec;
+      float hz = clamp(1.0 - exp(-max(0.0, tLake - 78.0) * 0.0042), 0.0, 0.58);
+      col = mix(col, vec3(0.34, 0.16, 0.24), hz);
       zOut = tLake * max(0.05, dot(rayDir, u_ahead));
     }
   }
@@ -4439,7 +4446,7 @@ void main() {
   }
   float ndcZ = (zc - zNear) / (zFar - zNear);
   gl_Position = vec4(ndcX, ndcY, ndcZ * 2.0 - 1.0, 1.0);
-  gl_PointSize = clamp(a_pos_rad.w * 2.15 * u_params.x * invZ, 1.35, 30.0);
+  gl_PointSize = clamp(a_pos_rad.w * 1.72 * u_params.x * invZ, 1.25, 22.0);
   v_wpos = a_pos_rad.xyz;
   v_nrm = a_nrm_rough.xyz;
   v_rough = a_nrm_rough.w;
@@ -4473,13 +4480,13 @@ void main() {
   float zHit = max(0.15, v_zc - dome);
   gl_FragDepth = clamp((zHit - 0.15) / (360.0 - 0.15), 0.0, 0.9997);
 
-  vec3 n = normalize(v_nrm + vec3(d.x * 0.14, -d.y * 0.14, 0.0));
+  vec3 n = normalize(v_nrm + vec3(d.x * 0.24, -d.y * 0.24, 0.0));
   vec3 sunDir = normalize(u_sun);
   vec3 rayDir = normalize(v_wpos - u_eye);
   vec3 viewDir = -rayDir;
   float ndl = max(0.0, dot(n, sunDir));
-  float sh = (ndl > 0.01 && u_dims.z > 0.5) ? m_caldera_shadow(v_wpos, sunDir) : (ndl > 0.01 ? 1.0 : 0.25);
-  vec3 sunTint = mix(vec3(1.25, 0.48, 0.22), vec3(1.05, 0.94, 0.80), clamp(sunDir.y * 2.2, 0.0, 1.0));
+  float sh = (ndl > 0.01 && u_dims.z > 0.5) ? m_caldera_shadow(v_wpos, sunDir) : (ndl > 0.01 ? 1.0 : 0.10);
+  vec3 sunTint = mix(vec3(1.38, 0.46, 0.14), vec3(1.08, 0.92, 0.76), clamp(sunDir.y * 2.2, 0.0, 1.0));
   vec3 hvec = normalize(sunDir + viewDir + vec3(0.0, 1e-5, 0.0));
   float ndh = max(0.0, dot(n, hvec));
   float ndv = max(0.001, dot(n, viewDir));
@@ -4488,14 +4495,17 @@ void main() {
   float den = ndh * ndh * (a2 - 1.0) + 1.0;
   float dGgx = a2 / max(3.14159265 * den * den, 0.0001);
   float fres = 0.04 + 0.96 * pow(max(1e-5, 1.0 - max(0.0, dot(hvec, viewDir))), 5.0);
-  vec3 spec = sunTint * (dGgx * fres * ndl * sh * 0.35 / max(ndv, 0.22));
-  vec3 rim = pow(max(1e-5, 1.0 - ndv), 3.0) * pow(max(1e-5, dot(sunDir, rayDir)), 2.0) * sunTint * 0.42 * v_ao;
+  vec3 spec = sunTint * (dGgx * fres * ndl * sh * 0.42 / max(ndv, 0.22));
+  vec3 rim = pow(max(1e-5, 1.0 - ndv), 2.8) * pow(max(1e-5, dot(sunDir, rayDir)), 2.5) * sunTint * 0.58 * v_ao;
   float skyF = clamp(0.5 + n.y * 0.5, 0.0, 1.0) * v_ao;
-  vec3 skyAmb = mix(vec3(0.24, 0.14, 0.28), u_sky_zen * 2.2, skyF) * (skyF * 0.55);
-  vec3 bounce = u_sky_hor * (0.20 * clamp(0.5 - n.y * 0.5, 0.0, 1.0) * v_ao);
-  vec3 col = v_col * (sunTint * (ndl * sh * 1.95) + skyAmb + bounce) + spec + rim;
-  float hz = clamp(1.0 - exp(-v_zc * u_params.z), 0.0, 0.84);
-  vec3 fogCol = mix(u_sky_hor * 0.62, sunTint * 0.85, pow(max(1e-5, dot(rayDir, sunDir)), 5.0) * 0.55);
+  vec3 skyAmb = mix(vec3(0.035, 0.045, 0.12), vec3(0.075, 0.14, 0.36), skyF) * 0.52;
+  vec3 bounce = vec3(0.10, 0.045, 0.025) * (clamp(0.5 - n.y * 0.5, 0.0, 1.0) * v_ao);
+  float grain = 1.0 + (m_hash_f(v_wpos.xz * 7.3 + vec2(v_wpos.y * 5.1, 0.0)) - 0.5) * 0.14;
+  vec3 col = (v_col * grain) * (sunTint * (ndl * sh * 2.15) + skyAmb + bounce) + spec + rim;
+  float hzStart = (u_dims.z > 0.5) ? 68.0 : 0.0;
+  float hzRate = (u_dims.z > 0.5) ? 0.0042 : (u_params.z * 0.45);
+  float hz = clamp(1.0 - exp(-max(0.0, v_zc - hzStart) * hzRate), 0.0, 0.62);
+  vec3 fogCol = mix(vec3(0.24, 0.13, 0.24), sunTint * 0.52, pow(max(1e-5, dot(rayDir, sunDir)), 8.0) * 0.55);
   col = mix(col, fogCol, hz);
   o_col = vec4(m_agx(col * u_params.w), 1.0);
 }`
