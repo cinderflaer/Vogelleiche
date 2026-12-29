@@ -1972,7 +1972,7 @@ fn cs_mote_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
   // Never clamp wide close-up splats into square boxes — hand them to hardware triangle rasterizer (WGSL_MOTE_WIDE)!
-  if (rx_raw > 64.0 || ry_raw > 64.0) {
+  if (rad_px_max > 48.0 || rx_raw > 64.0 || ry_raw > 64.0) {
     queue_wide_splat(id);
     return;
   }
@@ -5446,6 +5446,192 @@ vec3 btAgx(vec3 colorIn) {
     return Math.max(-1.0, 3.0 + crest * 124.0 * (0.45 + env * 0.78) - 5.5);
   }
 
+  function glCalderaShoreH(wx, wz, withPebbles) {
+    const rSh = Math.hypot(wx, wz - 2.0);
+    const nb = glMoteFbm2(wx * 0.14, wz * 0.14);
+    const shore = glSmooth(19.0, 38.0, rSh);
+    let h = -0.85 + shore * (2.6 + nb * 3.8) + (nb - 0.5) * 0.85;
+    if (withPebbles) {
+      h += (glMoteVNoise(wx * 4.8, wz * 4.8) - 0.5) * 0.055 + (glMoteVNoise(wx * 14.0, wz * 14.0) - 0.5) * 0.022;
+    }
+    return h;
+  }
+
+  function glCalderaBoulderInfo(bi) {
+    const bang = bi * 0.34 - 1.50;
+    const bring = 10.0 + (bi % 5) * 4.4;
+    const bx = Math.sin(bang) * bring * 1.15 - 3.0;
+    const bz = Math.cos(bang) * bring * 0.72 + 12.0;
+    const brad = 1.15 + ((bi * 7) % 5) * 0.56;
+    return [bx, brad * 0.32, bz, brad];
+  }
+
+  function glCalderaBoulderPos(bi, info, dx, dy, dz, outP) {
+    const brad = info[3];
+    const lump = 0.84 + glMoteFbm2(dx * 2.3 + bi, dz * 2.3 - dy * 1.6) * 0.32;
+    const micro = (glMoteVNoise(dx * 9.5 + bi * 3.1, dz * 9.5 - dy * 6.4) - 0.5) * 0.045;
+    const sc = brad * (lump + micro);
+    outP[0] = info[0] + dx * sc;
+    outP[1] = info[1] + dy * sc * 0.72;
+    outP[2] = info[2] + dz * sc;
+  }
+
+  function buildGlNearSplats(eyeX, eyeY, eyeZ, aheadX, aheadZ, outBuf) {
+    const focusX = eyeX + aheadX * 2.0;
+    const focusZ = eyeZ + aheadZ * 2.0;
+    let idx = 0;
+
+    // 1. Meadow Ring 0 (112x112 at 3.8cm = +-2.13m) & Ring 1 (96x96 at 11.5cm = +-5.52m, skips inner +-1.90m)
+    const rings = [
+      { n: 112, half: 56, step: 0.038, inner: 0.0, peb: true },
+      { n: 96, half: 48, step: 0.115, inner: 1.90, peb: true },
+    ];
+    for (let rIdx = 0; rIdx < rings.length; rIdx++) {
+      const rg = rings[rIdx];
+      const baseX = Math.floor(focusX / rg.step) * rg.step;
+      const baseZ = Math.floor(focusZ / rg.step) * rg.step;
+      const eps = Math.max(0.03, rg.step * 0.75);
+      for (let iz = 0; iz < rg.n; iz++) {
+        const wz = baseZ + (iz - rg.half) * rg.step;
+        const dzF = Math.abs(wz - focusZ);
+        for (let ix = 0; ix < rg.n; ix++) {
+          const wx = baseX + (ix - rg.half) * rg.step;
+          if (rg.inner > 0.0 && Math.abs(wx - focusX) < rg.inner && dzF < rg.inner) continue;
+          const rSh = Math.hypot(wx, wz - 2.0);
+          if (rSh < 4.5 || rSh > 45.0) continue;
+          const wy = glCalderaShoreH(wx, wz, rg.peb);
+          const hx = glCalderaShoreH(wx + eps, wz, rg.peb);
+          const hz = glCalderaShoreH(wx, wz + eps, rg.peb);
+          let nx = wy - hx, ny = eps, nz = wy - hz;
+          const nl = Math.hypot(nx, ny, nz) || 1.0;
+          const slopeStretch = Math.min(nl / eps, 2.3);
+          nx /= nl; ny /= nl; nz /= nl;
+          const nb = glMoteFbm2(wx * 0.14, wz * 0.14);
+          const pebC = glMoteVNoise(wx * 6.5, wz * 6.5);
+          const wet = (1.0 - glSmooth(0.0, 1.4, wy)) * 0.74;
+          const rockF = glSmooth(0.42, 0.84, nb);
+          let cr = glMix(0.11, 0.25, rockF), cg = glMix(0.27, 0.22, rockF), cb = glMix(0.09, 0.19, rockF);
+          const pcF = glSmooth(0.68, 0.90, pebC) * 0.55;
+          cr = glMix(cr, 0.32, pcF); cg = glMix(cg, 0.30, pcF); cb = glMix(cb, 0.28, pcF);
+          cr = glMix(cr, 0.06, wet); cg = glMix(cg, 0.09, wet); cb = glMix(cb, 0.11, wet);
+          const o = idx * 12;
+          outBuf[o] = wx; outBuf[o + 1] = wy; outBuf[o + 2] = wz; outBuf[o + 3] = rg.step * 0.96 * slopeStretch;
+          outBuf[o + 4] = nx; outBuf[o + 5] = ny; outBuf[o + 6] = nz; outBuf[o + 7] = glMix(0.84, 0.10, wet);
+          outBuf[o + 8] = cr; outBuf[o + 9] = cg; outBuf[o + 10] = cb; outBuf[o + 11] = glClamp(0.38 + wy * 0.12 + pebC * 0.15, 0.22, 1.0);
+          idx++;
+        }
+      }
+    }
+
+    // 2. Nearest Foreground Boulder (12,288 Fibonacci micro-splats = ~4-6cm spacing, true finite-diff normals!)
+    let bestBi = -1;
+    let bestDist = 24.0;
+    let bestInfo = null;
+    for (let bi = 0; bi < 20; bi++) {
+      const info = glCalderaBoulderInfo(bi);
+      const d = Math.hypot(eyeX - info[0], eyeY - info[1], eyeZ - info[2]) - info[3];
+      if (d < bestDist) { bestDist = d; bestBi = bi; bestInfo = info; }
+    }
+    const p0 = new Float64Array(3), p1 = new Float64Array(3), p2 = new Float64Array(3);
+    if (bestBi >= 0) {
+      const bN = 12288;
+      const epsB = 0.014;
+      for (let si = 0; si < bN; si++) {
+        const t = 1.0 - 2.0 * ((si + 0.5) / bN);
+        const phi = si * 2.39996323;
+        const ring = Math.sqrt(Math.max(0.0, 1.0 - t * t));
+        const dx = Math.cos(phi) * ring, dy = t, dz = Math.sin(phi) * ring;
+        glCalderaBoulderPos(bestBi, bestInfo, dx, dy, dz, p0);
+        let ux = 0.0, uy = 1.0, uz = 0.0;
+        if (Math.abs(dy) > 0.92) { ux = 1.0; uy = 0.0; }
+        let t1x = uy * dz - uz * dy, t1y = uz * dx - ux * dz, t1z = ux * dy - uy * dx;
+        const t1l = Math.hypot(t1x, t1y, t1z) || 1.0;
+        t1x /= t1l; t1y /= t1l; t1z /= t1l;
+        const t2x = dy * t1z - dz * t1y, t2y = dz * t1x - dx * t1z, t2z = dx * t1y - dy * t1x;
+        let d1x = dx + t1x * epsB, d1y = dy + t1y * epsB, d1z = dz + t1z * epsB;
+        const d1l = Math.hypot(d1x, d1y, d1z) || 1.0;
+        glCalderaBoulderPos(bestBi, bestInfo, d1x / d1l, d1y / d1l, d1z / d1l, p1);
+        let d2x = dx + t2x * epsB, d2y = dy + t2y * epsB, d2z = dz + t2z * epsB;
+        const d2l = Math.hypot(d2x, d2y, d2z) || 1.0;
+        glCalderaBoulderPos(bestBi, bestInfo, d2x / d2l, d2y / d2l, d2z / d2l, p2);
+        const ax = p1[0] - p0[0], ay = p1[1] - p0[1], az = p1[2] - p0[2];
+        const bx = p2[0] - p0[0], by = p2[1] - p0[1], bz = p2[2] - p0[2];
+        let nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+        if (nx * (p0[0] - bestInfo[0]) + ny * (p0[1] - bestInfo[1]) + nz * (p0[2] - bestInfo[2]) < 0) { nx = -nx; ny = -ny; nz = -nz; }
+        const nl = Math.hypot(nx, ny, nz) || 1.0;
+        nx /= nl; ny /= nl; nz /= nl;
+        const localScale = Math.max(Math.hypot(ax, ay, az), Math.hypot(bx, by, bz)) / epsB;
+        const spRad = glClamp(localScale * 0.044, 0.024, 0.24);
+        const wy = p0[1];
+        const wet = (1.0 - glSmooth(0.0, 1.15, wy)) * 0.80;
+        const moss = glSmooth(0.38, 0.75, ny) * glSmooth(0.85, 1.8, wy) * 0.88;
+        const rv = glMoteVNoise(p0[0] * 4.5 + wy * 3.8, p0[2] * 4.5);
+        let cr = glMix(0.19, 0.26, rv), cg = glMix(0.18, 0.24, rv), cb = glMix(0.19, 0.23, rv);
+        cr = glMix(cr, 0.10, moss); cg = glMix(cg, 0.31, moss); cb = glMix(cb, 0.09, moss);
+        cr = glMix(cr, 0.05, wet); cg = glMix(cg, 0.06, wet); cb = glMix(cb, 0.08, wet);
+        const o = idx * 12;
+        outBuf[o] = p0[0]; outBuf[o + 1] = wy; outBuf[o + 2] = p0[2]; outBuf[o + 3] = spRad;
+        outBuf[o + 4] = nx; outBuf[o + 5] = ny; outBuf[o + 6] = nz; outBuf[o + 7] = glMix(0.84, 0.08, wet);
+        outBuf[o + 8] = cr; outBuf[o + 9] = cg; outBuf[o + 10] = cb; outBuf[o + 11] = glClamp(0.32 + ny * 0.48 + wy * 0.08, 0.20, 1.0);
+        idx++;
+      }
+    }
+
+    // 3. Nearest Stone Arch Slice (64x64 micro-splats when within 26m of the arch)
+    const archUc = glClamp(eyeX / 22.8, -0.92, 0.92);
+    const au = Math.abs(archUc);
+    const spX = archUc * 22.8;
+    const spY = 22.4 * (1.0 - Math.pow(Math.max(1e-5, au), 1.85) * 1.04) + Math.sin(archUc * 3.1) * 0.85;
+    const spZ = -4.0 + Math.sin(archUc * 2.2) * 2.1;
+    const archDist = Math.hypot(eyeX - spX, eyeY - spY, eyeZ - spZ) - (2.15 + au * au * 3.35);
+    if (archDist < 26.0) {
+      const archUmin = glClamp(archUc - 0.16, -1.0, 0.68);
+      const archUmax = glClamp(archUc + 0.16, -0.68, 1.0);
+      const du = (archUmax - archUmin) / 64.0;
+      const da = 6.2831853 / 64.0;
+      const ap0 = new Float64Array(8), apu = new Float64Array(8), apa = new Float64Array(8);
+      for (let ia = 0; ia < 64; ia++) {
+        const ang = (ia + 0.5) * da;
+        for (let iu = 0; iu < 64; iu++) {
+          const uN = archUmin + (iu + 0.5) * du;
+          glCalderaArchPos(uN, ang, ap0);
+          glCalderaArchPos(uN + du, ang, apu);
+          glCalderaArchPos(uN, ang + da, apa);
+          const ux = apu[0] - ap0[0], uy = apu[1] - ap0[1], uz = apu[2] - ap0[2];
+          const ax = apa[0] - ap0[0], ay = apa[1] - ap0[1], az = apa[2] - ap0[2];
+          const spRad = glClamp(0.95 * Math.max(Math.hypot(ux, uy, uz), Math.hypot(ax, ay, az)), 0.04, 0.36);
+          let nx = ay * uz - az * uy, ny = az * ux - ax * uz, nz = ax * uy - ay * ux;
+          if (nx * (ap0[0] - ap0[3]) + ny * (ap0[1] - ap0[4]) + nz * (ap0[2] - ap0[5]) < 0) { nx = -nx; ny = -ny; nz = -nz; }
+          const nl = Math.hypot(nx, ny, nz) || 1.0;
+          nx /= nl; ny /= nl; nz /= nl;
+          const wy = ap0[1], nFbm = ap0[6], stT = ap0[7] * 0.5 + 0.5;
+          let cr = glMix(0.15, 0.52, stT), cg = glMix(0.12, 0.30, stT), cb = glMix(0.13, 0.20, stT);
+          const gFac = glSmooth(0.45, 0.85, nFbm) * 0.42;
+          cr = glMix(cr, 0.34, gFac); cg = glMix(cg, 0.31, gFac); cb = glMix(cb, 0.32, gFac);
+          const moss = glSmooth(0.46, 0.80, ny) * glSmooth(2.0, 6.5, wy) * (1.0 - glSmooth(21.5, 25.0, wy)) * 0.86;
+          cr = glMix(cr, 0.11, moss); cg = glMix(cg, 0.29, moss); cb = glMix(cb, 0.09, moss);
+          const wet = (1.0 - glSmooth(0.0, 2.0, wy)) * 0.76;
+          cr = glMix(cr, 0.06, wet); cg = glMix(cg, 0.07, wet); cb = glMix(cb, 0.09, wet);
+          const o = idx * 12;
+          outBuf[o] = ap0[0]; outBuf[o + 1] = wy; outBuf[o + 2] = ap0[2]; outBuf[o + 3] = spRad;
+          outBuf[o + 4] = nx; outBuf[o + 5] = ny; outBuf[o + 6] = nz; outBuf[o + 7] = glMix(0.88 - stT * 0.12, 0.08, wet);
+          outBuf[o + 8] = cr; outBuf[o + 9] = cg; outBuf[o + 10] = cb; outBuf[o + 11] = glClamp(0.26 + ny * 0.38 + wy * 0.015 + stT * 0.18, 0.16, 1.0);
+          idx++;
+        }
+      }
+    }
+
+    return {
+      count: idx,
+      focusX,
+      focusZ,
+      boulderX: bestInfo ? bestInfo[0] : 0.0,
+      boulderY: bestInfo ? bestInfo[1] : -999.0,
+      boulderZ: bestInfo ? bestInfo[2] : 0.0,
+      boulderCutR: bestInfo ? bestInfo[3] * 1.28 : 0.0,
+    };
+  }
+
   function buildGlCalderaSplats() {
     // 919,920 airtight regular-grid micro-splats (zero random cloud scatter!)
     const nArch = 420 * 240;     // 100,800
@@ -5485,7 +5671,8 @@ vec3 btAgx(vec3 colorIn) {
         const wet = (1.0 - glSmooth(0.0, 2.0, wy)) * 0.76;
         cr = glMix(cr, 0.06, wet); cg = glMix(cg, 0.07, wet); cb = glMix(cb, 0.09, wet);
         const o = idx * 12;
-        out[o] = p0[0]; out[o + 1] = wy; out[o + 2] = p0[2]; out[o + 3] = 0.115;
+        const archRad = glClamp(0.88 * Math.max(Math.hypot(ux, uy, uz), Math.hypot(ax, ay, az)), 0.11, 0.95);
+        out[o] = p0[0]; out[o + 1] = wy; out[o + 2] = p0[2]; out[o + 3] = archRad;
         out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(0.88 - stT * 0.12, 0.08, wet);
         out[o + 8] = cr; out[o + 9] = cg; out[o + 10] = cb; out[o + 11] = glClamp(0.26 + ny * 0.38 + wy * 0.015 + stT * 0.18, 0.16, 1.0);
         idx++;
@@ -5557,38 +5744,51 @@ vec3 btAgx(vec3 colorIn) {
       }
     }
 
-    // Zone 3: 20 Foreground Glacial Boulders (4096-pt Fibonacci lattice each, r = 0.062m)
+    // Zone 3: 20 Foreground Glacial Boulders (4096-pt Fibonacci lattice with true tangent normals!)
+    const bp0 = new Float64Array(3), bp1 = new Float64Array(3), bp2 = new Float64Array(3);
     for (let bi = 0; bi < 20; bi++) {
-      const bang = bi * 0.34 - 1.50;
-      const bring = 10.0 + (bi % 5) * 4.4;
-      const bx = Math.sin(bang) * bring * 1.15 - 3.0;
-      const bz = Math.cos(bang) * bring * 0.72 + 12.0;
-      const brad = 1.15 + ((bi * 7) % 5) * 0.56;
+      const info = glCalderaBoulderInfo(bi);
+      const epsB = 0.018;
       for (let si = 0; si < 4096; si++) {
         const t = 1.0 - 2.0 * ((si + 0.5) / 4096.0);
         const phi = si * 2.39996323;
         const ring = Math.sqrt(Math.max(0.0, 1.0 - t * t));
-        const dx = Math.cos(phi) * ring, dz = Math.sin(phi) * ring;
-        const lump = 0.84 + glMoteFbm2(dx * 2.3 + bi, dz * 2.3 - t * 1.6) * 0.32;
-        const wx = bx + dx * brad * lump;
-        const wy = brad * 0.32 + t * brad * 0.72 * lump;
-        const wz = bz + dz * brad * lump;
-        let nx = dx, ny = t * 1.25 + 0.08, nz = dz;
+        const dx = Math.cos(phi) * ring, dy = t, dz = Math.sin(phi) * ring;
+        glCalderaBoulderPos(bi, info, dx, dy, dz, bp0);
+        let ux = 0.0, uy = 1.0, uz = 0.0;
+        if (Math.abs(dy) > 0.92) { ux = 1.0; uy = 0.0; }
+        let t1x = uy * dz - uz * dy, t1y = uz * dx - ux * dz, t1z = ux * dy - uy * dx;
+        const t1l = Math.hypot(t1x, t1y, t1z) || 1.0;
+        t1x /= t1l; t1y /= t1l; t1z /= t1l;
+        const t2x = dy * t1z - dz * t1y, t2y = dz * t1x - dx * t1z, t2z = dx * t1y - dy * t1x;
+        let d1x = dx + t1x * epsB, d1y = dy + t1y * epsB, d1z = dz + t1z * epsB;
+        const d1l = Math.hypot(d1x, d1y, d1z) || 1.0;
+        glCalderaBoulderPos(bi, info, d1x / d1l, d1y / d1l, d1z / d1l, bp1);
+        let d2x = dx + t2x * epsB, d2y = dy + t2y * epsB, d2z = dz + t2z * epsB;
+        const d2l = Math.hypot(d2x, d2y, d2z) || 1.0;
+        glCalderaBoulderPos(bi, info, d2x / d2l, d2y / d2l, d2z / d2l, bp2);
+        const ax = bp1[0] - bp0[0], ay = bp1[1] - bp0[1], az = bp1[2] - bp0[2];
+        const bx = bp2[0] - bp0[0], by = bp2[1] - bp0[1], bz = bp2[2] - bp0[2];
+        let nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+        if (nx * (bp0[0] - info[0]) + ny * (bp0[1] - info[1]) + nz * (bp0[2] - info[2]) < 0) { nx = -nx; ny = -ny; nz = -nz; }
         const nl = Math.hypot(nx, ny, nz) || 1.0;
         nx /= nl; ny /= nl; nz /= nl;
+        const localScale = Math.max(Math.hypot(ax, ay, az), Math.hypot(bx, by, bz)) / epsB;
+        const spRad = glClamp(localScale * 0.072, 0.06, 0.42);
+        const wy = bp0[1];
         const wet = (1.0 - glSmooth(0.0, 1.15, wy)) * 0.80;
         const moss = glSmooth(0.38, 0.75, ny) * glSmooth(0.85, 1.8, wy) * 0.88;
         let cr = glMix(0.21, 0.11, moss), cg = glMix(0.20, 0.31, moss), cb = glMix(0.20, 0.09, moss);
         cr = glMix(cr, 0.05, wet); cg = glMix(cg, 0.06, wet); cb = glMix(cb, 0.08, wet);
         const o = idx * 12;
-        out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = brad * 0.095;
+        out[o] = bp0[0]; out[o + 1] = wy; out[o + 2] = bp0[2]; out[o + 3] = spRad;
         out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(0.84, 0.08, wet);
         out[o + 8] = cr; out[o + 9] = cg; out[o + 10] = cb; out[o + 11] = glClamp(0.32 + ny * 0.48 + wy * 0.08, 0.20, 1.0);
         idx++;
       }
     }
 
-    // Zone 4: Shoreline Bank & Meadow (350x200 polar micro-splat grid, r = 0.21m)
+    // Zone 4: Shoreline Bank & Meadow (350x200 polar grid with true slope finite-diff normals & airtight radii!)
     for (let ir = 0; ir < 200; ir++) {
       for (let ia = 0; ia < 350; ia++) {
         const j0 = ((glMoteHash(idx * 3 + 11) & 0xFFFF) / 65535.0 - 0.5) * 0.30;
@@ -5596,18 +5796,24 @@ vec3 btAgx(vec3 colorIn) {
         const ang = ((ia + 0.5 + j0) / 350.0) * 6.2831853;
         const rSh = 5.0 + ((ir + 0.5 + j1) / 200.0) * 36.0;
         const wx = Math.cos(ang) * rSh, wz = Math.sin(ang) * rSh + 2.0;
-        const nb = glMoteFbm2(wx * 0.14, wz * 0.14);
-        const shore = glSmooth(19.0, 38.0, rSh);
-        const wy = -0.85 + shore * (2.6 + nb * 3.8) + (nb - 0.5) * 0.85;
-        let nx = -Math.cos(ang) * 0.35 * shore, ny = 0.94, nz = -Math.sin(ang) * 0.35 * shore;
+        const wy = glCalderaShoreH(wx, wz, false);
+        const epsS = 0.28;
+        const hx = glCalderaShoreH(wx + epsS, wz, false);
+        const hz = glCalderaShoreH(wx, wz + epsS, false);
+        let nx = wy - hx, ny = epsS, nz = wy - hz;
         const nl = Math.hypot(nx, ny, nz) || 1.0;
+        const slopeStretch = Math.min(nl / epsS, 2.2);
         nx /= nl; ny /= nl; nz /= nl;
+        const nb = glMoteFbm2(wx * 0.14, wz * 0.14);
         const wet = (1.0 - glSmooth(0.0, 1.4, wy)) * 0.74;
         const rockF = glSmooth(0.45, 0.85, nb);
         let cr = glMix(0.12, 0.24, rockF), cg = glMix(0.27, 0.22, rockF), cb = glMix(0.10, 0.19, rockF);
         cr = glMix(cr, 0.06, wet); cg = glMix(cg, 0.09, wet); cb = glMix(cb, 0.11, wet);
+        const dArc = 6.2831853 * rSh / 350.0;
+        const dRad = 36.0 / 200.0;
+        const spRad = glClamp(0.98 * Math.max(dArc, dRad * 1.4) * slopeStretch, 0.24, 1.25);
         const o = idx * 12;
-        out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = Math.max(0.24, rSh * 0.014);
+        out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = spRad;
         out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = glMix(0.82, 0.12, wet);
         out[o + 8] = cr; out[o + 9] = cg; out[o + 10] = cb; out[o + 11] = glClamp(0.42 + wy * 0.12, 0.22, 1.0);
         idx++;
@@ -6065,54 +6271,82 @@ uniform vec3 u_up;
 uniform vec3 u_ahead;
 uniform vec4 u_params; // x=focal, y=time, z=haze, w=exposure
 uniform vec4 u_dims;   // x=w, y=h, z=isCaldera, w=magenta
-out vec3 v_wpos;
-out vec3 v_nrm;
-out vec3 v_col;
-out float v_rough;
-out float v_ao;
-out float v_zc;
-out float v_rad;
+uniform vec4 u_near_meadow;  // x=focusX, y=focusZ, z=cutR, w=isNearPass
+uniform vec4 u_near_boulder; // xyz=center, w=cutR
+flat out vec3 v_wpos;
+flat out vec3 v_nrm;
+flat out vec3 v_col;
+flat out float v_rough;
+flat out float v_ao;
+flat out float v_rad;
 void main() {
+  // Skip coarse static macro splats replaced by dynamic camera-following micro-LOD pass.
+  if (u_near_meadow.w < 0.5 && u_dims.z > 0.5) {
+    if (u_near_meadow.z > 0.0 && a_pos_rad.y < 6.0 && a_pos_rad.w > 0.16 &&
+        abs(a_pos_rad.x - u_near_meadow.x) < u_near_meadow.z &&
+        abs(a_pos_rad.z - u_near_meadow.y) < u_near_meadow.z) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+    if (u_near_boulder.w > 0.0 && length(a_pos_rad.xyz - u_near_boulder.xyz) < u_near_boulder.w) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+  }
   vec3 rel = a_pos_rad.xyz - u_eye;
+  float radW = a_pos_rad.w * 1.15;
   float zc = dot(rel, u_ahead);
   float zNear = 0.15; float zFar = 360.0;
-  if (zc <= zNear || zc >= zFar || dot(a_nrm_rough.xyz, rel) >= 0.01 * length(rel)) {
+  if (zc + radW <= zNear || zc >= zFar || dot(a_nrm_rough.xyz, rel) >= 0.0) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    gl_PointSize = 0.0;
     return;
   }
-  float invZ = 1.0 / zc;
-  float xc = dot(rel, u_right) * u_params.x * invZ;
-  float yc = dot(rel, u_up) * u_params.x * invZ;
-  float ndcX = xc / (u_dims.x * 0.5);
-  float ndcY = yc / (u_dims.y * 0.5);
-  if (abs(ndcX) > 1.2 || abs(ndcY) > 1.2) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    gl_PointSize = 0.0;
-    return;
+  vec2 q;
+  if (gl_VertexID == 0) q = vec2(-1.0, -1.0);
+  else if (gl_VertexID == 1) q = vec2(1.0, -1.0);
+  else if (gl_VertexID == 2) q = vec2(-1.0, 1.0);
+  else if (gl_VertexID == 3) q = vec2(-1.0, 1.0);
+  else if (gl_VertexID == 4) q = vec2(1.0, -1.0);
+  else q = vec2(1.0, 1.0);
+
+  vec2 low = vec2(-1.0);
+  vec2 high = vec2(1.0);
+  if (zc > radW * 1.05 + zNear) {
+    vec2 side = vec2(dot(rel, u_right), dot(rel, u_up));
+    vec2 sc = vec2(2.0 * u_params.x / u_dims.x, 2.0 * u_params.x / u_dims.y);
+    vec2 a = (side - vec2(radW)) * sc;
+    vec2 b = (side + vec2(radW)) * sc;
+    float invN = 1.0 / (zc - radW);
+    float invF = 1.0 / (zc + radW);
+    low = max(low, min(a * invN, a * invF));
+    high = min(high, max(b * invN, b * invF));
+    if (low.x >= high.x || low.y >= high.y) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+    // Pad subpixel splats slightly so distant splats never vanish between pixel centers.
+    vec2 minSpan = vec2(2.2 / u_dims.x, 2.2 / u_dims.y);
+    vec2 mid = 0.5 * (low + high);
+    vec2 halfE = max(0.5 * (high - low), minSpan * 0.5);
+    low = mid - halfE;
+    high = mid + halfE;
   }
-  float ndcZ = (zc - zNear) / (zFar - zNear);
-  gl_Position = vec4(ndcX, ndcY, ndcZ * 2.0 - 1.0, 1.0);
-  float radW = a_pos_rad.w * 1.15;
-  float pxRad = radW * u_params.x * invZ;
-  gl_PointSize = clamp(pxRad * 2.0 + 1.0, 1.25, 96.0);
+  gl_Position = vec4(mix(low, high, q * 0.5 + 0.5), 0.5, 1.0);
   v_wpos = a_pos_rad.xyz;
   v_nrm = a_nrm_rough.xyz;
   v_rough = a_nrm_rough.w;
   v_col = a_col_ao.rgb;
   v_ao = a_col_ao.w;
-  v_zc = zc;
   v_rad = radW;
 }`,
       `#version 300 es
 precision highp float;
-in vec3 v_wpos;
-in vec3 v_nrm;
-in vec3 v_col;
-in float v_rough;
-in float v_ao;
-in float v_zc;
-in float v_rad;
+flat in vec3 v_wpos;
+flat in vec3 v_nrm;
+flat in vec3 v_col;
+flat in float v_rough;
+flat in float v_ao;
+flat in float v_rad;
 uniform vec3 u_eye;
 uniform vec3 u_right;
 uniform vec3 u_up;
@@ -6125,7 +6359,7 @@ uniform vec4 u_dims;
 out vec4 o_col;
 ${GLSL_MOTE_SHARED}
 void main() {
-  // Pure flat tangent-plane ray-disc intersection (mote.gs meet_splat) — NEVER draw round billboard circles!
+  // Exact unclipped tangent-plane ray-disc intersection (mote.gs meet_splat) — ZERO squares, ZERO near-plane holes!
   float invFocal = 1.0 / max(u_params.x, 1.0);
   float sxN = (gl_FragCoord.x - u_dims.x * 0.5) * invFocal;
   float syN = (gl_FragCoord.y - u_dims.y * 0.5) * invFocal;
@@ -6134,14 +6368,14 @@ void main() {
   float slope = dot(v_nrm, ray);
   if (slope > -0.02) discard;
   float tPlane = dot(v_nrm, rel) / slope;
-  if (tPlane <= 0.15 || abs(tPlane - v_zc) > v_rad * 2.6) discard;
+  if (tPlane <= 0.15) discard;
   vec3 off = ray * tPlane - rel;
   if (dot(off, off) > v_rad * v_rad) discard;
   float zHit = tPlane;
   vec3 wHit = u_eye + ray * zHit;
   gl_FragDepth = clamp((zHit - 0.15) / (360.0 - 0.15), 0.0, 0.9997);
 
-  // Continuous world-space rock/strata micro-relief at wHit (ZERO per-dot bubble normal!)
+  // Continuous world-space rock/strata/moss micro-relief at exact ray hit wHit!
   vec3 n = v_nrm;
   if (u_dims.z > 0.5) {
     float nStrata = m_vnoise(wHit.xz * 0.25) * 0.65 + m_vnoise(wHit.xz * 0.55 + vec2(3.1, -2.4)) * 0.35;
@@ -6169,7 +6403,9 @@ void main() {
   float skyF = clamp(0.5 + n.y * 0.5, 0.0, 1.0) * v_ao;
   vec3 skyAmb = mix(vec3(0.035, 0.045, 0.12), vec3(0.075, 0.14, 0.36), skyF) * 0.52;
   vec3 bounce = vec3(0.10, 0.045, 0.025) * (clamp(0.5 - n.y * 0.5, 0.0, 1.0) * v_ao);
-  float grain = 1.0 + (m_vnoise(wHit.xz * 3.8 + vec2(wHit.y * 2.6, 0.0)) - 0.5) * 0.16;
+  float gLo = m_vnoise(wHit.xz * 6.5 + vec2(wHit.y * 5.0, 0.0));
+  float gHi = m_vnoise(wHit.xz * 22.0 + vec2(wHit.y * 19.0, 1.7));
+  float grain = 1.0 + ((gLo * 0.65 + gHi * 0.35) - 0.5) * 0.18;
   vec3 col = (v_col * grain) * (sunTint * (ndl * sh * 2.15) + skyAmb + bounce) + spec + rim;
   float hzStart = (u_dims.z > 0.5) ? 68.0 : 0.0;
   float hzRate = (u_dims.z > 0.5) ? 0.0042 : (u_params.z * 0.45);
@@ -6201,17 +6437,29 @@ void main() {
       skyHor: gl.getUniformLocation(progMoteSplat, "u_sky_hor"),
       params: gl.getUniformLocation(progMoteSplat, "u_params"),
       dims: gl.getUniformLocation(progMoteSplat, "u_dims"),
+      nearMeadow: gl.getUniformLocation(progMoteSplat, "u_near_meadow"),
+      nearBoulder: gl.getUniformLocation(progMoteSplat, "u_near_boulder"),
     };
-    const vaoMoteSplat = gl.createVertexArray();
+    function makeInstSplatVao(vbo) {
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 48, 0); gl.vertexAttribDivisor(0, 1);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 48, 16); gl.vertexAttribDivisor(1, 1);
+      gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 48, 32); gl.vertexAttribDivisor(2, 1);
+      gl.bindVertexArray(null);
+      return vao;
+    }
     const vboMoteSplat = gl.createBuffer();
-    gl.bindVertexArray(vaoMoteSplat);
-    gl.bindBuffer(gl.ARRAY_BUFFER, vboMoteSplat);
-    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 48, 0);
-    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 48, 16);
-    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 48, 32);
-    gl.bindVertexArray(null);
+    const vaoMoteSplat = makeInstSplatVao(vboMoteSplat);
+    const vboMoteNear = gl.createBuffer();
+    const vaoMoteNear = makeInstSplatVao(vboMoteNear);
+    const glMoteNearScratch = new Float32Array(42000 * 12);
     let glMoteSceneVer = -1;
     let glMoteSplatCount = 0;
+    let glMoteNearCount = 0;
+    let glMoteNearEyeX = 1e9, glMoteNearEyeY = 1e9, glMoteNearEyeZ = 1e9;
+    let glMoteNearMeta = { focusX: 0, focusZ: 0, boulderX: 0, boulderY: -999, boulderZ: 0, boulderCutR: 0 };
 
     // --- WebGL2 Bloodtide 256x256 Ping-Pong Float FBO SWE + 3D Heightfield Renderer ---
     const extFloatFbo = gl.getExtension("EXT_color_buffer_float");
@@ -6694,6 +6942,8 @@ void main() {
           glMoteSplatCount = data.length / 12;
           gl.bindBuffer(gl.ARRAY_BUFFER, vboMoteSplat);
           gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+          glMoteNearEyeX = 1e9;
+          glMoteNearCount = 0;
         }
         const uI32 = new Int32Array(mf.uniforms.buffer, mf.uniforms.byteOffset, 64);
         const uF32 = new Float32Array(mf.uniforms.buffer, mf.uniforms.byteOffset, 64);
@@ -6704,6 +6954,17 @@ void main() {
         const eyeZ = uI32[2] * unit + uF32[6];
         const focal = uF32[3] * (canvas.height / Math.max(1, uF32[15]));
         const magenta = (uU32[48] & 32) !== 0 ? 1.0 : 0.0;
+
+        if (isCaldera && Math.hypot(eyeX - glMoteNearEyeX, eyeY - glMoteNearEyeY, eyeZ - glMoteNearEyeZ) > 0.35) {
+          glMoteNearEyeX = eyeX; glMoteNearEyeY = eyeY; glMoteNearEyeZ = eyeZ;
+          const meta = buildGlNearSplats(eyeX, eyeY, eyeZ, uF32[16], uF32[18], glMoteNearScratch);
+          glMoteNearCount = meta.count;
+          glMoteNearMeta = meta;
+          if (glMoteNearCount > 0) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, vboMoteNear);
+            gl.bufferData(gl.ARRAY_BUFFER, glMoteNearScratch.subarray(0, glMoteNearCount * 12), gl.DYNAMIC_DRAW);
+          }
+        }
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         gl.viewport(0, 0, canvas.width, canvas.height);
@@ -6725,7 +6986,8 @@ void main() {
         gl.bindVertexArray(vaoEmpty);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-        // Pass 2: Hardware Z-buffered Gaussian Point Splats
+        // Pass 2: Hardware Instanced Oriented-Quad Splats (ZERO gl_PointSize square clamp, ZERO near-plane holes!)
+        let moteDraws = 1;
         if (glMoteSplatCount > 0) {
           gl.useProgram(progMoteSplat);
           gl.uniform3f(locMSp.eye, eyeX, eyeY, eyeZ);
@@ -6737,11 +6999,21 @@ void main() {
           gl.uniform3f(locMSp.skyHor, uF32[60], uF32[61], uF32[62]);
           gl.uniform4f(locMSp.params, focal, uF32[43], uF32[31], uF32[27]);
           gl.uniform4f(locMSp.dims, canvas.width, canvas.height, isCaldera ? 1.0 : 0.0, magenta);
+          gl.uniform4f(locMSp.nearMeadow, glMoteNearMeta.focusX, glMoteNearMeta.focusZ, isCaldera && glMoteNearCount > 0 ? 4.9 : 0.0, 0.0);
+          gl.uniform4f(locMSp.nearBoulder, glMoteNearMeta.boulderX, glMoteNearMeta.boulderY, glMoteNearMeta.boulderZ, isCaldera && glMoteNearCount > 0 ? glMoteNearMeta.boulderCutR : 0.0);
           gl.bindVertexArray(vaoMoteSplat);
-          gl.drawArrays(gl.POINTS, 0, glMoteSplatCount);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, glMoteSplatCount);
+          moteDraws++;
+          if (isCaldera && glMoteNearCount > 0) {
+            gl.uniform4f(locMSp.nearMeadow, glMoteNearMeta.focusX, glMoteNearMeta.focusZ, 0.0, 1.0);
+            gl.uniform4f(locMSp.nearBoulder, 0.0, -999.0, 0.0, 0.0);
+            gl.bindVertexArray(vaoMoteNear);
+            gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, glMoteNearCount);
+            moteDraws++;
+          }
         }
         gl.bindVertexArray(null);
-        return { draws: 2, tris: glMoteSplatCount };
+        return { draws: moteDraws, tris: glMoteSplatCount + (isCaldera ? glMoteNearCount : 0) };
       },
       render(frame) {
         ensurePostTargets(canvas.width, canvas.height);
@@ -6971,8 +7243,8 @@ void main() {
         destroyPostTargets();
         gl.deleteFramebuffer(csmFbo); gl.deleteTexture(csmTex);
         [texAlbedo, texNormal, texMr, texAo, texEmissive, texFont].forEach((t) => gl.deleteTexture(t));
-        [vaoEmpty, vao3d, vao2d, instObj.vao, terrainObj.vao, vaoFont, vaoMoteSplat].forEach((v) => gl.deleteVertexArray(v));
-        [cubeVbo, cubeIbo, instObj.vbo, terrainObj.vbo, fontVbo, fontIbo, vbo3d, ibo3d, iboWire, vbo2d, ibo2d, vboMoteSplat].forEach((b) => gl.deleteBuffer(b));
+        [vaoEmpty, vao3d, vao2d, instObj.vao, terrainObj.vao, vaoFont, vaoMoteSplat, vaoMoteNear].forEach((v) => gl.deleteVertexArray(v));
+        [cubeVbo, cubeIbo, instObj.vbo, terrainObj.vbo, fontVbo, fontIbo, vbo3d, ibo3d, iboWire, vbo2d, ibo2d, vboMoteSplat, vboMoteNear].forEach((b) => gl.deleteBuffer(b));
         [progShadow, prog3d, progInst, progSsao, progExtract, progBlur, progComp, progUiRich, progFont, prog2d, progMoteBg, progMoteSplat].forEach((p) => gl.deleteProgram(p));
         [progBtFlux, progBtDepth, progBtRender].forEach((p) => p && gl.deleteProgram(p));
         [btTexBed, btTexStateA, btTexStateB, btTexFluxA, btTexFluxB].forEach((t) => t && gl.deleteTexture(t));
