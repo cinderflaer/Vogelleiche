@@ -7,10 +7,10 @@ pub const GPU_MOTE_HULL_SIZE: u32 = 32
 pub const GPU_MOTE_UNIFORMS_SIZE: u32 = 256
 
 /// Fixed capacity constants for zero-alloc WASM32 adaptive octree linear memory layout.
-pub const MAX_MOTE_PAGES: u64 = 256
+pub const MAX_MOTE_PAGES: u64 = 512
 pub const MAX_MOTE_SPLATS: u64 = 65536
 pub const MAX_MOTE_HULLS: u64 = 1024
-pub const MAX_MOTE_NODES: u64 = 1024
+pub const MAX_MOTE_NODES: u64 = 2048
 pub const MAX_MOTE_QUEUE: u64 = 512
 pub const MAX_MOTE_SPLATS_PER_PAGE: u64 = 256
 pub const MOTE_MAX_OCT_LEVEL: u32 = 10
@@ -18,9 +18,9 @@ pub const MOTE_NO_ID: u32 = 0xFFFFFFFF
 pub const MOTE_CHART_RES: u32 = 64
 pub const MOTE_CHART_CELLS: u64 = 4096
 
-/// Brick lattice side (`9x9x9 = 729` points, `8x8x8 = 512` cells) for fast WASM refinement.
-pub const MOTE_BRICK_SIDE: u64 = 9
-pub const MOTE_BRICK_CELLS: u64 = 8
+/// Brick lattice side (`13x13x13 = 2197` points, `12x12x12 = 1728` cells) for fine cm-scale WASM splats.
+pub const MOTE_BRICK_SIDE: u64 = 13
+pub const MOTE_BRICK_CELLS: u64 = 12
 
 /// World coordinate quantization unit (`1 / 256 m`).
 pub const MOTE_UNIT: f32 = 0.00390625
@@ -50,10 +50,10 @@ pub const MOTE_FLAG_TEMPORAL_AA: u32 = 512
 pub const MOTE_OFF_UNIFORMS: u32 = 0
 pub const MOTE_OFF_HEADER: u32 = 256
 pub const MOTE_OFF_PAGES: u32 = 384
-pub const MOTE_OFF_SPLATS: u32 = 16768
-pub const MOTE_OFF_HULLS: u32 = 2113920
-pub const MOTE_OFF_CHART_HEIGHT: u32 = 2146688
-pub const MOTE_OFF_CHART_ALBEDO: u32 = 2163072
+pub const MOTE_OFF_SPLATS: u32 = 33152
+pub const MOTE_OFF_HULLS: u32 = 2130304
+pub const MOTE_OFF_CHART_HEIGHT: u32 = 2163072
+pub const MOTE_OFF_CHART_ALBEDO: u32 = 2179456
 
 /// Octree node lifecycle state codes.
 pub const OCT_EMPTY: u32 = 0
@@ -158,7 +158,7 @@ pub struct GpuMoteUniforms {
     pub spacing: f32
 }
 
-/// Zero-alloc heap state for Mote adaptive octree (`2,235,808B`, allocated once via `blood_alloc`).
+/// Zero-alloc heap state for Mote adaptive octree (`2,310,560B`, allocated once via `blood_alloc`).
 @repr(C)
 pub struct GpuMoteState {
     pub uniforms: GpuMoteUniforms
@@ -188,18 +188,20 @@ pub struct GpuMoteState {
     pub pad_pu: f32
     pub prev_ahead: [f32; 3]
     pub pad_pa: f32
-    pub pages: [GpuMotePage; 256]
+    pub pages: [GpuMotePage; 512]
     pub splats: [GpuMoteSplat; 65536]
     pub hulls: [GpuMoteHullBlock; 1024]
     pub chart_height: [f32; 4096]
     pub chart_albedo: [u32; 4096]
-    pub oct_nodes: [GpuMoteOctNode; 1024]
-    pub slot_start: [u32; 256]
-    pub slot_count: [u32; 256]
-    pub slot_alive: [u32; 256]
-    pub slot_used: [u32; 256]
-    pub slot_owner: [u32; 256]
+    pub oct_nodes: [GpuMoteOctNode; 2048]
+    pub slot_start: [u32; 512]
+    pub slot_count: [u32; 512]
+    pub slot_alive: [u32; 512]
+    pub slot_used: [u32; 512]
+    pub slot_owner: [u32; 512]
+    pub slot_err: [f32; 512]
     pub refine_queue: [u32; 512]
+    pub refine_err: [f32; 512]
     pub node_count: u32
     pub rq_head: u32
     pub rq_tail: u32
@@ -770,22 +772,71 @@ priv fn mote_sample_mat(
 
 // ---------- Zero-Alloc Adaptive 3D Octree Engine ----------
 
+priv fn oct_node_err(st: GpuMoteState, nid: u32) -> f32 {
+    if nid >= st.node_count {
+        return 0.0
+    }
+    let ni = nid.to_u64()
+    let sz = st.oct_nodes[ni].size
+    let rx = (st.oct_nodes[ni].ox + sz * 0.5) - st.cam_x
+    let ry = (st.oct_nodes[ni].oy + sz * 0.5) - st.cam_y
+    let rz = (st.oct_nodes[ni].oz + sz * 0.5) - st.cam_z
+    let dist = max_f32(sqrt_f32(rx * rx + ry * ry + rz * rz), sz * 0.55)
+    let focal = max_f32(st.uniforms.focal, 120.0)
+    ((sz / MOTE_BRICK_CELLS.to_f32()) * focal) / dist
+}
+
 priv fn oct_rq_push(mut st: GpuMoteState, nid: u32) {
+    let err = oct_node_err(st, nid)
     let next_t = (st.rq_tail + 1) % MAX_MOTE_QUEUE.to_u32()
     if next_t == st.rq_head {
+        // Queue full: replace the lowest-error queued entry if the new node has higher error.
+        let min_pos = st.rq_head
+        let min_err: f32 = 1e30
+        let cur = st.rq_head
+        while cur != st.rq_tail {
+            let e = st.refine_err[cur.to_u64()]
+            if e < min_err {
+                min_err = e
+                min_pos = cur
+            }
+            cur = (cur + 1) % MAX_MOTE_QUEUE.to_u32()
+        }
+        if err > min_err {
+            st.refine_queue[min_pos.to_u64()] = nid
+            st.refine_err[min_pos.to_u64()] = err
+        }
         return
     }
     st.refine_queue[st.rq_tail.to_u64()] = nid
+    st.refine_err[st.rq_tail.to_u64()] = err
     st.rq_tail = next_t
 }
 
+/// Pops the queued brick with the HIGHEST screen-space error (`spacing * focal / dist`).
 priv fn oct_rq_pop(mut st: GpuMoteState) -> u32 {
     if st.rq_head == st.rq_tail {
         return MOTE_NO_ID
     }
-    let nid = st.refine_queue[st.rq_head.to_u64()]
+    let best_pos = st.rq_head
+    let best_err: f32 = -1.0
+    let cur = st.rq_head
+    while cur != st.rq_tail {
+        let nid = st.refine_queue[cur.to_u64()]
+        let e = oct_node_err(st, nid)
+        st.refine_err[cur.to_u64()] = e
+        if e > best_err {
+            best_err = e
+            best_pos = cur
+        }
+        cur = (cur + 1) % MAX_MOTE_QUEUE.to_u32()
+    }
+    let out_nid = st.refine_queue[best_pos.to_u64()]
+    // Swap head entry into best_pos and advance head in O(1).
+    st.refine_queue[best_pos.to_u64()] = st.refine_queue[st.rq_head.to_u64()]
+    st.refine_err[best_pos.to_u64()] = st.refine_err[st.rq_head.to_u64()]
     st.rq_head = (st.rq_head + 1) % MAX_MOTE_QUEUE.to_u32()
-    nid
+    out_nid
 }
 
 priv fn oct_rq_len(st: GpuMoteState) -> u32 {
@@ -844,39 +895,48 @@ priv fn oct_definitely_empty(scene: u32, ox: f32, oy: f32, oz: f32, size: f32, l
     true
 }
 
-/// Allocates the next contiguous page slot after compacting any freed slots so `slot_start` stays monotonic.
-priv fn oct_alloc_slot(mut st: GpuMoteState) -> u32 {
+/// Allocates the next contiguous page slot after compacting freed slots.
+/// When the pool is full, evicts the LOWEST screen-space-error non-root leaf page if `need_err` is higher.
+priv fn oct_alloc_slot_for_err(mut st: GpuMoteState, need_err: f32) -> u32 {
     if st.needs_compact != 0 {
         oct_compact_export(mut st)
     }
-    if st.page_count.to_u64() < MAX_MOTE_PAGES {
+    if st.page_count.to_u64() < MAX_MOTE_PAGES && st.splat_count.to_u64() + MAX_MOTE_SPLATS_PER_PAGE <= MAX_MOTE_SPLATS {
         return st.page_count
     }
-    let oldest: u64 = 0
-    let oldest_f: u32 = 0xFFFFFFFF
+    let worst: u64 = 0
+    let lowest_err: f32 = 1e30
+    let found: u32 = 0
     let j: u64 = 0
     while j < MAX_MOTE_PAGES {
-        if st.slot_alive[j] != 0 && st.slot_used[j] < oldest_f {
+        if st.slot_alive[j] != 0 {
             let owner = st.slot_owner[j]
-            if owner != 0 {
-                oldest_f = st.slot_used[j]
-                oldest = j
+            if owner != 0 && owner < st.node_count && st.oct_nodes[owner.to_u64()].state == OCT_READY {
+                let e = st.slot_err[j]
+                if e < lowest_err {
+                    lowest_err = e
+                    worst = j
+                    found = 1
+                }
             }
         }
         j += 1
     }
-    let owner = st.slot_owner[oldest]
+    if found == 0 || lowest_err >= need_err * 0.92 {
+        return MOTE_NO_ID
+    }
+    let owner = st.slot_owner[worst]
     if owner < st.node_count {
         st.oct_nodes[owner.to_u64()].has_page = 0
         st.oct_nodes[owner.to_u64()].state = OCT_EMPTY
         st.oct_nodes[owner.to_u64()].slide = 0.0
     }
-    st.slot_alive[oldest] = 0
-    st.slot_count[oldest] = 0
+    st.slot_alive[worst] = 0
+    st.slot_count[worst] = 0
     st.needs_compact = 1
     st.oct_dirty = 1
     oct_compact_export(mut st)
-    st.page_count
+    if st.page_count.to_u64() >= MAX_MOTE_PAGES { MOTE_NO_ID } else { st.page_count }
 }
 
 /// In-place compaction keeping `st.pages[0..page_count]` and `st.splats[0..splat_count]` 100% contiguous.
@@ -896,6 +956,7 @@ priv fn oct_compact_export(mut st: GpuMoteState) {
                 st.pages[write_p] = st.pages[s]
                 st.slot_used[write_p] = st.slot_used[s]
                 st.slot_owner[write_p] = owner
+                st.slot_err[write_p] = st.slot_err[s]
                 st.slot_alive[write_p] = 1
                 st.slot_alive[s] = 0
                 st.slot_count[s] = 0
@@ -1048,7 +1109,8 @@ priv fn oct_all_children_ready(st: GpuMoteState, nid: u32) -> u32 {
     1
 }
 
-/// Refines a single 9x9x9 octree brick, emitting packed curved splats with bend, AO & elder attributes.
+/// Refines a single 13x13x13 (12x12x12 cell) octree brick, emitting packed curved splats with
+/// dimensionless `bend` clamped to `[0, 0.333]`, cavity AO, and elder morph attributes.
 priv fn oct_refine_node(mut st: GpuMoteState, nid: u32) -> u32 {
     if nid >= st.node_count {
         return 0
@@ -1071,7 +1133,7 @@ priv fn oct_refine_node(mut st: GpuMoteState, nid: u32) -> u32 {
 
     let side = MOTE_BRICK_SIDE
     let cell = size / MOTE_BRICK_CELLS.to_f32()
-    let dens: [f32; 729] = [0.0; 729]
+    let dens: [f32; 2197] = [0.0; 2197]
     let solid_cnt: u32 = 0
     let z: u64 = 0
     while z < side {
@@ -1092,26 +1154,22 @@ priv fn oct_refine_node(mut st: GpuMoteState, nid: u32) -> u32 {
         z += 1
     }
 
-    if solid_cnt == 0 || solid_cnt == 729 {
+    if solid_cnt == 0 || solid_cnt == 2197 {
         st.oct_nodes[ni].has_page = 0
         st.oct_nodes[ni].state = OCT_EMPTY_AIR
         st.oct_nodes[ni].slide = 1.0
         return 0
     }
 
-    if st.splat_count.to_u64() + MAX_MOTE_SPLATS_PER_PAGE > MAX_MOTE_SPLATS {
-        st.needs_compact = 1
-        oct_compact_export(mut st)
-        if st.splat_count.to_u64() + 128 > MAX_MOTE_SPLATS {
-            return 0
-        }
-    }
-
-    let slot = oct_alloc_slot(mut st)
-    if slot.to_u64() >= MAX_MOTE_PAGES {
+    let node_err = oct_node_err(st, nid)
+    let slot = oct_alloc_slot_for_err(mut st, node_err)
+    if slot == MOTE_NO_ID || slot.to_u64() >= MAX_MOTE_PAGES {
         return 0
     }
     let write_base = st.splat_count.to_u64()
+    if write_base + 128 > MAX_MOTE_SPLATS {
+        return 0
+    }
     let inv_sz = 1.0 / max_f32(size, 0.0001)
     let emitted: u64 = 0
     let mn_x: f32 = 0.0
@@ -1157,11 +1215,11 @@ priv fn oct_refine_node(mut st: GpuMoteState, nid: u32) -> u32 {
                     let nny = gy / gl
                     let nnz = gz / gl
 
-                    // Mean curvature bend proxy from discrete Laplacian / |grad|.
+                    // Dimensionless mean curvature |kappa * spacing|, clamped to [0, 0.333] so curved discs never hook.
                     let lap = dens[(cz * side + cy) * side + xm] + dens[(cz * side + cy) * side + xp]
                         + dens[(cz * side + ym) * side + cx] + dens[(cz * side + yp) * side + cx]
                         + dens[(zm * side + cy) * side + cx] + dens[(zp * side + cy) * side + cx] - 6.0 * d0
-                    let bend = clamp_f32(abs_f32(lap) / max_f32(gl * 0.5, 0.08 * cell) * 0.5, 0.0, 1.0)
+                    let bend = clamp_f32(abs_f32(lap) / max_f32(gl * 0.5, 0.12 * cell) * 0.22, 0.0, 0.333)
 
                     // Cavity AO estimated along surface normal.
                     let occ = mote_sample_sdf(scene, wx + nnx * cell * 1.8, wy + nny * cell * 1.8, wz + nnz * cell * 1.8, level, seed)
@@ -1199,7 +1257,7 @@ priv fn oct_refine_node(mut st: GpuMoteState, nid: u32) -> u32 {
     }
 
     let ml = max_f32(0.0001, sqrt_f32(mn_x * mn_x + mn_y * mn_y + mn_z * mn_z))
-    let has_hull: u32 = if solid_cnt > 180 { 1 } else { 0 }
+    let has_hull: u32 = if solid_cnt > 550 { 1 } else { 0 }
     let pi = slot.to_u64()
     st.pages[pi] = GpuMotePage {
         origin_cell: [
@@ -1222,6 +1280,7 @@ priv fn oct_refine_node(mut st: GpuMoteState, nid: u32) -> u32 {
     st.slot_alive[pi] = 1
     st.slot_used[pi] = st.frame_index
     st.slot_owner[pi] = nid
+    st.slot_err[pi] = node_err
     if slot >= st.page_count {
         st.page_count = slot + 1
     }
@@ -1254,12 +1313,12 @@ priv fn oct_update_for_camera(mut st: GpuMoteState, budget: u32, dt: f32) {
         }
     }
 
-    let detail_px: f32 = 16.0
+    let detail_px: f32 = 5.5
     let coarsen_px = detail_px * 0.62
     let focal = max_f32(st.uniforms.focal, 120.0)
     let slide_step = clamp_f32(dt * 4.0, 0.08, 1.0)
     let active_n: u32 = 0
-    let stack: [u32; 128] = [0; 128]
+    let stack: [u32; 256] = [0; 256]
     let top: u64 = 1
     stack[0] = 0
 
@@ -1288,9 +1347,17 @@ priv fn oct_update_for_camera(mut st: GpuMoteState, budget: u32, dt: f32) {
             continue
         }
 
+        let rx = (ox + sz * 0.5) - st.cam_x
+        let ry = (oy + sz * 0.5) - st.cam_y
+        let rz = (oz + sz * 0.5) - st.cam_z
+        let dist = max_f32(sqrt_f32(rx * rx + ry * ry + rz * rz), sz * 0.55)
+        let spacing = sz / MOTE_BRICK_CELLS.to_f32()
+        let px_spacing = (spacing * focal) / dist
+
         if st.oct_nodes[ni].has_page != 0 {
             let ps = st.oct_nodes[ni].page_slot.to_u64()
             st.slot_used[ps] = st.frame_index
+            st.slot_err[ps] = px_spacing
             if st.oct_nodes[ni].slide < 1.0 {
                 let ns = min_f32(1.0, st.oct_nodes[ni].slide + slide_step)
                 st.oct_nodes[ni].slide = ns
@@ -1302,25 +1369,18 @@ priv fn oct_update_for_camera(mut st: GpuMoteState, budget: u32, dt: f32) {
             continue
         }
 
-        let rx = (ox + sz * 0.5) - st.cam_x
-        let ry = (oy + sz * 0.5) - st.cam_y
-        let rz = (oz + sz * 0.5) - st.cam_z
-        let dist = max_f32(sqrt_f32(rx * rx + ry * ry + rz * rz), sz * 0.55)
-        let spacing = sz / MOTE_BRICK_CELLS.to_f32()
-        let px_spacing = (spacing * focal) / dist
-
         if st_code == OCT_SPLIT && px_spacing < coarsen_px {
             oct_release_subtree(mut st, nid)
         }
 
-        let want_split = px_spacing > detail_px && lvl < MOTE_MAX_OCT_LEVEL && st.splat_count.to_u64() < MAX_MOTE_SPLATS - 256
+        let want_split = px_spacing > detail_px && lvl < MOTE_MAX_OCT_LEVEL
         if want_split && st.oct_nodes[ni].has_page != 0 {
             if oct_ensure_children(mut st, nid) != 0 {
                 if oct_all_children_ready(st, nid) != 0 {
                     st.oct_nodes[ni].state = OCT_SPLIT
                     let base = st.oct_nodes[ni].child_base
                     let o: u32 = 0
-                    while o < 8 && top < 128 {
+                    while o < 8 && top < 256 {
                         stack[top] = base + o
                         top += 1
                         o += 1
@@ -1455,9 +1515,9 @@ pub fn mote_rebuild_scene(mut st: GpuMoteState, scene_kind: u32) {
     st.uniforms.prev_up = st.prev_up
     st.uniforms.prev_ahead = st.prev_ahead
 
-    // Seed initial multi-LOD bricks so frame 0 opens with crisp geometry immediately.
+    // Warm-up burst (~96 bricks, highest screen-space error first) so frame 0 opens crisp & dense.
     let burst: u32 = 0
-    while burst < 4 {
+    while burst < 8 {
         oct_update_for_camera(mut st, 12, 0.25)
         burst += 1
     }
@@ -1707,7 +1767,7 @@ pub fn mote_step(
     }
 
     mote_update_uniforms(mut st, vp_w, vp_h)
-    oct_update_for_camera(mut st, 6, dt)
+    oct_update_for_camera(mut st, 14, dt)
     mote_update_uniforms(mut st, vp_w, vp_h)
 }
 
