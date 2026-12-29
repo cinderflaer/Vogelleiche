@@ -950,6 +950,7 @@ fn fs_2d(inp: VsOut2d) -> @location(0) vec4<f32> {
   const MOTE_SPLAT_SIZE = 32;
   const MOTE_HULL_SIZE = 32;
   const MOTE_MAX_TIES = 131072;
+  const MOTE_MAX_WIDE = 65536;
   const MOTE_MAX_W = 1280;
   const MOTE_MAX_H = 720;
   const MOTE_CALDERA_BASE = 1310720;
@@ -1011,6 +1012,7 @@ struct MoteTie {
 const MOTE_PUT: u32 = 0x80000000u;
 const MOTE_ID_MASK: u32 = 0x7FFFFFFFu;
 const MOTE_MAX_TIES_U: u32 = 131072u;
+const MOTE_MAX_WIDE_U: u32 = 65536u;
 
 const MOTE_FLAG_PLAIN_LIGHT: u32 = 1u;
 const MOTE_FLAG_NO_SHADOWS: u32 = 2u;
@@ -1152,6 +1154,59 @@ fn mote_arch_radius(u_norm: f32) -> f32 {
   return 2.15 + au * au * 3.35;
 }
 
+fn caldera_arch_pos(u_n: f32, ang: f32) -> vec3<f32> {
+  let spine = mote_arch_spine(u_n);
+  let base_r = mote_arch_radius(u_n);
+  let ca = cos(ang);
+  let sa = sin(ang);
+  let flute = sin(u_n * 38.0 + ang * 5.0) * 0.24;
+  let n_fbm = mote_fbm2(vec2<f32>(u_n * 8.5 + ca * 1.4, ang * 2.2 + spine.y * 0.28));
+  let strata = sin(spine.y * 1.65 + n_fbm * 3.4);
+  let rad = base_r + flute + (n_fbm - 0.5) * 1.05 + strata * 0.18;
+  return spine + vec3<f32>(ca * 0.30 * rad, sa * 0.96 * rad, ca * 1.18 * rad);
+}
+
+fn caldera_boulder_info(bi: u32) -> vec4<f32> {
+  let bf = f32(bi);
+  let bang = bf * 0.34 - 1.50;
+  let bring = 10.0 + f32(bi % 5u) * 4.4;
+  let bx = sin(bang) * bring * 1.15 - 3.0;
+  let bz = cos(bang) * bring * 0.72 + 12.0;
+  let brad = 1.15 + f32((bi * 7u) % 5u) * 0.56;
+  return vec4<f32>(bx, brad * 0.32, bz, brad);
+}
+
+fn caldera_boulder_pos(bi: u32, d_n: vec3<f32>) -> vec3<f32> {
+  let info = caldera_boulder_info(bi);
+  let bf = f32(bi);
+  let brad = info.w;
+  let lump = 0.84 + mote_fbm2(vec2<f32>(d_n.x * 2.3 + bf, d_n.z * 2.3 - d_n.y * 1.6)) * 0.32;
+  let micro = (mote_vnoise(vec2<f32>(d_n.x * 9.5 + bf * 3.1, d_n.z * 9.5 - d_n.y * 6.4)) - 0.5) * 0.045;
+  let sc = brad * (lump + micro);
+  return info.xyz + vec3<f32>(d_n.x * sc, d_n.y * sc * 0.72, d_n.z * sc);
+}
+
+fn caldera_nearest_boulders(eye_w: vec3<f32>) -> vec2<i32> {
+  var b0: i32 = -1;
+  var b1: i32 = -1;
+  var d0: f32 = 28.0;
+  var d1: f32 = 28.0;
+  for (var bi: u32 = 0u; bi < 20u; bi = bi + 1u) {
+    let info = caldera_boulder_info(bi);
+    let d = length(eye_w - info.xyz) - info.w;
+    if (d < d0) {
+      d1 = d0;
+      b1 = b0;
+      d0 = d;
+      b0 = i32(bi);
+    } else if (d < d1) {
+      d1 = d;
+      b1 = i32(bi);
+    }
+  }
+  return vec2<i32>(b0, b1);
+}
+
 // Fast analytic Cathedral Stone Arch SDF for exact 3D shadows on lake & boulders!
 fn mote_arch_dist(p: vec3<f32>) -> f32 {
   let u_norm = clamp(p.x * (1.0 / 22.8), -1.0, 1.0);
@@ -1261,18 +1316,6 @@ fn mote_agx_real(color: vec3<f32>) -> vec3<f32> {
 @group(0) @binding(0) var<uniform> u: MoteUniforms;
 @group(0) @binding(1) var<storage, read_write> pages: array<MotePage>;
 @group(0) @binding(2) var<storage, read_write> splats: array<MoteSplat>;
-
-fn caldera_arch_pos(u_n: f32, ang: f32) -> vec3<f32> {
-  let spine = mote_arch_spine(u_n);
-  let base_r = mote_arch_radius(u_n);
-  let ca = cos(ang);
-  let sa = sin(ang);
-  let flute = sin(u_n * 38.0 + ang * 5.0) * 0.24;
-  let n_fbm = mote_fbm2(vec2<f32>(u_n * 8.5 + ca * 1.4, ang * 2.2 + spine.y * 0.28));
-  let strata = sin(spine.y * 1.65 + n_fbm * 3.4);
-  let rad = base_r + flute + (n_fbm - 0.5) * 1.05 + strata * 0.18;
-  return spine + vec3<f32>(ca * 0.30 * rad, sa * 0.96 * rad, ca * 1.18 * rad);
-}
 
 fn caldera_cliff_pos(ang: f32, t: f32) -> vec3<f32> {
   let cx = cos(ang);
@@ -1414,25 +1457,28 @@ fn cs_mote_gen_world(@builtin(global_invocation_id) gid: vec3<u32>) {
     rough = mix(0.86, 0.32, snow);
     ao = clamp(0.38 + wp.y * 0.0055, 0.28, 1.0);
   } else if (id < 1185792u) {
-    // Zone 3: 20 Foreground Glacial Boulders — uniform 4096-pt Fibonacci sphere lattice per boulder!
+    // Zone 3: 20 Foreground Glacial Boulders — uniform 4096-pt Fibonacci lattice with true tangent normals!
     pg_idx = 3u;
     let lid = id - 1103872u;
     let bi = lid >> 12u;
     let si = lid & 4095u;
-    let bf = f32(bi);
-    let bang = bf * 0.34 - 1.50;
-    let bring = 10.0 + f32(bi % 5u) * 4.4;
-    let bx = sin(bang) * bring * 1.15 - 3.0;
-    let bz = cos(bang) * bring * 0.72 + 12.0;
-    let brad = 1.15 + f32((bi * 7u) % 5u) * 0.56;
-    sp_rad = brad * 0.095;
     let t = 1.0 - 2.0 * ((f32(si) + 0.5) * (1.0 / 4096.0));
     let phi = f32(si) * 2.39996323;
     let ring = sqrt(max(0.0, 1.0 - t * t));
     let d_n = vec3<f32>(cos(phi) * ring, t, sin(phi) * ring);
-    let lump = 0.84 + mote_fbm2(vec2<f32>(d_n.x * 2.3 + bf, d_n.z * 2.3 - d_n.y * 1.6)) * 0.32;
-    wp = vec3<f32>(bx, brad * 0.32, bz) + vec3<f32>(d_n.x * brad * lump, d_n.y * brad * 0.72 * lump, d_n.z * brad * lump);
-    wn = normalize(vec3<f32>(d_n.x, d_n.y * 1.25 + 0.08, d_n.z));
+    wp = caldera_boulder_pos(bi, d_n);
+    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(d_n.y) > 0.92);
+    let t1 = normalize(cross(up_ref, d_n));
+    let t2 = cross(d_n, t1);
+    let eps_b: f32 = 0.018;
+    let p1 = caldera_boulder_pos(bi, normalize(d_n + t1 * eps_b)) - wp;
+    let p2 = caldera_boulder_pos(bi, normalize(d_n + t2 * eps_b)) - wp;
+    var n_calc = normalize(cross(p1, p2));
+    let info = caldera_boulder_info(bi);
+    if (dot(n_calc, wp - info.xyz) < 0.0) { n_calc = -n_calc; }
+    wn = n_calc;
+    let local_scale = max(length(p1), length(p2)) * (1.0 / eps_b);
+    sp_rad = clamp(local_scale * 0.072, 0.06, 0.42);
     let wet = 1.0 - smoothstep(0.0, 1.15, wp.y);
     let moss = smoothstep(0.38, 0.75, wn.y) * smoothstep(0.85, 1.8, wp.y);
     col = mix(vec3<f32>(0.21, 0.20, 0.20), vec3<f32>(0.11, 0.31, 0.09), moss * 0.88);
@@ -1490,54 +1536,193 @@ fn caldera_shore_height(wx: f32, wz: f32) -> f32 {
   return -0.85 + shore * (2.6 + nb * 3.8) + (nb - 0.5) * 0.85 + peb;
 }
 
+fn park_near_splat(out_id: u32) {
+  splats[out_id] = MoteSplat(bitcast<u32>(0.0), 0u, 0u, bitcast<u32>(0.001), 4u, 0u, bitcast<u32>(-500.0), bitcast<u32>(0.0));
+}
+
 @compute @workgroup_size(64)
 fn cs_mote_gen_near_lod(@builtin(global_invocation_id) gid: vec3<u32>) {
   let lid = gid.y * 16384u + gid.x;
   if (lid >= 262144u) {
     return;
   }
+  let out_id = 1310720u + lid;
   let eye_w = vec3<f32>(u.eye_at_focal.xyz) * u.eye_rest_unit.w + u.eye_rest_unit.xyz;
-  let focus_xz = eye_w.xz + u.ahead_near.xz * 2.2;
+  let focus_xz = eye_w.xz + u.ahead_near.xz * 2.0;
 
+  let nearest_b = caldera_nearest_boulders(eye_w);
+  let arch_u_c = clamp(eye_w.x * (1.0 / 22.8), -0.92, 0.92);
+  let arch_d = length(eye_w - mote_arch_spine(arch_u_c)) - mote_arch_radius(arch_u_c);
+  let arch_active = select(0i, 1i, arch_d < 30.0);
+  let arch_u_min = clamp(arch_u_c - 0.24, -1.0, 0.52);
+  let arch_u_max = clamp(arch_u_c + 0.24, -0.52, 1.0);
+
+  // Publish active dynamic micro-LOD bounds into pages[5] so cs_mote_splat cleanly skips coarse macro splats.
+  if (lid == 0u) {
+    pages[5] = MotePage(
+      vec4<i32>(nearest_b.x, nearest_b.y, arch_active, 0),
+      vec4<f32>(arch_u_min, arch_u_max, focus_xz.x, focus_xz.y),
+      vec4<f32>(15.2, 0.0, 0.0, 0.0),
+      vec4<u32>(0u, 0u, 0u, 0xCA1D0000u)
+    );
+  }
+
+  // Budget 1 (0 .. 49152): Nearest boulder b0 — 49,152-pt ultra-dense Fibonacci micro-splat shell (~2-4 cm)!
+  if (lid < 49152u) {
+    if (nearest_b.x < 0) {
+      park_near_splat(out_id);
+      return;
+    }
+    let bi = u32(nearest_b.x);
+    let si = lid;
+    let t = 1.0 - 2.0 * ((f32(si) + 0.5) * (1.0 / 49152.0));
+    let phi = f32(si) * 2.39996323;
+    let ring = sqrt(max(0.0, 1.0 - t * t));
+    let d_n = vec3<f32>(cos(phi) * ring, t, sin(phi) * ring);
+    let wp = caldera_boulder_pos(bi, d_n);
+    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(d_n.y) > 0.92);
+    let t1 = normalize(cross(up_ref, d_n));
+    let t2 = cross(d_n, t1);
+    let eps_b: f32 = 0.009;
+    let p1 = caldera_boulder_pos(bi, normalize(d_n + t1 * eps_b)) - wp;
+    let p2 = caldera_boulder_pos(bi, normalize(d_n + t2 * eps_b)) - wp;
+    var wn = normalize(cross(p1, p2));
+    let info = caldera_boulder_info(bi);
+    if (dot(wn, wp - info.xyz) < 0.0) { wn = -wn; }
+    let local_scale = max(length(p1), length(p2)) * (1.0 / eps_b);
+    let sp_rad = clamp(local_scale * 0.023, 0.014, 0.14);
+    let wet = 1.0 - smoothstep(0.0, 1.15, wp.y);
+    let moss = smoothstep(0.38, 0.75, wn.y) * smoothstep(0.85, 1.8, wp.y);
+    let rock_var = mote_vnoise(wp.xz * 4.5 + vec2<f32>(wp.y * 3.8, 0.0));
+    var col = mix(vec3<f32>(0.19, 0.18, 0.19), vec3<f32>(0.26, 0.24, 0.23), rock_var);
+    col = mix(col, vec3<f32>(0.10, 0.31, 0.09), moss * 0.88);
+    col = mix(col, vec3<f32>(0.05, 0.06, 0.08), wet * 0.80);
+    let rough = mix(0.84, 0.08, wet);
+    let ao = clamp(0.32 + wn.y * 0.48 + (wp.y * 0.08), 0.20, 1.0);
+    splats[out_id] = MoteSplat(
+      bitcast<u32>(wp.x), mote_pack_oct_rough(wn, rough, rough), mote_pack_col_bend(col, 0.0),
+      bitcast<u32>(sp_rad), 3u, u32(clamp(ao * 255.0 + 0.5, 0.0, 255.0)), bitcast<u32>(wp.y), bitcast<u32>(wp.z)
+    );
+    return;
+  }
+
+  // Budget 2 (49152 .. 65536): 2nd nearest boulder b1 — 16,384-pt Fibonacci micro-splat shell (~4-7 cm)!
+  if (lid < 65536u) {
+    if (nearest_b.y < 0) {
+      park_near_splat(out_id);
+      return;
+    }
+    let bi = u32(nearest_b.y);
+    let si = lid - 49152u;
+    let t = 1.0 - 2.0 * ((f32(si) + 0.5) * (1.0 / 16384.0));
+    let phi = f32(si) * 2.39996323;
+    let ring = sqrt(max(0.0, 1.0 - t * t));
+    let d_n = vec3<f32>(cos(phi) * ring, t, sin(phi) * ring);
+    let wp = caldera_boulder_pos(bi, d_n);
+    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(d_n.y) > 0.92);
+    let t1 = normalize(cross(up_ref, d_n));
+    let t2 = cross(d_n, t1);
+    let eps_b: f32 = 0.013;
+    let p1 = caldera_boulder_pos(bi, normalize(d_n + t1 * eps_b)) - wp;
+    let p2 = caldera_boulder_pos(bi, normalize(d_n + t2 * eps_b)) - wp;
+    var wn = normalize(cross(p1, p2));
+    let info = caldera_boulder_info(bi);
+    if (dot(wn, wp - info.xyz) < 0.0) { wn = -wn; }
+    let local_scale = max(length(p1), length(p2)) * (1.0 / eps_b);
+    let sp_rad = clamp(local_scale * 0.039, 0.025, 0.24);
+    let wet = 1.0 - smoothstep(0.0, 1.15, wp.y);
+    let moss = smoothstep(0.38, 0.75, wn.y) * smoothstep(0.85, 1.8, wp.y);
+    var col = mix(vec3<f32>(0.21, 0.20, 0.20), vec3<f32>(0.11, 0.31, 0.09), moss * 0.88);
+    col = mix(col, vec3<f32>(0.05, 0.06, 0.08), wet * 0.80);
+    let rough = mix(0.84, 0.08, wet);
+    let ao = clamp(0.32 + wn.y * 0.48 + (wp.y * 0.08), 0.20, 1.0);
+    splats[out_id] = MoteSplat(
+      bitcast<u32>(wp.x), mote_pack_oct_rough(wn, rough, rough), mote_pack_col_bend(col, 0.0),
+      bitcast<u32>(sp_rad), 3u, u32(clamp(ao * 255.0 + 0.5, 0.0, 255.0)), bitcast<u32>(wp.y), bitcast<u32>(wp.z)
+    );
+    return;
+  }
+
+  // Budget 3 (65536 .. 131072): Nearest Stone Arch slice — 256x256 ultra-dense micro-splat patch (~3 cm)!
+  if (lid < 131072u) {
+    if (arch_active == 0) {
+      park_near_splat(out_id);
+      return;
+    }
+    let aid = lid - 65536u;
+    let iu = aid & 255u;
+    let ia = aid >> 8u;
+    let u_span = arch_u_max - arch_u_min;
+    let du = u_span * (1.0 / 256.0);
+    let da = 6.2831853 * (1.0 / 256.0);
+    let u_n = arch_u_min + (f32(iu) + 0.5) * du;
+    let ang = (f32(ia) + 0.5) * da;
+    let wp = caldera_arch_pos(u_n, ang);
+    let pu = caldera_arch_pos(u_n + du, ang) - wp;
+    let pa = caldera_arch_pos(u_n, ang + da) - wp;
+    let sp_rad = clamp(0.92 * max(length(pu), length(pa)), 0.03, 0.36);
+    var wn = normalize(cross(pa, pu));
+    if (dot(wn, wp - mote_arch_spine(u_n)) < 0.0) { wn = -wn; }
+    let n_fbm = mote_fbm2(vec2<f32>(wp.x * 0.24, wp.z * 0.24 + wp.y * 0.18));
+    let st_t = sin(wp.y * 1.65 + n_fbm * 3.4) * 0.5 + 0.5;
+    var col = mix(vec3<f32>(0.15, 0.12, 0.13), vec3<f32>(0.52, 0.30, 0.20), st_t);
+    col = mix(col, vec3<f32>(0.34, 0.31, 0.32), smoothstep(0.45, 0.85, n_fbm) * 0.42);
+    let moss = smoothstep(0.46, 0.80, wn.y) * smoothstep(2.0, 6.5, wp.y) * (1.0 - smoothstep(21.5, 25.0, wp.y));
+    col = mix(col, vec3<f32>(0.11, 0.29, 0.09), moss * 0.86);
+    let wet = 1.0 - smoothstep(0.0, 2.0, wp.y);
+    col = mix(col, vec3<f32>(0.06, 0.07, 0.09), wet * 0.76);
+    let rough = mix(0.88 - st_t * 0.12, 0.08, wet);
+    let ao = clamp(0.26 + wn.y * 0.38 + (wp.y * 0.015) + st_t * 0.18, 0.16, 1.0);
+    splats[out_id] = MoteSplat(
+      bitcast<u32>(wp.x), mote_pack_oct_rough(wn, rough, rough), mote_pack_col_bend(col, 0.0),
+      bitcast<u32>(sp_rad), 0u, u32(clamp(ao * 255.0 + 0.5, 0.0, 255.0)), bitcast<u32>(wp.y), bitcast<u32>(wp.z)
+    );
+    return;
+  }
+
+  // Budget 4 (131072 .. 262144): Concentric Meadow/Shoreline Micro-LOD Rings (clean non-overlapping inner cutout!)
+  let mlid = lid - 131072u;
   var step_m: f32 = 0.032;
   var gx: i32 = 0;
   var gz: i32 = 0;
-  var half_n: i32 = 96;
-  var cell_n: u32 = 192u;
-  if (lid < 36864u) {
-    // Ring 0: Ultra-close 3.2cm pebble/gravel LOD (192x192 = +-3.0m around camera!)
+  var inner_cut: f32 = 0.0;
+  if (mlid < 36864u) {
+    // Ring 0: 192x192 at 3.2cm (+-3.07m)
     step_m = 0.032;
-    half_n = 96;
-    cell_n = 192u;
-    gx = i32(lid % cell_n) - half_n;
-    gz = i32(lid / cell_n) - half_n;
-  } else if (lid < 102400u) {
-    // Ring 1: Near 9.5cm rock/meadow LOD (256x256 = +-12.1m)
-    let r1 = lid - 36864u;
+    gx = i32(mlid % 192u) - 96;
+    gz = i32(mlid / 192u) - 96;
+    inner_cut = 0.0;
+  } else if (mlid < 102400u) {
+    // Ring 1: 256x256 at 9.5cm (+-12.16m, skips inside +-2.80m covered by Ring 0)
+    let r1 = mlid - 36864u;
     step_m = 0.095;
-    half_n = 128;
-    cell_n = 256u;
-    gx = i32(r1 & 255u) - half_n;
-    gz = i32(r1 >> 8u) - half_n;
+    gx = i32(r1 & 255u) - 128;
+    gz = i32(r1 >> 8u) - 128;
+    inner_cut = 2.80;
   } else {
-    // Ring 2: Mid 21cm valley LOD (400x400 = +-42m)
-    let r2 = lid - 102400u;
-    step_m = 0.21;
-    half_n = 200;
-    cell_n = 400u;
-    gx = i32(r2 % cell_n) - half_n;
-    gz = i32(r2 / cell_n) - half_n;
+    // Ring 2: 169x169 at 20cm (+-16.9m, skips inside +-11.5m covered by Ring 1)
+    let r2 = mlid - 102400u;
+    if (r2 >= 28561u) {
+      park_near_splat(out_id);
+      return;
+    }
+    step_m = 0.20;
+    gx = i32(r2 % 169u) - 84;
+    gz = i32(r2 / 169u) - 84;
+    inner_cut = 11.5;
   }
 
   let base_x = floor(focus_xz.x * (1.0 / step_m)) * step_m;
   let base_z = floor(focus_xz.y * (1.0 / step_m)) * step_m;
   let wx = base_x + f32(gx) * step_m;
   let wz = base_z + f32(gz) * step_m;
+  if (inner_cut > 0.0 && abs(wx - focus_xz.x) < inner_cut && abs(wz - focus_xz.y) < inner_cut) {
+    park_near_splat(out_id);
+    return;
+  }
   let rad = length(vec2<f32>(wx, wz - 2.0));
-  let out_id = 1310720u + lid;
   if (rad < 4.5 || rad > 46.0) {
-    // Park outside frustum if outside meadow/shoreline basin.
-    splats[out_id] = MoteSplat(bitcast<u32>(0.0), 0u, 0u, bitcast<u32>(0.001), 4u, 0u, bitcast<u32>(-500.0), bitcast<u32>(0.0));
+    park_near_splat(out_id);
     return;
   }
   let wy = caldera_shore_height(wx, wz);
@@ -1570,10 +1755,18 @@ fn cs_mote_gen_near_lod(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 
   const WGSL_MOTE_CLEAR = WGSL_MOTE_COMMON + /* wgsl */ `
+struct MoteWideWrite {
+  corners: u32,
+  count: atomic<u32>,
+  first: u32,
+  base: u32,
+  ids: array<u32>,
+};
 @group(0) @binding(0) var<uniform> u: MoteUniforms;
 @group(0) @binding(1) var<storage, read_write> seen: array<u32>;
 @group(0) @binding(2) var<storage, read_write> hull_depth: array<u32>;
 @group(0) @binding(3) var<storage, read_write> tie_count: array<u32>;
+@group(0) @binding(4) var<storage, read_write> wide: MoteWideWrite;
 
 @compute @workgroup_size(64)
 fn cs_mote_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1581,6 +1774,10 @@ fn cs_mote_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
   let idx = gid.x;
   if (idx == 0u) {
     tie_count[0] = 0u;
+    wide.corners = 6u;
+    atomicStore(&wide.count, 0u);
+    wide.first = 0u;
+    wide.base = 0u;
   }
   if (idx >= px_count) {
     return;
@@ -1667,6 +1864,13 @@ fn cs_mote_hull(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 
   const WGSL_MOTE_SPLAT = WGSL_MOTE_COMMON + /* wgsl */ `
+struct MoteWideWrite {
+  corners: u32,
+  count: atomic<u32>,
+  first: u32,
+  base: u32,
+  ids: array<u32>,
+};
 @group(0) @binding(0) var<uniform> u: MoteUniforms;
 @group(0) @binding(1) var<storage, read> pages: array<MotePage>;
 @group(0) @binding(2) var<storage, read> splats: array<MoteSplat>;
@@ -1674,6 +1878,16 @@ fn cs_mote_hull(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(0) @binding(4) var<storage, read_write> seen: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> ties: array<MoteTie>;
 @group(0) @binding(6) var<storage, read_write> tie_count: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> wide: MoteWideWrite;
+
+fn queue_wide_splat(id: u32) {
+  if (atomicLoad(&wide.count) < MOTE_MAX_WIDE_U) {
+    let wi = atomicAdd(&wide.count, 1u);
+    if (wi < MOTE_MAX_WIDE_U) {
+      wide.ids[wi] = id;
+    }
+  }
+}
 
 @compute @workgroup_size(64)
 fn cs_mote_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1683,17 +1897,57 @@ fn cs_mote_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let sp = splats[id];
   let pg = pages[sp.page_idx];
+  let is_caldera = pg.spacing_slide_cnt.w == 0xCA1D0000u;
+
+  // Skip coarse static macro splats cleanly replaced by the dynamic near-LOD micro-splat patch (pages[5]).
+  if (is_caldera && id < 1310720u) {
+    let meta_pg = pages[5];
+    if (id < 131072u) {
+      if (meta_pg.origin_size.z != 0) {
+        let u_n = ((f32(id & 511u) + 0.5) * (1.0 / 512.0)) * 2.0 - 1.0;
+        if (u_n > meta_pg.centre_reach.x + 0.015 && u_n < meta_pg.centre_reach.y - 0.015) {
+          return;
+        }
+      }
+    } else if (id >= 1103872u && id < 1185792u) {
+      let bi = i32((id - 1103872u) >> 12u);
+      if (bi == meta_pg.origin_size.x || bi == meta_pg.origin_size.y) {
+        return;
+      }
+    } else if (id >= 1185792u) {
+      let wx = bitcast<f32>(sp.place_slide);
+      let wz = bitcast<f32>(sp.reserved);
+      let rep_r = meta_pg.axis_spread.x;
+      if (abs(wx - meta_pg.centre_reach.z) < rep_r && abs(wz - meta_pg.centre_reach.w) < rep_r) {
+        return;
+      }
+    }
+  }
+
   let p_rel = mote_splat_world_rel(u, pg, sp);
   let n_w = mote_unpack_normal(sp.normal_rough);
   // Strict front-face culling: never let back-facing splats behind ridges bleed into silhouettes!
-  if (dot(n_w, p_rel) >= 0.01 * length(p_rel)) {
+  if (dot(n_w, p_rel) >= 0.0) {
     return;
   }
+
+  let spacing = select(
+    bitcast<f32>(pg.spacing_slide_cnt.x),
+    bitcast<f32>(sp.elder_look),
+    is_caldera && sp.elder_look != 0u
+  );
+  let radius_w = spacing * u.sun_radius.w * 1.15;
   let zc = dot(p_rel, u.ahead_near.xyz);
   let near_z = u.ahead_near.w;
-  if (zc <= near_z) {
+  if (zc + radius_w <= near_z) {
     return;
   }
+  // Any splat crossing or hugging the near plane goes straight to the hardware triangle wide pass (ZERO holes!).
+  if (zc <= radius_w * 1.05 + near_z) {
+    queue_wide_splat(id);
+    return;
+  }
+
   let focal = bitcast<f32>(u.eye_at_focal.w);
   let wf = u.right_width.w;
   let hf = u.up_height.w;
@@ -1701,14 +1955,8 @@ fn cs_mote_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
   let sx = wf * 0.5 + dot(p_rel, u.right_width.xyz) * focal * inv_z + u.shift_blend_haze.x;
   let sy = hf * 0.5 - dot(p_rel, u.up_height.xyz) * focal * inv_z + u.shift_blend_haze.y;
 
-  let spacing = select(
-    bitcast<f32>(pg.spacing_slide_cnt.x),
-    bitcast<f32>(sp.elder_look),
-    pg.spacing_slide_cnt.w == 0xCA1D0000u && sp.elder_look != 0u
-  );
-  let radius_w = spacing * u.sun_radius.w * 1.15;
-  let rad_px_max = clamp(radius_w * focal * inv_z, 0.72, 96.0);
-  // True foreshortened ellipse screen-space bounds (mote.gs splat.wgsl) — fast AND never clips discs into squares!
+  let rad_px_max = radius_w * focal * inv_z;
+  // Exact unclamped foreshortened ellipse screen-space bounds (mote.gs splat.wgsl).
   let n_r = dot(n_w, u.right_width.xyz);
   let n_u = dot(n_w, u.up_height.xyz);
   let n_a = dot(n_w, u.ahead_near.xyz);
@@ -1717,16 +1965,24 @@ fn cs_mote_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
   let fx = n_r - tilt_x * n_a;
   let fy = n_u - tilt_y * n_a;
   let nearest_z = max(near_z, zc - radius_w * sqrt(max(0.0, 1.0 - n_a * n_a)));
-  let rx = clamp(sqrt(max(0.0, 1.0 + tilt_x * tilt_x - fx * fx)) * radius_w * focal * (1.0 / nearest_z) + 1.0, 0.72, 96.0);
-  let ry = clamp(sqrt(max(0.0, 1.0 + tilt_y * tilt_y - fy * fy)) * radius_w * focal * (1.0 / nearest_z) + 1.0, 0.72, 96.0);
+  let rx_raw = sqrt(max(0.0, 1.0 + tilt_x * tilt_x - fx * fx)) * radius_w * focal * (1.0 / nearest_z) + 1.0;
+  let ry_raw = sqrt(max(0.0, 1.0 + tilt_y * tilt_y - fy * fy)) * radius_w * focal * (1.0 / nearest_z) + 1.0;
 
+  if (sx + rx_raw < 0.0 || sx - rx_raw >= wf || sy + ry_raw < 0.0 || sy - ry_raw >= hf) {
+    return;
+  }
+  // Never clamp wide close-up splats into square boxes — hand them to hardware triangle rasterizer (WGSL_MOTE_WIDE)!
+  if (rx_raw > 64.0 || ry_raw > 64.0) {
+    queue_wide_splat(id);
+    return;
+  }
+
+  let rx = max(rx_raw, 0.72);
+  let ry = max(ry_raw, 0.72);
   let x0 = i32(clamp(floor(sx - rx), 0.0, wf - 1.0));
   let x1 = i32(clamp(ceil(sx + rx), 0.0, wf - 1.0));
   let y0 = i32(clamp(floor(sy - ry), 0.0, hf - 1.0));
   let y1 = i32(clamp(ceil(sy + ry), 0.0, hf - 1.0));
-  if (sx + rx < 0.0 || sx - rx >= wf || sy + ry < 0.0 || sy - ry >= hf) {
-    return;
-  }
 
   let wi = i32(wf);
   let id_put = id | MOTE_PUT;
@@ -1793,6 +2049,150 @@ fn cs_mote_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
         tries = tries + 1u;
       }
     }
+  }
+}
+`;
+
+  const WGSL_MOTE_WIDE = WGSL_MOTE_COMMON + /* wgsl */ `
+struct MoteWideRead {
+  corners: u32,
+  count: u32,
+  first: u32,
+  base: u32,
+  ids: array<u32>,
+};
+@group(0) @binding(0) var<uniform> u: MoteUniforms;
+@group(0) @binding(1) var<storage, read> pages: array<MotePage>;
+@group(0) @binding(2) var<storage, read> splats: array<MoteSplat>;
+@group(0) @binding(3) var<storage, read> wide: MoteWideRead;
+@group(0) @binding(4) var<storage, read> hull_depth: array<u32>;
+@group(0) @binding(5) var<storage, read_write> seen: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> ties: array<MoteTie>;
+@group(0) @binding(7) var<storage, read_write> tie_count: array<atomic<u32>>;
+
+struct WideDisc {
+  @builtin(position) at: vec4<f32>,
+  @location(0) @interpolate(flat) p_rel: vec3<f32>,
+  @location(1) @interpolate(flat) n_w: vec3<f32>,
+  @location(2) @interpolate(flat) radius_w: f32,
+  @location(3) @interpolate(flat) id: u32,
+};
+
+@vertex
+fn vs_mote_wide(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> WideDisc {
+  var out: WideDisc;
+  if (i >= MOTE_MAX_WIDE_U) {
+    out.at = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    return out;
+  }
+  let id = wide.ids[i];
+  let sp = splats[id];
+  let pg = pages[sp.page_idx];
+  let p_rel = mote_splat_world_rel(u, pg, sp);
+  let n_w = mote_unpack_normal(sp.normal_rough);
+  let is_caldera = pg.spacing_slide_cnt.w == 0xCA1D0000u;
+  let spacing = select(
+    bitcast<f32>(pg.spacing_slide_cnt.x),
+    bitcast<f32>(sp.elder_look),
+    is_caldera && sp.elder_look != 0u
+  );
+  let radius_w = spacing * u.sun_radius.w * 1.15;
+
+  var q_arr = array<vec2<f32>, 6>(
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0),
+    vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0)
+  );
+  let q = q_arr[v];
+  var low = vec2<f32>(-1.0, -1.0);
+  var high = vec2<f32>(1.0, 1.0);
+  let zc = dot(p_rel, u.ahead_near.xyz);
+  let near_z = u.ahead_near.w;
+  if (zc > radius_w * 1.05 + near_z) {
+    let focal = bitcast<f32>(u.eye_at_focal.w);
+    let wf = u.right_width.w;
+    let hf = u.up_height.w;
+    let side = vec2<f32>(dot(p_rel, u.right_width.xyz), dot(p_rel, u.up_height.xyz));
+    let scale = vec2<f32>(2.0 * focal * (1.0 / wf), 2.0 * focal * (1.0 / hf));
+    let a = (side - vec2<f32>(radius_w)) * scale;
+    let b = (side + vec2<f32>(radius_w)) * scale;
+    let inv_near = 1.0 / (zc - radius_w);
+    let inv_far = 1.0 / (zc + radius_w);
+    let shifted = vec2<f32>(2.0 * u.shift_blend_haze.x * (1.0 / wf), -2.0 * u.shift_blend_haze.y * (1.0 / hf));
+    low = max(low, min(a * inv_near, a * inv_far) + shifted);
+    high = min(high, max(b * inv_near, b * inv_far) + shifted);
+  }
+  if (dot(n_w, p_rel) >= 0.0 || low.x >= high.x || low.y >= high.y) {
+    out.at = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    return out;
+  }
+  out.at = vec4<f32>(mix(low, high, q * 0.5 + vec2<f32>(0.5)), 0.5, 1.0);
+  out.p_rel = p_rel;
+  out.n_w = n_w;
+  out.radius_w = radius_w;
+  out.id = id;
+  return out;
+}
+
+@fragment
+fn fs_mote_wide(inp: WideDisc, @builtin(sample_mask) covered: u32) {
+  if (covered == 0u) {
+    return;
+  }
+  let wf = u.right_width.w;
+  let hf = u.up_height.w;
+  let px = u32(inp.at.x);
+  let py = u32(inp.at.y);
+  if (px >= u32(wf) || py >= u32(hf)) {
+    return;
+  }
+  let inv_focal = 1.0 / bitcast<f32>(u.eye_at_focal.w);
+  let sx_n = (inp.at.x - wf * 0.5 - u.shift_blend_haze.x) * inv_focal;
+  let sy_n = (hf * 0.5 + u.shift_blend_haze.y - inp.at.y) * inv_focal;
+  let ray = u.ahead_near.xyz + u.right_width.xyz * sx_n + u.up_height.xyz * sy_n;
+  let slope = dot(inp.n_w, ray);
+  if (slope > -0.02) {
+    return;
+  }
+  let t_plane = dot(inp.n_w, inp.p_rel) * (1.0 / slope);
+  if (t_plane <= u.ahead_near.w) {
+    return;
+  }
+  let off = ray * t_plane - inp.p_rel;
+  if (dot(off, off) > inp.radius_w * inp.radius_w) {
+    return;
+  }
+  let key = bitcast<u32>(1.0 / t_plane);
+  let pidx = py * u32(wf) + px;
+  if (key < hull_depth[pidx]) {
+    return;
+  }
+  let base = pidx * 2u;
+  if (atomicLoad(&seen[base + 1u]) > key) {
+    return;
+  }
+  let before = atomicMax(&seen[base + 1u], key);
+  if (before > key) {
+    return;
+  }
+  let id_put = inp.id | MOTE_PUT;
+  if (before == key) {
+    let ti = atomicAdd(&tie_count[0], 1u);
+    if (ti < MOTE_MAX_TIES_U) {
+      ties[ti] = MoteTie(pidx, id_put, key, 0u);
+    }
+    return;
+  }
+  var tries: u32 = 0u;
+  loop {
+    if (atomicLoad(&seen[base + 1u]) != key || tries >= 8u) {
+      break;
+    }
+    let cur = atomicLoad(&seen[base]);
+    let res = atomicCompareExchangeWeak(&seen[base], cur, id_put);
+    if (res.exchanged) {
+      break;
+    }
+    tries = tries + 1u;
   }
 }
 `;
@@ -2040,7 +2440,9 @@ fn cs_mote_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let ground_f = clamp(0.5 - n.y * 0.5, 0.0, 1.0) * ao;
     let direct = sun_tint * (ndl * shadow * 2.15);
-    let grain = select(1.0, 1.0 + (mote_hash_f(wpos.xz * 7.3 + vec2<f32>(wpos.y * 5.1, 0.0)) - 0.5) * 0.14, is_caldera);
+    let g_lo = mote_vnoise(wpos.xz * 6.5 + vec2<f32>(wpos.y * 5.0, 0.0));
+    let g_hi = mote_vnoise(wpos.xz * 22.0 + vec2<f32>(wpos.y * 19.0, 1.7));
+    let grain = select(1.0, 1.0 + ((g_lo * 0.65 + g_hi * 0.35) - 0.5) * 0.18, is_caldera);
     col = (albedo * grain) * (direct + sky_amb + bounce_col * ground_f) + spec + rim;
 
     // Distance-gated aerial haze: razor-crisp foreground/arch, layered dusk mist only on distant peaks!
@@ -3779,6 +4181,7 @@ vec3 btAgx(vec3 colorIn) {
     const shaderMoteClear = device.createShaderModule({ label: "vl_mote_clear", code: WGSL_MOTE_CLEAR });
     const shaderMoteHull = device.createShaderModule({ label: "vl_mote_hull", code: WGSL_MOTE_HULL });
     const shaderMoteSplat = device.createShaderModule({ label: "vl_mote_splat", code: WGSL_MOTE_SPLAT });
+    const shaderMoteWide = device.createShaderModule({ label: "vl_mote_wide", code: WGSL_MOTE_WIDE });
     const shaderMoteTies = device.createShaderModule({ label: "vl_mote_ties", code: WGSL_MOTE_TIES });
     const shaderMoteShade = device.createShaderModule({ label: "vl_mote_shade", code: WGSL_MOTE_SHADE });
     const shaderMoteFilter = device.createShaderModule({ label: "vl_mote_filter", code: WGSL_MOTE_FILTER });
@@ -3793,7 +4196,7 @@ vec3 btAgx(vec3 colorIn) {
       ["vl_inst", shaderInst], ["vl_compute", shaderCompute], ["vl_ssao", shaderSsao],
       ["vl_bloom_extract", shaderExtract], ["vl_bloom_blur", shaderBlur], ["vl_composite", shaderComp],
       ["vl_ui_rich", shaderUiRich], ["vl_font_sdf", shaderFont], ["vl_2d", shader2d],
-      ["vl_mote_gen", shaderMoteGen], ["vl_mote_near", shaderMoteNear], ["vl_mote_clear", shaderMoteClear], ["vl_mote_hull", shaderMoteHull], ["vl_mote_splat", shaderMoteSplat],
+      ["vl_mote_gen", shaderMoteGen], ["vl_mote_near", shaderMoteNear], ["vl_mote_clear", shaderMoteClear], ["vl_mote_hull", shaderMoteHull], ["vl_mote_splat", shaderMoteSplat], ["vl_mote_wide", shaderMoteWide],
       ["vl_mote_ties", shaderMoteTies], ["vl_mote_shade", shaderMoteShade], ["vl_mote_filter", shaderMoteFilter],
       ["vl_mote_present", shaderMotePresent],
       ["vl_bt_init", shaderBtInit], ["vl_bt_flux", shaderBtFlux], ["vl_bt_depth", shaderBtDepth], ["vl_bt_render", shaderBtRender],
@@ -4233,8 +4636,9 @@ vec3 btAgx(vec3 colorIn) {
       }
     }
 
-    // --- Mote Compute Pipeline (strict WGSL 1.0, nearest32 CAS + ties + gap close + bilateral + TAA + AgX) ---
+    // --- Mote Compute Pipeline (strict WGSL 1.0, nearest32 CAS + wide hardware pass + ties + gap close + bilateral + TAA + AgX) ---
     if (hasErrorScope) device.pushErrorScope("validation");
+    const vertStage = (typeof GPUShaderStage !== "undefined" ? GPUShaderStage.VERTEX : 1);
     const uboStage = (typeof GPUShaderStage !== "undefined" ? GPUShaderStage.COMPUTE | GPUShaderStage.FRAGMENT : 6);
     const fragStage = (typeof GPUShaderStage !== "undefined" ? GPUShaderStage.FRAGMENT : 2);
     const makeMoteBgl = (entries) => device.createBindGroupLayout({ entries });
@@ -4248,6 +4652,7 @@ vec3 btAgx(vec3 colorIn) {
       { binding: 1, visibility: computeStage, buffer: { type: "storage" } },
       { binding: 2, visibility: computeStage, buffer: { type: "storage" } },
       { binding: 3, visibility: computeStage, buffer: { type: "storage" } },
+      { binding: 4, visibility: computeStage, buffer: { type: "storage" } },
     ]);
     const bglMoteHull = makeMoteBgl([
       { binding: 0, visibility: computeStage, buffer: { type: "uniform" } },
@@ -4262,6 +4667,17 @@ vec3 btAgx(vec3 colorIn) {
       { binding: 4, visibility: computeStage, buffer: { type: "storage" } },
       { binding: 5, visibility: computeStage, buffer: { type: "storage" } },
       { binding: 6, visibility: computeStage, buffer: { type: "storage" } },
+      { binding: 7, visibility: computeStage, buffer: { type: "storage" } },
+    ]);
+    const bglMoteWide = makeMoteBgl([
+      { binding: 0, visibility: vertStage | fragStage, buffer: { type: "uniform" } },
+      { binding: 1, visibility: vertStage, buffer: { type: "read-only-storage" } },
+      { binding: 2, visibility: vertStage, buffer: { type: "read-only-storage" } },
+      { binding: 3, visibility: vertStage, buffer: { type: "read-only-storage" } },
+      { binding: 4, visibility: fragStage, buffer: { type: "read-only-storage" } },
+      { binding: 5, visibility: fragStage, buffer: { type: "storage" } },
+      { binding: 6, visibility: fragStage, buffer: { type: "storage" } },
+      { binding: 7, visibility: fragStage, buffer: { type: "storage" } },
     ]);
     const bglMoteTies = makeMoteBgl([
       { binding: 0, visibility: computeStage, buffer: { type: "uniform" } },
@@ -4295,6 +4711,13 @@ vec3 btAgx(vec3 colorIn) {
     const pipeMoteClear = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteClear] }), compute: { module: shaderMoteClear, entryPoint: "cs_mote_clear" } });
     const pipeMoteHull = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteHull] }), compute: { module: shaderMoteHull, entryPoint: "cs_mote_hull" } });
     const pipeMoteSplat = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteSplat] }), compute: { module: shaderMoteSplat, entryPoint: "cs_mote_splat" } });
+    const pipeMoteWide = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteWide] }),
+      vertex: { module: shaderMoteWide, entryPoint: "vs_mote_wide" },
+      fragment: { module: shaderMoteWide, entryPoint: "fs_mote_wide", targets: [] },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "always" },
+    });
     const pipeMoteTies = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteTies] }), compute: { module: shaderMoteTies, entryPoint: "cs_mote_ties" } });
     const pipeMoteShade = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteShade] }), compute: { module: shaderMoteShade, entryPoint: "cs_mote_shade" } });
     const pipeMoteFilter = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteFilter] }), compute: { module: shaderMoteFilter, entryPoint: "cs_mote_filter" } });
@@ -4320,12 +4743,14 @@ vec3 btAgx(vec3 colorIn) {
     const moteChartABuf = device.createBuffer({ size: 4096 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     const moteTiesBuf = device.createBuffer({ size: MOTE_MAX_TIES * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     const moteTieCountBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const moteWideBuf = device.createBuffer({ size: 16 + MOTE_MAX_WIDE * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
     const moteDimsScratch = new Uint32Array(4);
 
     let moteW = 0; let moteH = 0; let moteSceneVer = -1; let moteHistParity = 0;
     let moteSeenBuf = null; let moteHullDepthBuf = null; let moteHdrBuf = null;
     let moteHistA = null; let moteHistB = null; let moteOutBuf = null;
-    let bgMoteClear = null; let bgMoteHull = null; let bgMoteSplat = null;
+    let moteWideDepthTex = null; let moteWideDepthView = null;
+    let bgMoteClear = null; let bgMoteHull = null; let bgMoteSplat = null; let bgMoteWide = null;
     let bgMoteTies = null; let bgMoteShade = null; let bgMoteFilter0 = null;
     let bgMoteFilter1 = null; let bgMotePresent = null;
 
@@ -4334,7 +4759,7 @@ vec3 btAgx(vec3 colorIn) {
       const mh = Math.max(64, Math.min(MOTE_MAX_H, h));
       if (mw === moteW && mh === moteH && moteSeenBuf) return;
       moteW = mw; moteH = mh;
-      [moteSeenBuf, moteHullDepthBuf, moteHdrBuf, moteHistA, moteHistB, moteOutBuf].forEach((b) => b && b.destroy());
+      [moteSeenBuf, moteHullDepthBuf, moteHdrBuf, moteHistA, moteHistB, moteOutBuf, moteWideDepthTex].forEach((b) => b && b.destroy());
       const px = mw * mh;
       moteSeenBuf = device.createBuffer({ size: px * 8, usage: GPUBufferUsage.STORAGE });
       moteHullDepthBuf = device.createBuffer({ size: px * 4, usage: GPUBufferUsage.STORAGE });
@@ -4342,11 +4767,14 @@ vec3 btAgx(vec3 colorIn) {
       moteHistA = device.createBuffer({ size: px * 16, usage: GPUBufferUsage.STORAGE });
       moteHistB = device.createBuffer({ size: px * 16, usage: GPUBufferUsage.STORAGE });
       moteOutBuf = device.createBuffer({ size: px * 4, usage: GPUBufferUsage.STORAGE });
+      moteWideDepthTex = device.createTexture({ size: [mw, mh], format: "depth32float", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      moteWideDepthView = moteWideDepthTex.createView();
       bgMoteClear = device.createBindGroup({ layout: bglMoteClear, entries: [
         { binding: 0, resource: { buffer: moteUboBuf } },
         { binding: 1, resource: { buffer: moteSeenBuf } },
         { binding: 2, resource: { buffer: moteHullDepthBuf } },
         { binding: 3, resource: { buffer: moteTieCountBuf } },
+        { binding: 4, resource: { buffer: moteWideBuf } },
       ]});
       bgMoteHull = device.createBindGroup({ layout: bglMoteHull, entries: [
         { binding: 0, resource: { buffer: moteUboBuf } },
@@ -4361,6 +4789,17 @@ vec3 btAgx(vec3 colorIn) {
         { binding: 4, resource: { buffer: moteSeenBuf } },
         { binding: 5, resource: { buffer: moteTiesBuf } },
         { binding: 6, resource: { buffer: moteTieCountBuf } },
+        { binding: 7, resource: { buffer: moteWideBuf } },
+      ]});
+      bgMoteWide = device.createBindGroup({ layout: bglMoteWide, entries: [
+        { binding: 0, resource: { buffer: moteUboBuf } },
+        { binding: 1, resource: { buffer: motePagesBuf } },
+        { binding: 2, resource: { buffer: moteSplatsBuf } },
+        { binding: 3, resource: { buffer: moteWideBuf } },
+        { binding: 4, resource: { buffer: moteHullDepthBuf } },
+        { binding: 5, resource: { buffer: moteSeenBuf } },
+        { binding: 6, resource: { buffer: moteTiesBuf } },
+        { binding: 7, resource: { buffer: moteTieCountBuf } },
       ]});
       bgMoteTies = device.createBindGroup({ layout: bglMoteTies, entries: [
         { binding: 0, resource: { buffer: moteUboBuf } },
@@ -4655,19 +5094,34 @@ vec3 btAgx(vec3 colorIn) {
           cp.setPipeline(pipeMoteSplat); cp.setBindGroup(0, bgMoteSplat);
           cp.dispatchWorkgroups(256, Math.ceil(activeSplats / 16384), 1);
         }
-        cp.setPipeline(pipeMoteTies); cp.setBindGroup(0, bgMoteTies);
-        cp.dispatchWorkgroups(Math.ceil(MOTE_MAX_TIES / 64), 1, 1);
-        cp.setPipeline(pipeMoteShade); cp.setBindGroup(0, bgMoteShade);
-        cp.dispatchWorkgroups(Math.ceil(moteW / 8), Math.ceil(moteH / 8), 1);
-        cp.setPipeline(pipeMoteFilter); cp.setBindGroup(0, moteHistParity === 0 ? bgMoteFilter0 : bgMoteFilter1);
-        cp.dispatchWorkgroups(Math.ceil(moteW / 8), Math.ceil(moteH / 8), 1);
         cp.end();
+
+        // Hardware triangle rasterizer for wide/ultra-close splats (ZERO square bbox clipping, ZERO near-plane holes!).
+        if (activeSplats > 0) {
+          const rpWide = enc.beginRenderPass({
+            colorAttachments: [],
+            depthStencilAttachment: { view: moteWideDepthView, depthReadOnly: true },
+          });
+          rpWide.setPipeline(pipeMoteWide);
+          rpWide.setBindGroup(0, bgMoteWide);
+          rpWide.drawIndirect(moteWideBuf, 0);
+          rpWide.end();
+        }
+
+        const cp2 = enc.beginComputePass();
+        cp2.setPipeline(pipeMoteTies); cp2.setBindGroup(0, bgMoteTies);
+        cp2.dispatchWorkgroups(Math.ceil(MOTE_MAX_TIES / 64), 1, 1);
+        cp2.setPipeline(pipeMoteShade); cp2.setBindGroup(0, bgMoteShade);
+        cp2.dispatchWorkgroups(Math.ceil(moteW / 8), Math.ceil(moteH / 8), 1);
+        cp2.setPipeline(pipeMoteFilter); cp2.setBindGroup(0, moteHistParity === 0 ? bgMoteFilter0 : bgMoteFilter1);
+        cp2.dispatchWorkgroups(Math.ceil(moteW / 8), Math.ceil(moteH / 8), 1);
+        cp2.end();
         moteHistParity ^= 1;
 
         const rp = enc.beginRenderPass({ colorAttachments: [{ view: swapView, loadOp: "clear", clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: "store" }] });
         rp.setPipeline(pipeMotePresent); rp.setBindGroup(0, bgMotePresent); rp.draw(3); rp.end();
         device.queue.submit([enc.finish()]);
-        return { draws: needGen ? 8 : 7, tris: activeSplats };
+        return { draws: needGen ? 9 : 8, tris: activeSplats };
       },
       render(frame) {
         if (disposed || failed) return { draws: 0, tris: 0 };
@@ -4855,7 +5309,7 @@ vec3 btAgx(vec3 colorIn) {
         [depthTex, depthPreTex, msaaColorTex, msaaDepthTex, hdrTex, ssaoTex, bloomA, bloomB].forEach((t) => t && t.destroy());
         [csmTex, texAlbedo, texNormal, texMr, texAo, texEmissive, texFont].forEach((t) => t.destroy());
         [uniformBuf, csmBuf, ssaoBuf, mblurBuf, postBuf, blurHBuf, blurVBuf, uiVpBuf, cubeVbo, cubeIbo, instVbo, terrainVbo, particleBuf, simBuf, fontVbo, fontIbo, vbo3d, ibo3d, iboWire, vbo2d, ibo2d].forEach((b) => b.destroy());
-        [moteUboBuf, moteDimsBuf, motePagesBuf, moteSplatsBuf, moteHullsBuf, moteChartHBuf, moteChartABuf, moteTiesBuf, moteTieCountBuf, moteSeenBuf, moteHullDepthBuf, moteHdrBuf, moteHistA, moteHistB, moteOutBuf].forEach((b) => b && b.destroy());
+        [moteUboBuf, moteDimsBuf, motePagesBuf, moteSplatsBuf, moteHullsBuf, moteChartHBuf, moteChartABuf, moteTiesBuf, moteTieCountBuf, moteWideBuf, moteSeenBuf, moteHullDepthBuf, moteHdrBuf, moteHistA, moteHistB, moteOutBuf, moteWideDepthTex].forEach((b) => b && b.destroy());
         [btUboBuf, btCamBuf, btBuoysBuf, btSceneBuf, btTerrainBuf, btStateA, btStateB, btFluxA, btFluxB].forEach((b) => b && b.destroy());
         csmTileBufs.forEach((b) => b.destroy());
         uiQuadBufs.forEach((b) => b.destroy());
