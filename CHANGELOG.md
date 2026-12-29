@@ -6,7 +6,7 @@ All notable changes to **Vogelleiche** are recorded here.
 
 - **Pure-Blood GPU contract & SPIR-V 1.3 emitter (`caps: []`, 0 `std.Unsafe`)**:
   - `vogelleiche_render/src/gpu_frame.blood`: `GpuVertex3d` (48B LE), `GpuVertex2d` (32B LE), `GpuSceneUniforms` (176B std140), `GpuDrawRange`, `GpuFramePacket`, `GpuDeviceInfo`, `GpuRenderStats`, `GpuError`, and `mesh_to_gpu_vertices`.
-  - `vogelleiche_shader/src/spirv.blood`: `SpirvBuilder`, `validate_spirv`, and 5 `spirv-val --target-env vulkan1.2`-verified modules (`pbr_3d_{vert,frag}_spv`, `quad_2d_{vert,frag}_spv`, `compute_scale_spv`).
+  - `vogelleiche_shader/src/spirv.blood`: `SpirvBuilder`, `validate_spirv`, and 5 modules (`pbr_3d_{vert,frag}_spv`, `quad_2d_{vert,frag}_spv`, `compute_scale_spv`), checked by `validate_spirv` in tests and verified with external `spirv-val --target-env vulkan1.2`.
 - **Native Linux Vulkan 1.2+ backend (`crates/vogelleiche_gpu_vulkan`)**:
   - Isolated C11 FFI crate (`dlopen("libvulkan.so.1")` + `VL_VULKAN_LOADER`, X11/XWayland + Wayland swapchain, generation-tagged handles).
   - Offscreen RGBA8 + `D32_SFLOAT` depth render pass, multi-draw `GpuDrawRange`, compute shader dispatch, and interactive `VulkanWindow` pumping `vogelleiche_winit.RawPlatformEvent`.
