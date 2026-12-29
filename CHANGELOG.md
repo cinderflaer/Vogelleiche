@@ -4,22 +4,21 @@ All notable changes to **Vogelleiche** are recorded here.
 
 ## `feat/gpu-support`: Real Hardware GPU Support (Vulkan 1.2+ & WebGPU/WebGL2)
 
-- **Pure-Blood GPU contract & SPIR-V 1.3 emitter (`caps: []`, 0 `std.Unsafe`)**:
-  - `vogelleiche_render/src/gpu_frame.blood`: `GpuVertex3d` (48B LE), `GpuVertex2d` (32B LE), `GpuSceneUniforms` (176B std140), `GpuDrawRange`, `GpuFramePacket`, `GpuDeviceInfo`, `GpuRenderStats`, `GpuError`, and `mesh_to_gpu_vertices`.
-  - `vogelleiche_shader/src/spirv.blood`: `SpirvBuilder`, `validate_spirv`, and 5 modules (`pbr_3d_{vert,frag}_spv`, `quad_2d_{vert,frag}_spv`, `compute_scale_spv`), checked by `validate_spirv` in tests and verified with external `spirv-val --target-env vulkan1.2`.
-- **Native Linux Vulkan 1.2+ backend (`crates/vogelleiche_gpu_vulkan`)**:
-  - Isolated C11 FFI crate (`dlopen("libvulkan.so.1")` + `VL_VULKAN_LOADER`, X11/XWayland + Wayland swapchain, generation-tagged handles).
-  - Offscreen RGBA8 + `D32_SFLOAT` depth render pass, multi-draw `GpuDrawRange`, compute shader dispatch, and interactive `VulkanWindow` pumping `vogelleiche_winit.RawPlatformEvent`.
-  - Verified live on `AMD Radeon RX 9060 XT (RADV GFX1200)` (`16304 MiB VRAM`, Vulkan API `1.4.363`, `compute_scale` `1024` elements `max_err=0.0`).
+- **Pure-Blood GPU contracts, SPIR-V 1.3 emitter & WGSL→SPIR-V compiler (`caps: []`, 0 `std.Unsafe`)**:
+  - `vogelleiche_render`: `gpu_frame.blood` (`GpuVertex3d` 48B, `GpuVertex2d` 32B, `GpuSceneUniforms` 176B std140, `GpuFramePacket`), `gpu_texture.blood` (`GpuTextureData`, `GpuSamplerDesc`, `GpuMaterialMaps`, `GpuShadowUniforms` 80B, procedural textures/atlases), `gpu_post.blood` (`Rgba16Float`, `GpuPostProcessUniforms` 64B, `GpuRenderGraphPlan`, `GpuUiQuad`, `GpuGlyphAtlasBridge`), and `gpu_compute.blood` (`GpuInstanceData` 80B, `GpuSkinVertex3d` 80B, `GpuBonePalette`, `GpuParticle` 64B, `GpuCullSphere`/`GpuCullUniforms`).
+  - `vogelleiche_shader`: `spirv.blood` (fixed `OpFOrd*` opcodes `184`/`186`/`188`), `spirv_p2..p5.blood`, and `wgsl_to_spirv.blood` (pure-Blood WGSL/WESL→SPIR-V 1.3 compiler). `24` modules verified externally via `spirv-val --target-env vulkan1.2` in `vsection`; added `scripts/verify-spirv.sh` and `.github/workflows/gpu-ci.yml`.
+- **Native Linux Vulkan 1.2+ backend (`crates/vogelleiche_gpu_vulkan`, `6,735` C11 LOC)**:
+  - Isolated C11 FFI crate (`csrc/vl_vulkan.c` `5,384`L + `csrc/vl_vulkan_p34.inc` `1,351`L; `dlopen("libvulkan.so.1")` + `VL_VULKAN_LOADER`, X11/XWayland + Wayland swapchain, compile-only `#ifdef` hooks for Win32/macOS/Android).
+  - Fixed all 8 `#25` audit defects (fence reset/wait ordering, truncated UBO reject, `INT32_MAX` & index-vs-`vcount` bounds, partial DSL/layout rollback, Wayland NULL checks + xdg-shell `destroy`, `vkFreeCommandBuffers` leak, swapchain return checks, UTF-8 title truncation).
+  - Textures/mipmaps, `1024×1024` `D32_SFLOAT` PCF shadows, scissored sprites, HDR16F (`R16G16B16A16_SFLOAT` w/ RGBA8 fallback) Bloom/FXAA/AgX, R8 glyph SDF UI, hardware instancing, 4-bone GPU skinning, compute particles, compute frustum culling, and live `compile_wgsl_to_spirv` execution verified on `AMD Radeon RX 9060 XT (RADV GFX1200)` (`16304 MiB VRAM`, Vulkan API `1.4.363`).
 - **WebAssembly WebGPU + WebGL2 backend (`crates/vogelleiche_web`, `examples/web_demos`, `web/`)**:
-  - Zero-alloc `@repr(C)` `GpuStream` (499,936B) matching the shared GPU contract across all 3 browser demos.
-  - `web/vogelleiche_gpu.js` providing WebGPU (WGSL GGX PBR + `depth24plus` + 2D HUD), automatic WebGL2 (GLSL ES 3.00) fallback, and explicit CPU Canvas toggle.
-  - Rebuilt `web/dist/vogelleiche_demos.wasm` (`126,355` bytes / `123.4 KB`).
+  - Zero-alloc `GpuStream`, procedural texture/atlas mipmaps, `1024×1024` `depth32float` PCF shadows, HDR16F Bloom/FXAA/ACES-AgX toggles, hardware instancing, WebGPU `@compute` particles, GPU font atlas, and status-pill overlap fix.
+  - Rebuilt `web/dist/vogelleiche_demos.wasm` (`137,217` bytes / `134.0 KB`, 0 imports).
 - **SDK & examples**:
   - Added pure-Blood `Game.build_gpu_frame_packet` to `crates/vogelleiche` (kept `caps: [.Stdio]`).
-  - Added `examples/gpu_showcase` (hardware GPU detection, 8-mesh PBR scene, `compute_scale` check, `--window` at `314` avg FPS on RX 9060 XT, `--cpu` fallback).
-  - Upgraded `pbr_3d_scene`, `space_arcade`, and `blood_arena` (`305` avg FPS live Vulkan 3D window) with `--gpu`, `--window`, and `--cpu`.
-- **Verified workspace gate**: `73` library packages (`72/73` `caps: []`), `8` examples, `627` `.blood` files (`163,251` LOC), `168` `.wesl` shaders (`28,346` lines), `0` `std.Unsafe` code references, `597/597` tests passing (`blood test --all-reaching`), `blood check` ok.
+  - Added `examples/gpu_showcase` (`--gpu`, `--hdr`, `--p34`, `--compute`, `--window` at `314` avg FPS on RX 9060 XT, `--cpu`).
+  - Upgraded `pbr_3d_scene`, `space_arcade` (scissored sprite atlas), and `blood_arena` (`305` avg FPS live Vulkan 3D window) with `--gpu`, `--window`, and `--cpu`.
+- **Verified workspace gate**: `73` library packages (`72/73` `caps: []`), `8` examples, `648` `.blood` files (`171,225` LOC), `168` `.wesl` shaders (`28,346` lines), `6,735` C11 lines, `0` `std.Unsafe` code references, `622/622` tests passing (`blood test --all-reaching`), `blood check` ok, `blood lint` exit 0 (0 warnings).
 
 ## `v0.21.0`: Pure-Blood Simulation, World, Media & Tooling (Fyrox-Port Expansion)
 
