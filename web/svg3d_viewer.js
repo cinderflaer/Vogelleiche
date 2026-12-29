@@ -3,9 +3,9 @@
 
   const V3P_MAGIC = 0x31503356; // "V3P1" little-endian
   const DEFAULT_CREASE_DEG = 32.0;
-  const PATCHES_PER_ROW = 256; // 256 * 6 = 1536 px wide RGBA32F (fits 2048+ GPUs)
-  const MAX_TOTAL_DOTS = 2800000;
-  const MAX_REFL_DOTS = 420000;
+  const PATCHES_PER_ROW = 128; // 128 * 9 = 1152 px wide RGBA32F (fits 2048+ GPUs)
+  const MAX_TOTAL_DOTS = 1150000;
+  const MAX_REFL_DOTS = 280000;
 
   // Subdivision tiers (triangular lattice K = (S+1)*(S+2)/2 points/patch)
   const DOT_TIERS = [
@@ -368,8 +368,74 @@
       spheres[so + 3] = maxEdge;
     }
 
+    // Weld shared vertex positions (separately for sculpture & pedestal) to produce
+    // crease-agnostic smoothN0/1/2 for crack-free PN-Triangle geometry positions while
+    // keeping exact 32-deg crease-split n0/n1/n2 for razor-sharp CNC bevel shading!
+    function computeWeldedSmoothNormals(arr, startPatch, endPatch) {
+      const accum = new Map();
+      for (let i = startPatch; i < endPatch; i++) {
+        const o = i * 18;
+        const p0x = arr[o + 0], p0y = arr[o + 1], p0z = arr[o + 2];
+        const p1x = arr[o + 3], p1y = arr[o + 4], p1z = arr[o + 5];
+        const p2x = arr[o + 6], p2y = arr[o + 7], p2z = arr[o + 8];
+        const ux = p1x - p0x, uy = p1y - p0y, uz = p1z - p0z;
+        const vx = p2x - p0x, vy = p2y - p0y, vz = p2z - p0z;
+        let fnx = uy * vz - uz * vy;
+        let fny = uz * vx - ux * vz;
+        let fnz = ux * vy - uy * vx;
+        const fl = Math.hypot(fnx, fny, fnz);
+        if (fl < 1e-10) continue;
+        // Weight by triangle area (raw cross-product) for clean curvature continuity
+        for (let v = 0; v < 3; v++) {
+          const vx0 = arr[o + v * 3 + 0];
+          const vy0 = arr[o + v * 3 + 1];
+          const vz0 = arr[o + v * 3 + 2];
+          const key = `${Math.round(vx0 * 1e5)},${Math.round(vy0 * 1e5)},${Math.round(vz0 * 1e5)}`;
+          let acc = accum.get(key);
+          if (!acc) {
+            acc = [0.0, 0.0, 0.0];
+            accum.set(key, acc);
+          }
+          acc[0] += fnx;
+          acc[1] += fny;
+          acc[2] += fnz;
+        }
+      }
+      const out = new Float32Array((endPatch - startPatch) * 9);
+      for (let i = startPatch; i < endPatch; i++) {
+        const o = i * 18;
+        const d = (i - startPatch) * 9;
+        for (let v = 0; v < 3; v++) {
+          const vx0 = arr[o + v * 3 + 0];
+          const vy0 = arr[o + v * 3 + 1];
+          const vz0 = arr[o + v * 3 + 2];
+          const key = `${Math.round(vx0 * 1e5)},${Math.round(vy0 * 1e5)},${Math.round(vz0 * 1e5)}`;
+          const acc = accum.get(key);
+          if (acc) {
+            const len = Math.hypot(acc[0], acc[1], acc[2]);
+            if (len > 1e-8) {
+              out[d + v * 3 + 0] = acc[0] / len;
+              out[d + v * 3 + 1] = acc[1] / len;
+              out[d + v * 3 + 2] = acc[2] / len;
+              continue;
+            }
+          }
+          // Degenerate fallback: use patch's own crease-split normal
+          out[d + v * 3 + 0] = arr[o + 9 + v * 3 + 0];
+          out[d + v * 3 + 1] = arr[o + 9 + v * 3 + 1];
+          out[d + v * 3 + 2] = arr[o + 9 + v * 3 + 2];
+        }
+      }
+      return out;
+    }
+
+    const smoothNormals = new Float32Array(totalCount * 9);
+    smoothNormals.set(computeWeldedSmoothNormals(patches, 0, sculpCount), 0);
+    smoothNormals.set(computeWeldedSmoothNormals(patches, sculpCount, totalCount), sculpCount * 9);
+
     return {
       patches,
+      smoothNormals,
       matFlags,
       patchCount: totalCount,
       sculpPatchCount: sculpCount,
@@ -959,15 +1025,17 @@ vec3 safeNorm(vec3 v, vec3 fallback) {
 void evalVlachosPN(
   vec3 p0, vec3 p1, vec3 p2,
   vec3 n0, vec3 n1, vec3 n2,
+  vec3 sn0, vec3 sn1, vec3 sn2,
   float u, float v, float w,
   out vec3 outPos, out vec3 outNrm
 ) {
-  vec3 b210 = (2.0 * p0 + p1 - dot(p1 - p0, n0) * n0) / 3.0;
-  vec3 b120 = (2.0 * p1 + p0 - dot(p0 - p1, n1) * n1) / 3.0;
-  vec3 b021 = (2.0 * p1 + p2 - dot(p2 - p1, n1) * n1) / 3.0;
-  vec3 b012 = (2.0 * p2 + p1 - dot(p1 - p2, n2) * n2) / 3.0;
-  vec3 b102 = (2.0 * p2 + p0 - dot(p0 - p2, n2) * n2) / 3.0;
-  vec3 b201 = (2.0 * p0 + p2 - dot(p2 - p0, n0) * n0) / 3.0;
+  // Position uses position-welded smoothN -> bit-identical shared edges (ZERO cracks!)
+  vec3 b210 = (2.0 * p0 + p1 - dot(p1 - p0, sn0) * sn0) / 3.0;
+  vec3 b120 = (2.0 * p1 + p0 - dot(p0 - p1, sn1) * sn1) / 3.0;
+  vec3 b021 = (2.0 * p1 + p2 - dot(p2 - p1, sn1) * sn1) / 3.0;
+  vec3 b012 = (2.0 * p2 + p1 - dot(p1 - p2, sn2) * sn2) / 3.0;
+  vec3 b102 = (2.0 * p2 + p0 - dot(p0 - p2, sn2) * sn2) / 3.0;
+  vec3 b201 = (2.0 * p0 + p2 - dot(p2 - p0, sn0) * sn0) / 3.0;
   vec3 E = (b210 + b120 + b021 + b012 + b102 + b201) / 6.0;
   vec3 V = (p0 + p1 + p2) / 3.0;
   vec3 b111 = E + (E - V) * 0.5;
@@ -977,6 +1045,7 @@ void evalVlachosPN(
                 + b021 * u * u * v + b102 * w * v * v + b012 * u * v * v)
          + 6.0 * b111 * w * u * v;
 
+  // Shading normal uses exact 32-deg crease-split n0/n1/n2 -> razor-sharp CNC bevels!
   float v01 = 2.0 * dot(p1 - p0, n0 + n1) / max(dot(p1 - p0, p1 - p0), 1e-8);
   float v12 = 2.0 * dot(p2 - p1, n1 + n2) / max(dot(p2 - p1, p2 - p1), 1e-8);
   float v20 = 2.0 * dot(p0 - p2, n2 + n0) / max(dot(p0 - p2, p0 - p2), 1e-8);
@@ -1044,8 +1113,8 @@ ${VLACHOS_PN_GLSL}
 
 void main() {
   int idx = gl_VertexID;
-  int row = aPatchId >> 8;
-  int col = (aPatchId & 255) * 6;
+  int row = aPatchId >> 7;
+  int col = (aPatchId & 127) * 9;
 
   vec4 t0 = texelFetch(uPatchTex, ivec2(col + 0, row), 0);
   vec3 p0 = t0.xyz;
@@ -1055,6 +1124,9 @@ void main() {
   vec3 n0 = texelFetch(uPatchTex, ivec2(col + 3, row), 0).xyz;
   vec3 n1 = texelFetch(uPatchTex, ivec2(col + 4, row), 0).xyz;
   vec3 n2 = texelFetch(uPatchTex, ivec2(col + 5, row), 0).xyz;
+  vec3 sn0 = texelFetch(uPatchTex, ivec2(col + 6, row), 0).xyz;
+  vec3 sn1 = texelFetch(uPatchTex, ivec2(col + 7, row), 0).xyz;
+  vec3 sn2 = texelFetch(uPatchTex, ivec2(col + 8, row), 0).xyz;
 
   // Skip pedestal patches inside mirror reflection pass (pedestal does not reflect itself!)
   if (uMirrorMode != 0 && matFlag < 0.9) {
@@ -1085,7 +1157,7 @@ void main() {
 
   vec3 pos;
   vec3 nrm;
-  evalVlachosPN(p0, p1, p2, n0, n1, n2, u, v, w, pos, nrm);
+  evalVlachosPN(p0, p1, p2, n0, n1, n2, sn0, sn1, sn2, u, v, w, pos, nrm);
 
   // Slicer cuts only sculpture (keep obsidian turntable whole underneath!)
   vSliceCut = (uSliceActive != 0 && matFlag > 0.9) ? (dot(pos, uSliceNormal) - uSliceDist) : -1.0;
@@ -1620,7 +1692,7 @@ float sampleShadowPCF(vec3 wp, vec3 n, vec3 L) {
   vec3 proj = lp.xyz / max(lp.w, 1e-6) * 0.5 + 0.5;
   if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z > 1.0) return 1.0;
 
-  float bias = max(0.0032 * (1.0 - ndl), 0.0012);
+  float bias = max(0.0055 * (1.0 - ndl), 0.0025);
   vec2 texel = vec2(1.0 / 1024.0);
   float sum = 0.0;
   for (int y = -1; y <= 1; y++) {
@@ -2265,22 +2337,33 @@ void main() {
       // Allocate per-tier JS bucket arrays
       tierBuckets = DOT_TIERS.map(() => new Int32Array(pc));
 
-      // 1. Pack patches into RGBA32F Data Texture (PATCHES_PER_ROW * 6 wide; texel0.w = matFlag)
-      const texW = PATCHES_PER_ROW * 6;
+      // 1. Pack patches into RGBA32F Data Texture (PATCHES_PER_ROW * 9 wide; texel0.w = matFlag)
+      //    texels 0..2 = p0..p2, 3..5 = sharp crease-split n0..n2, 6..8 = welded crack-free sn0..sn2
+      const texW = PATCHES_PER_ROW * 9;
       const texH = Math.ceil(pc / PATCHES_PER_ROW);
       const texData = new Float32Array(texW * texH * 4);
       const pArr = set.patches;
+      const snArr = set.smoothNormals;
       const mArr = set.matFlags;
       for (let i = 0; i < pc; i++) {
-        const row = i >> 8;
-        const col = (i & 255) * 6;
+        const row = i >> 7;
+        const col = (i & 127) * 9;
         const srcO = i * 18;
+        const snO = i * 9;
         const flag = mArr[i];
+        const baseDst = (row * texW + col) * 4;
         for (let k = 0; k < 6; k++) {
-          const dstO = (row * texW + col + k) * 4;
+          const dstO = baseDst + k * 4;
           texData[dstO + 0] = pArr[srcO + k * 3 + 0];
           texData[dstO + 1] = pArr[srcO + k * 3 + 1];
           texData[dstO + 2] = pArr[srcO + k * 3 + 2];
+          texData[dstO + 3] = flag;
+        }
+        for (let k = 0; k < 3; k++) {
+          const dstO = baseDst + (6 + k) * 4;
+          texData[dstO + 0] = snArr[snO + k * 3 + 0];
+          texData[dstO + 1] = snArr[snO + k * 3 + 1];
+          texData[dstO + 2] = snArr[snO + k * 3 + 2];
           texData[dstO + 3] = flag;
         }
       }
