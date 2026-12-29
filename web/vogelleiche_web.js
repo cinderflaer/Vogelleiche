@@ -39,7 +39,7 @@
     3: [
       ["WASD + Drag", "Fly camera (Space up, Shift down, Q/E turn)"],
       ["O", "10s cinematic flythrough under the arch"],
-      ["N / 1-4", "Scene: Caldera / Planet / Marbles / Overhang"],
+      ["N / 1-5", "Scene: Caldera / Planet / Marbles / Overhang / Mote World"],
       ["T", "Animate golden-hour sun arc"],
       ["G / F / U", "Toggle Gap Close / Filter / Temporal AA"],
       ["H / P / M", "Hole-check sky / Page tint / Audio"],
@@ -54,7 +54,7 @@
     ],
   };
 
-  const MOTE_SCENES = ["Aether Caldera", "Planet Alpine", "Glass Marbles", "Overhang Cliff"];
+  const MOTE_SCENES = ["Aether Caldera", "Planet Alpine", "Glass Marbles", "Overhang Cliff", "Mote World"];
   const MOTE_FLAG_NO_CLOSING = 4;
   const MOTE_FLAG_NO_FILTER = 8;
   const MOTE_FLAG_MAGENTA_SKY = 32;
@@ -519,9 +519,9 @@
     } else if (locked) {
       statusPill.textContent = "Pointer locked (Esc to release)";
     } else if (currentDemo === 3) {
-      const sc = motePtr ? MOTE_SCENES[wasm.vl_mote_stat(motePtr, 3) % 4] : "Aether Caldera";
+      const sc = motePtr ? MOTE_SCENES[wasm.vl_mote_stat(motePtr, 3) % MOTE_SCENES.length] : "Aether Caldera";
       const spTxt = lastTris >= 10000 ? `${Math.round(lastTris / 1000)}K` : String(lastTris);
-      statusPill.textContent = `${sc} (${spTxt} splats) — N scene, O arch dive, T sun, 1-4 jump`;
+      statusPill.textContent = `${sc} (${spTxt} splats) — N scene, O arch dive, T sun, 1-5 jump`;
     } else if (currentDemo === 4) {
       const sc = btPtr ? BT_SCENES[wasm.vl_bloodtide_stat(btPtr, 0) % 3] : "Canyon Waterfall";
       statusPill.textContent = `${sc} (256x256 SWE) — Drag water for wakes, Space splash, N scene, 1-3 jump`;
@@ -778,6 +778,7 @@
       if (ev.code === "Digit2" && wasm.vl_mote_set_scene) { wasm.vl_mote_set_scene(motePtr, 1); syncButtonsUi(); return; }
       if (ev.code === "Digit3" && wasm.vl_mote_set_scene) { wasm.vl_mote_set_scene(motePtr, 2); syncButtonsUi(); return; }
       if (ev.code === "Digit4" && wasm.vl_mote_set_scene) { wasm.vl_mote_set_scene(motePtr, 3); syncButtonsUi(); return; }
+      if (ev.code === "Digit5" && wasm.vl_mote_set_scene) { wasm.vl_mote_set_scene(motePtr, 4); syncButtonsUi(); return; }
     }
     if (ev.code === "KeyF" && currentDemo === 2) {
       pulseButtons |= BTN_ALT;
