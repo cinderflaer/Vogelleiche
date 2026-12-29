@@ -1,0 +1,371 @@
+namespace vogelleiche_mote
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "world place earth precision and grit" {
+    // 6,371 km from center, two points separated by 1.4 mm grit.
+    let base = WorldPlace.from_meters_f64(6371000.0, 0.0, 0.0)
+    let grit = base.offset(vogelleiche_math.Vec3.new(0.0014, -0.0007, 0.0011))
+    let delta = from_eye(base, grit)
+    assert(approx(delta.x, 0.0014, 0.0002))
+    assert(approx(delta.y, -0.0007, 0.0002))
+    assert(approx(delta.z, 0.0011, 0.0002))
+
+    // Fits cleanly in i32 cell coordinates at Earth radius.
+    let cell = base.cell_i32()
+    assert(cell[0] == 1630976000)
+    assert(cell[1] == 0)
+    assert(cell[2] == 0)
+
+    // 60,000 km orbit round-trips via i64 cells.
+    let orbit = WorldPlace.from_meters_f64(60000000.0, 0.0, 0.0)
+    let orbit_plus = orbit.offset(vogelleiche_math.Vec3.new(0.0, 0.0014, 0.0))
+    let od = from_eye(orbit, orbit_plus)
+    assert(approx(od.y, 0.0014, 0.0002))
+}
+
+test "packing roundtrips and abi sizes" {
+    // Place & signed slide round-trip.
+    let pos = vogelleiche_math.Vec3.new(0.25, 0.5, 0.75)
+    let slide: f32 = -1.75
+    let w0 = pack_place(pos, slide)
+    let upos = unpack_place(w0)
+    assert(approx(upos.x, pos.x, 0.01))
+    assert(approx(upos.y, pos.y, 0.01))
+    assert(approx(upos.z, pos.z, 0.01))
+    assert(approx(unpack_slide(w0), slide, 0.03))
+
+    // Octahedral normal & roughness round-trip.
+    let n = vogelleiche_math.Vec3.new(-0.37, 0.81, -0.45).normalize()
+    let w1 = pack_normals(n, 0.2, 0.8)
+    let un = unpack_normal(w1)
+    assert(n.dot(un) > 0.9999)
+    assert(approx(unpack_rough(w1), 0.2, 0.04))
+    assert(approx(unpack_elder_rough(w1), 0.8, 0.04))
+
+    // Sqrt-encoded colour & bend round-trip.
+    let col = vogelleiche_math.Vec3.new(0.18, 0.54, 0.88)
+    let w2 = pack_colour_bend(col, 0.4, 0.73)
+    let ucol = unpack_colour(w2)
+    assert(approx(ucol.x, col.x, 0.02))
+    assert(approx(ucol.y, col.y, 0.02))
+    assert(approx(ucol.z, col.z, 0.02))
+    assert(approx(unpack_bend(w2), 0.4, 0.04))
+    assert(approx(unpack_elder_bend(w2), 0.73, 0.04))
+
+    // Elder delta round-trip.
+    let pn = vogelleiche_math.Vec3.new(0.22, 0.92, 0.32).normalize()
+    let pcol = vogelleiche_math.Vec3.new(0.45, 0.32, 0.22)
+    let w3 = pack_elder(n, pn, col, pcol)
+    let epn = elder_normal(w1, w3)
+    let epc = elder_colour(w2, w3)
+    assert(pn.dot(epn) > 0.995)
+    assert(approx(epc.x, pcol.x, 0.05))
+    assert(approx(epc.y, pcol.y, 0.05))
+    assert(approx(epc.z, pcol.z, 0.05))
+
+    // IEEE-754 half-pair round-trip (normal, negative, zero, small).
+    let hp = pack_half_pair(-3.25, 0.0625)
+    let (h0, h1) = unpack_half_pair(hp)
+    assert(approx(h0, -3.25, 0.005))
+    assert(approx(h1, 0.0625, 0.0005))
+    let hz = pack_half_pair(0.0, 12.5)
+    let (z0, z1) = unpack_half_pair(hz)
+    assert(approx(z0, 0.0, 1e-6))
+    assert(approx(z1, 12.5, 0.02))
+
+    // Frozen GPU ABI byte sizes.
+    let sp = MoteGpuSplat {
+        place_slide: w0
+        normal_rough: w1
+        colour_bend: w2
+        elder_look: w3
+        page_idx: 7
+        light_ao: 255
+        flags: 1
+        reserved: 0
+    }
+    assert(sp.to_bytes().len() == MOTE_GPU_SPLAT_BYTES)
+
+    let pg = MoteGpuPage {
+        origin_cell: [-256, 0, 512]
+        size: 16.0
+        centre: [8.0, 8.0, 8.0]
+        reach: 12.0
+        axis: [0.0, 1.0, 0.0]
+        spread: 0.4
+        spacing: 1.0
+        slide: 0.75
+        count: 128
+        hull_lo: 0x0F
+    }
+    assert(pg.to_bytes().len() == MOTE_GPU_PAGE_BYTES)
+
+    let hb = MoteGpuHullBlock {
+        min_rel: [-1.0, -2.0, -3.0]
+        pad0: 0.0
+        max_rel: [1.0, 2.0, 3.0]
+        page_idx: 3
+    }
+    assert(hb.to_bytes().len() == MOTE_GPU_HULL_BYTES)
+
+    let ubo = MoteFrameUniform.default_frame(640.0, 360.0)
+    ubo.eye_at = [-1234, 5678, -9012]
+    ubo.frame_index = 42
+    ubo.flags = FLAG_COLOURED_BOUNCE | FLAG_TWELVE_BANDS
+    let ubo_bytes = ubo.to_bytes()
+    assert(ubo_bytes.len() == MOTE_FRAME_UNIFORM_BYTES)
+    let decoded = MoteFrameUniform.from_bytes(ubo_bytes.view_of())
+    assert(decoded is .Some(du) && du.eye_at[0] == -1234 && du.eye_at[1] == 5678 && du.eye_at[2] == -9012 && du.frame_index == 42 && du.flags == ubo.flags)
+}
+
+test "meet splat flat and curved" {
+    let o = vogelleiche_math.Vec3.new(0.0, 0.0, 0.0)
+    let d = vogelleiche_math.Vec3.new(0.0, 0.0, -1.0)
+    let c = vogelleiche_math.Vec3.new(0.0, 0.0, -4.0)
+    let n = vogelleiche_math.Vec3.new(0.0, 0.0, 1.0)
+
+    let flat = meet_splat(o, d, c, n, 1.0, 0.0)
+    assert(flat.hit && approx(flat.t, 4.0, 1e-4) && approx(flat.nearness, 0.25, 1e-4))
+
+    // Curved cap slightly off-center bends away from tangent plane.
+    let d2 = vogelleiche_math.Vec3.new(0.1, 0.0, -1.0).normalize()
+    let curved = meet_splat(o, d2, c, n, 1.0, 0.5)
+    assert(curved.hit && curved.normal.x > 0.05)
+
+    // Outside footprint misses cleanly.
+    let d_miss = vogelleiche_math.Vec3.new(0.9, 0.0, -1.0).normalize()
+    assert(!meet_splat(o, d_miss, c, n, 0.5, 0.0).hit)
+}
+
+test "nearest64 matches nearest32 ties bit for bit" {
+    // Build a scene with deliberate exact-depth ties (identical position splats with different ids/colors).
+    let page = MoteGpuPage {
+        origin_cell: [0, 0, 0]
+        size: 8.0
+        centre: [4.0, 4.0, 4.0]
+        reach: 6.0
+        axis: [0.0, 0.0, 1.0]
+        spread: 0.9
+        spacing: 1.0
+        slide: 1.0
+        count: 6
+        hull_lo: 0
+    }
+    let pages: Vec<MoteGpuPage> = [page]
+    let splats: Vec<MoteGpuSplat> = []
+    let tie_pos = vogelleiche_math.Vec3.new(0.5, 0.5, 0.5)
+    let n_front = vogelleiche_math.Vec3.new(0.0, 0.0, 1.0)
+    for i in 0..4 {
+        let c = vogelleiche_math.Vec3.new(0.2 + i.to_f32() * 0.22, 0.8 - i.to_f32() * 0.2, 0.3)
+        splats.push(MoteGpuSplat {
+            place_slide: pack_place(tie_pos, 0.0)
+            normal_rough: pack_normals(n_front, 0.4, 0.4)
+            colour_bend: pack_colour_bend(c, 0.0, 0.0)
+            elder_look: pack_elder(n_front, n_front, c, c)
+            page_idx: 0
+            light_ao: 255
+            flags: 0
+            reserved: 0
+        })
+    }
+    // Add slightly offset splats overlapping the same region.
+    splats.push(MoteGpuSplat {
+        place_slide: pack_place(vogelleiche_math.Vec3.new(0.62, 0.55, 0.48), 0.0)
+        normal_rough: pack_normals(n_front, 0.3, 0.3)
+        colour_bend: pack_colour_bend(vogelleiche_math.Vec3.new(0.1, 0.9, 0.4), 0.2, 0.2)
+        elder_look: pack_elder(n_front, n_front, vogelleiche_math.Vec3.new(0.1, 0.9, 0.4), vogelleiche_math.Vec3.new(0.1, 0.9, 0.4))
+        page_idx: 0
+        light_ao: 255
+        flags: 0
+        reserved: 0
+    })
+
+    let w: u64 = 48
+    let h: u64 = 36
+    let ubo = MoteFrameUniform.default_frame(w.to_f32(), h.to_f32())
+    ubo.eye_at = [4 * 256, 4 * 256, 10 * 256]
+    ubo.ahead = [0.0, 0.0, -1.0]
+    ubo.right = [1.0, 0.0, 0.0]
+    ubo.up = [0.0, 1.0, 0.0]
+    ubo.radius = 1.6
+    ubo.flags = FLAG_NO_FILTER | FLAG_NO_CLOSING
+    ubo.page_count = 1
+    ubo.splat_count = splats.len().to_u32()
+
+    let charts = LightChartCascade.build_from_scene(.Marbles, vogelleiche_math.Vec3.zero(), vogelleiche_math.Vec3.new(0.4, 0.7, 0.5), 16, 10.0, 1, 1)
+    let atm = AtmosphereModel.earth()
+    let hulls: Vec<MoteGpuHullBlock> = []
+
+    let t64 = MoteTemporalState.new(w, h)
+    let t32 = MoteTemporalState.new(w, h)
+    let r64 = render_mote_frame(ubo, pages.view_of(), splats.view_of(), hulls.view_of(), charts, atm, .Nearest64, mut t64)
+    let r32 = render_mote_frame(ubo, pages.view_of(), splats.view_of(), hulls.view_of(), charts, atm, .Nearest32Ties, mut t32)
+
+    assert(r32.stats.tie_count > 0)
+    assert(r64.rgba8.len() == r32.rgba8.len())
+    for i in 0..r64.seen_id.len() {
+        assert(r64.seen_id[i] == r32.seen_id[i])
+        assert(r64.seen_near[i] == r32.seen_near[i])
+    }
+    for i in 0..r64.rgba8.len() {
+        assert(r64.rgba8[i] == r32.rgba8[i])
+    }
+}
+
+test "brick refinement hull mask and octree slide gate" {
+    let origin = WorldPlace.from_vec3(vogelleiche_math.Vec3.new(-8.0, -4.0, -8.0))
+    let eye = WorldPlace.from_vec3(vogelleiche_math.Vec3.new(0.0, 3.0, 14.0))
+    let brick = refine_brick(.None, .PlanetTerrain, origin, 1.0, 0, 0, 7)
+    // Solid floor below ground produces non-zero hull mask.
+    assert(brick.hull_mask_lo != 0 || brick.hull_mask_hi != 0)
+
+    let emission = emit_brick_splats(brick, .None, 0, .PlanetTerrain, eye)
+    assert(emission.splats.len() > 0)
+    assert(emission.splats.len() <= MOTE_MAX_SPLATS_PER_PAGE)
+    assert(emission.hull_blocks.len() > 0)
+
+    // Child refinement preserves parent-to-child slide metadata.
+    let child_brick = refine_brick(.Some(brick.clone()), .PlanetTerrain, origin, 0.5, 1, 0, 7)
+    let child_em = emit_brick_splats(child_brick, .Some(brick), 1, .PlanetTerrain, eye)
+    assert(child_em.splats.len() > 0)
+
+    // Octree crack-free slide gate: children cannot report ready before refining completes.
+    let tree = MoteOctree.new(origin, 16.0, 32, 2, 2, 7)
+    assert(!tree.all_children_ready(0))
+    tree.update_cut(
+        eye,
+        vogelleiche_math.Vec3.new(0.0, -0.2, -0.98).normalize(),
+        vogelleiche_math.Vec3.new(1.0, 0.0, 0.0),
+        vogelleiche_math.Vec3.new(0.0, 0.98, -0.2).normalize(),
+        220.0,
+        320.0,
+        180.0,
+        1.5,
+        .PlanetTerrain,
+        1,
+        0.1,
+    )
+    assert(tree.visible_pages.len() >= 1)
+}
+
+test "settle closes artificial hull gaps" {
+    let w: u64 = 5
+    let h: u64 = 5
+    let seen_id: Vec<u32> = Vec.filled(w * h, 0)
+    let seen_near: Vec<u32> = Vec.filled(w * h, 0)
+    let hull_depth: Vec<u32> = Vec.filled(w * h, 0)
+
+    let valid_key = std.f32.to_bits(0.5)
+    let hull_key = std.f32.to_bits(0.4)
+    // Surround center (2, 2) with valid splats, leave center empty behind a hull pixel.
+    seen_id[2 * w + 1] = 7 | MOTE_PUT_BIT
+    seen_near[2 * w + 1] = valid_key
+    hull_depth[2 * w + 2] = hull_key
+
+    let (found, closed) = settle_gaps(mut seen_id, mut seen_near, hull_depth.view_of(), w, h)
+    assert(found == 1 && closed == 1)
+    assert(seen_id[2 * w + 2] == (7 | MOTE_PUT_BIT))
+    assert(seen_near[2 * w + 2] == valid_key)
+}
+
+test "atmosphere light charts and agx" {
+    let sun_morning = day_sun_direction(0.0)
+    let sun_later = day_sun_direction(360.0)
+    assert(sun_morning.sub(sun_later).length() > 0.1)
+
+    let atm3 = AtmosphereModel.earth()
+    let atm12 = AtmosphereModel {
+        planet_radius: atm3.planet_radius
+        atmosphere_height: atm3.atmosphere_height
+        rayleigh_scale: atm3.rayleigh_scale
+        mie_scale: atm3.mie_scale
+        mie_g: atm3.mie_g
+        twelve_bands: true
+    }
+    let sky3 = atm3.sky_radiance(vogelleiche_math.Vec3.new(0.0, 0.8, 0.6), sun_morning)
+    let sky12 = atm12.sky_radiance(vogelleiche_math.Vec3.new(0.0, 0.8, 0.6), sun_morning)
+    assert(sky3.z > sky3.x && sky12.z > sky12.x)
+
+    let mapped_dark = agx_tonemap(vogelleiche_math.Vec3.new(0.05, 0.05, 0.05))
+    let mapped_bright = agx_tonemap(vogelleiche_math.Vec3.new(4.0, 4.0, 4.0))
+    assert(mapped_bright.x > mapped_dark.x && mapped_bright.x <= 1.0 && mapped_dark.x >= 0.0)
+
+    let charts = LightChartCascade.build_from_scene(.Marbles, vogelleiche_math.Vec3.zero(), sun_morning, 16, 10.0, 2, 3)
+    assert(charts.levels.len() == 2)
+    assert(charts.to_chart_f32().len() == 16 * 16 * 4)
+}
+
+test "end to end marbles and planet frames plus temporal and ecs" {
+    let w: u64 = 48
+    let h: u64 = 32
+    let look_m = MoteLook.default_for(.Marbles)
+    let world_m = MoteWorld.new(.Marbles, w, h, 11)
+    let cam_m = MoteCamera.look_at(
+        WorldPlace.from_vec3(vogelleiche_math.Vec3.new(0.0, 2.2, 10.5)),
+        vogelleiche_math.Vec3.new(0.0, 0.2, 0.0),
+        0.9,
+    )
+    let f1 = world_m.render_frame(cam_m, look_m, w, h, 0.05, .Nearest32Ties)
+    assert(f1.rgba8.len() == w * h * 4)
+    assert(f1.stats.splats_drawn > 0)
+    assert(f1.stats.avg_luminance > 0.01)
+
+    let min_l: u8 = 255
+    let max_l: u8 = 0
+    for i in 0..(w * h) {
+        let l = f1.rgba8[i * 4]
+        if l < min_l { min_l = l }
+        if l > max_l { max_l = l }
+    }
+    assert(max_l - min_l > 40)
+
+    // Second frame exercises temporal accumulation.
+    let f2 = world_m.render_frame(cam_m, look_m, w, h, 0.05, .Nearest32Ties)
+    assert(world_m.temporal.valid && world_m.temporal.frame_index == 2)
+    assert(f2.stats.avg_luminance > 0.01)
+
+    // Planet terrain scene end-to-end.
+    let look_p = MoteLook.default_for(.PlanetTerrain)
+    let world_p = MoteWorld.new(.PlanetTerrain, w, h, 23)
+    let cam_p = MoteCamera.look_at(
+        WorldPlace.from_vec3(vogelleiche_math.Vec3.new(2.0, 6.0, 12.0)),
+        vogelleiche_math.Vec3.new(0.0, 0.0, 0.0),
+        0.95,
+    )
+    let fp = world_p.render_frame(cam_p, look_p, w, h, 0.05, .Nearest64)
+    assert(fp.stats.splats_drawn > 0 && fp.stats.avg_luminance > 0.01)
+
+    // Overhang cliff scene end-to-end with camera shift (verifies eye-relative hull recomputation).
+    let look_o = MoteLook.default_for(.OverhangCliff)
+    let world_o = MoteWorld.new(.OverhangCliff, w, h, 31)
+    let cam_o = MoteCamera.look_at(
+        WorldPlace.from_vec3(vogelleiche_math.Vec3.new(-3.0, 2.0, 11.0)),
+        vogelleiche_math.Vec3.new(1.0, 0.5, 0.0),
+        0.95,
+    )
+    let fo1 = world_o.render_frame(cam_o, look_o, w, h, 0.05, .Nearest32Ties)
+    cam_o.step_fly(0.5, 0.25, 0.0, 0.25)
+    let fo2 = world_o.render_frame(cam_o, look_o, w, h, 0.05, .Nearest32Ties)
+    assert(fo1.stats.splats_drawn > 0 && fo2.stats.splats_drawn > 0)
+    assert(fo1.stats.hull_blocks_drawn > 0 && fo2.stats.hull_blocks_drawn > 0)
+
+    // WGSL 1.0 generator sanity.
+    assert(wgsl_clear().contains("atomicStore"))
+    assert(wgsl_hull().contains("atomicMax"))
+    assert(wgsl_splat().contains("atomicCompareExchangeWeak"))
+    assert(wgsl_ties().contains("MOTE_PUT_BIT"))
+    assert(wgsl_shade().contains("mote_elder_colour"))
+    assert(wgsl_filter_upscale().contains("mote_agx"))
+    assert(wgsl_refine_emit().contains("pack2x16float"))
+    assert(wgsl_present().contains("fs_main"))
+
+    // ECS plugin registers & ticks UpdateCounter.
+    let app = vogelleiche_app.App.new()
+    app.add_plugin(mote_plugin())?
+    app.update()?
+    app.update()?
+    assert(mote_update_count(app.main.world) == 2)
+}

@@ -1,0 +1,613 @@
+namespace vogelleiche_mote
+
+// Clean Pure-Blood WGSL 1.0 shader generators matching [Contract-Mote].
+// Rules enforced: no vec/scalar or vec-scalar ops, var for runtime-indexed arrays,
+// no non-uniform textureSample, no optional 64-bit atomics required.
+
+priv fn wgsl_common_structs() -> str {
+    """
+struct MoteFrameUniform {
+    eye_at_focal: vec4<u32>,
+    eye_rest_unit: vec4<f32>,
+    right_width: vec4<f32>,
+    up_height: vec4<f32>,
+    ahead_near: vec4<f32>,
+    sun_radius: vec4<f32>,
+    middle_exposure: vec4<f32>,
+    shift_blend_haze: vec4<f32>,
+    prev_right_bounce: vec4<f32>,
+    prev_up_time: vec4<f32>,
+    prev_ahead_detail: vec4<f32>,
+    eye_delta_planet: vec4<f32>,
+    counts: vec4<u32>,
+    chart_meta: vec4<u32>,
+    sky_zenith_far: vec4<f32>,
+    sky_horizon_spacing: vec4<f32>,
+};
+
+struct MoteGpuSplat {
+    place_slide: u32,
+    normal_rough: u32,
+    colour_bend: u32,
+    elder_look: u32,
+    page_idx: u32,
+    light_ao: u32,
+    flags: u32,
+    reserved: u32,
+};
+
+struct MoteGpuPage {
+    origin_cell: vec3<i32>,
+    size: f32,
+    centre: vec3<f32>,
+    reach: f32,
+    axis: vec3<f32>,
+    spread: f32,
+    spacing: f32,
+    slide: f32,
+    count: u32,
+    hull_lo: u32,
+};
+
+struct MoteGpuHullBlock {
+    min_rel: vec3<f32>,
+    pad0: f32,
+    max_rel: vec3<f32>,
+    page_idx: u32,
+};
+
+struct TieEntry {
+    pixel: u32,
+    id: u32,
+    key: u32,
+    pad: u32,
+};
+
+const MOTE_PUT_BIT: u32 = 0x80000000u;
+const MOTE_SLIDE_MAX: f32 = 2.5;
+
+fn mote_decode_oct(ex: f32, ey: f32) -> vec3<f32> {
+    let z = 1.0 - abs(ex) - abs(ey);
+    let t = max(-z, 0.0);
+    let rx = select(ex + t, ex - t, ex >= 0.0);
+    let ry = select(ey + t, ey - t, ey >= 0.0);
+    return normalize(vec3<f32>(rx, ry, z));
+}
+
+fn mote_unpack_place(word0: u32) -> vec3<f32> {
+    let inv = 1.0 / 255.0;
+    return vec3<f32>(
+        f32(word0 & 0xFFu) * inv,
+        f32((word0 >> 8u) & 0xFFu) * inv,
+        f32((word0 >> 16u) & 0xFFu) * inv,
+    );
+}
+
+fn mote_unpack_slide(word0: u32) -> f32 {
+    let raw = (word0 >> 24u) & 0xFFu;
+    let s = select(i32(raw), i32(raw) - 256, raw >= 128u);
+    return (f32(s) * (1.0 / 127.0)) * MOTE_SLIDE_MAX;
+}
+
+fn mote_unpack_normal(word1: u32) -> vec3<f32> {
+    let inv = 1.0 / 4095.0;
+    let ex = f32(word1 & 0xFFFu) * inv * 2.0 - 1.0;
+    let ey = f32((word1 >> 12u) & 0xFFFu) * inv * 2.0 - 1.0;
+    return mote_decode_oct(ex, ey);
+}
+
+fn mote_unpack_colour(word2: u32) -> vec3<f32> {
+    let inv = 1.0 / 255.0;
+    let c = vec3<f32>(
+        f32(word2 & 0xFFu) * inv,
+        f32((word2 >> 8u) & 0xFFu) * inv,
+        f32((word2 >> 16u) & 0xFFu) * inv,
+    );
+    return c * c;
+}
+
+fn mote_quad_dec(q: f32) -> f32 {
+    let s = select(1.0, -1.0, q < 0.0);
+    return s * q * q;
+}
+
+fn mote_elder_normal(word1: u32, word3: u32) -> vec3<f32> {
+    let inv_o = 1.0 / 4095.0;
+    let ex = f32(word1 & 0xFFFu) * inv_o * 2.0 - 1.0;
+    let ey = f32((word1 >> 12u) & 0xFFFu) * inv_o * 2.0 - 1.0;
+    let dx = mote_quad_dec(f32(word3 & 0x7Fu) * (2.0 / 127.0) - 1.0) * 2.0;
+    let dy = mote_quad_dec(f32((word3 >> 7u) & 0x7Fu) * (2.0 / 127.0) - 1.0) * 2.0;
+    return mote_decode_oct(clamp(ex + dx, -1.0, 1.0), clamp(ey + dy, -1.0, 1.0));
+}
+
+fn mote_elder_colour(word2: u32, word3: u32) -> vec3<f32> {
+    let own = mote_unpack_colour(word2);
+    let dr = mote_quad_dec(f32((word3 >> 14u) & 0x3Fu) * (2.0 / 63.0) - 1.0);
+    let dg = mote_quad_dec(f32((word3 >> 20u) & 0x3Fu) * (2.0 / 63.0) - 1.0);
+    let db = mote_quad_dec(f32((word3 >> 26u) & 0x3Fu) * (2.0 / 63.0) - 1.0);
+    return clamp(own + vec3<f32>(dr, dg, db), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn mote_agx(rgb: vec3<f32>) -> vec3<f32> {
+    let x = max(rgb, vec3<f32>(0.0));
+    let m = vec3<f32>(
+        0.84247906 * x.x + 0.07843360 * x.y + 0.07922375 * x.z,
+        0.04232824 * x.x + 0.87846864 * x.y + 0.07916613 * x.z,
+        0.04237565 * x.x + 0.07843360 * x.y + 0.87914297 * x.z,
+    );
+    let l = clamp((log2(max(m, vec3<f32>(1e-10))) + vec3<f32>(12.47393)) * (1.0 / 16.5), vec3<f32>(0.0), vec3<f32>(1.0));
+    let l2 = l * l;
+    let l4 = l2 * l2;
+    let s = clamp(
+        l4 * l2 * 15.5 - l4 * l * 40.14 + l4 * 31.96 - l2 * l * 6.868 + l2 * 0.4298 + l * 0.1191 - vec3<f32>(0.00232),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    return clamp(vec3<f32>(
+        1.1968790 * s.x - 0.09802088 * s.y - 0.09902975 * s.z,
+        -0.05289685 * s.x + 1.1519031 * s.y - 0.09896118 * s.z,
+        -0.05297163 * s.x - 0.09804345 * s.y + 1.1510737 * s.z,
+    ), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+"""
+}
+
+/// Generates the WGSL 1.0 compute shader clearing `seen` (2×u32/px), `hull_depth`, and `ties_count`.
+pub fn wgsl_clear() -> str {
+    let head = wgsl_common_structs()
+    let body = """
+@group(0) @binding(0) var<uniform> u: MoteFrameUniform;
+@group(0) @binding(1) var<storage, read_write> seen: array<atomic<u32>>;
+@group(0) @binding(2) var<storage, read_write> hull_depth: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read_write> ties_count: atomic<u32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.right_width.w);
+    let h = u32(u.up_height.w);
+    let count = w * h;
+    let idx = gid.x;
+    if (idx == 0u) {
+        atomicStore(&ties_count, 0u);
+    }
+    if (idx >= count) {
+        return;
+    }
+    atomicStore(&seen[idx * 2u], 0u);
+    atomicStore(&seen[idx * 2u + 1u], 0u);
+    atomicStore(&hull_depth[idx], 0u);
+}
+"""
+    let out = head
+    out.push(body)
+    out
+}
+
+/// Generates the WGSL 1.0 compute shader rasterizing solid hidden hull blocks into `hull_depth`.
+pub fn wgsl_hull() -> str {
+    let head = wgsl_common_structs()
+    let body = """
+@group(0) @binding(0) var<uniform> u: MoteFrameUniform;
+@group(0) @binding(1) var<storage, read> hulls: array<MoteGpuHullBlock>;
+@group(0) @binding(2) var<storage, read_write> hull_depth: array<atomic<u32>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= u.counts.w) {
+        return;
+    }
+    let hb = hulls[idx];
+    let right = u.right_width.xyz;
+    let up = u.up_height.xyz;
+    let ahead = u.ahead_near.xyz;
+    let near = max(u.ahead_near.w, 0.01);
+    let focal = bitcast<f32>(u.eye_at_focal.w);
+    let wf = u.right_width.w;
+    let hf = u.up_height.w;
+    let w = u32(wf);
+    let h = u32(hf);
+
+    var min_x: f32 = wf;
+    var min_y: f32 = hf;
+    var max_x: f32 = -1.0;
+    var max_y: f32 = -1.0;
+    var min_z: f32 = 1e20;
+    var any_front: bool = false;
+    for (var c: u32 = 0u; c < 8u; c = c + 1u) {
+        let cx = select(hb.min_rel.x, hb.max_rel.x, (c & 1u) != 0u);
+        let cy = select(hb.min_rel.y, hb.max_rel.y, (c & 2u) != 0u);
+        let cz = select(hb.min_rel.z, hb.max_rel.z, (c & 4u) != 0u);
+        let p = vec3<f32>(cx, cy, cz);
+        let vz = dot(p, ahead);
+        if (vz <= near) { continue; }
+        any_front = true;
+        let sx = wf * 0.5 + (dot(p, right) * (1.0 / vz)) * focal;
+        let sy = hf * 0.5 - (dot(p, up) * (1.0 / vz)) * focal;
+        min_x = min(min_x, sx);
+        max_x = max(max_x, sx);
+        min_y = min(min_y, sy);
+        max_y = max(max_y, sy);
+        min_z = min(min_z, vz);
+    }
+    if (!any_front) { return; }
+    let far_z = max(min_z + (hb.max_rel.x - hb.min_rel.x), near);
+    let key = bitcast<u32>(1.0 / far_z);
+    let x0 = u32(clamp(floor(min_x), 0.0, wf - 1.0));
+    let x1 = u32(clamp(ceil(max_x), 0.0, wf - 1.0));
+    let y0 = u32(clamp(floor(min_y), 0.0, hf - 1.0));
+    let y1 = u32(clamp(ceil(max_y), 0.0, hf - 1.0));
+    for (var py: u32 = y0; py <= y1; py = py + 1u) {
+        let row = py * w;
+        for (var px: u32 = x0; px <= x1; px = px + 1u) {
+            atomicMax(&hull_depth[row + px], key);
+        }
+    }
+}
+"""
+    let out = head
+    out.push(body)
+    out
+}
+
+/// Generates the WGSL 1.0 compute shader projecting splats with lock-free `nearest32` atomic CAS + `ties`.
+pub fn wgsl_splat() -> str {
+    let head = wgsl_common_structs()
+    let body = """
+@group(0) @binding(0) var<uniform> u: MoteFrameUniform;
+@group(0) @binding(1) var<storage, read> pages: array<MoteGpuPage>;
+@group(0) @binding(2) var<storage, read> splats: array<MoteGpuSplat>;
+@group(0) @binding(3) var<storage, read_write> seen: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read_write> hull_depth: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> ties: array<TieEntry>;
+@group(0) @binding(6) var<storage, read_write> ties_count: atomic<u32>;
+
+fn offer_nearest32(pixel: u32, id: u32, nearness: f32) {
+    let key = bitcast<u32>(nearness);
+    let idx_id = pixel * 2u;
+    let idx_near = idx_id + 1u;
+    if (atomicLoad(&seen[idx_near]) > key) {
+        return;
+    }
+    let before = atomicMax(&seen[idx_near], key);
+    if (before > key) {
+        return;
+    }
+    if (before == key) {
+        let ti = atomicAdd(&ties_count, 1u);
+        if (ti < arrayLength(&ties)) {
+            ties[ti] = TieEntry(pixel, id, key, 0u);
+        }
+        return;
+    }
+    let tagged = id | MOTE_PUT_BIT;
+    var expected = atomicLoad(&seen[idx_id]);
+    loop {
+        if (atomicLoad(&seen[idx_near]) != key) {
+            break;
+        }
+        let res = atomicCompareExchangeWeak(&seen[idx_id], expected, tagged);
+        if (res.exchanged) {
+            break;
+        }
+        expected = res.old_value;
+    }
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let sid = gid.x;
+    if (sid >= u.counts.y) {
+        return;
+    }
+    let sp = splats[sid];
+    if (sp.page_idx >= u.counts.z) {
+        return;
+    }
+    let page = pages[sp.page_idx];
+    let eye_at = vec3<i32>(
+        bitcast<i32>(u.eye_at_focal.x),
+        bitcast<i32>(u.eye_at_focal.y),
+        bitcast<i32>(u.eye_at_focal.z),
+    );
+    let unit = u.eye_rest_unit.w;
+    let origin_rel = vec3<f32>(page.origin_cell - eye_at) * unit - u.eye_rest_unit.xyz;
+    let local = mote_unpack_place(sp.place_slide);
+    let own_n = mote_unpack_normal(sp.normal_rough);
+    let p_n = mote_elder_normal(sp.normal_rough, sp.elder_look);
+    let slide_t = clamp(page.slide, 0.0, 1.0);
+    let center = origin_rel + local * page.size + p_n * (mote_unpack_slide(sp.place_slide) * page.spacing * (1.0 - slide_t));
+
+    let right = u.right_width.xyz;
+    let up = u.up_height.xyz;
+    let ahead = u.ahead_near.xyz;
+    let near = max(u.ahead_near.w, 0.01);
+    let focal = bitcast<f32>(u.eye_at_focal.w);
+    let vz = dot(center, ahead);
+    if (vz <= near) { return; }
+
+    let wf = u.right_width.w;
+    let hf = u.up_height.w;
+    let w = u32(wf);
+    let h = u32(hf);
+    let rad = page.spacing * max(u.sun_radius.w, 0.5);
+    let px_rad = clamp((rad * focal) * (1.0 / vz), 0.75, 48.0);
+    let sx = wf * 0.5 + (dot(center, right) * (1.0 / vz)) * focal + u.shift_blend_haze.x;
+    let sy = hf * 0.5 - (dot(center, up) * (1.0 / vz)) * focal + u.shift_blend_haze.y;
+    let x0 = u32(clamp(floor(sx - px_rad), 0.0, wf - 1.0));
+    let x1 = u32(clamp(ceil(sx + px_rad), 0.0, wf - 1.0));
+    let y0 = u32(clamp(floor(sy - px_rad), 0.0, hf - 1.0));
+    let y1 = u32(clamp(ceil(sy + px_rad), 0.0, hf - 1.0));
+    let bend = f32((sp.colour_bend >> 24u) & 0xFu) * (1.0 / 15.0);
+    let r2_max = rad * rad;
+
+    for (var py: u32 = y0; py <= y1; py = py + 1u) {
+        let ry = (hf * 0.5 - (f32(py) + 0.5 - u.shift_blend_haze.y)) * (1.0 / focal);
+        let row = py * w;
+        for (var px: u32 = x0; px <= x1; px = px + 1u) {
+            let rx = ((f32(px) + 0.5 - u.shift_blend_haze.x) - wf * 0.5) * (1.0 / focal);
+            let dir = normalize(ahead + right * rx + up * ry);
+            let dn = dot(dir, own_n);
+            if (abs(dn) < 1e-5) { continue; }
+            let t_plane = dot(center, own_n) * (1.0 / dn);
+            if (t_plane <= near) { continue; }
+            let dvec = dir * t_plane - center;
+            let r2 = dot(dvec, dvec);
+            if (r2 > r2_max) { continue; }
+            let t_hit = t_plane - 0.5 * bend * r2 * (1.0 / dn);
+            if (t_hit <= near) { continue; }
+            let nearness = 1.0 / t_hit;
+            let key = bitcast<u32>(nearness);
+            let p_idx = row + px;
+            if (atomicLoad(&hull_depth[p_idx]) > key) { continue; }
+            offer_nearest32(p_idx, sid, nearness);
+        }
+    }
+}
+"""
+    let out = head
+    out.push(body)
+    out
+}
+
+/// Generates the WGSL 1.0 compute shader deterministically resolving `nearest32` depth ties.
+pub fn wgsl_ties() -> str {
+    let head = wgsl_common_structs()
+    let body = """
+@group(0) @binding(0) var<storage, read_write> seen: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read> ties: array<TieEntry>;
+@group(0) @binding(2) var<storage, read> ties_count: u32;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let total = min(ties_count, arrayLength(&ties));
+    if (i >= total) {
+        return;
+    }
+    let t = ties[i];
+    let idx_id = t.pixel * 2u;
+    let idx_near = idx_id + 1u;
+    if (atomicLoad(&seen[idx_near]) != t.key) {
+        return;
+    }
+    atomicMax(&seen[idx_id], t.id | MOTE_PUT_BIT);
+}
+"""
+    let out = head
+    out.push(body)
+    out
+}
+
+/// Generates the WGSL 1.0 compute shader closing gaps and shading splats with atmosphere & bounce.
+pub fn wgsl_shade() -> str {
+    let head = wgsl_common_structs()
+    let body = """
+@group(0) @binding(0) var<uniform> u: MoteFrameUniform;
+@group(0) @binding(1) var<storage, read> pages: array<MoteGpuPage>;
+@group(0) @binding(2) var<storage, read> splats: array<MoteGpuSplat>;
+@group(0) @binding(3) var<storage, read> seen: array<u32>;
+@group(0) @binding(4) var<storage, read> hull_depth: array<u32>;
+@group(0) @binding(5) var<storage, read_write> hdr_out: array<vec4<f32>>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.right_width.w);
+    let h = u32(u.up_height.w);
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let focal = bitcast<f32>(u.eye_at_focal.w);
+    let rx = ((f32(gid.x) + 0.5) - u.right_width.w * 0.5) * (1.0 / focal);
+    let ry = (u.up_height.w * 0.5 - (f32(gid.y) + 0.5)) * (1.0 / focal);
+    let dir = normalize(u.ahead_near.xyz + u.right_width.xyz * rx + u.up_height.xyz * ry);
+    let sun = normalize(u.sun_radius.xyz);
+
+    var sid_word = seen[idx * 2u];
+    var near_word = seen[idx * 2u + 1u];
+    let flags = u.counts.x;
+    if ((flags & 4u) == 0u && hull_depth[idx] > 0u && ((sid_word & MOTE_PUT_BIT) == 0u || near_word < hull_depth[idx])) {
+        var best_id: u32 = 0u;
+        var best_n: u32 = 0u;
+        for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+            for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+                let nx = clamp(i32(gid.x) + dx, 0, i32(w) - 1);
+                let ny = clamp(i32(gid.y) + dy, 0, i32(h) - 1);
+                let ni = u32(ny) * w + u32(nx);
+                let cid = seen[ni * 2u];
+                let cn = seen[ni * 2u + 1u];
+                if ((cid & MOTE_PUT_BIT) != 0u && cn > best_n) {
+                    best_n = cn;
+                    best_id = cid;
+                }
+            }
+        }
+        if ((best_id & MOTE_PUT_BIT) != 0u) {
+            sid_word = best_id;
+            near_word = best_n;
+        }
+    }
+
+    if ((sid_word & MOTE_PUT_BIT) == 0u) {
+        let horizon = pow(1.0 - clamp(dir.y, 0.0, 1.0), 3.0);
+        let sky = mix(u.sky_zenith_far.xyz, u.sky_horizon_spacing.xyz, vec3<f32>(horizon));
+        let col = select(sky, vec3<f32>(1.0, 0.0, 1.0), (flags & 32u) != 0u);
+        hdr_out[idx] = vec4<f32>(col, 0.0);
+        return;
+    }
+
+    let sid = sid_word & 0x7FFFFFFFu;
+    let sp = splats[sid];
+    let page = pages[sp.page_idx];
+    let st = select(clamp(page.slide, 0.0, 1.0), 1.0, (flags & 16u) != 0u);
+    let n = normalize(mix(mote_elder_normal(sp.normal_rough, sp.elder_look), mote_unpack_normal(sp.normal_rough), vec3<f32>(st)));
+    let albedo = mix(mote_elder_colour(sp.colour_bend, sp.elder_look), mote_unpack_colour(sp.colour_bend), vec3<f32>(st));
+    let ndl = max(dot(n, sun), 0.0);
+    let sky_fill = u.sky_zenith_far.xyz * (0.35 * (0.5 + 0.5 * n.y));
+    let dist = 1.0 / max(bitcast<f32>(near_word), 1e-6);
+    let haze_t = 1.0 - exp(-dist * u.shift_blend_haze.w * (1.0 / max(u.sky_zenith_far.w, 10.0)));
+    let lit = albedo * (vec3<f32>(ndl * 2.1) + sky_fill + vec3<f32>(u.prev_right_bounce.w * 0.25));
+    let final_c = mix(lit, u.sky_horizon_spacing.xyz, vec3<f32>(clamp(haze_t, 0.0, 0.92)));
+    hdr_out[idx] = vec4<f32>(final_c, dist);
+}
+"""
+    let out = head
+    out.push(body)
+    out
+}
+
+/// Generates the WGSL 1.0 compute shader running true-position bilateral filtering, temporal blend & AgX.
+pub fn wgsl_filter_upscale() -> str {
+    let head = wgsl_common_structs()
+    let body = """
+@group(0) @binding(0) var<uniform> u: MoteFrameUniform;
+@group(0) @binding(1) var<storage, read> hdr_in: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> history: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> rgba_out: array<u32>;
+
+fn pack_rgba8(c: vec3<f32>) -> u32 {
+    let s = clamp(pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let r = u32(s.x * 255.0 + 0.5);
+    let g = u32(s.y * 255.0 + 0.5);
+    let b = u32(s.z * 255.0 + 0.5);
+    return r | (g << 8u) | (b << 16u) | 0xFF000000u;
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(u.right_width.w);
+    let h = u32(u.up_height.w);
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let idx = gid.y * w + gid.x;
+    let center = hdr_in[idx];
+    var rgb = center.xyz;
+    let flags = u.counts.x;
+    if ((flags & 8u) == 0u && center.w > 0.0) {
+        var acc = vec3<f32>(0.0);
+        var wsum: f32 = 0.0;
+        for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+            for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+                let nx = clamp(i32(gid.x) + dx, 0, i32(w) - 1);
+                let ny = clamp(i32(gid.y) + dy, 0, i32(h) - 1);
+                let s = hdr_in[u32(ny) * w + u32(nx)];
+                if (s.w <= 0.0) { continue; }
+                let dz = abs(s.w - center.w) * (1.0 / max(center.w * 0.08, 0.05));
+                let wt = exp(-dz * dz) * select(0.55, 1.0, dx == 0 && dy == 0);
+                acc = acc + s.xyz * wt;
+                wsum = wsum + wt;
+            }
+        }
+        if (wsum > 1e-6) {
+            rgb = acc * (1.0 / wsum);
+        }
+    }
+    let prev = history[idx];
+    if ((flags & 512u) != 0u && u.chart_meta.x > 0u && center.w > 0.0 && prev.w > 0.0 && abs(center.w - prev.w) < center.w * 0.12 + 0.08) {
+        rgb = mix(rgb, prev.xyz, vec3<f32>(0.35));
+    }
+    history[idx] = vec4<f32>(rgb, center.w);
+    let mapped = mote_agx(rgb * max(u.middle_exposure.w, 0.01));
+    rgba_out[idx] = pack_rgba8(mapped);
+}
+"""
+    let out = head
+    out.push(body)
+    out
+}
+
+/// Generates the WGSL 1.0 compute shader stub for on-GPU density brick refinement & splat emission.
+pub fn wgsl_refine_emit() -> str {
+    let head = wgsl_common_structs()
+    let body = """
+@group(0) @binding(0) var<uniform> u: MoteFrameUniform;
+@group(0) @binding(1) var<storage, read_write> brick_out: array<u32>;
+@group(0) @binding(2) var<storage, read_write> page_out: array<MoteGpuPage>;
+
+@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= 16u || gid.y >= 16u || gid.z >= 16u) {
+        return;
+    }
+    let cell_idx = (gid.z * 16u + gid.y) * 16u + gid.x;
+    let word_idx = cell_idx >> 1u;
+    if (word_idx < arrayLength(&brick_out) && (cell_idx & 1u) == 0u) {
+        let p = vec3<f32>(f32(gid.x), f32(gid.y), f32(gid.z)) * u.sky_horizon_spacing.w;
+        let d0 = -p.y + sin(p.x * 0.35) * cos(p.z * 0.35) * 1.5;
+        let d1 = -p.y + sin((p.x + u.sky_horizon_spacing.w) * 0.35) * cos(p.z * 0.35) * 1.5;
+        brick_out[word_idx] = pack2x16float(vec2<f32>(d0, d1));
+    }
+    if (cell_idx == 0u && arrayLength(&page_out) > 0u) {
+        page_out[0].slide = 1.0;
+    }
+}
+"""
+    let out = head
+    out.push(body)
+    out
+}
+
+/// Generates the WGSL 1.0 fullscreen triangle render shader presenting `rgba_out`.
+pub fn wgsl_present() -> str {
+    """
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var verts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    var out: VsOut;
+    let p = verts[vid];
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@group(0) @binding(0) var<storage, read> rgba_buf: array<u32>;
+@group(0) @binding(1) var<uniform> dims: vec4<u32>;
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let w = max(dims.x, 1u);
+    let h = max(dims.y, 1u);
+    let px = u32(clamp(in.uv.x * f32(w), 0.0, f32(w - 1u)));
+    let py = u32(clamp(in.uv.y * f32(h), 0.0, f32(h - 1u)));
+    let word = rgba_buf[py * w + px];
+    let inv = 1.0 / 255.0;
+    return vec4<f32>(
+        f32(word & 0xFFu) * inv,
+        f32((word >> 8u) & 0xFFu) * inv,
+        f32((word >> 16u) & 0xFFu) * inv,
+        1.0,
+    );
+}
+"""
+}

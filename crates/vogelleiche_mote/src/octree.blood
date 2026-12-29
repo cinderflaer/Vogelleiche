@@ -1,0 +1,571 @@
+namespace vogelleiche_mote
+
+pub const MOTE_MAX_LEVELS: u32 = 29
+pub const MOTE_NO_NODE: u32 = 0xFFFFFFFF
+
+/// Lifecycle state of an octree node.
+@derive(Copy, Eq)
+pub enum MoteNodeState {
+    Empty
+    Refining
+    Ready
+    Split
+}
+
+/// Hierarchical LOD octree node covering a cubic region of world space.
+pub struct MoteOctreeNode {
+    pub id: u32
+    pub parent: u32
+    pub child_base: u32
+    pub has_children: bool
+    pub octant: u32
+    pub origin: WorldPlace
+    pub size: f32
+    pub level: u32
+    pub slide: f32
+    pub page_idx: u32
+    pub has_page: bool
+    pub last_used_frame: u64
+    pub state: MoteNodeState
+}
+
+/// GPU-ready packed upload bundle matching `[Contract-Mote]`.
+pub struct MoteGpuUpload {
+    pub pages: Vec<MoteGpuPage>
+    pub page_hull_hi: Vec<u32>
+    pub splats: Vec<MoteGpuSplat>
+    pub hull_blocks: Vec<MoteGpuHullBlock>
+}
+
+/// Serializes all GPU pages to little-endian bytes (`64 * N`).
+pub fn MoteGpuUpload.pages_bytes(u: MoteGpuUpload) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(u.pages.len() * MOTE_GPU_PAGE_BYTES)
+    for i in 0..u.pages.len() {
+        u.pages[i].write_bytes(mut buf)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Serializes all GPU splats to little-endian bytes (`32 * N`).
+pub fn MoteGpuUpload.splats_bytes(u: MoteGpuUpload) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(u.splats.len() * MOTE_GPU_SPLAT_BYTES)
+    for i in 0..u.splats.len() {
+        u.splats[i].write_bytes(mut buf)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Serializes all GPU hull blocks to little-endian bytes (`32 * N`).
+pub fn MoteGpuUpload.hull_blocks_bytes(u: MoteGpuUpload) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(u.hull_blocks.len() * MOTE_GPU_HULL_BYTES)
+    for i in 0..u.hull_blocks.len() {
+        u.hull_blocks[i].write_bytes(mut buf)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Hierarchical LOD octree with frustum + normal-cone culling, crack-free parent-to-child sliding,
+/// budgeted refine queue, and LRU eviction.
+pub struct MoteOctree {
+    pub nodes: Vec<MoteOctreeNode>
+    pub pages: Vec<MoteGpuPage>
+    pub page_hull_hi: Vec<u32>
+    pub splats: Vec<MoteGpuSplat>
+    pub splat_ranges: Vec<(u64, u64)>
+    pub hull_blocks: Vec<MoteGpuHullBlock>
+    pub page_last_used: Vec<u64>
+    pub page_alive: Vec<bool>
+    pub refine_queue: Vec<u32>
+    pub max_pages: u64
+    pub max_level: u32
+    pub refine_budget_per_frame: u32
+    pub seed: u32
+    pub late_count: u32
+    pub worst_error: f32
+    pub visible_pages: Vec<u32>
+}
+
+/// Creates a new `MoteOctree` rooted at `(root_origin, root_size)`.
+pub fn MoteOctree.new(
+    root_origin: WorldPlace,
+    root_size: f32,
+    max_pages: u64,
+    max_level: u32,
+    refine_budget_per_frame: u32,
+    seed: u32,
+) -> MoteOctree {
+    let clamped_level = if max_level > MOTE_MAX_LEVELS { MOTE_MAX_LEVELS } else { max_level }
+    let root = MoteOctreeNode {
+        id: 0
+        parent: MOTE_NO_NODE
+        child_base: MOTE_NO_NODE
+        has_children: false
+        octant: 0
+        origin: root_origin
+        size: root_size
+        level: 0
+        slide: 0.0
+        page_idx: 0
+        has_page: false
+        last_used_frame: 0
+        state: .Empty
+    }
+    MoteOctree {
+        nodes: [root]
+        pages: []
+        page_hull_hi: []
+        splats: []
+        splat_ranges: []
+        hull_blocks: []
+        page_last_used: []
+        page_alive: []
+        refine_queue: [0]
+        max_pages: if max_pages == 0 { 16 } else { max_pages }
+        max_level: clamped_level
+        refine_budget_per_frame: if refine_budget_per_frame == 0 { 4 } else { refine_budget_per_frame }
+        seed
+        late_count: 0
+        worst_error: 0.0
+        visible_pages: []
+    }
+}
+
+priv fn node_in_frustum(
+    eye: WorldPlace,
+    ahead: vogelleiche_math.Vec3,
+    right: vogelleiche_math.Vec3,
+    up: vogelleiche_math.Vec3,
+    focal: f32,
+    width: f32,
+    height: f32,
+    node_origin: WorldPlace,
+    node_size: f32,
+) -> bool {
+    let half = node_size * 0.5
+    let center_rel = from_eye(eye, node_origin).add(vogelleiche_math.Vec3.splat(half))
+    let radius = node_size * 0.8660254 + 0.05
+    let z = center_rel.dot(ahead)
+    if z < -radius {
+        return false
+    }
+    let z_pos = std.f32.max(z, 0.05)
+    let x = std.f32.abs(center_rel.dot(right))
+    let y = std.f32.abs(center_rel.dot(up))
+    let half_w = (width * 0.5 / std.f32.max(focal, 1.0)) * z_pos
+    let half_h = (height * 0.5 / std.f32.max(focal, 1.0)) * z_pos
+    x <= half_w + radius * 1.4 && y <= half_h + radius * 1.4
+}
+
+priv fn page_backfacing(
+    eye: WorldPlace,
+    page: MoteGpuPage,
+) -> bool {
+    let origin = WorldPlace {
+        cell_x: page.origin_cell[0].to_i64()
+        cell_y: page.origin_cell[1].to_i64()
+        cell_z: page.origin_cell[2].to_i64()
+        rest: vogelleiche_math.Vec3.zero()
+    }
+    let center_rel = from_eye(eye, origin).add(vogelleiche_math.Vec3.new(page.centre[0], page.centre[1], page.centre[2]))
+    let dist_sq = center_rel.length_squared()
+    if dist_sq <= page.reach * page.reach {
+        return false
+    }
+    // Conservative cone cull: only reject if spread is tight and camera is clearly behind the mean normal.
+    if page.spread >= 0.85 {
+        return false
+    }
+    let to_eye = center_rel.mul_scalar(-1.0 / std.f32.sqrt(dist_sq))
+    let axis = vogelleiche_math.Vec3.new(page.axis[0], page.axis[1], page.axis[2])
+    let facing = to_eye.dot(axis)
+    facing < -(page.spread + 0.12)
+}
+
+/// Ensures space for a new page by evicting the least-recently-used alive non-root page when full.
+priv fn evict_lru_page_if_needed(mut tree: MoteOctree) -> Option<u32> {
+    let alive_count: u64 = 0
+    for i in 0..tree.page_alive.len() {
+        if tree.page_alive[i] {
+            alive_count += 1
+        }
+    }
+    if alive_count < tree.max_pages {
+        return .None
+    }
+    let oldest_idx: u64 = 0
+    let oldest_frame: u64 = std.u64.MAX
+    let found = false
+    for i in 0..tree.page_alive.len() {
+        if tree.page_alive[i] && tree.page_last_used[i] < oldest_frame {
+            oldest_frame = tree.page_last_used[i]
+            oldest_idx = i
+            found = true
+        }
+    }
+    if !found {
+        return .None
+    }
+    tree.page_alive[oldest_idx] = false
+    tree.pages[oldest_idx].count = 0
+    // Detach any node referencing the evicted page so it can be refined again if needed.
+    for ni in 0..tree.nodes.len() {
+        if tree.nodes[ni].has_page && tree.nodes[ni].page_idx.to_u64() == oldest_idx {
+            tree.nodes[ni].has_page = false
+            tree.nodes[ni].state = .Empty
+            tree.nodes[ni].slide = 0.0
+        }
+    }
+    .Some(oldest_idx.to_u32())
+}
+
+priv fn refine_node(
+    mut tree: MoteOctree,
+    node_id: u32,
+    scene: MoteSceneKind,
+    eye: WorldPlace,
+    frame_index: u64,
+) {
+    let ni = node_id.to_u64()
+    if ni >= tree.nodes.len() {
+        return
+    }
+    let origin = tree.nodes[ni].origin
+    let size = tree.nodes[ni].size
+    let level = tree.nodes[ni].level
+    let octant = tree.nodes[ni].octant
+    let cell_size = size / (BRICK_SIDE - 1).to_f32()
+    let brick = refine_brick(.None, scene, origin, cell_size, level, octant, tree.seed)
+
+    let reuse = evict_lru_page_if_needed(mut tree)
+    let page_idx: u32 = match reuse {
+        .Some(p) => p
+        .None => tree.pages.len().to_u32()
+    }
+    let emission = emit_brick_splats(brick, .None, page_idx, scene, eye)
+    let start_s = tree.splats.len()
+    let emitted_n = emission.splats.len()
+    for i in 0..emitted_n {
+        tree.splats.push(emission.splats[i])
+    }
+    for i in 0..emission.hull_blocks.len() {
+        tree.hull_blocks.push(emission.hull_blocks[i])
+    }
+
+    let page_with_slide = emission.page
+    page_with_slide.slide = 0.0
+    match reuse {
+        .Some(p) => {
+            let pi = p.to_u64()
+            tree.pages[pi] = page_with_slide
+            tree.page_hull_hi[pi] = emission.hull_hi
+            tree.splat_ranges[pi] = (start_s, emitted_n)
+            tree.page_last_used[pi] = frame_index
+            tree.page_alive[pi] = true
+        }
+        .None => {
+            tree.pages.push(page_with_slide)
+            tree.page_hull_hi.push(emission.hull_hi)
+            tree.splat_ranges.push((start_s, emitted_n))
+            tree.page_last_used.push(frame_index)
+            tree.page_alive.push(true)
+        }
+    }
+
+    tree.nodes[ni].page_idx = page_idx
+    tree.nodes[ni].has_page = true
+    tree.nodes[ni].state = .Ready
+    tree.nodes[ni].slide = if level == 0 { 1.0 } else { 0.0 }
+    tree.nodes[ni].last_used_frame = frame_index
+    tree.pages[page_idx.to_u64()].slide = tree.nodes[ni].slide
+}
+
+priv fn ensure_children(mut tree: MoteOctree, node_id: u32) {
+    let ni = node_id.to_u64()
+    if tree.nodes[ni].has_children {
+        return
+    }
+    let parent_origin = tree.nodes[ni].origin
+    let half = tree.nodes[ni].size * 0.5
+    let next_level = tree.nodes[ni].level + 1
+    let base = tree.nodes.len().to_u32()
+    for oct in 0..8 {
+        let ox = if (oct & 1) != 0 { half } else { 0.0 }
+        let oy = if (oct & 2) != 0 { half } else { 0.0 }
+        let oz = if (oct & 4) != 0 { half } else { 0.0 }
+        let child_origin = parent_origin.offset(vogelleiche_math.Vec3.new(ox, oy, oz))
+        tree.nodes.push(MoteOctreeNode {
+            id: base + oct.to_u32()
+            parent: node_id
+            child_base: MOTE_NO_NODE
+            has_children: false
+            octant: oct.to_u32()
+            origin: child_origin
+            size: half
+            level: next_level
+            slide: 0.0
+            page_idx: 0
+            has_page: false
+            last_used_frame: 0
+            state: .Empty
+        })
+    }
+    tree.nodes[ni].child_base = base
+    tree.nodes[ni].has_children = true
+}
+
+/// Checks the crack-free invariant: all 8 children of a node must be ready before opening together.
+pub fn MoteOctree.all_children_ready(tree: MoteOctree, node_id: u32) -> bool {
+    let ni = node_id.to_u64()
+    if ni >= tree.nodes.len() || !tree.nodes[ni].has_children {
+        return false
+    }
+    let base = tree.nodes[ni].child_base.to_u64()
+    for oct in 0..8 {
+        let ci = base + oct
+        if ci >= tree.nodes.len() {
+            return false
+        }
+        let st = tree.nodes[ci].state
+        if st == .Empty || st == .Refining {
+            return false
+        }
+    }
+    true
+}
+
+/// Updates the active LOD cut, advances parent-to-child sliding, processes the budgeted refine queue,
+/// and records `visible_pages`, `late_count`, and `worst_error`.
+pub fn MoteOctree.update_cut(
+    mut tree: MoteOctree,
+    eye: WorldPlace,
+    ahead: vogelleiche_math.Vec3,
+    right: vogelleiche_math.Vec3,
+    up: vogelleiche_math.Vec3,
+    focal: f32,
+    width: f32,
+    height: f32,
+    detail: f32,
+    scene: MoteSceneKind,
+    frame_index: u64,
+    dt: f32,
+) {
+    tree.visible_pages.clear()
+    tree.late_count = 0
+    tree.worst_error = 0.0
+
+    // Process up to refine_budget_per_frame pending nodes.
+    let done: u32 = 0
+    let remaining: Vec<u32> = []
+    for i in 0..tree.refine_queue.len() {
+        let nid = tree.refine_queue[i]
+        if done < tree.refine_budget_per_frame {
+            if nid.to_u64() < tree.nodes.len() && tree.nodes[nid.to_u64()].state != .Ready && tree.nodes[nid.to_u64()].state != .Split {
+                refine_node(mut tree, nid, scene, eye, frame_index)
+                done += 1
+            }
+        } else {
+            remaining.push(nid)
+        }
+    }
+    tree.refine_queue = move remaining
+
+    // Breadth-first / stack traversal enforcing the crack-free slide gate.
+    let slide_step = std.f32.clamp(dt * 4.0, 0.05, 1.0)
+    let stack: Vec<u32> = [0]
+    let target_px = std.f32.clamp(detail, 0.25, 4.0) * 18.0
+    while !stack.is_empty() {
+        let nid = match try stack.pop() {
+            .Ok(v) => v
+            .Err(_) => break
+        }
+        let ni = nid.to_u64()
+        if ni >= tree.nodes.len() {
+            continue
+        }
+        let origin = tree.nodes[ni].origin
+        let size = tree.nodes[ni].size
+        let level = tree.nodes[ni].level
+        if !node_in_frustum(eye, ahead, right, up, focal, width, height, origin, size) {
+            continue
+        }
+
+        // Advance slide towards 1.0 for visible ready nodes.
+        if tree.nodes[ni].has_page && tree.nodes[ni].slide < 1.0 {
+            let ns = std.f32.min(1.0, tree.nodes[ni].slide + slide_step)
+            tree.nodes[ni].slide = ns
+            tree.pages[tree.nodes[ni].page_idx.to_u64()].slide = ns
+        }
+        if tree.nodes[ni].has_page {
+            let pi = tree.nodes[ni].page_idx.to_u64()
+            tree.page_last_used[pi] = frame_index
+            tree.nodes[ni].last_used_frame = frame_index
+        } else if tree.nodes[ni].state == .Empty {
+            tree.nodes[ni].state = .Refining
+            tree.refine_queue.push(nid)
+            tree.late_count += 1
+            continue
+        }
+
+        // Projected cell spacing in pixels.
+        let center_rel = from_eye(eye, origin).add(vogelleiche_math.Vec3.splat(size * 0.5))
+        let dist = std.f32.max(center_rel.length(), size * 0.55)
+        let spacing = size / (BRICK_SIDE - 1).to_f32()
+        let px_spacing = (spacing * focal) / dist
+        let err = px_spacing / target_px
+        if err > tree.worst_error {
+            tree.worst_error = err
+        }
+
+        let want_split = px_spacing > target_px && level < tree.max_level
+        if want_split && tree.nodes[ni].slide >= 1.0 {
+            ensure_children(mut tree, nid)
+            if tree.all_children_ready(nid) {
+                tree.nodes[ni].state = .Split
+                let base = tree.nodes[ni].child_base
+                for oct in 0..8 {
+                    stack.push(base + oct.to_u32())
+                }
+                continue
+            } else {
+                // Queue missing children while keeping parent visible until all 8 are ready.
+                let base = tree.nodes[ni].child_base
+                for oct in 0..8 {
+                    let ci = base + oct.to_u32()
+                    if tree.nodes[ci.to_u64()].state == .Empty {
+                        tree.nodes[ci.to_u64()].state = .Refining
+                        tree.refine_queue.push(ci)
+                    }
+                }
+                tree.late_count += 1
+            }
+        }
+
+        // Emit leaf (or waiting parent) page if not backfacing.
+        if tree.nodes[ni].has_page {
+            let pid = tree.nodes[ni].page_idx
+            let page = tree.pages[pid.to_u64()]
+            if page.count > 0 && !page_backfacing(eye, page) {
+                tree.visible_pages.push(pid)
+            }
+        }
+    }
+}
+
+/// Builds a compact `MoteGpuUpload` containing active pages, splats, and hull blocks
+/// with `min_rel`/`max_rel` computed relative to `eye` so hulls never drift when the camera moves.
+pub fn MoteOctree.pack_gpu_buffers_for_eye(tree: MoteOctree, eye: WorldPlace) -> MoteGpuUpload {
+    let out_pages: Vec<MoteGpuPage> = []
+    let out_hull_hi: Vec<u32> = []
+    let out_splats: Vec<MoteGpuSplat> = []
+    let out_hulls: Vec<MoteGpuHullBlock> = []
+
+    for i in 0..tree.visible_pages.len() {
+        let old_p = tree.visible_pages[i].to_u64()
+        if old_p >= tree.pages.len() || !tree.page_alive[old_p] {
+            continue
+        }
+        let new_p = out_pages.len().to_u32()
+        let page = tree.pages[old_p]
+        let hull_hi = tree.page_hull_hi[old_p]
+        out_pages.push(page)
+        out_hull_hi.push(hull_hi)
+        let (start, count) = tree.splat_ranges[old_p]
+        for s in 0..count {
+            let idx = start + s
+            if idx < tree.splats.len() {
+                let sp = tree.splats[idx]
+                sp.page_idx = new_p
+                out_splats.push(sp)
+            }
+        }
+
+        // Re-emit solid 4×4×4 hull blocks relative to the current `eye`.
+        let page_origin = WorldPlace {
+            cell_x: page.origin_cell[0].to_i64()
+            cell_y: page.origin_cell[1].to_i64()
+            cell_z: page.origin_cell[2].to_i64()
+            rest: vogelleiche_math.Vec3.zero()
+        }
+        let origin_rel = from_eye(eye, page_origin)
+        let block_edge = page.size * 0.25
+        for hz in 0..HULL_GRID_SIDE {
+            for hy in 0..HULL_GRID_SIDE {
+                for hx in 0..HULL_GRID_SIDE {
+                    let bit_idx = (hz * HULL_GRID_SIDE + hy) * HULL_GRID_SIDE + hx
+                    let is_set = if bit_idx < 32 {
+                        (page.hull_lo & (1 << bit_idx.to_u32())) != 0
+                    } else {
+                        (hull_hi & (1 << (bit_idx - 32).to_u32())) != 0
+                    }
+                    if is_set {
+                        let bmin = origin_rel.add(vogelleiche_math.Vec3.new(
+                            hx.to_f32() * block_edge,
+                            hy.to_f32() * block_edge,
+                            hz.to_f32() * block_edge,
+                        ))
+                        let bmax = bmin.add(vogelleiche_math.Vec3.splat(block_edge))
+                        out_hulls.push(MoteGpuHullBlock {
+                            min_rel: [bmin.x, bmin.y, bmin.z]
+                            pad0: 0.0
+                            max_rel: [bmax.x, bmax.y, bmax.z]
+                            page_idx: new_p
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    MoteGpuUpload {
+        pages: move out_pages
+        page_hull_hi: move out_hull_hi
+        splats: move out_splats
+        hull_blocks: move out_hulls
+    }
+}
+
+/// Builds a compact `MoteGpuUpload` containing active pages, splats, and cached hull blocks.
+/// Remaps each splat's `page_idx` to its index within the uploaded `pages` array.
+pub fn MoteOctree.pack_gpu_buffers(tree: MoteOctree) -> MoteGpuUpload {
+    let out_pages: Vec<MoteGpuPage> = []
+    let out_hull_hi: Vec<u32> = []
+    let out_splats: Vec<MoteGpuSplat> = []
+    let out_hulls: Vec<MoteGpuHullBlock> = []
+
+    let remap: Vec<u32> = Vec.filled(tree.pages.len(), MOTE_NO_NODE)
+    for i in 0..tree.visible_pages.len() {
+        let old_p = tree.visible_pages[i].to_u64()
+        if old_p >= tree.pages.len() || !tree.page_alive[old_p] {
+            continue
+        }
+        let new_p = out_pages.len().to_u32()
+        remap[old_p] = new_p
+        out_pages.push(tree.pages[old_p])
+        out_hull_hi.push(tree.page_hull_hi[old_p])
+        let (start, count) = tree.splat_ranges[old_p]
+        for s in 0..count {
+            let idx = start + s
+            if idx < tree.splats.len() {
+                let sp = tree.splats[idx]
+                sp.page_idx = new_p
+                out_splats.push(sp)
+            }
+        }
+    }
+
+    for i in 0..tree.hull_blocks.len() {
+        let hb = tree.hull_blocks[i]
+        let old_p = hb.page_idx.to_u64()
+        if old_p < remap.len() && remap[old_p] != MOTE_NO_NODE {
+            hb.page_idx = remap[old_p]
+            out_hulls.push(hb)
+        }
+    }
+
+    MoteGpuUpload {
+        pages: move out_pages
+        page_hull_hi: move out_hull_hi
+        splats: move out_splats
+        hull_blocks: move out_hulls
+    }
+}

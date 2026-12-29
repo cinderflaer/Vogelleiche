@@ -1,0 +1,377 @@
+namespace vogelleiche_mote
+
+/// One orthographic cascade layer holding sun shadow depth and top-down surface elevation/albedo tint.
+pub struct LightChartLevel {
+    pub res: u64
+    pub extent: f32
+    pub center: vogelleiche_math.Vec3
+    pub depth: Vec<f32>
+    pub elevation: Vec<f32>
+    pub tint_r: Vec<f32>
+    pub tint_g: Vec<f32>
+    pub tint_b: Vec<f32>
+}
+
+/// Nested orthographic light charts for sun shadows, horizon skylight occlusion, and colored ground bounce.
+pub struct LightChartCascade {
+    pub levels: Vec<LightChartLevel>
+    pub sun_dir: vogelleiche_math.Vec3
+}
+
+priv fn make_ortho_basis(dir: vogelleiche_math.Vec3) -> (vogelleiche_math.Vec3, vogelleiche_math.Vec3) {
+    let ref_up = if std.f32.abs(dir.y) > 0.92 {
+        vogelleiche_math.Vec3.new(1.0, 0.0, 0.0)
+    } else {
+        vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+    }
+    let u = ref_up.cross(dir).normalize()
+    let v = dir.cross(u).normalize()
+    (u, v)
+}
+
+/// Builds nested shadow + top-down bounce charts by marching a coarse ray through the procedural density field.
+pub fn LightChartCascade.build_from_scene(
+    scene: MoteSceneKind,
+    center: vogelleiche_math.Vec3,
+    sun_dir: vogelleiche_math.Vec3,
+    chart_res: u64,
+    base_extent: f32,
+    num_levels: u64,
+    seed: u32,
+) -> LightChartCascade {
+    let res = if chart_res < 8 { 8 } else if chart_res > 128 { 128 } else { chart_res }
+    let sdir = sun_dir.normalize()
+    let (su, sv) = make_ortho_basis(sdir)
+    let lvls: Vec<LightChartLevel> = Vec.with_capacity(num_levels)
+
+    let extent = if base_extent > 1.0 { base_extent } else { 16.0 }
+    for li in 0..num_levels {
+        let count = res * res
+        let depth: Vec<f32> = Vec.filled(count, -1e6)
+        let elev: Vec<f32> = Vec.filled(count, -1e6)
+        let tr: Vec<f32> = Vec.filled(count, 0.32)
+        let tg: Vec<f32> = Vec.filled(count, 0.30)
+        let tb: Vec<f32> = Vec.filled(count, 0.28)
+        let step_world = (extent * 2.0) / res.to_f32()
+        let march_step = std.f32.max(step_world * 0.65, 0.25)
+
+        for py in 0..res {
+            for px in 0..res {
+                let u = ((px.to_f32() + 0.5) / res.to_f32() * 2.0 - 1.0) * extent
+                let v = ((py.to_f32() + 0.5) / res.to_f32() * 2.0 - 1.0) * extent
+                let idx = py * res + px
+
+                // 1) Sun-facing shadow depth chart (highest point along sdir).
+                let start_sun = center.add(su.mul_scalar(u)).add(sv.mul_scalar(v)).add(sdir.mul_scalar(extent))
+                let t: f32 = 0.0
+                let max_t = extent * 2.2
+                while t < max_t {
+                    let wp = start_sun.sub(sdir.mul_scalar(t))
+                    if sample_field_density(scene, wp, 0, seed) > 0.0 {
+                        depth[idx] = wp.sub(center).dot(sdir)
+                        break
+                    }
+                    t += march_step
+                }
+
+                // 2) Top-down elevation & albedo tint chart for colored ground bounce.
+                let tx = center.x + u
+                let tz = center.z + v
+                let ty = center.y + extent * 0.7
+                let min_y = center.y - extent * 0.7
+                while ty > min_y {
+                    let wp = vogelleiche_math.Vec3.new(tx, ty, tz)
+                    if sample_field_density(scene, wp, 0, seed) > 0.0 {
+                        elev[idx] = ty
+                        let (col, _r) = sample_field_material(scene, wp, vogelleiche_math.Vec3.new(0.0, 1.0, 0.0), seed)
+                        tr[idx] = col.x
+                        tg[idx] = col.y
+                        tb[idx] = col.z
+                        break
+                    }
+                    ty -= march_step
+                }
+            }
+        }
+
+        lvls.push(LightChartLevel {
+            res
+            extent
+            center
+            depth: move depth
+            elevation: move elev
+            tint_r: move tr
+            tint_g: move tg
+            tint_b: move tb
+        })
+        extent = extent * 2.5
+    }
+
+    LightChartCascade {
+        levels: move lvls
+        sun_dir: sdir
+    }
+}
+
+/// Samples shadow visibility (`0.0` occluded .. `1.0` lit) from the tightest covering cascade.
+pub fn LightChartCascade.sample_shadow(c: LightChartCascade, world_pos: vogelleiche_math.Vec3, bias: f32) -> f32 {
+    let rel = world_pos.sub(c.sun_dir.mul_scalar(0.0))
+    let (su, sv) = make_ortho_basis(c.sun_dir)
+    for li in 0..c.levels.len() {
+        let lvl = c.levels[li]
+        let d = rel.sub(lvl.center)
+        let u = d.dot(su) / lvl.extent
+        let v = d.dot(sv) / lvl.extent
+        if std.f32.abs(u) <= 0.98 && std.f32.abs(v) <= 0.98 {
+            let fx = (u * 0.5 + 0.5) * (lvl.res - 1).to_f32()
+            let fy = (v * 0.5 + 0.5) * (lvl.res - 1).to_f32()
+            let px = std.f32.clamp(fx, 0.0, (lvl.res - 1).to_f32()).to_u64()
+            let py = std.f32.clamp(fy, 0.0, (lvl.res - 1).to_f32()).to_u64()
+            let chart_d = lvl.depth[py * lvl.res + px]
+            let pos_d = d.dot(c.sun_dir)
+            if chart_d > pos_d + bias {
+                return 0.15
+            }
+            return 1.0
+        }
+    }
+    1.0
+}
+
+/// Samples the local colored ground bounce tint from the top-down chart cascade.
+pub fn LightChartCascade.sample_bounce_tint(
+    c: LightChartCascade,
+    world_pos: vogelleiche_math.Vec3,
+    normal: vogelleiche_math.Vec3,
+) -> vogelleiche_math.Vec3 {
+    let down_w = std.f32.clamp(0.5 - 0.5 * normal.y, 0.0, 1.0)
+    for li in 0..c.levels.len() {
+        let lvl = c.levels[li]
+        let u = (world_pos.x - lvl.center.x) / lvl.extent
+        let v = (world_pos.z - lvl.center.z) / lvl.extent
+        if std.f32.abs(u) <= 0.98 && std.f32.abs(v) <= 0.98 {
+            let px = std.f32.clamp((u * 0.5 + 0.5) * (lvl.res - 1).to_f32(), 0.0, (lvl.res - 1).to_f32()).to_u64()
+            let py = std.f32.clamp((v * 0.5 + 0.5) * (lvl.res - 1).to_f32(), 0.0, (lvl.res - 1).to_f32()).to_u64()
+            let idx = py * lvl.res + px
+            let tint = vogelleiche_math.Vec3.new(lvl.tint_r[idx], lvl.tint_g[idx], lvl.tint_b[idx])
+            return tint.mul_scalar(0.45 + 0.55 * down_w)
+        }
+    }
+    vogelleiche_math.Vec3.new(0.28, 0.30, 0.24).mul_scalar(0.45 + 0.55 * down_w)
+}
+
+/// Packs cascade level 0 shadow depth & bounce tint into a flat `f32` array for GPU upload.
+pub fn LightChartCascade.to_chart_f32(c: LightChartCascade) -> Vec<f32> {
+    if c.levels.is_empty() {
+        return []
+    }
+    let lvl = c.levels[0]
+    let n = lvl.res * lvl.res
+    let out: Vec<f32> = Vec.with_capacity(n * 4)
+    for i in 0..n {
+        out.push(lvl.depth[i])
+        out.push(lvl.tint_r[i])
+        out.push(lvl.tint_g[i])
+        out.push(lvl.tint_b[i])
+    }
+    out
+}
+
+// ---------- Rayleigh + Mie Atmosphere & AgX Tone Mapping ----------
+
+/// Physically inspired Rayleigh + Mie sky/haze model supporting 3-band RGB and 12-band spectral modes.
+@derive(Copy, Eq)
+pub struct AtmosphereModel {
+    pub planet_radius: f32
+    pub atmosphere_height: f32
+    pub rayleigh_scale: f32
+    pub mie_scale: f32
+    pub mie_g: f32
+    pub twelve_bands: bool
+}
+
+/// Default Earth-like atmosphere parameters.
+pub fn AtmosphereModel.earth() -> AtmosphereModel {
+    AtmosphereModel {
+        planet_radius: 6371000.0
+        atmosphere_height: 80000.0
+        rayleigh_scale: 1.0
+        mie_scale: 1.0
+        mie_g: 0.78
+        twelve_bands: false
+    }
+}
+
+/// Computes sun direction over a 24-minute (1440 s) day cycle.
+pub fn day_sun_direction(time_sec: f32) -> vogelleiche_math.Vec3 {
+    let day_phase = std.f32.rem_euclid(time_sec / 1440.0, 1.0)
+    // Start in crisp morning-to-midday light when time_sec == 0.
+    let angle = day_phase * std.f32.TAU + 0.85
+    let elev = std.f32.sin(angle)
+    let azim = std.f32.cos(angle)
+    vogelleiche_math.Vec3.new(azim * 0.72, elev, 0.69 * (if elev >= 0.0 { 1.0 } else { 0.8 })).normalize()
+}
+
+priv fn rayleigh_phase(cos_t: f32) -> f32 {
+    0.059683104 * (1.0 + cos_t * cos_t)
+}
+
+priv fn mie_phase(cos_t: f32, g: f32) -> f32 {
+    let g2 = g * g
+    let denom = 1.0 + g2 - 2.0 * g * cos_t
+    let d32 = std.f32.max(denom, 1e-4)
+    (1.0 - g2) / (12.566371 * d32 * std.f32.sqrt(d32))
+}
+
+/// Computes atmospheric transmittance along the sun path using 3-band RGB or 12-band spectral integration.
+pub fn AtmosphereModel.sun_transmittance(atm: AtmosphereModel, sun_dir: vogelleiche_math.Vec3, altitude: f32) -> vogelleiche_math.Vec3 {
+    let mu = std.f32.max(sun_dir.y, 0.02)
+    let alt_fade = std.f32.exp(-std.f32.max(altitude, 0.0) / 8500.0)
+    let opt = (1.0 / (mu + 0.08 * std.f32.pow(1.0 - mu, 4.0))) * alt_fade * atm.rayleigh_scale
+
+    if !atm.twelve_bands {
+        let beta_r = vogelleiche_math.Vec3.new(0.058, 0.135, 0.331)
+        return vogelleiche_math.Vec3.new(
+            std.f32.exp(-beta_r.x * opt),
+            std.f32.exp(-beta_r.y * opt),
+            std.f32.exp(-beta_r.z * opt),
+        )
+    }
+
+    // 12-band spectral approximation (400 nm .. 700 nm, lambda^-4 Rayleigh + soft ozone absorption).
+    let acc_r: f32 = 0.0
+    let acc_g: f32 = 0.0
+    let acc_b: f32 = 0.0
+    let w_r: f32 = 0.0
+    let w_g: f32 = 0.0
+    let w_b: f32 = 0.0
+    for b in 0..12 {
+        let nm = 405.0 + b.to_f32() * 25.0
+        let ratio = 550.0 / nm
+        let tau = ratio * ratio * ratio * ratio * 0.14 * opt
+        let tr = std.f32.exp(-tau)
+        let cr = std.f32.exp(-((nm - 600.0) / 55.0) * ((nm - 600.0) / 55.0))
+        let cg = std.f32.exp(-((nm - 535.0) / 50.0) * ((nm - 535.0) / 50.0))
+        let cb = std.f32.exp(-((nm - 455.0) / 42.0) * ((nm - 455.0) / 42.0))
+        acc_r += tr * cr
+        acc_g += tr * cg
+        acc_b += tr * cb
+        w_r += cr
+        w_g += cg
+        w_b += cb
+    }
+    vogelleiche_math.Vec3.new(acc_r / w_r, acc_g / w_g, acc_b / w_b)
+}
+
+/// Evaluates sky radiance (linear HDR) along unit `view_dir`.
+pub fn AtmosphereModel.sky_radiance(
+    atm: AtmosphereModel,
+    view_dir: vogelleiche_math.Vec3,
+    sun_dir: vogelleiche_math.Vec3,
+) -> vogelleiche_math.Vec3 {
+    let vd = view_dir.normalize()
+    let sd = sun_dir.normalize()
+    let cos_t = vd.dot(sd)
+    let elev = std.f32.clamp(vd.y, -0.2, 1.0)
+    let horizon = std.f32.pow(1.0 - std.f32.clamp(elev, 0.0, 1.0), 3.2)
+    let sun_up = std.f32.smoothstep(-0.14, 0.28, sd.y)
+    let dusk = (1.0 - std.f32.smoothstep(0.05, 0.45, sd.y)) * std.f32.smoothstep(-0.18, 0.02, sd.y)
+
+    let zenith = if atm.twelve_bands {
+        vogelleiche_math.Vec3.new(0.16, 0.34, 0.68)
+    } else {
+        vogelleiche_math.Vec3.new(0.10, 0.30, 0.82)
+    }
+    let hor_day = if atm.twelve_bands {
+        vogelleiche_math.Vec3.new(0.64, 0.72, 0.84)
+    } else {
+        vogelleiche_math.Vec3.new(0.58, 0.74, 0.94)
+    }
+    let hor_dusk = vogelleiche_math.Vec3.new(0.95, 0.44, 0.18)
+    let night = vogelleiche_math.Vec3.new(0.012, 0.018, 0.038)
+
+    let day_sky = zenith.lerp(hor_day, horizon).mul_scalar(sun_up * (0.45 + 0.55 * (1.0 + rayleigh_phase(cos_t) * 2.5)))
+    let dusk_glow = hor_dusk.mul_scalar(dusk * (0.3 + 0.7 * horizon) * (0.5 + 0.5 * std.f32.max(cos_t, 0.0)))
+    let mie = atm.sun_transmittance(sd, 0.0).mul_scalar(mie_phase(cos_t, atm.mie_g) * atm.mie_scale * 0.45 * sun_up)
+    let sun_disc = if cos_t > 0.9985 {
+        atm.sun_transmittance(sd, 0.0).mul_scalar(14.0 * sun_up)
+    } else {
+        vogelleiche_math.Vec3.zero()
+    }
+    night.add(day_sky).add(dusk_glow).add(mie).add(sun_disc)
+}
+
+/// Applies exponential aerial perspective haze toward the sky radiance along `view_dir`.
+pub fn AtmosphereModel.apply_aerial_haze(
+    atm: AtmosphereModel,
+    color: vogelleiche_math.Vec3,
+    dist: f32,
+    view_dir: vogelleiche_math.Vec3,
+    sun_dir: vogelleiche_math.Vec3,
+    haze_density: f32,
+    haze_far: f32,
+) -> vogelleiche_math.Vec3 {
+    let far = std.f32.max(haze_far, 10.0)
+    let t = 1.0 - std.f32.exp(-std.f32.max(dist, 0.0) * haze_density / far)
+    let sky = atm.sky_radiance(view_dir, sun_dir)
+    color.lerp(sky, std.f32.clamp(t, 0.0, 0.95))
+}
+
+priv fn agx_contrast_approx(x: f32) -> f32 {
+    let x2 = x * x
+    let x4 = x2 * x2
+    15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232
+}
+
+/// AgX filmic tone map from linear HDR RGB to display-ready linear `[0, 1]` RGB.
+pub fn agx_tonemap(linear_rgb: vogelleiche_math.Vec3) -> vogelleiche_math.Vec3 {
+    let r0 = std.f32.max(linear_rgb.x, 0.0)
+    let g0 = std.f32.max(linear_rgb.y, 0.0)
+    let b0 = std.f32.max(linear_rgb.z, 0.0)
+
+    // AgX inset matrix (linear sRGB -> AgX log space)
+    let r1 = 0.84247906 * r0 + 0.07843360 * g0 + 0.07922375 * b0
+    let g1 = 0.04232824 * r0 + 0.87846864 * g0 + 0.07916613 * b0
+    let b1 = 0.04237565 * r0 + 0.07843360 * g0 + 0.87914297 * b0
+
+    let min_ev: f32 = -12.47393
+    let max_ev: f32 = 4.026069
+    let inv_span = 1.0 / (max_ev - min_ev)
+    let lr = std.f32.clamp((std.f32.log2(std.f32.max(r1, 1e-10)) - min_ev) * inv_span, 0.0, 1.0)
+    let lg = std.f32.clamp((std.f32.log2(std.f32.max(g1, 1e-10)) - min_ev) * inv_span, 0.0, 1.0)
+    let lb = std.f32.clamp((std.f32.log2(std.f32.max(b1, 1e-10)) - min_ev) * inv_span, 0.0, 1.0)
+
+    let sr = std.f32.clamp(agx_contrast_approx(lr), 0.0, 1.0)
+    let sg = std.f32.clamp(agx_contrast_approx(lg), 0.0, 1.0)
+    let sb = std.f32.clamp(agx_contrast_approx(lb), 0.0, 1.0)
+
+    // AgX outset matrix back to linear sRGB
+    let ro = 1.1968790 * sr - 0.09802088 * sg - 0.09902975 * sb
+    let go = -0.05289685 * sr + 1.1519031 * sg - 0.09896118 * sb
+    let bo = -0.05297163 * sr - 0.09804345 * sg + 1.1510737 * sb
+    vogelleiche_math.Vec3.new(
+        std.f32.clamp(ro, 0.0, 1.0),
+        std.f32.clamp(go, 0.0, 1.0),
+        std.f32.clamp(bo, 0.0, 1.0),
+    )
+}
+
+/// Smooth temporal auto-exposure adjustment targeting mid-grey luminance.
+pub fn auto_exposure(avg_lum: f32, prev_exposure: f32, dt: f32) -> f32 {
+    let clamped_lum = std.f32.clamp(avg_lum, 0.04, 8.0)
+    let target = std.f32.clamp(0.22 / clamped_lum, 0.35, 3.5)
+    let alpha = std.f32.clamp(dt * 1.8, 0.0, 1.0)
+    prev_exposure + (target - prev_exposure) * alpha
+}
+
+/// Encodes linear `[0, 1]` channel to sRGB `u8`.
+pub fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = std.f32.clamp(v, 0.0, 1.0)
+    let s = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055
+    }
+    let scaled = std.f32.clamp(s * 255.0 + 0.5, 0.0, 255.0)
+    scaled.to_u8()
+}
