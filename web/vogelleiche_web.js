@@ -44,6 +44,14 @@
       ["G / F / U", "Toggle Gap Close / Filter / Temporal AA"],
       ["H / P / M", "Hole-check sky / Page tint / Audio"],
     ],
+    4: [
+      ["Left Drag", "Paint live water wakes, ripples & splash trails"],
+      ["WASD / Right Drag", "Orbit camera around basin (Q/E turn)"],
+      ["Space", "Trigger radial splash pulse"],
+      ["N / 1-3", "Scene: Waterfall / Coastal Cove / Dam Break"],
+      ["C / F / B / V", "Toggle Caustics / Foam / Buoys / Inflow"],
+      ["P / O / R", "Pause / Auto-orbit / Reset scene"],
+    ],
   };
 
   const MOTE_SCENES = ["Aether Caldera", "Planet Alpine", "Glass Marbles", "Overhang Cliff"];
@@ -52,6 +60,14 @@
   const MOTE_FLAG_MAGENTA_SKY = 32;
   const MOTE_FLAG_SHOW_PAGES = 64;
   const MOTE_FLAG_TEMPORAL_AA = 512;
+
+  const BT_SCENES = ["Canyon Waterfall", "Coastal Cove", "Dam Break"];
+  const BT_FLAG_PAUSED = 1;
+  const BT_FLAG_CAUSTICS = 2;
+  const BT_FLAG_FOAM = 4;
+  const BT_FLAG_BUOYS = 8;
+  const BT_FLAG_WATERFALL_ON = 16;
+  const BT_FLAG_AUTO_ORBIT = 32;
 
   let canvas = document.getElementById("vl-canvas");
   let cpuCtx = null;
@@ -103,6 +119,13 @@
   let motePtr = 0;
   let moteScratchPtr = 0;
   let moteOffsets = null;
+  let btPtr = 0;
+  let btScratchPtr = 0;
+  let btOffsets = null;
+  let btBrushActive = false;
+  let btBrushUvX = 0.5;
+  let btBrushUvZ = 0.5;
+  let btOrbitDragging = false;
   let streamReader = null;
   let msaaEnabled = true;
   let ssaoEnabled = true;
@@ -264,6 +287,33 @@
     }
   }
 
+  function pickBloodtideWaterUv(clientX, clientY) {
+    if (!wasm || !btPtr || !btOffsets) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const cam = new Float32Array(wasm.memory.buffer, btPtr + btOffsets.camera, 16);
+    const wf = cam[7] || rect.width;
+    const hf = cam[11] || rect.height;
+    const focal = cam[3] || hf;
+    const px = ((clientX - rect.left) / rect.width) * wf;
+    const py = ((clientY - rect.top) / rect.height) * hf;
+    const sx = (px - wf * 0.5) / focal;
+    const sy = (hf * 0.5 - py) / focal;
+    const rox = cam[0]; const roy = cam[1]; const roz = cam[2];
+    const rdx = cam[12] + cam[4] * sx + cam[8] * sy;
+    const rdy = cam[13] + cam[5] * sx + cam[9] * sy;
+    const rdz = cam[14] + cam[6] * sx + cam[10] * sy;
+    if (Math.abs(rdy) < 1e-4) return null;
+    const t = (1.6 - roy) / rdy;
+    if (t <= 0) return null;
+    const wx = rox + rdx * t;
+    const wz = roz + rdz * t;
+    const u = (wx + 16.0) / 32.0;
+    const v = (wz + 16.0) / 32.0;
+    if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) return null;
+    return { u, v };
+  }
+
   function bindCanvasEvents(el) {
     el.addEventListener("contextmenu", (ev) => ev.preventDefault());
     el.addEventListener("mousedown", (ev) => {
@@ -275,6 +325,18 @@
         el.requestPointerLock();
       } else if (currentDemo === 2 || currentDemo === 3) {
         dragging = true;
+      } else if (currentDemo === 4) {
+        if (ev.button === 2 || ev.shiftKey) {
+          btOrbitDragging = true;
+          dragging = true;
+        } else if (ev.button === 0) {
+          const hit = pickBloodtideWaterUv(ev.clientX, ev.clientY);
+          if (hit) {
+            btBrushActive = true;
+            btBrushUvX = hit.u;
+            btBrushUvZ = hit.v;
+          }
+        }
       }
     });
   }
@@ -438,8 +500,10 @@
       btnPlay.textContent = "Focus Game";
     } else if (currentDemo === 2) {
       btnPlay.textContent = "Focus Viewport";
-    } else {
+    } else if (currentDemo === 3) {
       btnPlay.textContent = "Orbit Dive (O)";
+    } else {
+      btnPlay.textContent = "Splash Pulse (Space)";
     }
 
     setButtonLabelWithKbd(btnAudio, audioEnabled ? "Audio: On" : "Audio: Off", "M");
@@ -458,6 +522,9 @@
       const sc = motePtr ? MOTE_SCENES[wasm.vl_mote_stat(motePtr, 3) % 4] : "Aether Caldera";
       const spTxt = lastTris >= 10000 ? `${Math.round(lastTris / 1000)}K` : String(lastTris);
       statusPill.textContent = `${sc} (${spTxt} splats) — N scene, O arch dive, T sun, 1-4 jump`;
+    } else if (currentDemo === 4) {
+      const sc = btPtr ? BT_SCENES[wasm.vl_bloodtide_stat(btPtr, 0) % 3] : "Canyon Waterfall";
+      statusPill.textContent = `${sc} (256x256 SWE) — Drag water for wakes, Space splash, N scene, 1-3 jump`;
     } else if (currentDemo === 2) {
       statusPill.textContent = "Drag canvas or use WASD to orbit";
     } else if (currentDemo === 0) {
@@ -549,6 +616,45 @@
           lastDraws = 1;
         }
       }
+    } else if (currentDemo === 4 && btPtr && btScratchPtr) {
+      syncCanvasSize();
+      const targetSz = gpuBackend && gpuBackend.getBloodtideSize
+        ? gpuBackend.getBloodtideSize(canvas.width, canvas.height)
+        : { width: WIDTH, height: HEIGHT };
+      wasm.vl_bloodtide_set_brush(btPtr, btBrushUvX, btBrushUvZ, btBrushActive ? 8.5 : 0.0, btBrushActive ? 1 : 0);
+      const frameIdx = wasm.vl_bloodtide_step(btPtr, btScratchPtr, dtMs, forward, right, btOrbitDragging ? dx : 0, btOrbitDragging ? dy : 0, btn, targetSz.width, targetSz.height);
+      const sceneKind = wasm.vl_bloodtide_stat(btPtr, 0);
+      const sceneVersion = wasm.vl_bloodtide_stat(btPtr, 1);
+      const buoyCount = wasm.vl_bloodtide_stat(btPtr, 3);
+      const btFlags = wasm.vl_bloodtide_stat(btPtr, 4);
+      const substeps = wasm.vl_bloodtide_stat(btPtr, 7);
+      let renderedGpu = null;
+      if (gpuBackend && gpuBackend.renderBloodtide && streamReader && (gpuBackend.kind === "webgpu" || gpuBackend.kind === "webgl2")) {
+        const bf = streamReader.readBloodtide(btPtr, {
+          uniforms: btOffsets.uniforms,
+          camera: btOffsets.camera,
+          buoys: btOffsets.buoys,
+          sceneKind, sceneVersion, buoyCount, flags: btFlags, substeps, frameIndex: frameIdx,
+        });
+        renderedGpu = gpuBackend.renderBloodtide(bf);
+      }
+      if (renderedGpu) {
+        lastTris = renderedGpu.tris;
+        lastDraws = renderedGpu.draws;
+      } else {
+        if (activeBackendKind !== "cpu") {
+          initBackend("cpu");
+          rafId = requestAnimationFrame(frame);
+          return;
+        }
+        wasm.vl_bloodtide_render_cpu(btPtr, btScratchPtr, fbPtr, WIDTH * HEIGHT, WIDTH, HEIGHT);
+        if (cpuCtx) {
+          refreshView();
+          cpuCtx.putImageData(imageData, 0, 0);
+          lastTris = 1600;
+          lastDraws = 1;
+        }
+      }
     } else if (gpuBackend && streamReader) {
       syncCanvasSize();
       wasm.vl_tick_gpu(statePtr, streamPtr, dtMs, forward, right, dx, dy, btn);
@@ -632,6 +738,10 @@
         const sc = wasm.vl_mote_stat(motePtr, 3);
         wasm.vl_mote_init(motePtr, sc);
         syncButtonsUi();
+      } else if (currentDemo === 4 && btPtr && btScratchPtr) {
+        const sc = wasm.vl_bloodtide_stat(btPtr, 0);
+        wasm.vl_bloodtide_init(btPtr, btScratchPtr, sc);
+        syncButtonsUi();
       } else {
         pulseButtons |= BTN_RESTART;
       }
@@ -641,6 +751,19 @@
       audioEnabled = !audioEnabled;
       syncButtonsUi();
       return;
+    }
+    if (currentDemo === 4 && btPtr && btScratchPtr) {
+      if (ev.code === "Space") { wasm.vl_bloodtide_pulse(btPtr); return; }
+      if (ev.code === "KeyN") { wasm.vl_bloodtide_switch_scene(btPtr, btScratchPtr); syncButtonsUi(); return; }
+      if (ev.code === "KeyP") { wasm.vl_bloodtide_toggle_flag(btPtr, BT_FLAG_PAUSED); return; }
+      if (ev.code === "KeyO") { wasm.vl_bloodtide_toggle_flag(btPtr, BT_FLAG_AUTO_ORBIT); return; }
+      if (ev.code === "KeyC") { wasm.vl_bloodtide_toggle_flag(btPtr, BT_FLAG_CAUSTICS); return; }
+      if (ev.code === "KeyF") { wasm.vl_bloodtide_toggle_flag(btPtr, BT_FLAG_FOAM); return; }
+      if (ev.code === "KeyB") { wasm.vl_bloodtide_toggle_flag(btPtr, BT_FLAG_BUOYS); return; }
+      if (ev.code === "KeyV") { wasm.vl_bloodtide_toggle_flag(btPtr, BT_FLAG_WATERFALL_ON); return; }
+      if (ev.code === "Digit1") { wasm.vl_bloodtide_init(btPtr, btScratchPtr, 0); syncButtonsUi(); return; }
+      if (ev.code === "Digit2") { wasm.vl_bloodtide_init(btPtr, btScratchPtr, 1); syncButtonsUi(); return; }
+      if (ev.code === "Digit3") { wasm.vl_bloodtide_init(btPtr, btScratchPtr, 2); syncButtonsUi(); return; }
     }
     if (currentDemo === 3 && motePtr) {
       if (ev.code === "KeyN") { wasm.vl_mote_switch_scene(motePtr); syncButtonsUi(); return; }
@@ -663,6 +786,7 @@
     if (ev.code === "Digit2") selectDemo(1);
     if (ev.code === "Digit3") selectDemo(2);
     if (ev.code === "Digit4") selectDemo(3);
+    if (ev.code === "Digit5") selectDemo(4);
     keys.add(ev.code);
   });
 
@@ -674,6 +798,8 @@
     keys.clear();
     mouseButtons = 0;
     dragging = false;
+    btBrushActive = false;
+    btOrbitDragging = false;
   });
 
   viewportFrame.addEventListener("contextmenu", (ev) => ev.preventDefault());
@@ -683,9 +809,18 @@
     if (ev.button === 0) mouseButtons &= ~1;
     if (ev.button === 2) mouseButtons &= ~2;
     dragging = false;
+    btBrushActive = false;
+    btOrbitDragging = false;
   });
 
   window.addEventListener("mousemove", (ev) => {
+    if (currentDemo === 4 && btBrushActive) {
+      const hit = pickBloodtideWaterUv(ev.clientX, ev.clientY);
+      if (hit) {
+        btBrushUvX = hit.u;
+        btBrushUvZ = hit.v;
+      }
+    }
     if (document.pointerLockElement === canvas || dragging) {
       if (Math.abs(ev.movementX) > 120 || Math.abs(ev.movementY) > 120) return;
       mouseDx += ev.movementX;
@@ -726,6 +861,9 @@
     canvas.focus();
     if (currentDemo === 3 && motePtr) {
       wasm.vl_mote_trigger_dive(motePtr);
+      syncButtonsUi();
+    } else if (currentDemo === 4 && btPtr) {
+      wasm.vl_bloodtide_pulse(btPtr);
       syncButtonsUi();
     } else if (currentDemo === 0 && canvas.requestPointerLock) {
       canvas.requestPointerLock();
@@ -845,6 +983,8 @@
       const fontSdfSize = wasm.vl_gpu_font_sdf_size() >>> 0;
       const moteSize = wasm.vl_mote_state_size() >>> 0;
       const moteScratchSize = wasm.vl_mote_cpu_scratch_size() >>> 0;
+      const btSize = wasm.vl_bloodtide_state_size() >>> 0;
+      const btScratchSize = wasm.vl_bloodtide_cpu_scratch_size() >>> 0;
       statePtr = wasm.blood_alloc(stateSize, 16) >>> 0;
       fbPtr = wasm.blood_alloc(WIDTH * HEIGHT * 4, 16) >>> 0;
       streamPtr = wasm.blood_alloc(streamSize, 16) >>> 0;
@@ -863,6 +1003,8 @@
       fontSdfPtr = wasm.blood_alloc(fontSdfSize, 16) >>> 0;
       motePtr = wasm.blood_alloc(moteSize, 16) >>> 0;
       moteScratchPtr = wasm.blood_alloc(moteScratchSize, 16) >>> 0;
+      btPtr = wasm.blood_alloc(btSize, 16) >>> 0;
+      btScratchPtr = wasm.blood_alloc(btScratchSize, 16) >>> 0;
       wasm.vl_gpu_generate_atlas(atlasPtr);
       wasm.vl_gpu_generate_atlas_r2(atlasR2Ptr);
       wasm.vl_gpu_generate_font_atlas(fontPtr);
@@ -875,6 +1017,12 @@
         hulls: wasm.vl_mote_stat(motePtr, 11) >>> 0,
         chartHeight: wasm.vl_mote_stat(motePtr, 12) >>> 0,
         chartAlbedo: wasm.vl_mote_stat(motePtr, 13) >>> 0,
+      };
+      wasm.vl_bloodtide_init(btPtr, btScratchPtr, 0);
+      btOffsets = {
+        uniforms: wasm.vl_bloodtide_stat(btPtr, 8) >>> 0,
+        camera: wasm.vl_bloodtide_stat(btPtr, 9) >>> 0,
+        buoys: wasm.vl_bloodtide_stat(btPtr, 10) >>> 0,
       };
       streamReader = window.VogelleicheGpu.createStreamReader(wasm.memory, {
         streamPtr, shadowPtr, csmPtr, ssaoPtr, mblurPtr,
@@ -889,7 +1037,7 @@
       const reqDemo = params.get("demo");
       if (reqDemo !== null) {
         const d = Number(reqDemo);
-        if (d >= 0 && d <= 3) currentDemo = d;
+        if (d >= 0 && d <= 4) currentDemo = d;
       }
 
       await initBackend(reqBackend || "auto");

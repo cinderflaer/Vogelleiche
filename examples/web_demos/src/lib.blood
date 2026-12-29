@@ -6,10 +6,10 @@ pub fn vl_state_size() -> u32 {
     std.mem.size_of<DemoEngine>().to_u32()
 }
 
-/// Initialize or switch the active demo (`0 = Blood Arena`, `1 = Space Arcade`, `2 = PBR 3D Orbit`, `3 = Mote Splats`).
+/// Initialize or switch the active demo (`0 = Blood Arena`, `1 = Space Arcade`, `2 = PBR 3D Orbit`, `3 = Mote Splats`, `4 = Bloodtide`).
 @export("vl_init")
 pub fn vl_init(mut s: DemoEngine, demo_id: u32, width: u32, height: u32) -> u32 {
-    s.demo_id = if demo_id > DEMO_MOTE { DEMO_ARENA } else { demo_id }
+    s.demo_id = if demo_id > DEMO_BLOODTIDE { DEMO_ARENA } else { demo_id }
     s.width = if width == 0 { 640 } else { width }
     s.height = if height == 0 { 360 } else { height }
     s.time = 0.0
@@ -123,7 +123,7 @@ pub fn vl_tick_gpu(
         pbr3d_step(mut s, dt, forward, right, mouse_dx, mouse_dy, buttons)
     }
 
-    if s.demo_id != DEMO_MOTE {
+    if s.demo_id != DEMO_MOTE && s.demo_id != DEMO_BLOODTIDE {
         emit_gpu_frame(s, mut st)
     }
     s.prev_buttons = buttons
@@ -434,6 +434,117 @@ pub fn vl_mote_stat(m: vogelleiche_web.GpuMoteState, stat_id: u32) -> u32 {
         12 => vogelleiche_web.MOTE_OFF_CHART_HEIGHT,
         13 => vogelleiche_web.MOTE_OFF_CHART_ALBEDO,
         14 => m.chart_res,
+        _ => 0,
+    }
+}
+
+/// Byte size of `GpuBloodtideState` for one-time WASM linear heap allocation.
+@export("vl_bloodtide_state_size")
+pub fn vl_bloodtide_state_size() -> u32 {
+    std.mem.size_of<vogelleiche_web.GpuBloodtideState>().to_u32()
+}
+
+/// Byte size of `GpuBloodtideCpuScratch` (`40x40` Pipe SWE grid for fallback & buoy coupling).
+@export("vl_bloodtide_cpu_scratch_size")
+pub fn vl_bloodtide_cpu_scratch_size() -> u32 {
+    std.mem.size_of<vogelleiche_web.GpuBloodtideCpuScratch>().to_u32()
+}
+
+/// Initialize Bloodtide Fluid Flux scene (`0=Canyon Waterfall, 1=Coastal Cove, 2=Dam Break`).
+@export("vl_bloodtide_init")
+pub fn vl_bloodtide_init(
+    mut bt: vogelleiche_web.GpuBloodtideState,
+    mut sc: vogelleiche_web.GpuBloodtideCpuScratch,
+    scene_kind: u32,
+) -> u32 {
+    vogelleiche_web.bloodtide_init(mut bt, scene_kind)
+    vogelleiche_web.bloodtide_cpu_init(mut sc, bt.scene_kind, bt.scene_version)
+    bt.scene_version
+}
+
+/// Step Bloodtide camera, interactive brush/pulse, CPU SWE grid, and floating buoys.
+@export("vl_bloodtide_step")
+pub fn vl_bloodtide_step(
+    mut bt: vogelleiche_web.GpuBloodtideState,
+    mut sc: vogelleiche_web.GpuBloodtideCpuScratch,
+    dt_ms: f32,
+    forward: f32,
+    right: f32,
+    mouse_dx: f32,
+    mouse_dy: f32,
+    buttons: u32,
+    vp_w: u32,
+    vp_h: u32,
+) -> u32 {
+    vogelleiche_web.bloodtide_step(mut bt, mut sc, dt_ms * 0.001, forward, right, mouse_dx, mouse_dy, buttons, vp_w, vp_h)
+    bt.frame_index
+}
+
+/// Set interactive mouse-drag water wake/splash brush in normalized `[0, 1]` UV coords.
+@export("vl_bloodtide_set_brush")
+pub fn vl_bloodtide_set_brush(
+    mut bt: vogelleiche_web.GpuBloodtideState,
+    uv_x: f32,
+    uv_z: f32,
+    strength: f32,
+    active: u32,
+) -> u32 {
+    vogelleiche_web.bloodtide_set_brush(mut bt, uv_x, uv_z, strength, active)
+    bt.brush_active
+}
+
+/// Trigger a radial splash pulse near the basin center.
+@export("vl_bloodtide_pulse")
+pub fn vl_bloodtide_pulse(mut bt: vogelleiche_web.GpuBloodtideState) -> u32 {
+    vogelleiche_web.bloodtide_trigger_pulse(mut bt)
+    1
+}
+
+/// Cycle Bloodtide scene preset (`Waterfall` -> `Coastal Cove` -> `Dam Break`).
+@export("vl_bloodtide_switch_scene")
+pub fn vl_bloodtide_switch_scene(
+    mut bt: vogelleiche_web.GpuBloodtideState,
+    mut sc: vogelleiche_web.GpuBloodtideCpuScratch,
+) -> u32 {
+    let next = (bt.scene_kind + 1) % vogelleiche_web.BT_SCENE_COUNT
+    vogelleiche_web.bloodtide_init(mut bt, next)
+    vogelleiche_web.bloodtide_cpu_init(mut sc, bt.scene_kind, bt.scene_version)
+    bt.scene_kind
+}
+
+/// Toggle a `BT_FLAG_*` bit (`1=PAUSED, 2=CAUSTICS, 4=FOAM, 8=BUOYS, 16=WATERFALL, 32=AUTO_ORBIT`).
+@export("vl_bloodtide_toggle_flag")
+pub fn vl_bloodtide_toggle_flag(mut bt: vogelleiche_web.GpuBloodtideState, bit: u32) -> u32 {
+    vogelleiche_web.bloodtide_toggle_flag(mut bt, bit)
+}
+
+/// Render Bloodtide via Pure-Blood CPU software fallback into packed RGBA `fb`.
+@export("vl_bloodtide_render_cpu")
+pub fn vl_bloodtide_render_cpu(
+    bt: vogelleiche_web.GpuBloodtideState,
+    sc: vogelleiche_web.GpuBloodtideCpuScratch,
+    mut fb: [u32],
+    width: u32,
+    height: u32,
+) -> u32 {
+    vogelleiche_web.bloodtide_render_cpu(bt, sc, mut fb, width, height)
+}
+
+/// Query Bloodtide telemetry & exact linear-memory byte offsets inside `GpuBloodtideState`.
+@export("vl_bloodtide_stat")
+pub fn vl_bloodtide_stat(bt: vogelleiche_web.GpuBloodtideState, stat_id: u32) -> u32 {
+    match stat_id {
+        0 => bt.scene_kind,
+        1 => bt.scene_version,
+        2 => bt.frame_index,
+        3 => bt.buoy_count,
+        4 => bt.flags,
+        5 => bt.uniforms.width,
+        6 => bt.uniforms.height,
+        7 => bt.substeps,
+        8 => vogelleiche_web.BT_OFF_UNIFORMS,
+        9 => vogelleiche_web.BT_OFF_CAMERA,
+        10 => vogelleiche_web.BT_OFF_BUOYS,
         _ => 0,
     }
 }
