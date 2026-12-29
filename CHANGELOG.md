@@ -2,6 +2,25 @@
 
 All notable changes to **Vogelleiche** are recorded here.
 
+## `feat/gpu-support`: Real Hardware GPU Support (Vulkan 1.2+ & WebGPU/WebGL2)
+
+- **Pure-Blood GPU contract & SPIR-V 1.3 emitter (`caps: []`, 0 `std.Unsafe`)**:
+  - `vogelleiche_render/src/gpu_frame.blood`: `GpuVertex3d` (48B LE), `GpuVertex2d` (32B LE), `GpuSceneUniforms` (176B std140), `GpuDrawRange`, `GpuFramePacket`, `GpuDeviceInfo`, `GpuRenderStats`, `GpuError`, and `mesh_to_gpu_vertices`.
+  - `vogelleiche_shader/src/spirv.blood`: `SpirvBuilder`, `validate_spirv`, and 5 `spirv-val --target-env vulkan1.2`-verified modules (`pbr_3d_{vert,frag}_spv`, `quad_2d_{vert,frag}_spv`, `compute_scale_spv`).
+- **Native Linux Vulkan 1.2+ backend (`crates/vogelleiche_gpu_vulkan`)**:
+  - Isolated C11 FFI crate (`dlopen("libvulkan.so.1")` + `VL_VULKAN_LOADER`, X11/XWayland + Wayland swapchain, generation-tagged handles).
+  - Offscreen RGBA8 + `D32_SFLOAT` depth render pass, multi-draw `GpuDrawRange`, compute shader dispatch, and interactive `VulkanWindow` pumping `vogelleiche_winit.RawPlatformEvent`.
+  - Verified live on `AMD Radeon RX 9060 XT (RADV GFX1200)` (`16304 MiB VRAM`, Vulkan API `1.4.363`, `compute_scale` `1024` elements `max_err=0.0`).
+- **WebAssembly WebGPU + WebGL2 backend (`crates/vogelleiche_web`, `examples/web_demos`, `web/`)**:
+  - Zero-alloc `@repr(C)` `GpuStream` (499,936B) matching the shared GPU contract across all 3 browser demos.
+  - `web/vogelleiche_gpu.js` providing WebGPU (WGSL GGX PBR + `depth24plus` + 2D HUD), automatic WebGL2 (GLSL ES 3.00) fallback, and explicit CPU Canvas toggle.
+  - Rebuilt `web/dist/vogelleiche_demos.wasm` (`126,355` bytes / `123.4 KB`).
+- **SDK & examples**:
+  - Added pure-Blood `Game.build_gpu_frame_packet` to `crates/vogelleiche` (kept `caps: [.Stdio]`).
+  - Added `examples/gpu_showcase` (hardware GPU detection, 8-mesh PBR scene, `compute_scale` check, `--window` at `314` avg FPS on RX 9060 XT, `--cpu` fallback).
+  - Upgraded `pbr_3d_scene`, `space_arcade`, and `blood_arena` (`305` avg FPS live Vulkan 3D window) with `--gpu`, `--window`, and `--cpu`.
+- **Verified workspace gate**: `73` library packages (`72/73` `caps: []`), `8` examples, `627` `.blood` files (`163,251` LOC), `168` `.wesl` shaders (`28,346` lines), `0` `std.Unsafe` code references, `597/597` tests passing (`blood test --all-reaching`), `blood check` ok.
+
 ## `v0.21.0`: Pure-Blood Simulation, World, Media & Tooling (Fyrox-Port Expansion)
 
 - **8 new Pure-Blood library crates (`72` total, `71/72` `caps: []`, `0` `std.Unsafe`)**:

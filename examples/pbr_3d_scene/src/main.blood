@@ -203,55 +203,299 @@ pub fn run_pbr_3d_scene() -> PbrSceneReport {
     }
 }
 
-/// CLI entry point running `run_pbr_3d_scene()`, supporting `--ansi` (24-bit TrueColor
-/// half-block terminal output) and `--save <path>` (BMP/PPM disk export).
+/// Builds a hardware-GPU `vogelleiche_render.GpuFramePacket` matching the PBR 3D scene
+/// via `vogelleiche.Game.build_gpu_frame_packet` with procedural cuboid, UV sphere,
+/// ground slab, directional + point lighting, fog, and HUD.
+pub fn build_pbr_gpu_packet(
+    width: u32,
+    height: u32,
+    yaw: f32,
+    time_secs: f32,
+) -> vogelleiche_render.GpuFramePacket {
+    let w = if width == 0 { 1 } else { width }
+    let h = if height == 0 { 1 } else { height }
+
+    let (sy, cy) = vogelleiche_math.sin_cos(yaw)
+    let eye = vogelleiche_math.Vec3.new(sy * 5.2, 1.65, cy * 5.2)
+    let view = vogelleiche_math.Mat4.look_at_rh(
+        eye,
+        vogelleiche_math.Vec3.new(0.0, 0.1, -0.15),
+        vogelleiche_math.Vec3.y_axis(),
+    )
+    let proj = vogelleiche_math.Mat4.perspective_rh(0.80, w.to_f32() / h.to_f32(), 0.1, 100.0)
+    let flip = vogelleiche_math.Mat4.from_scale(vogelleiche_math.Vec3.new(1.0, -1.0, 1.0))
+    let vp = flip.mul_mat4(proj).mul_mat4(view)
+    let sun_dir = vogelleiche_math.Vec3.new(0.55, 0.85, 0.60)
+
+    let game = vogelleiche.Game.new("PBR 3D GPU")
+        .with_resolution(w, h)
+        .with_preset(.Default3d)
+        .with_clear_color(vogelleiche_color.Color.srgb(0.03, 0.04, 0.08))
+
+    let _f = game.spawn_mesh_actor(
+        "floor",
+        vogelleiche_mesh.mesh_cuboid(vogelleiche_shape.Cuboid.new(9.0, 0.2, 9.0)),
+        vogelleiche_transform.Transform.from_xyz(0.0, -0.88, -0.2),
+        vogelleiche_pbr.StandardMaterial.from_color(vogelleiche_color.Color.srgb(0.16, 0.18, 0.24)),
+    )
+    let _c = game.spawn_mesh_actor(
+        "terracotta_cube",
+        vogelleiche_mesh.mesh_cuboid(vogelleiche_shape.Cuboid.new(1.5, 1.5, 1.5)),
+        vogelleiche_transform.Transform.from_xyz(-1.1, 0.0, 0.0)
+            .with_rotation(vogelleiche_math.Quat.from_rotation_y(0.55 + time_secs * 0.25)),
+        vogelleiche_pbr.StandardMaterial.from_color(vogelleiche_color.Color.srgb(0.90, 0.42, 0.22)),
+    )
+    let _s = game.spawn_mesh_actor(
+        "cobalt_sphere",
+        vogelleiche_mesh.mesh_sphere(
+            vogelleiche_shape.Sphere.new(0.85),
+            .Uv { sectors: 28, stacks: 20 },
+        ),
+        vogelleiche_transform.Transform.from_xyz(1.25, 0.15, -0.4),
+        vogelleiche_pbr.StandardMaterial.from_color(vogelleiche_color.Color.srgb(0.25, 0.62, 0.96)),
+    )
+
+    let pkt = game.build_gpu_frame_packet(vp, eye, sun_dir)
+    let (ls, lc) = vogelleiche_math.sin_cos(time_secs)
+    pkt.uniforms = pkt.uniforms
+        .with_sun(
+            sun_dir,
+            3.5,
+            vogelleiche_color.LinearRgba.new(1.0, 0.96, 0.90, 1.0),
+            0.18,
+        )
+        .with_point_light(
+            vogelleiche_math.Vec3.new(1.5 + lc * 1.4, 2.0, 1.0 + ls * 1.4),
+            14.0,
+            vogelleiche_color.LinearRgba.new(0.95, 0.68, 0.35, 1.0),
+            4.2,
+        )
+        .with_fog(vogelleiche_color.LinearRgba.new(0.04, 0.05, 0.10, 1.0), 0.025)
+        .with_params(0.28, 0.28, 1.10, time_secs)
+
+    pkt.push_rect_2d_px(0.0, 0.0, w.to_f32(), 32.0, vogelleiche_color.LinearRgba.new(0.04, 0.06, 0.12, 0.78))
+    pkt.push_rect_2d_px(0.0, 31.0, w.to_f32(), 2.0, vogelleiche_color.LinearRgba.new(0.90, 0.42, 0.22, 0.95))
+    pkt
+}
+
+priv fn save_image_file(img: vogelleiche_image.Image, path: str) -> bool needs { std.sys.Fs } {
+    let bytes: Vec<u8> = if path.ends_with(".ppm") {
+        match try vogelleiche_image.encode_ppm(img) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    } else if path.ends_with(".bmp") {
+        match try vogelleiche_image.encode_bmp(img) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    } else {
+        match try vogelleiche_image.encode_png(img) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    }
+    if bytes.is_empty() { return false }
+    (try std.sys.Fs.write(path, bytes)).is_ok()
+}
+
+/// CLI entry point running `run_pbr_3d_scene()`, supporting `--gpu` (default when Vulkan
+/// is available), `--cpu` (explicit Pure-Blood software fallback), `--window` (interactive
+/// Vulkan swapchain window), `--ansi`, and `--save <path>` (PNG/BMP/PPM export).
 pub fn main() -> u8 {
     let r = run_pbr_3d_scene()
     let ok = provide { std.sys.Host } {
         let args = std.os.args()
         let use_ansi = false
+        let force_cpu = false
+        let force_gpu = false
+        let run_window = false
         let save_path = ""
+        let width: u32 = 800
+        let height: u32 = 450
+        let max_frames: u32 = 0
         let i: u64 = 0
         while i < args.len() {
-            if args[i] == "--ansi" {
+            let a = args[i]
+            if a == "--ansi" {
                 use_ansi = true
-            } else if args[i] == "--save" && i + 1 < args.len() {
+            } else if a == "--cpu" {
+                force_cpu = true
+            } else if a == "--gpu" {
+                force_gpu = true
+            } else if a == "--window" {
+                run_window = true
+            } else if a == "--save" && i + 1 < args.len() {
                 i += 1
                 save_path = args[i].clone()
+            } else if a == "--frames" && i + 1 < args.len() {
+                i += 1
+                let parsed: Option<u64> = try std.num.parse_u64(args[i])
+                if parsed is .Some(v) { max_frames = v.to_u32() }
             }
             i += 1
         }
 
-        let save_ok = if save_path.is_empty() {
-            true
-        } else if save_path.ends_with(".png") {
-            let saved: Option<()> = try r.renderer.save_png(save_path)
-            saved.is_some()
-        } else if save_path.ends_with(".ppm") {
-            let saved: Option<()> = try r.renderer.save_ppm(save_path)
-            saved.is_some()
-        } else {
-            let saved: Option<()> = try r.renderer.save_bmp(save_path)
-            saved.is_some()
+        let gpu_handled = false
+        let gpu_ok = true
+        if !force_cpu && (force_gpu || run_window || !save_path.is_empty()) {
+            let res: (bool, bool, str) = provide { vogelleiche_gpu_vulkan.VulkanFfi } {
+                if !vogelleiche_gpu_vulkan.vulkan_is_available() {
+                    (false, true, "")
+                } else {
+                    let ctx_res: Result<vogelleiche_gpu_vulkan.VulkanContext, vogelleiche_gpu_vulkan.VulkanError> =
+                        try vogelleiche_gpu_vulkan.VulkanContext.create(.HighPerformance, width, height)
+                    match ctx_res {
+                        .Err(_) => (false, true, "")
+                        .Ok(ctx) => {
+                            let loaded = match try ctx.load_default_shaders() {
+                                .Ok(_) => true
+                                .Err(_) => false
+                            }
+                            if !loaded {
+                                ctx.destroy()
+                                (false, false, "vulkan shader load failed\n")
+                            } else if run_window {
+                                let info = ctx.gpu_device_info()
+                                let win_res: Result<vogelleiche_gpu_vulkan.VulkanWindow, vogelleiche_gpu_vulkan.VulkanError> =
+                                    try vogelleiche_gpu_vulkan.VulkanWindow.create(ctx, "Vogelleiche PBR 3D — ${info.name}", width, height, true)
+                                match win_res {
+                                    .Err(e) => {
+                                        ctx.destroy()
+                                        (true, false, "window_error=${e.to_gpu_error().message()}\n")
+                                    }
+                                    .Ok(win) => {
+                                        let yaw: f32 = 0.0
+                                        let t_secs: f32 = 0.0
+                                        let frames: u32 = 0
+                                        let running = true
+                                        let win_w = width
+                                        let win_h = height
+                                        while running {
+                                            let evs = match try win.poll_platform_events() {
+                                                .Ok(list) => list
+                                                .Err(e) => {
+                                                    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("poll_error=${e.to_gpu_error().message()}\n").view_of())
+                                                    running = false
+                                                    []
+                                                }
+                                            }
+                                            for ev in evs {
+                                                match ev {
+                                                    .WindowCloseRequested { .. } => { running = false }
+                                                    .WindowResized { physical_width, physical_height, .. } => {
+                                                        if physical_width > 0 && physical_height > 0 {
+                                                            win_w = physical_width
+                                                            win_h = physical_height
+                                                        }
+                                                    }
+                                                    .KeyboardInput { key_code, state, .. } => {
+                                                        if state == .Pressed {
+                                                            match key_code {
+                                                                .Escape => { running = false }
+                                                                .KeyA => { yaw -= 0.08 }
+                                                                .ArrowLeft => { yaw -= 0.08 }
+                                                                .KeyD => { yaw += 0.08 }
+                                                                .ArrowRight => { yaw += 0.08 }
+                                                                _ => {}
+                                                            }
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            let pkt = build_pbr_gpu_packet(win_w, win_h, yaw + t_secs * 0.4, t_secs)
+                                            if (try win.present_packet(pkt)).is_err() {
+                                                running = false
+                                            }
+                                            frames += 1
+                                            t_secs += 1.0 / 60.0
+                                            if max_frames > 0 && frames >= max_frames { running = false }
+                                        }
+                                        win.destroy()
+                                        ctx.destroy()
+                                        (true, true, "backend=Vulkan adapter=${info.name} window_frames=${frames}\n")
+                                    }
+                                }
+                            } else {
+                                let info = ctx.gpu_device_info()
+                                let pkt = build_pbr_gpu_packet(width, height, 0.25, 0.35)
+                                let rr: Result<(vogelleiche_image.Image, vogelleiche_render.GpuRenderStats), vogelleiche_render.GpuError> =
+                                    try ctx.render_packet(pkt)
+                                match rr {
+                                    .Err(e) => {
+                                        ctx.destroy()
+                                        (true, false, "gpu_render_error=${e.message()}\n")
+                                    }
+                                    .Ok(pair) => {
+                                        let (img, stats) = pair
+                                        let saved = if save_path.is_empty() {
+                                            true
+                                        } else {
+                                            save_image_file(img, save_path)
+                                        }
+                                        ctx.destroy()
+                                        let msg = "backend=Vulkan adapter=${info.format_summary()} size=${width}x${height} tris_3d=${stats.triangles_3d} gpu_us=${stats.frame_time_us}\n"
+                                        if !save_path.is_empty() {
+                                            msg.push("saved=${save_path}\n")
+                                        }
+                                        (true, saved, msg)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (handled, rok, gpu_log) = res
+            gpu_handled = handled
+            gpu_ok = rok
+            if handled {
+                let out = "=== PBR 3D Scene (Vulkan Hardware GPU) ===\n"
+                out.push(gpu_log)
+                out.push("clusters=${r.cluster_count} passes=${r.render_passes_executed} bloom_mips=${r.bloom_mip_count} fxaa=${r.fxaa_active} solari_valid=${r.solari_reservoir_valid} glb_bytes=${r.glb_roundtrip_bytes}\n")
+                let write_ok = match try std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) {
+                    .Ok(_) => true
+                    .Err(_) => false
+                }
+                gpu_ok = rok && write_ok
+            }
         }
 
-        let out = "=== PBR 3D Scene (Pure Blood) ===\n"
-        out.push("meshes=${r.mesh_count} tris=${r.triangles_drawn} clusters=${r.cluster_count} passes=${r.render_passes_executed}\n")
-        out.push("bloom_mips=${r.bloom_mip_count} fxaa=${r.fxaa_active} solari_valid=${r.solari_reservoir_valid} glb_bytes=${r.glb_roundtrip_bytes} bmp_bytes=${r.bmp_bytes}\n")
-        if !save_path.is_empty() {
-            out.push("saved=${save_path}\n")
-        }
-        if use_ansi {
-            out.push("${r.ansi_frame}\n")
+        if gpu_handled {
+            gpu_ok
         } else {
-            out.push("${r.ascii_frame}\n")
-        }
+            let save_ok = if save_path.is_empty() {
+                true
+            } else if save_path.ends_with(".png") {
+                let saved: Option<()> = try r.renderer.save_png(save_path)
+                saved.is_some()
+            } else if save_path.ends_with(".ppm") {
+                let saved: Option<()> = try r.renderer.save_ppm(save_path)
+                saved.is_some()
+            } else {
+                let saved: Option<()> = try r.renderer.save_bmp(save_path)
+                saved.is_some()
+            }
 
-        let write_ok = match try std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) {
-            .Ok(_) => true
-            .Err(_) => false
+            let out = "=== PBR 3D Scene (Pure Blood CPU) ===\n"
+            out.push("meshes=${r.mesh_count} tris=${r.triangles_drawn} clusters=${r.cluster_count} passes=${r.render_passes_executed}\n")
+            out.push("bloom_mips=${r.bloom_mip_count} fxaa=${r.fxaa_active} solari_valid=${r.solari_reservoir_valid} glb_bytes=${r.glb_roundtrip_bytes} bmp_bytes=${r.bmp_bytes}\n")
+            if !save_path.is_empty() {
+                out.push("saved=${save_path}\n")
+            }
+            if use_ansi {
+                out.push("${r.ansi_frame}\n")
+            } else {
+                out.push("${r.ascii_frame}\n")
+            }
+
+            let write_ok = match try std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) {
+                .Ok(_) => true
+                .Err(_) => false
+            }
+            save_ok && write_ok
         }
-        save_ok && write_ok
     }
     if ok && r.triangles_drawn > 0 && r.glb_roundtrip_bytes > 0 && r.bmp_bytes == 54 + 128 * 72 * 4 {
         0

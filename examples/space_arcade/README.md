@@ -15,7 +15,7 @@ Demonstrates:
 ```sh
 blood test space_arcade
 blood build space_arcade.main --release -o /tmp/vl_space_arcade
-/tmp/vl_space_arcade
-/tmp/vl_space_arcade --ansi
-/tmp/vl_space_arcade --save /tmp/space_arcade.bmp
+/tmp/vl_space_arcade --gpu --save /tmp/space_arcade.png
+/tmp/vl_space_arcade --window
+/tmp/vl_space_arcade --cpu --ansi
 ```
