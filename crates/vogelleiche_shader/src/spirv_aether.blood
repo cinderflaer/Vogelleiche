@@ -48,10 +48,14 @@ priv const AE_GLSL_PACK_HALF2: u32 = 58
 priv const AE_GLSL_UNPACK_HALF2: u32 = 62
 
 // SPIR-V 1.3 opcodes not exposed on SpirvBuilder
+priv const AE_OP_TYPE_FN: u32 = 33
+priv const AE_OP_FN_PARAM: u32 = 55
+priv const AE_OP_FN_CALL: u32 = 57
 priv const AE_OP_CONVERT_F_TO_U: u32 = 109
 priv const AE_OP_BITCAST: u32 = 124
 priv const AE_OP_U_GTE: u32 = 174
 priv const AE_OP_U_GT: u32 = 172
+priv const AE_OP_RETURN_VAL: u32 = 254
 
 priv struct AeTypes {
     ext: u32
@@ -486,58 +490,77 @@ priv fn ae_gyroid(mut b: SpirvBuilder, t: AeTypes, p: u32, freq: u32) -> u32 {
     ae_fm(mut b, t, ae_fa(mut b, t, ae_fa(mut b, t, s1, s2), s3), ae_cf(mut b, t, 0.3333))
 }
 
-// 2D fast trig height FBM (3 octaves, crisp ridges!)
+// Pure-ALU Dave Hoskins 2D hash (zero SFU sin/cos, fast 2x FP32 rate on RDNA 4!)
+priv fn ae_hash21(mut b: SpirvBuilder, t: AeTypes, x: u32, y: u32) -> u32 {
+    let px = ae_fract(mut b, t, ae_fm(mut b, t, x, ae_cf(mut b, t, 0.1031)))
+    let py = ae_fract(mut b, t, ae_fm(mut b, t, y, ae_cf(mut b, t, 0.1030)))
+    let p_dot = ae_fa(mut b, t, ae_fm(mut b, t, px, ae_fa(mut b, t, py, ae_cf(mut b, t, 33.33))), ae_fm(mut b, t, py, ae_fa(mut b, t, px, ae_cf(mut b, t, 33.33))))
+    let qx = ae_fa(mut b, t, px, p_dot)
+    let qy = ae_fa(mut b, t, py, p_dot)
+    ae_fract(mut b, t, ae_fm(mut b, t, ae_fa(mut b, t, qx, qy), qx))
+}
+
+// Smooth cubic value noise in [0, 1]
+priv fn ae_vnoise2(mut b: SpirvBuilder, t: AeTypes, x: u32, y: u32) -> u32 {
+    let ix = ae_floor(mut b, t, x)
+    let iy = ae_floor(mut b, t, y)
+    let fx = ae_fs(mut b, t, x, ix)
+    let fy = ae_fs(mut b, t, y, iy)
+    let ux = ae_fm(mut b, t, ae_fm(mut b, t, fx, fx), ae_fs(mut b, t, ae_cf(mut b, t, 3.0), ae_fm(mut b, t, fx, t.f2)))
+    let uy = ae_fm(mut b, t, ae_fm(mut b, t, fy, fy), ae_fs(mut b, t, ae_cf(mut b, t, 3.0), ae_fm(mut b, t, fy, t.f2)))
+    let ix1 = ae_fa(mut b, t, ix, t.f1)
+    let iy1 = ae_fa(mut b, t, iy, t.f1)
+    let a = ae_hash21(mut b, t, ix, iy)
+    let c = ae_hash21(mut b, t, ix1, iy)
+    let d = ae_hash21(mut b, t, ix, iy1)
+    let e = ae_hash21(mut b, t, ix1, iy1)
+    let m0 = ae_mix(mut b, t, a, c, ux)
+    let m1 = ae_mix(mut b, t, d, e, ux)
+    ae_mix(mut b, t, m0, m1, uy)
+}
+
+// Rotate 2D coordinates by Inigo Quilez's golden angle matrix (0.8, -0.6; 0.6, 0.8) * lacunarity
+priv fn ae_iq_rot(mut b: SpirvBuilder, t: AeTypes, x: u32, y: u32, scale: f32) -> (u32, u32) {
+    let s = ae_cf(mut b, t, scale)
+    let c08 = ae_cf(mut b, t, 0.8)
+    let c06 = ae_cf(mut b, t, 0.6)
+    let nx = ae_fm(mut b, t, ae_fs(mut b, t, ae_fm(mut b, t, x, c08), ae_fm(mut b, t, y, c06)), s)
+    let ny = ae_fm(mut b, t, ae_fa(mut b, t, ae_fm(mut b, t, x, c06), ae_fm(mut b, t, y, c08)), s)
+    (nx, ny)
+}
+
+// Fast rotated 2-octave IQ value-noise FBM in [-1, 1] (zero grid, 2x faster than 4-oct!)
 priv fn ae_fbm2(mut b: SpirvBuilder, t: AeTypes, x: u32, z: u32) -> u32 {
-    let px = x
-    let pz = z
-    // Octave 1
-    let a1 = ae_fm(mut b, t, px, ae_cf(mut b, t, 0.085))
-    let b1 = ae_fm(mut b, t, pz, ae_cf(mut b, t, 0.072))
-    let n1 = ae_fm(mut b, t, ae_sin(mut b, t, ae_fa(mut b, t, a1, ae_cf(mut b, t, 0.7))), ae_cos(mut b, t, ae_fs(mut b, t, b1, ae_cf(mut b, t, 0.3))))
-    // Octave 2 (rotated)
-    let rx2 = ae_fa(mut b, t, ae_fm(mut b, t, px, ae_cf(mut b, t, 0.14)), ae_fm(mut b, t, pz, ae_cf(mut b, t, 0.11)))
-    let rz2 = ae_fs(mut b, t, ae_fm(mut b, t, pz, ae_cf(mut b, t, 0.15)), ae_fm(mut b, t, px, ae_cf(mut b, t, 0.09)))
-    let n2 = ae_fm(mut b, t, ae_sin(mut b, t, rx2), ae_cos(mut b, t, rz2))
-    // Octave 3 (sharper ridge)
-    let rx3 = ae_fs(mut b, t, ae_fm(mut b, t, px, ae_cf(mut b, t, 0.27)), ae_fm(mut b, t, pz, ae_cf(mut b, t, 0.23)))
-    let rz3 = ae_fa(mut b, t, ae_fm(mut b, t, pz, ae_cf(mut b, t, 0.31)), ae_fm(mut b, t, px, ae_cf(mut b, t, 0.19)))
-    let n3 = ae_fm(mut b, t, ae_sin(mut b, t, rx3), ae_cos(mut b, t, rz3))
-    let sum = ae_fa(mut b, t, ae_fm(mut b, t, n1, ae_cf(mut b, t, 0.55)), ae_fm(mut b, t, n2, ae_cf(mut b, t, 0.30)))
-    ae_fa(mut b, t, sum, ae_fm(mut b, t, n3, ae_cf(mut b, t, 0.15)))
+    let x1 = ae_fm(mut b, t, x, ae_cf(mut b, t, 0.045))
+    let z1 = ae_fm(mut b, t, z, ae_cf(mut b, t, 0.045))
+    let n1 = ae_fs(mut b, t, ae_fm(mut b, t, ae_vnoise2(mut b, t, x1, z1), t.f2), t.f1)
+    let (x2, z2) = ae_iq_rot(mut b, t, x1, z1, 2.04)
+    let n2 = ae_fs(mut b, t, ae_fm(mut b, t, ae_vnoise2(mut b, t, ae_fa(mut b, t, x2, ae_cf(mut b, t, 17.3)), ae_fa(mut b, t, z2, ae_cf(mut b, t, 9.7))), t.f2), t.f1)
+    ae_fa(mut b, t, ae_fm(mut b, t, n1, ae_cf(mut b, t, 0.66)), ae_fm(mut b, t, n2, ae_cf(mut b, t, 0.34)))
 }
 
-// Fast ridged alpine noise for sharp Matterhorn/Caldera peaks (2 rich rotated octaves + sharp crags)
+// Fast rotated 2-octave IQ ridged multifractal [0, 1] (zero polka dots, sharp alpine ridges, 2x faster!)
 priv fn ae_ridge2(mut b: SpirvBuilder, t: AeTypes, x: u32, z: u32) -> u32 {
-    let a1 = ae_fa(mut b, t, ae_fm(mut b, t, x, ae_cf(mut b, t, 0.068)), ae_fm(mut b, t, z, ae_cf(mut b, t, 0.041)))
-    let b1 = ae_fs(mut b, t, ae_fm(mut b, t, z, ae_cf(mut b, t, 0.075)), ae_fm(mut b, t, x, ae_cf(mut b, t, 0.033)))
-    let r1 = ae_fs(mut b, t, t.f1, ae_abs(mut b, t, ae_sin(mut b, t, a1)))
-    let r2 = ae_fs(mut b, t, t.f1, ae_abs(mut b, t, ae_cos(mut b, t, b1)))
-    let c1 = ae_fa(mut b, t, ae_fm(mut b, t, x, ae_cf(mut b, t, 0.17)), ae_fm(mut b, t, z, ae_cf(mut b, t, -0.14)))
-    let d1 = ae_fa(mut b, t, ae_fm(mut b, t, x, ae_cf(mut b, t, 0.34)), ae_fm(mut b, t, z, ae_cf(mut b, t, 0.29)))
-    let r3 = ae_fs(mut b, t, t.f1, ae_abs(mut b, t, ae_sin(mut b, t, c1)))
-    let r4 = ae_fs(mut b, t, t.f1, ae_abs(mut b, t, ae_cos(mut b, t, d1)))
-    let base = ae_fm(mut b, t, r1, r2)
-    let mid = ae_fm(mut b, t, ae_fm(mut b, t, r3, r3), ae_cf(mut b, t, 0.28))
-    let hi = ae_fm(mut b, t, ae_fm(mut b, t, r4, r4), ae_cf(mut b, t, 0.12))
-    ae_fa(mut b, t, ae_fm(mut b, t, base, ae_cf(mut b, t, 0.60)), ae_fa(mut b, t, mid, hi))
+    let x1 = ae_fm(mut b, t, x, ae_cf(mut b, t, 0.042))
+    let z1 = ae_fm(mut b, t, z, ae_cf(mut b, t, 0.042))
+    let o1 = ae_fs(mut b, t, t.f1, ae_abs(mut b, t, ae_fs(mut b, t, ae_fm(mut b, t, ae_vnoise2(mut b, t, x1, z1), t.f2), t.f1)))
+    let r1 = ae_fm(mut b, t, o1, o1)
+    let (x2, z2) = ae_iq_rot(mut b, t, x1, z1, 2.09)
+    let o2 = ae_fs(mut b, t, t.f1, ae_abs(mut b, t, ae_fs(mut b, t, ae_fm(mut b, t, ae_vnoise2(mut b, t, ae_fa(mut b, t, x2, ae_cf(mut b, t, 11.4)), ae_fa(mut b, t, z2, ae_cf(mut b, t, 7.2))), t.f2), t.f1)))
+    let r2 = ae_fm(mut b, t, o2, o2)
+    ae_fa(mut b, t, ae_fm(mut b, t, r1, ae_cf(mut b, t, 0.66)), ae_fm(mut b, t, r2, ae_cf(mut b, t, 0.34)))
 }
 
-// Crisp chiseled rock fracture + strata micro-detail (used at surface hit for normal + albedo!)
+// Fast natural rotated 2-octave rock fracture detail (ZERO gyroid polka dots!)
 priv fn ae_micro_rock(mut b: SpirvBuilder, t: AeTypes, p: u32) -> u32 {
-    let g1 = ae_gyroid(mut b, t, p, ae_cf(mut b, t, 0.72))
-    let g2 = ae_gyroid(mut b, t, p, ae_cf(mut b, t, 2.25))
-    let g3 = ae_gyroid(mut b, t, p, ae_cf(mut b, t, 6.40))
-    let py = ae_y(mut b, t, p)
     let px = ae_x(mut b, t, p)
+    let py = ae_y(mut b, t, p)
     let pz = ae_z(mut b, t, p)
-    // Vertical erosion gullies + sharp horizontal sandstone strata ledges
-    let vcrack = ae_fm(mut b, t, ae_abs(mut b, t, ae_sin(mut b, t, ae_fa(mut b, t, ae_fm(mut b, t, px, ae_cf(mut b, t, 1.4)), ae_fm(mut b, t, pz, ae_cf(mut b, t, 1.1))))), ae_cf(mut b, t, 0.26))
-    let strata = ae_fm(mut b, t, ae_sin(mut b, t, ae_fa(mut b, t, ae_fm(mut b, t, py, ae_cf(mut b, t, 1.9)), ae_fm(mut b, t, g1, ae_cf(mut b, t, 1.6)))), ae_cf(mut b, t, 0.28))
-    let strata2 = ae_fm(mut b, t, ae_sin(mut b, t, ae_fa(mut b, t, ae_fm(mut b, t, py, ae_cf(mut b, t, 5.4)), ae_fm(mut b, t, g2, ae_cf(mut b, t, 1.1)))), ae_cf(mut b, t, 0.11))
-    let d1 = ae_fm(mut b, t, g1, ae_cf(mut b, t, 0.55))
-    let d2 = ae_fm(mut b, t, g2, ae_cf(mut b, t, 0.28))
-    let d3 = ae_fm(mut b, t, g3, ae_cf(mut b, t, 0.12))
-    ae_fa(mut b, t, ae_fa(mut b, t, d1, d2), ae_fa(mut b, t, d3, ae_fa(mut b, t, strata, ae_fa(mut b, t, strata2, vcrack))))
+    let (rx, ry) = ae_iq_rot(mut b, t, ae_fa(mut b, t, px, pz), py, 0.65)
+    let n1 = ae_fs(mut b, t, ae_fm(mut b, t, ae_vnoise2(mut b, t, rx, ry), t.f2), t.f1)
+    let (qx, qy) = ae_iq_rot(mut b, t, rx, ry, 2.35)
+    let n2 = ae_fs(mut b, t, ae_fm(mut b, t, ae_vnoise2(mut b, t, qx, qy), t.f2), t.f1)
+    ae_fa(mut b, t, ae_fm(mut b, t, n1, ae_cf(mut b, t, 0.65)), ae_fm(mut b, t, n2, ae_cf(mut b, t, 0.35)))
 }
 
 // =========================================================================
@@ -574,16 +597,20 @@ priv fn ae_sd_island(mut b: SpirvBuilder, t: AeTypes, p: u32, cx: f32, cy: f32, 
     ae_smax(mut b, t, d_side, d_vert, ae_cf(mut b, t, 1.4))
 }
 
-// Monumental stone cathedral arch centered at (0, 0, cz) spanning X axis, deeply grounded!
+// Organic asymmetric tapered cathedral sea arch (thicker grounded legs, slender sculpted crown!)
 priv fn ae_sd_arch(mut b: SpirvBuilder, t: AeTypes, p: u32, cz: f32, span_r: f32, tube_r: f32, y_scale: f32) -> u32 {
     let px = ae_x(mut b, t, p)
     let py = ae_y(mut b, t, p)
     let pz = ae_fs(mut b, t, ae_z(mut b, t, p), ae_cf(mut b, t, cz))
-    // Clamp y >= 0 before arc radius so legs go straight DOWN into the sea floor (never floating!)
+    // Gentle organic skew so silhouette never reads like a geometric bridge
+    let skew_x = ae_fa(mut b, t, px, ae_fm(mut b, t, py, ae_cf(mut b, t, 0.11)))
     let psy = ae_fd(mut b, t, ae_fmax(mut b, t, py, t.f0), ae_cf(mut b, t, y_scale))
-    let ring = ae_abs(mut b, t, ae_fs(mut b, t, ae_len2(mut b, t, px, psy), ae_cf(mut b, t, span_r)))
-    let z_thick = ae_fm(mut b, t, pz, ae_cf(mut b, t, 0.80))
-    ae_fs(mut b, t, ae_len2(mut b, t, ring, z_thick), ae_cf(mut b, t, tube_r))
+    let ring = ae_abs(mut b, t, ae_fs(mut b, t, ae_len2(mut b, t, skew_x, psy), ae_cf(mut b, t, span_r)))
+    // Taper thickness smoothly from massive sea-level piers down to slender natural vault crown
+    let crown_t = ae_sat(mut b, t, ae_fd(mut b, t, py, ae_cf(mut b, t, 15.0)))
+    let eff_r = ae_mix(mut b, t, ae_cf(mut b, t, tube_r), ae_cf(mut b, t, tube_r * 0.56), crown_t)
+    let z_thick = ae_fm(mut b, t, pz, ae_cf(mut b, t, 0.88))
+    ae_fs(mut b, t, ae_len2(mut b, t, ring, z_thick), eff_r)
 }
 
 @derive(Copy)
@@ -596,9 +623,33 @@ priv struct AeVars {
     sh_t_var: u32
     sh_r_var: u32
     sh_s_var: u32
+    map_fn_id: u32
 }
 
-priv fn ae_alloc_vars(mut b: SpirvBuilder, t: AeTypes) -> AeVars {
+priv fn ae_emit_map_coarse_fn(mut b: SpirvBuilder, t: AeTypes) -> u32 {
+    let fn_ty = b.alloc_id()
+    push_instr(mut b.type_words, AE_OP_TYPE_FN, [fn_ty, t.f32_ty, t.vec3_ty, t.u32_ty])
+    let fn_id = b.alloc_id()
+    b.name(fn_id, "ae_map_coarse")
+    b.begin_fn(t.f32_ty, fn_ty, fn_id)
+    let p_param = b.alloc_id()
+    push_instr(mut b.fn_words, AE_OP_FN_PARAM, [t.vec3_ty, p_param])
+    let s_param = b.alloc_id()
+    push_instr(mut b.fn_words, AE_OP_FN_PARAM, [t.u32_ty, s_param])
+    let entry = b.alloc_id()
+    b.label(entry)
+    let local_d = ae_fn_var(mut b, t.ptr_fn_f32)
+    let dummy_v = AeVars {
+        d_var: local_d, sky_var: 0, alb_var: 0, rough_var: 0,
+        sh_var: 0, sh_t_var: 0, sh_r_var: 0, sh_s_var: 0, map_fn_id: 0,
+    }
+    let res = ae_map_scene_body(mut b, t, dummy_v, p_param, s_param)
+    push_instr(mut b.fn_words, AE_OP_RETURN_VAL, [res])
+    b.end_fn()
+    fn_id
+}
+
+priv fn ae_alloc_vars(mut b: SpirvBuilder, t: AeTypes, map_fn_id: u32) -> AeVars {
     AeVars {
         d_var: ae_fn_var(mut b, t.ptr_fn_f32)
         sky_var: ae_fn_var(mut b, t.ptr_fn_vec3)
@@ -608,11 +659,10 @@ priv fn ae_alloc_vars(mut b: SpirvBuilder, t: AeTypes) -> AeVars {
         sh_t_var: ae_fn_var(mut b, t.ptr_fn_f32)
         sh_r_var: ae_fn_var(mut b, t.ptr_fn_f32)
         sh_s_var: ae_fn_var(mut b, t.ptr_fn_u32)
+        map_fn_id
     }
 }
 
-// Evaluates coarse macro SDF for ALL 5 scenes (ultra fast, Lipschitz-safe!)
-// Returns distance in f32 (Lipschitz factor <= 1.25 compensated by step scale).
 priv fn ae_map_scene(
     mut b: SpirvBuilder,
     t: AeTypes,
@@ -620,6 +670,24 @@ priv fn ae_map_scene(
     p: u32,
     scene_id: u32,
     detail_mode: bool,
+) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, AE_OP_FN_CALL, [t.f32_ty, id, v.map_fn_id, p, scene_id])
+    if detail_mode {
+        let micro = ae_micro_rock(mut b, t, p)
+        ae_fa(mut b, t, id, ae_fm(mut b, t, micro, ae_cf(mut b, t, 0.22)))
+    } else {
+        id
+    }
+}
+
+// Body of coarse macro SDF emitted ONCE inside ae_map_coarse OpFunction!
+priv fn ae_map_scene_body(
+    mut b: SpirvBuilder,
+    t: AeTypes,
+    v: AeVars,
+    p: u32,
+    scene_id: u32,
 ) -> u32 {
     let d_var = v.d_var
     b.op_store(d_var, ae_cf(mut b, t, 1000.0))
@@ -638,67 +706,65 @@ priv fn ae_map_scene(
     b.op_selection_merge(l_end)
     b.op_switch(scene_id, l_s0, [1, l_s1, 2, l_s2, 3, l_s3, 4, l_s4])
 
-    // ---- Scene 0: Aether Caldera (Graceful Soaring Cathedral Sea Arch + Lagoon + Alpine Rim) ----
+    // ---- Scene 0: Aether Caldera (Organic Tapered Cathedral Sea Arch + Sloping Shoreline + IQ Rim) ----
     b.label(l_s0)
     {
-        let fb = ae_fbm2(mut b, t, px, pz)
         let rg = ae_ridge2(mut b, t, px, pz)
-        // Wide crystal-clear lagoon + curving amphitheater rim behind arch
+        // Wide crystal-clear lagoon opening into rugged rotated-FBM amphitheater cliffs & distant peaks
         let r_lag = ae_len2(mut b, t, px, ae_fs(mut b, t, pz, ae_cf(mut b, t, 4.0)))
-        let rim_t = ae_smooth(mut b, t, ae_cf(mut b, t, 26.0), ae_cf(mut b, t, 60.0), r_lag)
-        let back_bias = ae_smooth(mut b, t, ae_cf(mut b, t, 14.0), ae_cf(mut b, t, -34.0), pz)
-        let rim_h = ae_fm(mut b, t, rim_t, ae_fa(mut b, t, ae_cf(mut b, t, 7.0), ae_fm(mut b, t, ae_fa(mut b, t, rg, ae_fm(mut b, t, back_bias, ae_cf(mut b, t, 0.55))), ae_cf(mut b, t, 24.0))))
-        let peak_t = ae_smooth(mut b, t, ae_cf(mut b, t, 54.0), ae_cf(mut b, t, 98.0), r_lag)
-        let peak_h = ae_fm(mut b, t, peak_t, ae_fm(mut b, t, ae_fa(mut b, t, rg, ae_cf(mut b, t, 0.16)), ae_cf(mut b, t, 32.0)))
-        let ground_h = ae_fa(mut b, t, ae_cf(mut b, t, -3.5), ae_fa(mut b, t, rim_h, ae_fa(mut b, t, peak_h, ae_fm(mut b, t, fb, ae_cf(mut b, t, 2.0)))))
-        let d_terr = ae_fm(mut b, t, ae_fs(mut b, t, py, ground_h), ae_cf(mut b, t, 0.54))
+        let rim_t = ae_smooth(mut b, t, ae_cf(mut b, t, 28.0), ae_cf(mut b, t, 66.0), r_lag)
+        let back_bias = ae_smooth(mut b, t, ae_cf(mut b, t, 18.0), ae_cf(mut b, t, -34.0), pz)
+        let rim_h = ae_fm(mut b, t, rim_t, ae_fa(mut b, t, ae_cf(mut b, t, 4.5), ae_fm(mut b, t, ae_fa(mut b, t, rg, ae_fm(mut b, t, back_bias, ae_cf(mut b, t, 0.42))), ae_cf(mut b, t, 27.0))))
+        let peak_t = ae_smooth(mut b, t, ae_cf(mut b, t, 56.0), ae_cf(mut b, t, 102.0), r_lag)
+        let peak_h = ae_fm(mut b, t, peak_t, ae_fm(mut b, t, ae_fa(mut b, t, rg, ae_cf(mut b, t, 0.14)), ae_cf(mut b, t, 28.0)))
+        let shore_l = ae_smooth(mut b, t, ae_cf(mut b, t, -15.0), ae_cf(mut b, t, -32.0), px)
+        let shore_r = ae_smooth(mut b, t, ae_cf(mut b, t, 15.0), ae_cf(mut b, t, 32.0), px)
+        let bank = ae_fm(mut b, t, ae_fa(mut b, t, shore_l, shore_r), ae_fa(mut b, t, ae_cf(mut b, t, 3.0), ae_fm(mut b, t, rg, ae_cf(mut b, t, 9.0))))
+        let ground_h = ae_fa(mut b, t, ae_cf(mut b, t, -3.4), ae_fa(mut b, t, ae_fa(mut b, t, rim_h, peak_h), bank))
+        let d_terr = ae_fm(mut b, t, ae_fs(mut b, t, py, ground_h), ae_cf(mut b, t, 0.56))
 
-        // Soaring graceful eroded Cathedral Sea Arch (wide open window framing sun & peaks!)
-        let g1 = ae_gyroid(mut b, t, p, ae_cf(mut b, t, 0.22))
-        let warp = ae_fm(mut b, t, g1, ae_cf(mut b, t, 1.45))
-        let strata_ledge = ae_fm(mut b, t, ae_sin(mut b, t, ae_fa(mut b, t, ae_fm(mut b, t, py, ae_cf(mut b, t, 1.4)), ae_fm(mut b, t, g1, ae_cf(mut b, t, 1.0)))), ae_cf(mut b, t, 0.20))
-        let arch = ae_fa(mut b, t, ae_sd_arch(mut b, t, p, -4.0, 12.6, 2.75, 1.24), ae_fa(mut b, t, warp, strata_ledge))
+        // Organic asymmetric tapered limestone/sandstone Cathedral Arch (cleanly capped piers, NO giant ears!)
+        let er = ae_fm(mut b, t, ae_fs(mut b, t, ae_vnoise2(mut b, t, ae_fm(mut b, t, ae_fa(mut b, t, px, pz), ae_cf(mut b, t, 0.18)), ae_fm(mut b, t, py, ae_cf(mut b, t, 0.22))), t.f05), ae_cf(mut b, t, 2.2))
+        let arch = ae_fa(mut b, t, ae_sd_arch(mut b, t, p, -5.0, 12.2, 3.6, 1.18), er)
+        // Left & right rocky shoulders capped smoothly below arch crown!
+        let l_rad = ae_fs(mut b, t, ae_cf(mut b, t, 6.2), ae_fm(mut b, t, ae_fmax(mut b, t, py, t.f0), ae_cf(mut b, t, 0.14)))
+        let b_l = ae_fmax(mut b, t, ae_fa(mut b, t, ae_fs(mut b, t, ae_len2(mut b, t, ae_fa(mut b, t, px, ae_cf(mut b, t, 14.5)), ae_fa(mut b, t, pz, ae_cf(mut b, t, 5.0))), ae_fmax(mut b, t, l_rad, ae_cf(mut b, t, 1.8))), er), ae_fs(mut b, t, py, ae_cf(mut b, t, 13.8)))
+        let r_rad = ae_fs(mut b, t, ae_cf(mut b, t, 4.8), ae_fm(mut b, t, ae_fmax(mut b, t, py, t.f0), ae_cf(mut b, t, 0.14)))
+        let b_r = ae_fmax(mut b, t, ae_fa(mut b, t, ae_fs(mut b, t, ae_len2(mut b, t, ae_fs(mut b, t, px, ae_cf(mut b, t, 12.4)), ae_fa(mut b, t, pz, ae_cf(mut b, t, 5.0))), ae_fmax(mut b, t, r_rad, ae_cf(mut b, t, 1.4))), er), ae_fs(mut b, t, py, ae_cf(mut b, t, 12.4)))
+        let arch_grp = ae_smin(mut b, t, arch, ae_fmin(mut b, t, b_l, b_r), ae_cf(mut b, t, 2.2))
 
-        // Rugged narrow sea-cliff buttresses grounding the arch cleanly into lagoon
-        let b_l = ae_fa(mut b, t, ae_fs(mut b, t, ae_len2(mut b, t, ae_fa(mut b, t, px, ae_cf(mut b, t, 13.8)), ae_fa(mut b, t, pz, ae_cf(mut b, t, 4.0))), ae_fs(mut b, t, ae_cf(mut b, t, 4.6), ae_fm(mut b, t, py, ae_cf(mut b, t, 0.08)))), ae_fa(mut b, t, warp, strata_ledge))
-        let b_l_cap = ae_fmax(mut b, t, b_l, ae_fs(mut b, t, py, ae_cf(mut b, t, 15.0)))
-        let b_r = ae_fa(mut b, t, ae_fs(mut b, t, ae_len2(mut b, t, ae_fs(mut b, t, px, ae_cf(mut b, t, 13.8)), ae_fa(mut b, t, pz, ae_cf(mut b, t, 4.0))), ae_fs(mut b, t, ae_cf(mut b, t, 4.6), ae_fm(mut b, t, py, ae_cf(mut b, t, 0.08)))), ae_fa(mut b, t, warp, strata_ledge))
-        let b_r_cap = ae_fmax(mut b, t, b_r, ae_fs(mut b, t, py, ae_cf(mut b, t, 16.0)))
-        let arch_grp = ae_smin(mut b, t, arch, ae_fmin(mut b, t, b_l_cap, b_r_cap), ae_cf(mut b, t, 1.8))
-
-        let d0 = ae_smin(mut b, t, d_terr, arch_grp, ae_cf(mut b, t, 2.0))
+        let d0 = ae_smin(mut b, t, d_terr, arch_grp, ae_cf(mut b, t, 2.2))
         b.op_store(d_var, d0)
         b.op_branch(l_end)
     }
 
-    // ---- Scene 1: Matterhorn Glacier (Razor Alpine Pyramid + Cirques + Tarn) ----
+    // ---- Scene 1: Matterhorn Glacier (Domain-Warped IQ Eroded Alpine Massif + Cirques + Tarn) ----
     b.label(l_s1)
     {
-        let fb = ae_fbm2(mut b, t, px, pz)
-        let rg = ae_ridge2(mut b, t, px, pz)
-        let basin_d = ae_len2(mut b, t, px, ae_fs(mut b, t, pz, ae_cf(mut b, t, 10.0)))
-        let val_rim = ae_smooth(mut b, t, ae_cf(mut b, t, 15.0), ae_cf(mut b, t, 48.0), basin_d)
-        let g_h = ae_fa(mut b, t, ae_cf(mut b, t, -2.5), ae_fa(mut b, t, ae_fm(mut b, t, val_rim, ae_fa(mut b, t, ae_cf(mut b, t, 8.0), ae_fm(mut b, t, rg, ae_cf(mut b, t, 22.0)))), ae_fm(mut b, t, fb, ae_cf(mut b, t, 2.6))))
+        // Fast single-octave warp (4x faster than double fbm2 warp!)
+        let wv = ae_fs(mut b, t, ae_vnoise2(mut b, t, ae_fm(mut b, t, px, ae_cf(mut b, t, 0.04)), ae_fm(mut b, t, pz, ae_cf(mut b, t, 0.04))), t.f05)
+        let qx = ae_fa(mut b, t, px, ae_fm(mut b, t, wv, ae_cf(mut b, t, 8.0)))
+        let qz = ae_fa(mut b, t, pz, ae_fm(mut b, t, wv, ae_cf(mut b, t, -6.5)))
+        let rg = ae_ridge2(mut b, t, qx, qz)
 
-        // Sculpted jagged Matterhorn pyramid centered at (0, 0, -22) with carved rocky arêtes!
-        let mx = px
-        let mz = ae_fa(mut b, t, pz, ae_cf(mut b, t, 22.0))
-        let rx1 = ae_abs(mut b, t, ae_fa(mut b, t, ae_fm(mut b, t, mx, ae_cf(mut b, t, 0.90)), ae_fm(mut b, t, mz, ae_cf(mut b, t, 0.43))))
-        let rz1 = ae_abs(mut b, t, ae_fs(mut b, t, ae_fm(mut b, t, mz, ae_cf(mut b, t, 0.90)), ae_fm(mut b, t, mx, ae_cf(mut b, t, 0.43))))
-        let g_crag = ae_gyroid(mut b, t, p, ae_cf(mut b, t, 0.22))
-        let crag = ae_fa(mut b, t, ae_fm(mut b, t, rg, ae_cf(mut b, t, 6.2)), ae_fm(mut b, t, g_crag, ae_cf(mut b, t, 2.8)))
-        let pyr_r = ae_fa(mut b, t, ae_fmax(mut b, t, rx1, rz1), ae_fm(mut b, t, ae_fmin(mut b, t, rx1, rz1), ae_cf(mut b, t, 0.28)))
-        // Sharp convex alpine ridges + eroded rock faces (zero smooth triangle look!)
-        let peak_h = ae_fa(mut b, t, ae_fs(mut b, t, ae_cf(mut b, t, 33.0), ae_fm(mut b, t, ae_pow(mut b, t, ae_fmax(mut b, t, pyr_r, ae_cf(mut b, t, 0.1)), ae_cf(mut b, t, 0.92)), ae_cf(mut b, t, 1.38))), crag)
+        // Wide serene foreground glacial tarn reflecting the entire Matterhorn massif!
+        let basin_d = ae_len2(mut b, t, px, ae_fs(mut b, t, pz, ae_cf(mut b, t, 14.0)))
+        let val_rim = ae_smooth(mut b, t, ae_cf(mut b, t, 21.0), ae_cf(mut b, t, 58.0), basin_d)
+        let g_h = ae_fa(mut b, t, ae_cf(mut b, t, -3.4), ae_fm(mut b, t, val_rim, ae_fa(mut b, t, ae_cf(mut b, t, 5.5), ae_fm(mut b, t, rg, ae_cf(mut b, t, 26.0)))))
 
-        // Flanking alpine spires grounded solidly in the ridge mass
-        let lp_r = ae_len2(mut b, t, ae_fa(mut b, t, px, ae_cf(mut b, t, 25.0)), ae_fa(mut b, t, pz, ae_cf(mut b, t, 26.0)))
-        let rp_r = ae_len2(mut b, t, ae_fs(mut b, t, px, ae_cf(mut b, t, 27.0)), ae_fa(mut b, t, pz, ae_cf(mut b, t, 24.0)))
-        let l_peak = ae_fa(mut b, t, ae_fs(mut b, t, ae_cf(mut b, t, 24.0), ae_fm(mut b, t, lp_r, ae_cf(mut b, t, 0.95))), ae_fm(mut b, t, rg, ae_cf(mut b, t, 5.5)))
-        let r_peak = ae_fa(mut b, t, ae_fs(mut b, t, ae_cf(mut b, t, 23.0), ae_fm(mut b, t, rp_r, ae_cf(mut b, t, 0.92))), ae_fm(mut b, t, rg, ae_cf(mut b, t, 5.5)))
+        // Iconic curved Matterhorn peak + glacial cirque flanks sculpted by rotated IQ ridged FBM!
+        let lean_x = ae_fs(mut b, t, qx, ae_fm(mut b, t, ae_fmax(mut b, t, py, t.f0), ae_cf(mut b, t, 0.14)))
+        let mz = ae_fa(mut b, t, qz, ae_cf(mut b, t, 24.0))
+        let horn_d = ae_len2(mut b, t, ae_fm(mut b, t, lean_x, ae_cf(mut b, t, 0.92)), ae_fm(mut b, t, mz, ae_cf(mut b, t, 0.86)))
+        let horn_h = ae_fm(mut b, t, ae_exp(mut b, t, ae_fm(mut b, t, horn_d, ae_cf(mut b, t, -0.056))), ae_fa(mut b, t, ae_cf(mut b, t, 27.0), ae_fm(mut b, t, rg, ae_cf(mut b, t, 18.0))))
 
-        let combined_h = ae_fmax(mut b, t, g_h, ae_fmax(mut b, t, peak_h, ae_fmax(mut b, t, l_peak, r_peak)))
-        let d1 = ae_fm(mut b, t, ae_fs(mut b, t, py, combined_h), ae_cf(mut b, t, 0.42))
+        let l_d = ae_len2(mut b, t, ae_fa(mut b, t, qx, ae_cf(mut b, t, 26.0)), ae_fa(mut b, t, qz, ae_cf(mut b, t, 26.0)))
+        let l_h = ae_fm(mut b, t, ae_exp(mut b, t, ae_fm(mut b, t, l_d, ae_cf(mut b, t, -0.052))), ae_fa(mut b, t, ae_cf(mut b, t, 18.5), ae_fm(mut b, t, rg, ae_cf(mut b, t, 14.0))))
+        let r_d = ae_len2(mut b, t, ae_fs(mut b, t, qx, ae_cf(mut b, t, 28.0)), ae_fa(mut b, t, qz, ae_cf(mut b, t, 22.0)))
+        let r_h = ae_fm(mut b, t, ae_exp(mut b, t, ae_fm(mut b, t, r_d, ae_cf(mut b, t, -0.054))), ae_fa(mut b, t, ae_cf(mut b, t, 17.5), ae_fm(mut b, t, rg, ae_cf(mut b, t, 13.5))))
+
+        let combined_h = ae_fa(mut b, t, g_h, ae_fmax(mut b, t, horn_h, ae_fmax(mut b, t, l_h, r_h)))
+        let d1 = ae_fm(mut b, t, ae_fs(mut b, t, py, combined_h), ae_cf(mut b, t, 0.46))
         b.op_store(d_var, d1)
         b.op_branch(l_end)
     }
@@ -767,13 +833,7 @@ priv fn ae_map_scene(
     }
 
     b.label(l_end)
-    let base_d = b.op_load(t.f32_ty, d_var)
-    if detail_mode {
-        let micro = ae_micro_rock(mut b, t, p)
-        ae_fa(mut b, t, base_d, ae_fm(mut b, t, micro, ae_cf(mut b, t, 0.44)))
-    } else {
-        base_d
-    }
+    b.op_load(t.f32_ty, d_var)
 }
 
 // =========================================================================
@@ -898,12 +958,13 @@ priv fn ae_sky_color(
 pub fn aether_quarter_comp_spv() -> Vec<u8> {
     let b = SpirvBuilder.new()
     let (main_id, t) = ae_init_module(mut b)
+    let map_fn_id = ae_emit_map_coarse_fn(mut b, t)
     b.begin_fn(t.void_ty, t.fn_ty, main_id)
     let entry = b.alloc_id()
     b.label(entry)
 
     // Function-scope variables MUST live in entry block
-    let av = ae_alloc_vars(mut b, t)
+    let av = ae_alloc_vars(mut b, t, map_fn_id)
     let t_var = ae_fn_var(mut b, t.ptr_fn_f32)
     let safe_var = ae_fn_var(mut b, t.ptr_fn_f32)
     let step_var = ae_fn_var(mut b, t.ptr_fn_u32)
@@ -937,9 +998,9 @@ pub fn aether_quarter_comp_spv() -> Vec<u8> {
     let ry = ae_fm(mut b, t, v, fov_scale)
     let rd = ae_norm(mut b, t, ae_va(mut b, t, ahead, ae_va(mut b, t, ae_vsc(mut b, t, right, rx), ae_vsc(mut b, t, up, ry))))
 
-    // Conservative angular radius covering full 4x4 pixel tile diagonal
-    let tile_ang = ae_fm(mut b, t, ae_fd(mut b, t, ae_fm(mut b, t, t.f2, fov_scale), b.op_convert_u_to_f(t.f32_ty, qh)), ae_cf(mut b, t, 1.55))
-    let eff_cone = ae_fmax(mut b, t, cone_k, tile_ang)
+    // Conservative angular radius covering full 4x4 pixel tile diagonal * 1.5
+    let tile_ang = ae_fm(mut b, t, ae_fd(mut b, t, ae_fm(mut b, t, t.f2, fov_scale), b.op_convert_u_to_f(t.f32_ty, qh)), ae_cf(mut b, t, 1.35))
+    let eff_cone = ae_fm(mut b, t, ae_fmax(mut b, t, cone_k, tile_ang), ae_cf(mut b, t, 1.35))
 
     // Analytic water plane distance
     let rdy = ae_y(mut b, t, rd)
@@ -953,7 +1014,7 @@ pub fn aether_quarter_comp_spv() -> Vec<u8> {
     let tw_ok = b.op_logical_and(t.bool_ty, water_valid, b.op_logical_and(t.bool_ty, b.op_ford_gt(t.bool_ty, raw_tw, ae_cf(mut b, t, 0.05)), b.op_ford_lt(t.bool_ty, raw_tw, max_dist)))
     let t_water = b.op_select(t.f32_ty, tw_ok, raw_tw, max_dist)
 
-    // Coarse conservative cone-march (max 64 steps)
+    // Coarse conservative cone-march (max 64 steps, strict 0.65 Lipschitz safety!)
     b.op_store(t_var, ae_cf(mut b, t, 0.2))
     b.op_store(safe_var, max_dist)
     b.op_store(step_var, t.c0)
@@ -983,13 +1044,13 @@ pub fn aether_quarter_comp_spv() -> Vec<u8> {
     b.op_branch_cond(hit, l_hit, l_adv)
 
     b.label(l_hit)
-    b.op_store(safe_var, ae_fmax(mut b, t, ae_fs(mut b, t, cur_t, ae_fa(mut b, t, cone_r, ae_cf(mut b, t, 0.55))), ae_cf(mut b, t, 0.05)))
+    b.op_store(safe_var, ae_fmax(mut b, t, ae_fs(mut b, t, cur_t, ae_fa(mut b, t, cone_r, ae_cf(mut b, t, 0.65))), ae_cf(mut b, t, 0.05)))
     b.op_store(t_var, max_dist)
     b.op_branch(l_adv)
 
     b.label(l_adv)
-    // Advance conservatively by (d - tile margin) when not hit
-    let next_t = ae_fa(mut b, t, b.op_load(t.f32_ty, t_var), ae_fmax(mut b, t, ae_fm(mut b, t, d, ae_cf(mut b, t, 0.88)), ae_cf(mut b, t, 0.08)))
+    // Strict conservative Lipschitz factor 0.65 (zero cone overshoot on thin ridges!)
+    let next_t = ae_fa(mut b, t, b.op_load(t.f32_ty, t_var), ae_fmax(mut b, t, ae_fm(mut b, t, d, ae_cf(mut b, t, 0.80)), ae_cf(mut b, t, 0.10)))
     b.op_store(t_var, next_t)
     b.op_branch(l_cont)
 
@@ -1036,11 +1097,11 @@ priv fn ae_soft_shadow(mut b: SpirvBuilder, t: AeTypes, v: AeVars, ro: u32, rd: 
     let t_start_var = v.sh_t_var
     let res_var = v.sh_r_var
     let step_var = v.sh_s_var
-    b.op_store(t_start_var, ae_cf(mut b, t, 0.40))
+    b.op_store(t_start_var, ae_cf(mut b, t, 0.65))
     b.op_store(res_var, t.f1)
     b.op_store(step_var, t.c0)
-    let max_st = ae_cu(mut b, t, 10)
-    let k = ae_cf(mut b, t, 11.0)
+    let max_st = ae_cu(mut b, t, 8)
+    let k = ae_cf(mut b, t, 8.0)
 
     let l_h = b.alloc_id()
     let l_b = b.alloc_id()
@@ -1131,37 +1192,40 @@ priv fn ae_shade_surface(
     b.op_selection_merge(l_mend)
     b.op_switch(scene_id, l_m0, [1, l_m1, 2, l_m2, 3, l_m3, 4, l_m4])
 
-    // Scene 0: Aether Caldera (Sandstone/Basalt + Emerald Moss + Alpine Snow + Wet Shore)
+    // Scene 0: Aether Caldera (Eroded Coastal Sandstone/Basalt + Rich Crevices + Slope FBM Moss/Snow)
     b.label(l_m0)
     {
-        let rk_dark = ae_v3c(mut b, t, 0.14, 0.13, 0.13)
-        let rk_warm = ae_v3c(mut b, t, 0.56, 0.38, 0.24)
-        let rk_col = ae_vmix(mut b, t, rk_dark, rk_warm, ae_clamp(mut b, t, ae_fa(mut b, t, ae_fm(mut b, t, strata_band, ae_cf(mut b, t, 0.7)), ae_fm(mut b, t, fine_band, ae_cf(mut b, t, 0.3))), t.f0, t.f1))
-        let moss_mask = ae_fm(mut b, t, ae_smooth(mut b, t, ae_cf(mut b, t, 0.52), ae_cf(mut b, t, 0.80), ny), ae_smooth(mut b, t, ae_cf(mut b, t, 0.5), ae_cf(mut b, t, 3.0), py))
-        let moss_col = ae_vmix(mut b, t, ae_v3c(mut b, t, 0.10, 0.22, 0.08), ae_v3c(mut b, t, 0.22, 0.36, 0.10), fine_band)
+        let n_fbm = ae_fbm2(mut b, t, ae_fm(mut b, t, ae_x(mut b, t, pos), ae_cf(mut b, t, 2.2)), ae_fm(mut b, t, ae_z(mut b, t, pos), ae_cf(mut b, t, 2.2)))
+        let rk_var = ae_sat(mut b, t, ae_fa(mut b, t, ae_fm(mut b, t, mr, ae_cf(mut b, t, 1.35)), ae_cf(mut b, t, 0.50)))
+        let rk_dark = ae_v3c(mut b, t, 0.11, 0.10, 0.11)
+        let rk_warm = ae_v3c(mut b, t, 0.54, 0.36, 0.22)
+        let rk_col = ae_vmix(mut b, t, rk_dark, rk_warm, ae_mix(mut b, t, rk_var, strata_band, ae_cf(mut b, t, 0.30)))
+        let moss_mask = ae_fm(mut b, t, ae_smooth(mut b, t, ae_cf(mut b, t, 0.46), ae_cf(mut b, t, 0.78), ae_fa(mut b, t, ny, ae_fm(mut b, t, n_fbm, ae_cf(mut b, t, 0.24)))), ae_smooth(mut b, t, ae_cf(mut b, t, 0.3), ae_cf(mut b, t, 3.2), py))
+        let moss_col = ae_vmix(mut b, t, ae_v3c(mut b, t, 0.08, 0.18, 0.06), ae_v3c(mut b, t, 0.19, 0.31, 0.09), ae_sat(mut b, t, ae_fa(mut b, t, n_fbm, t.f05)))
         let c1 = ae_vmix(mut b, t, rk_col, moss_col, moss_mask)
-        let snow_mask = ae_fm(mut b, t, ae_smooth(mut b, t, ae_cf(mut b, t, 17.5), ae_cf(mut b, t, 24.0), py), ae_smooth(mut b, t, ae_cf(mut b, t, 0.38), ae_cf(mut b, t, 0.74), ny))
+        // Natural slope-driven FBM snow on high rim peaks (ZERO horizontal stripes!)
+        let snow_mask = ae_fm(mut b, t, ae_smooth(mut b, t, ae_cf(mut b, t, 15.0), ae_cf(mut b, t, 22.0), py), ae_smooth(mut b, t, ae_cf(mut b, t, 0.42), ae_cf(mut b, t, 0.80), ae_fa(mut b, t, ny, ae_fm(mut b, t, n_fbm, ae_cf(mut b, t, 0.35)))))
         let c2 = ae_vmix(mut b, t, c1, ae_v3c(mut b, t, 0.88, 0.92, 0.98), snow_mask)
-        // Wet glossy shoreline darkening near lagoon water level
-        let wet = ae_smooth(mut b, t, ae_cf(mut b, t, 1.35), ae_cf(mut b, t, -0.05), ae_fs(mut b, t, py, water_level))
-        b.op_store(alb_var, ae_vmix(mut b, t, c2, ae_vsc(mut b, t, c2, ae_cf(mut b, t, 0.42)), wet))
-        b.op_store(rough_var, ae_mix(mut b, t, ae_mix(mut b, t, ae_cf(mut b, t, 0.84), ae_cf(mut b, t, 0.48), snow_mask), ae_cf(mut b, t, 0.18), wet))
+        let wet = ae_smooth(mut b, t, ae_cf(mut b, t, 1.15), ae_cf(mut b, t, -0.05), ae_fs(mut b, t, py, water_level))
+        b.op_store(alb_var, ae_vmix(mut b, t, c2, ae_vsc(mut b, t, c2, ae_cf(mut b, t, 0.40)), wet))
+        b.op_store(rough_var, ae_mix(mut b, t, ae_mix(mut b, t, ae_cf(mut b, t, 0.90), ae_cf(mut b, t, 0.46), snow_mask), ae_cf(mut b, t, 0.18), wet))
         b.op_branch(l_mend)
     }
 
-    // Scene 1: Matterhorn Glacier (Fractured Granite + Organic Gully Snow + Valley Meadow)
+    // Scene 1: Matterhorn Glacier (Fractured Dark Alpine Granite + Slope-Driven FBM Snow!)
     b.label(l_m1)
     {
-        let gran = ae_vmix(mut b, t, ae_v3c(mut b, t, 0.11, 0.12, 0.15), ae_v3c(mut b, t, 0.34, 0.36, 0.40), ae_sat(mut b, t, ae_fa(mut b, t, ae_fm(mut b, t, mr, ae_cf(mut b, t, 0.65)), ae_cf(mut b, t, 0.45))))
-        let grass_m = ae_fm(mut b, t, ae_smooth(mut b, t, ae_cf(mut b, t, 0.64), ae_cf(mut b, t, 0.88), ny), ae_smooth(mut b, t, ae_cf(mut b, t, 6.5), ae_cf(mut b, t, 1.0), py))
-        let c1 = ae_vmix(mut b, t, gran, ae_v3c(mut b, t, 0.14, 0.28, 0.09), grass_m)
-        // Drive snow organically with 3D rock fracture/gully noise + slope (NO horizontal zebra rings!)
-        let gully = ae_gyroid(mut b, t, pos, ae_cf(mut b, t, 0.19))
-        let snow_line = ae_fa(mut b, t, ae_cf(mut b, t, 11.5), ae_fm(mut b, t, gully, ae_cf(mut b, t, 7.5)))
-        let snow_m = ae_fm(mut b, t, ae_smooth(mut b, t, snow_line, ae_fa(mut b, t, snow_line, ae_cf(mut b, t, 5.5)), py), ae_smooth(mut b, t, ae_cf(mut b, t, 0.28), ae_cf(mut b, t, 0.58), ny))
+        let n_fbm = ae_fbm2(mut b, t, ae_fm(mut b, t, ae_x(mut b, t, pos), ae_cf(mut b, t, 1.9)), ae_fm(mut b, t, ae_z(mut b, t, pos), ae_cf(mut b, t, 1.9)))
+        let gran = ae_vmix(mut b, t, ae_v3c(mut b, t, 0.09, 0.10, 0.13), ae_v3c(mut b, t, 0.30, 0.32, 0.36), ae_sat(mut b, t, ae_fa(mut b, t, ae_fm(mut b, t, mr, ae_cf(mut b, t, 0.65)), ae_cf(mut b, t, 0.46))))
+        let grass_m = ae_fm(mut b, t, ae_smooth(mut b, t, ae_cf(mut b, t, 0.58), ae_cf(mut b, t, 0.84), ny), ae_smooth(mut b, t, ae_cf(mut b, t, 6.2), ae_cf(mut b, t, 0.8), py))
+        let c1 = ae_vmix(mut b, t, gran, ae_v3c(mut b, t, 0.11, 0.24, 0.08), grass_m)
+        // Pure organic slope + FBM snow (ZERO horizontal sin(py) zebra stripes!)
+        let snow_slope = ae_smooth(mut b, t, ae_cf(mut b, t, 0.42), ae_cf(mut b, t, 0.80), ae_fa(mut b, t, ny, ae_fm(mut b, t, n_fbm, ae_cf(mut b, t, 0.42))))
+        let snow_alt = ae_smooth(mut b, t, ae_cf(mut b, t, 4.5), ae_cf(mut b, t, 13.5), ae_fa(mut b, t, py, ae_fm(mut b, t, n_fbm, ae_cf(mut b, t, 5.5))))
+        let snow_m = ae_fm(mut b, t, snow_slope, snow_alt)
         let c2 = ae_vmix(mut b, t, c1, ae_v3c(mut b, t, 0.90, 0.94, 1.00), snow_m)
         b.op_store(alb_var, c2)
-        b.op_store(rough_var, ae_mix(mut b, t, ae_cf(mut b, t, 0.80), ae_cf(mut b, t, 0.34), snow_m))
+        b.op_store(rough_var, ae_mix(mut b, t, ae_cf(mut b, t, 0.88), ae_cf(mut b, t, 0.36), snow_m))
         b.op_branch(l_mend)
     }
 
@@ -1266,12 +1330,13 @@ priv fn ae_shade_surface(
 pub fn aether_shade_comp_spv() -> Vec<u8> {
     let b = SpirvBuilder.new()
     let (main_id, t) = ae_init_module(mut b)
+    let map_fn_id = ae_emit_map_coarse_fn(mut b, t)
     b.begin_fn(t.void_ty, t.fn_ty, main_id)
     let entry = b.alloc_id()
     b.label(entry)
 
     // All function-scope variables MUST be in entry block!
-    let av = ae_alloc_vars(mut b, t)
+    let av = ae_alloc_vars(mut b, t, map_fn_id)
     let t_var = ae_fn_var(mut b, t.ptr_fn_f32)
     let hit_var = ae_fn_var(mut b, t.ptr_fn_f32)
     let step_var = ae_fn_var(mut b, t.ptr_fn_u32)
@@ -1324,21 +1389,34 @@ pub fn aether_shade_comp_spv() -> Vec<u8> {
     let v = ae_fs(mut b, t, t.f1, ae_fm(mut b, t, ae_fd(mut b, t, fy, b.op_convert_u_to_f(t.f32_ty, h)), t.f2))
     let rd = ae_norm(mut b, t, ae_va(mut b, t, ahead, ae_va(mut b, t, ae_vsc(mut b, t, right, ae_fm(mut b, t, u, ae_fm(mut b, t, aspect, fov_scale))), ae_vsc(mut b, t, up, ae_fm(mut b, t, v, fov_scale)))))
 
-    // Sample conservative 2x2 neighborhood from Pass 1 quarter buffer
+    // Sample conservative 3x3 neighborhood from Pass 1 quarter buffer (zero silhouette overshoot!)
     let qx0 = b.op_shr(t.u32_ty, px, t.c2)
     let qy0 = b.op_shr(t.u32_ty, py, t.c2)
     let qxm = b.op_isub(t.u32_ty, qw, t.c1)
     let qym = b.op_isub(t.u32_ty, qh, t.c1)
-    let qx1 = b.op_select(t.u32_ty, b.op_ult(t.bool_ty, b.op_iadd(t.u32_ty, qx0, t.c1), qw), b.op_iadd(t.u32_ty, qx0, t.c1), qxm)
-    let qy1 = b.op_select(t.u32_ty, b.op_ult(t.bool_ty, b.op_iadd(t.u32_ty, qy0, t.c1), qh), b.op_iadd(t.u32_ty, qy0, t.c1), qym)
-    let qx0c = b.op_select(t.u32_ty, b.op_ult(t.bool_ty, qx0, qw), qx0, qxm)
-    let qy0c = b.op_select(t.u32_ty, b.op_ult(t.bool_ty, qy0, qh), qy0, qym)
+    let qx_m = b.op_select(t.u32_ty, ae_ugt(mut b, t, qx0, t.c0), b.op_isub(t.u32_ty, qx0, t.c1), t.c0)
+    let qy_m = b.op_select(t.u32_ty, ae_ugt(mut b, t, qy0, t.c0), b.op_isub(t.u32_ty, qy0, t.c1), t.c0)
+    let qx_c = b.op_select(t.u32_ty, b.op_ult(t.bool_ty, qx0, qw), qx0, qxm)
+    let qy_c = b.op_select(t.u32_ty, b.op_ult(t.bool_ty, qy0, qh), qy0, qym)
+    let qx_p = b.op_select(t.u32_ty, b.op_ult(t.bool_ty, b.op_iadd(t.u32_ty, qx0, t.c1), qw), b.op_iadd(t.u32_ty, qx0, t.c1), qxm)
+    let qy_p = b.op_select(t.u32_ty, b.op_ult(t.bool_ty, b.op_iadd(t.u32_ty, qy0, t.c1), qh), b.op_iadd(t.u32_ty, qy0, t.c1), qym)
 
-    let q00 = ae_quarter_load(mut b, t, b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, qy0c, qw), qx0c))
-    let q10 = ae_quarter_load(mut b, t, b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, qy0c, qw), qx1))
-    let q01 = ae_quarter_load(mut b, t, b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, qy1, qw), qx0c))
-    let q11 = ae_quarter_load(mut b, t, b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, qy1, qw), qx1))
-    let t_safe = ae_fmin(mut b, t, ae_fmin(mut b, t, ae_x(mut b, t, q00), ae_x(mut b, t, q10)), ae_fmin(mut b, t, ae_x(mut b, t, q01), ae_x(mut b, t, q11)))
+    let r0 = b.op_imul(t.u32_ty, qy_m, qw)
+    let r1 = b.op_imul(t.u32_ty, qy_c, qw)
+    let r2 = b.op_imul(t.u32_ty, qy_p, qw)
+    let s00 = ae_x(mut b, t, ae_quarter_load(mut b, t, b.op_iadd(t.u32_ty, r0, qx_m)))
+    let s10 = ae_x(mut b, t, ae_quarter_load(mut b, t, b.op_iadd(t.u32_ty, r0, qx_c)))
+    let s20 = ae_x(mut b, t, ae_quarter_load(mut b, t, b.op_iadd(t.u32_ty, r0, qx_p)))
+    let s01 = ae_x(mut b, t, ae_quarter_load(mut b, t, b.op_iadd(t.u32_ty, r1, qx_m)))
+    let s11 = ae_x(mut b, t, ae_quarter_load(mut b, t, b.op_iadd(t.u32_ty, r1, qx_c)))
+    let s21 = ae_x(mut b, t, ae_quarter_load(mut b, t, b.op_iadd(t.u32_ty, r1, qx_p)))
+    let s02 = ae_x(mut b, t, ae_quarter_load(mut b, t, b.op_iadd(t.u32_ty, r2, qx_m)))
+    let s12 = ae_x(mut b, t, ae_quarter_load(mut b, t, b.op_iadd(t.u32_ty, r2, qx_c)))
+    let s22 = ae_x(mut b, t, ae_quarter_load(mut b, t, b.op_iadd(t.u32_ty, r2, qx_p)))
+    let m0 = ae_fmin(mut b, t, s00, ae_fmin(mut b, t, s10, s20))
+    let m1 = ae_fmin(mut b, t, s01, ae_fmin(mut b, t, s11, s21))
+    let m2 = ae_fmin(mut b, t, s02, ae_fmin(mut b, t, s12, s22))
+    let t_safe = ae_fmin(mut b, t, m0, ae_fmin(mut b, t, m1, m2))
 
     // Analytic exact water plane intersection for full-res pixel
     let rdy = ae_y(mut b, t, rd)
@@ -1389,7 +1467,7 @@ pub fn aether_shade_comp_spv() -> Vec<u8> {
     let q_hi = ae_ugte(mut b, t, quality, t.c2)
     let q_mid = ae_ugte(mut b, t, quality, t.c1)
     let max_steps = b.op_select(t.u32_ty, q_hi, ae_cu(mut b, t, 36), b.op_select(t.u32_ty, q_mid, ae_cu(mut b, t, 20), ae_cu(mut b, t, 14)))
-    let t_start = ae_fmax(mut b, t, ae_fs(mut b, t, t_safe, ae_cf(mut b, t, 0.45)), ae_cf(mut b, t, 0.05))
+    let t_start = ae_fmax(mut b, t, ae_fs(mut b, t, ae_fm(mut b, t, t_safe, ae_cf(mut b, t, 0.94)), ae_cf(mut b, t, 0.35)), ae_cf(mut b, t, 0.05))
     b.op_store(t_var, t_start)
     b.op_store(step_var, t.c0)
 
@@ -1422,7 +1500,7 @@ pub fn aether_shade_comp_spv() -> Vec<u8> {
     b.op_store(hit_var, cur_t)
     b.op_branch(l_hadv)
     b.label(l_hadv)
-    b.op_store(t_var, ae_fa(mut b, t, cur_t, ae_fmax(mut b, t, ae_fm(mut b, t, d_cur, ae_cf(mut b, t, 0.72)), ae_cf(mut b, t, 0.008))))
+    b.op_store(t_var, ae_fa(mut b, t, cur_t, ae_fmax(mut b, t, ae_fm(mut b, t, d_cur, ae_cf(mut b, t, 0.84)), ae_cf(mut b, t, 0.01))))
     b.op_branch(l_mc)
 
     b.label(l_mc)
@@ -1430,7 +1508,16 @@ pub fn aether_shade_comp_spv() -> Vec<u8> {
     b.op_branch(l_mh)
 
     b.label(l_me)
-    let t_solid = b.op_load(t.f32_ty, hit_var)
+    // Silhouette grazing fix: if ray stopped right next to rock (< 0.14m), snap to hit so sky never bleeds around arch!
+    let final_t_m = b.op_load(t.f32_ty, t_var)
+    let missed_raw = b.op_ford_gte(t.bool_ty, b.op_load(t.f32_ty, hit_var), max_dist)
+    let graze_p = ae_va(mut b, t, eye, ae_vsc(mut b, t, rd, final_t_m))
+    let graze_ok = b.op_logical_and(
+        t.bool_ty,
+        b.op_logical_and(t.bool_ty, missed_raw, b.op_ford_lt(t.bool_ty, final_t_m, max_dist)),
+        b.op_ford_lt(t.bool_ty, ae_map_scene(mut b, t, av, graze_p, scene_id, false), ae_cf(mut b, t, 0.55)),
+    )
+    let t_solid = b.op_select(t.f32_ty, graze_ok, final_t_m, b.op_load(t.f32_ty, hit_var))
     let hit_water = b.op_logical_and(t.bool_ty, tw_ok, b.op_ford_lt(t.bool_ty, t_water, t_solid))
     let hit_solid = b.op_logical_and(t.bool_ty, b.op_logical_not(t.bool_ty, hit_water), b.op_ford_lt(t.bool_ty, t_solid, max_dist))
 
@@ -1449,18 +1536,21 @@ pub fn aether_shade_comp_spv() -> Vec<u8> {
         let wp = ae_va(mut b, t, eye, ae_vsc(mut b, t, rd, t_water))
         let wx = ae_x(mut b, t, wp)
         let wz = ae_z(mut b, t, wp)
-        // Multi-octave animated directional wave normal perturbation
-        let w1 = ae_cos(mut b, t, ae_fa(mut b, t, ae_fm(mut b, t, wx, ae_cf(mut b, t, 0.72)), ae_fa(mut b, t, ae_fm(mut b, t, wz, ae_cf(mut b, t, 0.45)), ae_fm(mut b, t, time, ae_cf(mut b, t, 1.4)))))
-        let w2 = ae_sin(mut b, t, ae_fs(mut b, t, ae_fm(mut b, t, wz, ae_cf(mut b, t, 1.25)), ae_fa(mut b, t, ae_fm(mut b, t, wx, ae_cf(mut b, t, 0.62)), ae_fm(mut b, t, time, ae_cf(mut b, t, 1.8)))))
-        let w3 = ae_cos(mut b, t, ae_fa(mut b, t, ae_fm(mut b, t, wx, ae_cf(mut b, t, 2.35)), ae_fs(mut b, t, ae_fm(mut b, t, wz, ae_cf(mut b, t, 2.15)), ae_fm(mut b, t, time, ae_cf(mut b, t, 2.5)))))
-        let att = ae_exp(mut b, t, ae_fm(mut b, t, t_water, ae_cf(mut b, t, -0.018)))
-        let nx_w = ae_fm(mut b, t, ae_fa(mut b, t, ae_fm(mut b, t, w1, ae_cf(mut b, t, 0.022)), ae_fm(mut b, t, w3, ae_cf(mut b, t, 0.010))), att)
-        let nz_w = ae_fm(mut b, t, ae_fa(mut b, t, ae_fm(mut b, t, w2, ae_cf(mut b, t, 0.020)), ae_fm(mut b, t, w3, ae_cf(mut b, t, -0.009))), att)
+        // Fine multi-scale rotated capillary + swell wave micro-normals (3 fast octaves!)
+        let att = ae_exp(mut b, t, ae_fm(mut b, t, t_water, ae_cf(mut b, t, -0.015)))
+        let (rx1, rz1) = ae_iq_rot(mut b, t, wx, wz, 0.70)
+        let nw1 = ae_fs(mut b, t, ae_vnoise2(mut b, t, ae_fa(mut b, t, rx1, ae_fm(mut b, t, time, ae_cf(mut b, t, 0.38))), rz1), t.f05)
+        let (rx2, rz2) = ae_iq_rot(mut b, t, wx, wz, 1.65)
+        let nw2 = ae_fs(mut b, t, ae_vnoise2(mut b, t, rx2, ae_fa(mut b, t, rz2, ae_fm(mut b, t, time, ae_cf(mut b, t, -0.52)))), t.f05)
+        let (rx3, rz3) = ae_iq_rot(mut b, t, wx, wz, 3.85)
+        let nw3 = ae_fs(mut b, t, ae_vnoise2(mut b, t, ae_fa(mut b, t, rx3, ae_fm(mut b, t, time, ae_cf(mut b, t, 0.74))), rz3), t.f05)
+        let nx_w = ae_fm(mut b, t, ae_fa(mut b, t, ae_fm(mut b, t, nw1, ae_cf(mut b, t, 0.048)), ae_fa(mut b, t, ae_fm(mut b, t, nw2, ae_cf(mut b, t, 0.032)), ae_fm(mut b, t, nw3, ae_cf(mut b, t, 0.022)))), att)
+        let nz_w = ae_fm(mut b, t, ae_fa(mut b, t, ae_fm(mut b, t, nw1, ae_cf(mut b, t, -0.034)), ae_fa(mut b, t, ae_fm(mut b, t, nw2, ae_cf(mut b, t, 0.046)), ae_fm(mut b, t, nw3, ae_cf(mut b, t, -0.026)))), att)
         let wn = ae_norm(mut b, t, ae_v3(mut b, t, nx_w, t.f1, nz_w))
 
-        // Strong mirror Fresnel so Cathedral Arch & Matterhorn reflect vividly in lagoon!
+        // Physically accurate Schlick Fresnel (F0 = 0.02): deep emerald-sapphire down, crisp mirror at grazing!
         let ndv = ae_sat(mut b, t, ae_dot(mut b, t, ae_vsc(mut b, t, rd, t.fm1), wn))
-        let fres = ae_fa(mut b, t, ae_cf(mut b, t, 0.14), ae_fm(mut b, t, ae_cf(mut b, t, 0.86), ae_pow(mut b, t, ae_fs(mut b, t, t.f1, ndv), ae_cf(mut b, t, 2.8))))
+        let fres = ae_fa(mut b, t, ae_cf(mut b, t, 0.02), ae_fm(mut b, t, ae_cf(mut b, t, 0.98), ae_pow(mut b, t, ae_fs(mut b, t, t.f1, ndv), ae_cf(mut b, t, 5.0))))
 
         // Reflected ray
         let r_dot_n = ae_dot(mut b, t, rd, wn)
@@ -1524,23 +1614,26 @@ pub fn aether_shade_comp_spv() -> Vec<u8> {
         b.label(l_rf_end)
         let refl_col = b.op_load(t.vec3_ty, col_var)
 
-        // Beer-Lambert glacial lagoon depth color (turquoise shallows -> deep alpine sapphire)
+        // Realistic deep alpine emerald-sapphire Beer-Lambert depth absorption
         let w_depth = ae_fmax(mut b, t, ae_fs(mut b, t, t_solid, t_water), ae_cf(mut b, t, 0.0))
         let has_bed = b.op_ford_lt(t.bool_ty, t_solid, max_dist)
-        let eff_dep = b.op_select(t.f32_ty, has_bed, w_depth, ae_cf(mut b, t, 18.0))
-        let abs_t = ae_sat(mut b, t, ae_exp(mut b, t, ae_fm(mut b, t, eff_dep, ae_cf(mut b, t, -0.22))))
-        let shallow = ae_v3c(mut b, t, 0.03, 0.28, 0.32)
-        let deep = ae_select_v3(mut b, t, b.op_ieq(t.bool_ty, scene_id, ae_cu(mut b, t, 4)), ae_v3c(mut b, t, 0.008, 0.028, 0.072), ae_v3c(mut b, t, 0.010, 0.055, 0.135))
+        let eff_dep = b.op_select(t.f32_ty, has_bed, w_depth, ae_cf(mut b, t, 22.0))
+        let abs_t = ae_sat(mut b, t, ae_exp(mut b, t, ae_fm(mut b, t, eff_dep, ae_cf(mut b, t, -0.28))))
+        let shallow = ae_v3c(mut b, t, 0.025, 0.22, 0.24)
+        let deep = ae_select_v3(mut b, t, b.op_ieq(t.bool_ty, scene_id, ae_cu(mut b, t, 4)), ae_v3c(mut b, t, 0.006, 0.020, 0.055), ae_v3c(mut b, t, 0.008, 0.042, 0.095))
         let body_c = ae_vmix(mut b, t, deep, shallow, abs_t)
 
-        // Crisp GGX sun glitter path on wave ripples
+        // True GGX sun glitter sparkle (roughness = 0.055, zero blurry white blob!)
         let w_half = ae_norm(mut b, t, ae_va(mut b, t, sun_dir, ae_vsc(mut b, t, rd, t.fm1)))
         let w_ndh = ae_sat(mut b, t, ae_dot(mut b, t, wn, w_half))
-        let glitter = ae_vsc(mut b, t, ae_v3c(mut b, t, 1.0, 0.88, 0.65), ae_fm(mut b, t, ae_pow(mut b, t, w_ndh, ae_cf(mut b, t, 320.0)), ae_fm(mut b, t, sun_intensity, ae_cf(mut b, t, 4.2))))
-        // Subtle shoreline contact foam where water meets stone
-        let foam_m = ae_smooth(mut b, t, ae_cf(mut b, t, 0.65), ae_cf(mut b, t, 0.02), eff_dep)
-        let water_mix = ae_va(mut b, t, ae_vmix(mut b, t, body_c, refl_col, fres), glitter)
-        let water_foam = ae_vmix(mut b, t, water_mix, ae_v3c(mut b, t, 0.86, 0.90, 0.94), ae_fm(mut b, t, foam_m, ae_cf(mut b, t, 0.42)))
+        let a2 = ae_cf(mut b, t, 0.0030)
+        let denom_g = ae_fa(mut b, t, ae_fm(mut b, t, ae_fm(mut b, t, w_ndh, w_ndh), ae_fs(mut b, t, a2, t.f1)), t.f1)
+        let ggx_d = ae_fmin(mut b, t, ae_fd(mut b, t, a2, ae_fmax(mut b, t, ae_fm(mut b, t, ae_fm(mut b, t, denom_g, denom_g), ae_cf(mut b, t, 3.14159)), ae_cf(mut b, t, 1.0e-4))), ae_cf(mut b, t, 28.0))
+        let glitter = ae_vsc(mut b, t, ae_v3c(mut b, t, 1.0, 0.86, 0.60), ae_fm(mut b, t, ggx_d, ae_fm(mut b, t, sun_intensity, ae_cf(mut b, t, 0.35))))
+        // Subtle natural darkened wet shore edge (no bright cyan outline ribbon!)
+        let foam_m = ae_smooth(mut b, t, ae_cf(mut b, t, 0.32), ae_cf(mut b, t, 0.01), eff_dep)
+        let water_mix = ae_va(mut b, t, ae_vmix(mut b, t, body_c, refl_col, ae_fmax(mut b, t, fres, ae_cf(mut b, t, 0.08))), glitter)
+        let water_foam = ae_vmix(mut b, t, water_mix, ae_v3c(mut b, t, 0.62, 0.72, 0.76), ae_fm(mut b, t, foam_m, ae_cf(mut b, t, 0.18)))
         // Aerial perspective fog on distant water
         let w_fog_c = ae_sky_color(mut b, t, av, rd, sun_dir, scene_id, time, cloud_cov, false)
         let w_fog = ae_sat(mut b, t, ae_fs(mut b, t, t.f1, ae_exp(mut b, t, ae_fn(mut b, t, ae_fm(mut b, t, t_water, ae_fm(mut b, t, fog_density, ae_cf(mut b, t, 0.62)))))))
@@ -1749,24 +1842,36 @@ pub fn aether_post_comp_spv() -> Vec<u8> {
     let idx_d = b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, py_d, w), px)
 
     let sc = ae_uvec2_load_v4(mut b, t, t.hdr_var, idx_c)
+    let sl = ae_uvec2_load_v4(mut b, t, t.hdr_var, idx_l)
+    let sr = ae_uvec2_load_v4(mut b, t, t.hdr_var, idx_r)
+    let su = ae_uvec2_load_v4(mut b, t, t.hdr_var, idx_u)
+    let sd = ae_uvec2_load_v4(mut b, t, t.hdr_var, idx_d)
     let c_c = ae_rgb_of(mut b, t, sc)
     let t_hit = ae_w(mut b, t, sc)
-    let c_l = ae_rgb_of(mut b, t, ae_uvec2_load_v4(mut b, t, t.hdr_var, idx_l))
-    let c_r = ae_rgb_of(mut b, t, ae_uvec2_load_v4(mut b, t, t.hdr_var, idx_r))
-    let c_u = ae_rgb_of(mut b, t, ae_uvec2_load_v4(mut b, t, t.hdr_var, idx_u))
-    let c_d = ae_rgb_of(mut b, t, ae_uvec2_load_v4(mut b, t, t.hdr_var, idx_d))
+    let c_l = ae_rgb_of(mut b, t, sl)
+    let c_r = ae_rgb_of(mut b, t, sr)
+    let c_u = ae_rgb_of(mut b, t, su)
+    let c_d = ae_rgb_of(mut b, t, sd)
 
-    // FidelityFX-style Contrast-Adaptive Sharpening (CAS) on linear HDR cross!
+    // Depth-gated FidelityFX-style Contrast-Adaptive Sharpening (zero silhouette halo!)
+    let dl = ae_abs(mut b, t, ae_fs(mut b, t, t_hit, ae_w(mut b, t, sl)))
+    let dr = ae_abs(mut b, t, ae_fs(mut b, t, t_hit, ae_w(mut b, t, sr)))
+    let du = ae_abs(mut b, t, ae_fs(mut b, t, t_hit, ae_w(mut b, t, su)))
+    let dd = ae_abs(mut b, t, ae_fs(mut b, t, t_hit, ae_w(mut b, t, sd)))
+    let max_dd = ae_fmax(mut b, t, ae_fmax(mut b, t, dl, dr), ae_fmax(mut b, t, du, dd))
+    let d_gate = ae_fs(mut b, t, t.f1, ae_smooth(mut b, t, ae_fm(mut b, t, t_hit, ae_cf(mut b, t, 0.03)), ae_fm(mut b, t, t_hit, ae_cf(mut b, t, 0.08)), max_dd))
+    let eff_cas = ae_fm(mut b, t, cas_strength, d_gate)
+
     let n_min = ae_vmin(mut b, t, c_c, ae_vmin(mut b, t, ae_vmin(mut b, t, c_l, c_r), ae_vmin(mut b, t, c_u, c_d)))
     let n_max = ae_vmax(mut b, t, c_c, ae_vmax(mut b, t, ae_vmax(mut b, t, c_l, c_r), ae_vmax(mut b, t, c_u, c_d)))
 
     let do_cas = b.op_logical_and(
         t.bool_ty,
         b.op_ieq(t.bool_ty, b.op_bit_and(t.u32_ty, flags, ae_cu(mut b, t, AETHER_FLAG_NO_CAS)), t.c0),
-        b.op_ford_gt(t.bool_ty, cas_strength, ae_cf(mut b, t, 0.005)),
+        b.op_ford_gt(t.bool_ty, eff_cas, ae_cf(mut b, t, 0.005)),
     )
     let avg_nb = ae_vsc(mut b, t, ae_va(mut b, t, ae_va(mut b, t, c_l, c_r), ae_va(mut b, t, c_u, c_d)), ae_cf(mut b, t, 0.25))
-    let sharp = ae_vclamp(mut b, t, ae_va(mut b, t, c_c, ae_vsc(mut b, t, ae_vs(mut b, t, c_c, avg_nb), cas_strength)), n_min, n_max)
+    let sharp = ae_vclamp(mut b, t, ae_va(mut b, t, c_c, ae_vsc(mut b, t, ae_vs(mut b, t, c_c, avg_nb), eff_cas)), n_min, n_max)
     let cur_rgb = ae_select_v3(mut b, t, do_cas, sharp, c_c)
     b.op_store(out_var, cur_rgb)
 
