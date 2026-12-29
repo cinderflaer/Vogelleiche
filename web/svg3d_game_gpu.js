@@ -989,7 +989,16 @@ void main() {
     const waveBadge = document.createElement("div");
     waveBadge.style.cssText =
       "padding:5px 10px;background:rgba(10,10,12,0.88);border:1px solid rgba(229,30,59,0.50);" +
-      "border-radius:3px;font-size:11px;color:#ecebf0;display:flex;gap:12px;font-variant-numeric:tabular-nums;";
+      "border-radius:3px;font-size:11px;color:#ecebf0;display:flex;gap:14px;font-variant-numeric:tabular-nums;";
+    const wbWave = document.createElement("span");
+    const wbHost = document.createElement("span");
+    const wbScore = document.createElement("span");
+    const wbCombo = document.createElement("span");
+    wbCombo.style.color = "#f6c85f";
+    waveBadge.appendChild(wbWave);
+    waveBadge.appendChild(wbHost);
+    waveBadge.appendChild(wbScore);
+    waveBadge.appendChild(wbCombo);
 
     topHud.appendChild(statsBadge);
     topHud.appendChild(waveBadge);
@@ -1487,7 +1496,10 @@ void main() {
         const dotsTxt = dotsDrawn >= 1e6 ? `${(dotsDrawn / 1e6).toFixed(2)}M` : `${Math.round(dotsDrawn / 1000)}K`;
         const modeLabel = compareMode === 0 ? "Nano-Dots (0 Tris)" : compareMode === 1 ? "Split Dot|Tri" : "Raw Tris";
         statsBadge.textContent = `SOLARIS  ${dotsTxt} dots (S\u2264${maxS})  ${modeLabel}`;
-        waveBadge.textContent = `WAVE ${hudU[1]}   HOSTILES ${hudU[4]}   SCORE ${hudU[0].toLocaleString()}   x${hudU[3]}`;
+        wbWave.textContent = `WAVE ${hudU[1]}`;
+        wbHost.textContent = `HOSTILES ${hudU[4]}`;
+        wbScore.textContent = `SCORE ${hudU[0].toLocaleString()}`;
+        wbCombo.textContent = `x${hudU[3]}`;
 
         hpVal.textContent = String(Math.ceil(hudF[0]));
         hpBar.style.width = `${Math.max(0, Math.min(100, (hudF[0] / Math.max(1, hudF[1])) * 100))}%`;
