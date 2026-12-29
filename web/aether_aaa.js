@@ -302,7 +302,7 @@ vec2 mapCaldera(vec3 p, bool fast, bool conePad) {
   vec3 ap = p - vec3(0.0, 0.8, -6.0);
   float warp = fast ? 0.0 : (fbm3(ap * 0.11, 3) - 0.5) * 3.1 + sin(ap.y * 0.72) * 0.42;
   vec3 arcP = vec3(ap.x * 0.88, (ap.y - 1.5) * 0.82, ap.z * 1.15);
-  float dArch = sdTorus(vec3(arcP.x, arcP.z, arcP.y), vec2(16.2, 4.6));
+  float dArch = sdTorus(vec3(arcP.x, arcP.z, arcP.y), vec2(16.2, 5.4));
   // Cut arch lower feet below water and sculpt ragged vaulted underside.
   float dUnder = 1.0 - smoothstep(-10.0, 12.0, ap.y);
   float archStrata = fast ? 0.0 : (sin(ap.y * 1.65 + noise2(ap.xz * 0.16) * 2.2) * 0.28);
@@ -315,7 +315,7 @@ vec2 mapCaldera(vec3 p, bool fast, bool conePad) {
   float buttL = sdEllipsoid(bpL, vec3(7.5, 11.0, 7.2)) * 0.78;
   float buttR = sdEllipsoid(bpR, vec3(8.0, 12.0, 7.5)) * 0.78;
   float dHero = smin(dArch, smin(buttL, buttR, 3.5), 2.8);
-  dHero = max(dHero, -sdEllipsoid(p - vec3(0.0, 4.2, -6.0), vec3(12.2, 11.8, 12.0)) + (conePad ? -1.4 : (fast ? 0.0 : warp * 0.28)));
+  dHero = max(dHero, -sdEllipsoid(p - vec3(0.0, 3.2, -6.0), vec3(11.8, 10.6, 12.0)) + (conePad ? -1.4 : (fast ? 0.0 : warp * 0.28)));
   if (conePad) dHero -= 0.4 * dUnder;
 
   // Foreground weathered mossy boulders for depth parallax & lagoon reflections.
@@ -812,31 +812,40 @@ vec3 calcNormal(vec3 p, float t) {
   return normalize(n + vec3(1e-7));
 }
 
-// Fast surface detail height evaluated ONCE at the hit point (Voronoi angular fractures + ridged crags + strata).
-vec2 surfaceDetail(vec3 p, int sc) {
-  float freq = (sc == 2) ? 0.95 : 1.15;
-  float vc = voronoiCracks(p * freq);
-  float crack = 1.0 - smoothstep(0.0, 0.28, vc);
-  float crag = ridged2(p.xz * 0.95 + vec2(p.y * 0.35, -p.y * 0.25), 3);
-  float strata = sin(p.y * ((sc == 2) ? 5.8 : 4.1) + noise2(p.xz * 0.38) * 2.4) * 0.14;
-  return vec2(-crack * 0.55 + crag * 0.48 + strata, vc);
+// Organic geological surface detail: domain-warped fault veins + 70% ridged crags/strata, strictly masked to exposed rock.
+vec2 surfaceDetail(vec3 p, int sc, float rockMask) {
+  float freq = (sc == 2) ? 0.85 : 1.05;
+  vec3 warp = (vec3(
+    fbm2(p.yz * 0.45, 2),
+    fbm2(p.zx * 0.45 + vec2(3.1, 1.7), 2),
+    fbm2(p.xy * 0.45 + vec2(7.4, 2.3), 2)
+  ) - 0.5) * 1.45;
+  float vc = voronoiCracks((p + warp) * freq);
+  float crack = (1.0 - smoothstep(0.0, 0.16, vc)) * 0.30;
+  float crag = ridged2(p.xz * 0.92 + vec2(p.y * 0.35, -p.y * 0.25), 3);
+  float strata = sin(p.y * ((sc == 2) ? 5.8 : 4.1) + noise2(p.xz * 0.38) * 2.4) * 0.18;
+  float rockH = (crag * 0.52 + strata) * 0.70 - crack;
+  // Soft organic meadow / wind-sculpted snow micro-drift (zero cracks on vegetation or snow!).
+  float softH = (noise2(p.xz * 1.85 + warp.xz * 0.6) - 0.5) * 0.06;
+  return vec2(mix(softH, rockH, rockMask), vc);
 }
 
-// Distance-attenuated fractured granite/basalt normal perturbation (zero clay, crisp angular facets).
-vec3 microBump(vec3 p, vec3 n, float t, int sc, out float crackAO) {
+// Distance-attenuated geological normal perturbation (rock veins ONLY on exposed rock!).
+vec3 microBump(vec3 p, vec3 n, float t, int sc, float rockMask, out float crackAO) {
   float att = 1.0 - smoothstep(14.0, 90.0, t);
   if (att <= 0.01) {
     crackAO = 1.0;
     return n;
   }
-  float e = 0.028 + 0.0005 * t;
-  vec2 s0 = surfaceDetail(p, sc);
-  crackAO = mix(1.0, smoothstep(0.0, 0.22, s0.y) * 0.62 + 0.38, clamp(att * 1.25, 0.0, 1.0));
-  float hx = surfaceDetail(p + vec3(e, 0.0, 0.0), sc).x;
-  float hy = surfaceDetail(p + vec3(0.0, e, 0.0), sc).x;
-  float hz = surfaceDetail(p + vec3(0.0, 0.0, e), sc).x;
+  float e = 0.032 + 0.0005 * t;
+  vec2 s0 = surfaceDetail(p, sc, rockMask);
+  float subtleCrack = smoothstep(0.0, 0.14, s0.y) * 0.34 + 0.66;
+  crackAO = mix(1.0, subtleCrack, clamp(rockMask * att, 0.0, 1.0));
+  float hx = surfaceDetail(p + vec3(e, 0.0, 0.0), sc, rockMask).x;
+  float hy = surfaceDetail(p + vec3(0.0, e, 0.0), sc, rockMask).x;
+  float hz = surfaceDetail(p + vec3(0.0, 0.0, e), sc, rockMask).x;
   vec3 g = (vec3(hx, hy, hz) - s0.x) / e;
-  float strength = (sc == 2) ? 0.46 : 0.42;
+  float strength = mix(0.16, (sc == 2) ? 0.42 : 0.38, rockMask);
   return normalize(n - (g - n * dot(g, n)) * (strength * att));
 }
 
@@ -878,14 +887,15 @@ struct MatInfo {
   float roughness;
   float spec;
   float snowMask;
+  float rockMask;
 };
 
-MatInfo evalMaterial(vec3 p, vec3 n, vec3 geomN, float matId, int sc, float waterY, float crackAO) {
+MatInfo evalMaterial(vec3 p, vec3 geomN, float matId, int sc, float waterY) {
   vec3 bw = abs(geomN);
   bw = pow(max(bw, vec3(1e-4)), vec3(4.0));
   bw /= (bw.x + bw.y + bw.z);
 
-  // Triplanar strata & micro-fracture grain (high-octave angular detail evaluated ONCE at hit!).
+  // Triplanar strata & micro-fracture grain.
   float grainXY = ridged2(p.xy * 0.72, 4);
   float grainYZ = ridged2(p.zy * 0.72, 4);
   float grainXZ = ridged2(p.xz * 0.72, 4);
@@ -900,6 +910,7 @@ MatInfo evalMaterial(vec3 p, vec3 n, vec3 geomN, float matId, int sc, float wate
 
   MatInfo m;
   m.snowMask = 0.0;
+  m.rockMask = 1.0;
 
   if (sc == 2) {
     // Navajo stratified red-ochre sandstone (matte fractured desert rock).
@@ -910,60 +921,69 @@ MatInfo evalMaterial(vec3 p, vec3 n, vec3 geomN, float matId, int sc, float wate
     rock = mix(rock, c3, fineStrata * 0.42);
     float varnish = smoothstep(0.45, 0.85, noise2(vec2(p.x * 0.45 + p.z * 0.45, p.y * 0.06)));
     rock *= mix(1.0, 0.52, varnish * (1.0 - upDot));
-    vec3 sand = vec3(0.68, 0.42, 0.24) * (0.82 + 0.24 * grain);
+    vec3 sand = vec3(0.68, 0.42, 0.24) * (0.86 + 0.22 * noise2(p.xz * 0.65));
     float sandMask = smoothstep(0.76, 0.94, upDot) * (1.0 - smoothstep(12.0, 26.0, p.y));
-    m.albedo = mix(rock, sand, sandMask) * crackAO;
+    m.albedo = mix(rock, sand, sandMask);
     m.roughness = mix(0.88, 0.95, sandMask);
     m.spec = 0.025;
+    m.rockMask = 1.0 - sandMask;
   } else if (sc == 1) {
-    // Matterhorn dark fractured granite + alpine meadow + crisp wind-carved snow.
+    // Matterhorn dark fractured granite + soft alpine meadow + smooth wind-carved snow.
     vec3 rock = mix(vec3(0.08, 0.085, 0.10), vec3(0.24, 0.23, 0.22), grain * 0.72 + fineStrata * 0.28);
-    rock *= (0.68 + 0.42 * cracks) * (0.90 + 0.18 * speckle) * crackAO;
-    vec3 meadow = mix(vec3(0.08, 0.18, 0.045), vec3(0.18, 0.28, 0.075), grain);
+    rock *= (0.72 + 0.36 * cracks) * (0.90 + 0.18 * speckle);
+    float mNoise = noise2(p.xz * 0.85);
+    vec3 meadow = mix(vec3(0.08, 0.19, 0.048), vec3(0.19, 0.29, 0.08), mNoise);
     float grassM = smoothstep(0.58, 0.86, upDot) * (1.0 - smoothstep(12.0, 22.0, p.y));
     vec3 baseCol = mix(rock, meadow, grassM);
     float snowAlt = smoothstep(18.0, 32.0, p.y + (grain - 0.5) * 9.0);
     float snowSlope = smoothstep(0.32, 0.66, upDot + (grain - 0.45) * 0.28);
     float snow = clamp(snowAlt * snowSlope + smoothstep(46.0, 62.0, p.y) * smoothstep(0.18, 0.45, upDot), 0.0, 1.0);
-    vec3 snowCol = vec3(0.88, 0.92, 0.98) * (0.94 + 0.08 * grain);
+    vec3 snowCol = vec3(0.89, 0.93, 0.98) * (0.95 + 0.06 * mNoise);
     m.albedo = mix(baseCol, snowCol, snow);
     m.roughness = mix(mix(0.88, 0.94, grassM), 0.52, snow);
     m.spec = mix(0.03, 0.08, snow);
     m.snowMask = snow;
+    m.rockMask = (1.0 - snow) * (1.0 - grassM);
   } else if (sc == 3) {
     // Obsidian fractured matte basalt + golden-lit emerald island crowns.
     vec3 basalt = mix(vec3(0.04, 0.042, 0.055), vec3(0.14, 0.13, 0.16), grain * 0.65 + fineStrata * 0.35);
-    basalt *= (0.62 + 0.48 * cracks) * (0.90 + 0.16 * speckle) * crackAO;
-    vec3 turf = mix(vec3(0.07, 0.19, 0.05), vec3(0.22, 0.30, 0.08), grain);
+    basalt *= (0.68 + 0.40 * cracks) * (0.90 + 0.16 * speckle);
+    float tNoise = noise2(p.xz * 0.9);
+    vec3 turf = mix(vec3(0.07, 0.20, 0.05), vec3(0.22, 0.31, 0.08), tNoise);
     float topMask = smoothstep(0.58, 0.84, upDot) * smoothstep(10.0, 18.0, p.y);
     m.albedo = mix(basalt, turf, topMask);
     m.roughness = mix(0.82, 0.93, topMask);
     m.spec = mix(0.035, 0.025, topMask);
+    m.rockMask = 1.0 - topMask;
   } else if (sc == 4) {
     // Nordic dark columnar basalt + emerald tundra caps.
     vec3 basalt = mix(vec3(0.045, 0.05, 0.065), vec3(0.15, 0.16, 0.19), grain * 0.6 + fineStrata * 0.4);
-    basalt *= (0.66 + 0.42 * cracks) * (0.90 + 0.16 * speckle) * crackAO;
-    vec3 tundra = mix(vec3(0.07, 0.18, 0.065), vec3(0.18, 0.27, 0.085), grain);
+    basalt *= (0.70 + 0.36 * cracks) * (0.90 + 0.16 * speckle);
+    float tNoise = noise2(p.xz * 0.85);
+    vec3 tundra = mix(vec3(0.07, 0.19, 0.065), vec3(0.18, 0.28, 0.085), tNoise);
     float topMask = smoothstep(0.60, 0.86, upDot) * smoothstep(5.0, 15.0, p.y);
     m.albedo = mix(basalt, tundra, topMask);
     m.roughness = mix(0.85, 0.94, topMask);
     m.spec = 0.03;
+    m.rockMask = 1.0 - topMask;
   } else {
-    // Aether Caldera: matte fractured granite/sandstone + alpine moss + high snow peaks.
+    // Aether Caldera: matte fractured granite/sandstone + soft alpine moss + smooth snow peaks.
     vec3 darkGranite = vec3(0.11, 0.105, 0.11);
     vec3 warmRock = mix(vec3(0.28, 0.21, 0.15), vec3(0.46, 0.34, 0.24), strata);
     vec3 rock = mix(darkGranite, warmRock, 0.36 + 0.64 * fineStrata);
-    rock *= (0.62 + 0.46 * cracks) * (0.88 + 0.20 * speckle) * crackAO;
-    vec3 moss = mix(vec3(0.07, 0.19, 0.055), vec3(0.18, 0.28, 0.075), grain);
+    rock *= (0.68 + 0.38 * cracks) * (0.88 + 0.20 * speckle);
+    float mNoise = noise2(p.xz * 0.85);
+    vec3 moss = mix(vec3(0.075, 0.20, 0.055), vec3(0.185, 0.29, 0.08), mNoise);
     float mossMask = smoothstep(0.56, 0.84, upDot) * (1.0 - smoothstep(18.0, 34.0, p.y)) * smoothstep(0.45, 1.5, p.y - waterY);
-    if (matId > 0.5) mossMask = max(mossMask, smoothstep(0.46, 0.76, upDot) * 0.84 * crackAO);
+    if (matId > 0.5) mossMask = max(mossMask, smoothstep(0.46, 0.76, upDot) * 0.86);
     vec3 col = mix(rock, moss, mossMask);
     float snow = smoothstep(32.0, 50.0, p.y + (grain - 0.5) * 10.0) * smoothstep(0.26, 0.60, upDot);
-    col = mix(col, vec3(0.89, 0.92, 0.97), snow);
+    col = mix(col, vec3(0.90, 0.93, 0.98) * (0.95 + 0.06 * mNoise), snow);
     m.albedo = col;
     m.roughness = mix(mix(0.86, 0.94, mossMask), 0.52, snow);
     m.spec = mix(0.028, 0.08, snow);
     m.snowMask = snow;
+    m.rockMask = (1.0 - snow) * (1.0 - mossMask);
   }
 
   // Tight wet shoreline band strictly right at the waterline (no glossy plastic boulders!).
@@ -978,9 +998,10 @@ MatInfo evalMaterial(vec3 p, vec3 n, vec3 geomN, float matId, int sc, float wate
 
 vec3 shadeSolid(vec3 p, vec3 rd, float t, float matId, vec3 sunDir, int sc, float waterY, int shSteps, bool hiDetail) {
   vec3 geomN = calcNormal(p, t);
+  MatInfo mat = evalMaterial(p, geomN, matId, sc, waterY);
   float crackAO = 1.0;
-  vec3 n = hiDetail ? microBump(p, geomN, t, sc, crackAO) : geomN;
-  MatInfo mat = evalMaterial(p, n, geomN, matId, sc, waterY, crackAO);
+  vec3 n = hiDetail ? microBump(p, geomN, t, sc, mat.rockMask, crackAO) : geomN;
+  mat.albedo *= crackAO;
 
   vec3 v = -rd;
   vec3 h = normalize(sunDir + v);
@@ -1566,7 +1587,7 @@ fn mapCaldera(p: vec3<f32>, fast: bool, conePad: bool) -> vec2<f32> {
   let ap = p - vec3<f32>(0.0, 0.8, -6.0);
   let warp = select((fbm3(ap * 0.11, 3) - 0.5) * 3.1 + sin(ap.y * 0.72) * 0.42, 0.0, fast);
   let arcP = vec3<f32>(ap.x * 0.88, (ap.y - 1.5) * 0.82, ap.z * 1.15);
-  var dArch = sdTorus(vec3<f32>(arcP.x, arcP.z, arcP.y), vec2<f32>(16.2, 4.6));
+  var dArch = sdTorus(vec3<f32>(arcP.x, arcP.z, arcP.y), vec2<f32>(16.2, 5.4));
   let dUnder = 1.0 - smoothstep(-10.0, 12.0, ap.y);
   let archStrata = select(sin(ap.y * 1.65 + noise2(ap.xz * 0.16) * 2.2) * 0.28, 0.0, fast);
   dArch = dArch * 0.72 + warp * 0.55 + archStrata - select(0.0, 2.4, conePad);
@@ -1574,7 +1595,7 @@ fn mapCaldera(p: vec3<f32>, fast: bool, conePad: bool) -> vec2<f32> {
   let buttR = sdEllipsoid(p - vec3<f32>(17.8, 3.5, -5.5), vec3<f32>(8.0, 12.0, 7.5)) * 0.78;
   var dHero = smin(dArch, smin(buttL, buttR, 3.5), 2.8);
   let cutPad = select(select(warp * 0.28, 0.0, fast), -1.4, conePad);
-  dHero = max(dHero, -sdEllipsoid(p - vec3<f32>(0.0, 4.2, -6.0), vec3<f32>(12.2, 11.8, 12.0)) + cutPad);
+  dHero = max(dHero, -sdEllipsoid(p - vec3<f32>(0.0, 3.2, -6.0), vec3<f32>(11.8, 10.6, 12.0)) + cutPad);
   if (conePad) { dHero = dHero - 0.4 * dUnder; }
 
   let b1 = sdEllipsoid(p - vec3<f32>(-12.5, 0.35, 18.5), vec3<f32>(4.2, 2.35, 3.3)) * 0.75;
@@ -1944,27 +1965,35 @@ fn calcNormal(p: vec3<f32>, t: f32) -> vec3<f32> {
   return normalize(n + vec3<f32>(1e-7));
 }
 
-fn surfaceDetail(p: vec3<f32>, sc: i32) -> vec2<f32> {
-  let freq = select(1.15, 0.95, sc == 2);
-  let vc = voronoiCracks(p * freq);
-  let crack = 1.0 - smoothstep(0.0, 0.28, vc);
-  let crag = ridged2(p.xz * 0.95 + vec2<f32>(p.y * 0.35, -p.y * 0.25), 3);
+fn surfaceDetail(p: vec3<f32>, sc: i32, rockMask: f32) -> vec2<f32> {
+  let freq = select(1.05, 0.85, sc == 2);
+  let warp = (vec3<f32>(
+    fbm2(p.yz * 0.45, 2),
+    fbm2(p.zx * 0.45 + vec2<f32>(3.1, 1.7), 2),
+    fbm2(p.xy * 0.45 + vec2<f32>(7.4, 2.3), 2)
+  ) - 0.5) * 1.45;
+  let vc = voronoiCracks((p + warp) * freq);
+  let crack = (1.0 - smoothstep(0.0, 0.16, vc)) * 0.30;
+  let crag = ridged2(p.xz * 0.92 + vec2<f32>(p.y * 0.35, -p.y * 0.25), 3);
   let sf = select(4.1, 5.8, sc == 2);
-  let strata = sin(p.y * sf + noise2(p.xz * 0.38) * 2.4) * 0.14;
-  return vec2<f32>(-crack * 0.55 + crag * 0.48 + strata, vc);
+  let strata = sin(p.y * sf + noise2(p.xz * 0.38) * 2.4) * 0.18;
+  let rockH = (crag * 0.52 + strata) * 0.70 - crack;
+  let softH = (noise2(p.xz * 1.85 + warp.xz * 0.6) - 0.5) * 0.06;
+  return vec2<f32>(mix(softH, rockH, rockMask), vc);
 }
 
-fn microBump(p: vec3<f32>, n: vec3<f32>, t: f32, sc: i32) -> vec4<f32> {
+fn microBump(p: vec3<f32>, n: vec3<f32>, t: f32, sc: i32, rockMask: f32) -> vec4<f32> {
   let att = 1.0 - smoothstep(14.0, 90.0, t);
   if (att <= 0.01) { return vec4<f32>(n, 1.0); }
-  let e = 0.028 + 0.0005 * t;
-  let s0 = surfaceDetail(p, sc);
-  let crackAO = mix(1.0, smoothstep(0.0, 0.22, s0.y) * 0.62 + 0.38, clamp(att * 1.25, 0.0, 1.0));
-  let hx = surfaceDetail(p + vec3<f32>(e, 0.0, 0.0), sc).x;
-  let hy = surfaceDetail(p + vec3<f32>(0.0, e, 0.0), sc).x;
-  let hz = surfaceDetail(p + vec3<f32>(0.0, 0.0, e), sc).x;
+  let e = 0.032 + 0.0005 * t;
+  let s0 = surfaceDetail(p, sc, rockMask);
+  let subtleCrack = smoothstep(0.0, 0.14, s0.y) * 0.34 + 0.66;
+  let crackAO = mix(1.0, subtleCrack, clamp(rockMask * att, 0.0, 1.0));
+  let hx = surfaceDetail(p + vec3<f32>(e, 0.0, 0.0), sc, rockMask).x;
+  let hy = surfaceDetail(p + vec3<f32>(0.0, e, 0.0), sc, rockMask).x;
+  let hz = surfaceDetail(p + vec3<f32>(0.0, 0.0, e), sc, rockMask).x;
   let g = (vec3<f32>(hx, hy, hz) - s0.x) / e;
-  let strength = select(0.42, 0.46, sc == 2);
+  let strength = mix(0.16, select(0.38, 0.42, sc == 2), rockMask);
   return vec4<f32>(normalize(n - (g - n * dot(g, n)) * (strength * att)), crackAO);
 }
 
@@ -2003,9 +2032,10 @@ struct MatInfo {
   roughness: f32,
   spec: f32,
   snowMask: f32,
+  rockMask: f32,
 };
 
-fn evalMaterial(p: vec3<f32>, geomN: vec3<f32>, matId: f32, sc: i32, waterY: f32, crackAO: f32) -> MatInfo {
+fn evalMaterial(p: vec3<f32>, geomN: vec3<f32>, matId: f32, sc: i32, waterY: f32) -> MatInfo {
   var bw = pow(max(abs(geomN), vec3<f32>(1e-4)), vec3<f32>(4.0));
   bw = bw / (bw.x + bw.y + bw.z);
   let grain = ridged2(p.xy * 0.72, 4) * bw.z + ridged2(p.zy * 0.72, 4) * bw.x + ridged2(p.xz * 0.72, 4) * bw.y;
@@ -2018,54 +2048,62 @@ fn evalMaterial(p: vec3<f32>, geomN: vec3<f32>, matId: f32, sc: i32, waterY: f32
 
   var m: MatInfo;
   m.snowMask = 0.0;
+  m.rockMask = 1.0;
 
   if (sc == 2) {
     var rock = mix(vec3<f32>(0.36, 0.10, 0.05), vec3<f32>(0.62, 0.24, 0.10), strata);
     rock = mix(rock, vec3<f32>(0.76, 0.48, 0.28), fineStrata * 0.42);
     let varnish = smoothstep(0.45, 0.85, noise2(vec2<f32>(p.x * 0.45 + p.z * 0.45, p.y * 0.06)));
     rock = rock * mix(1.0, 0.52, varnish * (1.0 - upDot));
-    let sand = vec3<f32>(0.68, 0.42, 0.24) * (0.82 + 0.24 * grain);
+    let sand = vec3<f32>(0.68, 0.42, 0.24) * (0.86 + 0.22 * noise2(p.xz * 0.65));
     let sm = smoothstep(0.76, 0.94, upDot) * (1.0 - smoothstep(12.0, 26.0, p.y));
-    m.albedo = mix(rock, sand, sm) * crackAO;
+    m.albedo = mix(rock, sand, sm);
     m.roughness = mix(0.88, 0.95, sm);
     m.spec = 0.025;
+    m.rockMask = 1.0 - sm;
   } else if (sc == 1) {
-    let rock = mix(vec3<f32>(0.08, 0.085, 0.10), vec3<f32>(0.24, 0.23, 0.22), grain * 0.72 + fineStrata * 0.28) * (0.68 + 0.42 * cracks) * (0.90 + 0.18 * speckle) * crackAO;
-    let meadow = mix(vec3<f32>(0.08, 0.18, 0.045), vec3<f32>(0.18, 0.28, 0.075), grain);
+    let rock = mix(vec3<f32>(0.08, 0.085, 0.10), vec3<f32>(0.24, 0.23, 0.22), grain * 0.72 + fineStrata * 0.28) * (0.72 + 0.36 * cracks) * (0.90 + 0.18 * speckle);
+    let mNoise = noise2(p.xz * 0.85);
+    let meadow = mix(vec3<f32>(0.08, 0.19, 0.048), vec3<f32>(0.19, 0.29, 0.08), mNoise);
     let gm = smoothstep(0.58, 0.86, upDot) * (1.0 - smoothstep(12.0, 22.0, p.y));
     let baseCol = mix(rock, meadow, gm);
     let snowAlt = smoothstep(18.0, 32.0, p.y + (grain - 0.5) * 9.0);
     let snowSlope = smoothstep(0.32, 0.66, upDot + (grain - 0.45) * 0.28);
     let snow = clamp(snowAlt * snowSlope + smoothstep(46.0, 62.0, p.y) * smoothstep(0.18, 0.45, upDot), 0.0, 1.0);
-    m.albedo = mix(baseCol, vec3<f32>(0.88, 0.92, 0.98) * (0.94 + 0.08 * grain), snow);
+    m.albedo = mix(baseCol, vec3<f32>(0.89, 0.93, 0.98) * (0.95 + 0.06 * mNoise), snow);
     m.roughness = mix(mix(0.88, 0.94, gm), 0.52, snow);
     m.spec = mix(0.03, 0.08, snow);
     m.snowMask = snow;
+    m.rockMask = (1.0 - snow) * (1.0 - gm);
   } else if (sc == 3) {
-    let basalt = mix(vec3<f32>(0.04, 0.042, 0.055), vec3<f32>(0.14, 0.13, 0.16), grain * 0.65 + fineStrata * 0.35) * (0.62 + 0.48 * cracks) * (0.90 + 0.16 * speckle) * crackAO;
-    let turf = mix(vec3<f32>(0.07, 0.19, 0.05), vec3<f32>(0.22, 0.30, 0.08), grain);
+    let basalt = mix(vec3<f32>(0.04, 0.042, 0.055), vec3<f32>(0.14, 0.13, 0.16), grain * 0.65 + fineStrata * 0.35) * (0.68 + 0.40 * cracks) * (0.90 + 0.16 * speckle);
+    let turf = mix(vec3<f32>(0.07, 0.20, 0.05), vec3<f32>(0.22, 0.31, 0.08), noise2(p.xz * 0.9));
     let tm = smoothstep(0.58, 0.84, upDot) * smoothstep(10.0, 18.0, p.y);
     m.albedo = mix(basalt, turf, tm);
     m.roughness = mix(0.82, 0.93, tm);
     m.spec = mix(0.035, 0.025, tm);
+    m.rockMask = 1.0 - tm;
   } else if (sc == 4) {
-    let basalt = mix(vec3<f32>(0.045, 0.05, 0.065), vec3<f32>(0.15, 0.16, 0.19), grain * 0.6 + fineStrata * 0.4) * (0.66 + 0.42 * cracks) * (0.90 + 0.16 * speckle) * crackAO;
-    let tundra = mix(vec3<f32>(0.07, 0.18, 0.065), vec3<f32>(0.18, 0.27, 0.085), grain);
+    let basalt = mix(vec3<f32>(0.045, 0.05, 0.065), vec3<f32>(0.15, 0.16, 0.19), grain * 0.6 + fineStrata * 0.4) * (0.70 + 0.36 * cracks) * (0.90 + 0.16 * speckle);
+    let tundra = mix(vec3<f32>(0.07, 0.19, 0.065), vec3<f32>(0.18, 0.28, 0.085), noise2(p.xz * 0.85));
     let tm = smoothstep(0.60, 0.86, upDot) * smoothstep(5.0, 15.0, p.y);
     m.albedo = mix(basalt, tundra, tm);
     m.roughness = mix(0.85, 0.94, tm);
     m.spec = 0.03;
+    m.rockMask = 1.0 - tm;
   } else {
     let warmRock = mix(vec3<f32>(0.28, 0.21, 0.15), vec3<f32>(0.46, 0.34, 0.24), strata);
-    let rock = mix(vec3<f32>(0.11, 0.105, 0.11), warmRock, 0.36 + 0.64 * fineStrata) * (0.62 + 0.46 * cracks) * (0.88 + 0.20 * speckle) * crackAO;
-    let moss = mix(vec3<f32>(0.07, 0.19, 0.055), vec3<f32>(0.18, 0.28, 0.075), grain);
+    let rock = mix(vec3<f32>(0.11, 0.105, 0.11), warmRock, 0.36 + 0.64 * fineStrata) * (0.68 + 0.38 * cracks) * (0.88 + 0.20 * speckle);
+    let mNoise = noise2(p.xz * 0.85);
+    let moss = mix(vec3<f32>(0.075, 0.20, 0.055), vec3<f32>(0.185, 0.29, 0.08), mNoise);
     var mm = smoothstep(0.56, 0.84, upDot) * (1.0 - smoothstep(18.0, 34.0, p.y)) * smoothstep(0.45, 1.5, p.y - waterY);
-    if (matId > 0.5) { mm = max(mm, smoothstep(0.46, 0.76, upDot) * 0.84 * crackAO); }
+    if (matId > 0.5) { mm = max(mm, smoothstep(0.46, 0.76, upDot) * 0.86); }
     let snow = smoothstep(32.0, 50.0, p.y + (grain - 0.5) * 10.0) * smoothstep(0.26, 0.60, upDot);
-    m.albedo = mix(mix(rock, moss, mm), vec3<f32>(0.89, 0.92, 0.97), snow);
+    m.albedo = mix(mix(rock, moss, mm), vec3<f32>(0.90, 0.93, 0.98) * (0.95 + 0.06 * mNoise), snow);
     m.roughness = mix(mix(0.86, 0.94, mm), 0.52, snow);
     m.spec = mix(0.028, 0.08, snow);
     m.snowMask = snow;
+    m.rockMask = (1.0 - snow) * (1.0 - mm);
   }
   if (waterY > -100.0) {
     let wet = 1.0 - smoothstep(waterY - 0.15, waterY + 0.72, p.y);
@@ -2078,14 +2116,15 @@ fn evalMaterial(p: vec3<f32>, geomN: vec3<f32>, matId: f32, sc: i32, waterY: f32
 
 fn shadeSolid(p: vec3<f32>, rd: vec3<f32>, t: f32, matId: f32, sunDir: vec3<f32>, sc: i32, waterY: f32, shSteps: i32, hiDetail: bool) -> vec3<f32> {
   let geomN = calcNormal(p, t);
+  var mat = evalMaterial(p, geomN, matId, sc, waterY);
   var n = geomN;
   var crackAO: f32 = 1.0;
   if (hiDetail) {
-    let bm = microBump(p, geomN, t, sc);
+    let bm = microBump(p, geomN, t, sc, mat.rockMask);
     n = bm.xyz;
     crackAO = bm.w;
   }
-  let mat = evalMaterial(p, geomN, matId, sc, waterY, crackAO);
+  mat.albedo = mat.albedo * crackAO;
   let v = -rd;
   let h = normalize(sunDir + v);
   let ndl = max(dot(n, sunDir), 0.0);
