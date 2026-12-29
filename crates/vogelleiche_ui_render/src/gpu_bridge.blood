@@ -1,0 +1,185 @@
+namespace vogelleiche_ui_render
+
+/// GPU-ready rich UI draw item pairing a `128`-byte `GpuUiRichQuad` with its optional pixel scissor rect.
+@derive(Eq)
+pub struct GpuUiRichDraw {
+    pub quad: vogelleiche_render.GpuUiRichQuad
+    pub scissor: Option<[u32; 4]>
+}
+
+/// Converts a `vogelleiche_math.Rect` clip box into a pixel-space scissor `[x, y, w, h]`.
+priv fn clip_to_scissor(clip: Option<vogelleiche_math.Rect>) -> Option<[u32; 4]> {
+    let .Some(c) = clip else {
+        return .None
+    }
+    let x = if c.min.x > 0.0 { c.min.x.to_u32() } else { 0 }
+    let y = if c.min.y > 0.0 { c.min.y.to_u32() } else { 0 }
+    let w_f = c.max.x - (if c.min.x > 0.0 { c.min.x } else { 0.0 })
+    let h_f = c.max.y - (if c.min.y > 0.0 { c.min.y } else { 0.0 })
+    let w = if w_f > 0.0 { w_f.to_u32() } else { 0 }
+    let h = if h_f > 0.0 { h_f.to_u32() } else { 0 }
+    .Some([x, y, w, h])
+}
+
+/// Computes the uniform average border thickness across all 4 sides.
+priv fn avg_border_width(b: vogelleiche_ui.ResolvedUiRect) -> f32 {
+    (b.left + b.right + b.top + b.bottom) * 0.25
+}
+
+/// Computes the uniform maximum corner radius across all 4 corners.
+priv fn max_corner_radius(r: vogelleiche_ui.ResolvedBorderRadius) -> f32 {
+    let a = std.f32.max(r.top_left, r.top_right)
+    let b = std.f32.max(r.bottom_left, r.bottom_right)
+    std.f32.max(a, b)
+}
+
+priv fn resolve_tex_id(
+    tex_map: Map<vogelleiche_asset.id.AssetId, u32>,
+    handle: vogelleiche_asset.handle.Handle,
+) -> u32 {
+    tex_map.lookup(handle.id()) ?? 0
+}
+
+/// Converts a sorted `UiBatcher` into GPU-ready `GpuUiRichDraw` items supporting rounded-rect SDF,
+/// borders, 9-slice UV margins, soft box shadows, linear gradients, glyph quads, and scissor rects.
+///
+/// `tex_map` maps `AssetId` handles to backend texture slots (`0` = default fallback).
+pub fn ui_batcher_to_gpu_quads(
+    batcher: UiBatcher,
+    tex_map: Map<vogelleiche_asset.id.AssetId, u32>,
+) -> Vec<GpuUiRichDraw> {
+    let out: Vec<GpuUiRichDraw> = Vec.with_capacity(batcher.nodes.len())
+    for i in 0..batcher.nodes.len() {
+        let node = batcher.nodes[i]
+        let r = node.rect
+        let w = std.f32.max(0.0, r.max.x - r.min.x)
+        let h = std.f32.max(0.0, r.max.y - r.min.y)
+        let scissor = clip_to_scissor(node.clip)
+        let tex_id = resolve_tex_id(tex_map, node.image_handle)
+
+        let quad: vogelleiche_render.GpuUiRichQuad = match node.item {
+            .Node { color, border_radius, border, flip_x, flip_y } => {
+                let rgba: [f32; 4] = [color.red, color.green, color.blue, color.alpha]
+                let radius = max_corner_radius(border_radius)
+                let bw = avg_border_width(border)
+                let u0: f32 = if flip_x { 1.0 } else { 0.0 }
+                let u1: f32 = if flip_x { 0.0 } else { 1.0 }
+                let v0: f32 = if flip_y { 1.0 } else { 0.0 }
+                let v1: f32 = if flip_y { 0.0 } else { 1.0 }
+                if node.node_type == .TextureSlice {
+                    vogelleiche_render.GpuUiRichQuad.nine_slice(
+                        r.min.x,
+                        r.min.y,
+                        w,
+                        h,
+                        [u0, v0, u1, v1],
+                        [border.left, border.top, border.right, border.bottom],
+                        rgba,
+                        tex_id,
+                    )
+                } else if tex_id > 0 {
+                    vogelleiche_render.GpuUiRichQuad {
+                        rect: [r.min.x, r.min.y, w, h]
+                        uv_rect: [u0, v0, u1, v1]
+                        color_start: rgba
+                        color_end: rgba
+                        slice_margins: [0.0, 0.0, 0.0, 0.0]
+                        corner_shadow: [radius, 0.0, 0.0, 0.0]
+                        border_color: rgba
+                        flags: [bw, 1.0, tex_id.to_f32(), 0.0]
+                    }
+                } else {
+                    vogelleiche_render.GpuUiRichQuad.rounded(
+                        r.min.x,
+                        r.min.y,
+                        w,
+                        h,
+                        rgba,
+                        radius,
+                        bw,
+                        rgba,
+                    )
+                }
+            }
+            .Glyphs { color, atlas_texture, .. } => {
+                let g_tex = resolve_tex_id(tex_map, atlas_texture)
+                let rgba: [f32; 4] = [color.red, color.green, color.blue, color.alpha]
+                vogelleiche_render.GpuUiRichQuad {
+                    rect: [r.min.x, r.min.y, w, h]
+                    uv_rect: [0.0, 0.0, 1.0, 1.0]
+                    color_start: rgba
+                    color_end: rgba
+                    slice_margins: [0.0, 0.0, 0.0, 0.0]
+                    corner_shadow: [0.0, 0.0, 0.0, 0.0]
+                    border_color: [0.0, 0.0, 0.0, 0.0]
+                    flags: [0.0, 2.0, g_tex.to_f32(), 0.0]
+                }
+            }
+            .BoxShadow(shadow) => {
+                let c = shadow.color
+                let radius = max_corner_radius(shadow.border_radius)
+                vogelleiche_render.GpuUiRichQuad.shadow(
+                    r.min.x,
+                    r.min.y,
+                    w,
+                    h,
+                    [c.red, c.green, c.blue, c.alpha],
+                    radius,
+                    shadow.blur_radius,
+                    shadow.spread_radius,
+                )
+            }
+            .Gradient(grad) => {
+                let c_start: [f32; 4] = if !grad.stops.is_empty() {
+                    let s = grad.stops[0].color.to_linear()
+                    [s.red, s.green, s.blue, s.alpha]
+                } else {
+                    [1.0, 1.0, 1.0, 1.0]
+                }
+                let c_end: [f32; 4] = if grad.stops.len() >= 2 {
+                    let e = grad.stops[grad.stops.len() - 1].color.to_linear()
+                    [e.red, e.green, e.blue, e.alpha]
+                } else {
+                    c_start
+                }
+                let radius = max_corner_radius(grad.border_radius)
+                vogelleiche_render.GpuUiRichQuad.gradient(
+                    r.min.x,
+                    r.min.y,
+                    w,
+                    h,
+                    c_start,
+                    c_end,
+                    grad.angle,
+                    radius,
+                )
+            }
+            .Material { color, .. } => {
+                let rgba: [f32; 4] = [color.red, color.green, color.blue, color.alpha]
+                vogelleiche_render.GpuUiRichQuad.rounded(
+                    r.min.x,
+                    r.min.y,
+                    w,
+                    h,
+                    rgba,
+                    0.0,
+                    0.0,
+                    [0.0, 0.0, 0.0, 0.0],
+                )
+            }
+        }
+        out.push(GpuUiRichDraw { quad, scissor })
+    }
+    out
+}
+
+/// Serializes all `GpuUiRichQuad` items into contiguous 128-byte little-endian GPU records.
+pub fn pack_rich_ui_quads_bytes(draws: [GpuUiRichDraw]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(
+        draws.len() * vogelleiche_render.GPU_UI_RICH_QUAD_SIZE,
+    )
+    for d in draws {
+        d.quad.write_bytes(mut buf)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
