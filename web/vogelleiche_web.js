@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const WASM_URL = "dist/vogelleiche_demos.wasm?v=solaris3";
+  const WASM_URL = "dist/vogelleiche_demos.wasm?v=solaris4";
 
   const BTN_JUMP = 1;
   const BTN_FIRE = 2;
@@ -14,28 +14,28 @@
 
   const CONTROLS_BY_DEMO = {
     7: [
-      ["WASD / Arrows", "Omnidirectional 3D hover-thrust & banking roll"],
-      ["Mouse + LMB / Space", "3D Aim & Rapid Twin-Plasma Blasters"],
+      ["WASD / Arrows", "Hover-thrust and banking roll relative to camera"],
+      ["Mouse + LMB / Space", "Instant 360-degree aim and twin-plasma blasters"],
       ["RMB / G", "Solaris Rail-Nova piercing 5-bolt spread"],
-      ["Shift", "Invulnerable Phase-Dash burst"],
-      ["V / C", "Toggle Split Dot|Tri proof / Camera (Chase · Macro · High)"],
-      ["R / M / F11", "Restart sortie / Audio / Fullscreen (100% Pure Blood WASM32)"],
+      ["Shift", "Invulnerable phase-dash burst"],
+      ["Q / E or Screen Edge", "Orbit 3D camera around arena"],
+      ["V / C", "Compare Nano-Dots vs Triangles / Camera preset (Chase, Macro, High)"],
+      ["R / M / F11", "Restart sortie, toggle audio, or toggle fullscreen"],
     ],
     6: [
-      ["Drag / Wheel", "Orbit sculpture & macro zoom (1x-80x onto bevels)"],
-      ["M / 1-5", "Material: Gold / Marble / Titanium / Porcelain / Zebra C2"],
-      ["C", "Compare: Split Dot|Tri / Nano-Dot / Raw Tris (Shift+move)"],
-      ["X / Z", "Cross-section slicer / Step macro zoom"],
-      ["O", "Cinematic macro-zoom turntable showcase"],
-      ["Drop .obj / .v3p", "Convert ANY Blender .obj live into Cubic Bezier Nano-Dots"],
+      ["Drag / Wheel", "Orbit sculpture and zoom 1x to 80x onto bevels"],
+      ["M / 1-5", "Material: Gold, Marble, Titanium, Porcelain, Zebra C2"],
+      ["C", "Compare Split Dot|Tri, Nano-Dots, or Raw Tris (Shift+move divider)"],
+      ["X / Z", "Cross-section slicer or step macro zoom"],
+      ["O", "Macro-zoom turntable showcase"],
+      ["Drop .obj / .v3p", "Convert a Blender .obj live into Cubic Bezier Nano-Dots"],
     ],
     5: [
       ["WASD + Drag", "Fly camera (Space up, Shift down, Arrows turn)"],
-      ["1-5 / N", "World: Caldera / Matterhorn / Canyon / Archipelago / Fjord"],
-      ["O", "10s cinematic flythrough"],
-      ["T", "Animate sun time-of-day arc"],
-      ["Q", "Preset: AAA-Ultra / 1K-Fast"],
-      ["R / F11", "Reset hero shot or toggle fullscreen"],
+      ["1-5 / N", "World: Caldera, Matterhorn, Canyon, Archipelago, Fjord"],
+      ["O", "10-second flythrough"],
+      ["T / Q", "Animate sun arc or switch Ultra / Fast preset"],
+      ["R / F11", "Reset view or toggle fullscreen"],
     ],
   };
 
@@ -45,11 +45,14 @@
   const errorDetail = document.getElementById("error-detail");
   const btnRetry = document.getElementById("btn-retry");
   const controlsBar = document.getElementById("controls-bar");
+  const keysDisclosure = document.getElementById("keys-disclosure");
   const statBackend = document.getElementById("stat-backend");
   const statFps = document.getElementById("stat-fps");
   const statTris = document.getElementById("stat-tris");
   const statUps = document.getElementById("stat-ups");
+  const statUpsLabel = document.getElementById("stat-ups-label");
   const statScore = document.getElementById("stat-score");
+  const statScoreLabel = document.getElementById("stat-score-label");
   const statWasm = document.getElementById("stat-wasm");
   const adapterNameEl = document.getElementById("adapter-name");
   const adapterDrawsEl = document.getElementById("adapter-draws");
@@ -91,7 +94,6 @@
   let fpsFrames = 0;
   let fpsAccum = 0;
 
-  // Minimal Web Audio synth for Pure-Blood SFX event codes
   function ensureAudio() {
     if (!audioEnabled) return null;
     if (!audioCtx) {
@@ -177,6 +179,17 @@
     }
   }
 
+  function setStatus(text, isError) {
+    if (!text) {
+      statusPill.hidden = true;
+      statusPill.classList.remove("is-error");
+      return;
+    }
+    statusPill.hidden = false;
+    statusPill.textContent = text;
+    statusPill.classList.toggle("is-error", Boolean(isError));
+  }
+
   function ensureSvg3dGame() {
     if (!window.VogelleicheSvg3dGame) {
       svg3dGameErr = "svg3d_game_gpu.js missing";
@@ -196,7 +209,7 @@
       }
     }
     if (active && svg3dGameCtrl.isReady()) {
-      updateBackendUi("WebGL2", "Pure-Blood WASM32 + WebGL2 Nano-Dot Engine [0 Tris · FXAA 3.11]");
+      updateBackendUi("WebGL2", "Pure-Blood WASM32 Nano-Dot Engine");
       if (wasmBytes > 0) statWasm.textContent = `${(wasmBytes / 1024).toFixed(1)} KB`;
       syncUi();
     }
@@ -213,7 +226,7 @@
     if (active && svg3dGameCtrl) svg3dGameCtrl.setVisible(false);
     if (active && aetherCtrl) aetherCtrl.setVisible(false);
     if (svg3dReady) {
-      if (active) updateBackendUi("WebGL2", "WebGL2 Cubic Bezier PN-Patch Nano-Dot [Split Dot|Tri · FXAA 3.11]");
+      if (active) updateBackendUi("WebGL2", "Cubic Bezier PN-Patch Nano-Dot Viewer");
       return Promise.resolve();
     }
     if (svg3dInitPromise) return svg3dInitPromise;
@@ -222,7 +235,7 @@
       const show = currentDemo === 6;
       svg3dCtrl.setVisible(show);
       if (show && b) {
-        updateBackendUi(b.shortLabel, `${b.label} — ${b.adapterName} [${b.features}]`);
+        updateBackendUi(b.shortLabel, "Cubic Bezier PN-Patch Nano-Dot Viewer");
         syncUi();
       }
     }).catch((err) => {
@@ -245,7 +258,7 @@
     if (aetherReady) {
       if (active && aetherCtrl.getBackend()) {
         const b = aetherCtrl.getBackend();
-        updateBackendUi(b.shortLabel, `${b.label} — ${b.adapterName} [${b.features}]`);
+        updateBackendUi(b.shortLabel, `${b.label} Cone-Traced Worlds`);
       }
       return Promise.resolve();
     }
@@ -255,7 +268,7 @@
       const show = currentDemo === 5;
       aetherCtrl.setVisible(show);
       if (show && b) {
-        updateBackendUi(b.shortLabel, `${b.label} — ${b.adapterName} [${b.features}]`);
+        updateBackendUi(b.shortLabel, `${b.label} Cone-Traced Worlds`);
         syncUi();
       }
     }).catch((err) => {
@@ -267,55 +280,58 @@
 
   function syncUi() {
     const fs = isFullscreen();
-    setButtonLabelWithKbd(btnAudio, audioEnabled ? "Audio: On" : "Audio: Off", "M");
+    setButtonLabelWithKbd(btnAudio, audioEnabled ? "Audio" : "Muted", "M");
     btnAudio.classList.toggle("is-toggled", audioEnabled);
     btnAudio.setAttribute("aria-pressed", String(audioEnabled));
 
-    setButtonLabelWithKbd(btnFullscreen, fs ? "Exit Fullscreen" : "Fullscreen", "F11");
+    setButtonLabelWithKbd(btnFullscreen, fs ? "Exit" : "Fullscreen", "F11");
     btnFullscreen.classList.toggle("is-toggled", fs);
     btnFullscreen.setAttribute("aria-pressed", String(fs));
 
     if (currentDemo === 7) {
-      btnPlay.textContent = "Focus Solaris 3D";
-      btnBloom.textContent = "FXAA 3.11";
-      btnBloom.classList.add("is-toggled");
-      btnAa.textContent = "Dot|Tri (V)";
-      btnAa.classList.add("is-toggled");
-      btnTonemap.textContent = "Cam (C)";
-      btnTonemap.classList.add("is-toggled");
-      if (svg3dGameErr) {
-        statusPill.textContent = `Solaris 3D error: ${svg3dGameErr}`;
-        statusPill.classList.add("is-error");
-      } else if (!wasm || !svg3dGameCtrl || !svg3dGameCtrl.isReady()) {
-        statusPill.classList.remove("is-error");
-        statusPill.textContent = "Booting Pure-Blood WASM32 Solaris 3D...";
-      } else {
-        statusPill.classList.remove("is-error");
-        statusPill.textContent = "SOLARIS 3D (100% Pure Blood WASM32 · 0 Tris) — WASD fly, Mouse+LMB fire, RMB Nova, Shift dash, V Dot|Tri, C cam";
-      }
+      if (statUpsLabel) statUpsLabel.textContent = "WAVE";
+      if (statScoreLabel) statScoreLabel.textContent = "SCORE";
+      btnPlay.hidden = true;
+      btnBloom.hidden = true;
+      btnAa.hidden = false;
+      btnAa.textContent = "Split Dot|Tri (V)";
+      btnAa.classList.toggle("is-toggled", false);
+      btnTonemap.hidden = false;
+      btnTonemap.textContent = "Camera (C)";
+      btnTonemap.classList.toggle("is-toggled", false);
+      if (svg3dGameErr) setStatus(`Solaris 3D error: ${svg3dGameErr}`, true);
+      else if (!wasm || !svg3dGameCtrl || !svg3dGameCtrl.isReady()) setStatus("Loading Pure-Blood WASM32...", false);
+      else setStatus("", false);
     } else if (currentDemo === 6) {
-      btnPlay.textContent = svg3dCtrl && svg3dCtrl.isShowcaseActive() ? "Stop Showcase (O)" : "Macro Showcase (O)";
+      if (statUpsLabel) statUpsLabel.textContent = "ZOOM";
+      if (statScoreLabel) statScoreLabel.textContent = "MAT";
+      btnPlay.hidden = false;
+      btnPlay.textContent = svg3dCtrl && svg3dCtrl.isShowcaseActive() ? "Stop Showcase (O)" : "Showcase (O)";
+      btnPlay.classList.toggle("is-toggled", Boolean(svg3dCtrl && svg3dCtrl.isShowcaseActive()));
+      btnBloom.hidden = false;
+      btnAa.hidden = false;
+      btnTonemap.hidden = false;
       if (svg3dCtrl) {
         const sOn = svg3dCtrl.isSliceActive();
-        btnBloom.textContent = sOn ? "Slice: On" : "Slice";
+        btnBloom.textContent = sOn ? "Slice: On (X)" : "Slice (X)";
         btnBloom.classList.toggle("is-toggled", sOn);
-        btnAa.textContent = svg3dCtrl.getCompareShort();
+        btnAa.textContent = `${svg3dCtrl.getCompareShort()} (C)`;
         btnAa.classList.add("is-toggled");
-        btnTonemap.textContent = svg3dCtrl.getMaterialShort();
+        btnTonemap.textContent = `${svg3dCtrl.getMaterialShort()} (M)`;
         btnTonemap.classList.add("is-toggled");
       }
-      if (svg3dErr) {
-        statusPill.textContent = `SVG-3D error: ${svg3dErr}`;
-        statusPill.classList.add("is-error");
-      } else if (!svg3dReady) {
-        statusPill.classList.remove("is-error");
-        statusPill.textContent = "Loading 1.27M-tri Blender CNC Hero (.v3p)...";
-      } else {
-        statusPill.classList.remove("is-error");
-        statusPill.textContent = "SVG-3D (Cubic Bezier Nano-Dots) — Drag/wheel 1x-80x, M mat, C compare, X slice, O orbit, drop .obj";
-      }
+      if (svg3dErr) setStatus(`SVG-3D error: ${svg3dErr}`, true);
+      else if (!svg3dReady) setStatus("Loading Blender CNC Hero (.v3p)...", false);
+      else setStatus("", false);
     } else if (currentDemo === 5) {
+      if (statUpsLabel) statUpsLabel.textContent = "WORLD";
+      if (statScoreLabel) statScoreLabel.textContent = "PRESET";
+      btnPlay.hidden = false;
       btnPlay.textContent = aetherCtrl && aetherCtrl.isFlythrough() ? "Stop Flythrough (O)" : "Flythrough (O)";
+      btnPlay.classList.toggle("is-toggled", Boolean(aetherCtrl && aetherCtrl.isFlythrough()));
+      btnBloom.hidden = false;
+      btnAa.hidden = false;
+      btnTonemap.hidden = false;
       if (aetherCtrl) {
         const gr = aetherCtrl.isGodRays();
         btnBloom.textContent = "God Rays";
@@ -324,21 +340,15 @@
         btnAa.textContent = on ? "TAA" : "TAA Off";
         btnAa.classList.toggle("is-toggled", on);
         btnTonemap.textContent = aetherCtrl.getTonemap() === 0 ? "AgX" : "ACES";
+        btnTonemap.classList.toggle("is-toggled", aetherCtrl.getTonemap() === 0);
       }
-      if (aetherErr) {
-        statusPill.textContent = `Aether AAA error: ${aetherErr}`;
-        statusPill.classList.add("is-error");
-      } else if (!aetherReady) {
-        statusPill.classList.remove("is-error");
-        statusPill.textContent = "Compiling Aether AAA shaders...";
-      } else {
-        statusPill.classList.remove("is-error");
-        statusPill.textContent = `${aetherCtrl.getSceneName()} (${aetherCtrl.getPresetName()}) — 1-5/N world, O flythrough, T sun, Q preset`;
-      }
+      if (aetherErr) setStatus(`Aether error: ${aetherErr}`, true);
+      else if (!aetherReady) setStatus("Compiling Aether shaders...", false);
+      else setStatus("", false);
     }
   }
 
-  function selectDemo(demoId) {
+  function selectDemo(demoId, pushUrl) {
     currentDemo = (demoId === 5 || demoId === 6 || demoId === 7) ? demoId : 7;
     dragging = false;
     for (const btn of tabButtons) {
@@ -351,6 +361,12 @@
     if (svg3dGameCtrl) svg3dGameCtrl.setVisible(currentDemo === 7);
     if (svg3dCtrl) svg3dCtrl.setVisible(currentDemo === 6);
     if (aetherCtrl) aetherCtrl.setVisible(currentDemo === 5);
+
+    if (pushUrl) {
+      const url = new URL(window.location.href);
+      url.searchParams.set("demo", String(currentDemo));
+      window.history.pushState({ demo: currentDemo }, "", url.toString());
+    }
 
     if (currentDemo === 7) ensureSvg3dGame();
     else if (currentDemo === 6) ensureSvg3d();
@@ -394,7 +410,7 @@
           statUps.textContent = `W${stats.wave}`;
           statScore.textContent = String(stats.score);
           const dTxt = stats.dotsDrawn >= 1e6 ? `${(stats.dotsDrawn / 1e6).toFixed(2)}M` : `${Math.round(stats.dotsDrawn / 1000)}K`;
-          adapterDrawsEl.textContent = `${stats.cw}x${stats.ch}  Pure Blood WASM32 · ${dTxt} Nano-Dots (S\u2264${stats.maxS}) \u2192 0 tris`;
+          adapterDrawsEl.textContent = `${stats.cw}x${stats.ch}  ${dTxt} Nano-Dots (S\u2264${stats.maxS})`;
           fpsFrames = 0;
           fpsAccum = 0;
         }
@@ -411,8 +427,8 @@
           statTris.textContent = "0";
           statUps.textContent = `${stats.zoom.toFixed(1)}x`;
           statScore.textContent = svg3dCtrl.getMaterialShort();
-          statWasm.textContent = `${(stats.byteLength / (1024 * 1024)).toFixed(1)} MB (.v3p)`;
-          adapterDrawsEl.textContent = `${stats.cw}x${stats.ch}  Src ${stats.srcTris.toLocaleString()} tris \u2192 0 tris  ${stats.compareName}`;
+          statWasm.textContent = `${(stats.byteLength / (1024 * 1024)).toFixed(1)} MB`;
+          adapterDrawsEl.textContent = `${stats.cw}x${stats.ch}  ${stats.srcTris.toLocaleString()} src tris, 0 rendered`;
           fpsFrames = 0;
           fpsAccum = 0;
         }
@@ -438,7 +454,7 @@
           statTris.textContent = "0";
           statUps.textContent = `${stats.sceneIndex + 1}/5`;
           statScore.textContent = stats.presetName;
-          adapterDrawsEl.textContent = `${stats.cw}x${stats.ch}  ${stats.sceneName} · ${stats.presetName}`;
+          adapterDrawsEl.textContent = `${stats.cw}x${stats.ch}  ${stats.sceneName}`;
           fpsFrames = 0;
           fpsAccum = 0;
         }
@@ -448,7 +464,19 @@
     rafId = requestAnimationFrame(frame);
   }
 
+  window.addEventListener("popstate", () => {
+    const params = new URLSearchParams(window.location.search);
+    const d = Number(params.get("demo"));
+    if (d === 5 || d === 6 || d === 7) selectDemo(d, false);
+  });
+
   window.addEventListener("keydown", (ev) => {
+    if (ev.code === "Escape" && keysDisclosure && keysDisclosure.open) {
+      keysDisclosure.open = false;
+      const sum = keysDisclosure.querySelector("summary");
+      if (sum) sum.focus();
+      return;
+    }
     if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(ev.code)) {
       ev.preventDefault();
     }
@@ -497,6 +525,12 @@
   window.addEventListener("keyup", (ev) => keys.delete(ev.code));
   window.addEventListener("blur", () => { keys.clear(); mouseButtons = 0; dragging = false; });
 
+  document.addEventListener("click", (ev) => {
+    if (keysDisclosure && keysDisclosure.open && !keysDisclosure.contains(ev.target)) {
+      keysDisclosure.open = false;
+    }
+  });
+
   viewportFrame.addEventListener("contextmenu", (ev) => ev.preventDefault());
   viewportFrame.addEventListener("mousedown", (ev) => {
     ensureAudio();
@@ -524,12 +558,11 @@
   });
 
   for (const btn of tabButtons) {
-    btn.addEventListener("click", () => { ensureAudio(); selectDemo(Number(btn.dataset.demo)); });
+    btn.addEventListener("click", () => { ensureAudio(); selectDemo(Number(btn.dataset.demo), true); });
   }
   btnPlay.addEventListener("click", () => {
     ensureAudio();
-    if (currentDemo === 7 && svg3dGameCtrl) svg3dGameCtrl.getCanvas().focus();
-    else if (currentDemo === 6 && svg3dCtrl) { svg3dCtrl.toggleShowcase(); svg3dCtrl.getCanvas().focus(); }
+    if (currentDemo === 6 && svg3dCtrl) { svg3dCtrl.toggleShowcase(); svg3dCtrl.getCanvas().focus(); }
     else if (currentDemo === 5 && aetherCtrl) { aetherCtrl.toggleFlythrough(); aetherCtrl.getCanvas().focus(); }
     syncUi();
   });
@@ -571,7 +604,7 @@
       const d = Number(reqDemo);
       if (d === 5 || d === 6 || d === 7) currentDemo = d;
     }
-    selectDemo(currentDemo);
+    selectDemo(currentDemo, false);
     rafId = requestAnimationFrame(frame);
 
     try {
@@ -586,8 +619,7 @@
       if (currentDemo === 7) ensureSvg3dGame();
     } catch (err) {
       if (currentDemo === 7) {
-        statusPill.textContent = "Pure-Blood WASM failed to load";
-        statusPill.classList.add("is-error");
+        setStatus("Pure-Blood WASM failed to load", true);
         errorDetail.textContent = err.message;
         errorOverlay.hidden = false;
       }

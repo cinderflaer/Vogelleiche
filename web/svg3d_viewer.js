@@ -2489,11 +2489,11 @@ void main() {
 
     const hudBadge = document.createElement("div");
     hudBadge.style.cssText =
-      "position:absolute;top:10px;left:10px;padding:5px 10px;" +
-      "background:rgba(12,12,14,0.84);border:1px solid rgba(255,255,255,0.12);" +
-      "border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;" +
-      "font-size:11px;color:#f2f1f4;pointer-events:none;white-space:nowrap;" +
-      "backdrop-filter:blur(6px);letter-spacing:0.01em;";
+      "position:absolute;top:10px;left:10px;padding:5px 9px;" +
+      "background:rgba(10,10,12,0.88);border:1px solid rgba(255,255,255,0.12);" +
+      "border-radius:3px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;" +
+      "font-size:11px;color:#ecebf0;pointer-events:none;white-space:nowrap;" +
+      "font-variant-numeric:tabular-nums;";
 
     const splitLeftTag = document.createElement("div");
     splitLeftTag.style.cssText =

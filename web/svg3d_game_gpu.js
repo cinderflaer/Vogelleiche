@@ -983,13 +983,13 @@ void main() {
 
     const statsBadge = document.createElement("div");
     statsBadge.style.cssText =
-      "padding:5px 10px;background:rgba(12,12,16,0.82);border:1px solid rgba(255,255,255,0.12);" +
-      "border-radius:4px;font-size:11px;color:#f2f1f4;backdrop-filter:blur(6px);";
+      "padding:5px 9px;background:rgba(10,10,12,0.88);border:1px solid rgba(255,255,255,0.12);" +
+      "border-radius:3px;font-size:11px;color:#ecebf0;font-variant-numeric:tabular-nums;";
 
     const waveBadge = document.createElement("div");
     waveBadge.style.cssText =
-      "padding:5px 10px;background:rgba(12,12,16,0.82);border:1px solid rgba(229,30,59,0.45);" +
-      "border-radius:4px;font-size:11px;color:#f2f1f4;text-align:right;backdrop-filter:blur(6px);";
+      "padding:5px 10px;background:rgba(10,10,12,0.88);border:1px solid rgba(229,30,59,0.50);" +
+      "border-radius:3px;font-size:11px;color:#ecebf0;display:flex;gap:12px;font-variant-numeric:tabular-nums;";
 
     topHud.appendChild(statsBadge);
     topHud.appendChild(waveBadge);
@@ -1485,9 +1485,9 @@ void main() {
       if (now - lastHudMs > 70) {
         lastHudMs = now;
         const dotsTxt = dotsDrawn >= 1e6 ? `${(dotsDrawn / 1e6).toFixed(2)}M` : `${Math.round(dotsDrawn / 1000)}K`;
-        const modeLabel = compareMode === 0 ? "100% Nano-Dots (0 Tris)" : compareMode === 1 ? "Split Dot|Tri" : "Raw Tris";
-        statsBadge.textContent = `SOLARIS · Pure Blood WASM32 | ${dotsTxt} dots (S\u2264${maxS}) | ${modeLabel} | ${lastFps || "--"} FPS`;
-        waveBadge.textContent = `WAVE ${hudU[1]} · HOSTILES ${hudU[4]} · SCORE ${hudU[0].toLocaleString()} · x${hudU[3]}`;
+        const modeLabel = compareMode === 0 ? "Nano-Dots (0 Tris)" : compareMode === 1 ? "Split Dot|Tri" : "Raw Tris";
+        statsBadge.textContent = `SOLARIS  ${dotsTxt} dots (S\u2264${maxS})  ${modeLabel}`;
+        waveBadge.textContent = `WAVE ${hudU[1]}   HOSTILES ${hudU[4]}   SCORE ${hudU[0].toLocaleString()}   x${hudU[3]}`;
 
         hpVal.textContent = String(Math.ceil(hudF[0]));
         hpBar.style.width = `${Math.max(0, Math.min(100, (hudF[0] / Math.max(1, hudF[1])) * 100))}%`;
@@ -1507,7 +1507,7 @@ void main() {
         splitRightTag.style.display = showSplit ? "block" : "none";
 
         gameOverEl.style.display = hudU[5] ? "flex" : "none";
-        if (hudU[5]) goScore.textContent = `WAVE ${hudU[1]} · KILLS ${hudU[2]} · SCORE ${hudU[0].toLocaleString()}`;
+        if (hudU[5]) goScore.textContent = `WAVE ${hudU[1]}   KILLS ${hudU[2]}   SCORE ${hudU[0].toLocaleString()}`;
       }
 
       return {
