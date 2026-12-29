@@ -38,15 +38,15 @@
     ],
     3: [
       ["WASD + Drag", "Fly camera (Space up, Shift down, Q/E turn)"],
-      ["O", "Orbit-to-ground swoop dive"],
-      ["M", "Switch scene: Planet / Marbles / Overhang"],
-      ["T", "Animate sun arc lighting"],
+      ["O", "10s cinematic flythrough under the arch"],
+      ["N / 1-4", "Scene: Caldera / Planet / Marbles / Overhang"],
+      ["T", "Animate golden-hour sun arc"],
       ["G / F / U", "Toggle Gap Close / Filter / Temporal AA"],
-      ["H / P", "Magenta hole-check sky / Page tint"],
+      ["H / P / M", "Hole-check sky / Page tint / Audio"],
     ],
   };
 
-  const MOTE_SCENES = ["Planet Terrain", "Marbles", "Overhang Cliff"];
+  const MOTE_SCENES = ["Aether Caldera", "Planet Alpine", "Glass Marbles", "Overhang Cliff"];
   const MOTE_FLAG_NO_CLOSING = 4;
   const MOTE_FLAG_NO_FILTER = 8;
   const MOTE_FLAG_MAGENTA_SKY = 32;
@@ -455,9 +455,9 @@
     } else if (locked) {
       statusPill.textContent = "Pointer locked (Esc to release)";
     } else if (currentDemo === 3) {
-      const sc = motePtr ? MOTE_SCENES[wasm.vl_mote_stat(motePtr, 3) % 3] : "Planet Terrain";
-      const sp = motePtr ? wasm.vl_mote_stat(motePtr, 0) : 0;
-      statusPill.textContent = `Mote: ${sc} (${sp} splats) — M scene, O dive, T sun, H sky`;
+      const sc = motePtr ? MOTE_SCENES[wasm.vl_mote_stat(motePtr, 3) % 4] : "Aether Caldera";
+      const spTxt = lastTris >= 10000 ? `${Math.round(lastTris / 1000)}K` : String(lastTris);
+      statusPill.textContent = `${sc} (${spTxt} splats) — N scene, O arch dive, T sun, 1-4 jump`;
     } else if (currentDemo === 2) {
       statusPill.textContent = "Drag canvas or use WASD to orbit";
     } else if (currentDemo === 0) {
@@ -524,9 +524,10 @@
       const splatCount = wasm.vl_mote_stat(motePtr, 0);
       const pageCount = wasm.vl_mote_stat(motePtr, 1);
       const hullCount = wasm.vl_mote_stat(motePtr, 2);
+      const sceneKind = wasm.vl_mote_stat(motePtr, 3);
       const sceneVersion = wasm.vl_mote_stat(motePtr, 4);
       const chartRes = wasm.vl_mote_stat(motePtr, 14);
-      if (gpuBackend && gpuBackend.kind === "webgpu" && gpuBackend.renderMote && streamReader) {
+      if (gpuBackend && gpuBackend.renderMote && streamReader && (gpuBackend.kind === "webgpu" || gpuBackend.kind === "webgl2")) {
         const mf = streamReader.readMote(motePtr, {
           uniforms: moteOffsets.uniforms,
           pages: moteOffsets.pages,
@@ -534,19 +535,14 @@
           hulls: moteOffsets.hulls,
           chartHeight: moteOffsets.chartHeight,
           chartAlbedo: moteOffsets.chartAlbedo,
-          pageCount, splatCount, hullCount, chartRes, sceneVersion, frameIndex: frameIdx,
+          pageCount, splatCount, hullCount, chartRes, sceneKind, sceneVersion, frameIndex: frameIdx,
         });
         const stats = gpuBackend.renderMote(mf);
         lastTris = stats.tris;
         lastDraws = stats.draws;
       } else {
         wasm.vl_mote_render_cpu(motePtr, moteScratchPtr, fbPtr, WIDTH * HEIGHT, WIDTH, HEIGHT);
-        const rgba = new Uint8Array(wasm.memory.buffer, fbPtr, WIDTH * HEIGHT * 4);
-        if (gpuBackend && gpuBackend.renderMote) {
-          const stats = gpuBackend.renderMote({ cpuRgba: rgba, width: WIDTH, height: HEIGHT, splatCount });
-          lastTris = stats.tris;
-          lastDraws = stats.draws;
-        } else if (cpuCtx) {
+        if (cpuCtx) {
           refreshView();
           cpuCtx.putImageData(imageData, 0, 0);
           lastTris = splatCount;
@@ -642,16 +638,12 @@
       return;
     }
     if (ev.code === "KeyM") {
-      if (currentDemo === 3 && motePtr) {
-        wasm.vl_mote_switch_scene(motePtr);
-        syncButtonsUi();
-      } else {
-        audioEnabled = !audioEnabled;
-        syncButtonsUi();
-      }
+      audioEnabled = !audioEnabled;
+      syncButtonsUi();
       return;
     }
     if (currentDemo === 3 && motePtr) {
+      if (ev.code === "KeyN") { wasm.vl_mote_switch_scene(motePtr); syncButtonsUi(); return; }
       if (ev.code === "KeyO") { wasm.vl_mote_trigger_dive(motePtr); syncButtonsUi(); return; }
       if (ev.code === "KeyT") { wasm.vl_mote_toggle_sun(motePtr); syncButtonsUi(); return; }
       if (ev.code === "KeyG") { wasm.vl_mote_toggle_flag(motePtr, MOTE_FLAG_NO_CLOSING); syncButtonsUi(); return; }
@@ -659,6 +651,10 @@
       if (ev.code === "KeyU") { wasm.vl_mote_toggle_flag(motePtr, MOTE_FLAG_TEMPORAL_AA); syncButtonsUi(); return; }
       if (ev.code === "KeyH") { wasm.vl_mote_toggle_flag(motePtr, MOTE_FLAG_MAGENTA_SKY); syncButtonsUi(); return; }
       if (ev.code === "KeyP") { wasm.vl_mote_toggle_flag(motePtr, MOTE_FLAG_SHOW_PAGES); syncButtonsUi(); return; }
+      if (ev.code === "Digit1" && wasm.vl_mote_set_scene) { wasm.vl_mote_set_scene(motePtr, 0); syncButtonsUi(); return; }
+      if (ev.code === "Digit2" && wasm.vl_mote_set_scene) { wasm.vl_mote_set_scene(motePtr, 1); syncButtonsUi(); return; }
+      if (ev.code === "Digit3" && wasm.vl_mote_set_scene) { wasm.vl_mote_set_scene(motePtr, 2); syncButtonsUi(); return; }
+      if (ev.code === "Digit4" && wasm.vl_mote_set_scene) { wasm.vl_mote_set_scene(motePtr, 3); syncButtonsUi(); return; }
     }
     if (ev.code === "KeyF" && currentDemo === 2) {
       pulseButtons |= BTN_ALT;
