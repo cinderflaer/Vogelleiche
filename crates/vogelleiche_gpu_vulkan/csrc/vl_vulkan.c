@@ -21,6 +21,26 @@
 #include <string.h>
 #include <time.h>
 
+/* Multi-platform Vulkan loader/WSI declarations (Phase 4).
+ * Linux x86_64/arm64 is actively tested on real hardware; Win32, macOS
+ * (MoltenVK), and Android hooks below compile cleanly via #ifdef guards
+ * and are NOT yet runtime-tested on those hosts.
+ */
+#if defined(_WIN32)
+  #ifndef WIN32_LEAN_AND_MEAN
+  #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <windows.h>
+  #define VL_VK_WIN32_SURFACE_EXT "VK_KHR_win32_surface"
+  typedef struct { uint32_t sType; const void* pNext; uint32_t flags; void* hinstance; void* hwnd; } VkWin32SurfaceCreateInfoKHR;
+#elif defined(__APPLE__)
+  #define VL_VK_METAL_SURFACE_EXT "VK_EXT_metal_surface"
+  typedef struct { uint32_t sType; const void* pNext; uint32_t flags; const void* pLayer; } VkMetalSurfaceCreateInfoEXT;
+#elif defined(__ANDROID__)
+  #define VL_VK_ANDROID_SURFACE_EXT "VK_KHR_android_surface"
+  typedef struct { uint32_t sType; const void* pNext; uint32_t flags; void* window; } VkAndroidSurfaceCreateInfoKHR;
+#endif
+
 /* =========================================================================
  * Public C ABI result codes & structs (shared with Blood ffi.blood)
  * ========================================================================= */
@@ -75,6 +95,10 @@
 /* Matches contract: GpuVertex3d = 48B, GpuVertex2d = 32B */
 #define VL_VERTEX3D_STRIDE         48u
 #define VL_VERTEX2D_STRIDE         32u
+#define VL_INSTANCE_STRIDE         80u
+#define VL_SKIN_VERTEX_STRIDE      80u
+#define VL_PARTICLE_STRIDE         64u
+#define VL_CULL_SPHERE_STRIDE      16u
 #define VL_SPIRV_MAGIC             0x07230203u
 
 typedef struct {
@@ -238,7 +262,9 @@ typedef uint64_t VkDebugUtilsMessengerEXT;
 #define VK_FORMAT_R8_UNORM            9
 #define VK_FORMAT_R32G32_SFLOAT       103
 #define VK_FORMAT_R32G32B32_SFLOAT    106
+#define VK_FORMAT_R32G32B32A32_UINT   107
 #define VK_FORMAT_R32G32B32A32_SFLOAT 109
+#define VK_FORMAT_R16G16B16A16_SFLOAT 97
 #define VK_FORMAT_R8G8B8A8_UNORM      37
 #define VK_FORMAT_R8G8B8A8_SRGB       43
 #define VK_FORMAT_B8G8R8A8_UNORM      44
@@ -308,6 +334,7 @@ typedef uint64_t VkDebugUtilsMessengerEXT;
 #define VK_SAMPLER_ADDRESS_MODE_CLAMP_EDGE 2
 
 #define VK_VERTEX_INPUT_RATE_VERTEX        0
+#define VK_VERTEX_INPUT_RATE_INSTANCE      1
 #define VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST 3
 #define VK_POLYGON_MODE_FILL               0
 #define VK_CULL_MODE_NONE                  0u
@@ -1536,9 +1563,73 @@ typedef struct {
     VkPipelineLayout      spr_layout;
     VkPipeline            spr_pipe;
     int                   has_p2_pipelines;
+
+    /* Phase 3: HDR16F + Bloom + FXAA + UI SDF */
+    uint32_t              hdr_format;
+    uint32_t              hdr_w;
+    uint32_t              hdr_h;
+    uint32_t              bloom_w;
+    uint32_t              bloom_h;
+    VkImage               hdr_img;
+    VkDeviceMemory        hdr_mem;
+    VkImageView           hdr_view;
+    VkSampler             hdr_sampler;
+    VkImage               hdr_depth_img;
+    VkDeviceMemory        hdr_depth_mem;
+    VkImageView           hdr_depth_view;
+    VkRenderPass          hdr_rp;
+    VkFramebuffer         hdr_fb;
+    VkImage               bloom_a_img, bloom_b_img;
+    VkDeviceMemory        bloom_a_mem, bloom_b_mem;
+    VkImageView           bloom_a_view, bloom_b_view;
+    VkRenderPass          bloom_rp;
+    VkFramebuffer         bloom_a_fb, bloom_b_fb;
+    VkRenderPass          comp_rp;
+    VkFramebuffer         comp_fb;
+    VkShaderModule        fs_tri_v_mod, bloom_ext_f_mod, bloom_blur_f_mod, comp_fxaa_f_mod;
+    VkShaderModule        ui_sdf_v_mod, ui_sdf_f_mod;
+    VkDescriptorSetLayout bloom_dsl, comp_fxaa_dsl;
+    VkDescriptorSet       bloom_ext_ds, bloom_blur_h_ds, bloom_blur_v_ds, comp_fxaa_ds;
+    VkPipelineLayout      bloom_layout, comp_fxaa_layout;
+    VkPipeline            bloom_ext_pipe, bloom_blur_pipe, comp_fxaa_pipe;
+    VkPipeline            pbr_hdr_pipe, ui_sdf_comp_pipe;
+    VLBuffer              post_ubo_buf, post_h_ubo_buf, post_v_ubo_buf;
+    int                   has_p3_pipelines;
+
+    /* Phase 4: Instancing, Skinning, Compute Particles & Frustum Culling */
+    VkShaderModule        inst_v_mod, inst_f_mod;
+    VkPipeline            inst_pipe;
+    int                   has_inst_pipeline;
+    VLBuffer              inst_buf;
+
+    VkShaderModule        skin_v_mod, skin_f_mod;
+    VkDescriptorSetLayout skin_dsl;
+    VkDescriptorSet       skin_ds;
+    VkPipelineLayout      skin_layout;
+    VkPipeline            skin_pipe;
+    int                   has_skin_pipeline;
+    VLBuffer              skin_v_buf, bone_buf;
+
+    VkShaderModule        part_mod;
+    VkDescriptorSetLayout part_dsl;
+    VkDescriptorSet       part_ds;
+    VkPipelineLayout      part_layout;
+    VkPipeline            part_pipe;
+    int                   has_part_pipeline;
+    VLBuffer              part_buf;
+
+    VkShaderModule        cull_mod;
+    VkDescriptorSetLayout cull_dsl;
+    VkDescriptorSet       cull_ds;
+    VkPipelineLayout      cull_layout;
+    VkPipeline            cull_pipe;
+    int                   has_cull_pipeline;
+    VLBuffer              cull_ubo_buf, cull_sph_buf, cull_out_buf;
 } VLContext;
 
 int32_t vl_vk_window_destroy(uint64_t win_handle);
+static void vl_destroy_p3_targets(VLContext* c);
+static void vl_cleanup_p34_slot(VLContext* c);
 
 typedef struct {
     int            in_use;
@@ -1677,6 +1768,23 @@ static int vl_load_vulkan(void) {
     if (g_vk.loaded == -1) return VL_VK_ERR_UNAVAILABLE;
 
     const char* env_loader = getenv("VL_VULKAN_LOADER");
+#if defined(_WIN32)
+    /* Platform note: Windows vulkan-1.dll dynamic loading (untested on Linux host) */
+    HMODULE hmod = env_loader && env_loader[0] ? LoadLibraryA(env_loader) : LoadLibraryA("vulkan-1.dll");
+    g_vk.lib = (void*)hmod;
+#elif defined(__APPLE__)
+    const char* candidates[5];
+    int count = 0;
+    if (env_loader && env_loader[0]) candidates[count++] = env_loader;
+    candidates[count++] = "libMoltenVK.dylib";
+    candidates[count++] = "libvulkan.1.dylib";
+    candidates[count++] = "/usr/local/lib/libMoltenVK.dylib";
+    candidates[count++] = "/opt/homebrew/lib/libMoltenVK.dylib";
+    for (int i = 0; i < count; i++) {
+        g_vk.lib = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+        if (g_vk.lib) break;
+    }
+#else
     const char* candidates[6];
     int count = 0;
     if (env_loader && env_loader[0]) candidates[count++] = env_loader;
@@ -1690,6 +1798,7 @@ static int vl_load_vulkan(void) {
         g_vk.lib = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
         if (g_vk.lib) break;
     }
+#endif
     if (!g_vk.lib) {
         g_vk.loaded = -1;
         vl_set_err("libvulkan.so.1 not found via dlopen (set VL_VULKAN_LOADER or LD_LIBRARY_PATH)");
@@ -3072,6 +3181,8 @@ static void vl_cleanup_ctx_slot(VLContext* c) {
         if (c->staging_upload_buf)    g_vk.vkDestroyBuffer(c->device, c->staging_upload_buf, NULL);
         if (c->staging_upload_mem)    g_vk.vkFreeMemory(c->device, c->staging_upload_mem, NULL);
         vl_destroy_buffer(c->device, &c->shadow_ubo_buf);
+        /* Phase 3 & 4 cleanup */
+        vl_cleanup_p34_slot(c);
         /* Wave 1 cleanup */
         if (c->comp_pipe)      g_vk.vkDestroyPipeline(c->device, c->comp_pipe, NULL);
         if (c->comp_layout)    g_vk.vkDestroyPipelineLayout(c->device, c->comp_layout, NULL);
@@ -3274,13 +3385,13 @@ int32_t vl_vk_create_context_ex(uint32_t pref_mode, uint32_t width, uint32_t hei
     }
 
     VkDescriptorPoolSize dps[3] = {
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32 },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 },
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 64 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32 },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 256 },
     };
     VkDescriptorPoolCreateInfo dpci = {0};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 128;
+    dpci.maxSets = 256;
     dpci.poolSizeCount = 3;
     dpci.pPoolSizes = dps;
     if (g_vk.vkCreateDescriptorPool(c->device, &dpci, NULL, &c->desc_pool) != VK_SUCCESS) {
@@ -3327,6 +3438,7 @@ int32_t vl_vk_resize_offscreen(uint64_t handle, uint32_t width, uint32_t height)
     }
     if (width == c->width && height == c->height) return VL_VK_OK;
     g_vk.vkDeviceWaitIdle(c->device);
+    vl_destroy_p3_targets(c);
     return vl_create_offscreen(c, width, height);
 }
 
@@ -4294,12 +4406,15 @@ static uint32_t vl_map_tex_format(uint32_t fmt) {
         case 1: return VK_FORMAT_R8G8B8A8_UNORM;
         case 2: return VK_FORMAT_R8_UNORM;
         case 3: return VK_FORMAT_D32_SFLOAT;
+        case 4: return VK_FORMAT_R16G16B16A16_SFLOAT;
         default: return VK_FORMAT_R8G8B8A8_SRGB;
     }
 }
 
 static uint32_t vl_tex_bpp(uint32_t fmt) {
-    return (fmt == 2u) ? 1u : 4u;
+    if (fmt == 2u) return 1u;
+    if (fmt == 4u) return 8u;
+    return 4u;
 }
 
 static uint32_t vl_map_filter(uint32_t f) {
@@ -5265,3 +5380,5 @@ int32_t vl_vk_render_frame_p2(uint64_t handle,
     if (out_stats) *out_stats = stats;
     return VL_VK_OK;
 }
+
+#include "vl_vulkan_p34.inc"
