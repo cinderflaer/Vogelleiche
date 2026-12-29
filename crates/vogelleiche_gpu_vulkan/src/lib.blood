@@ -1,0 +1,303 @@
+namespace vogelleiche_gpu_vulkan
+
+/// Errors returned by native Vulkan GPU operations.
+@derive(Eq)
+pub enum VulkanError {
+    Unavailable(str)
+    InvalidArg(str)
+    InvalidHandle
+    OutOfMemory(str)
+    DeviceLost(str)
+    InvalidSpirv(str)
+    PipelineFailed(str)
+    NoSurface(str)
+    SwapchainFailed(str)
+    OutOfDate
+    CapacityExceeded
+    Internal(str)
+}
+
+/// Hardware / driver metadata returned by a live Vulkan physical device.
+@derive(Eq)
+pub struct VulkanDeviceInfo {
+    pub name: str
+    pub vendor_id: u32
+    pub device_id: u32
+    pub device_type: u32
+    pub api_version: u32
+    pub driver_version: u32
+    pub is_discrete: bool
+    pub is_hardware: bool
+    pub vram_mb: u64
+}
+
+/// Formats a Vulkan packed `api_version` into `"major.minor.patch"`.
+pub fn VulkanDeviceInfo.api_version_str(info: VulkanDeviceInfo) -> str {
+    let major = (info.api_version >> 22) & 0x7F
+    let minor = (info.api_version >> 12) & 0x3FF
+    let patch = info.api_version & 0xFFF
+    "$major.$minor.$patch"
+}
+
+/// Per-frame GPU draw telemetry reported by Vulkan offscreen or swapchain rendering.
+@derive(Copy, Eq)
+pub struct VulkanRenderStats {
+    pub draw_calls: u32
+    pub triangles: u32
+    pub vertices_3d: u32
+    pub vertices_2d: u32
+    pub gpu_time_us: u64
+}
+
+priv fn raw_stats_to_public(r: RawRenderStats) -> VulkanRenderStats {
+    VulkanRenderStats {
+        draw_calls: r.draw_calls
+        triangles: r.triangles
+        vertices_3d: r.vertices_3d
+        vertices_2d: r.vertices_2d
+        gpu_time_us: r.gpu_time_us
+    }
+}
+
+priv fn read_last_error() -> str needs { VulkanFfi } {
+    let buf = Vec.filled<u8>(512, 0)
+    let n = VulkanFfi.copy_last_error(mut buf.view_of_mut(), 512)
+    let len = n.to_u64()
+    if len == 0 {
+        return ""
+    }
+    let slice = buf.slice(0, len)
+    std.text.from_utf8(move slice) catch {
+        std.Malformed { .. } => "vulkan error (non-utf8 message)"
+    }
+}
+
+priv fn map_rc(rc: i32) -> VulkanError needs { VulkanFfi } {
+    let msg = read_last_error()
+    match rc {
+        VL_VK_ERR_UNAVAILABLE => .Unavailable(msg)
+        VL_VK_ERR_INVALID_ARG => .InvalidArg(msg)
+        VL_VK_ERR_INVALID_HANDLE => .InvalidHandle
+        VL_VK_ERR_OUT_OF_MEMORY => .OutOfMemory(msg)
+        VL_VK_ERR_DEVICE_LOST => .DeviceLost(msg)
+        VL_VK_ERR_SPIRV_INVALID => .InvalidSpirv(msg)
+        VL_VK_ERR_PIPELINE => .PipelineFailed(msg)
+        VL_VK_ERR_NO_SURFACE => .NoSurface(msg)
+        VL_VK_ERR_SWAPCHAIN => .SwapchainFailed(msg)
+        VL_VK_ERR_OUT_OF_DATE => .OutOfDate
+        VL_VK_ERR_CAPACITY => .CapacityExceeded
+        _ => .Internal(msg)
+    }
+}
+
+priv fn pref_to_raw(pref: vogelleiche_render.PowerPreference) -> u32 {
+    match pref {
+        .None => VL_PREF_NONE
+        .LowPower => VL_PREF_LOW_POWER
+        .HighPerformance => VL_PREF_HIGH_PERFORMANCE
+    }
+}
+
+/// Returns `true` if `libvulkan.so.1` loads and at least one Vulkan physical device exists.
+pub fn vulkan_is_available() -> bool needs { VulkanFfi } {
+    VulkanFfi.is_available() != 0
+}
+
+/// Opaque handle to a native Vulkan 1.2+ device, offscreen target, and pipelines.
+pub struct VulkanContext {
+    priv handle: u64
+    priv width: u32
+    priv height: u32
+    priv info: VulkanDeviceInfo
+}
+
+/// Creates a new Vulkan context selecting the best device matching `pref`.
+pub fn VulkanContext.create(
+    pref: vogelleiche_render.PowerPreference,
+    width: u32,
+    height: u32,
+) -> VulkanContext needs { VulkanFfi } fails { VulkanError } {
+    let handle: u64 = 0
+    let rc = VulkanFfi.create_context(pref_to_raw(pref), width, height, mut handle)
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+
+    let name_buf = Vec.filled<u8>(256, 0)
+    let name_n = VulkanFfi.copy_device_name(handle, mut name_buf.view_of_mut(), 256)
+    let name_slice = name_buf.slice(0, name_n.to_u64())
+    let dev_name = std.text.from_utf8(move name_slice) catch {
+        std.Malformed { .. } => "Unknown Vulkan GPU"
+    }
+
+    let fields = Vec.filled<u32>(7, 0)
+    let vram_mb: u64 = 0
+    let irc = VulkanFfi.get_device_info_flat(handle, mut fields.view_of_mut(), mut vram_mb)
+    if irc != VL_VK_OK {
+        let _ = VulkanFfi.destroy_context(handle)
+        fail map_rc(irc)
+    }
+
+    let info = VulkanDeviceInfo {
+        name: dev_name
+        vendor_id: fields[0]
+        device_id: fields[1]
+        device_type: fields[2]
+        api_version: fields[3]
+        driver_version: fields[4]
+        is_discrete: fields[5] != 0
+        is_hardware: fields[6] != 0
+        vram_mb
+    }
+
+    VulkanContext {
+        handle
+        width
+        height
+        info
+    }
+}
+
+/// Returns hardware metadata for the active Vulkan device.
+pub fn VulkanContext.device_info(ctx: VulkanContext) -> VulkanDeviceInfo {
+    ctx.info.clone()
+}
+
+/// Returns the current offscreen render target width in pixels.
+pub fn VulkanContext.width(ctx: VulkanContext) -> u32 {
+    ctx.width
+}
+
+/// Returns the current offscreen render target height in pixels.
+pub fn VulkanContext.height(ctx: VulkanContext) -> u32 {
+    ctx.height
+}
+
+/// Resizes the offscreen RGBA8 + D32_SFLOAT render target.
+pub fn VulkanContext.resize(
+    mut ctx: VulkanContext,
+    width: u32,
+    height: u32,
+) needs { VulkanFfi } fails { VulkanError } {
+    let rc = VulkanFfi.resize_offscreen(ctx.handle, width, height)
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    ctx.width = width
+    ctx.height = height
+}
+
+/// Configures the 3D (depth-tested, UBO set=0 binding=0) and 2D (alpha-blended)
+/// graphics pipelines from validated SPIR-V 1.3 byte streams.
+pub fn VulkanContext.set_pipelines(
+    mut ctx: VulkanContext,
+    v3d_spv: [u8],
+    f3d_spv: [u8],
+    v2d_spv: [u8],
+    f2d_spv: [u8],
+) needs { VulkanFfi } fails { VulkanError } {
+    let rc = VulkanFfi.set_pipelines(
+        ctx.handle,
+        v3d_spv,
+        v3d_spv.len().to_u32(),
+        f3d_spv,
+        f3d_spv.len().to_u32(),
+        v2d_spv,
+        v2d_spv.len().to_u32(),
+        f2d_spv,
+        f2d_spv.len().to_u32(),
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+}
+
+/// Configures the compute pipeline (`StorageBuffer` set=0 binding=0, 8B push constant).
+pub fn VulkanContext.set_compute_pipeline(
+    mut ctx: VulkanContext,
+    comp_spv: [u8],
+) needs { VulkanFfi } fails { VulkanError } {
+    let rc = VulkanFfi.set_compute_pipeline(ctx.handle, comp_spv, comp_spv.len().to_u32())
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+}
+
+/// Renders one offscreen frame into caller-owned tightly packed RGBA8 buffer `out_rgba`.
+pub fn VulkanContext.render_frame_raw(
+    ctx: VulkanContext,
+    clear_rgba: [f32],
+    uniforms: [u8],
+    v3d: [u8],
+    i3d: [u32],
+    v2d: [u8],
+    i2d: [u32],
+    mut out_rgba: [u8],
+) -> VulkanRenderStats needs { VulkanFfi } fails { VulkanError } {
+    if clear_rgba.len() != 4 {
+        fail .InvalidArg("clear_rgba must have exactly 4 floats")
+    }
+    let stats = RawRenderStats.zero()
+    let rc = VulkanFfi.render_frame(
+        ctx.handle,
+        clear_rgba,
+        uniforms,
+        uniforms.len().to_u32(),
+        v3d,
+        v3d.len().to_u32(),
+        i3d,
+        i3d.len().to_u32(),
+        v2d,
+        v2d.len().to_u32(),
+        i2d,
+        i2d.len().to_u32(),
+        mut out_rgba,
+        out_rgba.len().to_u32(),
+        mut stats,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    raw_stats_to_public(stats)
+}
+
+/// Renders one offscreen frame and returns the hardware-rendered RGBA8 `vogelleiche_image.Image`.
+pub fn VulkanContext.render_to_image(
+    ctx: VulkanContext,
+    clear_rgba: [f32],
+    uniforms: [u8],
+    v3d: [u8],
+    i3d: [u32],
+    v2d: [u8],
+    i2d: [u32],
+) -> vogelleiche_image.Image needs { VulkanFfi } fails { VulkanError } {
+    let byte_len = ctx.width.to_u64() * ctx.height.to_u64() * 4
+    let pixels = Vec.filled<u8>(byte_len, 0)
+    let _ = ctx.render_frame_raw(clear_rgba, uniforms, v3d, i3d, v2d, i2d, mut pixels.view_of_mut())?
+    vogelleiche_image.Image.new(
+        vogelleiche_image.Extent3d.new_2d(ctx.width, ctx.height),
+        .D2,
+        move pixels,
+        .Rgba8UnormSrgb,
+    )
+}
+
+/// Dispatches the configured compute scale shader in-place on `data` (`count / 64` workgroups).
+pub fn VulkanContext.dispatch_compute_scale(
+    ctx: VulkanContext,
+    mut data: [f32],
+    factor: f32,
+) needs { VulkanFfi } fails { VulkanError } {
+    let rc = VulkanFfi.dispatch_compute_scale(ctx.handle, mut data, data.len().to_u32(), factor)
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+}
+
+/// Destroys the Vulkan context and all attached windows and GPU resources.
+pub fn VulkanContext.destroy(mut ctx: VulkanContext) needs { VulkanFfi } {
+    if ctx.handle != 0 {
+        let _ = VulkanFfi.destroy_context(ctx.handle)
+        ctx.handle = 0
+    }
+}

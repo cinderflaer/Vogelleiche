@@ -1,0 +1,247 @@
+namespace vogelleiche_gpu_vulkan
+
+/// Native Linux windowing backend used by `VulkanWindow`.
+@derive(Copy, Eq, Hash)
+pub enum VulkanWindowBackend {
+    None
+    X11
+    Wayland
+}
+
+/// Interactive Vulkan swapchain window backed by X11/XWayland or Wayland.
+pub struct VulkanWindow {
+    priv handle: u64
+    priv window_id: u64
+    priv backend: VulkanWindowBackend
+}
+
+priv fn raw_backend_to_enum(b: u32) -> VulkanWindowBackend {
+    match b {
+        VL_WIN_BACKEND_X11 => .X11
+        VL_WIN_BACKEND_WAYLAND => .Wayland
+        _ => .None
+    }
+}
+
+priv fn map_x11_mouse_button(code: u32) -> vogelleiche_input.MouseButton {
+    match code {
+        1 => .Left
+        2 => .Middle
+        3 => .Right
+        8 => .Back
+        9 => .Forward
+        other => .Other(other.to_u16())
+    }
+}
+
+priv fn map_x11_keysym(ks: u32) -> vogelleiche_input.KeyCode {
+    match ks {
+        0xFF1B => .Escape
+        0xFF0D => .Enter
+        0xFF09 => .Tab
+        0xFF08 => .Backspace
+        0xFFFF => .Delete
+        0xFF51 => .ArrowLeft
+        0xFF52 => .ArrowUp
+        0xFF53 => .ArrowRight
+        0xFF54 => .ArrowDown
+        0xFFE1 => .ShiftLeft
+        0xFFE2 => .ShiftRight
+        0xFFE3 => .ControlLeft
+        0xFFE4 => .ControlRight
+        0xFFE9 => .AltLeft
+        0xFFEA => .AltRight
+        0x0020 => .Space
+        0x0061 => .KeyA
+        0x0062 => .KeyB
+        0x0063 => .KeyC
+        0x0064 => .KeyD
+        0x0065 => .KeyE
+        0x0066 => .KeyF
+        0x0067 => .KeyG
+        0x0068 => .KeyH
+        0x0069 => .KeyI
+        0x006A => .KeyJ
+        0x006B => .KeyK
+        0x006C => .KeyL
+        0x006D => .KeyM
+        0x006E => .KeyN
+        0x006F => .KeyO
+        0x0070 => .KeyP
+        0x0071 => .KeyQ
+        0x0072 => .KeyR
+        0x0073 => .KeyS
+        0x0074 => .KeyT
+        0x0075 => .KeyU
+        0x0076 => .KeyV
+        0x0077 => .KeyW
+        0x0078 => .KeyX
+        0x0079 => .KeyY
+        0x007A => .KeyZ
+        0x0030 => .Digit0
+        0x0031 => .Digit1
+        0x0032 => .Digit2
+        0x0033 => .Digit3
+        0x0034 => .Digit4
+        0x0035 => .Digit5
+        0x0036 => .Digit6
+        0x0037 => .Digit7
+        0x0038 => .Digit8
+        0x0039 => .Digit9
+        other => .Unidentified(other)
+    }
+}
+
+priv fn raw_event_to_platform(window_id: u64, ev: RawWindowEvent) -> Option<vogelleiche_winit.RawPlatformEvent> {
+    match ev.kind {
+        VL_EVT_RESIZED => .Some(.WindowResized {
+            window_id
+            physical_width: ev.a.to_u32()
+            physical_height: ev.b.to_u32()
+        })
+        VL_EVT_CLOSE_REQUESTED => .Some(.WindowCloseRequested { window_id })
+        VL_EVT_FOCUSED => .Some(.WindowFocused { window_id, focused: ev.state != 0 })
+        VL_EVT_CURSOR_MOVED => .Some(.CursorMoved {
+            window_id
+            physical_position: vogelleiche_math.Vec2.new(ev.x, ev.y)
+        })
+        VL_EVT_MOUSE_BUTTON => .Some(.MouseInput {
+            window_id
+            button: map_x11_mouse_button(ev.code)
+            state: if ev.state != 0 { .Pressed } else { .Released }
+        })
+        VL_EVT_MOUSE_WHEEL => .Some(.MouseWheel {
+            window_id
+            unit: .Line
+            x: ev.x
+            y: ev.y
+        })
+        VL_EVT_KEY => .Some(.KeyboardInput {
+            window_id
+            key_code: map_x11_keysym(ev.code)
+            logical_key: .Unidentified
+            state: if ev.state != 0 { .Pressed } else { .Released }
+            text: .None
+            repeat: ev.repeat != 0
+        })
+        VL_EVT_REDRAW => .Some(.RedrawRequested { window_id })
+        _ => .None
+    }
+}
+
+/// Opens an interactive native Vulkan window attached to `ctx`.
+pub fn VulkanWindow.create(
+    ctx: VulkanContext,
+    title: str,
+    width: u32,
+    height: u32,
+    vsync: bool,
+) -> VulkanWindow needs { VulkanFfi } fails { VulkanError } {
+    let title_bytes = std.bytes.of_str(title)
+    let win_handle: u64 = 0
+    let rc = VulkanFfi.window_create(
+        ctx.handle,
+        title_bytes,
+        title_bytes.len().to_u32(),
+        width,
+        height,
+        if vsync { 1 } else { 0 },
+        mut win_handle,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    let backend = raw_backend_to_enum(VulkanFfi.window_backend(win_handle))
+    VulkanWindow {
+        handle: win_handle
+        window_id: win_handle
+        backend
+    }
+}
+
+/// Returns which native Linux windowing backend was opened (`X11` or `Wayland`).
+pub fn VulkanWindow.backend(win: VulkanWindow) -> VulkanWindowBackend {
+    win.backend
+}
+
+/// Returns the current drawable physical dimensions `(width, height)`.
+pub fn VulkanWindow.size(win: VulkanWindow) -> (u32, u32) needs { VulkanFfi } fails { VulkanError } {
+    let w: u32 = 0
+    let h: u32 = 0
+    let rc = VulkanFfi.window_get_size(win.handle, mut w, mut h)
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    (w, h)
+}
+
+/// Updates the window title bar text.
+pub fn VulkanWindow.set_title(win: VulkanWindow, title: str) needs { VulkanFfi } fails { VulkanError } {
+    let title_bytes = std.bytes.of_str(title)
+    let rc = VulkanFfi.window_set_title(win.handle, title_bytes, title_bytes.len().to_u32())
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+}
+
+/// Pumps pending native OS events and translates them to `vogelleiche_winit.RawPlatformEvent`.
+pub fn VulkanWindow.poll_platform_events(
+    win: VulkanWindow,
+) -> Vec<vogelleiche_winit.RawPlatformEvent> needs { VulkanFfi } fails { VulkanError } {
+    let raw = Vec.filled<RawWindowEvent>(64, RawWindowEvent.zero())
+    let count = VulkanFfi.window_poll_events(win.handle, mut raw.view_of_mut(), 64)
+    if count < 0 {
+        fail map_rc(count)
+    }
+    let out: Vec<vogelleiche_winit.RawPlatformEvent> = []
+    for i in 0..count.to_u64() {
+        let converted = raw_event_to_platform(win.window_id, raw[i])
+        if converted is .Some(ev) {
+            out.push(move ev)
+        }
+    }
+    out
+}
+
+/// Presents a single 3D + 2D GPU frame to the window's Vulkan swapchain.
+pub fn VulkanWindow.present_frame_raw(
+    win: VulkanWindow,
+    clear_rgba: [f32],
+    uniforms: [u8],
+    v3d: [u8],
+    i3d: [u32],
+    v2d: [u8],
+    i2d: [u32],
+) -> VulkanRenderStats needs { VulkanFfi } fails { VulkanError } {
+    if clear_rgba.len() != 4 {
+        fail .InvalidArg("clear_rgba must have exactly 4 floats")
+    }
+    let stats = RawRenderStats.zero()
+    let rc = VulkanFfi.window_present_frame(
+        win.handle,
+        clear_rgba,
+        uniforms,
+        uniforms.len().to_u32(),
+        v3d,
+        v3d.len().to_u32(),
+        i3d,
+        i3d.len().to_u32(),
+        v2d,
+        v2d.len().to_u32(),
+        i2d,
+        i2d.len().to_u32(),
+        mut stats,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    raw_stats_to_public(stats)
+}
+
+/// Destroys the swapchain, surface, and native OS window.
+pub fn VulkanWindow.destroy(mut win: VulkanWindow) needs { VulkanFfi } {
+    if win.handle != 0 {
+        let _ = VulkanFfi.window_destroy(win.handle)
+        win.handle = 0
+    }
+}
