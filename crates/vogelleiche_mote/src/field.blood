@@ -1,0 +1,658 @@
+namespace vogelleiche_mote
+
+pub const BRICK_SIDE: u64 = 16
+pub const BRICK_CELLS: u64 = 4096
+pub const BRICK_WORDS: u64 = 2048
+pub const HULL_GRID_SIDE: u64 = 4
+
+/// Procedural density-field scene selector.
+@derive(Copy, Eq)
+pub enum MoteSceneKind {
+    PlanetTerrain
+    OverhangCliff
+    Marbles
+}
+
+/// 16×16×16 signed density brick packed as two IEEE-754 f16 values per `u32` (2048 words).
+/// Positive values are solid interior; negative values are open air.
+pub struct MoteBrick {
+    pub samples: Vec<u32>
+    pub origin: WorldPlace
+    pub cell_size: f32
+    pub level: u32
+    pub seed: u32
+    pub hull_mask_lo: u32
+    pub hull_mask_hi: u32
+}
+
+/// Allocates a zeroed 16×16×16 `MoteBrick`.
+pub fn MoteBrick.new(origin: WorldPlace, cell_size: f32, level: u32, seed: u32) -> MoteBrick {
+    MoteBrick {
+        samples: Vec.filled(BRICK_WORDS, 0)
+        origin
+        cell_size
+        level
+        seed
+        hull_mask_lo: 0
+        hull_mask_hi: 0
+    }
+}
+
+priv fn brick_index(x: u64, y: u64, z: u64) -> u64 {
+    (z * BRICK_SIDE + y) * BRICK_SIDE + x
+}
+
+/// Reads the signed density at brick lattice point `(x, y, z)`.
+pub fn MoteBrick.get_density(b: MoteBrick, x: u64, y: u64, z: u64) -> f32 {
+    let idx = brick_index(x, y, z)
+    let word = b.samples[idx >> 1]
+    let (lo, hi) = unpack_half_pair(word)
+    if (idx & 1) == 0 { lo } else { hi }
+}
+
+/// Writes the signed density at brick lattice point `(x, y, z)`.
+pub fn MoteBrick.set_density(mut b: MoteBrick, x: u64, y: u64, z: u64, d: f32) {
+    let idx = brick_index(x, y, z)
+    let wi = idx >> 1
+    let (lo, hi) = unpack_half_pair(b.samples[wi])
+    if (idx & 1) == 0 {
+        b.samples[wi] = pack_half_pair(d, hi)
+    } else {
+        b.samples[wi] = pack_half_pair(lo, d)
+    }
+}
+
+/// Trilinearly samples the brick at local coordinates `u, v, w` in `[0, 15]`.
+pub fn MoteBrick.sample_trilinear(b: MoteBrick, fx: f32, fy: f32, fz: f32) -> f32 {
+    let cx = std.f32.clamp(fx, 0.0, 15.0)
+    let cy = std.f32.clamp(fy, 0.0, 15.0)
+    let cz = std.f32.clamp(fz, 0.0, 15.0)
+    let x0 = std.f32.floor(cx).to_u64()
+    let y0 = std.f32.floor(cy).to_u64()
+    let z0 = std.f32.floor(cz).to_u64()
+    let x1 = if x0 < 15 { x0 + 1 } else { 15 }
+    let y1 = if y0 < 15 { y0 + 1 } else { 15 }
+    let z1 = if z0 < 15 { z0 + 1 } else { 15 }
+    let tx = cx - x0.to_f32()
+    let ty = cy - y0.to_f32()
+    let tz = cz - z0.to_f32()
+
+    let c000 = b.get_density(x0, y0, z0)
+    let c100 = b.get_density(x1, y0, z0)
+    let c010 = b.get_density(x0, y1, z0)
+    let c110 = b.get_density(x1, y1, z0)
+    let c001 = b.get_density(x0, y0, z1)
+    let c101 = b.get_density(x1, y0, z1)
+    let c011 = b.get_density(x0, y1, z1)
+    let c111 = b.get_density(x1, y1, z1)
+
+    let x00 = c000 + (c100 - c000) * tx
+    let x10 = c010 + (c110 - c010) * tx
+    let x01 = c001 + (c101 - c001) * tx
+    let x11 = c011 + (c111 - c011) * tx
+    let y0v = x00 + (x10 - x00) * ty
+    let y1v = x01 + (x11 - x01) * ty
+    y0v + (y1v - y0v) * tz
+}
+
+// ---------- Smooth Value Noise & fBm ----------
+
+priv fn smooth_t(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn lattice_val(ix: i32, iy: i32, iz: i32, seed: u32) -> f32 {
+    let h = hash3(
+        std.i32.cast_unsigned(ix) ^ seed,
+        std.i32.cast_unsigned(iy) ^ (seed * 3),
+        std.i32.cast_unsigned(iz) ^ (seed * 7),
+    )
+    (h >> 8).to_f32() * (1.0 / 8388608.0) - 1.0
+}
+
+priv fn value_noise3(p: vogelleiche_math.Vec3, seed: u32) -> f32 {
+    let fx = std.f32.floor(p.x)
+    let fy = std.f32.floor(p.y)
+    let fz = std.f32.floor(p.z)
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let iz = fz.to_i32()
+    let tx = smooth_t(p.x - fx)
+    let ty = smooth_t(p.y - fy)
+    let tz = smooth_t(p.z - fz)
+
+    let n000 = lattice_val(ix, iy, iz, seed)
+    let n100 = lattice_val(ix + 1, iy, iz, seed)
+    let n010 = lattice_val(ix, iy + 1, iz, seed)
+    let n110 = lattice_val(ix + 1, iy + 1, iz, seed)
+    let n001 = lattice_val(ix, iy, iz + 1, seed)
+    let n101 = lattice_val(ix + 1, iy, iz + 1, seed)
+    let n011 = lattice_val(ix, iy + 1, iz + 1, seed)
+    let n111 = lattice_val(ix + 1, iy + 1, iz + 1, seed)
+
+    let nx00 = n000 + (n100 - n000) * tx
+    let nx10 = n010 + (n110 - n010) * tx
+    let nx01 = n001 + (n101 - n001) * tx
+    let nx11 = n011 + (n111 - n011) * tx
+    let ny0 = nx00 + (nx10 - nx00) * ty
+    let ny1 = nx01 + (nx11 - nx01) * ty
+    ny0 + (ny1 - ny0) * tz
+}
+
+priv fn fbm3(p: vogelleiche_math.Vec3, seed: u32, octaves: u32) -> f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 0.5
+    let freq: f32 = 1.0
+    for i in 0..octaves {
+        sum += amp * value_noise3(p.mul_scalar(freq), seed + i * 17)
+        freq = freq * 2.03
+        amp = amp * 0.5
+    }
+    sum
+}
+
+// ---------- Procedural Scene Fields ----------
+
+/// Planet terrain height & overhang density field (local flat-patch coords around y=0, plus sphere curvature hint).
+pub fn planet_terrain_density(p: vogelleiche_math.Vec3, seed: u32) -> f32 {
+    // Broad rolling valleys & ridged mountain peaks
+    let base = fbm3(vogelleiche_math.Vec3.new(p.x * 0.045, 0.0, p.z * 0.045), seed, 4)
+    let ridge_raw = 1.0 - std.f32.abs(value_noise3(vogelleiche_math.Vec3.new(p.x * 0.09, 1.3, p.z * 0.09), seed + 91))
+    let ridge = ridge_raw * ridge_raw * 3.8
+    let ground_h = base * 5.2 + ridge - 1.1
+    let d_ground = ground_h - p.y
+
+    // Overhang rock displacement in 3D
+    let overhang = fbm3(p.mul_scalar(0.18), seed + 211, 3) * 1.4
+    let d = d_ground + overhang * std.f32.smoothstep(-2.0, 2.5, p.y - ground_h + 1.5)
+
+    // Scatter deterministic boulders / stones sitting on the surface
+    let cell_x = std.f32.floor(p.x * 0.25)
+    let cell_z = std.f32.floor(p.z * 0.25)
+    let ch = hash2(std.i32.cast_unsigned(cell_x.to_i32()) ^ seed, std.i32.cast_unsigned(cell_z.to_i32()))
+    let prob = (ch & 0xFF).to_f32() * (1.0 / 255.0)
+    if prob > 0.55 {
+        let bx = (cell_x + 0.25 + ((ch >> 8) & 0xFF).to_f32() * (0.5 / 255.0)) * 4.0
+        let bz = (cell_z + 0.25 + ((ch >> 16) & 0xFF).to_f32() * (0.5 / 255.0)) * 4.0
+        let br = 0.55 + ((ch >> 24) & 0xFF).to_f32() * (0.95 / 255.0)
+        let bh = fbm3(vogelleiche_math.Vec3.new(bx * 0.045, 0.0, bz * 0.045), seed, 4) * 5.2 - 1.1
+        let by = bh + br * 0.55
+        let dist = p.sub(vogelleiche_math.Vec3.new(bx, by, bz)).length()
+        let d_boulder = br - dist + value_noise3(p.mul_scalar(1.7), seed + 307) * 0.16 * br
+        return std.f32.max(d, d_boulder)
+    }
+    d
+}
+
+/// Dramatic overhanging cliff arch over a valley floor with loose rocks.
+pub fn overhang_cliff_density(p: vogelleiche_math.Vec3, seed: u32) -> f32 {
+    let valley_h = -2.2 + fbm3(vogelleiche_math.Vec3.new(p.x * 0.12, 0.0, p.z * 0.12), seed, 3) * 1.4
+    let d_floor = valley_h - p.y
+
+    // Cliff wall curving outward as height increases to form an overhang
+    let lean = std.f32.clamp((p.y + 1.0) * 0.55, -0.5, 4.2)
+    let cliff_edge = 2.8 - lean + fbm3(vogelleiche_math.Vec3.new(p.y * 0.22, p.z * 0.16, 0.7), seed + 53, 3) * 1.6
+    let d_cliff = p.x - cliff_edge
+    let d_top = (3.6 + value_noise3(vogelleiche_math.Vec3.new(p.x * 0.2, 0.0, p.z * 0.2), seed + 77) * 0.7) - p.y
+    let cliff_body = std.f32.min(d_cliff, d_top)
+    let d_wall = std.f32.max(d_floor, cliff_body)
+
+    // Loose stones beneath the overhang
+    let s1 = 0.72 - p.sub(vogelleiche_math.Vec3.new(0.4, valley_h + 0.45, -1.2)).length()
+    let s2 = 0.52 - p.sub(vogelleiche_math.Vec3.new(-1.1, valley_h + 0.32, 0.8)).length()
+    std.f32.max(d_wall, std.f32.max(s1, s2))
+}
+
+/// Deterministic marble sphere descriptor.
+@derive(Copy, Eq)
+pub struct MarbleSphere {
+    pub center: vogelleiche_math.Vec3
+    pub radius: f32
+    pub color: vogelleiche_math.Vec3
+    pub rough: f32
+}
+
+/// Returns the deterministic marbles collection for `MarblesScene`.
+pub fn marbles_list(seed: u32) -> Vec<MarbleSphere> {
+    let out: Vec<MarbleSphere> = Vec.with_capacity(14)
+    // Central hero marble and pedestal ring
+    out.push(MarbleSphere {
+        center: vogelleiche_math.Vec3.new(0.0, 0.9, 0.0)
+        radius: 1.45
+        color: vogelleiche_math.Vec3.new(0.86, 0.32, 0.22)
+        rough: 0.12
+    })
+    out.push(MarbleSphere {
+        center: vogelleiche_math.Vec3.new(-2.6, 0.1, 1.3)
+        radius: 1.05
+        color: vogelleiche_math.Vec3.new(0.22, 0.56, 0.84)
+        rough: 0.18
+    })
+    out.push(MarbleSphere {
+        center: vogelleiche_math.Vec3.new(2.5, 0.25, 1.4)
+        radius: 1.1
+        color: vogelleiche_math.Vec3.new(0.24, 0.74, 0.42)
+        rough: 0.22
+    })
+    out.push(MarbleSphere {
+        center: vogelleiche_math.Vec3.new(-1.6, -0.35, -2.3)
+        radius: 0.88
+        color: vogelleiche_math.Vec3.new(0.92, 0.78, 0.24)
+        rough: 0.15
+    })
+    out.push(MarbleSphere {
+        center: vogelleiche_math.Vec3.new(1.85, -0.25, -2.1)
+        radius: 0.95
+        color: vogelleiche_math.Vec3.new(0.68, 0.34, 0.82)
+        rough: 0.28
+    })
+    for i in 0..8 {
+        let fi = i.to_f32()
+        let angle = fi * (std.f32.TAU / 8.0) + 0.3
+        let h = hash2(i.to_u32(), seed)
+        let rad = 0.42 + (h & 0xFF).to_f32() * (0.28 / 255.0)
+        let ring = 3.6 + ((h >> 8) & 0xFF).to_f32() * (1.1 / 255.0)
+        let cr = 0.25 + ((h >> 16) & 0x7F).to_f32() * (0.72 / 127.0)
+        let cg = 0.25 + ((h >> 23) & 0x7F).to_f32() * (0.72 / 127.0)
+        let cb = 0.35 + ((h >> 5) & 0x7F).to_f32() * (0.62 / 127.0)
+        out.push(MarbleSphere {
+            center: vogelleiche_math.Vec3.new(std.f32.cos(angle) * ring, rad - 1.1, std.f32.sin(angle) * ring)
+            radius: rad
+            color: vogelleiche_math.Vec3.new(cr, cg, cb)
+            rough: 0.10 + (fi / 8.0) * 0.45
+        })
+    }
+    out
+}
+
+/// Signed density for `MarblesScene` (positive inside a marble or the ground slab).
+pub fn marbles_density(p: vogelleiche_math.Vec3, seed: u32) -> f32 {
+    let best = -1.1 - p.y
+    let spheres = marbles_list(seed)
+    for i in 0..spheres.len() {
+        let s = spheres[i]
+        let d = s.radius - p.sub(s.center).length()
+        if d > best {
+            best = d
+        }
+    }
+    best
+}
+
+/// Evaluates the procedural density field for any `MoteSceneKind`.
+pub fn sample_field_density(scene: MoteSceneKind, p: vogelleiche_math.Vec3, level: u32, seed: u32) -> f32 {
+    match scene {
+        .PlanetTerrain => {
+            let base = planet_terrain_density(p, seed)
+            // Add high-frequency micro-grit on deeper LOD levels
+            if level >= 2 {
+                let amp = 0.08 / (1 << (level - 2)).to_f32()
+                base + value_noise3(p.mul_scalar(2.0 * (1 << (level - 1)).to_f32()), seed + level * 41) * amp
+            } else {
+                base
+            }
+        }
+        .OverhangCliff => overhang_cliff_density(p, seed)
+        .Marbles => marbles_density(p, seed)
+    }
+}
+
+/// Evaluates linear RGB albedo and roughness `[0, 1]` at a surface point.
+pub fn sample_field_material(
+    scene: MoteSceneKind,
+    p: vogelleiche_math.Vec3,
+    normal: vogelleiche_math.Vec3,
+    seed: u32,
+) -> (vogelleiche_math.Vec3, f32) {
+    let slope = std.f32.clamp(normal.y, 0.0, 1.0)
+    match scene {
+        .PlanetTerrain => {
+            let grit = value_noise3(p.mul_scalar(2.5), seed + 503) * 0.08
+            // Snow on high flat peaks, rock on steep slopes, meadow on gentle lower slopes, gravel in hollows
+            let snow_w = std.f32.smoothstep(2.4, 3.8, p.y) * std.f32.smoothstep(0.55, 0.85, slope)
+            let meadow_w = std.f32.smoothstep(0.62, 0.88, slope) * (1.0 - std.f32.smoothstep(1.8, 3.0, p.y))
+            let gravel_w = (1.0 - std.f32.smoothstep(-1.4, -0.3, p.y)) * 0.7
+
+            let rock = vogelleiche_math.Vec3.new(0.32 + grit, 0.28 + grit, 0.24 + grit * 0.6)
+            let meadow = vogelleiche_math.Vec3.new(0.18 + grit * 0.5, 0.38 + grit, 0.14 + grit * 0.4)
+            let gravel = vogelleiche_math.Vec3.new(0.42 + grit, 0.38 + grit, 0.32 + grit)
+            let snow = vogelleiche_math.Vec3.new(0.86, 0.89, 0.94)
+
+            let c = rock.lerp(meadow, meadow_w).lerp(gravel, gravel_w).lerp(snow, snow_w)
+            let rough = 0.85 - snow_w * 0.22 - meadow_w * 0.08
+            (vogelleiche_math.Vec3.new(std.f32.clamp(c.x, 0.02, 0.98), std.f32.clamp(c.y, 0.02, 0.98), std.f32.clamp(c.z, 0.02, 0.98)), std.f32.clamp(rough, 0.1, 0.98))
+        }
+        .OverhangCliff => {
+            let strata = std.f32.sin(p.y * 4.2 + value_noise3(p.mul_scalar(0.5), seed + 19) * 1.4) * 0.5 + 0.5
+            let base = vogelleiche_math.Vec3.new(0.38, 0.27, 0.20).lerp(vogelleiche_math.Vec3.new(0.54, 0.40, 0.29), strata)
+            let moss = vogelleiche_math.Vec3.new(0.20, 0.34, 0.14)
+            let moss_w = std.f32.smoothstep(0.72, 0.94, slope) * 0.65
+            (base.lerp(moss, moss_w), 0.84 - moss_w * 0.1)
+        }
+        .Marbles => {
+            let spheres = marbles_list(seed)
+            let best_d = -1.1 - p.y
+            let checker = ((std.f32.floor(p.x * 1.2).to_i32() + std.f32.floor(p.z * 1.2).to_i32()) & 1) == 0
+            let floor_col = if checker {
+                vogelleiche_math.Vec3.new(0.68, 0.66, 0.62)
+            } else {
+                vogelleiche_math.Vec3.new(0.24, 0.25, 0.28)
+            }
+            let out_col = floor_col
+            let out_rough: f32 = 0.72
+            for i in 0..spheres.len() {
+                let s = spheres[i]
+                let d = s.radius - p.sub(s.center).length()
+                if d > best_d {
+                    best_d = d
+                    out_col = s.color
+                    out_rough = s.rough
+                }
+            }
+            (out_col, out_rough)
+        }
+    }
+}
+
+// ---------- Brick Refinement & Splat Emission ----------
+
+/// Refines a 16×16×16 f16-pair density brick for an octant of an optional parent brick.
+pub fn refine_brick(
+    parent_opt: Option<MoteBrick>,
+    scene: MoteSceneKind,
+    origin: WorldPlace,
+    cell_size: f32,
+    level: u32,
+    octant: u32,
+    seed: u32,
+) -> MoteBrick {
+    let brick = MoteBrick.new(origin, cell_size, level, seed)
+    let ox = (octant & 1).to_f32() * 7.5
+    let oy = ((octant >> 1) & 1).to_f32() * 7.5
+    let oz = ((octant >> 2) & 1).to_f32() * 7.5
+
+    for z in 0..BRICK_SIDE {
+        for y in 0..BRICK_SIDE {
+            for x in 0..BRICK_SIDE {
+                let fx = x.to_f32()
+                let fy = y.to_f32()
+                let fz = z.to_f32()
+                let world_p = origin.to_vec3().add(vogelleiche_math.Vec3.new(fx * cell_size, fy * cell_size, fz * cell_size))
+                let fine = sample_field_density(scene, world_p, level, seed)
+                let d = if parent_opt is .Some(parent) {
+                    let coarse = parent.sample_trilinear(ox + fx * 0.5, oy + fy * 0.5, oz + fz * 0.5)
+                    coarse * 0.25 + fine * 0.75
+                } else {
+                    fine
+                }
+                brick.set_density(x, y, z, d)
+            }
+        }
+    }
+
+    // Compute 64-bit 4×4×4 solid-cell hull bitmask (1 bit per 4×4×4 block where all 8 corners > 0).
+    let mask_lo: u32 = 0
+    let mask_hi: u32 = 0
+    for hz in 0..HULL_GRID_SIDE {
+        for hy in 0..HULL_GRID_SIDE {
+            for hx in 0..HULL_GRID_SIDE {
+                let x0 = hx * 4
+                let y0 = hy * 4
+                let z0 = hz * 4
+                let x1 = if hx < 3 { x0 + 4 } else { BRICK_SIDE - 1 }
+                let y1 = if hy < 3 { y0 + 4 } else { BRICK_SIDE - 1 }
+                let z1 = if hz < 3 { z0 + 4 } else { BRICK_SIDE - 1 }
+                let solid = brick.get_density(x0, y0, z0) > 0.0
+                    && brick.get_density(x1, y0, z0) > 0.0
+                    && brick.get_density(x0, y1, z0) > 0.0
+                    && brick.get_density(x1, y1, z0) > 0.0
+                    && brick.get_density(x0, y0, z1) > 0.0
+                    && brick.get_density(x1, y0, z1) > 0.0
+                    && brick.get_density(x0, y1, z1) > 0.0
+                    && brick.get_density(x1, y1, z1) > 0.0
+                if solid {
+                    let bit_idx = (hz * HULL_GRID_SIDE + hy) * HULL_GRID_SIDE + hx
+                    if bit_idx < 32 {
+                        mask_lo = mask_lo | (1 << bit_idx.to_u32())
+                    } else {
+                        mask_hi = mask_hi | (1 << (bit_idx - 32).to_u32())
+                    }
+                }
+            }
+        }
+    }
+    brick.hull_mask_lo = mask_lo
+    brick.hull_mask_hi = mask_hi
+    brick
+}
+
+/// Output of emitting splats and solid hull blocks from a single refined `MoteBrick`.
+pub struct MoteBrickEmission {
+    pub page: MoteGpuPage
+    pub hull_hi: u32
+    pub soa: MoteSplatSoA
+    pub splats: Vec<MoteGpuSplat>
+    pub hull_blocks: Vec<MoteGpuHullBlock>
+}
+
+priv fn brick_gradient(b: MoteBrick, x: u64, y: u64, z: u64) -> vogelleiche_math.Vec3 {
+    let xm = if x > 0 { x - 1 } else { 0 }
+    let xp = if x + 1 < BRICK_SIDE { x + 1 } else { BRICK_SIDE - 1 }
+    let ym = if y > 0 { y - 1 } else { 0 }
+    let yp = if y + 1 < BRICK_SIDE { y + 1 } else { BRICK_SIDE - 1 }
+    let zm = if z > 0 { z - 1 } else { 0 }
+    let zp = if z + 1 < BRICK_SIDE { z + 1 } else { BRICK_SIDE - 1 }
+    // Density is positive inside, so outward normal is negative gradient.
+    let gx = b.get_density(xm, y, z) - b.get_density(xp, y, z)
+    let gy = b.get_density(x, ym, z) - b.get_density(x, yp, z)
+    let gz = b.get_density(x, y, zm) - b.get_density(x, y, zp)
+    let v = vogelleiche_math.Vec3.new(gx, gy, gz)
+    let len_sq = v.length_squared()
+    if len_sq > 1e-12 {
+        v.mul_scalar(1.0 / std.f32.sqrt(len_sq))
+    } else {
+        vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+    }
+}
+
+priv fn brick_curvature(b: MoteBrick, x: u64, y: u64, z: u64) -> f32 {
+    let xm = if x > 0 { x - 1 } else { 0 }
+    let xp = if x + 1 < BRICK_SIDE { x + 1 } else { BRICK_SIDE - 1 }
+    let ym = if y > 0 { y - 1 } else { 0 }
+    let yp = if y + 1 < BRICK_SIDE { y + 1 } else { BRICK_SIDE - 1 }
+    let zm = if z > 0 { z - 1 } else { 0 }
+    let zp = if z + 1 < BRICK_SIDE { z + 1 } else { BRICK_SIDE - 1 }
+    let c = b.get_density(x, y, z)
+    let lap = b.get_density(xm, y, z) + b.get_density(xp, y, z)
+        + b.get_density(x, ym, z) + b.get_density(x, yp, z)
+        + b.get_density(x, y, zm) + b.get_density(x, y, zp)
+        - 6.0 * c
+    std.f32.clamp(std.f32.abs(lap) * 0.6, 0.0, 1.0)
+}
+
+/// Emits packed splats (up to 512 per page), page bounds/cone, and solid hull blocks from a `MoteBrick`.
+pub fn emit_brick_splats(
+    brick: MoteBrick,
+    parent_opt: Option<MoteBrick>,
+    page_idx: u32,
+    scene: MoteSceneKind,
+    eye: WorldPlace,
+) -> MoteBrickEmission {
+    let edge = brick.cell_size * (BRICK_SIDE - 1).to_f32()
+    let inv_edge = if edge > 1e-8 { 1.0 / edge } else { 1.0 }
+    let soa = MoteSplatSoA.with_capacity(256)
+    let mean_n = vogelleiche_math.Vec3.zero()
+    let min_l = vogelleiche_math.Vec3.splat(1.0)
+    let max_l = vogelleiche_math.Vec3.splat(0.0)
+    let emitted: u64 = 0
+
+    // Scan cells for surface crossings and emit at most MOTE_MAX_SPLATS_PER_PAGE splats.
+    for z in 0..(BRICK_SIDE - 1) {
+        if emitted >= MOTE_MAX_SPLATS_PER_PAGE {
+            break
+        }
+        for y in 0..(BRICK_SIDE - 1) {
+            if emitted >= MOTE_MAX_SPLATS_PER_PAGE {
+                break
+            }
+            for x in 0..(BRICK_SIDE - 1) {
+                if emitted >= MOTE_MAX_SPLATS_PER_PAGE {
+                    break
+                }
+                let d0 = brick.get_density(x, y, z)
+                let dx = brick.get_density(x + 1, y, z)
+                let dy = brick.get_density(x, y + 1, z)
+                let dz = brick.get_density(x, y, z + 1)
+
+                let s0 = d0 > 0.0
+                let cross_x = s0 != (dx > 0.0)
+                let cross_y = s0 != (dy > 0.0)
+                let cross_z = s0 != (dz > 0.0)
+                if !cross_x && !cross_y && !cross_z {
+                    continue
+                }
+
+                // Interpolate surface crossing inside the cell along the strongest sign-change axis.
+                let fx = x.to_f32()
+                let fy = y.to_f32()
+                let fz = z.to_f32()
+                if cross_x {
+                    let denom = d0 - dx
+                    fx += if std.f32.abs(denom) > 1e-6 { std.f32.clamp(d0 / denom, 0.0, 1.0) } else { 0.5 }
+                } else {
+                    fx += 0.5
+                }
+                if cross_y {
+                    let denom = d0 - dy
+                    fy += if std.f32.abs(denom) > 1e-6 { std.f32.clamp(d0 / denom, 0.0, 1.0) } else { 0.5 }
+                } else {
+                    fy += 0.5
+                }
+                if cross_z {
+                    let denom = d0 - dz
+                    fz += if std.f32.abs(denom) > 1e-6 { std.f32.clamp(d0 / denom, 0.0, 1.0) } else { 0.5 }
+                } else {
+                    fz += 0.5
+                }
+
+                let local = vogelleiche_math.Vec3.new(
+                    std.f32.clamp(fx * brick.cell_size * inv_edge, 0.0, 1.0),
+                    std.f32.clamp(fy * brick.cell_size * inv_edge, 0.0, 1.0),
+                    std.f32.clamp(fz * brick.cell_size * inv_edge, 0.0, 1.0),
+                )
+                let world_p = brick.origin.to_vec3().add(vogelleiche_math.Vec3.new(fx * brick.cell_size, fy * brick.cell_size, fz * brick.cell_size))
+                let normal = brick_gradient(brick, x, y, z)
+                let own_bend = brick_curvature(brick, x, y, z)
+                let (own_col, own_rough) = sample_field_material(scene, world_p, normal, brick.seed)
+
+                // Parent/elder projection for crack-free LOD sliding.
+                let slide: f32 = 0.0
+                let p_normal = normal
+                let p_col = own_col
+                let p_rough = own_rough
+                let p_bend = own_bend
+                if parent_opt is .Some(parent) {
+                    let pd = parent.sample_trilinear(fx * 0.5, fy * 0.5, fz * 0.5)
+                    slide = std.f32.clamp(pd / brick.cell_size, -MOTE_SLIDE_MAX, MOTE_SLIDE_MAX)
+                    let px_u = (x >> 1)
+                    let py_u = (y >> 1)
+                    let pz_u = (z >> 1)
+                    p_normal = brick_gradient(parent, px_u, py_u, pz_u)
+                    p_bend = brick_curvature(parent, px_u, py_u, pz_u)
+                    let (ec, er) = sample_field_material(scene, world_p, p_normal, parent.seed)
+                    p_col = ec
+                    p_rough = er
+                }
+
+                let w0 = pack_place(local, slide)
+                let w1 = pack_normals(normal, own_rough, p_rough)
+                let w2 = pack_colour_bend(own_col, own_bend, p_bend)
+                let w3 = pack_elder(normal, p_normal, own_col, p_col)
+                soa.push(w0, w1, w2, w3, page_idx)
+
+                mean_n = mean_n.add(normal)
+                min_l = min_l.min(local)
+                max_l = max_l.max(local)
+                emitted += 1
+            }
+        }
+    }
+
+    let centre_v = if emitted > 0 {
+        min_l.add(max_l).mul_scalar(0.5 * edge)
+    } else {
+        vogelleiche_math.Vec3.splat(0.5 * edge)
+    }
+    let reach = if emitted > 0 {
+        max_l.sub(min_l).length() * 0.5 * edge + brick.cell_size
+    } else {
+        edge * 0.866
+    }
+    let axis_v = if emitted > 0 && mean_n.length_squared() > 1e-8 {
+        mean_n.normalize()
+    } else {
+        vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+    }
+    // Conservative spread cone sin(theta) from emitted splats.
+    let min_dot: f32 = 1.0
+    for i in 0..soa.len() {
+        let n = unpack_normal(soa.normal_rough[i])
+        let d = n.dot(axis_v)
+        if d < min_dot {
+            min_dot = d
+        }
+    }
+    let spread = std.f32.sqrt(std.f32.clamp(1.0 - min_dot * min_dot, 0.0, 1.0))
+
+    // Build solid 4×4×4 hull blocks relative to `eye`.
+    let hull_blocks: Vec<MoteGpuHullBlock> = []
+    let origin_rel = from_eye(eye, brick.origin)
+    let block_edge = edge * 0.25
+    for hz in 0..HULL_GRID_SIDE {
+        for hy in 0..HULL_GRID_SIDE {
+            for hx in 0..HULL_GRID_SIDE {
+                let bit_idx = (hz * HULL_GRID_SIDE + hy) * HULL_GRID_SIDE + hx
+                let is_set = if bit_idx < 32 {
+                    (brick.hull_mask_lo & (1 << bit_idx.to_u32())) != 0
+                } else {
+                    (brick.hull_mask_hi & (1 << (bit_idx - 32).to_u32())) != 0
+                }
+                if is_set {
+                    let bmin = origin_rel.add(vogelleiche_math.Vec3.new(
+                        hx.to_f32() * block_edge,
+                        hy.to_f32() * block_edge,
+                        hz.to_f32() * block_edge,
+                    ))
+                    let bmax = bmin.add(vogelleiche_math.Vec3.splat(block_edge))
+                    hull_blocks.push(MoteGpuHullBlock {
+                        min_rel: [bmin.x, bmin.y, bmin.z]
+                        pad0: 0.0
+                        max_rel: [bmax.x, bmax.y, bmax.z]
+                        page_idx
+                    })
+                }
+            }
+        }
+    }
+
+    let page = MoteGpuPage {
+        origin_cell: brick.origin.cell_i32()
+        size: edge
+        centre: [centre_v.x, centre_v.y, centre_v.z]
+        reach
+        axis: [axis_v.x, axis_v.y, axis_v.z]
+        spread
+        spacing: brick.cell_size
+        slide: 1.0
+        count: emitted.to_u32()
+        hull_lo: brick.hull_mask_lo
+    }
+    let splats = soa.to_gpu_splats(255, brick.level)
+    MoteBrickEmission {
+        page
+        hull_hi: brick.hull_mask_hi
+        soa
+        splats: move splats
+        hull_blocks: move hull_blocks
+    }
+}

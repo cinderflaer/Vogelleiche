@@ -1,0 +1,432 @@
+namespace mote_showcase
+
+@derive(Copy, Eq)
+pub enum BackendMode {
+    Auto
+    Gpu
+    Cpu
+}
+
+@derive(Eq)
+pub struct ShowcaseConfig {
+    pub scene: vogelleiche_mote.MoteSceneKind
+    pub backend: BackendMode
+    pub window: bool
+    pub bench: bool
+    pub width: u32
+    pub height: u32
+    pub save_path: str
+}
+
+pub fn ShowcaseConfig.default() -> ShowcaseConfig {
+    ShowcaseConfig {
+        scene: .PlanetTerrain
+        backend: .Auto
+        window: false
+        bench: false
+        width: 640
+        height: 480
+        save_path: ""
+    }
+}
+
+pub fn parse_scene(name: str) -> vogelleiche_mote.MoteSceneKind {
+    match name {
+        "marbles" => .Marbles
+        "overhang" => .OverhangCliff
+        _ => .PlanetTerrain
+    }
+}
+
+pub fn scene_name(scene: vogelleiche_mote.MoteSceneKind) -> str {
+    match scene {
+        .PlanetTerrain => "planet"
+        .Marbles => "marbles"
+        .OverhangCliff => "overhang"
+    }
+}
+
+pub fn scene_seed(scene: vogelleiche_mote.MoteSceneKind) -> u32 {
+    match scene {
+        .PlanetTerrain => 23
+        .Marbles => 11
+        .OverhangCliff => 31
+    }
+}
+
+pub fn camera_for_scene(scene: vogelleiche_mote.MoteSceneKind) -> vogelleiche_mote.MoteCamera {
+    match scene {
+        .PlanetTerrain => vogelleiche_mote.MoteCamera.look_at(
+            vogelleiche_mote.WorldPlace.from_vec3(vogelleiche_math.Vec3.new(2.0, 5.2, 11.5)),
+            vogelleiche_math.Vec3.new(0.0, 0.2, 0.0),
+            0.88,
+        )
+        .Marbles => vogelleiche_mote.MoteCamera.look_at(
+            vogelleiche_mote.WorldPlace.from_vec3(vogelleiche_math.Vec3.new(0.0, 2.4, 10.5)),
+            vogelleiche_math.Vec3.new(0.0, 0.3, 0.0),
+            0.86,
+        )
+        .OverhangCliff => vogelleiche_mote.MoteCamera.look_at(
+            vogelleiche_mote.WorldPlace.from_vec3(vogelleiche_math.Vec3.new(-3.2, 2.2, 10.8)),
+            vogelleiche_math.Vec3.new(0.8, 0.5, 0.0),
+            0.88,
+        )
+    }
+}
+
+pub fn parse_args(args: [str]) -> ShowcaseConfig {
+    let cfg = ShowcaseConfig.default()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--scene" && i + 1 < args.len() {
+            cfg.scene = parse_scene(args[i + 1])
+            i += 2
+        } else if a == "--gpu" {
+            cfg.backend = .Gpu
+            i += 1
+        } else if a == "--cpu" {
+            cfg.backend = .Cpu
+            i += 1
+        } else if a == "--window" {
+            cfg.window = true
+            i += 1
+        } else if a == "--bench" {
+            cfg.bench = true
+            i += 1
+        } else if a == "--save" && i + 1 < args.len() {
+            cfg.save_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--width" && i + 1 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if parsed is .Some(v) {
+                if v >= 16 && v <= 4096 {
+                    cfg.width = v.to_u32()
+                }
+            }
+            i += 2
+        } else if a == "--height" && i + 1 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if parsed is .Some(v) {
+                if v >= 16 && v <= 4096 {
+                    cfg.height = v.to_u32()
+                }
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    cfg
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) {
+        .Ok(_) => ()
+        .Err(_) => std.sys.Stdio.eprintln(s)
+    }
+}
+
+priv fn save_rgba_image(rgba: [u8], w: u32, h: u32, path: str) -> bool needs { std.sys.Fs } {
+    let data = Vec.with_capacity<u8>(rgba.len())
+    for i in 0..rgba.len() {
+        data.push(rgba[i])
+    }
+    let ext = vogelleiche_image.Extent3d { width: w, height: h, depth_or_array_layers: 1 }
+    let img = vogelleiche_image.Image.new(ext, .D2, move data, .Rgba8UnormSrgb)
+    let bytes: Vec<u8> = if path.ends_with(".ppm") {
+        match try vogelleiche_image.encode_ppm(img) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    } else if path.ends_with(".bmp") {
+        match try vogelleiche_image.encode_bmp(img) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    } else {
+        match try vogelleiche_image.encode_png(img) {
+            .Ok(b) => b
+            .Err(_) => []
+        }
+    }
+    if bytes.is_empty() {
+        return false
+    }
+    match try std.sys.Fs.write(path, bytes) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn prepare_upload_and_ubo(
+    mut world: vogelleiche_mote.MoteWorld,
+    cam: vogelleiche_mote.MoteCamera,
+    look: vogelleiche_mote.MoteLook,
+    w: u32,
+    h: u32,
+    frame_idx: u32,
+    sun_time: f32,
+) -> (vogelleiche_mote.MoteGpuUpload, Vec<u8>) {
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let focal = (hf * 0.5) / std.f32.max(std.f32.tan(cam.fov_y * 0.5), 0.1)
+    let refine_steps: u64 = if frame_idx == 0 { 6 } else { 1 }
+    for step in 0..refine_steps {
+        world.octree.update_cut(
+            cam.place,
+            cam.ahead,
+            cam.right,
+            cam.up,
+            focal,
+            wf,
+            hf,
+            look.detail,
+            world.scene,
+            frame_idx.to_u64() + step + 1,
+            0.05,
+        )
+    }
+    let upload = world.octree.pack_gpu_buffers_for_eye(cam.place)
+    let sun = vogelleiche_mote.day_sun_direction(sun_time)
+    let ubo = cam.to_frame_uniform(
+        look,
+        wf,
+        hf,
+        sun,
+        sun_time,
+        frame_idx,
+        world.temporal,
+    )
+    ubo.page_count = upload.pages.len().to_u32()
+    ubo.splat_count = upload.splats.len().to_u32()
+    ubo.hull_count = upload.hull_blocks.len().to_u32()
+    // Disable shader camera-relative height chart sampling when using light-space depth cascade
+    ubo.chart_res = 0
+    ubo.exposure = look.exposure
+    (move upload, ubo.to_bytes())
+}
+
+pub fn render_cpu_showcase(
+    scene: vogelleiche_mote.MoteSceneKind,
+    w: u32,
+    h: u32,
+    frames: u32,
+) -> (Vec<u8>, vogelleiche_mote.MoteFrameStats) {
+    let world = vogelleiche_mote.MoteWorld.new(scene, w.to_u64(), h.to_u64(), scene_seed(scene))
+    let cam = camera_for_scene(scene)
+    let look = vogelleiche_mote.MoteLook.default_for(scene)
+    let n = if frames == 0 { 1 } else { frames }
+    let last_rgba: Vec<u8> = []
+    let last_stats = vogelleiche_mote.MoteFrameStats {
+        splats_drawn: 0
+        splats_culled: 0
+        hull_blocks_drawn: 0
+        tie_count: 0
+        gaps_found: 0
+        gaps_closed: 0
+        open_ratio: 0.0
+        avg_luminance: 0.0
+    }
+    for _ in 0..n {
+        let fb = world.render_frame(cam, look, w.to_u64(), h.to_u64(), 0.05, .Nearest32Ties)
+        last_stats = fb.stats
+        last_rgba = move fb.rgba8
+    }
+    (move last_rgba, last_stats)
+}
+
+priv fn image_contrast(rgba: [u8]) -> (u8, u8, u64) {
+    let min_l: u8 = 255
+    let max_l: u8 = 0
+    let sum: u64 = 0
+    let px = rgba.len() / 4
+    for i in 0..px {
+        let r = rgba[i * 4].to_u64()
+        let g = rgba[i * 4 + 1].to_u64()
+        let b = rgba[i * 4 + 2].to_u64()
+        let l = ((r + g + b) / 3).to_u8()
+        if l < min_l { min_l = l }
+        if l > max_l { max_l = l }
+        sum += l.to_u64()
+    }
+    let avg = if px > 0 { sum / px } else { 0 }
+    (min_l, max_l, avg)
+}
+
+priv fn run_gpu_showcase(cfg: ShowcaseConfig) -> u8 needs { vogelleiche_gpu_vulkan.VulkanFfi, std.sys.Stdio, std.sys.Fs } {
+    if !vogelleiche_gpu_vulkan.vulkan_is_available() {
+        if cfg.backend == .Gpu {
+            write_stdout("mote_showcase: Vulkan unavailable (pass --cpu for Pure-Blood reference)\n")
+            return 1
+        }
+        write_stdout("mote_showcase: Vulkan unavailable, falling back to CPU\n")
+        let (rgba, st) = render_cpu_showcase(cfg.scene, cfg.width, cfg.height, 2)
+        let (mn, mx, avg) = image_contrast(rgba.view_of())
+        write_stdout("mote_showcase cpu scene=${scene_name(cfg.scene)} ${cfg.width}x${cfg.height} splats=${st.splats_drawn} hulls=${st.hull_blocks_drawn} lum=${mn}..${mx} avg=${avg}\n")
+        if !cfg.save_path.is_empty() {
+            if !save_rgba_image(rgba.view_of(), cfg.width, cfg.height, cfg.save_path) {
+                write_stdout("mote_showcase: failed to save ${cfg.save_path}\n")
+                return 1
+            }
+        }
+        return 0
+    }
+
+    let ctx = vogelleiche_gpu_vulkan.VulkanContext.create_with_validation(
+        .HighPerformance,
+        cfg.width,
+        cfg.height,
+        false,
+    ) catch {
+        err => {
+            write_stdout("mote_showcase: VulkanContext.create failed: ${err.to_gpu_error().message()}\n")
+            return 1
+        }
+    }
+    defer { ctx.destroy() }
+
+    ctx.load_mote_shaders() catch {
+        err => {
+            write_stdout("mote_showcase: load_mote_shaders failed: ${err.message()}\n")
+            return 1
+        }
+    }
+
+    let world = vogelleiche_mote.MoteWorld.new(cfg.scene, cfg.width.to_u64(), cfg.height.to_u64(), scene_seed(cfg.scene))
+    let cam = camera_for_scene(cfg.scene)
+    let look = vogelleiche_mote.MoteLook.default_for(cfg.scene)
+    let (upload, _ubo0) = prepare_upload_and_ubo(mut world, cam, look, cfg.width, cfg.height, 0, 0.25)
+    let pages_b = upload.pages_bytes()
+    let splats_b = upload.splats_bytes()
+    let hulls_b = upload.hull_blocks_bytes()
+    let chart_f32: Vec<f32> = []
+    let n_pages = upload.pages.len().to_u32()
+    let n_splats = upload.splats.len().to_u32()
+    let n_hulls = upload.hull_blocks.len().to_u32()
+
+    ctx.upload_mote_scene(
+        pages_b.view_of(),
+        n_pages,
+        splats_b.view_of(),
+        n_splats,
+        hulls_b.view_of(),
+        n_hulls,
+        chart_f32.view_of(),
+    ) catch {
+        err => {
+            write_stdout("mote_showcase: upload_mote_scene failed: ${err.message()}\n")
+            return 1
+        }
+    }
+
+    if cfg.window {
+        let win = vogelleiche_gpu_vulkan.VulkanWindow.create(
+            ctx,
+            "Vogelleiche Mote Showcase — ${scene_name(cfg.scene)}",
+            cfg.width,
+            cfg.height,
+            true,
+        ) catch {
+            err => {
+                write_stdout("mote_showcase: VulkanWindow.create failed: ${err.to_gpu_error().message()}\n")
+                return 1
+            }
+        }
+        defer { win.destroy() }
+        let frame_i: u32 = 0
+        let running = true
+        while running {
+            let evs = win.poll_platform_events() catch {
+                err => {
+                    write_stdout("mote_showcase: poll_platform_events failed: ${err.to_gpu_error().message()}\n")
+                    []
+                }
+            }
+            for ev in evs {
+                match ev {
+                    .WindowCloseRequested { .. } => { running = false }
+                    .KeyboardInput { key_code, state, .. } => {
+                        if state == .Pressed {
+                            match key_code {
+                                .Escape => { running = false }
+                                .KeyW => { cam.step_fly(1.0, 0.0, 0.0, 0.15) }
+                                .KeyS => { cam.step_fly(-1.0, 0.0, 0.0, 0.15) }
+                                .KeyA => { cam.step_fly(0.0, -1.0, 0.0, 0.15) }
+                                .KeyD => { cam.step_fly(0.0, 1.0, 0.0, 0.15) }
+                                .KeyQ => { cam.step_fly(0.0, 0.0, -1.0, 0.15) }
+                                .KeyE => { cam.step_fly(0.0, 0.0, 1.0, 0.15) }
+                                .KeyO => { cam.step_orbit_dive(vogelleiche_math.Vec3.zero(), 0.2) }
+                                .KeyH => { look.flags = look.flags ^ vogelleiche_shader.MOTE_FLAG_MAGENTA_SKY }
+                                .KeyP => { look.flags = look.flags ^ vogelleiche_shader.MOTE_FLAG_SHOW_PAGES }
+                                _ => ()
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            let (_, ubo_f) = prepare_upload_and_ubo(mut world, cam, look, cfg.width, cfg.height, frame_i, 0.25 + frame_i.to_f32() * 0.02)
+            let _ps = ctx.present_mote_frame(win, ubo_f.view_of()) catch {
+                err => {
+                    write_stdout("mote_showcase: present_mote_frame failed: ${err.message()}\n")
+                    running = false
+                    break
+                }
+            }
+            frame_i += 1
+        }
+        return 0
+    }
+
+    let frames: u32 = if cfg.bench { 12 } else { 2 }
+    let out = Vec.filled<u8>((cfg.width.to_u64() * cfg.height.to_u64()) * 4, 0)
+    let total_us: u64 = 0
+    let last_ties: u32 = 0
+    let last_gaps: u32 = 0
+    let last_open: u32 = 0
+    for fi in 0..frames {
+        let (_, ubo_bytes) = prepare_upload_and_ubo(mut world, cam, look, cfg.width, cfg.height, fi, 0.25)
+        let st = ctx.render_mote_frame(ubo_bytes.view_of(), mut out.view_of_mut()) catch {
+            err => {
+                write_stdout("mote_showcase: render_mote_frame failed: ${err.message()}\n")
+                return 1
+            }
+        }
+        total_us += st.render_stats.gpu_time_us
+        last_ties = st.ties_count
+        last_gaps = st.gaps_closed
+        last_open = st.open_gaps
+    }
+    let avg_us = total_us / frames.to_u64()
+    let (mn, mx, avg_l) = image_contrast(out.view_of())
+    let dev = ctx.device_info().name
+    write_stdout("mote_showcase gpu (${dev}) scene=${scene_name(cfg.scene)} ${cfg.width}x${cfg.height} pages=${n_pages} splats=${n_splats} hulls=${n_hulls} ties=${last_ties} gaps_closed=${last_gaps} open=${last_open} avg_us=${avg_us} lum=${mn}..${mx} avg=${avg_l}\n")
+    if !cfg.save_path.is_empty() {
+        if !save_rgba_image(out.view_of(), cfg.width, cfg.height, cfg.save_path) {
+            write_stdout("mote_showcase: failed to save ${cfg.save_path}\n")
+            return 1
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, vogelleiche_gpu_vulkan.VulkanFfi } {
+        let cfg = parse_args(std.os.args().view_of())
+        if cfg.backend == .Cpu {
+            let frames: u32 = if cfg.bench { 4 } else { 2 }
+            let (rgba, st) = render_cpu_showcase(cfg.scene, cfg.width, cfg.height, frames)
+            let (mn, mx, avg_l) = image_contrast(rgba.view_of())
+            write_stdout("mote_showcase cpu scene=${scene_name(cfg.scene)} ${cfg.width}x${cfg.height} splats=${st.splats_drawn} culled=${st.splats_culled} hulls=${st.hull_blocks_drawn} ties=${st.tie_count} gaps=${st.gaps_closed}/${st.gaps_found} lum=${mn}..${mx} avg=${avg_l}\n")
+            if !cfg.save_path.is_empty() {
+                if !save_rgba_image(rgba.view_of(), cfg.width, cfg.height, cfg.save_path) {
+                    write_stdout("mote_showcase: failed to save ${cfg.save_path}\n")
+                    return 1
+                }
+            }
+            return 0
+        }
+        run_gpu_showcase(cfg)
+    }
+}

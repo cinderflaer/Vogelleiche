@@ -1545,6 +1545,7 @@ typedef struct {
     uint32_t              supports_hw_rt;
     uint64_t              min_ubo_align;
     void*                 r2;
+    void*                 mote;
     void*                 rt;
 
     /* Phase 2: Textures, Shadow Map, Textured PBR & 2D Sprite Pipelines */
@@ -1648,6 +1649,7 @@ int32_t vl_vk_window_destroy(uint64_t win_handle);
 static void vl_destroy_p3_targets(VLContext* c);
 static void vl_cleanup_p34_slot(VLContext* c);
 static void vl_cleanup_r2_slot(VLContext* c);
+static void vl_cleanup_mote_slot(VLContext* c);
 static void vl_cleanup_rt_slot(VLContext* c);
 
 typedef struct {
@@ -3008,6 +3010,9 @@ static int vl_create_swapchain_resources(VLContext* c, VLWindow* w) {
     scci.imageExtent.height = th;
     scci.imageArrayLayers = 1;
     scci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
+        scci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    }
     scci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     scci.preTransform = caps.currentTransform;
     scci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -3214,8 +3219,9 @@ static void vl_cleanup_ctx_slot(VLContext* c) {
         if (c->staging_upload_buf)    g_vk.vkDestroyBuffer(c->device, c->staging_upload_buf, NULL);
         if (c->staging_upload_mem)    g_vk.vkFreeMemory(c->device, c->staging_upload_mem, NULL);
         vl_destroy_buffer(c->device, &c->shadow_ubo_buf);
-        /* Phase 3 & 4 + R2 + RT cleanup */
+        /* Phase 3 & 4 + R2 + Mote + RT cleanup */
         vl_cleanup_rt_slot(c);
+        vl_cleanup_mote_slot(c);
         vl_cleanup_r2_slot(c);
         vl_cleanup_p34_slot(c);
         /* Wave 1 cleanup */
@@ -5543,4 +5549,5 @@ int32_t vl_vk_render_frame_p2(uint64_t handle,
 
 #include "vl_vulkan_p34.inc"
 #include "vl_vulkan_r2.inc"
+#include "vl_vulkan_mote.inc"
 #include "vl_vulkan_rt.inc"

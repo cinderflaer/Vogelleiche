@@ -1,0 +1,103 @@
+namespace vogelleiche_decal
+
+/// Physical surface metadata for a blood splatter decal (wetness, roughness, directional streak, pooling).
+@derive(Copy, Eq)
+pub struct BloodDecalMeta {
+    pub decal_id: u64
+    pub wetness: f32
+    pub roughness: f32
+    pub stretch: f32
+    pub radius: f32
+    pub pool_age: f32
+}
+
+priv fn build_oriented_basis(
+    normal: vogelleiche_math.Vec3,
+    velocity: vogelleiche_math.Vec3,
+) -> (vogelleiche_math.Quat, f32) {
+    let n = if normal.length_squared() > 1e-8 {
+        normal.normalize()
+    } else {
+        vogelleiche_math.Vec3.y_axis()
+    }
+    // Project impact velocity onto the surface tangent plane for directional streak alignment.
+    let v_tan = velocity.sub(n.mul_scalar(velocity.dot(n)))
+    let vt_len = v_tan.length()
+    let tangent = if vt_len > 1e-4 {
+        v_tan.mul_scalar(1.0 / vt_len)
+    } else {
+        let ref_v = if std.f32.abs(n.y) < 0.9 {
+            vogelleiche_math.Vec3.y_axis()
+        } else {
+            vogelleiche_math.Vec3.x_axis()
+        }
+        ref_v.cross(n).normalize()
+    }
+    let bitangent = tangent.cross(n).normalize()
+    // Build rotation basis where local X = tangent (streak), local Y = normal, local Z = bitangent.
+    let mat = vogelleiche_math.Mat3.from_cols(tangent, n, bitangent)
+    let rot = vogelleiche_math.Quat.from_mat3(mat).normalize()
+    let stretch = std.f32.clamp(1.0 + vt_len * 0.14, 1.0, 3.2)
+    (rot, stretch)
+}
+
+/// Spawns an oriented OBB blood splatter decal aligned to the impact `normal` with
+/// velocity-streak directional stretch and wetness/roughness metadata.
+pub fn spawn_blood_decal_from_hit(
+    mut pool: DecalPool,
+    pos: vogelleiche_math.Vec3,
+    normal: vogelleiche_math.Vec3,
+    velocity: vogelleiche_math.Vec3,
+    radius: f32,
+    texture_id: u64,
+    normal_texture_id: Option<u64>,
+) -> (u64, vogelleiche_transform.Transform, BloodDecalMeta) {
+    let r = std.f32.clamp(radius, 0.04, 2.5)
+    let (rot, stretch) = build_oriented_basis(normal, velocity)
+    let half = vogelleiche_math.Vec3.new(r * stretch, std.f32.max(r * 0.35, 0.05), r)
+
+    let d = Decal.new(half, texture_id)
+        .with_color(vogelleiche_color.Color.srgba(0.42, 0.03, 0.04, 0.92))
+        .with_depth_bias(0.002)
+        .with_angle_fade_cos(0.15)
+        .with_lifetime(45.0, 6.0)
+    if normal_texture_id is .Some(ntid) {
+        d = d.with_normal_texture(ntid)
+    }
+
+    let n = if normal.length_squared() > 1e-8 { normal.normalize() } else { vogelleiche_math.Vec3.y_axis() }
+    let tr = vogelleiche_transform.Transform {
+        translation: pos.add(n.mul_scalar(0.002))
+        rotation: rot
+        scale: vogelleiche_math.Vec3.one()
+    }
+    let id = pool.spawn(tr, move d)
+    let meta = BloodDecalMeta {
+        decal_id: id
+        wetness: 0.95
+        roughness: 0.14
+        stretch
+        radius: r
+        pool_age: 0.0
+    }
+    (id, tr, meta)
+}
+
+/// Simulates blood drying (lowering wetness, increasing roughness) and optional pool radius expansion.
+pub fn expand_blood_pool(
+    mut meta: BloodDecalMeta,
+    dt: f32,
+    spread_rate: f32,
+    max_radius: f32,
+) {
+    if dt <= 0.0 || !std.f32.is_finite(dt) {
+        return
+    }
+    meta.pool_age += dt
+    // Wetness decays exponentially as blood dries.
+    meta.wetness = std.f32.clamp(meta.wetness * std.f32.exp(-dt * 0.08), 0.15, 1.0)
+    meta.roughness = std.f32.clamp(0.14 + (1.0 - meta.wetness) * 0.62, 0.14, 0.78)
+    if meta.wetness > 0.35 && meta.radius < max_radius {
+        meta.radius = std.f32.min(max_radius, meta.radius + spread_rate * meta.wetness * dt)
+    }
+}

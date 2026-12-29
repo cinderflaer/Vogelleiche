@@ -1,0 +1,153 @@
+namespace vogelleiche_physics
+
+test "ccd prevents tunneling at 100 m/s into 0.2m thin wall" {
+    let world = PhysicsWorld3d.new()
+    world.config.gravity_3d = vogelleiche_math.Vec3.zero()
+
+    // Thin 0.2m wall centered at x = 0.0 (spanning x in [-0.1, +0.1]).
+    let wall = RigidBody3d.static_body(vogelleiche_math.Vec3.new(0.0, 0.0, 0.0))
+    let wall_id = world.add_body(wall)
+    let _ = world.add_collider(Collider3d.new(wall_id, .Cuboid { half_extents: vogelleiche_math.Vec3.new(0.1, 4.0, 4.0) }))
+
+    // High-speed car moving +100 m/s along X (1.67 m/step at 60 Hz > 8x wall thickness!).
+    let car = RigidBody3d.dynamic(vogelleiche_math.Vec3.new(-0.8, 0.0, 0.0))
+    car.set_box_inertia(1200.0, vogelleiche_math.Vec3.new(0.4, 0.4, 0.4))
+    car.ccd_enabled = true
+    car.linear_velocity = vogelleiche_math.Vec3.new(100.0, 0.0, 0.0)
+    let car_id = world.add_body(car)
+    let _ = world.add_collider(Collider3d.new(car_id, .Cuboid { half_extents: vogelleiche_math.Vec3.new(0.4, 0.4, 0.4) }))
+
+    let contacts = step_world_ccd(mut world, 1.0 / 60.0, 8)
+    assert(contacts.len() >= 1)
+    assert(contacts[0].toi > 0.0 && contacts[0].toi < 0.5)
+    assert(contacts[0].normal.x < -0.9)
+
+    let .Some(car_after) = world.get_body(car_id) else {
+        assert(false)
+        return
+    }
+    // Car MUST remain strictly on the negative side of the wall (zero tunneling!).
+    assert(car_after.position.x < -0.1)
+    assert(car_after.linear_velocity.x < 0.0)
+}
+
+test "ccd prevents tunneling at 120 m/s into 0.4m creature capsule" {
+    let world = PhysicsWorld3d.new()
+    world.config.gravity_3d = vogelleiche_math.Vec3.zero()
+
+    let creature = RigidBody3d.static_body(vogelleiche_math.Vec3.new(1.0, 0.0, 0.0))
+    let c_id = world.add_body(creature)
+    let _ = world.add_collider(Collider3d.new(c_id, .Capsule { half_height: 0.6, radius: 0.2 }))
+
+    // Projectile moves 2.0m per step at 120 m/s (5x capsule diameter!).
+    let proj = RigidBody3d.dynamic(vogelleiche_math.Vec3.new(0.0, 0.1, 0.0))
+    proj.set_sphere_inertia(0.5, 0.1)
+    proj.ccd_enabled = true
+    proj.linear_velocity = vogelleiche_math.Vec3.new(120.0, 0.0, 0.0)
+    let p_id = world.add_body(proj)
+    let _ = world.add_collider(Collider3d.new(p_id, .Ball { radius: 0.1 }))
+
+    let contacts = step_world_ccd(mut world, 1.0 / 60.0, 8)
+    assert(contacts.len() >= 1)
+    assert(contacts[0].toi > 0.2 && contacts[0].toi < 0.6)
+    let .Some(p_after) = world.get_body(p_id) else {
+        assert(false)
+        return
+    }
+    assert(p_after.position.x < 0.85)
+}
+
+test "ccd analytic sweeps aabb obb capsule triangle" {
+    // OBB sweep (45 deg rotated box)
+    let q = vogelleiche_math.Quat.from_rotation_y(0.78539816)
+    let obb_hit = sweep_sphere_obb(
+        vogelleiche_math.Vec3.new(-2.0, 0.0, 0.0),
+        vogelleiche_math.Vec3.new(4.0, 0.0, 0.0),
+        0.1,
+        vogelleiche_math.Vec3.zero(),
+        q,
+        vogelleiche_math.Vec3.new(0.5, 0.5, 0.5),
+    )
+    assert(obb_hit is .Some(oh) && oh.toi > 0.1 && oh.toi < 0.5 && oh.normal.x < -0.5)
+
+    // Minkowski AABB-AABB relative sweep
+    let aa_hit = sweep_aabb_aabb(
+        vogelleiche_math.Vec3.new(-3.0, -0.5, -0.5),
+        vogelleiche_math.Vec3.new(-2.0, 0.5, 0.5),
+        vogelleiche_math.Vec3.new(4.0, 0.0, 0.0),
+        vogelleiche_math.Vec3.new(1.0, -1.0, -1.0),
+        vogelleiche_math.Vec3.new(2.0, 1.0, 1.0),
+        vogelleiche_math.Vec3.new(-2.0, 0.0, 0.0),
+    )
+    assert(aa_hit is .Some(ah) && std.f32.abs(ah.toi - 0.5) < 0.01)
+
+    // Triangle sweep
+    let tri_hit = sweep_sphere_triangle(
+        vogelleiche_math.Vec3.new(0.2, 2.0, 0.2),
+        vogelleiche_math.Vec3.new(0.0, -4.0, 0.0),
+        0.2,
+        vogelleiche_math.Vec3.new(-1.0, 0.0, -1.0),
+        vogelleiche_math.Vec3.new(2.0, 0.0, -1.0),
+        vogelleiche_math.Vec3.new(-1.0, 0.0, 2.0),
+    )
+    assert(tri_hit is .Some(th) && std.f32.abs(th.toi - 0.45) < 0.02 && th.normal.y > 0.9)
+
+    // Parallel miss
+    assert(sweep_sphere_aabb(
+        vogelleiche_math.Vec3.new(-2.0, 5.0, 0.0),
+        vogelleiche_math.Vec3.new(4.0, 0.0, 0.0),
+        0.1,
+        vogelleiche_math.Vec3.new(-0.5, -0.5, -0.5),
+        vogelleiche_math.Vec3.new(0.5, 0.5, 0.5),
+    ) is .None)
+}
+
+test "grab pulls tearable joint past threshold and emits TearEvent" {
+    let world = PhysicsWorld3d.new()
+    world.config.gravity_3d = vogelleiche_math.Vec3.zero()
+
+    let torso = RigidBody3d.static_body(vogelleiche_math.Vec3.new(0.0, 1.0, 0.0))
+    let torso_id = world.add_body(torso)
+
+    let arm = RigidBody3d.dynamic(vogelleiche_math.Vec3.new(0.5, 1.0, 0.0))
+    arm.set_box_inertia(2.0, vogelleiche_math.Vec3.new(0.2, 0.1, 0.1))
+    let arm_id = world.add_body(arm)
+
+    let j_id = world.add_joint(Joint3d.ball(
+        torso_id,
+        arm_id,
+        vogelleiche_math.Vec3.new(0.25, 0.0, 0.0),
+        vogelleiche_math.Vec3.new(-0.25, 0.0, 0.0),
+    ))
+
+    let grabs: Vec<GrabConstraint> = [
+        GrabConstraint.new(
+            arm_id,
+            vogelleiche_math.Vec3.new(0.2, 0.0, 0.0),
+            vogelleiche_math.Vec3.new(4.0, 1.0, 0.0),
+            600.0,
+            20.0,
+            900.0,
+        ),
+    ]
+    let tear_joints: Vec<TearableJoint> = [
+        TearableJoint.new(
+            j_id,
+            torso_id,
+            arm_id,
+            1,
+            3,
+            vogelleiche_math.Vec3.new(0.25, 0.0, 0.0),
+            vogelleiche_math.Vec3.new(-0.25, 0.0, 0.0),
+            350.0,
+            20.0,
+        ),
+    ]
+
+    let events = step_grab_and_tear(mut world, mut grabs, mut tear_joints, 1.0 / 60.0)
+    assert(events.len() == 1)
+    assert(events[0].parent_bone == 1 && events[0].child_bone == 3)
+    assert(events[0].impulse_mag > 0.0)
+    assert(tear_joints[0].torn && tear_joints[0].structural_integrity == 0.0)
+    assert(!world.joints[0].enabled)
+}

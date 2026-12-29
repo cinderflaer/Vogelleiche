@@ -17,7 +17,7 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vl-spirv-verify.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 mkdir -p "${TMP_DIR}/pkg/src" "${TMP_DIR}/out"
-cp "${SHADER_SRC}"/{preprocessor,shader,spirv,spirv_p2,spirv_p3,spirv_p4,spirv_p5,spirv_r2,spirv_rt,wgsl_to_spirv}.blood "${TMP_DIR}/pkg/src/"
+cp "${SHADER_SRC}"/{preprocessor,shader,spirv,spirv_mote,spirv_p2,spirv_p3,spirv_p4,spirv_p5,spirv_r2,spirv_rt,wgsl_to_spirv}.blood "${TMP_DIR}/pkg/src/"
 
 cat > "${TMP_DIR}/pkg/package.blood" <<'EOF'
 Package {
@@ -66,6 +66,10 @@ pub fn main() fails { std.sys.IoError, WgslCompileError } {
         std.sys.Fs.write("\${out}/pbr_3d_skinned_morph.vert.spv", pbr_3d_skinned_morph_vert_spv())?
         std.sys.Fs.write("\${out}/compute_indirect_cull.comp.spv", compute_indirect_cull_spv())?
         std.sys.Fs.write("\${out}/compute_solari_restir.comp.spv", compute_solari_restir_spv())?
+        std.sys.Fs.write("\${out}/mote_clear.comp.spv", mote_clear_comp_spv())?
+        std.sys.Fs.write("\${out}/mote_hull.comp.spv", mote_hull_comp_spv())?
+        std.sys.Fs.write("\${out}/mote_splat.comp.spv", mote_splat_comp_spv())?
+        std.sys.Fs.write("\${out}/mote_shade_filter.comp.spv", mote_shade_filter_comp_spv())?
         std.sys.Fs.write("\${out}/rt_ray_query_shadow.comp.spv", rt_ray_query_shadow_comp_spv())?
         std.sys.Fs.write("\${out}/rt_ray_query_gi.comp.spv", rt_ray_query_gi_comp_spv())?
 

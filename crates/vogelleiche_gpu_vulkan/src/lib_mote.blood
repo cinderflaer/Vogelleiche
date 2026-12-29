@@ -1,0 +1,121 @@
+namespace vogelleiche_gpu_vulkan
+
+/// Telemetry counters read back from the Mote compute pipeline after a frame.
+@derive(Copy, Eq)
+pub struct MoteFrameStats {
+    pub ties_count: u32
+    pub ties_overflow: u32
+    pub gaps_closed: u32
+    pub open_gaps: u32
+    pub render_stats: VulkanRenderStats
+}
+
+/// Uploads and compiles the 4 Pure-Blood SPIR-V 1.3 Mote compute pipelines
+/// (`clear`, `hull`, `splat`, `shade_filter`).
+pub fn VulkanContext.load_mote_shaders(
+    mut ctx: VulkanContext,
+) needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let cl = vogelleiche_shader.mote_clear_comp_spv()
+    let hu = vogelleiche_shader.mote_hull_comp_spv()
+    let sp = vogelleiche_shader.mote_splat_comp_spv()
+    let sh = vogelleiche_shader.mote_shade_filter_comp_spv()
+    let rc = VulkanFfi.set_mote_pipelines(
+        ctx.handle,
+        cl, cl.len().to_u32(),
+        hu, hu.len().to_u32(),
+        sp, sp.len().to_u32(),
+        sh, sh.len().to_u32(),
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+}
+
+/// Uploads a Mote scene (`pages`: 64B stride, `splats`: 32B stride, `hull_blocks`: 32B stride,
+/// optional `chart_f32` height/shadow chart) into persistent GPU SSBOs and resets temporal history.
+pub fn VulkanContext.upload_mote_scene(
+    mut ctx: VulkanContext,
+    pages_bytes: [u8],
+    page_count: u32,
+    splats_bytes: [u8],
+    splat_count: u32,
+    hull_bytes: [u8],
+    hull_count: u32,
+    chart_f32: [f32],
+) needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    if pages_bytes.len() < page_count.to_u64() * 64 {
+        fail map_rc(VL_VK_ERR_INVALID_ARG).to_gpu_error()
+    }
+    if splats_bytes.len() < splat_count.to_u64() * 32 {
+        fail map_rc(VL_VK_ERR_INVALID_ARG).to_gpu_error()
+    }
+    if hull_bytes.len() < hull_count.to_u64() * 32 {
+        fail map_rc(VL_VK_ERR_INVALID_ARG).to_gpu_error()
+    }
+    let rc = VulkanFfi.upload_mote_scene(
+        ctx.handle,
+        pages_bytes, pages_bytes.len().to_u32(), page_count,
+        splats_bytes, splats_bytes.len().to_u32(), splat_count,
+        hull_bytes, hull_bytes.len().to_u32(), hull_count,
+        chart_f32, chart_f32.len().to_u32(),
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+}
+
+/// Dispatches the full Mote Vulkan compute pipeline (clear -> hull -> 2-phase nearest32 splat
+/// -> gap-close/shade/TAA/AgX) and reads back packed RGBA8 pixels (`width * height * 4` bytes).
+pub fn VulkanContext.render_mote_frame(
+    mut ctx: VulkanContext,
+    ubo_256b: [u8],
+    mut out_rgba: [u8],
+) -> MoteFrameStats needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let raw = RawRenderStats.zero()
+    let rc = VulkanFfi.render_mote_frame(
+        ctx.handle,
+        ubo_256b, ubo_256b.len().to_u32(),
+        mut out_rgba, out_rgba.len().to_u32(),
+        mut raw,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+    let st4 = Vec.filled<u32>(4, 0)
+    let _ = VulkanFfi.get_mote_stats(ctx.handle, mut st4.view_of_mut())
+    MoteFrameStats {
+        ties_count: st4[0]
+        ties_overflow: st4[1]
+        gaps_closed: st4[2]
+        open_gaps: st4[3]
+        render_stats: raw_stats_to_public(raw)
+    }
+}
+
+/// Reads back the `[ties_count, ties_overflow, gaps_closed, open_gaps]` counters from the last frame.
+pub fn VulkanContext.mote_stats(
+    ctx: VulkanContext,
+) -> [u32; 4] needs { VulkanFfi } {
+    let st4 = Vec.filled<u32>(4, 0)
+    let _ = VulkanFfi.get_mote_stats(ctx.handle, mut st4.view_of_mut())
+    [st4[0], st4[1], st4[2], st4[3]]
+}
+
+/// Renders a Mote frame on the GPU and blits/presents it directly to a live Vulkan swapchain window.
+pub fn VulkanContext.present_mote_frame(
+    mut ctx: VulkanContext,
+    win: VulkanWindow,
+    ubo_256b: [u8],
+) -> VulkanRenderStats needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let raw = RawRenderStats.zero()
+    let rc = VulkanFfi.window_present_mote_frame(
+        ctx.handle,
+        win.handle,
+        ubo_256b, ubo_256b.len().to_u32(),
+        mut raw,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+    raw_stats_to_public(raw)
+}

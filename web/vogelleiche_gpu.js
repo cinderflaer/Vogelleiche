@@ -326,13 +326,13 @@ fn eval_light(
   let f = fresnel_schlick(h_dot_v, f0);
   let spec = (ndf * g * f) / max(4.0 * n_dot_v * n_dot_l, 0.001);
   let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
-  return (kd * albedo / PI + spec) * radiance * n_dot_l;
+  return (kd * albedo * (1.0 / PI) + spec) * radiance * n_dot_l;
 }
 
 fn sample_csm_tile(tile_idx: i32, lvp: mat4x4<f32>, world_pos: vec3<f32>, n_dot_l: f32) -> f32 {
   let light_clip = lvp * vec4<f32>(world_pos, 1.0);
   if (light_clip.w <= 0.0001) { return 1.0; }
-  let ndc = light_clip.xyz / light_clip.w;
+  let ndc = light_clip.xyz * (1.0 / light_clip.w);
   let u_local = ndc.x * 0.5 + 0.5;
   let v_local = 0.5 - ndc.y * 0.5;
   let depth = ndc.z;
@@ -378,7 +378,7 @@ fn perturb_normal(geom_n: vec3<f32>, wp: vec3<f32>, uv: vec2<f32>, map_n: vec3<f
   let t = dp2perp * duv1.x + dp1perp * duv2.x;
   let b = dp2perp * duv1.y + dp1perp * duv2.y;
   let invmax = inverseSqrt(max(max(dot(t, t), dot(b, b)), 1e-6));
-  let tn = map_n * 2.0 - 1.0;
+  let tn = map_n * 2.0 - vec3<f32>(1.0);
   let perturbed = t * (tn.x * invmax * 0.65) + b * (tn.y * invmax * 0.65) + geom_n * max(tn.z, 0.2);
   return normalize(perturbed);
 }
@@ -460,26 +460,7 @@ fn fs_wire_hdr(inp: VsOut) -> @location(0) vec4<f32> {
 }
 `;
 
-  const WGSL_POST = /* wgsl */ `
-struct PostUniforms {
-  screen_params: vec4<f32>,
-  tone_params: vec4<f32>,
-  vignette_aberration: vec4<f32>,
-  flags: vec4<u32>,
-};
-
-struct SsaoUniforms {
-  screen_params: vec4<f32>,
-  sample_params: vec4<f32>,
-  flags: vec4<u32>,
-};
-
-struct MotionBlurUniforms {
-  inv_view_proj: mat4x4<f32>,
-  prev_view_proj: mat4x4<f32>,
-  params: vec4<f32>,
-};
-
+  const WGSL_FULLSCREEN_VS = /* wgsl */ `
 struct FsOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) uv: vec2<f32>,
@@ -494,6 +475,14 @@ fn vs_full(@builtin(vertex_index) vid: u32) -> FsOut {
   out.uv = vec2<f32>(x, y);
   return out;
 }
+`;
+
+  const WGSL_SSAO = WGSL_FULLSCREEN_VS + /* wgsl */ `
+struct SsaoUniforms {
+  screen_params: vec4<f32>,
+  sample_params: vec4<f32>,
+  flags: vec4<u32>,
+};
 
 @group(0) @binding(0) var t_ssao_depth: texture_depth_2d;
 @group(0) @binding(1) var<uniform> ssao_u: SsaoUniforms;
@@ -520,7 +509,7 @@ fn fs_ssao(inp: FsOut) -> @location(0) vec4<f32> {
   let bias = ssao_u.screen_params.w * 2.4;
 
   var occ: f32 = 0.0;
-  let dirs = array<vec2<f32>, 8>(
+  var dirs = array<vec2<f32>, 8>(
     vec2<f32>( 1.0,  0.0), vec2<f32>(-1.0,  0.0),
     vec2<f32>( 0.0,  1.0), vec2<f32>( 0.0, -1.0),
     vec2<f32>( 0.707,  0.707), vec2<f32>(-0.707,  0.707),
@@ -540,6 +529,15 @@ fn fs_ssao(inp: FsOut) -> @location(0) vec4<f32> {
   let ao = pow(clamp(1.0 - (occ / 8.0) * ssao_u.sample_params.x * 0.78, 0.35, 1.0), ssao_u.sample_params.y);
   return vec4<f32>(ao, ao, ao, 1.0);
 }
+`;
+
+  const WGSL_BLOOM_EXTRACT = WGSL_FULLSCREEN_VS + /* wgsl */ `
+struct PostUniforms {
+  screen_params: vec4<f32>,
+  tone_params: vec4<f32>,
+  vignette_aberration: vec4<f32>,
+  flags: vec4<u32>,
+};
 
 @group(0) @binding(0) var t_in: texture_2d<f32>;
 @group(0) @binding(1) var s_lin: sampler;
@@ -547,7 +545,7 @@ fn fs_ssao(inp: FsOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_bloom_extract(inp: FsOut) -> @location(0) vec4<f32> {
-  let col = textureSample(t_in, s_lin, inp.uv).rgb;
+  let col = textureSampleLevel(t_in, s_lin, inp.uv, 0.0).rgb;
   let lum = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
   let thresh = pp.screen_params.z;
   let knee = max(0.08, thresh * 0.35);
@@ -556,7 +554,9 @@ fn fs_bloom_extract(inp: FsOut) -> @location(0) vec4<f32> {
   let scale = contrib / max(lum, 0.0001);
   return vec4<f32>(col * scale, 1.0);
 }
+`;
 
+  const WGSL_BLOOM_BLUR = WGSL_FULLSCREEN_VS + /* wgsl */ `
 @group(0) @binding(0) var t_blur: texture_2d<f32>;
 @group(0) @binding(1) var s_blur: sampler;
 @group(0) @binding(2) var<uniform> blur_dir: vec4<f32>;
@@ -564,13 +564,28 @@ fn fs_bloom_extract(inp: FsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_bloom_blur(inp: FsOut) -> @location(0) vec4<f32> {
   let step_uv = blur_dir.xy;
-  var acc = textureSample(t_blur, s_blur, inp.uv).rgb * 0.227027;
-  acc += textureSample(t_blur, s_blur, inp.uv + step_uv * 1.384615).rgb * 0.316216;
-  acc += textureSample(t_blur, s_blur, inp.uv - step_uv * 1.384615).rgb * 0.316216;
-  acc += textureSample(t_blur, s_blur, inp.uv + step_uv * 3.230769).rgb * 0.070270;
-  acc += textureSample(t_blur, s_blur, inp.uv - step_uv * 3.230769).rgb * 0.070270;
+  var acc = textureSampleLevel(t_blur, s_blur, inp.uv, 0.0).rgb * 0.227027;
+  acc += textureSampleLevel(t_blur, s_blur, inp.uv + step_uv * 1.384615, 0.0).rgb * 0.316216;
+  acc += textureSampleLevel(t_blur, s_blur, inp.uv - step_uv * 1.384615, 0.0).rgb * 0.316216;
+  acc += textureSampleLevel(t_blur, s_blur, inp.uv + step_uv * 3.230769, 0.0).rgb * 0.070270;
+  acc += textureSampleLevel(t_blur, s_blur, inp.uv - step_uv * 3.230769, 0.0).rgb * 0.070270;
   return vec4<f32>(acc, 1.0);
 }
+`;
+
+  const WGSL_COMPOSITE = WGSL_FULLSCREEN_VS + /* wgsl */ `
+struct PostUniforms {
+  screen_params: vec4<f32>,
+  tone_params: vec4<f32>,
+  vignette_aberration: vec4<f32>,
+  flags: vec4<u32>,
+};
+
+struct MotionBlurUniforms {
+  inv_view_proj: mat4x4<f32>,
+  prev_view_proj: mat4x4<f32>,
+  params: vec4<f32>,
+};
 
 @group(0) @binding(0) var t_hdr: texture_2d<f32>;
 @group(0) @binding(1) var t_bloom: texture_2d<f32>;
@@ -591,7 +606,7 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
 fn agx_contrast(x: vec3<f32>) -> vec3<f32> {
   let x2 = x * x;
   let x4 = x2 * x2;
-  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - vec3<f32>(0.00232);
 }
 
 fn agx_tonemap(col: vec3<f32>) -> vec3<f32> {
@@ -607,7 +622,7 @@ fn agx_tonemap(col: vec3<f32>) -> vec3<f32> {
   );
   var c = inset * max(col, vec3<f32>(0.0));
   c = clamp(log2(max(c, vec3<f32>(1e-6))), vec3<f32>(-12.47393), vec3<f32>(4.026069));
-  c = (c - vec3<f32>(-12.47393)) / (4.026069 + 12.47393);
+  c = (c - vec3<f32>(-12.47393)) * (1.0 / (4.026069 + 12.47393));
   c = agx_contrast(c);
   c = outset * max(c, vec3<f32>(0.0));
   return clamp(pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -616,36 +631,36 @@ fn agx_tonemap(col: vec3<f32>) -> vec3<f32> {
 fn sample_hdr_aa(uv: vec2<f32>) -> vec3<f32> {
   let ca = pc.vignette_aberration.z;
   let inv = pc.screen_params.xy;
-  let base_r = textureSample(t_hdr, s_post, uv + vec2<f32>(ca, 0.0)).r;
-  let base_g = textureSample(t_hdr, s_post, uv).g;
-  let base_b = textureSample(t_hdr, s_post, uv - vec2<f32>(ca, 0.0)).b;
+  let base_r = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>(ca, 0.0), 0.0).r;
+  let base_g = textureSampleLevel(t_hdr, s_post, uv, 0.0).g;
+  let base_b = textureSampleLevel(t_hdr, s_post, uv - vec2<f32>(ca, 0.0), 0.0).b;
   var hdr = vec3<f32>(base_r, base_g, base_b);
   let mode = pc.flags.y;
   if (mode == 2u) {
     // SMAA-style luma edge detection + orthogonal neighborhood blend.
-    let c_l = textureSample(t_hdr, s_post, uv + vec2<f32>(-inv.x, 0.0)).rgb;
-    let c_r = textureSample(t_hdr, s_post, uv + vec2<f32>( inv.x, 0.0)).rgb;
-    let c_u = textureSample(t_hdr, s_post, uv + vec2<f32>(0.0, -inv.y)).rgb;
-    let c_d = textureSample(t_hdr, s_post, uv + vec2<f32>(0.0,  inv.y)).rgb;
+    let c_l = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>(-inv.x, 0.0), 0.0).rgb;
+    let c_r = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>( inv.x, 0.0), 0.0).rgb;
+    let c_u = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>(0.0, -inv.y), 0.0).rgb;
+    let c_d = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>(0.0,  inv.y), 0.0).rgb;
     let lm = luma(hdr);
     let edge_h = abs(lm - luma(c_l)) + abs(lm - luma(c_r));
     let edge_v = abs(lm - luma(c_u)) + abs(lm - luma(c_d));
     if (max(edge_h, edge_v) > 0.06) {
       let w_h = clamp(edge_v / max(edge_h + edge_v, 0.001), 0.0, 1.0);
       let blend_dir = mix(vec2<f32>(inv.x, 0.0), vec2<f32>(0.0, inv.y), step(edge_h, edge_v));
-      let s1 = textureSample(t_hdr, s_post, uv + blend_dir * 0.5).rgb;
-      let s2 = textureSample(t_hdr, s_post, uv - blend_dir * 0.5).rgb;
-      let s3 = textureSample(t_hdr, s_post, uv + blend_dir * 1.5).rgb;
-      let s4 = textureSample(t_hdr, s_post, uv - blend_dir * 1.5).rgb;
+      let s1 = textureSampleLevel(t_hdr, s_post, uv + blend_dir * 0.5, 0.0).rgb;
+      let s2 = textureSampleLevel(t_hdr, s_post, uv - blend_dir * 0.5, 0.0).rgb;
+      let s3 = textureSampleLevel(t_hdr, s_post, uv + blend_dir * 1.5, 0.0).rgb;
+      let s4 = textureSampleLevel(t_hdr, s_post, uv - blend_dir * 1.5, 0.0).rgb;
       let sm = hdr * 0.44 + (s1 + s2) * 0.20 + (s3 + s4) * 0.08;
       hdr = mix(hdr, sm, clamp(max(edge_h, edge_v) * 1.6 * max(w_h, 0.45), 0.0, 0.85));
     }
   } else if (mode == 1u) {
     // Classic FXAA neighborhood span filter.
-    let nw = textureSample(t_hdr, s_post, uv + vec2<f32>(-inv.x, -inv.y)).rgb;
-    let ne = textureSample(t_hdr, s_post, uv + vec2<f32>(inv.x, -inv.y)).rgb;
-    let sw = textureSample(t_hdr, s_post, uv + vec2<f32>(-inv.x, inv.y)).rgb;
-    let se = textureSample(t_hdr, s_post, uv + vec2<f32>(inv.x, inv.y)).rgb;
+    let nw = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>(-inv.x, -inv.y), 0.0).rgb;
+    let ne = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>(inv.x, -inv.y), 0.0).rgb;
+    let sw = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>(-inv.x, inv.y), 0.0).rgb;
+    let se = textureSampleLevel(t_hdr, s_post, uv + vec2<f32>(inv.x, inv.y), 0.0).rgb;
     let lm = luma(hdr);
     let lnw = luma(nw); let lne = luma(ne); let lsw = luma(sw); let lse = luma(se);
     let lmin = min(lm, min(min(lnw, lne), min(lsw, lse)));
@@ -656,8 +671,8 @@ fn sample_hdr_aa(uv: vec2<f32>) -> vec3<f32> {
       let rcp = 1.0 / (min(abs(dir_raw.x), abs(dir_raw.y)) + reduce);
       let span = pc.tone_params.z;
       let dir = clamp(dir_raw * rcp, vec2<f32>(-span), vec2<f32>(span)) * inv;
-      let a = 0.5 * (textureSample(t_hdr, s_post, uv + dir * (1.0 / 3.0 - 0.5)).rgb + textureSample(t_hdr, s_post, uv + dir * (2.0 / 3.0 - 0.5)).rgb);
-      let b = a * 0.5 + 0.25 * (textureSample(t_hdr, s_post, uv + dir * -0.5).rgb + textureSample(t_hdr, s_post, uv + dir * 0.5).rgb);
+      let a = 0.5 * (textureSampleLevel(t_hdr, s_post, uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb + textureSampleLevel(t_hdr, s_post, uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb);
+      let b = a * 0.5 + 0.25 * (textureSampleLevel(t_hdr, s_post, uv + dir * -0.5, 0.0).rgb + textureSampleLevel(t_hdr, s_post, uv + dir * 0.5, 0.0).rgb);
       let lb = luma(b);
       hdr = select(b, a, lb < lmin || lb > lmax);
     }
@@ -674,8 +689,8 @@ fn fs_composite(inp: FsOut) -> @location(0) vec4<f32> {
     let d = textureLoad(t_mb_depth, px, 0);
     let ndc = vec4<f32>(inp.uv.x * 2.0 - 1.0, 1.0 - inp.uv.y * 2.0, d, 1.0);
     let wp = mb.inv_view_proj * ndc;
-    let prev_clip = mb.prev_view_proj * (wp / max(abs(wp.w), 0.0001));
-    let prev_ndc = prev_clip.xy / max(abs(prev_clip.w), 0.0001);
+    let prev_clip = mb.prev_view_proj * (wp * (1.0 / max(abs(wp.w), 0.0001)));
+    let prev_ndc = prev_clip.xy * (1.0 / max(abs(prev_clip.w), 0.0001));
     let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
     var vel = (inp.uv - prev_uv) * mb.params.x;
     let vl = length(vel);
@@ -684,15 +699,15 @@ fn fs_composite(inp: FsOut) -> @location(0) vec4<f32> {
       var acc = hdr;
       for (var i: i32 = 1; i < 6; i = i + 1) {
         let t = f32(i) / 5.0 - 0.5;
-        acc += textureSample(t_hdr, s_post, clamp(inp.uv + vel * t, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+        acc += textureSampleLevel(t_hdr, s_post, clamp(inp.uv + vel * t, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
       }
-      hdr = acc / 6.0;
+      hdr = acc * (1.0 / 6.0);
     }
   }
-  let ao = textureSample(t_ssao, s_post, inp.uv).r;
+  let ao = textureSampleLevel(t_ssao, s_post, inp.uv, 0.0).r;
   hdr *= ao;
   if (pc.flags.x != 0u) {
-    hdr += textureSample(t_bloom, s_post, inp.uv).rgb * pc.screen_params.w;
+    hdr += textureSampleLevel(t_bloom, s_post, inp.uv, 0.0).rgb * pc.screen_params.w;
   }
   let exposed = hdr * pc.tone_params.x;
   var mapped = select(aces_tonemap(exposed), agx_tonemap(exposed), pc.flags.z == 1u);
@@ -927,6 +942,705 @@ fn vs_2d(inp: VsIn2d) -> VsOut2d {
 @fragment
 fn fs_2d(inp: VsOut2d) -> @location(0) vec4<f32> {
   return inp.color;
+}
+`;
+
+  const MOTE_UNIFORMS_SIZE = 256;
+  const MOTE_PAGE_SIZE = 64;
+  const MOTE_SPLAT_SIZE = 32;
+  const MOTE_HULL_SIZE = 32;
+  const MOTE_MAX_TIES = 131072;
+  const MOTE_MAX_W = 1280;
+  const MOTE_MAX_H = 720;
+
+  const WGSL_MOTE_COMMON = /* wgsl */ `
+struct MoteUniforms {
+  eye_at_focal: vec4<i32>,
+  eye_rest_unit: vec4<f32>,
+  right_width: vec4<f32>,
+  up_height: vec4<f32>,
+  ahead_near: vec4<f32>,
+  sun_radius: vec4<f32>,
+  middle_exposure: vec4<f32>,
+  shift_blend_haze: vec4<f32>,
+  prev_right_bounce: vec4<f32>,
+  prev_up_time: vec4<f32>,
+  prev_ahead_detail: vec4<f32>,
+  eye_delta_prad: vec4<f32>,
+  counts: vec4<u32>,
+  meta: vec4<u32>,
+  sky_zenith_hfar: vec4<f32>,
+  sky_horizon_sp: vec4<f32>,
+};
+
+struct MotePage {
+  origin_size: vec4<i32>,
+  centre_reach: vec4<f32>,
+  axis_spread: vec4<f32>,
+  spacing_slide_cnt: vec4<u32>,
+};
+
+struct MoteSplat {
+  place_slide: u32,
+  normal_rough: u32,
+  colour_bend: u32,
+  elder_look: u32,
+  page_idx: u32,
+  light_ao: u32,
+  flags: u32,
+  reserved: u32,
+};
+
+struct MoteHull {
+  min_rel: vec4<f32>,
+  max_rel: vec4<f32>,
+};
+
+struct MoteTie {
+  px: u32,
+  id_put: u32,
+  key: u32,
+  pad: u32,
+};
+
+const MOTE_PUT: u32 = 0x80000000u;
+const MOTE_ID_MASK: u32 = 0x7FFFFFFFu;
+const MOTE_MAX_TIES_U: u32 = 131072u;
+
+const MOTE_FLAG_PLAIN_LIGHT: u32 = 1u;
+const MOTE_FLAG_NO_SHADOWS: u32 = 2u;
+const MOTE_FLAG_NO_CLOSING: u32 = 4u;
+const MOTE_FLAG_NO_FILTER: u32 = 8u;
+const MOTE_FLAG_NO_SLIDING: u32 = 16u;
+const MOTE_FLAG_MAGENTA_SKY: u32 = 32u;
+const MOTE_FLAG_SHOW_PAGES: u32 = 64u;
+const MOTE_FLAG_COLOURED_BOUNCE: u32 = 128u;
+const MOTE_FLAG_TWELVE_BANDS: u32 = 256u;
+const MOTE_FLAG_TEMPORAL_AA: u32 = 512u;
+
+fn mote_hash(v: u32) -> u32 {
+  var s: u32 = v * 747796405u + 2891336453u;
+  var w: u32 = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+  return (w >> 22u) ^ w;
+}
+
+fn mote_unpack_local(w0: u32) -> vec3<f32> {
+  let lx = f32(w0 & 255u) * (1.0 / 255.0);
+  let ly = f32((w0 >> 8u) & 255u) * (1.0 / 255.0);
+  let lz = f32((w0 >> 16u) & 255u) * (1.0 / 255.0);
+  return vec3<f32>(lx, ly, lz);
+}
+
+fn mote_unpack_slide(w0: u32) -> f32 {
+  let raw = i32((w0 >> 24u) & 255u);
+  let s = select(raw, raw - 256, raw >= 128);
+  return f32(s) * (2.5 / 127.0);
+}
+
+fn mote_unpack_normal(w1: u32) -> vec3<f32> {
+  let ox = f32(w1 & 4095u) * (2.0 / 4095.0) - 1.0;
+  let oy = f32((w1 >> 12u) & 4095u) * (2.0 / 4095.0) - 1.0;
+  let nz = 1.0 - abs(ox) - abs(oy);
+  var tx = ox;
+  var ty = oy;
+  if (nz < 0.0) {
+    tx = (1.0 - abs(oy)) * select(-1.0, 1.0, ox >= 0.0);
+    ty = (1.0 - abs(ox)) * select(-1.0, 1.0, oy >= 0.0);
+  }
+  return normalize(vec3<f32>(tx, ty, nz));
+}
+
+fn mote_unpack_rough(w1: u32) -> f32 {
+  return f32((w1 >> 24u) & 15u) * (1.0 / 15.0);
+}
+
+fn mote_unpack_elder_rough(w1: u32) -> f32 {
+  return f32((w1 >> 28u) & 15u) * (1.0 / 15.0);
+}
+
+fn mote_unpack_colour(w2: u32) -> vec3<f32> {
+  let sr = f32(w2 & 255u) * (1.0 / 255.0);
+  let sg = f32((w2 >> 8u) & 255u) * (1.0 / 255.0);
+  let sb = f32((w2 >> 16u) & 255u) * (1.0 / 255.0);
+  return vec3<f32>(sr * sr, sg * sg, sb * sb);
+}
+
+fn mote_unpack_bend(w2: u32) -> f32 {
+  return f32((w2 >> 24u) & 15u) * (1.0 / 15.0);
+}
+
+fn mote_unpack_elder_lean(w3: u32) -> vec2<f32> {
+  let lx = f32(w3 & 127u) * (2.0 / 127.0) - 1.0;
+  let ly = f32((w3 >> 7u) & 127u) * (2.0 / 127.0) - 1.0;
+  return vec2<f32>(lx, ly);
+}
+
+fn mote_unpack_elder_tint(w3: u32) -> vec3<f32> {
+  let tr = f32((w3 >> 14u) & 63u) * (2.0 / 63.0) - 1.0;
+  let tg = f32((w3 >> 20u) & 63u) * (2.0 / 63.0) - 1.0;
+  let tb = f32((w3 >> 26u) & 63u) * (2.0 / 63.0) - 1.0;
+  return vec3<f32>(tr, tg, tb) * 0.25;
+}
+
+fn mote_splat_world_rel(u: MoteUniforms, pg: MotePage, sp: MoteSplat) -> vec3<f32> {
+  let unit = u.eye_rest_unit.w;
+  let diff_cell = vec3<f32>(pg.origin_size.xyz - u.eye_at_focal.xyz);
+  let p_size = bitcast<f32>(pg.origin_size.w);
+  let local = mote_unpack_local(sp.place_slide) * p_size;
+  var p = diff_cell * unit - u.eye_rest_unit.xyz + local;
+  if ((u.counts.x & MOTE_FLAG_NO_SLIDING) == 0u) {
+    let slide_amt = mote_unpack_slide(sp.place_slide) * bitcast<f32>(pg.spacing_slide_cnt.x) * bitcast<f32>(pg.spacing_slide_cnt.y);
+    p = p + mote_unpack_normal(sp.normal_rough) * slide_amt;
+  }
+  return p;
+}
+
+fn mote_world_pos(u: MoteUniforms, p_rel: vec3<f32>) -> vec3<f32> {
+  let unit = u.eye_rest_unit.w;
+  return vec3<f32>(u.eye_at_focal.xyz) * unit + u.eye_rest_unit.xyz + p_rel;
+}
+`;
+
+  const WGSL_MOTE_CLEAR = WGSL_MOTE_COMMON + /* wgsl */ `
+@group(0) @binding(0) var<uniform> u: MoteUniforms;
+@group(0) @binding(1) var<storage, read_write> seen: array<u32>;
+@group(0) @binding(2) var<storage, read_write> hull_depth: array<u32>;
+@group(0) @binding(3) var<storage, read_write> tie_count: array<u32>;
+
+@compute @workgroup_size(64)
+fn cs_mote_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let px_count = u32(u.right_width.w) * u32(u.up_height.w);
+  let idx = gid.x;
+  if (idx == 0u) {
+    tie_count[0] = 0u;
+  }
+  if (idx >= px_count) {
+    return;
+  }
+  seen[idx * 2u] = 0u;
+  seen[idx * 2u + 1u] = 0u;
+  hull_depth[idx] = 0u;
+}
+`;
+
+  const WGSL_MOTE_HULL = WGSL_MOTE_COMMON + /* wgsl */ `
+@group(0) @binding(0) var<uniform> u: MoteUniforms;
+@group(0) @binding(1) var<storage, read> hulls: array<MoteHull>;
+@group(0) @binding(2) var<storage, read_write> hull_depth: array<atomic<u32>>;
+
+@compute @workgroup_size(64)
+fn cs_mote_hull(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx = gid.x;
+  if (idx >= u.counts.w) {
+    return;
+  }
+  let h = hulls[idx];
+  let unit = u.eye_rest_unit.w;
+  let eye_w = vec3<f32>(u.eye_at_focal.xyz) * unit + u.eye_rest_unit.xyz;
+  let bmin = h.min_rel.xyz - eye_w;
+  let bmax = h.max_rel.xyz - eye_w;
+  let focal = bitcast<f32>(u.eye_at_focal.w);
+  let wf = u.right_width.w;
+  let hf = u.up_height.w;
+  let near_z = u.ahead_near.w;
+
+  var sx_min: f32 = wf;
+  var sx_max: f32 = 0.0;
+  var sy_min: f32 = hf;
+  var sy_max: f32 = 0.0;
+  var z_min: f32 = 1e9;
+  var z_max: f32 = 0.0;
+  var any_front: bool = false;
+
+  for (var c: u32 = 0u; c < 8u; c = c + 1u) {
+    let cx = select(bmin.x, bmax.x, (c & 1u) != 0u);
+    let cy = select(bmin.y, bmax.y, (c & 2u) != 0u);
+    let cz = select(bmin.z, bmax.z, (c & 4u) != 0u);
+    let p = vec3<f32>(cx, cy, cz);
+    let zc = dot(p, u.ahead_near.xyz);
+    if (zc <= near_z) {
+      return;
+    }
+    any_front = true;
+    let inv_z = 1.0 / zc;
+    let sx = wf * 0.5 + dot(p, u.right_width.xyz) * focal * inv_z;
+    let sy = hf * 0.5 - dot(p, u.up_height.xyz) * focal * inv_z;
+    sx_min = min(sx_min, sx);
+    sx_max = max(sx_max, sx);
+    sy_min = min(sy_min, sy);
+    sy_max = max(sy_max, sy);
+    z_min = min(z_min, zc);
+    z_max = max(z_max, zc);
+  }
+  if (!any_front || z_max <= near_z) {
+    return;
+  }
+  // Inset slightly so surface splats sitting on the outer faces never self-occlude.
+  let ix0 = i32(clamp(floor(sx_min + 2.0), 0.0, wf - 1.0));
+  let ix1 = i32(clamp(ceil(sx_max - 2.0), 0.0, wf - 1.0));
+  let iy0 = i32(clamp(floor(sy_min + 2.0), 0.0, hf - 1.0));
+  let iy1 = i32(clamp(ceil(sy_max - 2.0), 0.0, hf - 1.0));
+  if (ix0 > ix1 || iy0 > iy1) {
+    return;
+  }
+  // Cap per-box raster loop to keep worst-case frame times strictly bounded.
+  if ((ix1 - ix0 + 1) * (iy1 - iy0 + 1) > 49152) {
+    return;
+  }
+  let wi = i32(wf);
+  let far_key = bitcast<u32>(1.0 / z_max);
+  for (var py: i32 = iy0; py <= iy1; py = py + 1) {
+    let row = py * wi;
+    for (var px: i32 = ix0; px <= ix1; px = px + 1) {
+      atomicMax(&hull_depth[u32(row + px)], far_key);
+    }
+  }
+}
+`;
+
+  const WGSL_MOTE_SPLAT = WGSL_MOTE_COMMON + /* wgsl */ `
+@group(0) @binding(0) var<uniform> u: MoteUniforms;
+@group(0) @binding(1) var<storage, read> pages: array<MotePage>;
+@group(0) @binding(2) var<storage, read> splats: array<MoteSplat>;
+@group(0) @binding(3) var<storage, read> hull_depth: array<u32>;
+@group(0) @binding(4) var<storage, read_write> seen: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> ties: array<MoteTie>;
+@group(0) @binding(6) var<storage, read_write> tie_count: array<atomic<u32>>;
+
+@compute @workgroup_size(64)
+fn cs_mote_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let id = gid.x;
+  if (id >= u.counts.y) {
+    return;
+  }
+  let sp = splats[id];
+  let pg = pages[sp.page_idx];
+  let p_rel = mote_splat_world_rel(u, pg, sp);
+  let n_w = mote_unpack_normal(sp.normal_rough);
+  // Subtle backface culling on oriented splats (keep grazing edges for silhouettes).
+  if (dot(n_w, p_rel) > 0.25 * length(p_rel)) {
+    return;
+  }
+  let zc = dot(p_rel, u.ahead_near.xyz);
+  let near_z = u.ahead_near.w;
+  if (zc <= near_z) {
+    return;
+  }
+  let focal = bitcast<f32>(u.eye_at_focal.w);
+  let wf = u.right_width.w;
+  let hf = u.up_height.w;
+  let inv_z = 1.0 / zc;
+  let sx = wf * 0.5 + dot(p_rel, u.right_width.xyz) * focal * inv_z + u.shift_blend_haze.x;
+  let sy = hf * 0.5 - dot(p_rel, u.up_height.xyz) * focal * inv_z + u.shift_blend_haze.y;
+
+  let spacing = bitcast<f32>(pg.spacing_slide_cnt.x);
+  let radius_w = spacing * u.sun_radius.w;
+  let bend = mote_unpack_bend(sp.colour_bend);
+  let rad_px = clamp(radius_w * focal * inv_z, 0.85, 22.0);
+
+  let x0 = i32(clamp(floor(sx - rad_px), 0.0, wf - 1.0));
+  let x1 = i32(clamp(ceil(sx + rad_px), 0.0, wf - 1.0));
+  let y0 = i32(clamp(floor(sy - rad_px), 0.0, hf - 1.0));
+  let y1 = i32(clamp(ceil(sy + rad_px), 0.0, hf - 1.0));
+  if (sx + rad_px < 0.0 || sx - rad_px >= wf || sy + rad_px < 0.0 || sy - rad_px >= hf) {
+    return;
+  }
+
+  let wi = i32(wf);
+  let id_put = id | MOTE_PUT;
+  let inv_rad2 = 1.0 / max(rad_px * rad_px, 0.25);
+
+  for (var py: i32 = y0; py <= y1; py = py + 1) {
+    let dy = f32(py) + 0.5 - sy;
+    let row = py * wi;
+    for (var px: i32 = x0; px <= x1; px = px + 1) {
+      let dx = f32(px) + 0.5 - sx;
+      let r2 = (dx * dx + dy * dy) * inv_rad2;
+      if (r2 > 1.0) {
+        continue;
+      }
+      // Curved sphere-cap depth offset using packed own_bend (0 = flat disc, >0 = rounded dome).
+      let dome = sqrt(max(0.0, 1.0 - r2)) * bend * radius_w * 0.35;
+      let z_hit = max(near_z, zc - dome);
+      let key = bitcast<u32>(1.0 / z_hit);
+      let pidx = u32(row + px);
+
+      if (key < hull_depth[pidx]) {
+        continue;
+      }
+      let base = pidx * 2u;
+      if (atomicLoad(&seen[base + 1u]) > key) {
+        continue;
+      }
+      let before = atomicMax(&seen[base + 1u], key);
+      if (before > key) {
+        continue;
+      }
+      if (before == key) {
+        let ti = atomicAdd(&tie_count[0], 1u);
+        if (ti < MOTE_MAX_TIES_U) {
+          ties[ti] = MoteTie(pidx, id_put, key, 0u);
+        }
+        continue;
+      }
+      // Lock-free CAS update of winning splat id while nearness still equals key.
+      var tries: u32 = 0u;
+      loop {
+        if (atomicLoad(&seen[base + 1u]) != key || tries >= 8u) {
+          break;
+        }
+        let cur = atomicLoad(&seen[base]);
+        let res = atomicCompareExchangeWeak(&seen[base], cur, id_put);
+        if (res.exchanged) {
+          break;
+        }
+        tries = tries + 1u;
+      }
+    }
+  }
+}
+`;
+
+  const WGSL_MOTE_TIES = WGSL_MOTE_COMMON + /* wgsl */ `
+@group(0) @binding(0) var<uniform> u: MoteUniforms;
+@group(0) @binding(1) var<storage, read_write> seen: array<atomic<u32>>;
+@group(0) @binding(2) var<storage, read> ties: array<MoteTie>;
+@group(0) @binding(3) var<storage, read> tie_count: array<u32>;
+
+@compute @workgroup_size(64)
+fn cs_mote_ties(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let count = min(tie_count[0], MOTE_MAX_TIES_U);
+  let i = gid.x;
+  if (i >= count) {
+    return;
+  }
+  let t = ties[i];
+  let base = t.px * 2u;
+  if (atomicLoad(&seen[base + 1u]) == t.key) {
+    atomicMax(&seen[base], t.id_put);
+  }
+}
+`;
+
+  const WGSL_MOTE_SHADE = WGSL_MOTE_COMMON + /* wgsl */ `
+@group(0) @binding(0) var<uniform> u: MoteUniforms;
+@group(0) @binding(1) var<storage, read> pages: array<MotePage>;
+@group(0) @binding(2) var<storage, read> splats: array<MoteSplat>;
+@group(0) @binding(3) var<storage, read> seen: array<u32>;
+@group(0) @binding(4) var<storage, read> chart_height: array<f32>;
+@group(0) @binding(5) var<storage, read> chart_albedo: array<u32>;
+@group(0) @binding(6) var<storage, read_write> hdr_buf: array<vec4<f32>>;
+
+fn sample_chart_h(wx: f32, wz: f32) -> f32 {
+  let res = f32(u.meta.y);
+  let ext = bitcast<f32>(u.meta.z);
+  let uvx = clamp((wx + ext * 0.5) * (1.0 / ext), 0.0, 0.999);
+  let uvz = clamp((wz + ext * 0.5) * (1.0 / ext), 0.0, 0.999);
+  let ix = u32(uvx * res);
+  let iz = u32(uvz * res);
+  return chart_height[iz * u.meta.y + ix];
+}
+
+fn sample_chart_rgb(wx: f32, wz: f32) -> vec3<f32> {
+  let res = f32(u.meta.y);
+  let ext = bitcast<f32>(u.meta.z);
+  let uvx = clamp((wx + ext * 0.5) * (1.0 / ext), 0.0, 0.999);
+  let uvz = clamp((wz + ext * 0.5) * (1.0 / ext), 0.0, 0.999);
+  let ix = u32(uvx * res);
+  let iz = u32(uvz * res);
+  let p = chart_albedo[iz * u.meta.y + ix];
+  return vec3<f32>(f32(p & 255u), f32((p >> 8u) & 255u), f32((p >> 16u) & 255u)) * (1.0 / 255.0);
+}
+
+fn mote_shadow(wpos: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+  if ((u.counts.x & MOTE_FLAG_NO_SHADOWS) != 0u) {
+    return 1.0;
+  }
+  var occ: f32 = 0.0;
+  for (var s: u32 = 1u; s <= 10u; s = s + 1u) {
+    let dist = f32(s) * 0.72;
+    let p = wpos + sun_dir * dist;
+    let ch = sample_chart_h(p.x, p.z);
+    let diff = ch - (p.y + 0.24);
+    if (diff > 0.0) {
+      occ = max(occ, clamp(diff * 1.15, 0.0, 1.0));
+    }
+  }
+  return mix(1.0, 0.22, occ);
+}
+
+fn mote_sky(dir: vec3<f32>) -> vec3<f32> {
+  if ((u.counts.x & MOTE_FLAG_MAGENTA_SKY) != 0u) {
+    return vec3<f32>(1.0, 0.0, 1.0);
+  }
+  let y = clamp(dir.y, 0.0, 1.0);
+  let t = sqrt(y);
+  var col = mix(u.sky_horizon_sp.xyz, u.sky_zenith_hfar.xyz, t);
+  let sun_dir = normalize(u.sun_radius.xyz);
+  let sdot = max(1e-5, dot(dir, sun_dir));
+  let mie = pow(sdot, 10.0) * 0.45 + pow(sdot, 96.0) * 2.2;
+  let disc = smoothstep(0.9991, 0.9997, sdot) * 8.0;
+  let sun_tint = mix(vec3<f32>(1.0, 0.48, 0.24), vec3<f32>(1.0, 0.94, 0.84), clamp(sun_dir.y * 2.2, 0.0, 1.0));
+  col = col + sun_tint * (mie + disc);
+  return col;
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_mote_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = u32(u.right_width.w);
+  let h = u32(u.up_height.w);
+  if (gid.x >= w || gid.y >= h) {
+    return;
+  }
+  let px = i32(gid.x);
+  let py = i32(gid.y);
+  let wi = i32(w);
+  let hi = i32(h);
+  let pidx = gid.y * w + gid.x;
+
+  var raw_id = seen[pidx * 2u];
+  var near_bits = seen[pidx * 2u + 1u];
+
+  // Gap closing: heal 1px pinholes surrounded by >= 3 neighbor splats.
+  if ((raw_id & MOTE_PUT) == 0u && (u.counts.x & MOTE_FLAG_NO_CLOSING) == 0u) {
+    var offs = array<vec2<i32>, 8>(
+      vec2<i32>(-1, 0), vec2<i32>(1, 0), vec2<i32>(0, -1), vec2<i32>(0, 1),
+      vec2<i32>(-1, -1), vec2<i32>(1, -1), vec2<i32>(-1, 1), vec2<i32>(1, 1)
+    );
+    var hits: u32 = 0u;
+    var best_k: u32 = 0u;
+    var best_id: u32 = 0u;
+    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+      let nx = px + offs[i].x;
+      let ny = py + offs[i].y;
+      if (nx < 0 || ny < 0 || nx >= wi || ny >= hi) {
+        continue;
+      }
+      let nidx = u32(ny * wi + nx);
+      let nid = seen[nidx * 2u];
+      if ((nid & MOTE_PUT) != 0u) {
+        hits = hits + 1u;
+        let nk = seen[nidx * 2u + 1u];
+        if (nk > best_k) {
+          best_k = nk;
+          best_id = nid;
+        }
+      }
+    }
+    if (hits >= 3u) {
+      raw_id = best_id;
+      near_bits = best_k;
+    }
+  }
+
+  let wf = u.right_width.w;
+  let hf = u.up_height.w;
+  let focal = bitcast<f32>(u.eye_at_focal.w);
+  let nx_r = (f32(gid.x) + 0.5 - wf * 0.5) * (1.0 / focal);
+  let ny_r = (hf * 0.5 - (f32(gid.y) + 0.5)) * (1.0 / focal);
+  let ray_dir = normalize(u.ahead_near.xyz + u.right_width.xyz * nx_r + u.up_height.xyz * ny_r);
+
+  if ((raw_id & MOTE_PUT) == 0u) {
+    hdr_buf[pidx] = vec4<f32>(mote_sky(ray_dir), 1e6);
+    return;
+  }
+
+  let id = raw_id & MOTE_ID_MASK;
+  let sp = splats[id];
+  let pg = pages[sp.page_idx];
+  let p_rel = mote_splat_world_rel(u, pg, sp);
+  let wpos = mote_world_pos(u, p_rel);
+  let z_dist = max(u.ahead_near.w, 1.0 / max(bitcast<f32>(near_bits), 1e-6));
+
+  var n = mote_unpack_normal(sp.normal_rough);
+  let slide = bitcast<f32>(pg.spacing_slide_cnt.y);
+  let lean = mote_unpack_elder_lean(sp.elder_look);
+  if ((u.counts.x & MOTE_FLAG_NO_SLIDING) == 0u) {
+    n = normalize(n + vec3<f32>(lean.x, 0.0, lean.y) * (slide * 0.45));
+  }
+  var albedo = mote_unpack_colour(sp.colour_bend) + mote_unpack_elder_tint(sp.elder_look) * slide;
+  albedo = clamp(albedo, vec3<f32>(0.01), vec3<f32>(1.0));
+  var rough = mix(mote_unpack_rough(sp.normal_rough), mote_unpack_elder_rough(sp.normal_rough), slide);
+  rough = clamp(rough, 0.06, 0.98);
+
+  if ((u.counts.x & MOTE_FLAG_SHOW_PAGES) != 0u) {
+    let ph = mote_hash(sp.page_idx + 17u);
+    albedo = vec3<f32>(
+      f32(ph & 255u),
+      f32((ph >> 8u) & 255u),
+      f32((ph >> 16u) & 255u)
+    ) * (1.0 / 255.0);
+  }
+
+  let sun_dir = normalize(u.sun_radius.xyz);
+  let view_dir = -ray_dir;
+  let ao = f32(sp.light_ao & 255u) * (1.0 / 255.0);
+  var col = albedo;
+
+  if ((u.counts.x & MOTE_FLAG_PLAIN_LIGHT) == 0u) {
+    let ndl = max(0.0, dot(n, sun_dir));
+    let shadow = select(0.28, mote_shadow(wpos, sun_dir), ndl > 0.01);
+    let sun_tint = mix(vec3<f32>(1.0, 0.56, 0.30), vec3<f32>(1.0, 0.96, 0.88), clamp(sun_dir.y * 2.2, 0.0, 1.0));
+
+    // GGX microfacet specular lobe for glossy marbles & snow sparkle.
+    let hvec = normalize(sun_dir + view_dir + vec3<f32>(0.0, 1e-5, 0.0));
+    let ndh = max(0.0, dot(n, hvec));
+    let ndv = max(0.001, dot(n, view_dir));
+    let a = rough * rough;
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    let d_ggx = a2 * (1.0 / max(3.14159265 * denom * denom, 0.0001));
+    let fres = 0.04 + 0.96 * pow(max(1e-5, 1.0 - max(0.0, dot(hvec, view_dir))), 5.0);
+    let spec = sun_tint * (d_ggx * fres * ndl * shadow * 0.25 * (1.0 / max(ndv, 0.25)));
+
+    let sky_f = clamp(0.5 + n.y * 0.5, 0.0, 1.0) * ao;
+    let sky_amb = mix(u.sky_horizon_sp.xyz, u.sky_zenith_hfar.xyz, sky_f) * (sky_f * 0.48);
+
+    var bounce_col = vec3<f32>(0.14);
+    if ((u.counts.x & MOTE_FLAG_COLOURED_BOUNCE) != 0u) {
+      let c_rgb = sample_chart_rgb(wpos.x, wpos.z);
+      bounce_col = c_rgb * (u.prev_right_bounce.w * 1.15);
+    }
+    let ground_f = clamp(0.5 - n.y * 0.5, 0.0, 1.0) * ao;
+    let direct = sun_tint * (ndl * shadow * 1.65);
+    col = albedo * (direct + sky_amb + bounce_col * ground_f) + spec;
+
+    // Aerial perspective Rayleigh/Mie haze.
+    let haze_d = 1.0 - exp(-z_dist * u.shift_blend_haze.w);
+    let fog_col = mix(u.sky_horizon_sp.xyz * 0.78, sun_tint * 0.85, pow(max(1e-5, dot(ray_dir, sun_dir)), 6.0) * 0.35);
+    if ((u.counts.x & MOTE_FLAG_TWELVE_BANDS) != 0u) {
+      let band = vec3<f32>(0.92, 1.0, 1.10);
+      col = mix(col, fog_col * band, clamp(haze_d, 0.0, 0.88));
+    } else {
+      col = mix(col, fog_col, clamp(haze_d, 0.0, 0.88));
+    }
+  }
+  hdr_buf[pidx] = vec4<f32>(col, z_dist);
+}
+`;
+
+  const WGSL_MOTE_FILTER = WGSL_MOTE_COMMON + /* wgsl */ `
+@group(0) @binding(0) var<uniform> u: MoteUniforms;
+@group(0) @binding(1) var<storage, read> hdr_buf: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> hist_in: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> hist_out: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> out_buf: array<u32>;
+
+fn mote_agx(c: vec3<f32>) -> vec3<f32> {
+  let x = max(c, vec3<f32>(0.0));
+  let mapped = (x * (2.51 * x + vec3<f32>(0.03))) * (vec3<f32>(1.0) / (x * (2.43 * x + vec3<f32>(0.59)) + vec3<f32>(0.14)));
+  return pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_mote_filter(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w = u32(u.right_width.w);
+  let h = u32(u.up_height.w);
+  if (gid.x >= w || gid.y >= h) {
+    return;
+  }
+  let wi = i32(w);
+  let hi = i32(h);
+  let px = i32(gid.x);
+  let py = i32(gid.y);
+  let pidx = gid.y * w + gid.x;
+
+  let center = hdr_buf[pidx];
+  var filtered = center.rgb;
+  var nmin = center.rgb;
+  var nmax = center.rgb;
+
+  // Depth-aware bilateral neighborhood filter.
+  let filter_on = (u.counts.x & MOTE_FLAG_NO_FILTER) == 0u;
+  if (filter_on || (u.counts.x & MOTE_FLAG_TEMPORAL_AA) != 0u) {
+    var acc = center.rgb;
+    var wsum: f32 = 1.0;
+    let dz_tol = max(0.25, center.a * 0.08);
+    for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+      let ny = clamp(py + oy, 0, hi - 1);
+      for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+        if (ox == 0 && oy == 0) {
+          continue;
+        }
+        let nx = clamp(px + ox, 0, wi - 1);
+        let smp = hdr_buf[u32(ny * wi + nx)];
+        nmin = min(nmin, smp.rgb);
+        nmax = max(nmax, smp.rgb);
+        if (filter_on) {
+          let dz = abs(smp.a - center.a);
+          let wt = exp(-(dz * dz) * (1.0 / (dz_tol * dz_tol))) * select(0.32, 0.55, ox == 0 || oy == 0);
+          acc = acc + smp.rgb * wt;
+          wsum = wsum + wt;
+        }
+      }
+    }
+    if (filter_on) {
+      filtered = acc * (1.0 / wsum);
+    }
+  }
+
+  // Temporal accumulation with camera reprojection & anti-ghosting clamp.
+  var final_hdr = filtered;
+  if ((u.counts.x & MOTE_FLAG_TEMPORAL_AA) != 0u && u.meta.x > 1u && center.a < 1e5) {
+    let wf = u.right_width.w;
+    let hf = u.up_height.w;
+    let focal = bitcast<f32>(u.eye_at_focal.w);
+    let nx_r = (f32(gid.x) + 0.5 - wf * 0.5) * (1.0 / focal);
+    let ny_r = (hf * 0.5 - (f32(gid.y) + 0.5)) * (1.0 / focal);
+    let p_rel = (u.ahead_near.xyz + u.right_width.xyz * nx_r + u.up_height.xyz * ny_r) * center.a;
+    let p_prev = p_rel + u.eye_delta_prad.xyz;
+    let pz = dot(p_prev, u.prev_ahead_detail.xyz);
+    if (pz > u.ahead_near.w) {
+      let inv_pz = 1.0 / pz;
+      let prev_x = wf * 0.5 + dot(p_prev, u.prev_right_bounce.xyz) * focal * inv_pz;
+      let prev_y = hf * 0.5 - dot(p_prev, u.prev_up_time.xyz) * focal * inv_pz;
+      if (prev_x >= 0.0 && prev_x < wf - 1.0 && prev_y >= 0.0 && prev_y < hf - 1.0) {
+        let hp = hist_in[u32(i32(prev_y) * wi + i32(prev_x))].rgb;
+        let clamped = clamp(hp, nmin, nmax);
+        final_hdr = mix(filtered, clamped, 0.72);
+      }
+    }
+  }
+  hist_out[pidx] = vec4<f32>(final_hdr, center.a);
+
+  let srgb = mote_agx(final_hdr * u.middle_exposure.w);
+  let r = u32(clamp(srgb.x * 255.0 + 0.5, 0.0, 255.0));
+  let g = u32(clamp(srgb.y * 255.0 + 0.5, 0.0, 255.0));
+  let b = u32(clamp(srgb.z * 255.0 + 0.5, 0.0, 255.0));
+  out_buf[pidx] = r | (g << 8u) | (b << 16u) | 0xFF000000u;
+}
+`;
+
+  const WGSL_MOTE_PRESENT = WGSL_FULLSCREEN_VS + /* wgsl */ `
+struct PresentDims {
+  size: vec4<u32>,
+};
+@group(0) @binding(0) var<uniform> dims: PresentDims;
+@group(0) @binding(1) var<storage, read> out_buf: array<u32>;
+
+fn unpack_px(ix: i32, iy: i32) -> vec3<f32> {
+  let w = i32(dims.size.x);
+  let h = i32(dims.size.y);
+  let cx = clamp(ix, 0, w - 1);
+  let cy = clamp(iy, 0, h - 1);
+  let p = out_buf[u32(cy * w + cx)];
+  return vec3<f32>(f32(p & 255u), f32((p >> 8u) & 255u), f32((p >> 16u) & 255u)) * (1.0 / 255.0);
+}
+
+@fragment
+fn fs_mote_present(inp: FsOut) -> @location(0) vec4<f32> {
+  let fx = inp.uv.x * f32(dims.size.x) - 0.5;
+  let fy = inp.uv.y * f32(dims.size.y) - 0.5;
+  let ix = i32(floor(fx));
+  let iy = i32(floor(fy));
+  let tx = fract(fx);
+  let ty = fract(fy);
+  let c00 = unpack_px(ix, iy);
+  let c10 = unpack_px(ix + 1, iy);
+  let c01 = unpack_px(ix, iy + 1);
+  let c11 = unpack_px(ix + 1, iy + 1);
+  let c = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+  return vec4<f32>(c, 1.0);
 }
 `;
 
@@ -1676,6 +2390,26 @@ void main() {
         if (!fontSdfHeader || !fontSdfPixels) return null;
         return { width: fontSdfHeader[0] || FONT_SDF_W, height: fontSdfHeader[1] || FONT_SDF_H, pixels: fontSdfPixels };
       },
+      readMote(motePtr, offsets) {
+        const buf = wasmMemory.buffer;
+        if (!motePtr || !offsets) return null;
+        const uniforms = new Uint8Array(buf, motePtr + offsets.uniforms, MOTE_UNIFORMS_SIZE);
+        const pages = new Uint8Array(buf, motePtr + offsets.pages, offsets.pageCount * MOTE_PAGE_SIZE);
+        const splats = new Uint8Array(buf, motePtr + offsets.splats, offsets.splatCount * MOTE_SPLAT_SIZE);
+        const hulls = new Uint8Array(buf, motePtr + offsets.hulls, offsets.hullCount * MOTE_HULL_SIZE);
+        const chartCells = offsets.chartRes * offsets.chartRes;
+        const chartHeight = new Uint8Array(buf, motePtr + offsets.chartHeight, chartCells * 4);
+        const chartAlbedo = new Uint8Array(buf, motePtr + offsets.chartAlbedo, chartCells * 4);
+        return {
+          uniforms, pages, splats, hulls, chartHeight, chartAlbedo,
+          pageCount: offsets.pageCount,
+          splatCount: offsets.splatCount,
+          hullCount: offsets.hullCount,
+          chartRes: offsets.chartRes,
+          sceneVersion: offsets.sceneVersion,
+          frameIndex: offsets.frameIndex,
+        };
+      },
     };
   }
 
@@ -1711,27 +2445,81 @@ void main() {
     const isSoftware = SOFTWARE_HINT_RE.test(adapterName) || Boolean(info && info.isFallbackAdapter);
 
     const device = await adapter.requestDevice();
-    if (typeof onLost === "function") {
-      device.lost.then((lostInfo) => {
-        if (lostInfo && lostInfo.reason !== "destroyed") onLost(lostInfo.message || "WebGPU device lost");
+    let disposed = false;
+    let failed = false;
+    const triggerFallback = (reason) => {
+      if (disposed || failed) return;
+      failed = true;
+      if (typeof onLost === "function") onLost(reason);
+    };
+    if (typeof device.addEventListener === "function") {
+      device.addEventListener("uncapturederror", (ev) => {
+        const msg = (ev && ev.error && ev.error.message) ? ev.error.message : "WebGPU uncaptured error";
+        console.error("[Vogelleiche WebGPU]", msg);
+        triggerFallback(msg);
       });
     }
+    device.lost.then((lostInfo) => {
+      if (lostInfo && lostInfo.reason !== "destroyed") {
+        triggerFallback(lostInfo.message || "WebGPU device lost");
+      }
+    });
 
     const context = canvas.getContext("webgpu");
-    if (!context) throw new Error("Failed to acquire WebGPU canvas context");
+    if (!context) {
+      device.destroy();
+      throw new Error("Failed to acquire WebGPU canvas context");
+    }
     let format = navigator.gpu.getPreferredCanvasFormat();
     if (format.endsWith("-srgb")) format = format.replace(/-srgb$/, "");
     context.configure({ device, format, alphaMode: "opaque" });
 
-    const shaderShadow = device.createShaderModule({ code: WGSL_SHADOW });
-    const shaderDepth = device.createShaderModule({ code: WGSL_DEPTH_PRE });
-    const shader3d = device.createShaderModule({ code: WGSL_3D });
-    const shaderInst = device.createShaderModule({ code: WGSL_INST });
-    const shaderCompute = device.createShaderModule({ code: WGSL_COMPUTE_PARTICLES });
-    const shaderPost = device.createShaderModule({ code: WGSL_POST });
-    const shaderUiRich = device.createShaderModule({ code: WGSL_UI_RICH });
-    const shaderFont = device.createShaderModule({ code: WGSL_FONT_SDF });
-    const shader2d = device.createShaderModule({ code: WGSL_2D });
+    const hasErrorScope = typeof device.pushErrorScope === "function" && typeof device.popErrorScope === "function";
+    if (hasErrorScope) device.pushErrorScope("validation");
+
+    const shaderShadow = device.createShaderModule({ label: "vl_shadow", code: WGSL_SHADOW });
+    const shaderDepth = device.createShaderModule({ label: "vl_depth", code: WGSL_DEPTH_PRE });
+    const shader3d = device.createShaderModule({ label: "vl_3d", code: WGSL_3D });
+    const shaderInst = device.createShaderModule({ label: "vl_inst", code: WGSL_INST });
+    const shaderCompute = device.createShaderModule({ label: "vl_compute", code: WGSL_COMPUTE_PARTICLES });
+    const shaderSsao = device.createShaderModule({ label: "vl_ssao", code: WGSL_SSAO });
+    const shaderExtract = device.createShaderModule({ label: "vl_bloom_extract", code: WGSL_BLOOM_EXTRACT });
+    const shaderBlur = device.createShaderModule({ label: "vl_bloom_blur", code: WGSL_BLOOM_BLUR });
+    const shaderComp = device.createShaderModule({ label: "vl_composite", code: WGSL_COMPOSITE });
+    const shaderUiRich = device.createShaderModule({ label: "vl_ui_rich", code: WGSL_UI_RICH });
+    const shaderFont = device.createShaderModule({ label: "vl_font_sdf", code: WGSL_FONT_SDF });
+    const shader2d = device.createShaderModule({ label: "vl_2d", code: WGSL_2D });
+    const shaderMoteClear = device.createShaderModule({ label: "vl_mote_clear", code: WGSL_MOTE_CLEAR });
+    const shaderMoteHull = device.createShaderModule({ label: "vl_mote_hull", code: WGSL_MOTE_HULL });
+    const shaderMoteSplat = device.createShaderModule({ label: "vl_mote_splat", code: WGSL_MOTE_SPLAT });
+    const shaderMoteTies = device.createShaderModule({ label: "vl_mote_ties", code: WGSL_MOTE_TIES });
+    const shaderMoteShade = device.createShaderModule({ label: "vl_mote_shade", code: WGSL_MOTE_SHADE });
+    const shaderMoteFilter = device.createShaderModule({ label: "vl_mote_filter", code: WGSL_MOTE_FILTER });
+    const shaderMotePresent = device.createShaderModule({ label: "vl_mote_present", code: WGSL_MOTE_PRESENT });
+
+    const allShaders = [
+      ["vl_shadow", shaderShadow], ["vl_depth", shaderDepth], ["vl_3d", shader3d],
+      ["vl_inst", shaderInst], ["vl_compute", shaderCompute], ["vl_ssao", shaderSsao],
+      ["vl_bloom_extract", shaderExtract], ["vl_bloom_blur", shaderBlur], ["vl_composite", shaderComp],
+      ["vl_ui_rich", shaderUiRich], ["vl_font_sdf", shaderFont], ["vl_2d", shader2d],
+      ["vl_mote_clear", shaderMoteClear], ["vl_mote_hull", shaderMoteHull], ["vl_mote_splat", shaderMoteSplat],
+      ["vl_mote_ties", shaderMoteTies], ["vl_mote_shade", shaderMoteShade], ["vl_mote_filter", shaderMoteFilter],
+      ["vl_mote_present", shaderMotePresent],
+    ];
+    for (const [label, mod] of allShaders) {
+      if (typeof mod.getCompilationInfo === "function") {
+        const compInfo = await mod.getCompilationInfo();
+        const errs = compInfo.messages.filter((m) => m.type === "error");
+        if (errs.length > 0) {
+          const detail = errs.map((m) => `L${m.lineNum}:${m.linePos} ${m.message}`).join("; ");
+          console.error(`[Vogelleiche WebGPU] WGSL error in ${label}: ${detail}`);
+          if (hasErrorScope) await device.popErrorScope().catch(() => null);
+          disposed = true;
+          device.destroy();
+          throw new Error(`WGSL ${label}: ${detail}`);
+        }
+      }
+    }
 
     const v3dLayout = {
       arrayStride: VERT_3D_SIZE,
@@ -1833,7 +2621,15 @@ void main() {
 
     const scenePipes1x = makeScenePipelines(1);
     let scenePipes4x = null;
+    if (hasErrorScope) device.pushErrorScope("validation");
     try { scenePipes4x = makeScenePipelines(4); } catch (_err) { scenePipes4x = null; }
+    if (hasErrorScope) {
+      const msaaErr = await device.popErrorScope();
+      if (msaaErr) {
+        console.warn("[Vogelleiche WebGPU] MSAA 4x unavailable, falling back to 1x:", msaaErr.message);
+        scenePipes4x = null;
+      }
+    }
 
     const computeStage = typeof GPUShaderStage !== "undefined" && GPUShaderStage.COMPUTE ? GPUShaderStage.COMPUTE : 4;
     const bglCompute = device.createBindGroupLayout({
@@ -1857,8 +2653,8 @@ void main() {
     });
     const pipelineSsao = device.createRenderPipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [bglSsao] }),
-      vertex: { module: shaderPost, entryPoint: "vs_full" },
-      fragment: { module: shaderPost, entryPoint: "fs_ssao", targets: [{ format: "rgba8unorm" }] },
+      vertex: { module: shaderSsao, entryPoint: "vs_full" },
+      fragment: { module: shaderSsao, entryPoint: "fs_ssao", targets: [{ format: "rgba8unorm" }] },
       primitive: { topology: "triangle-list" },
     });
 
@@ -1871,8 +2667,8 @@ void main() {
     });
     const pipelineExtract = device.createRenderPipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [bglExtract] }),
-      vertex: { module: shaderPost, entryPoint: "vs_full" },
-      fragment: { module: shaderPost, entryPoint: "fs_bloom_extract", targets: [{ format: hdrFmt }] },
+      vertex: { module: shaderExtract, entryPoint: "vs_full" },
+      fragment: { module: shaderExtract, entryPoint: "fs_bloom_extract", targets: [{ format: hdrFmt }] },
       primitive: { topology: "triangle-list" },
     });
 
@@ -1885,8 +2681,8 @@ void main() {
     });
     const pipelineBlur = device.createRenderPipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [bglBlur] }),
-      vertex: { module: shaderPost, entryPoint: "vs_full" },
-      fragment: { module: shaderPost, entryPoint: "fs_bloom_blur", targets: [{ format: hdrFmt }] },
+      vertex: { module: shaderBlur, entryPoint: "vs_full" },
+      fragment: { module: shaderBlur, entryPoint: "fs_bloom_blur", targets: [{ format: hdrFmt }] },
       primitive: { topology: "triangle-list" },
     });
 
@@ -1903,8 +2699,8 @@ void main() {
     });
     const pipelineComp = device.createRenderPipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [bglComp] }),
-      vertex: { module: shaderPost, entryPoint: "vs_full" },
-      fragment: { module: shaderPost, entryPoint: "fs_composite", targets: [{ format }] },
+      vertex: { module: shaderComp, entryPoint: "vs_full" },
+      fragment: { module: shaderComp, entryPoint: "fs_composite", targets: [{ format }] },
       primitive: { topology: "triangle-list" },
     });
 
@@ -2135,17 +2931,242 @@ void main() {
       });
     }
 
+    if (hasErrorScope) {
+      const initErr = await device.popErrorScope();
+      if (initErr) {
+        console.error("[Vogelleiche WebGPU] Pipeline validation failed:", initErr.message);
+        disposed = true;
+        device.destroy();
+        throw new Error(`WebGPU validation: ${initErr.message}`);
+      }
+    }
+
+    // --- Mote Compute Pipeline (strict WGSL 1.0, nearest32 CAS + ties + gap close + bilateral + TAA + AgX) ---
+    if (hasErrorScope) device.pushErrorScope("validation");
+    const uboStage = (typeof GPUShaderStage !== "undefined" ? GPUShaderStage.COMPUTE | GPUShaderStage.FRAGMENT : 6);
+    const fragStage = (typeof GPUShaderStage !== "undefined" ? GPUShaderStage.FRAGMENT : 2);
+    const makeMoteBgl = (entries) => device.createBindGroupLayout({ entries });
+    const bglMoteClear = makeMoteBgl([
+      { binding: 0, visibility: computeStage, buffer: { type: "uniform" } },
+      { binding: 1, visibility: computeStage, buffer: { type: "storage" } },
+      { binding: 2, visibility: computeStage, buffer: { type: "storage" } },
+      { binding: 3, visibility: computeStage, buffer: { type: "storage" } },
+    ]);
+    const bglMoteHull = makeMoteBgl([
+      { binding: 0, visibility: computeStage, buffer: { type: "uniform" } },
+      { binding: 1, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 2, visibility: computeStage, buffer: { type: "storage" } },
+    ]);
+    const bglMoteSplat = makeMoteBgl([
+      { binding: 0, visibility: computeStage, buffer: { type: "uniform" } },
+      { binding: 1, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 2, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 3, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 4, visibility: computeStage, buffer: { type: "storage" } },
+      { binding: 5, visibility: computeStage, buffer: { type: "storage" } },
+      { binding: 6, visibility: computeStage, buffer: { type: "storage" } },
+    ]);
+    const bglMoteTies = makeMoteBgl([
+      { binding: 0, visibility: computeStage, buffer: { type: "uniform" } },
+      { binding: 1, visibility: computeStage, buffer: { type: "storage" } },
+      { binding: 2, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 3, visibility: computeStage, buffer: { type: "read-only-storage" } },
+    ]);
+    const bglMoteShade = makeMoteBgl([
+      { binding: 0, visibility: computeStage, buffer: { type: "uniform" } },
+      { binding: 1, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 2, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 3, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 4, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 5, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 6, visibility: computeStage, buffer: { type: "storage" } },
+    ]);
+    const bglMoteFilter = makeMoteBgl([
+      { binding: 0, visibility: computeStage, buffer: { type: "uniform" } },
+      { binding: 1, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 2, visibility: computeStage, buffer: { type: "read-only-storage" } },
+      { binding: 3, visibility: computeStage, buffer: { type: "storage" } },
+      { binding: 4, visibility: computeStage, buffer: { type: "storage" } },
+    ]);
+    const bglMotePresent = makeMoteBgl([
+      { binding: 0, visibility: uboStage, buffer: { type: "uniform" } },
+      { binding: 1, visibility: fragStage, buffer: { type: "read-only-storage" } },
+    ]);
+
+    const pipeMoteClear = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteClear] }), compute: { module: shaderMoteClear, entryPoint: "cs_mote_clear" } });
+    const pipeMoteHull = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteHull] }), compute: { module: shaderMoteHull, entryPoint: "cs_mote_hull" } });
+    const pipeMoteSplat = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteSplat] }), compute: { module: shaderMoteSplat, entryPoint: "cs_mote_splat" } });
+    const pipeMoteTies = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteTies] }), compute: { module: shaderMoteTies, entryPoint: "cs_mote_ties" } });
+    const pipeMoteShade = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteShade] }), compute: { module: shaderMoteShade, entryPoint: "cs_mote_shade" } });
+    const pipeMoteFilter = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bglMoteFilter] }), compute: { module: shaderMoteFilter, entryPoint: "cs_mote_filter" } });
+    const pipeMotePresent = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bglMotePresent] }),
+      vertex: { module: shaderMotePresent, entryPoint: "vs_full" },
+      fragment: { module: shaderMotePresent, entryPoint: "fs_mote_present", targets: [{ format }] },
+      primitive: { topology: "triangle-list" },
+    });
+
+    const moteUboBuf = device.createBuffer({ size: MOTE_UNIFORMS_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const moteDimsBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const motePagesBuf = device.createBuffer({ size: 64 * MOTE_PAGE_SIZE, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const moteSplatsBuf = device.createBuffer({ size: 16384 * MOTE_SPLAT_SIZE, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const moteHullsBuf = device.createBuffer({ size: 512 * MOTE_HULL_SIZE, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const moteChartHBuf = device.createBuffer({ size: 4096 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const moteChartABuf = device.createBuffer({ size: 4096 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const moteTiesBuf = device.createBuffer({ size: MOTE_MAX_TIES * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const moteTieCountBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const moteDimsScratch = new Uint32Array(4);
+
+    let moteW = 0; let moteH = 0; let moteSceneVer = -1; let moteHistParity = 0;
+    let moteSeenBuf = null; let moteHullDepthBuf = null; let moteHdrBuf = null;
+    let moteHistA = null; let moteHistB = null; let moteOutBuf = null;
+    let bgMoteClear = null; let bgMoteHull = null; let bgMoteSplat = null;
+    let bgMoteTies = null; let bgMoteShade = null; let bgMoteFilter0 = null;
+    let bgMoteFilter1 = null; let bgMotePresent = null;
+
+    function ensureMoteTargets(w, h) {
+      const mw = Math.max(64, Math.min(MOTE_MAX_W, w));
+      const mh = Math.max(64, Math.min(MOTE_MAX_H, h));
+      if (mw === moteW && mh === moteH && moteSeenBuf) return;
+      moteW = mw; moteH = mh;
+      [moteSeenBuf, moteHullDepthBuf, moteHdrBuf, moteHistA, moteHistB, moteOutBuf].forEach((b) => b && b.destroy());
+      const px = mw * mh;
+      moteSeenBuf = device.createBuffer({ size: px * 8, usage: GPUBufferUsage.STORAGE });
+      moteHullDepthBuf = device.createBuffer({ size: px * 4, usage: GPUBufferUsage.STORAGE });
+      moteHdrBuf = device.createBuffer({ size: px * 16, usage: GPUBufferUsage.STORAGE });
+      moteHistA = device.createBuffer({ size: px * 16, usage: GPUBufferUsage.STORAGE });
+      moteHistB = device.createBuffer({ size: px * 16, usage: GPUBufferUsage.STORAGE });
+      moteOutBuf = device.createBuffer({ size: px * 4, usage: GPUBufferUsage.STORAGE });
+      bgMoteClear = device.createBindGroup({ layout: bglMoteClear, entries: [
+        { binding: 0, resource: { buffer: moteUboBuf } },
+        { binding: 1, resource: { buffer: moteSeenBuf } },
+        { binding: 2, resource: { buffer: moteHullDepthBuf } },
+        { binding: 3, resource: { buffer: moteTieCountBuf } },
+      ]});
+      bgMoteHull = device.createBindGroup({ layout: bglMoteHull, entries: [
+        { binding: 0, resource: { buffer: moteUboBuf } },
+        { binding: 1, resource: { buffer: moteHullsBuf } },
+        { binding: 2, resource: { buffer: moteHullDepthBuf } },
+      ]});
+      bgMoteSplat = device.createBindGroup({ layout: bglMoteSplat, entries: [
+        { binding: 0, resource: { buffer: moteUboBuf } },
+        { binding: 1, resource: { buffer: motePagesBuf } },
+        { binding: 2, resource: { buffer: moteSplatsBuf } },
+        { binding: 3, resource: { buffer: moteHullDepthBuf } },
+        { binding: 4, resource: { buffer: moteSeenBuf } },
+        { binding: 5, resource: { buffer: moteTiesBuf } },
+        { binding: 6, resource: { buffer: moteTieCountBuf } },
+      ]});
+      bgMoteTies = device.createBindGroup({ layout: bglMoteTies, entries: [
+        { binding: 0, resource: { buffer: moteUboBuf } },
+        { binding: 1, resource: { buffer: moteSeenBuf } },
+        { binding: 2, resource: { buffer: moteTiesBuf } },
+        { binding: 3, resource: { buffer: moteTieCountBuf } },
+      ]});
+      bgMoteShade = device.createBindGroup({ layout: bglMoteShade, entries: [
+        { binding: 0, resource: { buffer: moteUboBuf } },
+        { binding: 1, resource: { buffer: motePagesBuf } },
+        { binding: 2, resource: { buffer: moteSplatsBuf } },
+        { binding: 3, resource: { buffer: moteSeenBuf } },
+        { binding: 4, resource: { buffer: moteChartHBuf } },
+        { binding: 5, resource: { buffer: moteChartABuf } },
+        { binding: 6, resource: { buffer: moteHdrBuf } },
+      ]});
+      bgMoteFilter0 = device.createBindGroup({ layout: bglMoteFilter, entries: [
+        { binding: 0, resource: { buffer: moteUboBuf } },
+        { binding: 1, resource: { buffer: moteHdrBuf } },
+        { binding: 2, resource: { buffer: moteHistA } },
+        { binding: 3, resource: { buffer: moteHistB } },
+        { binding: 4, resource: { buffer: moteOutBuf } },
+      ]});
+      bgMoteFilter1 = device.createBindGroup({ layout: bglMoteFilter, entries: [
+        { binding: 0, resource: { buffer: moteUboBuf } },
+        { binding: 1, resource: { buffer: moteHdrBuf } },
+        { binding: 2, resource: { buffer: moteHistB } },
+        { binding: 3, resource: { buffer: moteHistA } },
+        { binding: 4, resource: { buffer: moteOutBuf } },
+      ]});
+      bgMotePresent = device.createBindGroup({ layout: bglMotePresent, entries: [
+        { binding: 0, resource: { buffer: moteDimsBuf } },
+        { binding: 1, resource: { buffer: moteOutBuf } },
+      ]});
+      moteDimsScratch[0] = mw; moteDimsScratch[1] = mh;
+      device.queue.writeBuffer(moteDimsBuf, 0, moteDimsScratch.buffer, 0, 16);
+    }
+
+    if (hasErrorScope) {
+      const moteErr = await device.popErrorScope();
+      if (moteErr) {
+        console.error("[Vogelleiche WebGPU] Mote pipeline validation failed:", moteErr.message);
+        disposed = true;
+        device.destroy();
+        throw new Error(`WebGPU Mote validation: ${moteErr.message}`);
+      }
+    }
+
     return {
       kind: "webgpu",
       shortLabel: "WebGPU",
       label: isSoftware ? "WebGPU (Software)" : "WebGPU (Hardware)",
       adapterName,
       isSoftware,
-      features: `5-Map PBR • CSM3 • ${scenePipes4x ? "MSAA4 • " : ""}SSAO • MBlur • SMAA • SDF UI`,
+      features: `5-Map PBR • CSM3 • ${scenePipes4x ? "MSAA4 • " : ""}SSAO • MBlur • SMAA • Mote`,
+      getMoteSize(w, h) {
+        return { width: Math.max(64, Math.min(MOTE_MAX_W, w)), height: Math.max(64, Math.min(MOTE_MAX_H, h)) };
+      },
+      renderMote(mf) {
+        if (disposed || failed || !mf) return { draws: 0, tris: 0 };
+        const swapTex = context.getCurrentTexture();
+        const cw = Math.max(1, swapTex.width || canvas.width);
+        const ch = Math.max(1, swapTex.height || canvas.height);
+        ensureMoteTargets(cw, ch);
+        const swapView = swapTex.createView();
+
+        device.queue.writeBuffer(moteUboBuf, 0, mf.uniforms.buffer, mf.uniforms.byteOffset, MOTE_UNIFORMS_SIZE);
+        if (mf.sceneVersion !== moteSceneVer) {
+          moteSceneVer = mf.sceneVersion;
+          if (mf.pages.byteLength > 0) device.queue.writeBuffer(motePagesBuf, 0, mf.pages.buffer, mf.pages.byteOffset, mf.pages.byteLength);
+          if (mf.splats.byteLength > 0) device.queue.writeBuffer(moteSplatsBuf, 0, mf.splats.buffer, mf.splats.byteOffset, mf.splats.byteLength);
+          if (mf.hulls.byteLength > 0) device.queue.writeBuffer(moteHullsBuf, 0, mf.hulls.buffer, mf.hulls.byteOffset, mf.hulls.byteLength);
+          device.queue.writeBuffer(moteChartHBuf, 0, mf.chartHeight.buffer, mf.chartHeight.byteOffset, mf.chartHeight.byteLength);
+          device.queue.writeBuffer(moteChartABuf, 0, mf.chartAlbedo.buffer, mf.chartAlbedo.byteOffset, mf.chartAlbedo.byteLength);
+          moteHistParity = 0;
+        }
+
+        const enc = device.createCommandEncoder();
+        const pxCount = moteW * moteH;
+        const cp = enc.beginComputePass();
+        cp.setPipeline(pipeMoteClear); cp.setBindGroup(0, bgMoteClear);
+        cp.dispatchWorkgroups(Math.ceil(pxCount / 64), 1, 1);
+        if (mf.hullCount > 0) {
+          cp.setPipeline(pipeMoteHull); cp.setBindGroup(0, bgMoteHull);
+          cp.dispatchWorkgroups(Math.ceil(mf.hullCount / 64), 1, 1);
+        }
+        if (mf.splatCount > 0) {
+          cp.setPipeline(pipeMoteSplat); cp.setBindGroup(0, bgMoteSplat);
+          cp.dispatchWorkgroups(Math.ceil(mf.splatCount / 64), 1, 1);
+        }
+        cp.setPipeline(pipeMoteTies); cp.setBindGroup(0, bgMoteTies);
+        cp.dispatchWorkgroups(Math.ceil(MOTE_MAX_TIES / 64), 1, 1);
+        cp.setPipeline(pipeMoteShade); cp.setBindGroup(0, bgMoteShade);
+        cp.dispatchWorkgroups(Math.ceil(moteW / 8), Math.ceil(moteH / 8), 1);
+        cp.setPipeline(pipeMoteFilter); cp.setBindGroup(0, moteHistParity === 0 ? bgMoteFilter0 : bgMoteFilter1);
+        cp.dispatchWorkgroups(Math.ceil(moteW / 8), Math.ceil(moteH / 8), 1);
+        cp.end();
+        moteHistParity ^= 1;
+
+        const rp = enc.beginRenderPass({ colorAttachments: [{ view: swapView, loadOp: "clear", clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: "store" }] });
+        rp.setPipeline(pipeMotePresent); rp.setBindGroup(0, bgMotePresent); rp.draw(3); rp.end();
+        device.queue.submit([enc.finish()]);
+        return { draws: 7, tris: mf.splatCount };
+      },
       render(frame) {
-        const w = Math.max(1, canvas.width); const h = Math.max(1, canvas.height);
+        if (disposed || failed) return { draws: 0, tris: 0 };
+        const swapTex = context.getCurrentTexture();
+        const w = Math.max(1, swapTex.width || canvas.width);
+        const h = Math.max(1, swapTex.height || canvas.height);
         ensureTargets(w, h);
-        const swapView = context.getCurrentTexture().createView();
+        const swapView = swapTex.createView();
         const pp = frame.postUniforms || DEFAULT_POST;
         const ppFlags = frame.postFlags || DEFAULT_POST_U32;
         const bloomOn = ppFlags[12] !== 0;
@@ -2209,6 +3230,7 @@ void main() {
               depthStencilAttachment: { view: csmView, depthClearValue: 1.0, depthLoadOp: t === 0 ? "clear" : "load", depthStoreOp: "store" },
             });
             if (typeof sp.setViewport === "function") sp.setViewport(t * CSM_TILE_SIZE, 0, CSM_TILE_SIZE, CSM_TILE_SIZE, 0, 1);
+            if (typeof sp.setScissorRect === "function") sp.setScissorRect(t * CSM_TILE_SIZE, 0, CSM_TILE_SIZE, CSM_TILE_SIZE);
             sp.setPipeline(pipelineShadow); sp.setBindGroup(0, csmTileBgs[t]);
             sp.setVertexBuffer(0, vbo3d); sp.setIndexBuffer(ibo3d, "uint32");
             sp.drawIndexed(frame.idx3dCount); sp.end();
@@ -2320,9 +3342,11 @@ void main() {
         return { draws, tris };
       },
       dispose() {
+        disposed = true;
         [depthTex, depthPreTex, msaaColorTex, msaaDepthTex, hdrTex, ssaoTex, bloomA, bloomB].forEach((t) => t && t.destroy());
         [csmTex, texAlbedo, texNormal, texMr, texAo, texEmissive, texFont].forEach((t) => t.destroy());
         [uniformBuf, csmBuf, ssaoBuf, mblurBuf, postBuf, blurHBuf, blurVBuf, uiVpBuf, cubeVbo, cubeIbo, instVbo, terrainVbo, particleBuf, simBuf, fontVbo, fontIbo, vbo3d, ibo3d, iboWire, vbo2d, ibo2d].forEach((b) => b.destroy());
+        [moteUboBuf, moteDimsBuf, motePagesBuf, moteSplatsBuf, moteHullsBuf, moteChartHBuf, moteChartABuf, moteTiesBuf, moteTieCountBuf, moteSeenBuf, moteHullDepthBuf, moteHdrBuf, moteHistA, moteHistB, moteOutBuf].forEach((b) => b && b.destroy());
         csmTileBufs.forEach((b) => b.destroy());
         uiQuadBufs.forEach((b) => b.destroy());
         device.destroy();
@@ -2647,6 +3671,27 @@ void main() {
 
     ensurePostTargets(canvas.width || 640, canvas.height || 360);
 
+    const progMoteBlit = compileGlProgram(
+      gl,
+      `#version 300 es
+out vec2 v_uv;
+void main() {
+  float x = float((gl_VertexID & 1) << 2) - 1.0;
+  float y = float((gl_VertexID & 2) << 1) - 1.0;
+  gl_Position = vec4(x, y, 0.0, 1.0);
+  v_uv = vec2(x * 0.5 + 0.5, 0.5 - y * 0.5);
+}`,
+      `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+out vec4 o_col;
+void main() { o_col = texture(u_tex, v_uv); }`
+    );
+    const locMoteBlitTex = gl.getUniformLocation(progMoteBlit, "u_tex");
+    const moteTex = gl.createTexture();
+    let moteTexW = 0; let moteTexH = 0;
+
     return {
       kind: "webgl2",
       shortLabel: "WebGL2",
@@ -2654,6 +3699,32 @@ void main() {
       adapterName,
       isSoftware,
       features: hasPost ? `${hdrLabel} • 5-Map PBR • ${hasCsm ? "CSM3 • " : ""}${hasMsaa ? `MSAA${maxSamples} • ` : ""}SSAO • MBlur • SMAA` : "5-Map PBR • Inst",
+      getMoteSize() { return { width: 640, height: 360 }; },
+      renderMote(mf) {
+        if (!mf || !mf.cpuRgba) return { draws: 0, tris: 0 };
+        const w = mf.width || 640; const h = mf.height || 360;
+        gl.bindTexture(gl.TEXTURE_2D, moteTex);
+        if (w !== moteTexW || h !== moteTexH) {
+          moteTexW = w; moteTexH = h;
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, mf.cpuRgba);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        } else {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, mf.cpuRgba);
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
+        gl.useProgram(progMoteBlit);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, moteTex);
+        gl.uniform1i(locMoteBlitTex, 0);
+        gl.bindVertexArray(vaoEmpty);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.bindVertexArray(null);
+        return { draws: 1, tris: mf.splatCount || 0 };
+      },
       render(frame) {
         ensurePostTargets(canvas.width, canvas.height);
         const pp = frame.postUniforms || DEFAULT_POST;
@@ -2880,11 +3951,11 @@ void main() {
       },
       dispose() {
         destroyPostTargets();
-        gl.deleteFramebuffer(csmFbo); gl.deleteTexture(csmTex);
+        gl.deleteFramebuffer(csmFbo); gl.deleteTexture(csmTex); gl.deleteTexture(moteTex);
         [texAlbedo, texNormal, texMr, texAo, texEmissive, texFont].forEach((t) => gl.deleteTexture(t));
         [vaoEmpty, vao3d, vao2d, instObj.vao, terrainObj.vao, vaoFont].forEach((v) => gl.deleteVertexArray(v));
         [cubeVbo, cubeIbo, instObj.vbo, terrainObj.vbo, fontVbo, fontIbo, vbo3d, ibo3d, iboWire, vbo2d, ibo2d].forEach((b) => gl.deleteBuffer(b));
-        [progShadow, prog3d, progInst, progSsao, progExtract, progBlur, progComp, progUiRich, progFont, prog2d].forEach((p) => gl.deleteProgram(p));
+        [progShadow, prog3d, progInst, progSsao, progExtract, progBlur, progComp, progUiRich, progFont, prog2d, progMoteBlit].forEach((p) => gl.deleteProgram(p));
       },
     };
   }
