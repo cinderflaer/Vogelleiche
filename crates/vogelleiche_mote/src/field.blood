@@ -656,3 +656,409 @@ pub fn emit_brick_splats(
         hull_blocks: move hull_blocks
     }
 }
+
+// ---------- Aether Caldera (True 3D Overhang Stone Arch & Alpine Ring) ----------
+
+/// Configuration for the Aether Caldera procedural 3D density field.
+@derive(Copy, Eq)
+pub struct CalderaArchField {
+    pub seed: u32
+    pub arch_span_half: f32
+    pub arch_crown_y: f32
+    pub arch_z: f32
+    pub lake_level: f32
+    pub snow_line: f32
+}
+
+/// Returns the default hero Aether Caldera field configuration.
+pub fn CalderaArchField.default(seed: u32) -> CalderaArchField {
+    CalderaArchField {
+        seed
+        arch_span_half: 21.0
+        arch_crown_y: 19.2
+        arch_z: -4.0
+        lake_level: 0.0
+        snow_line: 24.0
+    }
+}
+
+/// Canonical golden-hour sunset direction tucked behind/through the giant stone arch.
+pub fn caldera_sun_direction() -> vogelleiche_math.Vec3 {
+    vogelleiche_math.Vec3.new(0.42, 0.24, -0.87).normalize()
+}
+
+/// Canonical hero camera framing position looking under the arch across the glacial lake.
+pub fn caldera_hero_eye() -> WorldPlace {
+    WorldPlace.from_vec3(vogelleiche_math.Vec3.new(-24.0, 9.5, 34.0))
+}
+
+/// Canonical hero camera look-at target centered inside the cathedral arch vault.
+pub fn caldera_hero_target() -> vogelleiche_math.Vec3 {
+    vogelleiche_math.Vec3.new(0.0, 8.0, -4.0)
+}
+
+priv fn smooth_max(a: f32, b: f32, k: f32) -> f32 {
+    let h = std.f32.clamp(0.5 + 0.5 * (a - b) / k, 0.0, 1.0)
+    b + (a - b) * h + k * h * (1.0 - h)
+}
+
+priv fn ridged_fbm2(x: f32, z: f32, seed: u32, octaves: u32) -> f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 0.55
+    let freq: f32 = 1.0
+    for i in 0..octaves {
+        let n = value_noise3(vogelleiche_math.Vec3.new(x * freq, 0.37, z * freq), seed + i * 29)
+        let r = 1.0 - std.f32.abs(n)
+        sum += r * r * amp
+        freq = freq * 2.07
+        amp = amp * 0.48
+    }
+    sum
+}
+
+/// Evaluates the Aether Caldera 3D density field (positive = solid rock/ground, negative = air).
+/// Combines a true 3D cathedral stone arch, overhanging amphitheater rim cliffs & monolith spires,
+/// distant snow-capped alpine mountain ring, foreground glacial boulders, and glacial lake basin.
+pub fn caldera_arch_density(p: vogelleiche_math.Vec3, seed: u32) -> f32 {
+    let r_xz = std.f32.sqrt(p.x * p.x + p.z * p.z)
+    let az = std.f32.atan2(p.z, p.x)
+
+    // 1) Glacial lake basin floor (y < 0.0 inside r < 34 m so water reflects the arch).
+    let basin = std.f32.smoothstep(12.0, 36.0, r_xz)
+    let shore_noise = fbm3(vogelleiche_math.Vec3.new(p.x * 0.06, 0.0, p.z * 0.06), seed + 3, 3) * 1.4
+    let floor_y = -3.4 + basin * 5.2 + shore_noise * (0.35 + 0.65 * basin)
+    let d_floor = floor_y - p.y
+
+    // 2) Cathedral Natural Stone Arch spanning x in [-22, +22], crown y ~ 23 m at z ~ -4 m.
+    //    Leaves a clear ~14-15 m tall vault opening underneath for flythrough!
+    let u = std.f32.clamp(p.x / 21.0, -1.25, 1.25)
+    let u_clamped = std.f32.clamp(u, -1.0, 1.0)
+    let spine_x = u_clamped * 21.0
+    let spine_y = 19.2 * (1.0 - 0.92 * u_clamped * u_clamped) + 1.1 * std.f32.sin(u_clamped * 2.4)
+    let spine_z = -4.0 + 3.0 * std.f32.sin(u_clamped * 1.4) + 1.4 * u_clamped
+    let to_spine = vogelleiche_math.Vec3.new(p.x - spine_x, p.y - spine_y, p.z - spine_z)
+    let arch_dist = to_spine.length()
+    // Thicker abutments at the legs, sculpted crown above the vault.
+    let base_rad = 3.8 + 3.2 * u_clamped * u_clamped
+    // Subtle vertical compression so underside stays soaring and clean.
+    let strata_n = value_noise3(p.mul_scalar(0.22), seed + 41)
+    let strata_ridge = std.f32.sin(p.y * 2.3 + strata_n * 1.6) * 0.42
+    let fluting = std.f32.sin(p.x * 1.35 + p.z * 0.95) * 0.28 * (1.0 - std.f32.smoothstep(10.0, 20.0, p.y))
+    let crag = fbm3(p.mul_scalar(0.19), seed + 71, 3) * 1.8
+    let d_arch = (base_rad + strata_ridge + fluting + crag) - arch_dist
+
+    // Sculpted basalt pedestals grounding both arch abutments firmly into the lake bed.
+    let left_ped_d = std.f32.sqrt((p.x + 21.0) * (p.x + 21.0) + (p.z + 6.4) * (p.z + 6.4))
+    let right_ped_d = std.f32.sqrt((p.x - 21.0) * (p.x - 21.0) + (p.z + 1.6) * (p.z + 1.6))
+    let d_ped_l = (6.8 - left_ped_d + crag * 0.65)
+    let d_ped_r = (6.5 - right_ped_d + crag * 0.65)
+    let ped_cap = 8.0 - p.y
+    let d_abutments = std.f32.min(std.f32.max(d_ped_l, d_ped_r), ped_cap)
+    let d_arch_full = smooth_max(d_arch, d_abutments, 1.8)
+
+    // 3) Amphitheater overhanging rim cliffs & monolith spires (r in [32, 75] m).
+    // Leave front-left camera approach sector slightly open (az near +2.2 rad).
+    let front_gap = 1.0 - std.f32.smoothstep(0.3, 0.95, std.f32.abs(std.f32.sin((az - 2.18) * 0.5)))
+    let rim_mask = std.f32.smoothstep(32.0, 56.0, r_xz) * (1.0 - std.f32.smoothstep(74.0, 90.0, r_xz)) * (1.0 - front_gap * 0.72)
+    let d_rim: f32 = -100.0
+    if rim_mask > 0.01 {
+        let spire_n = ridged_fbm2(p.x * 0.045, p.z * 0.045, seed + 131, 4)
+        let rim_h = (22.0 + spire_n * 34.0) * rim_mask
+        // Real 3D overhang bulge pushing inward at mid-upper cliff heights + undercut notch near water.
+        let overhang_bulge = std.f32.smoothstep(6.0, 22.0, p.y) * (1.0 - std.f32.smoothstep(24.0, 42.0, p.y)) * 5.2
+        let sea_cave = std.f32.smoothstep(0.2, 4.5, p.y) * (1.0 - std.f32.smoothstep(4.5, 9.0, p.y)) * 2.4
+        let eff_r = r_xz + overhang_bulge - sea_cave
+        let wall_in = (eff_r - 36.0) * rim_mask
+        let cliff_crag = strata_ridge * 1.1 + fbm3(p.mul_scalar(0.11), seed + 173, 3) * 2.8
+        d_rim = std.f32.min(rim_h - p.y + cliff_crag, wall_in + cliff_crag * 0.7)
+    }
+
+    // 4) Distant snow-capped alpine mountain ring (r in [85, 280] m, heights 45..135 m).
+    let d_alpine: f32 = -100.0
+    if r_xz > 72.0 {
+        let ring_in = std.f32.smoothstep(82.0, 128.0, r_xz)
+        let ring_out = 1.0 - std.f32.smoothstep(240.0, 300.0, r_xz)
+        let ridge = ridged_fbm2(p.x * 0.014, p.z * 0.014, seed + 257, 4)
+        let peaks = (42.0 + ridge * 98.0) * ring_in * ring_out
+        d_alpine = peaks - p.y
+    }
+
+    // 5) Foreground glacial boulders & scree clusters along shoreline (r in [8, 30] m).
+    let d_boulder: f32 = -100.0
+    if r_xz > 6.5 && r_xz < 34.0 && p.y < 6.5 {
+        let cx = std.f32.floor(p.x * 0.22)
+        let cz = std.f32.floor(p.z * 0.22)
+        let bh = hash2(std.i32.cast_unsigned(cx.to_i32()) ^ (seed + 911), std.i32.cast_unsigned(cz.to_i32()))
+        if (bh & 0xFF) > 135 {
+            let bx = (cx + 0.25 + ((bh >> 8) & 0xFF).to_f32() * (0.5 / 255.0)) * 4.5454545
+            let bz = (cz + 0.25 + ((bh >> 16) & 0xFF).to_f32() * (0.5 / 255.0)) * 4.5454545
+            let br = 0.7 + ((bh >> 24) & 0xFF).to_f32() * (1.5 / 255.0)
+            let br_xz = std.f32.sqrt(bx * bx + bz * bz)
+            let b_basin = std.f32.smoothstep(12.0, 36.0, br_xz)
+            let by = -3.4 + b_basin * 5.2 + br * 0.35
+            let dist = p.sub(vogelleiche_math.Vec3.new(bx, by, bz)).length()
+            let shape = br - dist + value_noise3(p.mul_scalar(1.3), seed + 389) * 0.22 * br
+            if shape > d_boulder {
+                d_boulder = shape
+            }
+        }
+    }
+
+    let d_solid = smooth_max(d_floor, d_arch_full, 1.4)
+    let d_with_rim = std.f32.max(d_solid, d_rim)
+    let d_with_peaks = std.f32.max(d_with_rim, d_alpine)
+    std.f32.max(d_with_peaks, d_boulder)
+}
+
+/// Evaluates rich geological linear RGB albedo and roughness `[0, 1]` for Aether Caldera.
+/// Includes horizontal sedimentary strata, wet glossy dark obsidian near water, alpine moss on ledges,
+/// sparkling snow above `y > 24 m`, micro-noise variation, and cavity AO crevice darkening.
+pub fn caldera_arch_material(
+    p: vogelleiche_math.Vec3,
+    normal: vogelleiche_math.Vec3,
+    seed: u32,
+) -> (vogelleiche_math.Vec3, f32) {
+    let slope = std.f32.clamp(normal.y, 0.0, 1.0)
+    let micro = value_noise3(p.mul_scalar(1.9), seed + 601) * 0.07
+    let strata_coord = p.y * 1.65 + value_noise3(p.mul_scalar(0.28), seed + 613) * 2.1
+    let band = std.f32.sin(strata_coord) * 0.5 + 0.5
+    let band2 = std.f32.sin(strata_coord * 2.3 + 1.2) * 0.5 + 0.5
+
+    // Horizontal sedimentary strata palette: ochre sandstone, warm slate, charcoal basalt.
+    let basalt = vogelleiche_math.Vec3.new(0.16 + micro * 0.4, 0.16 + micro * 0.4, 0.19 + micro * 0.5)
+    let sandstone = vogelleiche_math.Vec3.new(0.56 + micro, 0.37 + micro * 0.8, 0.23 + micro * 0.5)
+    let slate = vogelleiche_math.Vec3.new(0.30 + micro * 0.6, 0.28 + micro * 0.5, 0.27 + micro * 0.5)
+    let rock = basalt.lerp(sandstone, band * 0.75).lerp(slate, band2 * 0.45)
+
+    // Steepness-driven emerald/golden alpine moss on ledges.
+    let moss_n = value_noise3(p.mul_scalar(0.35), seed + 641) * 0.5 + 0.5
+    let moss_col = vogelleiche_math.Vec3.new(0.16, 0.34, 0.12).lerp(vogelleiche_math.Vec3.new(0.42, 0.38, 0.14), moss_n)
+    let moss_w = std.f32.smoothstep(0.56, 0.84, slope)
+        * std.f32.smoothstep(1.3, 4.2, p.y)
+        * (1.0 - std.f32.smoothstep(20.0, 27.0, p.y))
+
+    // Sparkling alpine snow above y > 24 m on gentle slopes.
+    let snow_w = std.f32.smoothstep(23.5, 31.0, p.y) * std.f32.smoothstep(0.48, 0.78, slope)
+    let snow_col = vogelleiche_math.Vec3.new(0.88, 0.91, 0.96)
+
+    // Wet glossy dark obsidian shoreline band near y in [0.0, 1.4] m.
+    let wet_w = 1.0 - std.f32.smoothstep(0.1, 1.45, p.y)
+    let obsidian = vogelleiche_math.Vec3.new(0.08, 0.09, 0.11)
+
+    // Crevice cavity AO darkening estimated from negative density gradient proxy.
+    let ao = std.f32.clamp(0.62 + 0.38 * (0.5 + 0.5 * std.f32.sin(p.y * 2.3 + value_noise3(p.mul_scalar(0.22), seed + 41) * 1.6)), 0.52, 1.0)
+
+    let col = rock.lerp(moss_col, moss_w).lerp(snow_col, snow_w).lerp(obsidian, wet_w * 0.82).mul_scalar(ao)
+    let rough = 0.84 - moss_w * 0.10 - snow_w * 0.42 - wet_w * 0.74
+    (
+        vogelleiche_math.Vec3.new(
+            std.f32.clamp(col.x, 0.02, 0.98),
+            std.f32.clamp(col.y, 0.02, 0.98),
+            std.f32.clamp(col.z, 0.02, 0.98),
+        ),
+        std.f32.clamp(rough, 0.08, 0.96),
+    )
+}
+
+/// Evaluates `CalderaArchField` density at `p`.
+pub fn CalderaArchField.density(f: CalderaArchField, p: vogelleiche_math.Vec3) -> f32 {
+    caldera_arch_density(p, f.seed)
+}
+
+/// Evaluates `CalderaArchField` geological material `(linear_rgb, roughness)`.
+pub fn CalderaArchField.material(f: CalderaArchField, p: vogelleiche_math.Vec3, normal: vogelleiche_math.Vec3) -> (vogelleiche_math.Vec3, f32) {
+    caldera_arch_material(p, normal, f.seed)
+}
+
+/// Fast 12-step analytic density shadow march along `sun_dir` so the giant curved stone arch
+/// casts unmistakable dramatic shadows across the boulders, meadow, and glacial lake.
+/// Returns visibility in `[0.08, 1.0]` (`1.0` fully lit).
+pub fn caldera_shadow_march(
+    origin: vogelleiche_math.Vec3,
+    sun_dir: vogelleiche_math.Vec3,
+    seed: u32,
+) -> f32 {
+    let dir = sun_dir.normalize()
+    let t: f32 = 1.2
+    let vis: f32 = 1.0
+    for _step in 0..12 {
+        let wp = origin.add(dir.mul_scalar(t))
+        let d = caldera_arch_density(wp, seed)
+        if d > 0.05 {
+            return 0.08
+        }
+        // Soft penumbra attenuation based on clearance from solid arch/cliff rock.
+        let clear = -d
+        let pen = std.f32.clamp(clear / (0.14 * t + 0.35), 0.08, 1.0)
+        if pen < vis {
+            vis = pen
+        }
+        t += 1.6 + t * 0.22
+    }
+    vis
+}
+
+/// Refines a 16×16×16 f16-pair brick directly from `CalderaArchField`.
+pub fn refine_caldera_brick(origin: WorldPlace, cell_size: f32, level: u32, seed: u32) -> MoteBrick {
+    let brick = MoteBrick.new(origin, cell_size, level, seed)
+    let orig_v = origin.to_vec3()
+    for z in 0..BRICK_SIDE {
+        for y in 0..BRICK_SIDE {
+            for x in 0..BRICK_SIDE {
+                let wp = orig_v.add(vogelleiche_math.Vec3.new(x.to_f32() * cell_size, y.to_f32() * cell_size, z.to_f32() * cell_size))
+                brick.set_density(x, y, z, caldera_arch_density(wp, seed))
+            }
+        }
+    }
+    let mask_lo: u32 = 0
+    let mask_hi: u32 = 0
+    for hz in 0..HULL_GRID_SIDE {
+        for hy in 0..HULL_GRID_SIDE {
+            for hx in 0..HULL_GRID_SIDE {
+                let x0 = hx * 4
+                let y0 = hy * 4
+                let z0 = hz * 4
+                let x1 = if hx < 3 { x0 + 4 } else { BRICK_SIDE - 1 }
+                let y1 = if hy < 3 { y0 + 4 } else { BRICK_SIDE - 1 }
+                let z1 = if hz < 3 { z0 + 4 } else { BRICK_SIDE - 1 }
+                let solid = brick.get_density(x0, y0, z0) > 0.0
+                    && brick.get_density(x1, y0, z0) > 0.0
+                    && brick.get_density(x0, y1, z0) > 0.0
+                    && brick.get_density(x1, y1, z0) > 0.0
+                    && brick.get_density(x0, y0, z1) > 0.0
+                    && brick.get_density(x1, y0, z1) > 0.0
+                    && brick.get_density(x0, y1, z1) > 0.0
+                    && brick.get_density(x1, y1, z1) > 0.0
+                if solid {
+                    let bit_idx = (hz * HULL_GRID_SIDE + hy) * HULL_GRID_SIDE + hx
+                    if bit_idx < 32 {
+                        mask_lo = mask_lo | (1 << bit_idx.to_u32())
+                    } else {
+                        mask_hi = mask_hi | (1 << (bit_idx - 32).to_u32())
+                    }
+                }
+            }
+        }
+    }
+    brick.hull_mask_lo = mask_lo
+    brick.hull_mask_hi = mask_hi
+    brick
+}
+
+/// Emits packed splats (using `caldera_arch_material`) and solid hull blocks from a `MoteBrick`.
+pub fn emit_caldera_brick_splats(
+    brick: MoteBrick,
+    page_idx: u32,
+    eye: WorldPlace,
+) -> MoteBrickEmission {
+    let edge = brick.cell_size * (BRICK_SIDE - 1).to_f32()
+    let inv_edge = if edge > 1e-8 { 1.0 / edge } else { 1.0 }
+    let soa = MoteSplatSoA.with_capacity(256)
+    let mean_n = vogelleiche_math.Vec3.zero()
+    let min_l = vogelleiche_math.Vec3.splat(1.0)
+    let max_l = vogelleiche_math.Vec3.splat(0.0)
+    let emitted: u64 = 0
+
+    for z in 0..(BRICK_SIDE - 1) {
+        if emitted >= MOTE_MAX_SPLATS_PER_PAGE { break }
+        for y in 0..(BRICK_SIDE - 1) {
+            if emitted >= MOTE_MAX_SPLATS_PER_PAGE { break }
+            for x in 0..(BRICK_SIDE - 1) {
+                if emitted >= MOTE_MAX_SPLATS_PER_PAGE { break }
+                let d0 = brick.get_density(x, y, z)
+                let dx = brick.get_density(x + 1, y, z)
+                let dy = brick.get_density(x, y + 1, z)
+                let dz = brick.get_density(x, y, z + 1)
+                let s0 = d0 > 0.0
+                let cx = s0 != (dx > 0.0)
+                let cy = s0 != (dy > 0.0)
+                let cz = s0 != (dz > 0.0)
+                if !cx && !cy && !cz { continue }
+
+                let fx = x.to_f32() + if cx && std.f32.abs(d0 - dx) > 1e-6 { std.f32.clamp(d0 / (d0 - dx), 0.0, 1.0) } else { 0.5 }
+                let fy = y.to_f32() + if cy && std.f32.abs(d0 - dy) > 1e-6 { std.f32.clamp(d0 / (d0 - dy), 0.0, 1.0) } else { 0.5 }
+                let fz = z.to_f32() + if cz && std.f32.abs(d0 - dz) > 1e-6 { std.f32.clamp(d0 / (d0 - dz), 0.0, 1.0) } else { 0.5 }
+
+                let local = vogelleiche_math.Vec3.new(
+                    std.f32.clamp(fx * brick.cell_size * inv_edge, 0.0, 1.0),
+                    std.f32.clamp(fy * brick.cell_size * inv_edge, 0.0, 1.0),
+                    std.f32.clamp(fz * brick.cell_size * inv_edge, 0.0, 1.0),
+                )
+                let world_p = brick.origin.to_vec3().add(vogelleiche_math.Vec3.new(fx * brick.cell_size, fy * brick.cell_size, fz * brick.cell_size))
+                let normal = brick_gradient(brick, x, y, z)
+                let own_bend = brick_curvature(brick, x, y, z)
+                let (own_col, own_rough) = caldera_arch_material(world_p, normal, brick.seed)
+
+                let w0 = pack_place(local, 0.0)
+                let w1 = pack_normals(normal, own_rough, own_rough)
+                let w2 = pack_colour_bend(own_col, own_bend, own_bend)
+                let w3 = pack_elder(normal, normal, own_col, own_col)
+                soa.push(w0, w1, w2, w3, page_idx)
+                mean_n = mean_n.add(normal)
+                min_l = min_l.min(local)
+                max_l = max_l.max(local)
+                emitted += 1
+            }
+        }
+    }
+
+    let centre_v = if emitted > 0 { min_l.add(max_l).mul_scalar(0.5 * edge) } else { vogelleiche_math.Vec3.splat(0.5 * edge) }
+    let reach = if emitted > 0 { max_l.sub(min_l).length() * 0.5 * edge + brick.cell_size } else { edge * 0.866 }
+    let axis_v = if emitted > 0 && mean_n.length_squared() > 1e-8 { mean_n.normalize() } else { vogelleiche_math.Vec3.y_axis() }
+    let min_dot: f32 = 1.0
+    for i in 0..soa.len() {
+        let d = unpack_normal(soa.normal_rough[i]).dot(axis_v)
+        if d < min_dot { min_dot = d }
+    }
+    let spread = std.f32.sqrt(std.f32.clamp(1.0 - min_dot * min_dot, 0.0, 1.0))
+
+    let hull_blocks: Vec<MoteGpuHullBlock> = []
+    let origin_rel = from_eye(eye, brick.origin)
+    let block_edge = edge * 0.25
+    for hz in 0..HULL_GRID_SIDE {
+        for hy in 0..HULL_GRID_SIDE {
+            for hx in 0..HULL_GRID_SIDE {
+                let bit_idx = (hz * HULL_GRID_SIDE + hy) * HULL_GRID_SIDE + hx
+                let is_set = if bit_idx < 32 {
+                    (brick.hull_mask_lo & (1 << bit_idx.to_u32())) != 0
+                } else {
+                    (brick.hull_mask_hi & (1 << (bit_idx - 32).to_u32())) != 0
+                }
+                if is_set {
+                    let bmin = origin_rel.add(vogelleiche_math.Vec3.new(
+                        hx.to_f32() * block_edge,
+                        hy.to_f32() * block_edge,
+                        hz.to_f32() * block_edge,
+                    ))
+                    hull_blocks.push(MoteGpuHullBlock {
+                        min_rel: [bmin.x, bmin.y, bmin.z]
+                        pad0: 0.0
+                        max_rel: [bmin.x + block_edge, bmin.y + block_edge, bmin.z + block_edge]
+                        page_idx
+                    })
+                }
+            }
+        }
+    }
+
+    let page = MoteGpuPage {
+        origin_cell: brick.origin.cell_i32()
+        size: edge
+        centre: [centre_v.x, centre_v.y, centre_v.z]
+        reach
+        axis: [axis_v.x, axis_v.y, axis_v.z]
+        spread
+        spacing: brick.cell_size
+        slide: 1.0
+        count: emitted.to_u32()
+        hull_lo: brick.hull_mask_lo
+    }
+    let splats = soa.to_gpu_splats(255, brick.level)
+    MoteBrickEmission {
+        page
+        hull_hi: brick.hull_mask_hi
+        soa
+        splats: move splats
+        hull_blocks: move hull_blocks
+    }
+}
