@@ -1,0 +1,615 @@
+namespace vogelleiche_material
+
+/// Deterministic 5-map procedural PBR texture set matching glTF / Vulkan / WebGPU
+/// channel packing (`mr_rgba`: G = roughness, B = metallic, R = 255, A = 255).
+pub struct PbrTextureSet5 {
+    pub width: u32
+    pub height: u32
+    pub albedo_rgba: Vec<u8>
+    pub normal_rgba: Vec<u8>
+    pub mr_rgba: Vec<u8>
+    pub ao_rgba: Vec<u8>
+    pub emissive_rgba: Vec<u8>
+}
+
+/// Zero-asset procedural PBR material presets designed to eliminate flat/clay shading.
+@derive(Copy, Eq, Hash)
+pub enum PbrMaterialPreset {
+    BrushedSteel
+    WeatheredGranite
+    CreatureSkin
+    CarPaintMetallic
+    AsphaltRoad
+    EmissivePanel
+}
+
+@derive(Copy)
+priv struct PbrSample {
+    pub height: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub rough: f32
+    pub metal: f32
+    pub er: f32
+    pub eg: f32
+    pub eb: f32
+    pub ao_mul: f32
+}
+
+priv fn pbr_clamp01(x: f32) -> f32 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+priv fn pbr_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn pbr_smoothstep(t: f32) -> f32 {
+    let c = pbr_clamp01(t)
+    c * c * (3.0 - 2.0 * c)
+}
+
+priv fn pbr_to_u8(x: f32) -> u8 {
+    let v = pbr_clamp01(x) * 255.0 + 0.5
+    if v >= 255.0 { 255 } else if v <= 0.0 { 0 } else { v.to_u8() }
+}
+
+priv fn pbr_wrap_i32(v: i32, period: i32) -> i32 {
+    let m = v % period
+    if m < 0 { m + period } else { m }
+}
+
+/// Deterministic PCG hash (`@overflow(wrap)` so no integer traps across seeds/coords).
+@overflow(wrap)
+priv fn pbr_pcg(v: u32) -> u32 {
+    let s = v * 747796405 + 2891336453
+    let w = ((s >> ((s >> 28) + 4)) ^ s) * 277803737
+    (w >> 22) ^ w
+}
+
+@overflow(wrap)
+priv fn pbr_hash2(ix: i32, iy: i32, seed: u32) -> f32 {
+    let xu = (ix & 0xFFFF).to_u32()
+    let yu = (iy & 0xFFFF).to_u32()
+    let h = pbr_pcg((xu * 73856093) ^ (yu * 19349663) ^ seed)
+    (h & 0x00FFFFFF).to_f32() / 16777216.0
+}
+
+/// Seamless periodic value noise in `[0, 1]` over `[0, 1)^2` with integer frequency `period`.
+priv fn pbr_noise_tile(u: f32, v: f32, period: i32, seed: u32) -> f32 {
+    let p = if period < 1 { 1 } else { period }
+    let fx = u * p.to_f32()
+    let fy = v * p.to_f32()
+    let ix0 = std.f32.floor(fx).to_i32()
+    let iy0 = std.f32.floor(fy).to_i32()
+    let tx = pbr_smoothstep(fx - ix0.to_f32())
+    let ty = pbr_smoothstep(fy - iy0.to_f32())
+    let x0 = pbr_wrap_i32(ix0, p)
+    let x1 = pbr_wrap_i32(ix0 + 1, p)
+    let y0 = pbr_wrap_i32(iy0, p)
+    let y1 = pbr_wrap_i32(iy0 + 1, p)
+    let c00 = pbr_hash2(x0, y0, seed)
+    let c10 = pbr_hash2(x1, y0, seed)
+    let c01 = pbr_hash2(x0, y1, seed)
+    let c11 = pbr_hash2(x1, y1, seed)
+    pbr_lerp(pbr_lerp(c00, c10, tx), pbr_lerp(c01, c11, tx), ty)
+}
+
+/// Seamless periodic 4-octave fractal Brownian motion in `[0, 1]`.
+priv fn pbr_fbm_tile(u: f32, v: f32, base_period: i32, seed: u32) -> f32 {
+    let n0 = pbr_noise_tile(u, v, base_period, seed) * 0.50
+    let n1 = pbr_noise_tile(u, v, base_period * 2, seed + 17) * 0.26
+    let n2 = pbr_noise_tile(u, v, base_period * 4, seed + 53) * 0.15
+    let n3 = pbr_noise_tile(u, v, base_period * 8, seed + 97) * 0.09
+    n0 + n1 + n2 + n3
+}
+
+/// Seamless periodic ridged noise in `[0, 1]` for fissures, cracks, and rock relief.
+priv fn pbr_ridged_tile(u: f32, v: f32, base_period: i32, seed: u32) -> f32 {
+    let a = 1.0 - std.f32.abs(pbr_noise_tile(u, v, base_period, seed) * 2.0 - 1.0)
+    let b = 1.0 - std.f32.abs(pbr_noise_tile(u, v, base_period * 2, seed + 29) * 2.0 - 1.0)
+    let c = 1.0 - std.f32.abs(pbr_noise_tile(u, v, base_period * 4, seed + 61) * 2.0 - 1.0)
+    (a * a * 0.52 + b * b * 0.30 + c * c * 0.18)
+}
+
+/// Seamless periodic Voronoi returning `(f1, f2_minus_f1, cell_hash)` packed as tuple.
+priv fn pbr_voronoi_tile(u: f32, v: f32, cells: i32, seed: u32) -> (f32, f32, f32) {
+    let p = if cells < 2 { 2 } else { cells }
+    let fx = u * p.to_f32()
+    let fy = v * p.to_f32()
+    let ix = std.f32.floor(fx).to_i32()
+    let iy = std.f32.floor(fy).to_i32()
+    let lx = fx - ix.to_f32()
+    let ly = fy - iy.to_f32()
+
+    let f1: f32 = 8.0
+    let f2: f32 = 8.0
+    let cid: f32 = 0.0
+
+    let dy: i32 = -1
+    while dy <= 1 {
+        let dx: i32 = -1
+        while dx <= 1 {
+            let cx = pbr_wrap_i32(ix + dx, p)
+            let cy = pbr_wrap_i32(iy + dy, p)
+            let jx = 0.15 + pbr_hash2(cx, cy, seed) * 0.70
+            let jy = 0.15 + pbr_hash2(cx, cy, seed + 131) * 0.70
+            let rx = (dx.to_f32() + jx) - lx
+            let ry = (dy.to_f32() + jy) - ly
+            let d = std.f32.sqrt(rx * rx + ry * ry)
+            if d < f1 {
+                f2 = f1
+                f1 = d
+                cid = pbr_hash2(cx, cy, seed + 257)
+            } else if d < f2 {
+                f2 = d
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+    (pbr_clamp01(f1), pbr_clamp01(f2 - f1), cid)
+}
+
+/// Seamless anisotropic directional streak noise for brushed metal scratches.
+priv fn pbr_streak_tile(u: f32, v: f32, freq_u: i32, freq_v: i32, seed: u32) -> f32 {
+    let a = pbr_noise_tile(u, v, freq_v, seed)
+    let b = pbr_noise_tile(u, v, freq_u, seed + 71)
+    let fy = v * freq_v.to_f32()
+    let iy0 = pbr_wrap_i32(std.f32.floor(fy).to_i32(), freq_v)
+    let iy1 = pbr_wrap_i32(iy0 + 1, freq_v)
+    let ty = pbr_smoothstep(fy - std.f32.floor(fy))
+    let fx = u * freq_u.to_f32()
+    let ix0 = pbr_wrap_i32(std.f32.floor(fx).to_i32(), freq_u)
+    let ix1 = pbr_wrap_i32(ix0 + 1, freq_u)
+    let tx = pbr_smoothstep(fx - std.f32.floor(fx))
+    let r0 = pbr_lerp(pbr_hash2(ix0, iy0, seed + 13), pbr_hash2(ix1, iy0, seed + 13), tx)
+    let r1 = pbr_lerp(pbr_hash2(ix0, iy1, seed + 13), pbr_hash2(ix1, iy1, seed + 13), tx)
+    pbr_lerp(r0, r1, ty) * 0.68 + a * 0.20 + b * 0.12
+}
+
+priv fn eval_brushed_steel(u: f32, v: f32, seed: u32) -> PbrSample {
+    let fine = pbr_streak_tile(u, v, 3, 64, seed)
+    let broad = pbr_streak_tile(u, v, 2, 24, seed + 41)
+    let blotch = pbr_fbm_tile(u, v, 4, seed + 89)
+    // Subtle machined plate seam near wrap borders.
+    let du = std.f32.min(u, 1.0 - u)
+    let dv = std.f32.min(v, 1.0 - v)
+    let edge = std.f32.min(du, dv)
+    let seam = if edge < 0.018 { 1.0 - edge / 0.018 } else { 0.0 }
+    let wear = if edge >= 0.018 && edge < 0.055 { 1.0 - (edge - 0.018) / 0.037 } else { 0.0 }
+
+    let h = pbr_clamp01(0.56 + (fine - 0.5) * 0.22 + (broad - 0.5) * 0.14 - seam * 0.36 + wear * 0.06)
+    let base = 0.60 + (fine - 0.5) * 0.12 + (blotch - 0.5) * 0.08 + wear * 0.12 - seam * 0.24
+    let rough = pbr_clamp01(0.24 + (1.0 - fine) * 0.16 + blotch * 0.06 - wear * 0.08 + seam * 0.34)
+    let metal = pbr_clamp01(0.92 - seam * 0.22 + wear * 0.05)
+    PbrSample {
+        height: h
+        r: base * 0.96
+        g: base * 0.98
+        b: base * 1.03
+        rough
+        metal
+        er: 0.0
+        eg: 0.0
+        eb: 0.0
+        ao_mul: 1.0 - seam * 0.52
+    }
+}
+
+priv fn eval_weathered_granite(u: f32, v: f32, seed: u32) -> PbrSample {
+    let macro = pbr_fbm_tile(u, v, 4, seed)
+    let ridge = pbr_ridged_tile(u, v, 6, seed + 31)
+    let grit = pbr_noise_tile(u, v, 32, seed + 73)
+    let (_, edge_d, cell_id) = pbr_voronoi_tile(u, v, 6, seed + 113)
+    let fissure = pbr_clamp01(1.0 - edge_d / 0.12)
+    let fleck = pbr_noise_tile(u, v, 48, seed + 157)
+    let lichen_mask = pbr_smoothstep((macro - 0.60) * 5.0) * (1.0 - fissure)
+
+    let h = pbr_clamp01(0.55 + (macro - 0.5) * 0.42 + (ridge - 0.5) * 0.28 + (grit - 0.5) * 0.10 - fissure * 0.42)
+    let rock_base = 0.28 + macro * 0.18 + cell_id * 0.08 + (grit - 0.5) * 0.09
+    let quartz = if fleck > 0.80 { 0.26 } else if fleck < 0.14 { -0.11 } else { 0.0 }
+    let r = pbr_lerp(rock_base + 0.02 + quartz, 0.24, lichen_mask) * (1.0 - fissure * 0.48)
+    let g = pbr_lerp(rock_base + 0.01 + quartz, 0.34, lichen_mask) * (1.0 - fissure * 0.48)
+    let b = pbr_lerp(rock_base - 0.01 + quartz, 0.16, lichen_mask) * (1.0 - fissure * 0.48)
+    let rough = pbr_clamp01(0.76 + (1.0 - ridge) * 0.14 + fissure * 0.12 - (if fleck > 0.80 { 0.24 } else { 0.0 }))
+    let metal = if fleck > 0.88 { 0.22 } else { 0.02 }
+    PbrSample {
+        height: h
+        r
+        g
+        b
+        rough
+        metal
+        er: 0.0
+        eg: 0.0
+        eb: 0.0
+        ao_mul: 1.0 - fissure * 0.58
+    }
+}
+
+priv fn eval_creature_skin(u: f32, v: f32, seed: u32) -> PbrSample {
+    let (f1, edge_d, cell_id) = pbr_voronoi_tile(u, v, 10, seed)
+    let macro = pbr_fbm_tile(u, v, 4, seed + 47)
+    let pore = pbr_noise_tile(u, v, 36, seed + 91)
+    let dome = pbr_clamp01(1.0 - f1 * 1.45)
+    let crevice = pbr_clamp01(1.0 - edge_d / 0.14)
+
+    let h = pbr_clamp01(0.28 + dome * 0.58 + (macro - 0.5) * 0.18 + (pore - 0.5) * 0.06 - crevice * 0.26)
+    // Subsurface-warm reddish/terracotta crevices beneath olive-slate dermal scales.
+    let s_r = 0.22 + cell_id * 0.12 + macro * 0.08
+    let s_g = 0.27 + cell_id * 0.10 + macro * 0.09
+    let s_b = 0.20 + cell_id * 0.06 + macro * 0.05
+    let r = pbr_lerp(s_r, 0.42, crevice * 0.85) + (if pore > 0.72 { 0.03 } else { 0.0 })
+    let g = pbr_lerp(s_g, 0.16, crevice * 0.85)
+    let b = pbr_lerp(s_b, 0.15, crevice * 0.85)
+    let rough = pbr_clamp01(0.40 + (1.0 - dome) * 0.22 + crevice * 0.16 + (pore - 0.5) * 0.08)
+    PbrSample {
+        height: h
+        r
+        g
+        b
+        rough
+        metal: 0.04
+        er: 0.0
+        eg: 0.0
+        eb: 0.0
+        ao_mul: 1.0 - crevice * 0.50
+    }
+}
+
+priv fn eval_car_paint_metallic(u: f32, v: f32, seed: u32) -> PbrSample {
+    let flake = pbr_noise_tile(u, v, 64, seed)
+    let flake_hi = pbr_noise_tile(u, v, 96, seed + 59)
+    let peel = pbr_fbm_tile(u, v, 8, seed + 101)
+    let du = std.f32.min(u, 1.0 - u)
+    let dv = std.f32.min(v, 1.0 - v)
+    let edge = std.f32.min(du, dv)
+    let seam = if edge < 0.020 { 1.0 - edge / 0.020 } else { 0.0 }
+
+    let sparkle = if flake > 0.74 && flake_hi > 0.55 { 1.0 } else { 0.0 }
+    let h = pbr_clamp01(0.68 + (peel - 0.5) * 0.035 - seam * 0.52)
+    // Deep metallic crimson automotive paint with bright micro-flakes.
+    let base_r = 0.62 + sparkle * 0.24 + (peel - 0.5) * 0.04
+    let base_g = 0.09 + sparkle * 0.12 + (peel - 0.5) * 0.02
+    let base_b = 0.14 + sparkle * 0.15 + (peel - 0.5) * 0.02
+    let r = base_r * (1.0 - seam * 0.80)
+    let g = base_g * (1.0 - seam * 0.80)
+    let b = base_b * (1.0 - seam * 0.80)
+    let rough = pbr_clamp01(0.10 + (peel - 0.5) * 0.05 + seam * 0.52 - sparkle * 0.02)
+    let metal = pbr_clamp01(0.68 + sparkle * 0.28 - seam * 0.58)
+    PbrSample {
+        height: h
+        r
+        g
+        b
+        rough
+        metal
+        er: 0.0
+        eg: 0.0
+        eb: 0.0
+        ao_mul: 1.0 - seam * 0.64
+    }
+}
+
+priv fn eval_asphalt_road(u: f32, v: f32, seed: u32) -> PbrSample {
+    let pebble = pbr_noise_tile(u, v, 48, seed)
+    let grit = pbr_noise_tile(u, v, 96, seed + 23)
+    let macro = pbr_fbm_tile(u, v, 4, seed + 67)
+    let (_, crack_d, _) = pbr_voronoi_tile(u, v, 5, seed + 139)
+    let crack = pbr_clamp01(1.0 - crack_d / 0.045) * pbr_smoothstep((macro - 0.36) * 3.0)
+    let tar_patch = pbr_smoothstep((macro - 0.64) * 5.0)
+    // Two smooth periodic tire tracks along `u` wearing down surface roughness.
+    let t0 = std.f32.abs(u - 0.26)
+    let t1 = std.f32.abs(u - 0.74)
+    let track = pbr_clamp01(1.0 - std.f32.min(t0, t1) / 0.11)
+
+    let h = pbr_clamp01(0.50 + (pebble - 0.5) * 0.24 + (grit - 0.5) * 0.16 - crack * 0.44 - tar_patch * 0.06)
+    let base = 0.14 + pebble * 0.12 + (grit - 0.5) * 0.06 - tar_patch * 0.08 - crack * 0.09 + track * 0.04
+    let rough = pbr_clamp01(0.82 - track * 0.24 - tar_patch * 0.26 + (pebble - 0.5) * 0.10 + crack * 0.14)
+    PbrSample {
+        height: h
+        r: base * 1.01
+        g: base * 1.00
+        b: base * 1.04
+        rough
+        metal: 0.02
+        er: 0.0
+        eg: 0.0
+        eb: 0.0
+        ao_mul: 1.0 - crack * 0.56
+    }
+}
+
+priv fn eval_emissive_panel(u: f32, v: f32, seed: u32) -> PbrSample {
+    let grain = pbr_streak_tile(u, v, 4, 32, seed)
+    let du = std.f32.min(u, 1.0 - u)
+    let dv = std.f32.min(v, 1.0 - v)
+    let edge = std.f32.min(du, dv)
+    let frame_seam = if edge < 0.032 { 1.0 - edge / 0.032 } else { 0.0 }
+    let chamfer = if edge >= 0.032 && edge < 0.072 { (edge - 0.032) / 0.040 } else { 1.0 }
+
+    // Recessed louvered vent bay near center (`u in [0.22..0.78], v in [0.30..0.70]`).
+    let in_vent = u > 0.22 && u < 0.78 && v > 0.30 && v < 0.70
+    let louver_phase = (v - 0.30) * 18.0
+    let louver_f = louver_phase - std.f32.floor(louver_phase)
+    let vent_slit = in_vent && louver_f < 0.38
+
+    // Glowing cyan vent slits + amber corner status LEDs.
+    let led_x = std.f32.min(std.f32.abs(u - 0.16), std.f32.abs(u - 0.84))
+    let led_y = std.f32.min(std.f32.abs(v - 0.16), std.f32.abs(v - 0.84))
+    let is_led = led_x < 0.038 && led_y < 0.022
+    // Corner rivets.
+    let rvx = std.f32.min(std.f32.abs(u - 0.10), std.f32.abs(u - 0.90))
+    let rvy = std.f32.min(std.f32.abs(v - 0.10), std.f32.abs(v - 0.90))
+    let is_rivet = rvx < 0.022 && rvy < 0.022
+
+    let h: f32 = 0.62 + (grain - 0.5) * 0.06
+    if frame_seam > 0.0 {
+        h = 0.18 + (1.0 - frame_seam) * 0.24
+    } else if chamfer < 1.0 {
+        h = 0.42 + chamfer * 0.20
+    }
+    if is_rivet { h = 0.88 }
+    if in_vent { h = if vent_slit { 0.12 } else { 0.44 } }
+
+    let base = 0.24 + (grain - 0.5) * 0.07 - frame_seam * 0.14 + (if is_rivet { 0.18 } else { 0.0 })
+    let r = base * 0.96
+    let g = base * 1.00
+    let b = base * 1.08
+    let er: f32 = 0.0
+    let eg: f32 = 0.0
+    let eb: f32 = 0.0
+    let rough = pbr_clamp01(0.36 + (1.0 - grain) * 0.16 + frame_seam * 0.30)
+    let metal: f32 = if in_vent { 0.60 } else { 0.84 }
+
+    if vent_slit {
+        r = 0.08
+        g = 0.72
+        b = 0.92
+        er = 0.16
+        eg = 0.86
+        eb = 1.0
+        rough = 0.18
+        metal = 0.10
+    } else if is_led {
+        r = 0.96
+        g = 0.62
+        b = 0.16
+        er = 1.0
+        eg = 0.64
+        eb = 0.14
+        rough = 0.16
+        metal = 0.08
+    }
+
+    PbrSample {
+        height: h
+        r
+        g
+        b
+        rough
+        metal
+        er
+        eg
+        eb
+        ao_mul: if vent_slit { 1.0 } else { 1.0 - frame_seam * 0.55 - (if in_vent { 0.22 } else { 0.0 }) }
+    }
+}
+
+priv fn eval_preset(preset: PbrMaterialPreset, u: f32, v: f32, seed: u32) -> PbrSample {
+    match preset {
+        .BrushedSteel => eval_brushed_steel(u, v, seed)
+        .WeatheredGranite => eval_weathered_granite(u, v, seed)
+        .CreatureSkin => eval_creature_skin(u, v, seed)
+        .CarPaintMetallic => eval_car_paint_metallic(u, v, seed)
+        .AsphaltRoad => eval_asphalt_road(u, v, seed)
+        .EmissivePanel => eval_emissive_panel(u, v, seed)
+    }
+}
+
+priv fn normal_strength(preset: PbrMaterialPreset) -> f32 {
+    match preset {
+        .BrushedSteel => 2.0
+        .WeatheredGranite => 4.2
+        .CreatureSkin => 3.8
+        .CarPaintMetallic => 1.8
+        .AsphaltRoad => 3.6
+        .EmissivePanel => 3.4
+    }
+}
+
+/// Synthesize a seamless tileable 5-map PBR texture set (`albedo`, Scharr `normal`,
+/// `mr` [G=roughness, B=metallic], multi-radius cavity `ao`, `emissive`).
+pub fn synthesize_pbr_5map(preset: PbrMaterialPreset, width: u32, height: u32, seed: u32) -> PbrTextureSet5 {
+    let w = if width == 0 { 64 } else { width }
+    let h = if height == 0 { 64 } else { height }
+    let px_count = (w * h).to_u64()
+    let byte_count = px_count * 4
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let inv_w = 1.0 / w.to_f32()
+    let inv_h = 1.0 / h.to_f32()
+
+    let heights = Vec.with_capacity<f32>(px_count)
+    let albedo = Vec.with_capacity<u8>(byte_count)
+    let normal = Vec.with_capacity<u8>(byte_count)
+    let mr = Vec.with_capacity<u8>(byte_count)
+    let ao = Vec.with_capacity<u8>(byte_count)
+    let emissive = Vec.with_capacity<u8>(byte_count)
+    let ao_base = Vec.with_capacity<f32>(px_count)
+
+    let py: i32 = 0
+    while py < hi {
+        let v = (py.to_f32() + 0.5) * inv_h
+        let px: i32 = 0
+        while px < wi {
+            let u = (px.to_f32() + 0.5) * inv_w
+            let s = eval_preset(preset, u, v, seed)
+            heights.push(s.height)
+            ao_base.push(s.ao_mul)
+            albedo.push(pbr_to_u8(s.r))
+            albedo.push(pbr_to_u8(s.g))
+            albedo.push(pbr_to_u8(s.b))
+            albedo.push(255)
+            mr.push(255)
+            mr.push(pbr_to_u8(s.rough))
+            mr.push(pbr_to_u8(s.metal))
+            mr.push(255)
+            emissive.push(pbr_to_u8(s.er))
+            emissive.push(pbr_to_u8(s.eg))
+            emissive.push(pbr_to_u8(s.eb))
+            emissive.push(255)
+            px += 1
+        }
+        py += 1
+    }
+
+    // Pass 2: Seamless Scharr 3x3 gradient tangent normal + multi-radius cavity AO.
+    let strength = normal_strength(preset)
+    let y: i32 = 0
+    while y < hi {
+        let ym = pbr_wrap_i32(y - 1, hi)
+        let yp = pbr_wrap_i32(y + 1, hi)
+        let ym3 = pbr_wrap_i32(y - 3, hi)
+        let yp3 = pbr_wrap_i32(y + 3, hi)
+        let x: i32 = 0
+        while x < wi {
+            let xm = pbr_wrap_i32(x - 1, wi)
+            let xp = pbr_wrap_i32(x + 1, wi)
+            let xm3 = pbr_wrap_i32(x - 3, wi)
+            let xp3 = pbr_wrap_i32(x + 3, wi)
+
+            let hc = heights[(y * wi + x).to_u64()]
+            let tl = heights[(ym * wi + xm).to_u64()]
+            let t = heights[(ym * wi + x).to_u64()]
+            let tr = heights[(ym * wi + xp).to_u64()]
+            let l = heights[(y * wi + xm).to_u64()]
+            let r = heights[(y * wi + xp).to_u64()]
+            let bl = heights[(yp * wi + xm).to_u64()]
+            let b = heights[(yp * wi + x).to_u64()]
+            let br = heights[(yp * wi + xp).to_u64()]
+
+            // Scharr 3x3 kernel normalized by 1/32 for rotationally uniform gradients.
+            let gx = ((3.0 * tr + 10.0 * r + 3.0 * br) - (3.0 * tl + 10.0 * l + 3.0 * bl)) * 0.03125
+            let gy = ((3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr)) * 0.03125
+            let nx = -gx * strength
+            let ny = -gy * strength
+            let nz: f32 = 1.0
+            let inv_len = 1.0 / std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+            normal.push(pbr_to_u8(nx * inv_len * 0.5 + 0.5))
+            normal.push(pbr_to_u8(ny * inv_len * 0.5 + 0.5))
+            normal.push(pbr_to_u8(nz * inv_len * 0.5 + 0.5))
+            normal.push(255)
+
+            let avg1 = (tl + t + tr + l + r + bl + b + br) * 0.125
+            let h_w = (heights[(ym3 * wi + x).to_u64()] + heights[(yp3 * wi + x).to_u64()]
+                + heights[(y * wi + xm3).to_u64()] + heights[(y * wi + xp3).to_u64()]) * 0.25
+            let cav1 = if avg1 > hc { avg1 - hc } else { 0.0 }
+            let cav2 = if h_w > hc { h_w - hc } else { 0.0 }
+            let ao_f = pbr_clamp01((1.0 - cav1 * 1.9 - cav2 * 1.25) * ao_base[(y * wi + x).to_u64()])
+            let ao_u = pbr_to_u8(ao_f)
+            ao.push(ao_u)
+            ao.push(ao_u)
+            ao.push(ao_u)
+            ao.push(255)
+
+            x += 1
+        }
+        y += 1
+    }
+
+    PbrTextureSet5 {
+        width: w
+        height: h
+        albedo_rgba: move albedo
+        normal_rgba: move normal
+        mr_rgba: move mr
+        ao_rgba: move ao
+        emissive_rgba: move emissive
+    }
+}
+
+priv fn blit_tile_128(
+    mut dst: Vec<u8>,
+    src: Vec<u8>,
+    qx: u32,
+    qy: u32,
+) {
+    let dst_x0 = qx * 128
+    let dst_y0 = qy * 128
+    let y: u32 = 0
+    while y < 128 {
+        let src_row = (y * 128 * 4).to_u64()
+        let dst_row = (((dst_y0 + y) * 256 + dst_x0) * 4).to_u64()
+        let x: u64 = 0
+        while x < 128 * 4 {
+            dst[dst_row + x] = src[src_row + x]
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Pack 4 `128x128` procedural PBR presets into a single `256x256` 2x2 quadrant atlas
+/// directly compatible with `GpuTextureAtlasR2` (WebGPU/Vulkan 5-map PBR).
+/// Missing slots default to `[WeatheredGranite, BrushedSteel, AsphaltRoad, EmissivePanel]`.
+pub fn pack_pbr_5map_atlas_256(presets: [PbrMaterialPreset]) -> PbrTextureSet5 {
+    let p0: PbrMaterialPreset = if presets.len() > 0 { presets[0] } else { .WeatheredGranite }
+    let p1: PbrMaterialPreset = if presets.len() > 1 { presets[1] } else { .BrushedSteel }
+    let p2: PbrMaterialPreset = if presets.len() > 2 { presets[2] } else { .AsphaltRoad }
+    let p3: PbrMaterialPreset = if presets.len() > 3 { presets[3] } else { .EmissivePanel }
+
+    let t0 = synthesize_pbr_5map(p0, 128, 128, 101)
+    let t1 = synthesize_pbr_5map(p1, 128, 128, 211)
+    let t2 = synthesize_pbr_5map(p2, 128, 128, 307)
+    let t3 = synthesize_pbr_5map(p3, 128, 128, 409)
+
+    let atlas_bytes: u64 = 256 * 256 * 4
+    let albedo = Vec.filled<u8>(atlas_bytes, 0)
+    let normal = Vec.filled<u8>(atlas_bytes, 0)
+    let mr = Vec.filled<u8>(atlas_bytes, 0)
+    let ao = Vec.filled<u8>(atlas_bytes, 0)
+    let emissive = Vec.filled<u8>(atlas_bytes, 0)
+
+    blit_tile_128(mut albedo, t0.albedo_rgba, 0, 0)
+    blit_tile_128(mut normal, t0.normal_rgba, 0, 0)
+    blit_tile_128(mut mr, t0.mr_rgba, 0, 0)
+    blit_tile_128(mut ao, t0.ao_rgba, 0, 0)
+    blit_tile_128(mut emissive, t0.emissive_rgba, 0, 0)
+
+    blit_tile_128(mut albedo, t1.albedo_rgba, 1, 0)
+    blit_tile_128(mut normal, t1.normal_rgba, 1, 0)
+    blit_tile_128(mut mr, t1.mr_rgba, 1, 0)
+    blit_tile_128(mut ao, t1.ao_rgba, 1, 0)
+    blit_tile_128(mut emissive, t1.emissive_rgba, 1, 0)
+
+    blit_tile_128(mut albedo, t2.albedo_rgba, 0, 1)
+    blit_tile_128(mut normal, t2.normal_rgba, 0, 1)
+    blit_tile_128(mut mr, t2.mr_rgba, 0, 1)
+    blit_tile_128(mut ao, t2.ao_rgba, 0, 1)
+    blit_tile_128(mut emissive, t2.emissive_rgba, 0, 1)
+
+    blit_tile_128(mut albedo, t3.albedo_rgba, 1, 1)
+    blit_tile_128(mut normal, t3.normal_rgba, 1, 1)
+    blit_tile_128(mut mr, t3.mr_rgba, 1, 1)
+    blit_tile_128(mut ao, t3.ao_rgba, 1, 1)
+    blit_tile_128(mut emissive, t3.emissive_rgba, 1, 1)
+
+    PbrTextureSet5 {
+        width: 256
+        height: 256
+        albedo_rgba: move albedo
+        normal_rgba: move normal
+        mr_rgba: move mr
+        ao_rgba: move ao
+        emissive_rgba: move emissive
+    }
+}

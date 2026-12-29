@@ -305,11 +305,12 @@ priv fn atlas_quadrant_height(qx: i32, qy: i32, x: i32, y: i32) -> f32 {
     0.72 + streak * 0.12
 }
 
-/// Generate R2 extended PBR maps (tangent-space normal, AO, emissive) matching `gpu_generate_atlas`.
+/// Generate R2 extended PBR maps (Scharr 3x3 tangent-space normal, multi-radius cavity AO,
+/// emissive accents) matching `gpu_generate_atlas` with anti-clay relief detail.
 pub fn gpu_generate_atlas_r2(mut atlas: GpuTextureAtlasR2) {
     atlas.width = GPU_ATLAS_SIZE
     atlas.height = GPU_ATLAS_SIZE
-    atlas.version = 2
+    atlas.version = 3
     atlas.flags = 7
 
     let y: i32 = 0
@@ -320,20 +321,31 @@ pub fn gpu_generate_atlas_r2(mut atlas: GpuTextureAtlasR2) {
             let qx = x >> 7
             let lx = x & 127
             let ly = y & 127
-            let x_l = (qx << 7) | ((lx - 1) & 127)
-            let x_r = (qx << 7) | ((lx + 1) & 127)
-            let y_u = (qy << 7) | ((ly - 1) & 127)
-            let y_d = (qy << 7) | ((ly + 1) & 127)
+            let xm = (qx << 7) | ((lx - 1) & 127)
+            let xp = (qx << 7) | ((lx + 1) & 127)
+            let ym = (qy << 7) | ((ly - 1) & 127)
+            let yp = (qy << 7) | ((ly + 1) & 127)
+            let xm3 = (qx << 7) | ((lx - 3) & 127)
+            let xp3 = (qx << 7) | ((lx + 3) & 127)
+            let ym3 = (qy << 7) | ((ly - 3) & 127)
+            let yp3 = (qy << 7) | ((ly + 3) & 127)
 
             let hc = atlas_quadrant_height(qx, qy, x, y)
-            let hl = atlas_quadrant_height(qx, qy, x_l, y)
-            let hr = atlas_quadrant_height(qx, qy, x_r, y)
-            let hu = atlas_quadrant_height(qx, qy, x, y_u)
-            let hd = atlas_quadrant_height(qx, qy, x, y_d)
+            let tl = atlas_quadrant_height(qx, qy, xm, ym)
+            let ht = atlas_quadrant_height(qx, qy, x, ym)
+            let tr = atlas_quadrant_height(qx, qy, xp, ym)
+            let hl = atlas_quadrant_height(qx, qy, xm, y)
+            let hr = atlas_quadrant_height(qx, qy, xp, y)
+            let bl = atlas_quadrant_height(qx, qy, xm, yp)
+            let hb = atlas_quadrant_height(qx, qy, x, yp)
+            let br = atlas_quadrant_height(qx, qy, xp, yp)
 
-            let bump: f32 = if qx == 1 && qy == 1 { 1.4 } else { 3.2 }
-            let nx = (hl - hr) * bump
-            let ny = (hu - hd) * bump
+            // Scharr 3x3 gradient kernel for rotationally consistent tangent-space normals.
+            let gx = ((3.0 * tr + 10.0 * hr + 3.0 * br) - (3.0 * tl + 10.0 * hl + 3.0 * bl)) * 0.03125
+            let gy = ((3.0 * bl + 10.0 * hb + 3.0 * br) - (3.0 * tl + 10.0 * ht + 3.0 * tr)) * 0.03125
+            let bump: f32 = if qx == 1 && qy == 1 { 2.2 } else { 4.0 }
+            let nx = -gx * bump
+            let ny = -gy * bump
             let nz: f32 = 1.0
             let inv_l = 1.0 / max_f32(0.0001, sqrt_f32(nx * nx + ny * ny + nz * nz))
             let idx = (y * 256 + x).to_u64() * 4
@@ -343,10 +355,13 @@ pub fn gpu_generate_atlas_r2(mut atlas: GpuTextureAtlasR2) {
             atlas.normal_rgba[idx + 2] = clamp_u8(((nz * inv_l * 0.5 + 0.5) * 255.0).to_i32())
             atlas.normal_rgba[idx + 3] = 255
 
-            // Local crevice ambient occlusion from neighbor height excess.
-            let avg_n = (hl + hr + hu + hd) * 0.25
-            let cavity = max_f32(0.0, avg_n - hc)
-            let ao_f = clamp_f32(1.0 - cavity * 1.45 - (0.30 - min_f32(0.30, hc)) * 1.25, 0.28, 1.0)
+            // Multi-radius cavity AO (local 3x3 + wider r=3 ring).
+            let avg1 = (tl + ht + tr + hl + hr + bl + hb + br) * 0.125
+            let avg3 = (atlas_quadrant_height(qx, qy, xm3, y) + atlas_quadrant_height(qx, qy, xp3, y)
+                + atlas_quadrant_height(qx, qy, x, ym3) + atlas_quadrant_height(qx, qy, x, yp3)) * 0.25
+            let cav1 = max_f32(0.0, avg1 - hc)
+            let cav3 = max_f32(0.0, avg3 - hc)
+            let ao_f = clamp_f32(1.0 - cav1 * 1.85 - cav3 * 1.15 - (0.30 - min_f32(0.30, hc)) * 1.20, 0.24, 1.0)
             let ao_u = clamp_u8((ao_f * 255.0).to_i32())
             atlas.ao_rgba[idx] = ao_u
             atlas.ao_rgba[idx + 1] = ao_u
