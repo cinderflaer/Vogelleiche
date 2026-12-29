@@ -302,9 +302,11 @@
         const cx = (p0x + p1x + p2x) / 3.0;
         const cz = (p0z + p1z + p2z) / 3.0;
         const frontBias = nz * 0.65 + nx * 0.32 + ny * 0.25;
-        if (frontBias > 0.25 && cy > -0.35 && cy < 0.65) {
+        if (frontBias > 0.25 && cy > -0.35 && cy < 0.55) {
           const rad = Math.hypot(cx, cz);
-          const score = curv * 18.0 + Math.min(maxEdge, 0.14) * 6.0 + frontBias * 1.1 + rad * 0.45;
+          // Favor the machined helical fluted core & inner beveled rings for dramatic macro zoom
+          const coreBonus = (rad > 0.12 && rad < 0.44) ? 2.4 : 0.0;
+          const score = curv * 14.0 + Math.min(maxEdge, 0.10) * 5.0 + frontBias * 1.1 + coreBonus;
           if (score > bestScore) {
             bestScore = score;
             anchor = [cx, cy, cz];
@@ -1138,6 +1140,24 @@ vec3 octDecode(vec2 f) {
   float l2 = dot(n, n);
   return l2 > 1e-10 ? n * inversesqrt(l2) : vec3(0.0, 1.0, 0.0);
 }
+
+vec3 octPack12(vec3 n) {
+  vec2 e = clamp(octEncode(n), 0.0, 1.0);
+  vec2 q = floor(e * 4095.0 + 0.5);
+  vec2 hi = floor(q / 16.0);
+  vec2 lo = q - hi * 16.0;
+  float b = (lo.x * 16.0 + lo.y) / 255.0;
+  return vec3(hi.x / 255.0, hi.y / 255.0, b);
+}
+
+vec3 octUnpack12(vec3 rgb) {
+  vec2 hi = floor(rgb.rg * 255.0 + 0.5);
+  float b = floor(rgb.b * 255.0 + 0.5);
+  float lx = floor(b / 16.0);
+  float ly = b - lx * 16.0;
+  vec2 e = (hi * 16.0 + vec2(lx, ly)) / 4095.0;
+  return octDecode(e);
+}
 `;
 
   // -------------------------------------------------------------------------
@@ -1341,7 +1361,7 @@ void main() {
   }
 
   if (uOctNormal != 0) {
-    outGbuf = vec4(octEncode(n), matFlag, 1.0);
+    outGbuf = vec4(octPack12(n), matFlag);
   } else {
     outGbuf = vec4(n, matFlag);
   }
@@ -1478,7 +1498,7 @@ void main() {
   gl_FragDepth = depthOut;
 
   if (uOctNormal != 0) {
-    outGbuf = vec4(octEncode(n), matFlag, 1.0);
+    outGbuf = vec4(octPack12(n), matFlag);
   } else {
     outGbuf = vec4(n, matFlag);
   }
@@ -1833,13 +1853,13 @@ vec3 unproject(vec2 uv, float depth) {
 }
 
 vec3 decodeNormal(vec4 g) {
-  if (uOctNormal != 0) return octDecode(g.rg);
+  if (uOctNormal != 0) return octUnpack12(g.rgb);
   float l2 = dot(g.rgb, g.rgb);
   return l2 > 1e-10 ? g.rgb * inversesqrt(l2) : vec3(0.0, 1.0, 0.0);
 }
 
 float decodeHitFlag(vec4 g) {
-  return uOctNormal != 0 ? g.b : g.a;
+  return g.a;
 }
 
 // -------------------------------------------------------------------------
@@ -1848,7 +1868,7 @@ float decodeHitFlag(vec4 g) {
 bool fetchSampleWithGapClose(ivec2 px, ivec2 maxPx, bool enableClose, out vec4 outG, out float outD, out vec2 outUv) {
   vec4 g = texelFetch(uGbufTex, px, 0);
   float d = texelFetch(uDepthTex, px, 0).r;
-  float hit = uOctNormal != 0 ? g.a : (g.a > 0.25 ? 1.0 : 0.0);
+  float hit = (g.a > 0.25) ? 1.0 : 0.0;
   if (hit > 0.5 && d < 0.99999) {
     outG = g;
     outD = d;
@@ -1912,7 +1932,7 @@ bool fetchSampleWithGapClose(ivec2 px, ivec2 maxPx, bool enableClose, out vec4 o
   vec3 nAvg = sumN / wSum;
   float nl = length(nAvg);
   nAvg = nl > 1e-6 ? nAvg / nl : vec3(0.0, 1.0, 0.0);
-  outG = uOctNormal != 0 ? vec4(octEncode(nAvg), bestFlag, 1.0) : vec4(nAvg, bestFlag);
+  outG = uOctNormal != 0 ? vec4(octPack12(nAvg), bestFlag) : vec4(nAvg, bestFlag);
   outD = sumD / wSum;
   outUv = (vec2(px) + 0.5) / uViewport;
   return true;
