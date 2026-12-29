@@ -68,6 +68,14 @@
       ["O", "Cinematic macro-zoom turntable showcase"],
       ["Drop .obj", "Convert ANY Blender .obj live into C2 SVG-3D"],
     ],
+    7: [
+      ["WASD / Arrows", "Omnidirectional 3D hover-thrust & banking roll"],
+      ["Mouse + LMB / Space", "3D Aim & Rapid Twin-Plasma Blasters"],
+      ["RMB / G", "Solaris Rail-Nova piercing 5-bolt spread"],
+      ["Shift", "Invulnerable Phase-Dash burst"],
+      ["V / C", "Toggle Split Dot|Tri proof / Camera (Chase · Macro · High)"],
+      ["R / M / F11", "Restart sortie / Audio / Fullscreen (100% Pure Blood WASM32)"],
+    ],
   };
 
   const MOTE_SCENES = ["Aether Caldera", "Planet Alpine", "Glass Marbles", "Overhang Cliff", "Mote World"];
@@ -158,7 +166,7 @@
 
   let cachedBuffer = null;
   let imageData = null;
-  let currentDemo = 6;
+  let currentDemo = 7;
   let aetherCtrl = null;
   let aetherReady = false;
   let aetherInitPromise = null;
@@ -167,6 +175,8 @@
   let svg3dReady = false;
   let svg3dInitPromise = null;
   let svg3dErr = "";
+  let svg3dGameCtrl = null;
+  let svg3dGameErr = "";
   let audioEnabled = true;
   let audioCtx = null;
   let dragging = false;
@@ -511,6 +521,33 @@
     return aetherInitPromise;
   }
 
+  function ensureSvg3dGame() {
+    if (!window.VogelleicheSvg3dGame) {
+      svg3dGameErr = "svg3d_game_gpu.js missing";
+      return;
+    }
+    if (!svg3dGameCtrl) {
+      svg3dGameCtrl = window.VogelleicheSvg3dGame.createController(viewportFrame);
+    }
+    const isActive = currentDemo === 7;
+    svg3dGameCtrl.setVisible(isActive);
+    if (isActive && canvas) canvas.style.display = "none";
+    if (isActive && aetherCtrl) aetherCtrl.setVisible(false);
+    if (isActive && svg3dCtrl) svg3dCtrl.setVisible(false);
+    if (wasm && !svg3dGameCtrl.isReady()) {
+      try {
+        svg3dGameCtrl.init(wasm);
+        svg3dGameErr = "";
+      } catch (err) {
+        svg3dGameErr = err.message;
+      }
+    }
+    if (isActive && svg3dGameCtrl.isReady()) {
+      updateBackendUi("WebGL2", "Pure-Blood WASM32 + WebGL2 Nano-Dot Engine [0 Tris · FXAA 3.11]", false);
+      syncButtonsUi();
+    }
+  }
+
   function ensureSvg3d() {
     if (!window.VogelleicheSvg3d) {
       svg3dErr = "svg3d_viewer.js missing";
@@ -542,7 +579,22 @@
   }
 
   function syncPostFxButtonsForDemo() {
-    if (currentDemo === 6 && svg3dCtrl) {
+    if (currentDemo === 7 && svg3dGameCtrl) {
+      if (btnAa) {
+        btnAa.textContent = "Dot|Tri (V)";
+        btnAa.classList.toggle("is-toggled", true);
+        btnAa.setAttribute("aria-pressed", "true");
+      }
+      if (btnTonemap) {
+        btnTonemap.textContent = "Cam (C)";
+        btnTonemap.classList.toggle("is-toggled", true);
+      }
+      if (btnBloom) {
+        btnBloom.textContent = "FXAA 3.11";
+        btnBloom.classList.toggle("is-toggled", true);
+        btnBloom.setAttribute("aria-pressed", "true");
+      }
+    } else if (currentDemo === 6 && svg3dCtrl) {
       if (btnAa) {
         btnAa.textContent = svg3dCtrl.getCompareShort();
         btnAa.classList.toggle("is-toggled", true);
@@ -631,7 +683,9 @@
     const fs = isFullscreen();
     viewportFrame.classList.toggle("is-fs-locked", fs && locked);
 
-    if (currentDemo === 6) {
+    if (currentDemo === 7) {
+      btnPlay.textContent = "Focus Solaris 3D";
+    } else if (currentDemo === 6) {
       btnPlay.textContent = svg3dCtrl && svg3dCtrl.isShowcaseActive() ? "Stop Showcase (O)" : "Macro Showcase (O)";
     } else if (currentDemo === 5) {
       btnPlay.textContent = aetherCtrl && aetherCtrl.isFlythrough() ? "Stop Flythrough (O)" : "Flythrough (O)";
@@ -655,6 +709,20 @@
     btnFullscreen.classList.toggle("is-toggled", fs);
     btnFullscreen.setAttribute("aria-pressed", String(fs));
     syncPostFxButtonsForDemo();
+
+    if (currentDemo === 7) {
+      if (svg3dGameErr) {
+        statusPill.textContent = `Solaris 3D error: ${svg3dGameErr}`;
+        statusPill.classList.add("is-error");
+      } else if (!wasm || !svg3dGameCtrl || !svg3dGameCtrl.isReady()) {
+        statusPill.classList.remove("is-error");
+        statusPill.textContent = "Booting Pure-Blood WASM32 Solaris 3D...";
+      } else {
+        statusPill.classList.remove("is-error");
+        statusPill.textContent = "SOLARIS 3D (100% Pure Blood WASM32 · 0 Tris) — WASD fly, Mouse+LMB fire, RMB Nova, Shift dash, V Dot|Tri, C cam";
+      }
+      return;
+    }
 
     if (currentDemo === 6) {
       if (svg3dErr) {
@@ -721,11 +789,19 @@
     }
     renderControlsLegend(demoId);
 
+    const isSvg3dGame = demoId === 7;
     const isSvg3d = demoId === 6;
     const isAether = demoId === 5;
-    if (canvas) canvas.style.display = (isAether || isSvg3d) ? "none" : "block";
+    if (canvas) canvas.style.display = (isAether || isSvg3d || isSvg3dGame) ? "none" : "block";
     if (aetherCtrl) aetherCtrl.setVisible(isAether);
     if (svg3dCtrl) svg3dCtrl.setVisible(isSvg3d);
+    if (svg3dGameCtrl) svg3dGameCtrl.setVisible(isSvg3dGame);
+    if (isSvg3dGame) {
+      errorOverlay.hidden = true;
+      ensureSvg3dGame();
+      syncButtonsUi();
+      return;
+    }
     if (isSvg3d) {
       errorOverlay.hidden = true;
       if (!svg3dCtrl || (!svg3dReady && !svg3dInitPromise)) {
@@ -752,7 +828,7 @@
       if (!wasmBackendInitDone) {
         wasmBackendInitDone = true;
         initBackend(preferredBackend || "auto").then(() => {
-          if (currentDemo !== 5 && currentDemo !== 6) {
+          if (currentDemo !== 5 && currentDemo !== 6 && currentDemo !== 7) {
             wasm.vl_init(statePtr, currentDemo, WIDTH, HEIGHT);
             hasPrevVp = false;
             syncButtonsUi();
@@ -803,6 +879,30 @@
     if (!lastTs) lastTs = ts;
     const dtMs = Math.min(50, Math.max(1, ts - lastTs));
     lastTs = ts;
+
+    if (currentDemo === 7) {
+      if (wasm && svg3dGameCtrl && svg3dGameCtrl.isReady()) {
+        const inp = collectInputs();
+        const rect = viewportFrame.getBoundingClientRect();
+        const stats = svg3dGameCtrl.stepAndRender(dtMs, inp.forward, inp.right, inp.btn, rect, playSfx);
+        if (stats) {
+          fpsFrames++;
+          fpsAccum += dtMs;
+          if (fpsAccum >= 250) {
+            statFps.textContent = String(Math.round((fpsFrames * 1000) / fpsAccum));
+            statTris.textContent = "0";
+            statUps.textContent = `W${stats.wave}`;
+            statScore.textContent = String(stats.score);
+            const dTxt = stats.dotsDrawn >= 1e6 ? `${(stats.dotsDrawn / 1e6).toFixed(2)}M` : `${Math.round(stats.dotsDrawn / 1000)}K`;
+            adapterDrawsEl.textContent = `${stats.cw}x${stats.ch}  Pure Blood WASM32 · ${dTxt} Nano-Dots (S\u2264${stats.maxS}) → 0 tris`;
+            fpsFrames = 0;
+            fpsAccum = 0;
+          }
+        }
+      }
+      rafId = requestAnimationFrame(frame);
+      return;
+    }
 
     if (currentDemo === 6) {
       if (svg3dCtrl && svg3dReady) {
@@ -1036,7 +1136,10 @@
 
     ensureAudio();
     if (ev.code === "KeyR") {
-      if (currentDemo === 6 && svg3dCtrl) {
+      if (currentDemo === 7 && svg3dGameCtrl) {
+        svg3dGameCtrl.restart();
+        syncButtonsUi();
+      } else if (currentDemo === 6 && svg3dCtrl) {
         svg3dCtrl.resetView();
         syncButtonsUi();
       } else if (currentDemo === 5 && aetherCtrl) {
@@ -1053,6 +1156,13 @@
       } else {
         pulseButtons |= BTN_RESTART;
       }
+      return;
+    }
+    if (currentDemo === 7 && svg3dGameCtrl) {
+      if (ev.code === "KeyV") { svg3dGameCtrl.cycleCompare(); syncButtonsUi(); return; }
+      if (ev.code === "KeyC") { svg3dGameCtrl.cycleCamera(); syncButtonsUi(); return; }
+      if (ev.code === "KeyM") { audioEnabled = !audioEnabled; syncButtonsUi(); return; }
+      keys.add(ev.code);
       return;
     }
     if (currentDemo === 6 && svg3dCtrl) {
@@ -1141,7 +1251,12 @@
 
   viewportFrame.addEventListener("contextmenu", (ev) => ev.preventDefault());
   viewportFrame.addEventListener("mousedown", (ev) => {
-    if (currentDemo === 6 && ev.button === 0) {
+    if (currentDemo === 7) {
+      ensureAudio();
+      if (ev.button === 0) mouseButtons |= 1;
+      if (ev.button === 2) mouseButtons |= 2;
+      if (svg3dGameCtrl) svg3dGameCtrl.getCanvas().focus();
+    } else if (currentDemo === 6 && ev.button === 0) {
       dragging = true;
       if (svg3dCtrl) svg3dCtrl.getCanvas().focus();
     } else if (currentDemo === 5 && ev.button === 0) {
@@ -1211,6 +1326,11 @@
 
   btnPlay.addEventListener("click", () => {
     ensureAudio();
+    if (currentDemo === 7 && svg3dGameCtrl) {
+      svg3dGameCtrl.getCanvas().focus();
+      syncButtonsUi();
+      return;
+    }
     if (currentDemo === 6 && svg3dCtrl) {
       svg3dCtrl.toggleShowcase();
       svg3dCtrl.getCanvas().focus();
@@ -1243,6 +1363,11 @@
 
   btnRestart.addEventListener("click", () => {
     ensureAudio();
+    if (currentDemo === 7 && svg3dGameCtrl) {
+      svg3dGameCtrl.restart();
+      syncButtonsUi();
+      return;
+    }
     if (currentDemo === 6 && svg3dCtrl) {
       svg3dCtrl.resetView();
       syncButtonsUi();
@@ -1307,6 +1432,11 @@
   }
   if (btnAa) {
     btnAa.addEventListener("click", () => {
+      if (currentDemo === 7 && svg3dGameCtrl) {
+        svg3dGameCtrl.cycleCompare();
+        syncPostFxButtonsForDemo();
+        return;
+      }
       if (currentDemo === 6 && svg3dCtrl) {
         svg3dCtrl.cycleCompare();
         syncPostFxButtonsForDemo();
@@ -1325,6 +1455,11 @@
   }
   if (btnTonemap) {
     btnTonemap.addEventListener("click", () => {
+      if (currentDemo === 7 && svg3dGameCtrl) {
+        svg3dGameCtrl.cycleCamera();
+        syncPostFxButtonsForDemo();
+        return;
+      }
       if (currentDemo === 6 && svg3dCtrl) {
         svg3dCtrl.cycleMaterial();
         syncPostFxButtonsForDemo();
@@ -1368,7 +1503,7 @@
     const reqDemo = params.get("demo");
     if (reqDemo !== null) {
       const d = Number(reqDemo);
-      if (d >= 0 && d <= 6) currentDemo = d;
+      if (d >= 0 && d <= 7) currentDemo = d;
     }
     if (reqBackend) preferredBackend = reqBackend;
 
@@ -1459,7 +1594,9 @@
       imageData = null;
       lastTs = 0;
 
-      if (currentDemo !== 5 && currentDemo !== 6) {
+      if (currentDemo === 7) {
+        selectDemo(7);
+      } else if (currentDemo !== 5 && currentDemo !== 6) {
         wasmBackendInitDone = true;
         await initBackend(preferredBackend || "auto");
         selectDemo(currentDemo);

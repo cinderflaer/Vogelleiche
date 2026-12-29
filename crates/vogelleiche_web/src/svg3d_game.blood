@@ -1,0 +1,1695 @@
+namespace vogelleiche_web
+
+// SOLARIS: NANO-DOT 3D — 100% Pure-Blood 3D Arena Action Game Engine.
+// ZERO JavaScript game logic, ZERO JS math, ZERO JS culling, ZERO triangles on screen!
+// Every 3D entity (Valkyrie player craft, Obsidian Citadel arena, 6 sculpted cover pillars,
+// Stalker Gyro-Drones, Interceptor Strikers, Celestial Sovereign Boss, plasma lances,
+// Solaris energy cores, and shatter shards) is simulated, frustum-culled, and bucketed
+// into adaptive Cubic Bezier Nano-Dot subdivision tiers directly in Pure Blood WASM32.
+
+pub const SVG3D_MAX_PATCHES: u64 = 4096
+pub const SVG3D_MAX_INSTANCES: u64 = 128
+pub const SVG3D_MAX_DRAW_ENTRIES: u64 = 24576
+pub const SVG3D_MAX_REFL_ENTRIES: u64 = 12288
+pub const SVG3D_TIER_COUNT: u64 = 8
+
+// Exact byte offsets inside `GpuSvg3dGameState` for zero-copy GPU reads
+pub const SVG3D_OFF_FRAME: u32 = 0
+pub const SVG3D_OFF_INSTANCES: u32 = 448
+pub const SVG3D_OFF_DRAW_ENTRIES: u32 = 10688
+pub const SVG3D_OFF_REFL_ENTRIES: u32 = 108992
+pub const SVG3D_OFF_PATCH_TEX: u32 = 158144
+
+// Material IDs for instances (texel4.x)
+pub const GM_MAT_ARENA: f32 = 0.0
+pub const GM_MAT_PILLAR: f32 = 1.0
+pub const GM_MAT_PLAYER: f32 = 2.0
+pub const GM_MAT_DRONE: f32 = 3.0
+pub const GM_MAT_STRIKER: f32 = 4.0
+pub const GM_MAT_BOSS: f32 = 5.0
+pub const GM_MAT_PLAYER_BOLT: f32 = 6.0
+pub const GM_MAT_NOVA_BOLT: f32 = 7.0
+pub const GM_MAT_ENEMY_BOLT: f32 = 8.0
+pub const GM_MAT_CORE: f32 = 9.0
+
+// Arena physics constants
+const ARENA_RADIUS: f32 = 21.0
+const PILLAR_RING_R: f32 = 10.6
+const PILLAR_COLLISION_R: f32 = 1.48
+const PLAYER_HOVER_Y: f32 = 1.25
+const MAX_ENEMIES: u64 = 24
+const MAX_PROJS: u64 = 64
+const MAX_PICKUPS: u64 = 32
+const MAX_SHARDS: u64 = 48
+
+// Subdivision tiers S = [1, 2, 4, 8, 16, 24, 32, 48]
+const TIER_S: [u32; 8] = [1, 2, 4, 8, 16, 24, 32, 48]
+const TIER_K: [u32; 8] = [3, 6, 15, 45, 153, 325, 561, 1225]
+const TIER_MAX_PX: [f32; 8] = [2.6, 5.5, 12.0, 26.0, 52.0, 82.0, 125.0, 1000000.0]
+
+/// 448-byte per-frame uniform & telemetry block (exact `@repr(C)` layout at offset 0).
+@repr(C)
+pub struct Svg3dGameFrame {
+    pub view_proj: [f32; 16]
+    pub inv_view_proj: [f32; 16]
+    pub light_vp: [f32; 16]
+    pub cam_pos: [f32; 4]
+    pub player_pos: [f32; 4]
+    pub aim_world: [f32; 4]
+    pub hud_f: [f32; 8]
+    pub hud_u: [u32; 8]
+    pub tier_counts: [u32; 8]
+    pub tier_offsets: [u32; 8]
+    pub refl_tier_counts: [u32; 8]
+    pub refl_tier_offsets: [u32; 8]
+    pub stats: [u32; 4]
+}
+
+/// Complete Pure-Blood WASM32 3D Nano-Dot Game Engine state (`blood_alloc` once).
+@repr(C)
+pub struct GpuSvg3dGameState {
+    // --- Zero-copy GPU buffers (exact fixed offsets) ---
+    pub frame: Svg3dGameFrame
+    pub instances: [f32; 2560]
+    pub draw_entries: [u32; 24576]
+    pub refl_entries: [u32; 12288]
+    pub patch_tex: [f32; 147456]
+
+    // --- Static mesh catalog & patch bounds ---
+    pub total_patches: u32
+    pub mesh_start: [u32; 7]
+    pub mesh_count: [u32; 7]
+    pub mesh_radius: [f32; 7]
+    pub patch_spheres: [f32; 16384]
+
+    // --- Per-frame active instance metadata for Blood culling ---
+    pub inst_count: u32
+    pub inst_mesh: [u32; 128]
+    pub inst_px: [f32; 128]
+    pub inst_py: [f32; 128]
+    pub inst_pz: [f32; 128]
+    pub inst_scale: [f32; 128]
+    pub inst_reflect: [u32; 128]
+
+    // --- Counting-sort scratch for O(N) Blood tier bucketing ---
+    pub tmp_entry: [u32; 24576]
+    pub tmp_tier: [u8; 24576]
+    pub frustum: [f32; 24]
+
+    // --- Player Valkyrie physics & combat ---
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub vx: f32
+    pub vz: f32
+    pub yaw: f32
+    pub bank_roll: f32
+    pub pitch_tilt: f32
+    pub hp: f32
+    pub max_hp: f32
+    pub shield: f32
+    pub max_shield: f32
+    pub shield_regen_cd: f32
+    pub fire_cd: f32
+    pub nova_cd: f32
+    pub dash_cd: f32
+    pub dash_timer: f32
+    pub dash_dx: f32
+    pub dash_dz: f32
+    pub invuln_timer: f32
+    pub recoil: f32
+    pub hurt_flash: f32
+    pub wing_toggle: u32
+
+    // --- Camera & modes ---
+    pub cam_x: f32
+    pub cam_y: f32
+    pub cam_z: f32
+    pub cam_tx: f32
+    pub cam_ty: f32
+    pub cam_tz: f32
+    pub cam_mode: u32
+    pub compare_mode: u32
+    pub split_x: f32
+    pub shake_amp: f32
+    pub fov_boost: f32
+    pub aim_x: f32
+    pub aim_z: f32
+    pub has_pointer_aim: u32
+
+    // --- Arena pillars ---
+    pub pillar_x: [f32; 6]
+    pub pillar_z: [f32; 6]
+
+    // --- Enemy pool (24) ---
+    pub en_alive: [u32; 24]
+    pub en_kind: [u32; 24]
+    pub en_x: [f32; 24]
+    pub en_y: [f32; 24]
+    pub en_z: [f32; 24]
+    pub en_vx: [f32; 24]
+    pub en_vz: [f32; 24]
+    pub en_yaw: [f32; 24]
+    pub en_spin: [f32; 24]
+    pub en_hp: [f32; 24]
+    pub en_max_hp: [f32; 24]
+    pub en_fire_cd: [f32; 24]
+    pub en_flash: [f32; 24]
+    pub en_phase: [f32; 24]
+
+    // --- Projectile pool (64) ---
+    pub pr_alive: [u32; 64]
+    pub pr_team: [u32; 64]
+    pub pr_x: [f32; 64]
+    pub pr_y: [f32; 64]
+    pub pr_z: [f32; 64]
+    pub pr_vx: [f32; 64]
+    pub pr_vz: [f32; 64]
+    pub pr_yaw: [f32; 64]
+    pub pr_life: [f32; 64]
+    pub pr_dmg: [f32; 64]
+
+    // --- Magnetic Solaris Energy Core pickups (32) ---
+    pub pk_alive: [u32; 32]
+    pub pk_x: [f32; 32]
+    pub pk_y: [f32; 32]
+    pub pk_z: [f32; 32]
+    pub pk_vx: [f32; 32]
+    pub pk_vy: [f32; 32]
+    pub pk_vz: [f32; 32]
+    pub pk_spin: [f32; 32]
+    pub pk_life: [f32; 32]
+
+    // --- 3D Nano-Dot explosion shards (48) ---
+    pub sh_alive: [u32; 48]
+    pub sh_mat: [f32; 48]
+    pub sh_x: [f32; 48]
+    pub sh_y: [f32; 48]
+    pub sh_z: [f32; 48]
+    pub sh_vx: [f32; 48]
+    pub sh_vy: [f32; 48]
+    pub sh_vz: [f32; 48]
+    pub sh_rot: [f32; 48]
+    pub sh_scale: [f32; 48]
+    pub sh_life: [f32; 48]
+
+    // --- Game progression & SFX ---
+    pub score: u32
+    pub wave: u32
+    pub kills: u32
+    pub combo: u32
+    pub combo_timer: f32
+    pub wave_rest_timer: f32
+    pub spawn_remaining: u32
+    pub spawn_cd: f32
+    pub game_over: u32
+    pub time: f32
+    pub prev_buttons: u32
+    pub rng: Rng32
+    pub sfx: SfxQueue
+    pub meshes_built: u32
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood 4x4 Column-Major Matrix & Frustum Math
+// ---------------------------------------------------------------------------
+
+priv fn m4_perspective(mut out: [f32; 16], fovy: f32, aspect: f32, near: f32, far: f32) {
+    for i in 0..16 {
+        out[i] = 0.0
+    }
+    let half = fovy * 0.5
+    let s = sin_f32(half)
+    let c = cos_f32(half)
+    let f = if abs_f32(s) > 0.0001 { c / s } else { 2.0 }
+    let nf = 1.0 / (near - far)
+    out[0] = f / max_f32(aspect, 0.1)
+    out[5] = f
+    out[10] = (far + near) * nf
+    out[11] = -1.0
+    out[14] = 2.0 * far * near * nf
+}
+
+priv fn m4_ortho(mut out: [f32; 16], l: f32, r: f32, b: f32, t: f32, n: f32, f: f32) {
+    for i in 0..16 {
+        out[i] = 0.0
+    }
+    out[0] = 2.0 / (r - l)
+    out[5] = 2.0 / (t - b)
+    out[10] = -2.0 / (f - n)
+    out[12] = -(r + l) / (r - l)
+    out[13] = -(t + b) / (t - b)
+    out[14] = -(f + n) / (f - n)
+    out[15] = 1.0
+}
+
+priv fn m4_look_at(mut out: [f32; 16], ex: f32, ey: f32, ez: f32, tx: f32, ty: f32, tz: f32) {
+    let zx = ex - tx
+    let zy = ey - ty
+    let zz = ez - tz
+    let zl = max_f32(sqrt_f32(zx * zx + zy * zy + zz * zz), 0.0001)
+    zx /= zl
+    zy /= zl
+    zz /= zl
+
+    // up = (0, 1, 0) -> x = up x z = (zz, 0, -zx)
+    let xx = zz
+    let xy: f32 = 0.0
+    let xz = -zx
+    let xl = sqrt_f32(xx * xx + xz * xz)
+    if xl < 0.0001 {
+        xx = 1.0
+        xz = 0.0
+    } else {
+        xx /= xl
+        xz /= xl
+    }
+
+    let yx = zy * xz - zz * xy
+    let yy = zz * xx - zx * xz
+    let yz = zx * xy - zy * xx
+
+    out[0] = xx
+    out[1] = yx
+    out[2] = zx
+    out[3] = 0.0
+    out[4] = xy
+    out[5] = yy
+    out[6] = zy
+    out[7] = 0.0
+    out[8] = xz
+    out[9] = yz
+    out[10] = zz
+    out[11] = 0.0
+    out[12] = -(xx * ex + xy * ey + xz * ez)
+    out[13] = -(yx * ex + yy * ey + yz * ez)
+    out[14] = -(zx * ex + zy * ey + zz * ez)
+    out[15] = 1.0
+}
+
+priv fn m4_mul(mut out: [f32; 16], a: [f32; 16], b: [f32; 16]) {
+    let tmp: [f32; 16] = [0.0; 16]
+    for c in 0..4 {
+        let b0 = b[c * 4 + 0]
+        let b1 = b[c * 4 + 1]
+        let b2 = b[c * 4 + 2]
+        let b3 = b[c * 4 + 3]
+        tmp[c * 4 + 0] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3
+        tmp[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3
+        tmp[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3
+        tmp[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3
+    }
+    for i in 0..16 {
+        out[i] = tmp[i]
+    }
+}
+
+priv fn m4_invert(mut out: [f32; 16], m: [f32; 16]) {
+    let m00 = m[0]
+    let m01 = m[1]
+    let m02 = m[2]
+    let m03 = m[3]
+    let m10 = m[4]
+    let m11 = m[5]
+    let m12 = m[6]
+    let m13 = m[7]
+    let m20 = m[8]
+    let m21 = m[9]
+    let m22 = m[10]
+    let m23 = m[11]
+    let m30 = m[12]
+    let m31 = m[13]
+    let m32 = m[14]
+    let m33 = m[15]
+
+    let b00 = m00 * m11 - m01 * m10
+    let b01 = m00 * m12 - m02 * m10
+    let b02 = m00 * m13 - m03 * m10
+    let b03 = m01 * m12 - m02 * m11
+    let b04 = m01 * m13 - m03 * m11
+    let b05 = m02 * m13 - m03 * m12
+    let b06 = m20 * m31 - m21 * m30
+    let b07 = m20 * m32 - m22 * m30
+    let b08 = m20 * m33 - m23 * m30
+    let b09 = m21 * m32 - m22 * m31
+    let b10 = m21 * m33 - m23 * m31
+    let b11 = m22 * m33 - m23 * m32
+
+    let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06
+    if abs_f32(det) < 0.0000000001 {
+        return
+    }
+    let inv = 1.0 / det
+    out[0] = (m11 * b11 - m12 * b10 + m13 * b09) * inv
+    out[1] = (m02 * b10 - m01 * b11 - m03 * b09) * inv
+    out[2] = (m31 * b05 - m32 * b04 + m33 * b03) * inv
+    out[3] = (m22 * b04 - m21 * b05 - m23 * b03) * inv
+    out[4] = (m12 * b08 - m10 * b11 - m13 * b07) * inv
+    out[5] = (m00 * b11 - m02 * b08 + m03 * b07) * inv
+    out[6] = (m32 * b02 - m30 * b05 - m33 * b01) * inv
+    out[7] = (m20 * b05 - m22 * b02 + m23 * b01) * inv
+    out[8] = (m10 * b10 - m11 * b08 + m13 * b06) * inv
+    out[9] = (m01 * b08 - m00 * b10 - m03 * b06) * inv
+    out[10] = (m30 * b04 - m31 * b02 + m33 * b00) * inv
+    out[11] = (m21 * b02 - m20 * b04 - m23 * b00) * inv
+    out[12] = (m11 * b07 - m10 * b09 - m12 * b06) * inv
+    out[13] = (m00 * b09 - m01 * b07 + m02 * b06) * inv
+    out[14] = (m31 * b01 - m30 * b03 - m32 * b00) * inv
+    out[15] = (m20 * b03 - m21 * b01 + m22 * b00) * inv
+}
+
+priv fn set_frustum_plane(mut out: [f32; 24], idx: u64, a: f32, b: f32, c: f32, d: f32) {
+    let len = max_f32(sqrt_f32(a * a + b * b + c * c), 0.0001)
+    let o = idx * 4
+    out[o + 0] = a / len
+    out[o + 1] = b / len
+    out[o + 2] = c / len
+    out[o + 3] = d / len
+}
+
+priv fn extract_frustum(mut out: [f32; 24], vp: [f32; 16], split_limit_x: f32) {
+    set_frustum_plane(mut out, 0, vp[3] + vp[0], vp[7] + vp[4], vp[11] + vp[8], vp[15] + vp[12])
+    if split_limit_x < 0.98 {
+        let s_ndc = min_f32(1.0, split_limit_x * 2.0 - 1.0 + 0.06)
+        set_frustum_plane(
+            mut out,
+            1,
+            s_ndc * vp[3] - vp[0],
+            s_ndc * vp[7] - vp[4],
+            s_ndc * vp[11] - vp[8],
+            s_ndc * vp[15] - vp[12],
+        )
+    } else {
+        set_frustum_plane(mut out, 1, vp[3] - vp[0], vp[7] - vp[4], vp[11] - vp[8], vp[15] - vp[12])
+    }
+    set_frustum_plane(mut out, 2, vp[3] + vp[1], vp[7] + vp[5], vp[11] + vp[9], vp[15] + vp[13])
+    set_frustum_plane(mut out, 3, vp[3] - vp[1], vp[7] - vp[5], vp[11] - vp[9], vp[15] - vp[13])
+    set_frustum_plane(mut out, 4, vp[3] + vp[2], vp[7] + vp[6], vp[11] + vp[10], vp[15] + vp[14])
+    set_frustum_plane(mut out, 5, vp[3] - vp[2], vp[7] - vp[6], vp[11] - vp[10], vp[15] - vp[14])
+}
+
+priv fn sphere_in_frustum(fr: [f32; 24], x: f32, y: f32, z: f32, r: f32) -> bool {
+    for p in 0..6 {
+        let o = p * 4
+        if fr[o + 0] * x + fr[o + 1] * y + fr[o + 2] * z + fr[o + 3] < -r {
+            return false
+        }
+    }
+    true
+}
+
+/// Push a rigid instance (R_y(yaw) * R_x(pitch) * R_z(roll) * scale + translation) into `g.instances`.
+priv fn push_instance(
+    mut g: GpuSvg3dGameState,
+    mesh_id: u32,
+    px: f32,
+    py: f32,
+    pz: f32,
+    yaw: f32,
+    pitch: f32,
+    roll: f32,
+    scale: f32,
+    mat_id: f32,
+    emissive: f32,
+    hit_flash: f32,
+    reflect: bool,
+) {
+    let idx = g.inst_count.to_u64()
+    if idx >= SVG3D_MAX_INSTANCES {
+        return
+    }
+    let cy = cos_f32(yaw)
+    let sy = sin_f32(yaw)
+    let cp = cos_f32(pitch)
+    let sp = sin_f32(pitch)
+    let cr = cos_f32(roll)
+    let sr = sin_f32(roll)
+
+    // R = R_y(yaw) * R_x(pitch) * R_z(roll)
+    let r00 = cy * cr + sy * sp * sr
+    let r10 = cp * sr
+    let r20 = -sy * cr + cy * sp * sr
+
+    let r01 = -cy * sr + sy * sp * cr
+    let r11 = cp * cr
+    let r21 = sy * sr + cy * sp * cr
+
+    let r02 = sy * cp
+    let r12 = -sp
+    let r22 = cy * cp
+
+    let o = idx * 20
+    g.instances[o + 0] = r00 * scale
+    g.instances[o + 1] = r10 * scale
+    g.instances[o + 2] = r20 * scale
+    g.instances[o + 3] = 0.0
+
+    g.instances[o + 4] = r01 * scale
+    g.instances[o + 5] = r11 * scale
+    g.instances[o + 6] = r21 * scale
+    g.instances[o + 7] = 0.0
+
+    g.instances[o + 8] = r02 * scale
+    g.instances[o + 9] = r12 * scale
+    g.instances[o + 10] = r22 * scale
+    g.instances[o + 11] = 0.0
+
+    g.instances[o + 12] = px
+    g.instances[o + 13] = py
+    g.instances[o + 14] = pz
+    g.instances[o + 15] = 1.0
+
+    g.instances[o + 16] = mat_id
+    g.instances[o + 17] = emissive
+    g.instances[o + 18] = hit_flash
+    g.instances[o + 19] = 1.0 / max_f32(scale, 0.01)
+
+    g.inst_mesh[idx] = mesh_id
+    g.inst_px[idx] = px
+    g.inst_py[idx] = py
+    g.inst_pz[idx] = pz
+    g.inst_scale[idx] = scale
+    g.inst_reflect[idx] = if reflect { 1 } else { 0 }
+    g.inst_count += 1
+}
+
+// ---------------------------------------------------------------------------
+// Game Logic Helpers (Spawning, Explosions, Collisions, Wave Progression)
+// ---------------------------------------------------------------------------
+
+priv fn spawn_shards(mut g: GpuSvg3dGameState, x: f32, y: f32, z: f32, mat_id: f32, count: u64) {
+    let emitted: u64 = 0
+    for i in 0..MAX_SHARDS {
+        if emitted >= count {
+            break
+        }
+        if g.sh_alive[i] == 0 {
+            g.sh_alive[i] = 1
+            g.sh_mat[i] = mat_id
+            g.sh_x[i] = x + g.rng.range_f32(-0.35, 0.35)
+            g.sh_y[i] = y + g.rng.range_f32(-0.2, 0.35)
+            g.sh_z[i] = z + g.rng.range_f32(-0.35, 0.35)
+            let ang = g.rng.range_f32(0.0, TAU)
+            let spd = g.rng.range_f32(4.5, 13.5)
+            g.sh_vx[i] = cos_f32(ang) * spd
+            g.sh_vy[i] = g.rng.range_f32(3.5, 9.5)
+            g.sh_vz[i] = sin_f32(ang) * spd
+            g.sh_rot[i] = g.rng.range_f32(0.0, TAU)
+            g.sh_scale[i] = g.rng.range_f32(0.28, 0.56)
+            g.sh_life[i] = g.rng.range_f32(0.45, 0.95)
+            emitted += 1
+        }
+    }
+}
+
+priv fn spawn_pickup(mut g: GpuSvg3dGameState, x: f32, y: f32, z: f32) {
+    for i in 0..MAX_PICKUPS {
+        if g.pk_alive[i] == 0 {
+            g.pk_alive[i] = 1
+            g.pk_x[i] = x
+            g.pk_y[i] = max_f32(y, 0.85)
+            g.pk_z[i] = z
+            let ang = g.rng.range_f32(0.0, TAU)
+            let spd = g.rng.range_f32(2.0, 4.5)
+            g.pk_vx[i] = cos_f32(ang) * spd
+            g.pk_vy[i] = 4.2
+            g.pk_vz[i] = sin_f32(ang) * spd
+            g.pk_spin[i] = g.rng.range_f32(0.0, TAU)
+            g.pk_life[i] = 12.0
+            return
+        }
+    }
+}
+
+priv fn spawn_proj(
+    mut g: GpuSvg3dGameState,
+    team: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+    speed: f32,
+    dmg: f32,
+    life: f32,
+) {
+    for i in 0..MAX_PROJS {
+        if g.pr_alive[i] == 0 {
+            g.pr_alive[i] = 1
+            g.pr_team[i] = team
+            g.pr_x[i] = x
+            g.pr_y[i] = y
+            g.pr_z[i] = z
+            g.pr_vx[i] = sin_f32(yaw) * speed
+            g.pr_vz[i] = cos_f32(yaw) * speed
+            g.pr_yaw[i] = yaw
+            g.pr_life[i] = life
+            g.pr_dmg[i] = dmg
+            return
+        }
+    }
+}
+
+priv fn spawn_enemy(mut g: GpuSvg3dGameState, kind: u32) {
+    for i in 0..MAX_ENEMIES {
+        if g.en_alive[i] == 0 {
+            let ang = g.rng.range_f32(0.0, TAU)
+            let rad = if kind == 2 { 14.5 } else { g.rng.range_f32(14.0, 19.2) }
+            let sx = cos_f32(ang) * rad
+            let sz = sin_f32(ang) * rad
+            // Ensure spawn isn't right on top of player
+            let dx = sx - g.px
+            let dz = sz - g.pz
+            if dx * dx + dz * dz < 49.0 {
+                sx = -sx
+                sz = -sz
+            }
+            g.en_alive[i] = 1
+            g.en_kind[i] = kind
+            g.en_x[i] = sx
+            g.en_y[i] = if kind == 2 { 2.45 } else { 1.45 }
+            g.en_z[i] = sz
+            g.en_vx[i] = 0.0
+            g.en_vz[i] = 0.0
+            g.en_yaw[i] = atan2_f32(g.px - sx, g.pz - sz)
+            g.en_spin[i] = g.rng.range_f32(0.0, TAU)
+            let wave_scale = 1.0 + (g.wave.to_f32() - 1.0) * 0.16
+            let base_hp: f32 = if kind == 2 { 260.0 } else if kind == 1 { 34.0 } else { 44.0 }
+            g.en_max_hp[i] = base_hp * wave_scale
+            g.en_hp[i] = g.en_max_hp[i]
+            g.en_fire_cd[i] = g.rng.range_f32(0.8, 1.8)
+            g.en_flash[i] = 0.25
+            g.en_phase[i] = g.rng.range_f32(0.0, TAU)
+            return
+        }
+    }
+}
+
+priv fn start_wave(mut g: GpuSvg3dGameState, wave_num: u32) {
+    g.wave = wave_num
+    let is_boss = (wave_num % 3) == 0
+    if is_boss {
+        spawn_enemy(mut g, 2)
+        g.spawn_remaining = 3 + wave_num
+        g.spawn_cd = 1.4
+    } else {
+        let initial: u64 = if wave_num == 1 { 4 } else { 5 }
+        for _ in 0..initial {
+            let k: u32 = if wave_num >= 2 && g.rng.next_f32() < 0.38 { 1 } else { 0 }
+            spawn_enemy(mut g, k)
+        }
+        g.spawn_remaining = 2 + wave_num * 2
+        g.spawn_cd = 1.2
+    }
+}
+
+priv fn resolve_pillars_and_arena(
+    px: f32,
+    pz: f32,
+    rad: f32,
+    pillar_x: [f32; 6],
+    pillar_z: [f32; 6],
+) -> (f32, f32) {
+    let x = px
+    let z = pz
+    // Push out of 6 cover pillars
+    let min_d = PILLAR_COLLISION_R + rad
+    for i in 0..6 {
+        let dx = x - pillar_x[i]
+        let dz = z - pillar_z[i]
+        let d2 = dx * dx + dz * dz
+        if d2 < min_d * min_d {
+            let d = max_f32(sqrt_f32(d2), 0.001)
+            let push = min_d - d
+            x += (dx / d) * push
+            z += (dz / d) * push
+        }
+    }
+    // Keep inside circular obsidian arena
+    let r_lim = ARENA_RADIUS - rad
+    let r2 = x * x + z * z
+    if r2 > r_lim * r_lim {
+        let r = sqrt_f32(r2)
+        x = (x / r) * r_lim
+        z = (z / r) * r_lim
+    }
+    (x, z)
+}
+
+priv fn hits_any_pillar(x: f32, z: f32, rad: f32, pillar_x: [f32; 6], pillar_z: [f32; 6]) -> bool {
+    let lim = PILLAR_COLLISION_R + rad
+    let lim2 = lim * lim
+    for i in 0..6 {
+        let dx = x - pillar_x[i]
+        let dz = z - pillar_z[i]
+        if dx * dx + dz * dz < lim2 {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Public Pure-Blood API (called from WASM32 exports & unit tests)
+// ---------------------------------------------------------------------------
+
+/// Initialize or reset SOLARIS: NANO-DOT 3D. Builds all 7 CNC PN-Patch meshes once.
+pub fn svg3d_game_init(mut g: GpuSvg3dGameState) {
+    if g.meshes_built == 0 {
+        svg3d_build_all_meshes(mut g)
+        g.meshes_built = 1
+    }
+
+    // 6 tactical cover pillars in a hexagonal ring
+    for i in 0..6 {
+        let a = (i.to_f32() / 6.0) * TAU + PI / 6.0
+        g.pillar_x[i] = cos_f32(a) * PILLAR_RING_R
+        g.pillar_z[i] = sin_f32(a) * PILLAR_RING_R
+    }
+
+    // Clear all dynamic pools
+    for i in 0..MAX_ENEMIES {
+        g.en_alive[i] = 0
+    }
+    for i in 0..MAX_PROJS {
+        g.pr_alive[i] = 0
+    }
+    for i in 0..MAX_PICKUPS {
+        g.pk_alive[i] = 0
+    }
+    for i in 0..MAX_SHARDS {
+        g.sh_alive[i] = 0
+    }
+
+    g.px = 0.0
+    g.py = PLAYER_HOVER_Y
+    g.pz = 6.5
+    g.vx = 0.0
+    g.vz = 0.0
+    g.yaw = PI
+    g.bank_roll = 0.0
+    g.pitch_tilt = 0.0
+    g.hp = 100.0
+    g.max_hp = 100.0
+    g.shield = 100.0
+    g.max_shield = 100.0
+    g.shield_regen_cd = 0.0
+    g.fire_cd = 0.0
+    g.nova_cd = 0.0
+    g.dash_cd = 0.0
+    g.dash_timer = 0.0
+    g.dash_dx = 0.0
+    g.dash_dz = -1.0
+    g.invuln_timer = 1.0
+    g.recoil = 0.0
+    g.hurt_flash = 0.0
+    g.wing_toggle = 0
+
+    g.cam_x = 0.0
+    g.cam_y = 10.5
+    g.cam_z = 16.5
+    g.cam_tx = 0.0
+    g.cam_ty = 1.2
+    g.cam_tz = 3.0
+    g.cam_mode = 0
+    g.compare_mode = 0 // 0 = 100% Pure Nano-Dots, 1 = Split Dot|Tri, 2 = Raw Tris
+    g.split_x = 0.5
+    g.shake_amp = 0.0
+    g.fov_boost = 0.0
+    g.aim_x = 0.0
+    g.aim_z = 0.0
+    g.has_pointer_aim = 0
+
+    g.score = 0
+    g.wave = 1
+    g.kills = 0
+    g.combo = 1
+    g.combo_timer = 0.0
+    g.wave_rest_timer = 0.0
+    g.spawn_remaining = 0
+    g.spawn_cd = 0.0
+    g.game_over = 0
+    g.time = 0.0
+    g.prev_buttons = 0
+    g.rng = Rng32.new(0x534F4C33)
+    g.sfx.clear()
+
+    // Precompute key-light orthographic shadow matrix covering the full 22m arena
+    let lv: [f32; 16] = [0.0; 16]
+    let lp: [f32; 16] = [0.0; 16]
+    m4_look_at(mut lv, 18.0, 28.0, 14.0, 0.0, 0.0, 0.0)
+    m4_ortho(mut lp, -24.5, 24.5, -24.5, 24.5, 4.0, 68.0)
+    m4_mul(mut g.frame.light_vp, lp, lv)
+
+    start_wave(mut g, 1)
+    // Emit initial frame immediately so frame 0 is valid
+    svg3d_game_emit_frame(mut g, 1280, 720)
+}
+
+/// Toggle live comparison mode: 0 = 100% Pure Nano-Dots, 1 = Split Dot|Tri, 2 = Raw Tris.
+pub fn svg3d_game_cycle_compare(mut g: GpuSvg3dGameState) -> u32 {
+    g.compare_mode = (g.compare_mode + 1) % 3
+    g.compare_mode
+}
+
+/// Toggle camera mode: 0 = Dynamic 3D Chase, 1 = Close Macro 3D, 2 = Tactical High.
+pub fn svg3d_game_cycle_camera(mut g: GpuSvg3dGameState) -> u32 {
+    g.cam_mode = (g.cam_mode + 1) % 3
+    g.cam_mode
+}
+
+/// Set split-screen divider ratio in `[0.05, 0.95]`.
+pub fn svg3d_game_set_split(mut g: GpuSvg3dGameState, split: f32) {
+    g.split_x = clamp_f32(split, 0.05, 0.95)
+}
+
+/// Pop next Web Audio SFX event code (0 = none).
+pub fn svg3d_game_pop_sfx(mut g: GpuSvg3dGameState) -> u32 {
+    g.sfx.pop()
+}
+
+/// Advance the entire Pure-Blood 3D game by `dt_sec`, emit instances, frustum-cull & bucket Nano-Dots.
+pub fn svg3d_game_step(
+    mut g: GpuSvg3dGameState,
+    dt_ms: f32,
+    move_f: f32,
+    move_r: f32,
+    aim_ndc_x: f32,
+    aim_ndc_y: f32,
+    pointer_active: u32,
+    buttons: u32,
+    vp_w: u32,
+    vp_h: u32,
+) {
+    let dt = clamp_f32(dt_ms * 0.001, 0.001, 0.05)
+    g.time += dt
+
+    if btn_just_pressed(buttons, g.prev_buttons, BTN_RESTART) {
+        svg3d_game_init(mut g)
+        g.prev_buttons = buttons
+        return
+    }
+
+    // Decay screen shake, recoil, hurt flash, FOV kick
+    g.shake_amp = max_f32(0.0, g.shake_amp - dt * 2.4)
+    g.recoil = max_f32(0.0, g.recoil - dt * 6.0)
+    g.hurt_flash = max_f32(0.0, g.hurt_flash - dt * 2.8)
+    g.fov_boost = max_f32(0.0, g.fov_boost - dt * 0.35)
+    g.fire_cd = max_f32(0.0, g.fire_cd - dt)
+    g.nova_cd = max_f32(0.0, g.nova_cd - dt)
+    g.dash_cd = max_f32(0.0, g.dash_cd - dt)
+    g.invuln_timer = max_f32(0.0, g.invuln_timer - dt)
+    g.shield_regen_cd = max_f32(0.0, g.shield_regen_cd - dt)
+    if g.combo_timer > 0.0 {
+        g.combo_timer = max_f32(0.0, g.combo_timer - dt)
+        if g.combo_timer <= 0.0 {
+            g.combo = 1
+        }
+    }
+
+    if g.game_over == 0 {
+        // Shield auto-recharge after 2.6s out of fire
+        if g.shield_regen_cd <= 0.0 && g.shield < g.max_shield {
+            g.shield = min_f32(g.max_shield, g.shield + 18.0 * dt)
+        }
+
+        // 1. Movement & Phase-Dash
+        let in_x = move_r
+        let in_z = -move_f
+        let in_len = sqrt_f32(in_x * in_x + in_z * in_z)
+        if in_len > 1.0 {
+            in_x /= in_len
+            in_z /= in_len
+        }
+
+        let want_dash = btn_just_pressed(buttons, g.prev_buttons, BTN_DASH)
+            || btn_just_pressed(buttons, g.prev_buttons, BTN_SLAM)
+        if want_dash && g.dash_cd <= 0.0 {
+            let ddx = if in_len > 0.1 { in_x } else { sin_f32(g.yaw) }
+            let ddz = if in_len > 0.1 { in_z } else { cos_f32(g.yaw) }
+            let dl = max_f32(sqrt_f32(ddx * ddx + ddz * ddz), 0.001)
+            g.dash_dx = ddx / dl
+            g.dash_dz = ddz / dl
+            g.dash_timer = 0.18
+            g.dash_cd = 1.05
+            g.invuln_timer = max_f32(g.invuln_timer, 0.26)
+            g.fov_boost = 0.16
+            g.sfx.push(SFX_GRAV_FLIP)
+            spawn_shards(mut g, g.px, g.py, g.pz, GM_MAT_PLAYER_BOLT, 5)
+        }
+
+        if g.dash_timer > 0.0 {
+            g.dash_timer = max_f32(0.0, g.dash_timer - dt)
+            g.vx = g.dash_dx * 34.0
+            g.vz = g.dash_dz * 34.0
+        } else {
+            let accel: f32 = 58.0
+            let max_spd: f32 = 13.5
+            g.vx += in_x * accel * dt
+            g.vz += in_z * accel * dt
+            let drag = max_f32(0.0, 1.0 - 4.4 * dt)
+            g.vx *= drag
+            g.vz *= drag
+            let spd = sqrt_f32(g.vx * g.vx + g.vz * g.vz)
+            if spd > max_spd {
+                g.vx = (g.vx / spd) * max_spd
+                g.vz = (g.vz / spd) * max_spd
+            }
+        }
+
+        let (nx, nz) = resolve_pillars_and_arena(
+            g.px + g.vx * dt,
+            g.pz + g.vz * dt,
+            1.15,
+            g.pillar_x,
+            g.pillar_z,
+        )
+        g.px = nx
+        g.pz = nz
+        g.py = PLAYER_HOVER_Y + sin_f32(g.time * 4.2) * 0.12
+
+        // 2. Aiming: exact 3D mouse ray onto y = PLAYER_HOVER_Y plane, or smart nearest-enemy lock
+        g.has_pointer_aim = pointer_active
+        let target_yaw = g.yaw
+        if pointer_active != 0 {
+            // Unproject (aim_ndc_x, aim_ndc_y) using previous frame inv_view_proj
+            let inv = g.frame.inv_view_proj
+            let f_x = inv[0] * aim_ndc_x + inv[4] * aim_ndc_y + inv[8] + inv[12]
+            let f_y = inv[1] * aim_ndc_x + inv[5] * aim_ndc_y + inv[9] + inv[13]
+            let f_z = inv[2] * aim_ndc_x + inv[6] * aim_ndc_y + inv[10] + inv[14]
+            let f_w = inv[3] * aim_ndc_x + inv[7] * aim_ndc_y + inv[11] + inv[15]
+            if abs_f32(f_w) > 0.0001 {
+                let wx = f_x / f_w
+                let wy = f_y / f_w
+                let wz = f_z / f_w
+                let rdx = wx - g.cam_x
+                let rdy = wy - g.cam_y
+                let rdz = wz - g.cam_z
+                if abs_f32(rdy) > 0.005 {
+                    let t_hit = (PLAYER_HOVER_Y - g.cam_y) / rdy
+                    if t_hit > 0.2 && t_hit < 120.0 {
+                        g.aim_x = g.cam_x + rdx * t_hit
+                        g.aim_z = g.cam_z + rdz * t_hit
+                        let adx = g.aim_x - g.px
+                        let adz = g.aim_z - g.pz
+                        if adx * adx + adz * adz > 0.16 {
+                            target_yaw = atan2_f32(adx, adz)
+                        }
+                    }
+                }
+            }
+        } else {
+            // Keyboard-only: turn with Q/E or auto-track nearest enemy
+            if btn_down(buttons, BTN_TURN_L) {
+                target_yaw = g.yaw + 3.6 * dt
+            } else if btn_down(buttons, BTN_TURN_R) {
+                target_yaw = g.yaw - 3.6 * dt
+            } else {
+                let best_d2: f32 = 9999.0
+                let found = false
+                for i in 0..MAX_ENEMIES {
+                    if g.en_alive[i] != 0 {
+                        let dx = g.en_x[i] - g.px
+                        let dz = g.en_z[i] - g.pz
+                        let d2 = dx * dx + dz * dz
+                        if d2 < best_d2 {
+                            best_d2 = d2
+                            target_yaw = atan2_f32(dx, dz)
+                            g.aim_x = g.en_x[i]
+                            g.aim_z = g.en_z[i]
+                            found = true
+                        }
+                    }
+                }
+                if !found && in_len > 0.15 {
+                    target_yaw = atan2_f32(in_x, in_z)
+                }
+            }
+        }
+
+        let dyaw = wrap_angle_f32(target_yaw - g.yaw)
+        g.yaw = wrap_angle_f32(g.yaw + dyaw * min_f32(1.0, dt * 15.0))
+
+        // Dynamic banking roll & nose pitch from local strafe/forward velocity
+        let fwd_x = sin_f32(g.yaw)
+        let fwd_z = cos_f32(g.yaw)
+        let rgt_x = cos_f32(g.yaw)
+        let rgt_z = -sin_f32(g.yaw)
+        let local_strafe = g.vx * rgt_x + g.vz * rgt_z
+        let local_fwd = g.vx * fwd_x + g.vz * fwd_z
+        let want_roll = clamp_f32(local_strafe * 0.032, -0.46, 0.46)
+        let want_pitch = clamp_f32(local_fwd * 0.014 - g.recoil * 0.14, -0.26, 0.24)
+        g.bank_roll = lerp_f32(g.bank_roll, want_roll, min_f32(1.0, dt * 10.0))
+        g.pitch_tilt = lerp_f32(g.pitch_tilt, want_pitch, min_f32(1.0, dt * 10.0))
+
+        // 3. Weapons: Twin-Plasma Blasters (LMB/Space) + Solaris Rail-Nova (RMB/G)
+        let want_fire = btn_down(buttons, BTN_FIRE) || btn_down(buttons, BTN_JUMP)
+        if want_fire && g.fire_cd <= 0.0 {
+            g.fire_cd = 0.092
+            g.recoil = 0.45
+            g.wing_toggle = 1 - g.wing_toggle
+            let side: f32 = if g.wing_toggle == 0 { 0.62 } else { -0.62 }
+            let sx = g.px + fwd_x * 1.15 + rgt_x * side
+            let sz = g.pz + fwd_z * 1.15 + rgt_z * side
+            spawn_proj(mut g, 0, sx, g.py, sz, g.yaw, 38.0, 14.0, 1.15)
+            g.sfx.push(SFX_LASER)
+        }
+
+        let want_nova = btn_just_pressed(buttons, g.prev_buttons, BTN_GRAV_FLIP)
+            || btn_just_pressed(buttons, g.prev_buttons, BTN_ALT)
+        if want_nova && g.nova_cd <= 0.0 {
+            g.nova_cd = 1.85
+            g.recoil = 1.0
+            g.shake_amp = max_f32(g.shake_amp, 0.22)
+            for k in 0..5 {
+                let spread = (k.to_f32() - 2.0) * 0.11
+                let a = g.yaw + spread
+                let sx = g.px + sin_f32(a) * 1.25
+                let sz = g.pz + cos_f32(a) * 1.25
+                spawn_proj(mut g, 1, sx, g.py, sz, a, 44.0, 26.0, 1.25)
+            }
+            g.sfx.push(SFX_ROCKET)
+        }
+    }
+
+    // 4. Wave Spawner & Enemy AI
+    let alive_enemies: u32 = 0
+    for i in 0..MAX_ENEMIES {
+        if g.en_alive[i] != 0 {
+            alive_enemies += 1
+        }
+    }
+    if g.game_over == 0 {
+        if g.spawn_remaining > 0 {
+            g.spawn_cd -= dt
+            if g.spawn_cd <= 0.0 && alive_enemies < 14 {
+                let k: u32 = if g.wave >= 2 && g.rng.next_f32() < 0.42 { 1 } else { 0 }
+                spawn_enemy(mut g, k)
+                g.spawn_remaining -= 1
+                g.spawn_cd = max_f32(0.45, 1.25 - g.wave.to_f32() * 0.08)
+            }
+        } else if alive_enemies == 0 {
+            if g.wave_rest_timer <= 0.0 {
+                g.wave_rest_timer = 1.4
+                g.score += g.wave * 250
+                g.shield = g.max_shield
+                g.sfx.push(SFX_WAVE_CLEAR)
+            } else {
+                g.wave_rest_timer -= dt
+                if g.wave_rest_timer <= 0.0 {
+                    start_wave(mut g, g.wave + 1)
+                }
+            }
+        }
+    }
+
+    for i in 0..MAX_ENEMIES {
+        if g.en_alive[i] == 0 {
+            continue
+        }
+        let kind = g.en_kind[i]
+        g.en_flash[i] = max_f32(0.0, g.en_flash[i] - dt * 6.5)
+        g.en_spin[i] += dt * (if kind == 2 { 1.4 } else if kind == 1 { 4.2 } else { 2.4 })
+
+        let dx = g.px - g.en_x[i]
+        let dz = g.pz - g.en_z[i]
+        let dist = max_f32(sqrt_f32(dx * dx + dz * dz), 0.01)
+        let dir_x = dx / dist
+        let dir_z = dz / dist
+        g.en_yaw[i] = atan2_f32(dx, dz)
+
+        // Orbit + approach steering
+        let pref_dist: f32 = if kind == 2 { 10.5 } else if kind == 1 { 5.2 } else { 9.2 }
+        let move_spd: f32 = if kind == 2 { 4.2 } else if kind == 1 { 9.2 } else { 6.0 }
+        let radial_w = clamp_f32((dist - pref_dist) * 0.35, -0.7, 1.0)
+        let strafe_sign: f32 = if (i & 1) == 0 { 1.0 } else { -1.0 }
+        let tx = dir_x * radial_w - dir_z * strafe_sign * 0.65
+        let tz = dir_z * radial_w + dir_x * strafe_sign * 0.65
+        let tl = max_f32(sqrt_f32(tx * tx + tz * tz), 0.01)
+        g.en_vx[i] = lerp_f32(g.en_vx[i], (tx / tl) * move_spd, min_f32(1.0, dt * 4.5))
+        g.en_vz[i] = lerp_f32(g.en_vz[i], (tz / tl) * move_spd, min_f32(1.0, dt * 4.5))
+
+        // Gentle enemy-to-enemy separation so swarms never stack inside one point
+        for j in 0..MAX_ENEMIES {
+            if j != i && g.en_alive[j] != 0 {
+                let sdx = g.en_x[i] - g.en_x[j]
+                let sdz = g.en_z[i] - g.en_z[j]
+                let sd2 = sdx * sdx + sdz * sdz
+                if sd2 > 0.001 && sd2 < 7.5 {
+                    let sd = sqrt_f32(sd2)
+                    g.en_vx[i] += (sdx / sd) * 7.5 * dt
+                    g.en_vz[i] += (sdz / sd) * 7.5 * dt
+                }
+            }
+        }
+
+        let en_rad: f32 = if kind == 2 { 2.35 } else { 1.05 }
+        let (ex, ez) = resolve_pillars_and_arena(
+            g.en_x[i] + g.en_vx[i] * dt,
+            g.en_z[i] + g.en_vz[i] * dt,
+            en_rad,
+            g.pillar_x,
+            g.pillar_z,
+        )
+        g.en_x[i] = ex
+        g.en_z[i] = ez
+        let base_y: f32 = if kind == 2 { 2.45 } else { 1.40 }
+        g.en_y[i] = base_y + sin_f32(g.time * 3.0 + g.en_phase[i]) * 0.22
+
+        // Enemy weapons
+        if g.game_over == 0 {
+            g.en_fire_cd[i] -= dt
+            if g.en_fire_cd[i] <= 0.0 {
+                let aim = g.en_yaw[i]
+                if kind == 2 {
+                    // Celestial Boss: 8-way rotating spiral plasma curtain!
+                    g.en_fire_cd[i] = 1.05
+                    for k in 0..8 {
+                        let a = g.en_spin[i] + (k.to_f32() / 8.0) * TAU
+                        spawn_proj(mut g, 2, ex + sin_f32(a) * 2.1, 1.35, ez + cos_f32(a) * 2.1, a, 12.5, 16.0, 2.8)
+                    }
+                } else if kind == 1 {
+                    // Interceptor: 3-shot tight spread
+                    g.en_fire_cd[i] = 1.65
+                    for k in 0..3 {
+                        let a = aim + (k.to_f32() - 1.0) * 0.16
+                        spawn_proj(mut g, 2, ex + sin_f32(a) * 1.1, 1.30, ez + cos_f32(a) * 1.1, a, 16.5, 12.0, 2.2)
+                    }
+                } else {
+                    // Stalker Drone: aimed crimson bolt
+                    g.en_fire_cd[i] = 1.55
+                    spawn_proj(mut g, 2, ex + sin_f32(aim) * 1.1, 1.30, ez + cos_f32(aim) * 1.1, aim, 15.0, 14.0, 2.4)
+                }
+            }
+
+            // Contact ram damage
+            let cdx = ex - g.px
+            let cdz = ez - g.pz
+            let hit_r = en_rad + 0.95
+            if cdx * cdx + cdz * cdz < hit_r * hit_r && g.invuln_timer <= 0.0 {
+                apply_player_damage(mut g, 18.0)
+            }
+        }
+    }
+
+    // 5. Projectiles & Hit Detection
+    for i in 0..MAX_PROJS {
+        if g.pr_alive[i] == 0 {
+            continue
+        }
+        g.pr_life[i] -= dt
+        if g.pr_life[i] <= 0.0 {
+            g.pr_alive[i] = 0
+            continue
+        }
+        let nx = g.pr_x[i] + g.pr_vx[i] * dt
+        let nz = g.pr_z[i] + g.pr_vz[i] * dt
+        if nx * nx + nz * nz > ARENA_RADIUS * ARENA_RADIUS + 4.0
+            || hits_any_pillar(nx, nz, 0.25, g.pillar_x, g.pillar_z)
+        {
+            spawn_shards(mut g, g.pr_x[i], g.pr_y[i], g.pr_z[i], GM_MAT_CORE, 2)
+            g.pr_alive[i] = 0
+            continue
+        }
+        g.pr_x[i] = nx
+        g.pr_z[i] = nz
+
+        if g.pr_team[i] != 2 {
+            // Player shot vs enemies
+            for ei in 0..MAX_ENEMIES {
+                if g.en_alive[ei] == 0 {
+                    continue
+                }
+                let hr: f32 = if g.en_kind[ei] == 2 { 2.55 } else { 1.25 }
+                let dx = nx - g.en_x[ei]
+                let dz = nz - g.en_z[ei]
+                if dx * dx + dz * dz < hr * hr {
+                    g.en_hp[ei] -= g.pr_dmg[i]
+                    g.en_flash[ei] = 1.0
+                    // Knockback impulse
+                    let kScale: f32 = if g.en_kind[ei] == 2 { 0.04 } else { 0.18 }
+                    g.en_vx[ei] += g.pr_vx[i] * kScale
+                    g.en_vz[ei] += g.pr_vz[i] * kScale
+
+                    // Rail-Nova pierces normal drones; regular bolts consume on impact
+                    if g.pr_team[i] == 0 || g.en_kind[ei] == 2 {
+                        g.pr_alive[i] = 0
+                    }
+
+                    if g.en_hp[ei] <= 0.0 {
+                        let was_boss = g.en_kind[ei] == 2
+                        g.en_alive[ei] = 0
+                        g.kills += 1
+                        let base_pts: u32 = if was_boss { 1500 } else if g.en_kind[ei] == 1 { 180 } else { 120 }
+                        g.score += base_pts * g.combo
+                        g.combo = if g.combo < 8 { g.combo + 1 } else { 8 }
+                        g.combo_timer = 4.5
+                        g.shake_amp = max_f32(g.shake_amp, if was_boss { 0.65 } else { 0.24 })
+                        g.sfx.push(SFX_KILL)
+                        spawn_shards(
+                            mut g,
+                            g.en_x[ei],
+                            g.en_y[ei],
+                            g.en_z[ei],
+                            if was_boss { GM_MAT_BOSS } else { GM_MAT_DRONE },
+                            if was_boss { 14 } else { 7 },
+                        )
+                        let drops: u64 = if was_boss { 6 } else { 1 }
+                        for _ in 0..drops {
+                            spawn_pickup(mut g, g.en_x[ei], g.en_y[ei], g.en_z[ei])
+                        }
+                    } else {
+                        g.sfx.push(SFX_HIT)
+                    }
+                    break
+                }
+            }
+        } else if g.game_over == 0 && g.invuln_timer <= 0.0 {
+            // Enemy shot vs player
+            let dx = nx - g.px
+            let dz = nz - g.pz
+            if dx * dx + dz * dz < 1.35 * 1.35 {
+                g.pr_alive[i] = 0
+                apply_player_damage(mut g, g.pr_dmg[i])
+            }
+        }
+    }
+
+    // 6. Magnetic Solaris Energy Core Pickups
+    for i in 0..MAX_PICKUPS {
+        if g.pk_alive[i] == 0 {
+            continue
+        }
+        g.pk_life[i] -= dt
+        if g.pk_life[i] <= 0.0 {
+            g.pk_alive[i] = 0
+            continue
+        }
+        g.pk_spin[i] += dt * 4.5
+        g.pk_vy[i] -= 14.0 * dt
+        g.pk_x[i] += g.pk_vx[i] * dt
+        g.pk_y[i] += g.pk_vy[i] * dt
+        g.pk_z[i] += g.pk_vz[i] * dt
+        if g.pk_y[i] < 0.72 {
+            g.pk_y[i] = 0.72
+            g.pk_vy[i] = abs_f32(g.pk_vy[i]) * 0.35
+            g.pk_vx[i] *= 0.85
+            g.pk_vz[i] *= 0.85
+        }
+        // Magnetic pull within 6.5m
+        let dx = g.px - g.pk_x[i]
+        let dz = g.pz - g.pk_z[i]
+        let d2 = dx * dx + dz * dz
+        if d2 < 6.5 * 6.5 && g.game_over == 0 {
+            let d = max_f32(sqrt_f32(d2), 0.01)
+            let pull = 22.0 * (1.0 - d / 6.5) + 8.0
+            g.pk_vx[i] = (dx / d) * pull
+            g.pk_vz[i] = (dz / d) * pull
+        }
+        if d2 < 1.55 * 1.55 && g.game_over == 0 {
+            g.pk_alive[i] = 0
+            g.hp = min_f32(g.max_hp, g.hp + 7.0)
+            g.shield = min_f32(g.max_shield, g.shield + 22.0)
+            g.dash_cd = max_f32(0.0, g.dash_cd - 0.35)
+            g.score += 50 * g.combo
+            g.combo_timer = 4.5
+            g.sfx.push(SFX_PICKUP)
+        }
+    }
+
+    // 7. 3D Nano-Dot Shatter Shards
+    for i in 0..MAX_SHARDS {
+        if g.sh_alive[i] == 0 {
+            continue
+        }
+        g.sh_life[i] -= dt
+        if g.sh_life[i] <= 0.0 {
+            g.sh_alive[i] = 0
+            continue
+        }
+        g.sh_vy[i] -= 20.0 * dt
+        g.sh_x[i] += g.sh_vx[i] * dt
+        g.sh_y[i] += g.sh_vy[i] * dt
+        g.sh_z[i] += g.sh_vz[i] * dt
+        g.sh_rot[i] += dt * 9.5
+        if g.sh_y[i] < 0.25 {
+            g.sh_y[i] = 0.25
+            g.sh_vy[i] = abs_f32(g.sh_vy[i]) * 0.45
+            g.sh_vx[i] *= 0.78
+            g.sh_vz[i] *= 0.78
+        }
+    }
+
+    // 8. Smooth 3D Chase / Macro / Tactical Camera
+    let want_cx: f32 = 0.0
+    let want_cy: f32 = 10.5
+    let want_cz: f32 = 16.5
+    let want_tx = g.px
+    let want_ty = g.py + 0.3
+    let want_tz = g.pz
+    if g.cam_mode == 1 {
+        // Close Macro 3D behind the Valkyrie's wings to inspect razor-sharp Bezier curves!
+        let bx = sin_f32(g.yaw)
+        let bz = cos_f32(g.yaw)
+        want_cx = g.px - bx * 4.4
+        want_cy = g.py + 1.85
+        want_cz = g.pz - bz * 4.4
+        want_tx = g.px + bx * 2.5
+        want_ty = g.py + 0.15
+        want_tz = g.pz + bz * 2.5
+    } else if g.cam_mode == 2 {
+        // Tactical High Arena View
+        want_cx = g.px * 0.55
+        want_cy = 18.5
+        want_cz = g.pz * 0.55 + 15.5
+        want_tx = g.px * 0.72
+        want_ty = 0.8
+        want_tz = g.pz * 0.72
+    } else {
+        // Dynamic Action 3rd-Person Chase Camera with slight aim lead
+        let lead_x = clamp_f32((g.aim_x - g.px) * 0.14, -2.5, 2.5)
+        let lead_z = clamp_f32((g.aim_z - g.pz) * 0.14, -2.5, 2.5)
+        want_cx = g.px * 0.82 + lead_x
+        want_cy = 10.8
+        want_cz = g.pz * 0.82 + 12.2 + lead_z * 0.5
+        want_tx = g.px + lead_x * 0.65
+        want_ty = 1.05
+        want_tz = g.pz + lead_z * 0.65
+    }
+    let cam_lerp = min_f32(1.0, dt * 7.5)
+    g.cam_x = lerp_f32(g.cam_x, want_cx, cam_lerp)
+    g.cam_y = lerp_f32(g.cam_y, want_cy, cam_lerp)
+    g.cam_z = lerp_f32(g.cam_z, want_cz, cam_lerp)
+    g.cam_tx = lerp_f32(g.cam_tx, want_tx, min_f32(1.0, dt * 10.0))
+    g.cam_ty = lerp_f32(g.cam_ty, want_ty, min_f32(1.0, dt * 10.0))
+    g.cam_tz = lerp_f32(g.cam_tz, want_tz, min_f32(1.0, dt * 10.0))
+
+    g.prev_buttons = buttons
+    svg3d_game_emit_frame(mut g, vp_w, vp_h)
+}
+
+priv fn apply_player_damage(mut g: GpuSvg3dGameState, dmg: f32) {
+    g.invuln_timer = 0.55
+    g.shield_regen_cd = 2.8
+    g.hurt_flash = 1.0
+    g.shake_amp = max_f32(g.shake_amp, 0.42)
+    g.combo = 1
+    g.combo_timer = 0.0
+    g.sfx.push(SFX_PLAYER_HIT)
+
+    let rem = dmg
+    if g.shield > 0.0 {
+        let absorb = min_f32(g.shield, rem)
+        g.shield -= absorb
+        rem -= absorb
+    }
+    if rem > 0.0 {
+        g.hp = max_f32(0.0, g.hp - rem)
+    }
+    if g.hp <= 0.0 {
+        g.game_over = 1
+        spawn_shards(mut g, g.px, g.py, g.pz, GM_MAT_PLAYER, 16)
+    }
+}
+
+/// Emit all active 3D instances, compute camera VP/InvVP, frustum-cull and adaptive-bucket
+/// every visible PN-Patch into `draw_entries` and `refl_entries` — 100% in Pure Blood!
+priv fn svg3d_game_emit_frame(mut g: GpuSvg3dGameState, vp_w: u32, vp_h: u32) {
+    let cw = if vp_w < 320 { 1280.0 } else { vp_w.to_f32() }
+    let ch = if vp_h < 180 { 720.0 } else { vp_h.to_f32() }
+    let aspect = cw / ch
+
+    // Camera with impact shake
+    let shx = sin_f32(g.time * 47.0) * g.shake_amp
+    let shy = cos_f32(g.time * 53.0) * g.shake_amp * 0.65
+    let ex = g.cam_x + shx
+    let ey = g.cam_y + shy
+    let ez = g.cam_z
+
+    let fovy = (if g.cam_mode == 1 { 0.80 } else { 0.76 }) + g.fov_boost
+    let m_view: [f32; 16] = [0.0; 16]
+    let m_proj: [f32; 16] = [0.0; 16]
+    m4_look_at(mut m_view, ex, ey, ez, g.cam_tx, g.cam_ty, g.cam_tz)
+    m4_perspective(mut m_proj, fovy, aspect, 0.25, 110.0)
+    m4_mul(mut g.frame.view_proj, m_proj, m_view)
+    m4_invert(mut g.frame.inv_view_proj, g.frame.view_proj)
+
+    g.frame.cam_pos[0] = ex
+    g.frame.cam_pos[1] = ey
+    g.frame.cam_pos[2] = ez
+    g.frame.cam_pos[3] = g.time
+
+    g.frame.player_pos[0] = g.px
+    g.frame.player_pos[1] = g.py
+    g.frame.player_pos[2] = g.pz
+    g.frame.player_pos[3] = g.yaw
+
+    g.frame.aim_world[0] = g.aim_x
+    g.frame.aim_world[1] = PLAYER_HOVER_Y
+    g.frame.aim_world[2] = g.aim_z
+    g.frame.aim_world[3] = if g.has_pointer_aim != 0 { 1.0 } else { 0.0 }
+
+    // 1. Emit all active 3D scene instances
+    g.inst_count = 0
+
+    // Arena floor + floating celestial halo ring (does NOT reflect itself)
+    push_instance(
+        mut g,
+        SVG3D_MESH_ARENA,
+        0.0, 0.0, 0.0,
+        g.time * 0.04, 0.0, 0.0,
+        1.0,
+        GM_MAT_ARENA,
+        0.85,
+        0.0,
+        false,
+    )
+
+    // 6 Sculpted Obsidian & Gold Cover Obelisks
+    for i in 0..6 {
+        push_instance(
+            mut g,
+            SVG3D_MESH_PILLAR,
+            g.pillar_x[i], 0.0, g.pillar_z[i],
+            (i.to_f32() / 6.0) * TAU, 0.0, 0.0,
+            1.0,
+            GM_MAT_PILLAR,
+            0.75 + 0.25 * sin_f32(g.time * 2.5 + i.to_f32()),
+            0.0,
+            true,
+        )
+    }
+
+    // Player Valkyrie-Class Hover-Craft
+    if g.game_over == 0 {
+        let p_emissive = if g.dash_timer > 0.0 { 2.6 } else { 1.35 + g.recoil * 0.8 }
+        push_instance(
+            mut g,
+            SVG3D_MESH_PLAYER,
+            g.px, g.py, g.pz,
+            g.yaw, g.pitch_tilt, g.bank_roll,
+            1.0,
+            GM_MAT_PLAYER,
+            p_emissive,
+            g.hurt_flash,
+            true,
+        )
+    }
+
+    // Active enemies & boss
+    let enemies_left: u32 = g.spawn_remaining
+    let boss_hp_frac: f32 = 0.0
+    for i in 0..MAX_ENEMIES {
+        if g.en_alive[i] == 0 {
+            continue
+        }
+        enemies_left += 1
+        let kind = g.en_kind[i]
+        if kind == 2 {
+            boss_hp_frac = clamp_f32(g.en_hp[i] / max_f32(g.en_max_hp[i], 1.0), 0.0, 1.0)
+            push_instance(
+                mut g,
+                SVG3D_MESH_BOSS,
+                g.en_x[i], g.en_y[i], g.en_z[i],
+                g.en_spin[i], sin_f32(g.time * 1.5) * 0.22, cos_f32(g.time * 1.2) * 0.18,
+                1.65,
+                GM_MAT_BOSS,
+                1.5 + 0.5 * sin_f32(g.time * 6.0),
+                g.en_flash[i],
+                true,
+            )
+        } else {
+            let mat = if kind == 1 { GM_MAT_STRIKER } else { GM_MAT_DRONE }
+            let sc: f32 = if kind == 1 { 0.88 } else { 1.08 }
+            push_instance(
+                mut g,
+                SVG3D_MESH_DRONE,
+                g.en_x[i], g.en_y[i], g.en_z[i],
+                g.en_spin[i], 0.24 * sin_f32(g.time * 3.0 + g.en_phase[i]), 0.0,
+                sc,
+                mat,
+                1.35 + 0.4 * sin_f32(g.time * 7.0 + g.en_phase[i]),
+                g.en_flash[i],
+                true,
+            )
+        }
+    }
+
+    // Active projectiles
+    for i in 0..MAX_PROJS {
+        if g.pr_alive[i] == 0 {
+            continue
+        }
+        let team = g.pr_team[i]
+        let mat = if team == 1 { GM_MAT_NOVA_BOLT } else if team == 2 { GM_MAT_ENEMY_BOLT } else { GM_MAT_PLAYER_BOLT }
+        let sc: f32 = if team == 1 { 1.15 } else if team == 2 { 0.78 } else { 0.82 }
+        push_instance(
+            mut g,
+            SVG3D_MESH_BOLT,
+            g.pr_x[i], g.pr_y[i], g.pr_z[i],
+            g.pr_yaw[i], 0.0, g.time * 10.0,
+            sc,
+            mat,
+            2.4,
+            0.0,
+            true,
+        )
+    }
+
+    // Active golden Solaris Core pickups
+    for i in 0..MAX_PICKUPS {
+        if g.pk_alive[i] == 0 {
+            continue
+        }
+        push_instance(
+            mut g,
+            SVG3D_MESH_CORE,
+            g.pk_x[i], g.pk_y[i], g.pk_z[i],
+            g.pk_spin[i], 0.35, 0.25,
+            0.78,
+            GM_MAT_CORE,
+            2.0 + 0.4 * sin_f32(g.time * 8.0 + i.to_f32()),
+            0.0,
+            true,
+        )
+    }
+
+    // Active 3D shatter explosion shards
+    for i in 0..MAX_SHARDS {
+        if g.sh_alive[i] == 0 {
+            continue
+        }
+        let fade = clamp_f32(g.sh_life[i] * 2.2, 0.15, 1.0)
+        push_instance(
+            mut g,
+            SVG3D_MESH_CORE,
+            g.sh_x[i], g.sh_y[i], g.sh_z[i],
+            g.sh_rot[i], g.sh_rot[i] * 0.7, g.sh_rot[i] * 0.5,
+            g.sh_scale[i] * fade,
+            g.sh_mat[i],
+            2.2 * fade,
+            0.0,
+            false,
+        )
+    }
+
+    // 2. Pure-Blood Frustum Culling & Adaptive Nano-Dot Subdivision Bucketing
+    let fwd_x = g.cam_tx - ex
+    let fwd_y = g.cam_ty - ey
+    let fwd_z = g.cam_tz - ez
+    let fl = max_f32(sqrt_f32(fwd_x * fwd_x + fwd_y * fwd_y + fwd_z * fwd_z), 0.001)
+    fwd_x /= fl
+    fwd_y /= fl
+    fwd_z /= fl
+
+    let half_fov = fovy * 0.5
+    let focal_px = (ch * 0.5) * cos_f32(half_fov) / max_f32(sin_f32(half_fov), 0.001)
+
+    let split_lim: f32 = if g.compare_mode == 1 { g.split_x } else { 1.0 }
+    extract_frustum(mut g.frustum, g.frame.view_proj, split_lim)
+    bucket_scene(mut g, ex, ey, ez, fwd_x, fwd_y, fwd_z, focal_px, 1400000, false)
+
+    // Mirror reflection pass (half-res focal, excludes arena floor)
+    bucket_scene(mut g, ex, ey, ez, fwd_x, fwd_y, fwd_z, focal_px * 0.5, 320000, true)
+
+    // 3. Populate HUD & telemetry fields in `g.frame`
+    g.frame.hud_f[0] = g.hp
+    g.frame.hud_f[1] = g.max_hp
+    g.frame.hud_f[2] = g.shield
+    g.frame.hud_f[3] = clamp_f32(1.0 - g.dash_cd / 1.05, 0.0, 1.0)
+    g.frame.hud_f[4] = clamp_f32(1.0 - g.nova_cd / 1.85, 0.0, 1.0)
+    g.frame.hud_f[5] = clamp_f32(g.combo_timer / 4.5, 0.0, 1.0)
+    g.frame.hud_f[6] = boss_hp_frac
+    g.frame.hud_f[7] = g.hurt_flash
+
+    g.frame.hud_u[0] = g.score
+    g.frame.hud_u[1] = g.wave
+    g.frame.hud_u[2] = g.kills
+    g.frame.hud_u[3] = g.combo
+    g.frame.hud_u[4] = enemies_left
+    g.frame.hud_u[5] = g.game_over
+    g.frame.hud_u[6] = g.compare_mode
+    g.frame.hud_u[7] = g.inst_count
+
+    g.frame.stats[0] = g.total_patches
+}
+
+/// Pure-Blood O(N) frustum culler + priority budget allocator + counting-sort tier pack.
+priv fn bucket_scene(
+    mut g: GpuSvg3dGameState,
+    ex: f32,
+    ey: f32,
+    ez: f32,
+    fx: f32,
+    fy: f32,
+    fz: f32,
+    focal_px: f32,
+    budget: u32,
+    mirror_mode: bool,
+) {
+    let raw_counts: [u32; 8] = [0; 8]
+    let total_vis: u64 = 0
+    let cap: u64 = if mirror_mode { SVG3D_MAX_REFL_ENTRIES } else { SVG3D_MAX_DRAW_ENTRIES }
+    let inst_n = g.inst_count.to_u64()
+
+    for ii in 0..inst_n {
+        if mirror_mode && g.inst_reflect[ii] == 0 {
+            continue
+        }
+        let mid = g.inst_mesh[ii].to_u64()
+        let sc = g.inst_scale[ii]
+        let ix = g.inst_px[ii]
+        let iy = if mirror_mode { -g.inst_py[ii] } else { g.inst_py[ii] }
+        let iz = g.inst_pz[ii]
+        let rad = g.mesh_radius[mid] * sc * 1.15
+        if !sphere_in_frustum(g.frustum, ix, iy, iz, rad) {
+            continue
+        }
+
+        // Pull 3x3 basis columns from g.instances for world-space patch center
+        let mo = ii * 20
+        let m0 = g.instances[mo + 0]
+        let m1 = g.instances[mo + 1]
+        let m2 = g.instances[mo + 2]
+        let m4 = g.instances[mo + 4]
+        let m5 = g.instances[mo + 5]
+        let m6 = g.instances[mo + 6]
+        let m8 = g.instances[mo + 8]
+        let m9 = g.instances[mo + 9]
+        let m10 = g.instances[mo + 10]
+        let tx = g.instances[mo + 12]
+        let ty = g.instances[mo + 13]
+        let tz = g.instances[mo + 14]
+
+        let p_start = g.mesh_start[mid].to_u64()
+        let p_end = p_start + g.mesh_count[mid].to_u64()
+        let inst_bits = (ii.to_u32()) << 16
+
+        for pid in p_start..p_end {
+            if total_vis >= cap {
+                break
+            }
+            let so = pid * 4
+            let lx = g.patch_spheres[so + 0]
+            let ly = g.patch_spheres[so + 1]
+            let lz = g.patch_spheres[so + 2]
+            let max_e = g.patch_spheres[so + 3] * sc
+
+            let wx = m0 * lx + m4 * ly + m8 * lz + tx
+            let wy_raw = m1 * lx + m5 * ly + m9 * lz + ty
+            let wy = if mirror_mode { -wy_raw } else { wy_raw }
+            let wz = m2 * lx + m6 * ly + m10 * lz + tz
+
+            if !sphere_in_frustum(g.frustum, wx, wy, wz, max_e * 0.9) {
+                continue
+            }
+
+            let z_cam = max_f32(0.35, (wx - ex) * fx + (wy - ey) * fy + (wz - ez) * fz)
+            let edge_px = (max_e * focal_px) / z_cam
+
+            let tier: u64 = SVG3D_TIER_COUNT - 1
+            for t in 0..(SVG3D_TIER_COUNT - 1) {
+                if edge_px <= TIER_MAX_PX[t] {
+                    tier = t
+                    break
+                }
+            }
+            g.tmp_entry[total_vis] = inst_bits | pid.to_u32()
+            g.tmp_tier[total_vis] = tier.to_u8()
+            raw_counts[tier] += 1
+            total_vis += 1
+        }
+    }
+
+    // Priority top-down budget allocation (largest screen-space patches get highest S first!)
+    let base_k = TIER_K[0]
+    let base_cost = total_vis.to_u32() * base_k
+    let remaining: u32 = if budget > base_cost { budget - base_cost } else { 0 }
+    let eff: [u64; 8] = [0; 8]
+    let ti_rev: u64 = SVG3D_TIER_COUNT - 1
+    while ti_rev >= 1 {
+        let cnt = raw_counts[ti_rev]
+        if cnt > 0 {
+            let cand = ti_rev
+            while cand >= 1 {
+                let extra = cnt * (TIER_K[cand] - base_k)
+                if extra <= remaining {
+                    eff[ti_rev] = cand
+                    remaining -= extra
+                    break
+                }
+                cand -= 1
+            }
+        }
+        ti_rev -= 1
+    }
+
+    // Remap counts by effective tier and compute prefix offsets
+    let out_counts: [u32; 8] = [0; 8]
+    for t in 0..SVG3D_TIER_COUNT {
+        out_counts[eff[t]] += raw_counts[t]
+    }
+    let out_offsets: [u32; 8] = [0; 8]
+    let cursors: [u32; 8] = [0; 8]
+    let acc: u32 = 0
+    for t in 0..SVG3D_TIER_COUNT {
+        out_offsets[t] = acc
+        cursors[t] = acc
+        acc += out_counts[t]
+    }
+
+    // Scatter into contiguous tier-grouped GPU buffer
+    if mirror_mode {
+        for i in 0..total_vis {
+            let et = eff[g.tmp_tier[i].to_u64()]
+            let pos = cursors[et].to_u64()
+            g.refl_entries[pos] = g.tmp_entry[i]
+            cursors[et] += 1
+        }
+        for t in 0..SVG3D_TIER_COUNT {
+            g.frame.refl_tier_counts[t] = out_counts[t]
+            g.frame.refl_tier_offsets[t] = out_offsets[t]
+        }
+    } else {
+        for i in 0..total_vis {
+            let et = eff[g.tmp_tier[i].to_u64()]
+            let pos = cursors[et].to_u64()
+            g.draw_entries[pos] = g.tmp_entry[i]
+            cursors[et] += 1
+        }
+        let dots_drawn: u32 = 0
+        let max_s: u32 = 0
+        for t in 0..SVG3D_TIER_COUNT {
+            g.frame.tier_counts[t] = out_counts[t]
+            g.frame.tier_offsets[t] = out_offsets[t]
+            if out_counts[t] > 0 {
+                dots_drawn += out_counts[t] * TIER_K[t]
+                if TIER_S[t] > max_s {
+                    max_s = TIER_S[t]
+                }
+            }
+        }
+        g.frame.stats[1] = dots_drawn
+        g.frame.stats[2] = max_s
+        g.frame.stats[3] = total_vis.to_u32()
+    }
+}

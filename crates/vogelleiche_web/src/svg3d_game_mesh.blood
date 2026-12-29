@@ -1,0 +1,742 @@
+namespace vogelleiche_web
+
+// Pure-Blood CNC-Machined Cubic Bezier PN-Triangle Mesh Factory for SOLARIS 3D.
+// Generates 7 multi-material watertight CNC 3D models directly into the GPU
+// RGBA32F patch texture with exact 32-deg crease-split shading normals AND
+// sharp-crease-zeroed welded smooth normals (zero bowl-flare spikes, zero cracks).
+
+pub const SVG3D_MESH_ARENA: u32 = 0
+pub const SVG3D_MESH_PILLAR: u32 = 1
+pub const SVG3D_MESH_PLAYER: u32 = 2
+pub const SVG3D_MESH_DRONE: u32 = 3
+pub const SVG3D_MESH_BOSS: u32 = 4
+pub const SVG3D_MESH_BOLT: u32 = 5
+pub const SVG3D_MESH_CORE: u32 = 6
+pub const SVG3D_MESH_COUNT: u64 = 7
+
+// Sub-part material accent hints packed in texel0.w (0..3)
+pub const PART_PRIMARY: f32 = 0.0
+pub const PART_OBSIDIAN: f32 = 1.0
+pub const PART_GOLD_TRIM: f32 = 2.0
+pub const PART_EMISSIVE: f32 = 3.0
+
+// Scratch capacity per individual sub-component during mesh assembly
+const TMP_MAX_V: u64 = 1024
+const TMP_MAX_T: u64 = 1280
+const TMP_MAX_ADJ: u64 = 3840
+const TMP_NO_ADJ: i32 = -1
+
+priv struct MeshBuilder {
+    vx: [f32; 1024]
+    vy: [f32; 1024]
+    vz: [f32; 1024]
+    vn: u64
+    t0: [u32; 1280]
+    t1: [u32; 1280]
+    t2: [u32; 1280]
+    t_part: [f32; 1280]
+    tn: u64
+    fnx: [f32; 1280]
+    fny: [f32; 1280]
+    fnz: [f32; 1280]
+    farea: [f32; 1280]
+    v_head: [i32; 1024]
+    adj_tri: [u32; 3840]
+    adj_next: [i32; 3840]
+    snx: [f32; 1024]
+    sny: [f32; 1024]
+    snz: [f32; 1024]
+}
+
+priv fn mb_clear(mut b: MeshBuilder) {
+    b.vn = 0
+    b.tn = 0
+}
+
+priv fn mb_vert(mut b: MeshBuilder, x: f32, y: f32, z: f32) -> u32 {
+    let id = b.vn
+    if id >= TMP_MAX_V {
+        return (TMP_MAX_V - 1).to_u32()
+    }
+    b.vx[id] = x
+    b.vy[id] = y
+    b.vz[id] = z
+    b.vn = id + 1
+    id.to_u32()
+}
+
+priv fn mb_tri(mut b: MeshBuilder, a: u32, c: u32, d: u32, part: f32) {
+    let ti = b.tn
+    if ti >= TMP_MAX_T {
+        return
+    }
+    b.t0[ti] = a
+    b.t1[ti] = c
+    b.t2[ti] = d
+    b.t_part[ti] = part
+    b.tn = ti + 1
+}
+
+priv fn mb_quad(mut b: MeshBuilder, a: u32, c: u32, d: u32, e: u32, part: f32) {
+    mb_tri(mut b, a, c, d, part)
+    mb_tri(mut b, a, d, e, part)
+}
+
+/// Commit the current MeshBuilder sub-component into `g.patch_tex` with:
+/// - Exact 32-deg crease-split shading normals (`n0, n1, n2`)
+/// - Exact welded smooth normals (`sn0, sn1, sn2`), zeroed at sharp creases (`> 38 deg`)
+///   so 90-deg CNC collars & bevel tips stay mathematically straight & spike-free!
+priv fn mb_commit(mut b: MeshBuilder, mut g: GpuSvg3dGameState, mesh_id: u64) {
+    let vn = b.vn
+    let tn = b.tn
+    if vn == 0 || tn == 0 {
+        return
+    }
+
+    // 1. Reset per-vertex adjacency heads
+    for vi in 0..vn {
+        b.v_head[vi] = TMP_NO_ADJ
+    }
+
+    // 2. Compute face normals/areas and build O(F) vertex -> face adjacency list
+    let adj_n: u64 = 0
+    for ti in 0..tn {
+        let i0 = b.t0[ti].to_u64()
+        let i1 = b.t1[ti].to_u64()
+        let i2 = b.t2[ti].to_u64()
+        let ux = b.vx[i1] - b.vx[i0]
+        let uy = b.vy[i1] - b.vy[i0]
+        let uz = b.vz[i1] - b.vz[i0]
+        let wx = b.vx[i2] - b.vx[i0]
+        let wy = b.vy[i2] - b.vy[i0]
+        let wz = b.vz[i2] - b.vz[i0]
+        let cx = uy * wz - uz * wy
+        let cy = uz * wx - ux * wz
+        let cz = ux * wy - uy * wx
+        let len = sqrt_f32(cx * cx + cy * cy + cz * cz)
+        if len < 0.000001 {
+            b.fnx[ti] = 0.0
+            b.fny[ti] = 1.0
+            b.fnz[ti] = 0.0
+            b.farea[ti] = 0.0
+        } else {
+            let inv = 1.0 / len
+            b.fnx[ti] = cx * inv
+            b.fny[ti] = cy * inv
+            b.fnz[ti] = cz * inv
+            b.farea[ti] = len * 0.5
+
+            if adj_n + 3 <= TMP_MAX_ADJ {
+                let k0 = adj_n
+                b.adj_tri[k0] = ti.to_u32()
+                b.adj_next[k0] = b.v_head[i0]
+                b.v_head[i0] = k0.to_i32()
+
+                let k1 = adj_n + 1
+                b.adj_tri[k1] = ti.to_u32()
+                b.adj_next[k1] = b.v_head[i1]
+                b.v_head[i1] = k1.to_i32()
+
+                let k2 = adj_n + 2
+                b.adj_tri[k2] = ti.to_u32()
+                b.adj_next[k2] = b.v_head[i2]
+                b.v_head[i2] = k2.to_i32()
+                adj_n += 3
+            }
+        }
+    }
+
+    // 3. Compute welded smooth normals per vertex (zeroed at sharp creases > 38 deg)
+    for vi in 0..vn {
+        let cur = b.v_head[vi]
+        if cur == TMP_NO_ADJ {
+            b.snx[vi] = 0.0
+            b.sny[vi] = 0.0
+            b.snz[vi] = 0.0
+            continue
+        }
+        let first_t = b.adj_tri[cur.to_u64()].to_u64()
+        let ref_x = b.fnx[first_t]
+        let ref_y = b.fny[first_t]
+        let ref_z = b.fnz[first_t]
+        let sx: f32 = 0.0
+        let sy: f32 = 0.0
+        let sz: f32 = 0.0
+        let min_dot: f32 = 1.0
+        let iter = cur
+        while iter != TMP_NO_ADJ {
+            let f = b.adj_tri[iter.to_u64()].to_u64()
+            let nx = b.fnx[f]
+            let ny = b.fny[f]
+            let nz = b.fnz[f]
+            let w = b.farea[f]
+            sx += nx * w
+            sy += ny * w
+            sz += nz * w
+            let d = ref_x * nx + ref_y * ny + ref_z * nz
+            if d < min_dot {
+                min_dot = d
+            }
+            iter = b.adj_next[iter.to_u64()]
+        }
+        if min_dot < 0.78 {
+            // Sharp CNC crease -> zero smoothN keeps edge mathematically straight & spike-free!
+            b.snx[vi] = 0.0
+            b.sny[vi] = 0.0
+            b.snz[vi] = 0.0
+        } else {
+            let sl = sqrt_f32(sx * sx + sy * sy + sz * sz)
+            if sl > 0.00001 {
+                b.snx[vi] = sx / sl
+                b.sny[vi] = sy / sl
+                b.snz[vi] = sz / sl
+            } else {
+                b.snx[vi] = 0.0
+                b.sny[vi] = 0.0
+                b.snz[vi] = 0.0
+            }
+        }
+    }
+
+    // 4. Emit packed 9-texel (36-float) PN-Patches directly into g.patch_tex
+    let cos_crease: f32 = 0.848048 // cos(32 deg)
+    for ti in 0..tn {
+        if b.farea[ti] <= 0.0 {
+            continue
+        }
+        let pid = g.total_patches.to_u64()
+        if pid >= SVG3D_MAX_PATCHES {
+            break
+        }
+        let i0 = b.t0[ti].to_u64()
+        let i1 = b.t1[ti].to_u64()
+        let i2 = b.t2[ti].to_u64()
+        let fx = b.fnx[ti]
+        let fy = b.fny[ti]
+        let fz = b.fnz[ti]
+
+        let p0x = b.vx[i0]
+        let p0y = b.vy[i0]
+        let p0z = b.vz[i0]
+        let p1x = b.vx[i1]
+        let p1y = b.vy[i1]
+        let p1z = b.vz[i1]
+        let p2x = b.vx[i2]
+        let p2y = b.vy[i2]
+        let p2z = b.vz[i2]
+
+        // Write 9 RGBA32F texels at row = pid >> 7, col = (pid & 127) * 9
+        let row = pid >> 7
+        let col = (pid & 127) * 9
+        let base = (row * 1152 + col) * 4
+
+        g.patch_tex[base + 0] = p0x
+        g.patch_tex[base + 1] = p0y
+        g.patch_tex[base + 2] = p0z
+        g.patch_tex[base + 3] = b.t_part[ti]
+
+        g.patch_tex[base + 4] = p1x
+        g.patch_tex[base + 5] = p1y
+        g.patch_tex[base + 6] = p1z
+        g.patch_tex[base + 7] = 0.0
+
+        g.patch_tex[base + 8] = p2x
+        g.patch_tex[base + 9] = p2y
+        g.patch_tex[base + 10] = p2z
+        g.patch_tex[base + 11] = 0.0
+
+        // Compute 32-deg crease-split shading normal for each of the 3 corners
+        let corners: [u64; 3] = [i0, i1, i2]
+        for ci in 0..3 {
+            let vid = corners[ci]
+            let nx_sum: f32 = 0.0
+            let ny_sum: f32 = 0.0
+            let nz_sum: f32 = 0.0
+            let it = b.v_head[vid]
+            while it != TMP_NO_ADJ {
+                let nf = b.adj_tri[it.to_u64()].to_u64()
+                let dot_f = fx * b.fnx[nf] + fy * b.fny[nf] + fz * b.fnz[nf]
+                if dot_f >= cos_crease {
+                    let w = b.farea[nf]
+                    nx_sum += b.fnx[nf] * w
+                    ny_sum += b.fny[nf] * w
+                    nz_sum += b.fnz[nf] * w
+                }
+                it = b.adj_next[it.to_u64()]
+            }
+            let nl = sqrt_f32(nx_sum * nx_sum + ny_sum * ny_sum + nz_sum * nz_sum)
+            let onx = if nl > 0.00001 { nx_sum / nl } else { fx }
+            let ony = if nl > 0.00001 { ny_sum / nl } else { fy }
+            let onz = if nl > 0.00001 { nz_sum / nl } else { fz }
+
+            let n_off = base + (3 + ci) * 4
+            g.patch_tex[n_off + 0] = onx
+            g.patch_tex[n_off + 1] = ony
+            g.patch_tex[n_off + 2] = onz
+            g.patch_tex[n_off + 3] = 0.0
+
+            let sn_off = base + (6 + ci) * 4
+            g.patch_tex[sn_off + 0] = b.snx[vid]
+            g.patch_tex[sn_off + 1] = b.sny[vid]
+            g.patch_tex[sn_off + 2] = b.snz[vid]
+            g.patch_tex[sn_off + 3] = 0.0
+        }
+
+        // Store per-patch local bounding sphere (cx, cy, cz, max_edge) for Blood frustum/LOD culling
+        let cx = (p0x + p1x + p2x) * 0.33333334
+        let cy = (p0y + p1y + p2y) * 0.33333334
+        let cz = (p0z + p1z + p2z) * 0.33333334
+        let e01 = sqrt_f32((p1x - p0x) * (p1x - p0x) + (p1y - p0y) * (p1y - p0y) + (p1z - p0z) * (p1z - p0z))
+        let e12 = sqrt_f32((p2x - p1x) * (p2x - p1x) + (p2y - p1y) * (p2y - p1y) + (p2z - p1z) * (p2z - p1z))
+        let e20 = sqrt_f32((p0x - p2x) * (p0x - p2x) + (p0y - p2y) * (p0y - p2y) + (p0z - p2z) * (p0z - p2z))
+        let max_e = max_f32(e01, max_f32(e12, e20))
+        let sp = pid * 4
+        g.patch_spheres[sp + 0] = cx
+        g.patch_spheres[sp + 1] = cy
+        g.patch_spheres[sp + 2] = cz
+        g.patch_spheres[sp + 3] = max_e
+
+        // Track mesh bounding radius
+        let r0 = sqrt_f32(p0x * p0x + p0y * p0y + p0z * p0z)
+        let r1 = sqrt_f32(p1x * p1x + p1y * p1y + p1z * p1z)
+        let r2 = sqrt_f32(p2x * p2x + p2y * p2y + p2z * p2z)
+        let mr = max_f32(r0, max_f32(r1, r2))
+        if mr > g.mesh_radius[mesh_id] {
+            g.mesh_radius[mesh_id] = mr
+        }
+
+        g.total_patches += 1
+        g.mesh_count[mesh_id] += 1
+    }
+    mb_clear(mut b)
+}
+
+/// Add a closed lathe (revolved around Y) with given `(r, y)` stations & per-segment part hints.
+priv fn add_lathe_y(
+    mut b: MeshBuilder,
+    mut g: GpuSvg3dGameState,
+    mesh_id: u64,
+    rs: [f32],
+    ys: [f32],
+    parts: [f32],
+    segs: u64,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    cap_top: bool,
+    cap_bot: bool,
+) {
+    let plen = rs.len()
+    if plen < 2 || segs < 3 {
+        return
+    }
+    mb_clear(mut b)
+    for i in 0..segs {
+        let a = (i.to_f32() / segs.to_f32()) * TAU
+        let ca = cos_f32(a)
+        let sa = sin_f32(a)
+        for j in 0..plen {
+            let r = rs[j]
+            let y = ys[j]
+            let _ = mb_vert(mut b, ox + ca * r, oy + y, oz + sa * r)
+        }
+    }
+    for i in 0..segs {
+        let inext = (i + 1) % segs
+        for j in 0..(plen - 1) {
+            let v00 = (i * plen + j).to_u32()
+            let v10 = (inext * plen + j).to_u32()
+            let v11 = (inext * plen + j + 1).to_u32()
+            let v01 = (i * plen + j + 1).to_u32()
+            // Outward CCW when profile descends from top (+Y) to bottom (-Y)
+            mb_quad(mut b, v00, v10, v11, v01, parts[j])
+        }
+    }
+    if cap_top {
+        let tc = mb_vert(mut b, ox, oy + ys[0], oz)
+        for i in 0..segs {
+            let inext = (i + 1) % segs
+            mb_tri(mut b, tc, (inext * plen).to_u32(), (i * plen).to_u32(), parts[0])
+        }
+    }
+    if cap_bot {
+        let bc = mb_vert(mut b, ox, oy + ys[plen - 1], oz)
+        let last = plen - 1
+        for i in 0..segs {
+            let inext = (i + 1) % segs
+            mb_tri(mut b, bc, (i * plen + last).to_u32(), (inext * plen + last).to_u32(), parts[plen - 2])
+        }
+    }
+    mb_commit(mut b, mut g, mesh_id)
+}
+
+/// Add a chamfered CNC beveled ring tilted by Euler `(rx, rz)` around `(ox, oy, oz)`.
+priv fn add_cnc_ring_tilted(
+    mut b: MeshBuilder,
+    mut g: GpuSvg3dGameState,
+    mesh_id: u64,
+    major_r: f32,
+    hw: f32,
+    hh: f32,
+    segs: u64,
+    rx: f32,
+    rz: f32,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    part_main: f32,
+    part_crest: f32,
+) {
+    let ch = min_f32(hw, hh) * 0.34
+    // 8-point chamfered octagon cross-section (CCW)
+    let pr: [f32; 8] = [
+        -hw + ch, hw - ch, hw, hw,
+        hw - ch, -hw + ch, -hw, -hw,
+    ]
+    let py: [f32; 8] = [
+        hh, hh, hh - ch, -hh + ch,
+        -hh, -hh, -hh + ch, hh - ch,
+    ]
+    let cx = cos_f32(rx)
+    let sx = sin_f32(rx)
+    let cz = cos_f32(rz)
+    let sz = sin_f32(rz)
+
+    mb_clear(mut b)
+    for i in 0..segs {
+        let a = (i.to_f32() / segs.to_f32()) * TAU
+        let ca = cos_f32(a)
+        let sa = sin_f32(a)
+        for j in 0..8 {
+            let r = major_r + pr[j]
+            let lx = ca * r
+            let ly = py[j]
+            let lz = sa * r
+            // Rotate X then Z
+            let y1 = ly * cx - lz * sx
+            let z1 = ly * sx + lz * cx
+            let x2 = lx * cz - y1 * sz
+            let y2 = lx * sz + y1 * cz
+            let _ = mb_vert(mut b, ox + x2, oy + y2, oz + z1)
+        }
+    }
+    for i in 0..segs {
+        let inext = (i + 1) % segs
+        for j in 0..8 {
+            let jnext = (j + 1) % 8
+            let v00 = (i * 8 + j).to_u32()
+            let v10 = (inext * 8 + j).to_u32()
+            let v11 = (inext * 8 + jnext).to_u32()
+            let v01 = (i * 8 + jnext).to_u32()
+            let pt = if j == 2 { part_crest } else { part_main }
+            mb_quad(mut b, v00, v01, v11, v10, pt)
+        }
+    }
+    mb_commit(mut b, mut g, mesh_id)
+}
+
+/// Add a swept/extruded symmetric CNC hull or wing from cross-section stations along Z.
+/// Each station `s` has `(z, y_off, half_w, half_h, bevel)` extruded into an 8-point chamfered octagon.
+priv fn add_swept_hull_z(
+    mut b: MeshBuilder,
+    mut g: GpuSvg3dGameState,
+    mesh_id: u64,
+    zs: [f32],
+    ys: [f32],
+    hws: [f32],
+    hhs: [f32],
+    parts: [f32],
+    ox: f32,
+    oy: f32,
+    oz: f32,
+) {
+    let n = zs.len()
+    if n < 2 {
+        return
+    }
+    mb_clear(mut b)
+    for s in 0..n {
+        let z = oz + zs[s]
+        let y0 = oy + ys[s]
+        let hw = hws[s]
+        let hh = hhs[s]
+        let bx = hw * 0.62
+        let by = hh * 0.56
+        // 8-point sleek CNC fuselage/wing cross-section (CCW looking from +Z)
+        let _ = mb_vert(mut b, ox - bx, y0 + hh, z)
+        let _ = mb_vert(mut b, ox + bx, y0 + hh, z)
+        let _ = mb_vert(mut b, ox + hw, y0 + by, z)
+        let _ = mb_vert(mut b, ox + hw, y0 - by, z)
+        let _ = mb_vert(mut b, ox + bx, y0 - hh, z)
+        let _ = mb_vert(mut b, ox - bx, y0 - hh, z)
+        let _ = mb_vert(mut b, ox - hw, y0 - by, z)
+        let _ = mb_vert(mut b, ox - hw, y0 + by, z)
+    }
+    for s in 0..(n - 1) {
+        let pt = parts[s]
+        for k in 0..8 {
+            let kn = (k + 1) % 8
+            let v00 = (s * 8 + k).to_u32()
+            let v01 = (s * 8 + kn).to_u32()
+            let v11 = ((s + 1) * 8 + kn).to_u32()
+            let v10 = ((s + 1) * 8 + k).to_u32()
+            mb_quad(mut b, v00, v10, v11, v01, pt)
+        }
+    }
+    // Front & back nose/tail caps
+    let c_front = mb_vert(mut b, ox, oy + ys[0], oz + zs[0])
+    let c_back = mb_vert(mut b, ox, oy + ys[n - 1], oz + zs[n - 1])
+    let last_base = (n - 1) * 8
+    for k in 0..8 {
+        let kn = (k + 1) % 8
+        mb_tri(mut b, c_front, k.to_u32(), kn.to_u32(), parts[0])
+        mb_tri(mut b, c_back, (last_base + kn).to_u32(), (last_base + k).to_u32(), parts[n - 2])
+    }
+    mb_commit(mut b, mut g, mesh_id)
+}
+
+/// Add a 3D tapered chamfered swept wing (side = +1.0 right, -1.0 left).
+priv fn add_swept_wing(
+    mut b: MeshBuilder,
+    mut g: GpuSvg3dGameState,
+    mesh_id: u64,
+    side: f32,
+    part_body: f32,
+    part_tip: f32,
+) {
+    // 4 spanwise airfoil stations (root -> mid -> outer -> tip)
+    let xs: [f32; 4] = [0.24, 0.72, 1.32, 1.62]
+    let zf: [f32; 4] = [0.62, 0.14, -0.34, -0.66]
+    let zb: [f32; 4] = [-0.62, -0.66, -0.78, -0.84]
+    let ym: [f32; 4] = [0.02, -0.02, -0.06, -0.03]
+    let th: [f32; 4] = [0.11, 0.08, 0.055, 0.025]
+
+    mb_clear(mut b)
+    for s in 0..4 {
+        let x = xs[s] * side
+        let y = ym[s]
+        let t = th[s]
+        let z0 = zf[s]
+        let z1 = zb[s]
+        let zm = (z0 + z1) * 0.5
+        // 4-point diamond-bevel airfoil
+        let _ = mb_vert(mut b, x, y, z0)
+        let _ = mb_vert(mut b, x, y + t, zm)
+        let _ = mb_vert(mut b, x, y, z1)
+        let _ = mb_vert(mut b, x, y - t, zm)
+    }
+    for s in 0..3 {
+        let pt = if s == 2 { part_tip } else { part_body }
+        for k in 0..4 {
+            let kn = (k + 1) % 4
+            let a = (s * 4 + k).to_u32()
+            let c = (s * 4 + kn).to_u32()
+            let d = ((s + 1) * 4 + kn).to_u32()
+            let e = ((s + 1) * 4 + k).to_u32()
+            if side > 0.0 {
+                mb_quad(mut b, a, e, d, c, pt)
+            } else {
+                mb_quad(mut b, a, c, d, e, pt)
+            }
+        }
+    }
+    // Cap root and tip
+    let r_c = mb_vert(mut b, xs[0] * side, ym[0], (zf[0] + zb[0]) * 0.5)
+    let t_c = mb_vert(mut b, xs[3] * side, ym[3], (zf[3] + zb[3]) * 0.5)
+    for k in 0..4 {
+        let kn = (k + 1) % 4
+        if side > 0.0 {
+            mb_tri(mut b, r_c, k.to_u32(), kn.to_u32(), part_body)
+            mb_tri(mut b, t_c, (12 + kn).to_u32(), (12 + k).to_u32(), part_tip)
+        } else {
+            mb_tri(mut b, r_c, kn.to_u32(), k.to_u32(), part_body)
+            mb_tri(mut b, t_c, (12 + k).to_u32(), (12 + kn).to_u32(), part_tip)
+        }
+    }
+    mb_commit(mut b, mut g, mesh_id)
+}
+
+/// Add a helix-aligned fluted turbine sphere (zero diagonal sawtooth zigzags!).
+priv fn add_fluted_turbine_core(
+    mut b: MeshBuilder,
+    mut g: GpuSvg3dGameState,
+    mesh_id: u64,
+    radius: f32,
+    u_seg: u64,
+    v_seg: u64,
+    lobes: f32,
+    part_main: f32,
+    part_band: f32,
+) {
+    mb_clear(mut b)
+    for iv in 1..v_seg {
+        let theta = PI * (iv.to_f32() / v_seg.to_f32())
+        let st = sin_f32(theta)
+        let ct = cos_f32(theta)
+        let y = ct * radius * 1.10
+        let eq = st * st
+        for iu in 0..u_seg {
+            let u_ang = (iu.to_f32() / u_seg.to_f32()) * TAU
+            // Twist longitude WITH flute -> silky helix-aligned edges!
+            let phi = u_ang - 1.35 * ct
+            let r = radius * st + radius * 0.14 * eq * cos_f32(lobes * u_ang)
+            let _ = mb_vert(mut b, r * cos_f32(phi), y, r * sin_f32(phi))
+        }
+    }
+    let rings = v_seg - 1
+    let np = mb_vert(mut b, 0.0, radius * 1.14, 0.0)
+    let sp = mb_vert(mut b, 0.0, -radius * 1.14, 0.0)
+    for iu in 0..u_seg {
+        let iu1 = (iu + 1) % u_seg
+        mb_tri(mut b, np, iu1.to_u32(), iu.to_u32(), part_main)
+        let bot = (rings - 1) * u_seg
+        mb_tri(mut b, sp, (bot + iu).to_u32(), (bot + iu1).to_u32(), part_main)
+    }
+    for iv in 0..(rings - 1) {
+        let pt = if iv == rings / 2 || iv + 1 == rings / 2 { part_band } else { part_main }
+        for iu in 0..u_seg {
+            let iu1 = (iu + 1) % u_seg
+            let v00 = (iv * u_seg + iu).to_u32()
+            let v01 = (iv * u_seg + iu1).to_u32()
+            let v11 = ((iv + 1) * u_seg + iu1).to_u32()
+            let v10 = ((iv + 1) * u_seg + iu).to_u32()
+            mb_quad(mut b, v00, v01, v11, v10, pt)
+        }
+    }
+    mb_commit(mut b, mut g, mesh_id)
+}
+
+/// Build all 7 Pure-Blood CNC PN-Patch 3D game meshes directly into `g.patch_tex`.
+pub fn svg3d_build_all_meshes(mut g: GpuSvg3dGameState) {
+    g.total_patches = 0
+    for i in 0..SVG3D_MESH_COUNT {
+        g.mesh_start[i] = 0
+        g.mesh_count[i] = 0
+        g.mesh_radius[i] = 0.25
+    }
+
+    let b = MeshBuilder {
+        vx: [0.0; 1024],
+        vy: [0.0; 1024],
+        vz: [0.0; 1024],
+        vn: 0,
+        t0: [0; 1280],
+        t1: [0; 1280],
+        t2: [0; 1280],
+        t_part: [0.0; 1280],
+        tn: 0,
+        fnx: [0.0; 1280],
+        fny: [0.0; 1280],
+        fnz: [0.0; 1280],
+        farea: [0.0; 1280],
+        v_head: [-1; 1024],
+        adj_tri: [0; 3840],
+        adj_next: [-1; 3840],
+        snx: [0.0; 1024],
+        sny: [0.0; 1024],
+        snz: [0.0; 1024],
+    }
+
+    // -----------------------------------------------------------------------
+    // MESH 0: Obsidian Citadel Arena Floor (r = 22m) + Floating Outer Halo Ring
+    // -----------------------------------------------------------------------
+    g.mesh_start[SVG3D_MESH_ARENA.to_u64()] = g.total_patches
+    let arena_rs: [f32; 10] = [3.5, 8.0, 13.0, 18.0, 22.0, 22.6, 22.6, 22.1, 23.4, 23.4]
+    let arena_ys: [f32; 10] = [0.0, 0.0, 0.0, 0.0, 0.0, -0.35, -1.05, -1.35, -1.65, -2.55]
+    let arena_ps: [f32; 9] = [
+        PART_PRIMARY, PART_PRIMARY, PART_PRIMARY, PART_PRIMARY,
+        PART_GOLD_TRIM, PART_OBSIDIAN, PART_GOLD_TRIM, PART_OBSIDIAN, PART_OBSIDIAN,
+    ]
+    add_lathe_y(mut b, mut g, SVG3D_MESH_ARENA.to_u64(), arena_rs, arena_ys, arena_ps, 32, 0.0, 0.0, 0.0, true, false)
+    // Dramatic tilted Celestial Halo Ring hovering outside the arena perimeter
+    add_cnc_ring_tilted(mut b, mut g, SVG3D_MESH_ARENA.to_u64(), 27.5, 0.75, 0.42, 36, 0.14, -0.06, 0.0, 2.2, 0.0, PART_GOLD_TRIM, PART_EMISSIVE)
+
+    // -----------------------------------------------------------------------
+    // MESH 1: Sculpted CNC Obsidian & Gold Cover Obelisk Pillar (r=1.35, h=4.2)
+    // -----------------------------------------------------------------------
+    g.mesh_start[SVG3D_MESH_PILLAR.to_u64()] = g.total_patches
+    let pil_rs: [f32; 10] = [0.75, 1.15, 1.15, 0.96, 1.08, 1.08, 0.96, 1.24, 1.38, 1.38]
+    let pil_ys: [f32; 10] = [4.25, 3.92, 3.60, 3.38, 2.35, 1.85, 1.62, 0.55, 0.25, 0.0]
+    let pil_ps: [f32; 9] = [
+        PART_GOLD_TRIM, PART_GOLD_TRIM, PART_OBSIDIAN, PART_OBSIDIAN,
+        PART_EMISSIVE, PART_OBSIDIAN, PART_OBSIDIAN, PART_GOLD_TRIM, PART_OBSIDIAN,
+    ]
+    add_lathe_y(mut b, mut g, SVG3D_MESH_PILLAR.to_u64(), pil_rs, pil_ys, pil_ps, 12, 0.0, 0.0, 0.0, true, false)
+
+    // -----------------------------------------------------------------------
+    // MESH 2: Player Valkyrie-Class CNC Hover-Craft (multi-material!)
+    // -----------------------------------------------------------------------
+    g.mesh_start[SVG3D_MESH_PLAYER.to_u64()] = g.total_patches
+    // Main sculpted fuselage along +Z (nose at +1.45, tail at -1.05)
+    let fus_z: [f32; 6] = [1.48, 0.95, 0.28, -0.32, -0.82, -1.08]
+    let fus_y: [f32; 6] = [-0.02, 0.04, 0.14, 0.12, 0.04, 0.00]
+    let fus_w: [f32; 6] = [0.08, 0.30, 0.44, 0.42, 0.34, 0.20]
+    let fus_h: [f32; 6] = [0.06, 0.16, 0.24, 0.22, 0.18, 0.11]
+    let fus_p: [f32; 5] = [PART_GOLD_TRIM, PART_PRIMARY, PART_PRIMARY, PART_PRIMARY, PART_EMISSIVE]
+    add_swept_hull_z(mut b, mut g, SVG3D_MESH_PLAYER.to_u64(), fus_z, fus_y, fus_w, fus_h, fus_p, 0.0, 0.0, 0.0)
+    // Raised dark obsidian cockpit canopy
+    let can_z: [f32; 4] = [0.76, 0.32, -0.18, -0.48]
+    let can_y: [f32; 4] = [0.16, 0.28, 0.26, 0.16]
+    let can_w: [f32; 4] = [0.08, 0.20, 0.19, 0.09]
+    let can_h: [f32; 4] = [0.05, 0.11, 0.10, 0.05]
+    let can_p: [f32; 3] = [PART_OBSIDIAN, PART_OBSIDIAN, PART_OBSIDIAN]
+    add_swept_hull_z(mut b, mut g, SVG3D_MESH_PLAYER.to_u64(), can_z, can_y, can_w, can_h, can_p, 0.0, 0.0, 0.0)
+    // Twin swept wings (+X and -X)
+    add_swept_wing(mut b, mut g, SVG3D_MESH_PLAYER.to_u64(), 1.0, PART_PRIMARY, PART_GOLD_TRIM)
+    add_swept_wing(mut b, mut g, SVG3D_MESH_PLAYER.to_u64(), -1.0, PART_PRIMARY, PART_GOLD_TRIM)
+    // Twin chamfered side engine nacelles with glowing cyan thruster cones
+    let nac_z: [f32; 4] = [0.36, 0.10, -0.68, -0.98]
+    let nac_y: [f32; 4] = [0.00, 0.00, 0.00, 0.00]
+    let nac_w: [f32; 4] = [0.10, 0.15, 0.14, 0.09]
+    let nac_h: [f32; 4] = [0.09, 0.14, 0.13, 0.08]
+    let nac_p: [f32; 3] = [PART_GOLD_TRIM, PART_OBSIDIAN, PART_EMISSIVE]
+    add_swept_hull_z(mut b, mut g, SVG3D_MESH_PLAYER.to_u64(), nac_z, nac_y, nac_w, nac_h, nac_p, 0.56, -0.02, 0.0)
+    add_swept_hull_z(mut b, mut g, SVG3D_MESH_PLAYER.to_u64(), nac_z, nac_y, nac_w, nac_h, nac_p, -0.56, -0.02, 0.0)
+    // Dorsal twin-bevel stabilizer fin
+    let fin_z: [f32; 3] = [0.05, -0.45, -0.96]
+    let fin_y: [f32; 3] = [0.22, 0.44, 0.52]
+    let fin_w: [f32; 3] = [0.045, 0.038, 0.024]
+    let fin_h: [f32; 3] = [0.08, 0.18, 0.14]
+    let fin_p: [f32; 2] = [PART_GOLD_TRIM, PART_GOLD_TRIM]
+    add_swept_hull_z(mut b, mut g, SVG3D_MESH_PLAYER.to_u64(), fin_z, fin_y, fin_w, fin_h, fin_p, 0.0, 0.0, 0.0)
+
+    // -----------------------------------------------------------------------
+    // MESH 3: Stalker Gyro-Drone Enemy (Twin CNC Rings + Glowing Crimson Core)
+    // -----------------------------------------------------------------------
+    g.mesh_start[SVG3D_MESH_DRONE.to_u64()] = g.total_patches
+    add_cnc_ring_tilted(mut b, mut g, SVG3D_MESH_DRONE.to_u64(), 0.96, 0.12, 0.14, 18, 0.0, 0.0, 0.0, 0.0, 0.0, PART_PRIMARY, PART_GOLD_TRIM)
+    add_cnc_ring_tilted(mut b, mut g, SVG3D_MESH_DRONE.to_u64(), 0.76, 0.09, 0.11, 16, 1.12, 0.48, 0.0, 0.0, 0.0, PART_OBSIDIAN, PART_PRIMARY)
+    let eye_rs: [f32; 5] = [0.12, 0.34, 0.44, 0.34, 0.12]
+    let eye_ys: [f32; 5] = [0.40, 0.24, 0.0, -0.24, -0.40]
+    let eye_ps: [f32; 4] = [PART_EMISSIVE, PART_EMISSIVE, PART_EMISSIVE, PART_EMISSIVE]
+    add_lathe_y(mut b, mut g, SVG3D_MESH_DRONE.to_u64(), eye_rs, eye_ys, eye_ps, 12, 0.0, 0.0, 0.0, true, true)
+
+    // -----------------------------------------------------------------------
+    // MESH 4: Celestial Sovereign Boss (3 Nested CNC Rings + Helix Fluted Core)
+    // -----------------------------------------------------------------------
+    g.mesh_start[SVG3D_MESH_BOSS.to_u64()] = g.total_patches
+    add_cnc_ring_tilted(mut b, mut g, SVG3D_MESH_BOSS.to_u64(), 1.42, 0.15, 0.18, 24, 0.0, 0.0, 0.0, 0.0, 0.0, PART_GOLD_TRIM, PART_EMISSIVE)
+    add_cnc_ring_tilted(mut b, mut g, SVG3D_MESH_BOSS.to_u64(), 1.14, 0.12, 0.14, 22, 0.88, 0.42, 0.0, 0.0, 0.0, PART_PRIMARY, PART_GOLD_TRIM)
+    add_cnc_ring_tilted(mut b, mut g, SVG3D_MESH_BOSS.to_u64(), 0.88, 0.10, 0.12, 20, -0.96, 0.72, 0.0, 0.0, 0.0, PART_OBSIDIAN, PART_EMISSIVE)
+    add_fluted_turbine_core(mut b, mut g, SVG3D_MESH_BOSS.to_u64(), 0.52, 24, 10, 8.0, PART_GOLD_TRIM, PART_EMISSIVE)
+
+    // -----------------------------------------------------------------------
+    // MESH 5: Plasma Lance / Energy Bolt (Sleek Tapered Spindle along +Z)
+    // -----------------------------------------------------------------------
+    g.mesh_start[SVG3D_MESH_BOLT.to_u64()] = g.total_patches
+    let blt_z: [f32; 4] = [0.78, 0.16, -0.28, -0.82]
+    let blt_y: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let blt_w: [f32; 4] = [0.03, 0.16, 0.13, 0.025]
+    let blt_h: [f32; 4] = [0.03, 0.16, 0.13, 0.025]
+    let blt_p: [f32; 3] = [PART_EMISSIVE, PART_EMISSIVE, PART_EMISSIVE]
+    add_swept_hull_z(mut b, mut g, SVG3D_MESH_BOLT.to_u64(), blt_z, blt_y, blt_w, blt_h, blt_p, 0.0, 0.0, 0.0)
+
+    // -----------------------------------------------------------------------
+    // MESH 6: Solaris Energy Core Pickup / Explosion Shard (Beveled Crystal)
+    // -----------------------------------------------------------------------
+    g.mesh_start[SVG3D_MESH_CORE.to_u64()] = g.total_patches
+    let cr_rs: [f32; 5] = [0.08, 0.34, 0.44, 0.34, 0.08]
+    let cr_ys: [f32; 5] = [0.52, 0.24, 0.0, -0.24, -0.52]
+    let cr_ps: [f32; 4] = [PART_GOLD_TRIM, PART_EMISSIVE, PART_EMISSIVE, PART_GOLD_TRIM]
+    add_lathe_y(mut b, mut g, SVG3D_MESH_CORE.to_u64(), cr_rs, cr_ys, cr_ps, 8, 0.0, 0.0, 0.0, true, true)
+}
