@@ -332,9 +332,11 @@ fn elder_colour(w: u32, own: vec3<f32>) -> vec3<f32> {
 }
 
 // Exact curved-disc / ball intersection from 3merillon/mote common.wgsl.
+// Caps bend * reach <= 0.30 and rejects back-limb hits to prevent crescent-moon hooks.
 fn meet_splat(rel: vec3<f32>, normal: vec3<f32>, bend: f32, reach: f32, ray: vec3<f32>) -> f32 {
+  let b_eff = min(max(0.0, bend), 0.30 * (1.0 / max(reach, 1e-4)));
   var t : f32 = 0.0;
-  if (bend <= 1e-6) {
+  if (b_eff <= 1e-6) {
     let slope = dot(normal, ray);
     if (slope > -1e-5) { return 0.0; }
     t = dot(normal, rel) / slope;
@@ -342,13 +344,14 @@ fn meet_splat(rel: vec3<f32>, normal: vec3<f32>, bend: f32, reach: f32, ray: vec
     let r2 = dot(ray, ray);
     if (r2 < 1e-8) { return 0.0; }
     let inv_r2 = 1.0 / r2;
-    let rad = 1.0 / bend;
+    let rad = 1.0 / b_eff;
     let middle = rel - normal * rad;
     let along = dot(ray, middle) * inv_r2;
     let past = middle - ray * along;
     let inside = rad * rad - dot(past, past);
     if (inside < 0.0) { return 0.0; }
     t = along - sqrt(inside * inv_r2);
+    if (dot(ray * t - middle, ray) >= 0.0) { return 0.0; }
   }
   let off = ray * t - rel;
   return select(0.0, t, dot(off, off) <= reach * reach);
@@ -1221,7 +1224,7 @@ fn splats(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
     let d_pz = field_density_m(F, spot_of(F, job, p + vec3<f32>(0.0, 0.0, 0.6)), job.level) * inv_h;
     let d_nz = field_density_m(F, spot_of(F, job, p - vec3<f32>(0.0, 0.0, 0.6)), job.level) * inv_h;
     let lap = (d_px + d_nx + d_py + d_ny + d_pz + d_nz - 6.0 * d0) * (1.0 / 0.36);
-    let bend = clamp(max(0.0, -lap) * 0.25, 0.0, 0.85);
+    let bend = clamp(max(0.0, -lap) * 0.18, 0.0, 0.25);
 
     let mat = field_material(F, s_hit, n, h);
     var slide_amt : f32 = 0.0;
@@ -1598,10 +1601,10 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
     return;
   }
 
-  let bend = unpack_bend(look[id].y, slide) * (1.0 / max(pages[index].spacing, 1e-6));
+  let bend = min(unpack_bend(look[id].y, slide) * (1.0 / max(pages[index].spacing, 0.01)), 0.30 * (1.0 / max(footprint, 1e-4)));
   let far2 = dot(rel, rel);
   let d = dot(normal, rel);
-  if (d >= min(bend * footprint, 1.0) * sqrt(far2)) { return; }
+  if (d >= min(bend * footprint, 0.30) * sqrt(far2)) { return; }
 
   let side = vec2<f32>(dot(rel, F.right), dot(rel, F.up));
   let n2 = vec2<f32>(dot(normal, F.right), dot(normal, F.up));
@@ -1729,8 +1732,8 @@ fn corner(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Dis
     low = max(low, min(a * (1.0 / (z - radius)), a * (1.0 / (z + radius))) + shifted);
     high = min(high, max(b * (1.0 / (z - radius)), b * (1.0 / (z + radius))) + shifted);
   }
-  out.bend = unpack_bend(look[id].y, slide) * (1.0 / max(page.spacing, 1e-6));
-  if (dot(normal, rel) >= min(out.bend * radius, 1.0) * length(rel) || any(low >= high)) {
+  out.bend = min(unpack_bend(look[id].y, slide) * (1.0 / max(page.spacing, 0.01)), 0.30 * (1.0 / max(radius, 1e-4)));
+  if (dot(normal, rel) >= min(out.bend * radius, 0.30) * length(rel) || any(low >= high)) {
     return out;
   }
   out.at = vec4<f32>(mix(low, high, q * 0.5 + vec2<f32>(0.5)), 0.5, 1.0);

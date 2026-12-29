@@ -957,7 +957,7 @@ fn fs_2d(inp: VsOut2d) -> @location(0) vec4<f32> {
   const MOTE_CALDERA_NEAR = 262144;
   const MOTE_CALDERA_SPLATS = MOTE_CALDERA_BASE + MOTE_CALDERA_NEAR;
   const MOTE_CALDERA_MAGIC = 0xCA1D0000;
-  const MOTE_MAX_STREAM_SPLATS = 65536;
+  const MOTE_MAX_STREAM_SPLATS = 98304;
 
   const WGSL_MOTE_COMMON = /* wgsl */ `
 struct MoteUniforms {
@@ -5493,13 +5493,15 @@ vec3 btAgx(vec3 colorIn) {
       const sbC = ((w2 >>> 16) & 255) / 255.0;
 
       // Exact mote-ref bend packing: sqrt(bend_in_cells) * 15 in bits 24..27 (own) & 28..31 (elder).
+      // Tight radius 1.18 * sp and cap bend * radW <= 0.30 to prevent crescent-moon grazing hooks.
+      const radW = sp * 1.18;
       const bOwn = ((w2 >>> 24) & 15) / 15.0;
       const bOld = ((w2 >>> 28) & 15) / 15.0;
       const bendCells = bOld * bOld + (bOwn * bOwn - bOld * bOld) * slide;
-      const bendWorld = bendCells / sp;
+      const bendWorld = Math.min(bendCells / Math.max(sp, 0.01), 0.30 / Math.max(radW, 0.01));
 
       const o = i * 16;
-      out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = sp * 1.42;
+      out[o] = wx; out[o + 1] = wy; out[o + 2] = wz; out[o + 3] = radW;
       out[o + 4] = nx; out[o + 5] = ny; out[o + 6] = nz; out[o + 7] = rough;
       out[o + 8] = sr * sr; out[o + 9] = sg * sg; out[o + 10] = sbC * sbC; out[o + 11] = ao;
       out[o + 12] = bendWorld; out[o + 13] = pi; out[o + 14] = slide; out[o + 15] = sp;
@@ -5939,9 +5941,9 @@ void main() {
   vec3 rel = a_pos_rad.xyz - u_eye;
   float zc = dot(rel, u_ahead);
   float zNear = 0.12; float zFar = 4000.0;
-  float bend = max(0.0, a_extra.x);
+  float bend = min(max(0.0, a_extra.x), 0.30 / max(radW, 1e-4));
   float far2 = dot(rel, rel);
-  if (zc + radW <= zNear || zc >= zFar || dot(a_nrm_rough.xyz, rel) >= min(bend * radW, 1.0) * sqrt(max(far2, 1e-6))) {
+  if (zc + radW <= zNear || zc >= zFar || dot(a_nrm_rough.xyz, rel) >= min(bend * radW, 0.30) * sqrt(max(far2, 1e-6))) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
@@ -6043,9 +6045,11 @@ out vec4 o_col;
 ${GLSL_MOTE_SHARED}
 
 // Exact curved-disc / ball intersection from 3merillon/mote common.wgsl.
+// Caps bend * reach <= 0.30 and rejects back-limb hits to prevent crescent-moon hooks.
 float meet_splat(vec3 rel, vec3 normal, float bend, float reach, vec3 ray) {
+  float b_eff = min(max(0.0, bend), 0.30 / max(reach, 1e-4));
   float t = 0.0;
-  if (bend <= 1e-6) {
+  if (b_eff <= 1e-6) {
     float slope = dot(normal, ray);
     if (slope > -1e-5) return 0.0;
     t = dot(normal, rel) / slope;
@@ -6053,13 +6057,14 @@ float meet_splat(vec3 rel, vec3 normal, float bend, float reach, vec3 ray) {
     float r2 = dot(ray, ray);
     if (r2 < 1e-8) return 0.0;
     float inv_r2 = 1.0 / r2;
-    float rad = 1.0 / bend;
+    float rad = 1.0 / b_eff;
     vec3 middle = rel - normal * rad;
     float along = dot(ray, middle) * inv_r2;
     vec3 past = middle - ray * along;
     float inside = rad * rad - dot(past, past);
     if (inside < 0.0) return 0.0;
     t = along - sqrt(inside * inv_r2);
+    if (dot(ray * t - middle, ray) >= 0.0) return 0.0;
   }
   vec3 off = ray * t - rel;
   return (dot(off, off) <= reach * reach) ? t : 0.0;
