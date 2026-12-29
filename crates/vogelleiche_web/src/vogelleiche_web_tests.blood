@@ -138,3 +138,84 @@ test "gpu stream emits 3d geometry and 2d hud quads" {
     assert(st.vert_2d_count > 20 && st.idx_2d_count > 30)
     assert(next_x2 > next_x)
 }
+
+test "gpu shadow uniforms and ortho_zo invariants" {
+    assert(std.mem.size_of<GpuShadowUniforms>().to_u32() == GPU_SHADOW_UNIFORMS_SIZE)
+    let o = mat4_ortho_zo(-5.0, 5.0, -5.0, 5.0, 1.0, 21.0)
+    assert(abs_f32(o[0] - 0.2) < 0.001)
+    assert(abs_f32(o[5] - 0.2) < 0.001)
+    // z_eye = -z_near maps to z_ndc = 0.0; z_eye = -z_far maps to z_ndc = 1.0.
+    assert(abs_f32(o[10] * (-1.0) + o[14]) < 0.001)
+    assert(abs_f32(o[10] * (-21.0) + o[14] - 1.0) < 0.001)
+    assert(std.mem.size_of<GpuTextureAtlas>().to_u32() == 524304)
+}
+
+test "gpu procedural pbr atlas populates all 4 quadrants" {
+    let atlas = GpuTextureAtlas {
+        width: 0,
+        height: 0,
+        version: 0,
+        flags: 0,
+        albedo_rgba: [0; 262144],
+        mr_rgba: [0; 262144],
+    }
+    gpu_generate_atlas(mut atlas)
+    assert(atlas.width == 256 && atlas.height == 256 && atlas.flags == 1)
+    // Sample interior pixel in each of the 4 quadrants.
+    let q00: u64 = (32 * 256 + 32) * 4
+    let q10: u64 = (32 * 256 + 160) * 4
+    let q01: u64 = (160 * 256 + 32) * 4
+    let q11: u64 = (160 * 256 + 160) * 4
+    let o3: u64 = 3
+    let o2: u64 = 2
+    assert(atlas.albedo_rgba[q00 + o3] == 255 && atlas.albedo_rgba[q10 + o3] == 255)
+    assert(atlas.albedo_rgba[q01 + o3] == 255 && atlas.albedo_rgba[q11 + o3] == 255)
+    assert(atlas.mr_rgba[q11 + o2] > atlas.mr_rgba[q00 + o2])
+}
+
+test "gpu post process uniforms size and flags" {
+    assert(std.mem.size_of<GpuPostProcessUniforms>().to_u32() == GPU_POST_PROCESS_UNIFORMS_SIZE)
+    let pp = GpuPostProcessUniforms {
+        screen_params: [0.0; 4],
+        tone_params: [0.0; 4],
+        vignette_aberration: [0.0; 4],
+        flags: [0; 4],
+    }
+    gpu_set_post_uniforms(mut pp, 1280, 720, 0.8, 0.5, 1.2, 0.25, 0.78, 0.0, 1.5, 1, 1, TONEMAP_AGX)
+    assert(abs_f32(pp.screen_params[0] - 1.0 / 1280.0) < 0.00001)
+    assert(abs_f32(pp.screen_params[1] - 1.0 / 720.0) < 0.00001)
+    assert(pp.flags[0] == 1 && pp.flags[1] == 1 && pp.flags[2] == TONEMAP_AGX)
+}
+
+test "gpu instance batch, particle, and font atlas invariants" {
+    assert(std.mem.size_of<GpuInstanceData>().to_u32() == GPU_INSTANCE_DATA_SIZE)
+    assert(std.mem.size_of<GpuParticle>().to_u32() == GPU_PARTICLE_SIZE)
+    assert(std.mem.size_of<GpuInstanceBatch>().to_u32() == 20496)
+    assert(std.mem.size_of<GpuFontAtlas>().to_u32() == 16400)
+
+    let batch = GpuInstanceBatch {
+        count: 0,
+        max_count: 256,
+        flags: 0,
+        pad: 0,
+        instances: [GpuInstanceData { model: [0.0; 16], color_tint: [0.0; 4] }; 256],
+    }
+    gpu_instances_begin(mut batch)
+    gpu_push_instance_trs(mut batch, 1.0, 2.0, 3.0, 0.5, 0.5, 0.5, 0.0, 1.0, 0.2, 0.3, 1.0)
+    assert(batch.count == 1)
+    assert(abs_f32(batch.instances[0].model[12] - 1.0) < 0.001)
+    assert(abs_f32(batch.instances[0].model[13] - 2.0) < 0.001)
+    assert(abs_f32(batch.instances[0].model[14] - 3.0) < 0.001)
+    assert(abs_f32(batch.instances[0].model[0] - 0.5) < 0.001)
+
+    let font = GpuFontAtlas { width: 0, height: 0, cell_w: 0, cell_h: 0, pixels: [0; 16384] }
+    gpu_generate_font_atlas(mut font)
+    assert(font.width == 512 && font.height == 8 && font.cell_w == 8)
+    let lit: u32 = 0
+    let i: u64 = 0
+    while i < 16384 {
+        if font.pixels[i] == 255 { lit += 1 }
+        i += 4
+    }
+    assert(lit > 400)
+}

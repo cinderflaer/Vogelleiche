@@ -1,0 +1,229 @@
+namespace vogelleiche_web
+
+/// Exact byte size of `GpuShadowUniforms` matching std140 `[Contract-P2]`.
+pub const GPU_SHADOW_UNIFORMS_SIZE: u32 = 80
+
+/// Width and height of the 2x2 procedural PBR atlas (`albedo` and `mr`).
+pub const GPU_ATLAS_SIZE: u32 = 256
+
+/// Byte size of one 256x256 RGBA8 plane (`256 * 256 * 4`).
+pub const GPU_ATLAS_PLANE_BYTES: u64 = 262144
+
+/// Shadow uniform block (80 bytes LE, std140 16-byte aligned, `@repr(C)`):
+/// `light_view_proj@0` (64B), `shadow_params@64` (`bias, inv_w, inv_h, pcf_strength`).
+@repr(C)
+pub struct GpuShadowUniforms {
+    pub light_view_proj: [f32; 16]
+    pub shadow_params: [f32; 4]
+}
+
+/// One-time heap-allocated procedural 2x2 PBR texture atlas in WASM linear memory.
+/// Quadrants (128x128 each):
+///   (0,0) obsidian brick stone   | (1,0) riveted copper armor + hazard stripe
+///   (0,1) checkered slate floor  | (1,1) white brushed metallic grain
+/// Header (16B) + `albedo_rgba` (262,144B) + `mr_rgba` (262,144B; G=rough, B=metal).
+@repr(C)
+pub struct GpuTextureAtlas {
+    pub width: u32
+    pub height: u32
+    pub version: u32
+    pub flags: u32
+    pub albedo_rgba: [u8; 262144]
+    pub mr_rgba: [u8; 262144]
+}
+
+/// Right-handed orthographic projection mapping Z to `[0, 1]` (native WebGPU clip-space).
+/// WebGL2 vertex shader remaps `z = z * 2.0 - w` so one matrix serves both backends.
+pub fn mat4_ortho_zo(left: f32, right: f32, bottom: f32, top: f32, z_near: f32, z_far: f32) -> [f32; 16] {
+    let rl = max_f32(0.001, right - left)
+    let tb = max_f32(0.001, top - bottom)
+    let fn_span = max_f32(0.001, z_far - z_near)
+    let m: [f32; 16] = [0.0; 16]
+    m[0] = 2.0 / rl
+    m[5] = 2.0 / tb
+    m[10] = -1.0 / fn_span
+    m[12] = -(right + left) / rl
+    m[13] = -(top + bottom) / tb
+    m[14] = -z_near / fn_span
+    m[15] = 1.0
+    m
+}
+
+/// Populate `GpuShadowUniforms` with a directional orthographic light camera.
+pub fn gpu_set_shadow_ortho(
+    mut sh: GpuShadowUniforms,
+    half_extent: f32,
+    z_near: f32,
+    z_far: f32,
+    ex: f32, ey: f32, ez: f32,
+    tx: f32, ty: f32, tz: f32,
+    bias: f32,
+    shadow_map_size: f32,
+    pcf_strength: f32,
+) {
+    let proj = mat4_ortho_zo(-half_extent, half_extent, -half_extent, half_extent, z_near, z_far)
+    let view = mat4_look_at(ex, ey, ez, tx, ty, tz, 0.0, 1.0, 0.0)
+    mat4_mul_into(proj, view, mut sh.light_view_proj)
+    let inv = 1.0 / max_f32(1.0, shadow_map_size)
+    sh.shadow_params[0] = bias
+    sh.shadow_params[1] = inv
+    sh.shadow_params[2] = inv
+    sh.shadow_params[3] = clamp_f32(pcf_strength, 0.0, 1.0)
+}
+
+priv fn clamp_u8(v: i32) -> u8 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() }
+}
+
+priv fn atlas_write(mut atlas: GpuTextureAtlas, x: u32, y: u32, r: i32, g: i32, b: i32, rough: i32, metal: i32) {
+    let idx = (y * GPU_ATLAS_SIZE + x).to_u64() * 4
+    atlas.albedo_rgba[idx] = clamp_u8(r)
+    atlas.albedo_rgba[idx + 1] = clamp_u8(g)
+    atlas.albedo_rgba[idx + 2] = clamp_u8(b)
+    atlas.albedo_rgba[idx + 3] = 255
+    atlas.mr_rgba[idx] = 255
+    atlas.mr_rgba[idx + 1] = clamp_u8(rough)
+    atlas.mr_rgba[idx + 2] = clamp_u8(metal)
+    atlas.mr_rgba[idx + 3] = 255
+}
+
+/// Generate the 256x256 procedural PBR atlas (albedo + metallic/roughness) in-place.
+pub fn gpu_generate_atlas(mut atlas: GpuTextureAtlas) {
+    atlas.width = GPU_ATLAS_SIZE
+    atlas.height = GPU_ATLAS_SIZE
+    atlas.version = 1
+    atlas.flags = 1
+
+    let y: u32 = 0
+    while y < 128 {
+        let x: u32 = 0
+        while x < 128 {
+            let xi = x.to_i32()
+            let yi = y.to_i32()
+            let grain = ((((xi * 37) ^ (yi * 53)) + xi + yi * 3) & 15) - 8
+            let fine = ((xi * 13 + yi * 7) ^ (xi * 5)) & 7
+
+            // Q(0,0): Obsidian fortress stone brick + mortar bevels + subtle metal rivets.
+            let row = yi >> 4
+            let by = yi & 15
+            let bx = if (row & 1) == 0 { xi & 31 } else { (xi + 16) & 31 }
+            let br_r: i32 = 162 + grain * 2 + fine
+            let br_g: i32 = 158 + grain * 2 + fine
+            let br_b: i32 = 178 + grain * 2 + fine
+            let br_rough: i32 = 212 + fine * 2
+            let br_metal: i32 = 40
+            if by == 0 || by == 15 || bx == 0 {
+                br_r = 68 + fine
+                br_g = 66 + fine
+                br_b = 78 + fine
+                br_rough = 240
+                br_metal = 16
+            } else if by == 1 || bx == 1 {
+                br_r = 212 + grain
+                br_g = 210 + grain
+                br_b = 228 + grain
+                br_rough = 172
+                br_metal = 70
+            } else if by == 14 || bx == 31 {
+                br_r = 104 + grain
+                br_g = 100 + grain
+                br_b = 118 + grain
+                br_rough = 228
+            }
+            if (yi == 54 || yi == 72) && (xi & 15) == 8 {
+                br_r = 235
+                br_g = 236
+                br_b = 244
+                br_rough = 95
+                br_metal = 215
+            }
+            atlas_write(mut atlas, x, y, br_r, br_g, br_b, br_rough, br_metal)
+
+            // Q(1,0): Riveted industrial copper/steel armor plate + recessed louvers + hazard stripe.
+            let px = xi & 31
+            let py = yi & 31
+            let ar_r: i32 = 205 + grain * 2
+            let ar_g: i32 = 188 + grain
+            let ar_b: i32 = 180 + grain
+            let ar_rough: i32 = 118 + fine * 3
+            let ar_metal: i32 = 182
+            if yi >= 108 && yi <= 122 {
+                let stripe = ((xi + yi) >> 3) & 1
+                if yi == 108 || yi == 122 {
+                    ar_r = 64; ar_g = 62; ar_b = 68; ar_rough = 210; ar_metal = 80
+                } else if stripe == 0 {
+                    ar_r = 242; ar_g = 196; ar_b = 72; ar_rough = 152; ar_metal = 65
+                } else {
+                    ar_r = 58; ar_g = 56; ar_b = 64; ar_rough = 198; ar_metal = 90
+                }
+            } else if px == 0 || py == 0 {
+                ar_r = 72; ar_g = 64; ar_b = 66; ar_rough = 225; ar_metal = 60
+            } else if px == 1 || py == 1 {
+                ar_r = 242; ar_g = 224; ar_b = 216; ar_rough = 88; ar_metal = 220
+            } else if (px == 4 || px == 27) && (py == 4 || py == 27) {
+                ar_r = 250; ar_g = 238; ar_b = 224; ar_rough = 68; ar_metal = 245
+            } else if yi >= 18 && yi <= 46 && px >= 7 && px <= 24 {
+                if (yi & 3) == 0 {
+                    ar_r = 52; ar_g = 46; ar_b = 50; ar_rough = 235; ar_metal = 45
+                } else if (yi & 3) == 1 {
+                    ar_r = 178; ar_g = 148; ar_b = 138; ar_rough = 130; ar_metal = 190
+                }
+            }
+            atlas_write(mut atlas, x + 128, y, ar_r, ar_g, ar_b, ar_rough, ar_metal)
+
+            // Q(0,1): Checkered metallic slate studio floor grid (4x4 tiles per quadrant).
+            let tx = xi >> 5
+            let ty = yi >> 5
+            let fx = xi & 31
+            let fy = yi & 31
+            let chk = (tx + ty) & 1
+            let fl_base: i32 = if chk == 0 { 222 } else { 156 }
+            let fl_r = fl_base + grain
+            let fl_g = fl_base + grain
+            let fl_b = fl_base + 12 + grain
+            let fl_rough: i32 = if chk == 0 { 112 + fine * 2 } else { 158 + fine * 2 }
+            let fl_metal: i32 = if chk == 0 { 155 } else { 110 }
+            if fx == 0 || fy == 0 || fx == 31 || fy == 31 {
+                fl_r = 66
+                fl_g = 68
+                fl_b = 80
+                fl_rough = 228
+                fl_metal = 48
+            } else if fx == 1 || fy == 1 {
+                fl_r = 244
+                fl_g = 246
+                fl_b = 255
+                fl_rough = 92
+                fl_metal = 185
+            }
+            atlas_write(mut atlas, x, y + 128, fl_r, fl_g, fl_b, fl_rough, fl_metal)
+
+            // Q(1,1): Neutral white brushed metallic grain (preserves vertex colors cleanly).
+            let streak = ((((yi * 19) ^ (xi * 3)) & 15) - 8)
+            let w_val = 242 + (streak >> 1)
+            let w_rough = 135 + streak * 3 + fine
+            let w_metal = 205 + streak * 2
+            atlas_write(mut atlas, x + 128, y + 128, w_val, w_val, w_val, w_rough, w_metal)
+
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Remap UVs of 3D vertices `[start_vert..vert_3d_count)` linearly from `[0,1]` into an atlas quadrant.
+pub fn gpu_remap_uvs_3d(
+    mut st: GpuStream,
+    start_vert: u32,
+    u0: f32, v0: f32, u1: f32, v1: f32,
+) {
+    let du = u1 - u0
+    let dv = v1 - v0
+    let i = start_vert.to_u64()
+    let end = st.vert_3d_count.to_u64()
+    while i < end {
+        st.verts_3d[i].uv[0] = u0 + clamp_f32(st.verts_3d[i].uv[0], 0.0, 1.0) * du
+        st.verts_3d[i].uv[1] = v0 + clamp_f32(st.verts_3d[i].uv[1], 0.0, 1.0) * dv
+        i += 1
+    }
+}
