@@ -291,7 +291,7 @@ vec2 mapCaldera(vec3 p, bool fast, bool conePad) {
   float midHeadland = smoothstep(52.0, 130.0, p.x) * smoothstep(-25.0, -140.0, p.z) * (32.0 * ridged2(xz * 0.014 + vec2(-2.1, 5.3), oct) + 8.0);
   float coastCrag = ridged2(xz * 0.035 + vec2(1.4, 3.8), oct) * (2.2 + (leftCoast + midHeadland) * 0.34);
   float baseH = -5.2 + leftCoast + farAlps + midHeadland + coastCrag;
-  float dTerr = (p.y - baseH) * 0.52;
+  float dTerr = (p.y - baseH) * 0.52 - (conePad ? 4.8 : 0.0);
 
   // Monumental asymmetric natural coastal sea-arch (Icelandic Dyrholaey style) — 4 smoothly blended rock spans, ZERO pinhole!
   float s0 = sdCapsule(p, vec3(-26.0, -4.0, -12.0), vec3(-16.5, 13.8, -11.0), 6.4);
@@ -302,11 +302,11 @@ vec2 mapCaldera(vec3 p, bool fast, bool conePad) {
   float dArch = smin(smin(s0, s1, 3.6), smin(s2, s3, 3.2), 3.4);
   dArch = smin(dArch, pinnacle, 3.0);
   if (!fast) {
-    float erode = (fbm3(p * 0.14, 3) - 0.5) * 2.8 + (ridged2(p.xz * 0.18 + vec2(0.0, p.y * 0.12), 3) - 0.4) * 1.1;
-    float strata = sin(p.y * 1.45 + noise2(p.xz * 0.18) * 2.4) * 0.24;
-    dArch = dArch * 0.72 + erode * 0.52 + strata;
+    float erode = (fbm3(p * 0.14, 3) - 0.5) * 2.4 + (ridged2(p.xz * 0.18 + vec2(0.0, p.y * 0.12), 3) - 0.4) * 0.95;
+    float strata = sin(p.y * 1.45 + noise2(p.xz * 0.18) * 2.4) * 0.22;
+    dArch = dArch * 0.65 + erode * 0.46 + strata;
   } else {
-    dArch = dArch * 0.72 - (conePad ? 2.6 : 0.0);
+    dArch = dArch * 0.65 - (conePad ? 3.8 : 0.0);
   }
 
   // Two low angular fractured basalt skerries emerging organically from the shallows (zero smooth round domes!).
@@ -854,7 +854,7 @@ float calcAO(vec3 p, vec3 n) {
     occ += (h - d) * sca;
     sca *= 0.68;
   }
-  return clamp(1.0 - 1.65 * occ, 0.04, 1.0);
+  return clamp(1.0 - 1.45 * occ, 0.24, 1.0);
 }
 
 // Triplanar procedural PBR material system.
@@ -1167,14 +1167,21 @@ void main() {
   float t10 = texelFetch(uConeTex, clamp(ci + ivec2(1, 0), ivec2(0), cMax), 0).r;
   float t01 = texelFetch(uConeTex, clamp(ci + ivec2(0, 1), ivec2(0), cMax), 0).r;
   float t11 = texelFetch(uConeTex, clamp(ci + ivec2(1, 1), ivec2(0), cMax), 0).r;
-  float tStart = max(0.0, min(min(t00, t10), min(t01, t11)) - 0.25);
+  float tStart = max(0.0, min(min(t00, t10), min(t01, t11)) - 0.35);
+  // Strict safety guard: if quarter-res tStart landed inside high-octave terrain/crag displacement, back out cleanly!
+  if (tStart > 0.0 && mapScene(eye + rd * tStart, false).x < 0.08) {
+    tStart = max(0.0, tStart - 16.0);
+    if (tStart > 0.0 && mapScene(eye + rd * tStart, false).x < 0.08) {
+      tStart = 0.0;
+    }
+  }
 
   float tWater = (rd.y < -0.0008 && waterY > -100.0 && eye.y > waterY)
     ? (waterY - eye.y) / rd.y
     : farDist;
   float maxT = min(farDist, tWater + 0.5);
 
-  // Full-res exact SDF convergence (96 steps + grazing floor eliminates 1-2px sky-bleed outlines!).
+  // Full-res exact SDF convergence (96 steps + conservative 0.74x Lipschitz + grazing floor = zero holes or halos!).
   float t = tStart;
   float hitT = -1.0;
   float hitMat = 0.0;
@@ -1196,7 +1203,7 @@ void main() {
       hitMat = h.y;
       break;
     }
-    t += max(h.x * 0.90, eps * 0.90);
+    t += max(h.x * 0.74, eps * 0.90);
   }
   if (hitT < 0.0 && bestT > 0.0 && bestH < max(0.003, 0.0042 * bestT)) {
     hitT = bestT;
@@ -1555,7 +1562,7 @@ fn mapCaldera(p: vec3<f32>, fast: bool, conePad: bool) -> vec2<f32> {
   let midHeadland = smoothstep(52.0, 130.0, p.x) * smoothstep(-25.0, -140.0, p.z) * (32.0 * ridged2(xz * 0.014 + vec2<f32>(-2.1, 5.3), oct) + 8.0);
   let coastCrag = ridged2(xz * 0.035 + vec2<f32>(1.4, 3.8), oct) * (2.2 + (leftCoast + midHeadland) * 0.34);
   let baseH = -5.2 + leftCoast + farAlps + midHeadland + coastCrag;
-  let dTerr = (p.y - baseH) * 0.52;
+  let dTerr = (p.y - baseH) * 0.52 - select(0.0, 4.8, conePad);
 
   let s0 = sdCapsule(p, vec3<f32>(-26.0, -4.0, -12.0), vec3<f32>(-16.5, 13.8, -11.0), 6.4);
   let s1 = sdCapsule(p, vec3<f32>(-16.5, 13.8, -11.0), vec3<f32>(-2.5, 18.6, -11.8), 4.3);
@@ -1565,11 +1572,11 @@ fn mapCaldera(p: vec3<f32>, fast: bool, conePad: bool) -> vec2<f32> {
   var dArch = smin(smin(s0, s1, 3.6), smin(s2, s3, 3.2), 3.4);
   dArch = smin(dArch, pinnacle, 3.0);
   if (!fast) {
-    let erode = (fbm3(p * 0.14, 3) - 0.5) * 2.8 + (ridged2(p.xz * 0.18 + vec2<f32>(0.0, p.y * 0.12), 3) - 0.4) * 1.1;
-    let strata = sin(p.y * 1.45 + noise2(p.xz * 0.18) * 2.4) * 0.24;
-    dArch = dArch * 0.72 + erode * 0.52 + strata;
+    let erode = (fbm3(p * 0.14, 3) - 0.5) * 2.4 + (ridged2(p.xz * 0.18 + vec2<f32>(0.0, p.y * 0.12), 3) - 0.4) * 0.95;
+    let strata = sin(p.y * 1.45 + noise2(p.xz * 0.18) * 2.4) * 0.22;
+    dArch = dArch * 0.65 + erode * 0.46 + strata;
   } else {
-    dArch = dArch * 0.72 - select(0.0, 2.6, conePad);
+    dArch = dArch * 0.65 - select(0.0, 3.8, conePad);
   }
 
   let k1raw = p - vec3<f32>(-18.5, -0.9, 17.5);
@@ -1995,7 +2002,7 @@ fn calcAO(p: vec3<f32>, n: vec3<f32>) -> f32 {
     occ = occ + (h - d) * sca;
     sca = sca * 0.68;
   }
-  return clamp(1.0 - 1.65 * occ, 0.04, 1.0);
+  return clamp(1.0 - 1.45 * occ, 0.24, 1.0);
 }
 
 struct MatInfo {
@@ -2248,7 +2255,13 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let t10 = textureLoad(coneTex, clamp(ci + vec2<i32>(1, 0), vec2<i32>(0), cMax), 0).r;
   let t01 = textureLoad(coneTex, clamp(ci + vec2<i32>(0, 1), vec2<i32>(0), cMax), 0).r;
   let t11 = textureLoad(coneTex, clamp(ci + vec2<i32>(1, 1), vec2<i32>(0), cMax), 0).r;
-  let tStart = max(0.0, min(min(t00, t10), min(t01, t11)) - 0.25);
+  var tStart = max(0.0, min(min(t00, t10), min(t01, t11)) - 0.35);
+  if (tStart > 0.0 && mapScene(eye + rd * tStart, false).x < 0.08) {
+    tStart = max(0.0, tStart - 16.0);
+    if (tStart > 0.0 && mapScene(eye + rd * tStart, false).x < 0.08) {
+      tStart = 0.0;
+    }
+  }
   let tWater = select(farDist, (waterY - eye.y) / rd.y, rd.y < -0.0008 && waterY > -100.0 && eye.y > waterY);
   let maxT = min(farDist, tWater + 0.5);
 
@@ -2273,7 +2286,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       hitMat = h.y;
       break;
     }
-    t = t + max(h.x * 0.90, eps * 0.90);
+    t = t + max(h.x * 0.74, eps * 0.90);
   }
   if (hitT < 0.0 && bestT > 0.0 && bestH < max(0.003, 0.0042 * bestT)) {
     hitT = bestT;
