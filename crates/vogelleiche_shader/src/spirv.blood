@@ -1,0 +1,1341 @@
+namespace vogelleiche_shader
+
+/// Khronos SPIR-V binary magic number (`0x07230203`).
+pub const SPIRV_MAGIC: u32 = 0x07230203
+
+/// SPIR-V version 1.3 encoded in header word 1 (`0x00010300`).
+pub const SPIRV_VERSION_1_3: u32 = 0x00010300
+
+/// Vogelleiche SPIR-V generator magic word (`"VL"` + v1).
+pub const SPIRV_GENERATOR_VOGELLEICHE: u32 = 0x00564C01
+
+/// Workgroup X size for `compute_scale_spv`.
+pub const COMPUTE_SCALE_LOCAL_SIZE_X: u32 = 64
+
+/// Push-constant byte size for `compute_scale_spv` (`{ count: u32, factor: f32 }`).
+pub const COMPUTE_SCALE_PUSH_SIZE: u64 = 8
+
+// SPIR-V 1.3 Core Opcodes
+priv const OP_NAME: u32 = 5
+priv const OP_MEMBER_NAME: u32 = 6
+priv const OP_EXT_INST_IMPORT: u32 = 11
+priv const OP_EXT_INST: u32 = 12
+priv const OP_MEMORY_MODEL: u32 = 14
+priv const OP_ENTRY_POINT: u32 = 15
+priv const OP_EXECUTION_MODE: u32 = 16
+priv const OP_CAPABILITY: u32 = 17
+priv const OP_TYPE_VOID: u32 = 19
+priv const OP_TYPE_BOOL: u32 = 20
+priv const OP_TYPE_INT: u32 = 21
+priv const OP_TYPE_FLOAT: u32 = 22
+priv const OP_TYPE_VECTOR: u32 = 23
+priv const OP_TYPE_MATRIX: u32 = 24
+priv const OP_TYPE_RUNTIME_ARRAY: u32 = 29
+priv const OP_TYPE_STRUCT: u32 = 30
+priv const OP_TYPE_POINTER: u32 = 32
+priv const OP_TYPE_FUNCTION: u32 = 33
+priv const OP_CONSTANT: u32 = 43
+priv const OP_CONSTANT_COMPOSITE: u32 = 44
+priv const OP_FUNCTION: u32 = 54
+priv const OP_FUNCTION_END: u32 = 56
+priv const OP_VARIABLE: u32 = 59
+priv const OP_LOAD: u32 = 61
+priv const OP_STORE: u32 = 62
+priv const OP_ACCESS_CHAIN: u32 = 65
+priv const OP_DECORATE: u32 = 71
+priv const OP_MEMBER_DECORATE: u32 = 72
+priv const OP_COMPOSITE_CONSTRUCT: u32 = 80
+priv const OP_COMPOSITE_EXTRACT: u32 = 81
+priv const OP_F_NEGATE: u32 = 127
+priv const OP_F_ADD: u32 = 129
+priv const OP_F_SUB: u32 = 131
+priv const OP_F_MUL: u32 = 133
+priv const OP_F_DIV: u32 = 136
+priv const OP_VECTOR_TIMES_SCALAR: u32 = 142
+priv const OP_MATRIX_TIMES_VECTOR: u32 = 145
+priv const OP_DOT: u32 = 148
+priv const OP_U_LESS_THAN: u32 = 176
+priv const OP_SELECTION_MERGE: u32 = 247
+priv const OP_LABEL: u32 = 248
+priv const OP_BRANCH: u32 = 249
+priv const OP_BRANCH_CONDITIONAL: u32 = 250
+priv const OP_RETURN: u32 = 253
+
+// SPIR-V Capabilities
+priv const CAP_SHADER: u32 = 1
+
+// SPIR-V Addressing / Memory Models
+priv const ADDR_LOGICAL: u32 = 0
+priv const MEM_GLSL450: u32 = 1
+
+// SPIR-V Execution Models
+priv const EXEC_MODEL_VERTEX: u32 = 0
+priv const EXEC_MODEL_FRAGMENT: u32 = 4
+priv const EXEC_MODEL_GL_COMPUTE: u32 = 5
+
+// SPIR-V Execution Modes
+priv const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7
+priv const EXEC_MODE_LOCAL_SIZE: u32 = 17
+
+// SPIR-V Storage Classes
+priv const SC_INPUT: u32 = 1
+priv const SC_UNIFORM: u32 = 2
+priv const SC_OUTPUT: u32 = 3
+priv const SC_PUSH_CONSTANT: u32 = 9
+priv const SC_STORAGE_BUFFER: u32 = 12
+
+// SPIR-V Decorations
+priv const DECO_BLOCK: u32 = 2
+priv const DECO_COL_MAJOR: u32 = 5
+priv const DECO_ARRAY_STRIDE: u32 = 6
+priv const DECO_MATRIX_STRIDE: u32 = 7
+priv const DECO_BUILT_IN: u32 = 11
+priv const DECO_LOCATION: u32 = 30
+priv const DECO_BINDING: u32 = 33
+priv const DECO_DESCRIPTOR_SET: u32 = 34
+priv const DECO_OFFSET: u32 = 35
+
+// SPIR-V BuiltIns
+priv const BUILTIN_POSITION: u32 = 0
+priv const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28
+
+// GLSL.std.450 Extended Instruction Set
+priv const GLSL_POW: u32 = 26
+priv const GLSL_EXP: u32 = 27
+priv const GLSL_F_MAX: u32 = 40
+priv const GLSL_F_CLAMP: u32 = 43
+priv const GLSL_F_MIX: u32 = 46
+priv const GLSL_LENGTH: u32 = 66
+priv const GLSL_NORMALIZE: u32 = 69
+
+/// Parsed header and summary metadata returned by `validate_spirv`.
+@derive(Copy, Eq)
+pub struct SpirvHeader {
+    pub magic: u32
+    pub version: u32
+    pub generator: u32
+    pub bound: u32
+    pub schema: u32
+    pub word_count: u64
+    pub instruction_count: u64
+    pub has_capability: bool
+    pub has_memory_model: bool
+    pub has_entry_point: bool
+}
+
+/// Errors reported by `validate_spirv` on malformed SPIR-V binary streams.
+@derive(Copy, Eq)
+pub enum SpirvError {
+    TooShort(u64)
+    UnalignedLength(u64)
+    BadMagic(u32)
+    UnsupportedVersion(u32)
+    ZeroBound
+    NonZeroSchema(u32)
+    ZeroWordCount(u64)
+    TruncatedInstruction { word_offset: u64, word_count: u32, total_words: u64 }
+    IdOutOfBounds { id: u32, bound: u32, word_offset: u64 }
+    MissingCapability
+    MissingMemoryModel
+    MissingEntryPoint
+}
+
+/// Returns a human-readable diagnostic string for `err`.
+pub fn SpirvError.message(err: SpirvError) -> str {
+    match err {
+        .TooShort(n) => "SPIR-V binary too short ($n bytes; need at least 20)"
+        .UnalignedLength(n) => "SPIR-V byte length $n is not a multiple of 4"
+        .BadMagic(m) => "invalid SPIR-V magic word $m"
+        .UnsupportedVersion(v) => "unsupported SPIR-V version $v"
+        .ZeroBound => "SPIR-V ID bound must be greater than zero"
+        .NonZeroSchema(s) => "SPIR-V reserved schema word must be 0 (got $s)"
+        .ZeroWordCount(off) => "SPIR-V instruction at word $off has zero word count"
+        .TruncatedInstruction { word_offset, word_count, total_words } =>
+            "SPIR-V instruction at word $word_offset (len $word_count) exceeds $total_words words"
+        .IdOutOfBounds { id, bound, word_offset } =>
+            "SPIR-V id $id at word $word_offset violates bound $bound"
+        .MissingCapability => "SPIR-V module is missing OpCapability"
+        .MissingMemoryModel => "SPIR-V module is missing OpMemoryModel"
+        .MissingEntryPoint => "SPIR-V module is missing OpEntryPoint"
+    }
+}
+
+priv fn push_instr(mut out: Vec<u32>, opcode: u32, operands: [u32]) {
+    let wc: u32 = 1 + operands.len().to_u32()
+    out.push((wc << 16) | (opcode & 0xFFFF))
+    for w in operands {
+        out.push(w)
+    }
+}
+
+priv fn encode_spv_string(s: str) -> Vec<u32> {
+    let bytes = std.bytes.of_str(s)
+    let total = bytes.len() + 1
+    let words = (total + 3) / 4
+    let out: Vec<u32> = Vec.with_capacity(words)
+    for w in 0..words {
+        let base = w * 4
+        let word: u32 = 0
+        for b in 0..4 {
+            let idx = base + b
+            if idx < bytes.len() {
+                word = word | (bytes[idx].to_u32() << (b.to_u32() * 8))
+            }
+        }
+        out.push(word)
+    }
+    out
+}
+
+priv fn push_instr_str_after_prefix(
+    mut out: Vec<u32>,
+    opcode: u32,
+    prefix: [u32],
+    text: str,
+    suffix: [u32],
+) {
+    let sw = encode_spv_string(text)
+    let wc: u32 = 1 + prefix.len().to_u32() + sw.len().to_u32() + suffix.len().to_u32()
+    out.push((wc << 16) | (opcode & 0xFFFF))
+    for w in prefix {
+        out.push(w)
+    }
+    for w in sw {
+        out.push(w)
+    }
+    for w in suffix {
+        out.push(w)
+    }
+}
+
+priv fn words_to_le_bytes(words: [u32]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(words.len() * 4)
+    for w in words {
+        buf.push_u32_le(w)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Structured SPIR-V 1.3 binary emitter maintaining Section 2.4 logical layout order.
+pub struct SpirvBuilder {
+    priv next_id: u32
+    priv version: u32
+    priv generator: u32
+    priv cap_words: Vec<u32>
+    priv ext_import_words: Vec<u32>
+    priv mem_model_words: Vec<u32>
+    priv entry_words: Vec<u32>
+    priv exec_mode_words: Vec<u32>
+    priv name_words: Vec<u32>
+    priv deco_words: Vec<u32>
+    priv type_words: Vec<u32>
+    priv fn_words: Vec<u32>
+}
+
+/// Creates a new SPIR-V 1.3 `SpirvBuilder`.
+pub fn SpirvBuilder.new() -> SpirvBuilder {
+    SpirvBuilder {
+        next_id: 1
+        version: SPIRV_VERSION_1_3
+        generator: SPIRV_GENERATOR_VOGELLEICHE
+        cap_words: []
+        ext_import_words: []
+        mem_model_words: []
+        entry_words: []
+        exec_mode_words: []
+        name_words: []
+        deco_words: []
+        type_words: []
+        fn_words: []
+    }
+}
+
+/// Allocates and returns a fresh SPIR-V `<id>`.
+pub fn SpirvBuilder.alloc_id(mut b: SpirvBuilder) -> u32 {
+    let id = b.next_id
+    b.next_id += 1
+    id
+}
+
+/// Emits `OpCapability`.
+pub fn SpirvBuilder.capability(mut b: SpirvBuilder, cap: u32) {
+    push_instr(mut b.cap_words, OP_CAPABILITY, [cap])
+}
+
+/// Emits `OpExtInstImport` and returns the imported extension set ID.
+pub fn SpirvBuilder.ext_inst_import(mut b: SpirvBuilder, name: str) -> u32 {
+    let id = b.alloc_id()
+    push_instr_str_after_prefix(mut b.ext_import_words, OP_EXT_INST_IMPORT, [id], name, [])
+    id
+}
+
+/// Emits `OpMemoryModel`.
+pub fn SpirvBuilder.memory_model(mut b: SpirvBuilder, addressing: u32, memory: u32) {
+    push_instr(mut b.mem_model_words, OP_MEMORY_MODEL, [addressing, memory])
+}
+
+/// Emits `OpEntryPoint`. Only `Input`/`Output` interface IDs should be passed for SPIR-V 1.3.
+pub fn SpirvBuilder.entry_point(
+    mut b: SpirvBuilder,
+    exec_model: u32,
+    fn_id: u32,
+    name: str,
+    interfaces: [u32],
+) {
+    push_instr_str_after_prefix(mut b.entry_words, OP_ENTRY_POINT, [exec_model, fn_id], name, interfaces)
+}
+
+/// Emits `OpExecutionMode` with zero literal operands.
+pub fn SpirvBuilder.exec_mode(mut b: SpirvBuilder, entry_fn: u32, mode: u32) {
+    push_instr(mut b.exec_mode_words, OP_EXECUTION_MODE, [entry_fn, mode])
+}
+
+/// Emits `OpExecutionMode LocalSize x y z`.
+pub fn SpirvBuilder.exec_mode_local_size(mut b: SpirvBuilder, entry_fn: u32, x: u32, y: u32, z: u32) {
+    push_instr(mut b.exec_mode_words, OP_EXECUTION_MODE, [entry_fn, EXEC_MODE_LOCAL_SIZE, x, y, z])
+}
+
+/// Emits `OpName` debug label for `target_id`.
+pub fn SpirvBuilder.name(mut b: SpirvBuilder, target_id: u32, label: str) {
+    push_instr_str_after_prefix(mut b.name_words, OP_NAME, [target_id], label, [])
+}
+
+/// Emits `OpMemberName` debug label for struct member `member`.
+pub fn SpirvBuilder.member_name(mut b: SpirvBuilder, struct_id: u32, member: u32, label: str) {
+    push_instr_str_after_prefix(mut b.name_words, OP_MEMBER_NAME, [struct_id, member], label, [])
+}
+
+/// Emits `OpDecorate` with zero extra literal words.
+pub fn SpirvBuilder.decorate(mut b: SpirvBuilder, target_id: u32, deco: u32) {
+    push_instr(mut b.deco_words, OP_DECORATE, [target_id, deco])
+}
+
+/// Emits `OpDecorate` with one literal word.
+pub fn SpirvBuilder.decorate1(mut b: SpirvBuilder, target_id: u32, deco: u32, lit: u32) {
+    push_instr(mut b.deco_words, OP_DECORATE, [target_id, deco, lit])
+}
+
+/// Emits `OpMemberDecorate` with zero extra literal words.
+pub fn SpirvBuilder.member_decorate(mut b: SpirvBuilder, struct_id: u32, member: u32, deco: u32) {
+    push_instr(mut b.deco_words, OP_MEMBER_DECORATE, [struct_id, member, deco])
+}
+
+/// Emits `OpMemberDecorate` with one literal word.
+pub fn SpirvBuilder.member_decorate1(mut b: SpirvBuilder, struct_id: u32, member: u32, deco: u32, lit: u32) {
+    push_instr(mut b.deco_words, OP_MEMBER_DECORATE, [struct_id, member, deco, lit])
+}
+
+pub fn SpirvBuilder.type_void(mut b: SpirvBuilder) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.type_words, OP_TYPE_VOID, [id])
+    id
+}
+
+pub fn SpirvBuilder.type_bool(mut b: SpirvBuilder) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.type_words, OP_TYPE_BOOL, [id])
+    id
+}
+
+pub fn SpirvBuilder.type_int(mut b: SpirvBuilder, width: u32, signedness: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.type_words, OP_TYPE_INT, [id, width, signedness])
+    id
+}
+
+pub fn SpirvBuilder.type_float(mut b: SpirvBuilder, width: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.type_words, OP_TYPE_FLOAT, [id, width])
+    id
+}
+
+pub fn SpirvBuilder.type_vec(mut b: SpirvBuilder, elem_ty: u32, count: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.type_words, OP_TYPE_VECTOR, [id, elem_ty, count])
+    id
+}
+
+pub fn SpirvBuilder.type_mat(mut b: SpirvBuilder, col_ty: u32, cols: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.type_words, OP_TYPE_MATRIX, [id, col_ty, cols])
+    id
+}
+
+pub fn SpirvBuilder.type_runtime_array(mut b: SpirvBuilder, elem_ty: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.type_words, OP_TYPE_RUNTIME_ARRAY, [id, elem_ty])
+    id
+}
+
+pub fn SpirvBuilder.type_struct(mut b: SpirvBuilder, members: [u32]) -> u32 {
+    let id = b.alloc_id()
+    let ops: Vec<u32> = Vec.with_capacity(1 + members.len())
+    ops.push(id)
+    for m in members {
+        ops.push(m)
+    }
+    push_instr(mut b.type_words, OP_TYPE_STRUCT, ops.view_of())
+    id
+}
+
+pub fn SpirvBuilder.type_ptr(mut b: SpirvBuilder, storage_class: u32, pointee_ty: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.type_words, OP_TYPE_POINTER, [id, storage_class, pointee_ty])
+    id
+}
+
+pub fn SpirvBuilder.type_fn_void(mut b: SpirvBuilder, void_ty: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.type_words, OP_TYPE_FUNCTION, [id, void_ty])
+    id
+}
+
+pub fn SpirvBuilder.const_u32(mut b: SpirvBuilder, u32_ty: u32, value: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.type_words, OP_CONSTANT, [u32_ty, id, value])
+    id
+}
+
+pub fn SpirvBuilder.const_i32(mut b: SpirvBuilder, i32_ty: u32, value: i32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.type_words, OP_CONSTANT, [i32_ty, id, value.to_u32()])
+    id
+}
+
+pub fn SpirvBuilder.const_f32(mut b: SpirvBuilder, f32_ty: u32, value: f32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.type_words, OP_CONSTANT, [f32_ty, id, std.f32.to_bits(value)])
+    id
+}
+
+pub fn SpirvBuilder.const_composite(mut b: SpirvBuilder, ty: u32, parts: [u32]) -> u32 {
+    let id = b.alloc_id()
+    let ops: Vec<u32> = Vec.with_capacity(2 + parts.len())
+    ops.push(ty)
+    ops.push(id)
+    for p in parts {
+        ops.push(p)
+    }
+    push_instr(mut b.type_words, OP_CONSTANT_COMPOSITE, ops.view_of())
+    id
+}
+
+pub fn SpirvBuilder.global_var(mut b: SpirvBuilder, ptr_ty: u32, storage_class: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.type_words, OP_VARIABLE, [ptr_ty, id, storage_class])
+    id
+}
+
+pub fn SpirvBuilder.begin_fn(mut b: SpirvBuilder, ret_ty: u32, fn_ty: u32, fn_id: u32) {
+    push_instr(mut b.fn_words, OP_FUNCTION, [ret_ty, fn_id, 0, fn_ty])
+}
+
+pub fn SpirvBuilder.end_fn(mut b: SpirvBuilder) {
+    push_instr(mut b.fn_words, OP_FUNCTION_END, [])
+}
+
+pub fn SpirvBuilder.label(mut b: SpirvBuilder, label_id: u32) {
+    push_instr(mut b.fn_words, OP_LABEL, [label_id])
+}
+
+pub fn SpirvBuilder.op_load(mut b: SpirvBuilder, ty: u32, ptr: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, OP_LOAD, [ty, id, ptr])
+    id
+}
+
+pub fn SpirvBuilder.op_store(mut b: SpirvBuilder, ptr: u32, value: u32) {
+    push_instr(mut b.fn_words, OP_STORE, [ptr, value])
+}
+
+pub fn SpirvBuilder.op_access_chain(mut b: SpirvBuilder, ptr_ty: u32, base: u32, indices: [u32]) -> u32 {
+    let id = b.alloc_id()
+    let ops: Vec<u32> = Vec.with_capacity(3 + indices.len())
+    ops.push(ptr_ty)
+    ops.push(id)
+    ops.push(base)
+    for idx in indices {
+        ops.push(idx)
+    }
+    push_instr(mut b.fn_words, OP_ACCESS_CHAIN, ops.view_of())
+    id
+}
+
+pub fn SpirvBuilder.op_composite_construct(mut b: SpirvBuilder, ty: u32, parts: [u32]) -> u32 {
+    let id = b.alloc_id()
+    let ops: Vec<u32> = Vec.with_capacity(2 + parts.len())
+    ops.push(ty)
+    ops.push(id)
+    for p in parts {
+        ops.push(p)
+    }
+    push_instr(mut b.fn_words, OP_COMPOSITE_CONSTRUCT, ops.view_of())
+    id
+}
+
+pub fn SpirvBuilder.op_extract(mut b: SpirvBuilder, ty: u32, composite: u32, index: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, OP_COMPOSITE_EXTRACT, [ty, id, composite, index])
+    id
+}
+
+pub fn SpirvBuilder.op_fneg(mut b: SpirvBuilder, ty: u32, a: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, OP_F_NEGATE, [ty, id, a])
+    id
+}
+
+pub fn SpirvBuilder.op_fadd(mut b: SpirvBuilder, ty: u32, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, OP_F_ADD, [ty, id, a, c])
+    id
+}
+
+pub fn SpirvBuilder.op_fsub(mut b: SpirvBuilder, ty: u32, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, OP_F_SUB, [ty, id, a, c])
+    id
+}
+
+pub fn SpirvBuilder.op_fmul(mut b: SpirvBuilder, ty: u32, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, OP_F_MUL, [ty, id, a, c])
+    id
+}
+
+pub fn SpirvBuilder.op_fdiv(mut b: SpirvBuilder, ty: u32, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, OP_F_DIV, [ty, id, a, c])
+    id
+}
+
+pub fn SpirvBuilder.op_vec_scale(mut b: SpirvBuilder, ty: u32, v: u32, s: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, OP_VECTOR_TIMES_SCALAR, [ty, id, v, s])
+    id
+}
+
+pub fn SpirvBuilder.op_mat_mul_vec(mut b: SpirvBuilder, ty: u32, m: u32, v: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, OP_MATRIX_TIMES_VECTOR, [ty, id, m, v])
+    id
+}
+
+pub fn SpirvBuilder.op_dot(mut b: SpirvBuilder, f32_ty: u32, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, OP_DOT, [f32_ty, id, a, c])
+    id
+}
+
+pub fn SpirvBuilder.op_ext1(mut b: SpirvBuilder, ty: u32, ext: u32, inst: u32, a: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, OP_EXT_INST, [ty, id, ext, inst, a])
+    id
+}
+
+pub fn SpirvBuilder.op_ext2(mut b: SpirvBuilder, ty: u32, ext: u32, inst: u32, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, OP_EXT_INST, [ty, id, ext, inst, a, c])
+    id
+}
+
+pub fn SpirvBuilder.op_ext3(mut b: SpirvBuilder, ty: u32, ext: u32, inst: u32, a: u32, c: u32, d: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, OP_EXT_INST, [ty, id, ext, inst, a, c, d])
+    id
+}
+
+pub fn SpirvBuilder.op_ult(mut b: SpirvBuilder, bool_ty: u32, a: u32, c: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, OP_U_LESS_THAN, [bool_ty, id, a, c])
+    id
+}
+
+pub fn SpirvBuilder.op_selection_merge(mut b: SpirvBuilder, merge_lbl: u32) {
+    push_instr(mut b.fn_words, OP_SELECTION_MERGE, [merge_lbl, 0])
+}
+
+pub fn SpirvBuilder.op_branch(mut b: SpirvBuilder, target_lbl: u32) {
+    push_instr(mut b.fn_words, OP_BRANCH, [target_lbl])
+}
+
+pub fn SpirvBuilder.op_branch_cond(mut b: SpirvBuilder, cond: u32, true_lbl: u32, false_lbl: u32) {
+    push_instr(mut b.fn_words, OP_BRANCH_CONDITIONAL, [cond, true_lbl, false_lbl])
+}
+
+pub fn SpirvBuilder.op_return(mut b: SpirvBuilder) {
+    push_instr(mut b.fn_words, OP_RETURN, [])
+}
+
+/// Assembles all sections into a little-endian SPIR-V 1.3 binary byte vector.
+pub fn SpirvBuilder.finish(b: SpirvBuilder) -> Vec<u8> {
+    let total_words: u64 = 5
+        + b.cap_words.len()
+        + b.ext_import_words.len()
+        + b.mem_model_words.len()
+        + b.entry_words.len()
+        + b.exec_mode_words.len()
+        + b.name_words.len()
+        + b.deco_words.len()
+        + b.type_words.len()
+        + b.fn_words.len()
+    let words: Vec<u32> = Vec.with_capacity(total_words)
+    words.push(SPIRV_MAGIC)
+    words.push(b.version)
+    words.push(b.generator)
+    words.push(b.next_id)
+    words.push(0)
+    for w in b.cap_words { words.push(w) }
+    for w in b.ext_import_words { words.push(w) }
+    for w in b.mem_model_words { words.push(w) }
+    for w in b.entry_words { words.push(w) }
+    for w in b.exec_mode_words { words.push(w) }
+    for w in b.name_words { words.push(w) }
+    for w in b.deco_words { words.push(w) }
+    for w in b.type_words { words.push(w) }
+    for w in b.fn_words { words.push(w) }
+    words_to_le_bytes(words.view_of())
+}
+
+// Helper: declare the shared 176-byte std140 GpuSceneUniforms struct and uniform variable.
+priv fn emit_scene_uniforms_block(
+    mut b: SpirvBuilder,
+    f32_ty: u32,
+    vec4_ty: u32,
+) -> (u32, u32, u32) {
+    let mat4_ty = b.type_mat(vec4_ty, 4)
+    let ubo_struct = b.type_struct([mat4_ty, vec4_ty, vec4_ty, vec4_ty, vec4_ty, vec4_ty, vec4_ty, vec4_ty])
+    b.name(ubo_struct, "GpuSceneUniforms")
+    b.decorate(ubo_struct, DECO_BLOCK)
+    b.member_decorate(ubo_struct, 0, DECO_COL_MAJOR)
+    b.member_decorate1(ubo_struct, 0, DECO_MATRIX_STRIDE, 16)
+    b.member_decorate1(ubo_struct, 0, DECO_OFFSET, 0)
+    b.member_decorate1(ubo_struct, 1, DECO_OFFSET, 64)
+    b.member_decorate1(ubo_struct, 2, DECO_OFFSET, 80)
+    b.member_decorate1(ubo_struct, 3, DECO_OFFSET, 96)
+    b.member_decorate1(ubo_struct, 4, DECO_OFFSET, 112)
+    b.member_decorate1(ubo_struct, 5, DECO_OFFSET, 128)
+    b.member_decorate1(ubo_struct, 6, DECO_OFFSET, 144)
+    b.member_decorate1(ubo_struct, 7, DECO_OFFSET, 160)
+    let _ = f32_ty
+    let ptr_ubo = b.type_ptr(SC_UNIFORM, ubo_struct)
+    let ubo_var = b.global_var(ptr_ubo, SC_UNIFORM)
+    b.name(ubo_var, "u_scene")
+    b.decorate1(ubo_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(ubo_var, DECO_BINDING, 0)
+    (ubo_var, mat4_ty, ubo_struct)
+}
+
+priv fn emit_ggx_light(
+    mut b: SpirvBuilder,
+    ext: u32,
+    f32_ty: u32,
+    vec3_ty: u32,
+    n: u32,
+    v: u32,
+    l: u32,
+    radiance: u32,
+    albedo: u32,
+    f0: u32,
+    metallic: u32,
+    roughness: u32,
+    c0: u32,
+    c1: u32,
+    c_eps: u32,
+    c_pi: u32,
+    c4: u32,
+    c5: u32,
+    c8: u32,
+    c_vec1: u32,
+) -> u32 {
+    let ndotl_raw = b.op_dot(f32_ty, n, l)
+    let ndotl = b.op_ext2(f32_ty, ext, GLSL_F_MAX, ndotl_raw, c0)
+    let ndotv_raw = b.op_dot(f32_ty, n, v)
+    let ndotv = b.op_ext2(f32_ty, ext, GLSL_F_MAX, ndotv_raw, c_eps)
+
+    let h_sum = b.op_fadd(vec3_ty, v, l)
+    let h = b.op_ext1(vec3_ty, ext, GLSL_NORMALIZE, h_sum)
+    let ndoth_raw = b.op_dot(f32_ty, n, h)
+    let ndoth = b.op_ext2(f32_ty, ext, GLSL_F_MAX, ndoth_raw, c0)
+    let hdotv_raw = b.op_dot(f32_ty, h, v)
+    let hdotv_c = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, hdotv_raw, c0, c1)
+
+    // GGX Normal Distribution (D)
+    let a = b.op_fmul(f32_ty, roughness, roughness)
+    let a2 = b.op_fmul(f32_ty, a, a)
+    let ndoth2 = b.op_fmul(f32_ty, ndoth, ndoth)
+    let a2_m1 = b.op_fsub(f32_ty, a2, c1)
+    let d_term = b.op_fadd(f32_ty, b.op_fmul(f32_ty, ndoth2, a2_m1), c1)
+    let d_denom_raw = b.op_fmul(f32_ty, c_pi, b.op_fmul(f32_ty, d_term, d_term))
+    let d_denom = b.op_ext2(f32_ty, ext, GLSL_F_MAX, d_denom_raw, c_eps)
+    let ndf = b.op_fdiv(f32_ty, a2, d_denom)
+
+    // Smith Schlick-GGX Geometry (G)
+    let rp1 = b.op_fadd(f32_ty, roughness, c1)
+    let k = b.op_fdiv(f32_ty, b.op_fmul(f32_ty, rp1, rp1), c8)
+    let omk = b.op_fsub(f32_ty, c1, k)
+    let gv = b.op_fdiv(f32_ty, ndotv, b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_fadd(f32_ty, b.op_fmul(f32_ty, ndotv, omk), k), c_eps))
+    let gl = b.op_fdiv(f32_ty, ndotl, b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_fadd(f32_ty, b.op_fmul(f32_ty, ndotl, omk), k), c_eps))
+    let geo = b.op_fmul(f32_ty, gv, gl)
+
+    // Fresnel-Schlick (F), clamping base > 0 so pow() never yields NaN on RADV/LLVM
+    let omhv = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_fsub(f32_ty, c1, hdotv_c), c_eps)
+    let fres_pow = b.op_ext2(f32_ty, ext, GLSL_POW, omhv, c5)
+    let omf0 = b.op_fsub(vec3_ty, c_vec1, f0)
+    let fres = b.op_fadd(vec3_ty, f0, b.op_vec_scale(vec3_ty, omf0, fres_pow))
+
+    // Specular BRDF
+    let dg = b.op_fmul(f32_ty, ndf, geo)
+    let spec_denom_raw = b.op_fmul(f32_ty, c4, b.op_fmul(f32_ty, ndotv, ndotl))
+    let spec_denom = b.op_ext2(f32_ty, ext, GLSL_F_MAX, spec_denom_raw, c_eps)
+    let spec = b.op_vec_scale(vec3_ty, fres, b.op_fdiv(f32_ty, dg, spec_denom))
+
+    // Energy-conserving diffuse (kD = (1 - F) * (1 - metallic))
+    let kd_base = b.op_fsub(vec3_ty, c_vec1, fres)
+    let om_metal = b.op_fsub(f32_ty, c1, metallic)
+    let kd = b.op_vec_scale(vec3_ty, kd_base, om_metal)
+    let diff = b.op_fdiv(vec3_ty, b.op_fmul(vec3_ty, kd, albedo), b.op_composite_construct(vec3_ty, [c_pi, c_pi, c_pi]))
+
+    let brdf = b.op_fadd(vec3_ty, diff, spec)
+    let contrib = b.op_fmul(vec3_ty, brdf, radiance)
+    b.op_vec_scale(vec3_ty, contrib, ndotl)
+}
+
+/// Emits the real SPIR-V 1.3 vertex shader matching `GpuVertex3d` (48B) and `GpuSceneUniforms` (176B).
+///
+/// Entry point: `"main"`. Inputs: `loc0=pos(vec3)`, `loc1=normal(vec3)`, `loc2=uv(vec2)`, `loc3=color(vec4)`.
+/// Uniform: `set=0, binding=0` (`GpuSceneUniforms`, std140).
+pub fn pbr_3d_vert_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let fn_ty = b.type_fn_void(void_ty)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+
+    let ptr_in_vec2 = b.type_ptr(SC_INPUT, vec2_ty)
+    let ptr_in_vec3 = b.type_ptr(SC_INPUT, vec3_ty)
+    let ptr_in_vec4 = b.type_ptr(SC_INPUT, vec4_ty)
+    let ptr_out_vec2 = b.type_ptr(SC_OUTPUT, vec2_ty)
+    let ptr_out_vec3 = b.type_ptr(SC_OUTPUT, vec3_ty)
+    let ptr_out_vec4 = b.type_ptr(SC_OUTPUT, vec4_ty)
+
+    let (ubo_var, mat4_ty, _) = emit_scene_uniforms_block(mut b, f32_ty, vec4_ty)
+    let ptr_ubo_mat4 = b.type_ptr(SC_UNIFORM, mat4_ty)
+    let c_i0 = b.const_i32(i32_ty, 0)
+    let c_f1 = b.const_f32(f32_ty, 1.0)
+
+    let in_pos = b.global_var(ptr_in_vec3, SC_INPUT)
+    b.decorate1(in_pos, DECO_LOCATION, 0)
+    b.name(in_pos, "in_pos")
+    let in_normal = b.global_var(ptr_in_vec3, SC_INPUT)
+    b.decorate1(in_normal, DECO_LOCATION, 1)
+    b.name(in_normal, "in_normal")
+    let in_uv = b.global_var(ptr_in_vec2, SC_INPUT)
+    b.decorate1(in_uv, DECO_LOCATION, 2)
+    b.name(in_uv, "in_uv")
+    let in_color = b.global_var(ptr_in_vec4, SC_INPUT)
+    b.decorate1(in_color, DECO_LOCATION, 3)
+    b.name(in_color, "in_color")
+
+    let gl_pos = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(gl_pos, DECO_BUILT_IN, BUILTIN_POSITION)
+    b.name(gl_pos, "gl_Position")
+    let out_world_pos = b.global_var(ptr_out_vec3, SC_OUTPUT)
+    b.decorate1(out_world_pos, DECO_LOCATION, 0)
+    let out_normal = b.global_var(ptr_out_vec3, SC_OUTPUT)
+    b.decorate1(out_normal, DECO_LOCATION, 1)
+    let out_uv = b.global_var(ptr_out_vec2, SC_OUTPUT)
+    b.decorate1(out_uv, DECO_LOCATION, 2)
+    let out_color = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(out_color, DECO_LOCATION, 3)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(
+        EXEC_MODEL_VERTEX,
+        main_id,
+        "main",
+        [in_pos, in_normal, in_uv, in_color, gl_pos, out_world_pos, out_normal, out_uv, out_color],
+    )
+
+    let entry_lbl = b.alloc_id()
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let pos = b.op_load(vec3_ty, in_pos)
+    let normal = b.op_load(vec3_ty, in_normal)
+    let uv = b.op_load(vec2_ty, in_uv)
+    let color = b.op_load(vec4_ty, in_color)
+
+    let px = b.op_extract(f32_ty, pos, 0)
+    let py = b.op_extract(f32_ty, pos, 1)
+    let pz = b.op_extract(f32_ty, pos, 2)
+    let pos4 = b.op_composite_construct(vec4_ty, [px, py, pz, c_f1])
+
+    let vp_ptr = b.op_access_chain(ptr_ubo_mat4, ubo_var, [c_i0])
+    let vp = b.op_load(mat4_ty, vp_ptr)
+    let clip = b.op_mat_mul_vec(vec4_ty, vp, pos4)
+
+    b.op_store(gl_pos, clip)
+    b.op_store(out_world_pos, pos)
+    b.op_store(out_normal, normal)
+    b.op_store(out_uv, uv)
+    b.op_store(out_color, color)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits the real SPIR-V 1.3 Cook-Torrance GGX PBR fragment shader.
+///
+/// Entry point: `"main"`. Directional sun + attenuated point light, ambient, exponential fog,
+/// ACES filmic tonemapping, and gamma-correct sRGB output.
+pub fn pbr_3d_frag_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    let ext = b.ext_inst_import("GLSL.std.450")
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let fn_ty = b.type_fn_void(void_ty)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+
+    let ptr_in_vec2 = b.type_ptr(SC_INPUT, vec2_ty)
+    let ptr_in_vec3 = b.type_ptr(SC_INPUT, vec3_ty)
+    let ptr_in_vec4 = b.type_ptr(SC_INPUT, vec4_ty)
+    let ptr_out_vec4 = b.type_ptr(SC_OUTPUT, vec4_ty)
+    let ptr_ubo_vec4 = b.type_ptr(SC_UNIFORM, vec4_ty)
+
+    let (ubo_var, _, _) = emit_scene_uniforms_block(mut b, f32_ty, vec4_ty)
+
+    let in_world_pos = b.global_var(ptr_in_vec3, SC_INPUT)
+    b.decorate1(in_world_pos, DECO_LOCATION, 0)
+    let in_normal = b.global_var(ptr_in_vec3, SC_INPUT)
+    b.decorate1(in_normal, DECO_LOCATION, 1)
+    let in_uv = b.global_var(ptr_in_vec2, SC_INPUT)
+    b.decorate1(in_uv, DECO_LOCATION, 2)
+    let in_color = b.global_var(ptr_in_vec4, SC_INPUT)
+    b.decorate1(in_color, DECO_LOCATION, 3)
+    let out_color = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(out_color, DECO_LOCATION, 0)
+
+    let c_i1 = b.const_i32(i32_ty, 1)
+    let c_i2 = b.const_i32(i32_ty, 2)
+    let c_i3 = b.const_i32(i32_ty, 3)
+    let c_i4 = b.const_i32(i32_ty, 4)
+    let c_i5 = b.const_i32(i32_ty, 5)
+    let c_i6 = b.const_i32(i32_ty, 6)
+    let c_i7 = b.const_i32(i32_ty, 7)
+
+    let c0 = b.const_f32(f32_ty, 0.0)
+    let c_eps = b.const_f32(f32_ty, 0.0001)
+    let c_f04 = b.const_f32(f32_ty, 0.04)
+    let c_rough_min = b.const_f32(f32_ty, 0.05)
+    let c_exp_min = b.const_f32(f32_ty, 0.01)
+    let c1 = b.const_f32(f32_ty, 1.0)
+    let c4 = b.const_f32(f32_ty, 4.0)
+    let c5 = b.const_f32(f32_ty, 5.0)
+    let c8 = b.const_f32(f32_ty, 8.0)
+    let c_pi = b.const_f32(f32_ty, 3.14159265)
+    let c_inv_gamma = b.const_f32(f32_ty, 0.45454545)
+    let c_aces_a = b.const_f32(f32_ty, 2.51)
+    let c_aces_b = b.const_f32(f32_ty, 0.03)
+    let c_aces_c = b.const_f32(f32_ty, 2.43)
+    let c_aces_d = b.const_f32(f32_ty, 0.59)
+    let c_aces_e = b.const_f32(f32_ty, 0.14)
+
+    let c_vec0 = b.const_composite(vec3_ty, [c0, c0, c0])
+    let c_vec1 = b.const_composite(vec3_ty, [c1, c1, c1])
+    let c_vec_eps = b.const_composite(vec3_ty, [c_eps, c_eps, c_eps])
+    let c_vec_f04 = b.const_composite(vec3_ty, [c_f04, c_f04, c_f04])
+    let c_vec_inv_gamma = b.const_composite(vec3_ty, [c_inv_gamma, c_inv_gamma, c_inv_gamma])
+    let c_vec_aces_a = b.const_composite(vec3_ty, [c_aces_a, c_aces_a, c_aces_a])
+    let c_vec_aces_b = b.const_composite(vec3_ty, [c_aces_b, c_aces_b, c_aces_b])
+    let c_vec_aces_c = b.const_composite(vec3_ty, [c_aces_c, c_aces_c, c_aces_c])
+    let c_vec_aces_d = b.const_composite(vec3_ty, [c_aces_d, c_aces_d, c_aces_d])
+    let c_vec_aces_e = b.const_composite(vec3_ty, [c_aces_e, c_aces_e, c_aces_e])
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_FRAGMENT, main_id, "main", [in_world_pos, in_normal, in_uv, in_color, out_color])
+    b.exec_mode(main_id, EXEC_MODE_ORIGIN_UPPER_LEFT)
+
+    let entry_lbl = b.alloc_id()
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let world_pos = b.op_load(vec3_ty, in_world_pos)
+    let raw_normal = b.op_load(vec3_ty, in_normal)
+    let _uv = b.op_load(vec2_ty, in_uv)
+    let vcol = b.op_load(vec4_ty, in_color)
+
+    let cr = b.op_extract(f32_ty, vcol, 0)
+    let cg = b.op_extract(f32_ty, vcol, 1)
+    let cb = b.op_extract(f32_ty, vcol, 2)
+    let ca = b.op_extract(f32_ty, vcol, 3)
+    let albedo = b.op_composite_construct(vec3_ty, [cr, cg, cb])
+
+    let cam_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i1]))
+    let sun_dir_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i2]))
+    let sun_col_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i3]))
+    let pt_pos_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i4]))
+    let pt_col_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i5]))
+    let fog_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i6]))
+    let params_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i7]))
+
+    let cam_pos = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, cam_v4, 0),
+        b.op_extract(f32_ty, cam_v4, 1),
+        b.op_extract(f32_ty, cam_v4, 2),
+    ])
+    let sun_dir_raw = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, sun_dir_v4, 0),
+        b.op_extract(f32_ty, sun_dir_v4, 1),
+        b.op_extract(f32_ty, sun_dir_v4, 2),
+    ])
+    let sun_intensity = b.op_extract(f32_ty, sun_dir_v4, 3)
+    let sun_col = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, sun_col_v4, 0),
+        b.op_extract(f32_ty, sun_col_v4, 1),
+        b.op_extract(f32_ty, sun_col_v4, 2),
+    ])
+    let ambient_strength = b.op_extract(f32_ty, sun_col_v4, 3)
+
+    let pt_pos = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, pt_pos_v4, 0),
+        b.op_extract(f32_ty, pt_pos_v4, 1),
+        b.op_extract(f32_ty, pt_pos_v4, 2),
+    ])
+    let pt_radius = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, pt_pos_v4, 3), c_eps)
+    let pt_col = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, pt_col_v4, 0),
+        b.op_extract(f32_ty, pt_col_v4, 1),
+        b.op_extract(f32_ty, pt_col_v4, 2),
+    ])
+    let pt_intensity = b.op_extract(f32_ty, pt_col_v4, 3)
+
+    let fog_col = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, fog_v4, 0),
+        b.op_extract(f32_ty, fog_v4, 1),
+        b.op_extract(f32_ty, fog_v4, 2),
+    ])
+    let fog_density = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, fog_v4, 3), c0)
+
+    let metallic = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_extract(f32_ty, params_v4, 0), c0, c1)
+    let roughness = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_extract(f32_ty, params_v4, 1), c_rough_min, c1)
+    let exposure = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, params_v4, 2), c_exp_min)
+
+    let n = b.op_ext1(vec3_ty, ext, GLSL_NORMALIZE, raw_normal)
+    let view_vec = b.op_fsub(vec3_ty, cam_pos, world_pos)
+    let view_dist = b.op_ext1(f32_ty, ext, GLSL_LENGTH, view_vec)
+    let v = b.op_ext1(vec3_ty, ext, GLSL_NORMALIZE, view_vec)
+
+    let metallic_v = b.op_composite_construct(vec3_ty, [metallic, metallic, metallic])
+    let f0 = b.op_ext3(vec3_ty, ext, GLSL_F_MIX, c_vec_f04, albedo, metallic_v)
+
+    // Directional sun light
+    let sun_l = b.op_ext1(vec3_ty, ext, GLSL_NORMALIZE, sun_dir_raw)
+    let sun_rad = b.op_vec_scale(vec3_ty, sun_col, sun_intensity)
+    let lo_sun = emit_ggx_light(
+        mut b, ext, f32_ty, vec3_ty, n, v, sun_l, sun_rad, albedo, f0, metallic, roughness,
+        c0, c1, c_eps, c_pi, c4, c5, c8, c_vec1,
+    )
+
+    // Point light with smooth radius attenuation
+    let pt_vec = b.op_fsub(vec3_ty, pt_pos, world_pos)
+    let pt_dist = b.op_ext1(f32_ty, ext, GLSL_LENGTH, pt_vec)
+    let pt_l = b.op_ext1(vec3_ty, ext, GLSL_NORMALIZE, pt_vec)
+    let pt_ratio = b.op_fdiv(f32_ty, pt_dist, pt_radius)
+    let pt_falloff_lin = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_fsub(f32_ty, c1, pt_ratio), c0, c1)
+    let pt_atten = b.op_fmul(f32_ty, pt_falloff_lin, pt_falloff_lin)
+    let pt_rad = b.op_vec_scale(vec3_ty, pt_col, b.op_fmul(f32_ty, pt_intensity, pt_atten))
+    let lo_pt = emit_ggx_light(
+        mut b, ext, f32_ty, vec3_ty, n, v, pt_l, pt_rad, albedo, f0, metallic, roughness,
+        c0, c1, c_eps, c_pi, c4, c5, c8, c_vec1,
+    )
+
+    let ambient = b.op_vec_scale(vec3_ty, albedo, ambient_strength)
+    let lit = b.op_fadd(vec3_ty, ambient, b.op_fadd(vec3_ty, lo_sun, lo_pt))
+
+    // Exponential distance fog
+    let neg_fd = b.op_fneg(f32_ty, b.op_fmul(f32_ty, view_dist, fog_density))
+    let fog_trans = b.op_ext1(f32_ty, ext, GLSL_EXP, neg_fd)
+    let fog_f = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_fsub(f32_ty, c1, fog_trans), c0, c1)
+    let fog_fv = b.op_composite_construct(vec3_ty, [fog_f, fog_f, fog_f])
+    let fogged = b.op_ext3(vec3_ty, ext, GLSL_F_MIX, lit, fog_col, fog_fv)
+
+    // ACES filmic tonemapping (Narkowicz 2015)
+    let hdr = b.op_vec_scale(vec3_ty, fogged, exposure)
+    let num = b.op_fmul(vec3_ty, hdr, b.op_fadd(vec3_ty, b.op_fmul(vec3_ty, c_vec_aces_a, hdr), c_vec_aces_b))
+    let den = b.op_fadd(vec3_ty, b.op_fmul(vec3_ty, hdr, b.op_fadd(vec3_ty, b.op_fmul(vec3_ty, c_vec_aces_c, hdr), c_vec_aces_d)), c_vec_aces_e)
+    let mapped = b.op_ext3(vec3_ty, ext, GLSL_F_CLAMP, b.op_fdiv(vec3_ty, num, den), c_vec0, c_vec1)
+
+    // Safe gamma-correct sRGB encode (clamped >= 1e-4 to avoid pow(0, y) NaN)
+    let safe_mapped = b.op_ext2(vec3_ty, ext, GLSL_F_MAX, mapped, c_vec_eps)
+    let srgb = b.op_ext2(vec3_ty, ext, GLSL_POW, safe_mapped, c_vec_inv_gamma)
+
+    let out_rgba = b.op_composite_construct(vec4_ty, [
+        b.op_extract(f32_ty, srgb, 0),
+        b.op_extract(f32_ty, srgb, 1),
+        b.op_extract(f32_ty, srgb, 2),
+        ca,
+    ])
+    b.op_store(out_color, out_rgba)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits the real SPIR-V 1.3 vertex shader for 2D NDC overlays matching `GpuVertex2d` (32B).
+pub fn quad_2d_vert_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let fn_ty = b.type_fn_void(void_ty)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+
+    let ptr_in_vec2 = b.type_ptr(SC_INPUT, vec2_ty)
+    let ptr_in_vec4 = b.type_ptr(SC_INPUT, vec4_ty)
+    let ptr_out_vec2 = b.type_ptr(SC_OUTPUT, vec2_ty)
+    let ptr_out_vec4 = b.type_ptr(SC_OUTPUT, vec4_ty)
+
+    let c0 = b.const_f32(f32_ty, 0.0)
+    let c1 = b.const_f32(f32_ty, 1.0)
+
+    let in_pos = b.global_var(ptr_in_vec2, SC_INPUT)
+    b.decorate1(in_pos, DECO_LOCATION, 0)
+    let in_uv = b.global_var(ptr_in_vec2, SC_INPUT)
+    b.decorate1(in_uv, DECO_LOCATION, 1)
+    let in_color = b.global_var(ptr_in_vec4, SC_INPUT)
+    b.decorate1(in_color, DECO_LOCATION, 2)
+
+    let gl_pos = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(gl_pos, DECO_BUILT_IN, BUILTIN_POSITION)
+    let out_uv = b.global_var(ptr_out_vec2, SC_OUTPUT)
+    b.decorate1(out_uv, DECO_LOCATION, 0)
+    let out_color = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(out_color, DECO_LOCATION, 1)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_VERTEX, main_id, "main", [in_pos, in_uv, in_color, gl_pos, out_uv, out_color])
+
+    let entry_lbl = b.alloc_id()
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let pos = b.op_load(vec2_ty, in_pos)
+    let uv = b.op_load(vec2_ty, in_uv)
+    let color = b.op_load(vec4_ty, in_color)
+
+    let clip = b.op_composite_construct(vec4_ty, [
+        b.op_extract(f32_ty, pos, 0),
+        b.op_extract(f32_ty, pos, 1),
+        c0,
+        c1,
+    ])
+    b.op_store(gl_pos, clip)
+    b.op_store(out_uv, uv)
+    b.op_store(out_color, color)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits the real SPIR-V 1.3 fragment shader for 2D alpha-blended overlays.
+pub fn quad_2d_frag_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let fn_ty = b.type_fn_void(void_ty)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+
+    let ptr_in_vec2 = b.type_ptr(SC_INPUT, vec2_ty)
+    let ptr_in_vec4 = b.type_ptr(SC_INPUT, vec4_ty)
+    let ptr_out_vec4 = b.type_ptr(SC_OUTPUT, vec4_ty)
+
+    let in_uv = b.global_var(ptr_in_vec2, SC_INPUT)
+    b.decorate1(in_uv, DECO_LOCATION, 0)
+    let in_color = b.global_var(ptr_in_vec4, SC_INPUT)
+    b.decorate1(in_color, DECO_LOCATION, 1)
+    let out_color = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(out_color, DECO_LOCATION, 0)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_FRAGMENT, main_id, "main", [in_uv, in_color, out_color])
+    b.exec_mode(main_id, EXEC_MODE_ORIGIN_UPPER_LEFT)
+
+    let entry_lbl = b.alloc_id()
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let _uv = b.op_load(vec2_ty, in_uv)
+    let color = b.op_load(vec4_ty, in_color)
+    b.op_store(out_color, color)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits the real SPIR-V 1.3 GLCompute shader multiplying `data[i] *= push.factor` for `i < push.count`.
+///
+/// LocalSize: `(64, 1, 1)`. StorageBuffer: `set=0, binding=0` (`float[]`).
+/// PushConstant (8B): `{ count: u32 @ 0, factor: f32 @ 4 }`.
+pub fn compute_scale_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let bool_ty = b.type_bool()
+    let fn_ty = b.type_fn_void(void_ty)
+    let u32_ty = b.type_int(32, 0)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let uvec3_ty = b.type_vec(u32_ty, 3)
+
+    let rt_arr_ty = b.type_runtime_array(f32_ty)
+    b.decorate1(rt_arr_ty, DECO_ARRAY_STRIDE, 4)
+
+    let buf_struct = b.type_struct([rt_arr_ty])
+    b.name(buf_struct, "ScaleBuffer")
+    b.decorate(buf_struct, DECO_BLOCK)
+    b.member_decorate1(buf_struct, 0, DECO_OFFSET, 0)
+    let ptr_ssbo_buf = b.type_ptr(SC_STORAGE_BUFFER, buf_struct)
+    let ptr_ssbo_f32 = b.type_ptr(SC_STORAGE_BUFFER, f32_ty)
+
+    let buf_var = b.global_var(ptr_ssbo_buf, SC_STORAGE_BUFFER)
+    b.name(buf_var, "u_data")
+    b.decorate1(buf_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(buf_var, DECO_BINDING, 0)
+
+    let push_struct = b.type_struct([u32_ty, f32_ty])
+    b.name(push_struct, "ScalePush")
+    b.decorate(push_struct, DECO_BLOCK)
+    b.member_decorate1(push_struct, 0, DECO_OFFSET, 0)
+    b.member_decorate1(push_struct, 1, DECO_OFFSET, 4)
+    let ptr_pc_struct = b.type_ptr(SC_PUSH_CONSTANT, push_struct)
+    let ptr_pc_u32 = b.type_ptr(SC_PUSH_CONSTANT, u32_ty)
+    let ptr_pc_f32 = b.type_ptr(SC_PUSH_CONSTANT, f32_ty)
+    let push_var = b.global_var(ptr_pc_struct, SC_PUSH_CONSTANT)
+    b.name(push_var, "pc")
+
+    let ptr_in_uvec3 = b.type_ptr(SC_INPUT, uvec3_ty)
+    let ptr_in_u32 = b.type_ptr(SC_INPUT, u32_ty)
+    let gl_gid = b.global_var(ptr_in_uvec3, SC_INPUT)
+    b.decorate1(gl_gid, DECO_BUILT_IN, BUILTIN_GLOBAL_INVOCATION_ID)
+
+    let c_u0 = b.const_u32(u32_ty, 0)
+    let c_i0 = b.const_i32(i32_ty, 0)
+    let c_i1 = b.const_i32(i32_ty, 1)
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [gl_gid])
+    b.exec_mode_local_size(main_id, COMPUTE_SCALE_LOCAL_SIZE_X, 1, 1)
+
+    let entry_lbl = b.alloc_id()
+    let then_lbl = b.alloc_id()
+    let merge_lbl = b.alloc_id()
+
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let gid_x_ptr = b.op_access_chain(ptr_in_u32, gl_gid, [c_u0])
+    let gid_x = b.op_load(u32_ty, gid_x_ptr)
+    let count_ptr = b.op_access_chain(ptr_pc_u32, push_var, [c_i0])
+    let count = b.op_load(u32_ty, count_ptr)
+    let in_bounds = b.op_ult(bool_ty, gid_x, count)
+
+    b.op_selection_merge(merge_lbl)
+    b.op_branch_cond(in_bounds, then_lbl, merge_lbl)
+
+    b.label(then_lbl)
+    let factor_ptr = b.op_access_chain(ptr_pc_f32, push_var, [c_i1])
+    let factor = b.op_load(f32_ty, factor_ptr)
+    let elem_ptr = b.op_access_chain(ptr_ssbo_f32, buf_var, [c_i0, gid_x])
+    let cur = b.op_load(f32_ty, elem_ptr)
+    let scaled = b.op_fmul(f32_ty, cur, factor)
+    b.op_store(elem_ptr, scaled)
+    b.op_branch(merge_lbl)
+
+    b.label(merge_lbl)
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Returns `pbr_3d_vert_spv()` wrapped as a `Shader`.
+pub fn pbr_3d_vert_shader() -> Shader {
+    Shader.from_spirv(pbr_3d_vert_spv(), "shaders/builtin/pbr_3d.vert.spv")
+}
+
+/// Returns `pbr_3d_frag_spv()` wrapped as a `Shader`.
+pub fn pbr_3d_frag_shader() -> Shader {
+    Shader.from_spirv(pbr_3d_frag_spv(), "shaders/builtin/pbr_3d.frag.spv")
+}
+
+/// Returns `quad_2d_vert_spv()` wrapped as a `Shader`.
+pub fn quad_2d_vert_shader() -> Shader {
+    Shader.from_spirv(quad_2d_vert_spv(), "shaders/builtin/quad_2d.vert.spv")
+}
+
+/// Returns `quad_2d_frag_spv()` wrapped as a `Shader`.
+pub fn quad_2d_frag_shader() -> Shader {
+    Shader.from_spirv(quad_2d_frag_spv(), "shaders/builtin/quad_2d.frag.spv")
+}
+
+/// Returns `compute_scale_spv()` wrapped as a `Shader`.
+pub fn compute_scale_shader() -> Shader {
+    Shader.from_spirv(compute_scale_spv(), "shaders/builtin/compute_scale.comp.spv")
+}
+
+/// Validates SPIR-V header invariants, instruction framing, ID bounds, and required sections.
+pub fn validate_spirv(bytes: [u8]) -> SpirvHeader fails { SpirvError } {
+    if bytes.len() < 20 {
+        fail .TooShort(bytes.len())
+    }
+    if (bytes.len() % 4) != 0 {
+        fail .UnalignedLength(bytes.len())
+    }
+    let total_words: u64 = bytes.len() / 4
+    let magic = std.bytes.load_u32_le(bytes, 0)
+    if magic != SPIRV_MAGIC {
+        fail .BadMagic(magic)
+    }
+    let version = std.bytes.load_u32_le(bytes, 4)
+    let major = (version >> 16) & 0xFF
+    let minor = (version >> 8) & 0xFF
+    let low = version & 0xFF
+    let high = (version >> 24) & 0xFF
+    if high != 0 || low != 0 || major != 1 || minor > 6 {
+        fail .UnsupportedVersion(version)
+    }
+    let generator = std.bytes.load_u32_le(bytes, 8)
+    let bound = std.bytes.load_u32_le(bytes, 12)
+    if bound == 0 {
+        fail .ZeroBound
+    }
+    let schema = std.bytes.load_u32_le(bytes, 16)
+    if schema != 0 {
+        fail .NonZeroSchema(schema)
+    }
+
+    let pos: u64 = 5
+    let instr_count: u64 = 0
+    let has_capability = false
+    let has_memory_model = false
+    let has_entry_point = false
+
+    while pos < total_words {
+        let head = std.bytes.load_u32_le(bytes, pos * 4)
+        let wc: u32 = head >> 16
+        let opcode: u32 = head & 0xFFFF
+        if wc == 0 {
+            fail .ZeroWordCount(pos)
+        }
+        if pos + wc.to_u64() > total_words {
+            fail .TruncatedInstruction {
+                word_offset: pos
+                word_count: wc
+                total_words
+            }
+        }
+        if opcode == OP_CAPABILITY {
+            has_capability = true
+        } else if opcode == OP_MEMORY_MODEL {
+            has_memory_model = true
+        } else if opcode == OP_ENTRY_POINT {
+            has_entry_point = true
+            if wc >= 3 {
+                let fn_id = std.bytes.load_u32_le(bytes, (pos + 2) * 4)
+                if fn_id == 0 || fn_id >= bound {
+                    fail .IdOutOfBounds { id: fn_id, bound, word_offset: pos + 2 }
+                }
+            }
+        } else if opcode == OP_EXT_INST_IMPORT
+            || opcode == OP_TYPE_VOID
+            || opcode == OP_TYPE_BOOL
+            || opcode == OP_TYPE_INT
+            || opcode == OP_TYPE_FLOAT
+            || opcode == OP_TYPE_VECTOR
+            || opcode == OP_TYPE_MATRIX
+            || opcode == OP_TYPE_RUNTIME_ARRAY
+            || opcode == OP_TYPE_STRUCT
+            || opcode == OP_TYPE_POINTER
+            || opcode == OP_TYPE_FUNCTION
+            || opcode == OP_LABEL
+        {
+            if wc >= 2 {
+                let res_id = std.bytes.load_u32_le(bytes, (pos + 1) * 4)
+                if res_id == 0 || res_id >= bound {
+                    fail .IdOutOfBounds { id: res_id, bound, word_offset: pos + 1 }
+                }
+            }
+        } else if opcode == OP_CONSTANT
+            || opcode == OP_CONSTANT_COMPOSITE
+            || opcode == OP_VARIABLE
+            || opcode == OP_LOAD
+            || opcode == OP_ACCESS_CHAIN
+            || opcode == OP_COMPOSITE_CONSTRUCT
+            || opcode == OP_COMPOSITE_EXTRACT
+            || opcode == OP_FUNCTION
+            || opcode == OP_EXT_INST
+        {
+            if wc >= 3 {
+                let ty_id = std.bytes.load_u32_le(bytes, (pos + 1) * 4)
+                let res_id = std.bytes.load_u32_le(bytes, (pos + 2) * 4)
+                if ty_id == 0 || ty_id >= bound {
+                    fail .IdOutOfBounds { id: ty_id, bound, word_offset: pos + 1 }
+                }
+                if res_id == 0 || res_id >= bound {
+                    fail .IdOutOfBounds { id: res_id, bound, word_offset: pos + 2 }
+                }
+            }
+        }
+        pos += wc.to_u64()
+        instr_count += 1
+    }
+
+    if !has_capability {
+        fail .MissingCapability
+    }
+    if !has_memory_model {
+        fail .MissingMemoryModel
+    }
+    if !has_entry_point {
+        fail .MissingEntryPoint
+    }
+
+    SpirvHeader {
+        magic
+        version
+        generator
+        bound
+        schema
+        word_count: total_words
+        instruction_count: instr_count
+        has_capability
+        has_memory_model
+        has_entry_point
+    }
+}
