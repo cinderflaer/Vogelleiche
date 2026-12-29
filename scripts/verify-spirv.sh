@@ -57,6 +57,7 @@ pub fn main() fails { std.sys.IoError, WgslCompileError } {
         std.sys.Fs.write("\${out}/compute_cluster_lights.comp.spv", compute_cluster_lights_spv())?
         std.sys.Fs.write("\${out}/pbr_3d_full.vert.spv", pbr_3d_full_vert_spv())?
         std.sys.Fs.write("\${out}/pbr_3d_full.frag.spv", pbr_3d_full_frag_spv())?
+        std.sys.Fs.write("\${out}/composite_hdr_r2.frag.spv", composite_hdr_r2_frag_spv())?
         std.sys.Fs.write("\${out}/ssao.frag.spv", ssao_frag_spv())?
         std.sys.Fs.write("\${out}/motion_blur.frag.spv", motion_blur_frag_spv())?
         std.sys.Fs.write("\${out}/smaa_edge.frag.spv", smaa_edge_frag_spv())?

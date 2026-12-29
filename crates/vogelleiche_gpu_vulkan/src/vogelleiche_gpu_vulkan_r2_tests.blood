@@ -565,3 +565,111 @@ test "vulkan r2 live solari restir gi compute" {
         ctx.destroy()
     }
 }
+
+test "vulkan r2 rejects bad pass order short morph buffer and supports 18 rich ui textures" {
+    let require_val = provide { std.sys.Host } { r2_read_require_val() }
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            return
+        }
+        let ctx = VulkanContext.create_with_validation(.HighPerformance, 128, 128, true) catch {
+            _ => { assert(false); return }
+        }
+        ctx.load_default_shaders() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        ctx.load_p3_shaders() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        ctx.load_r2_shaders(128) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        ctx.load_morph_skin_shaders() catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+
+        // 1) Out-of-order render graph: SsaoPass before SceneHdrPass must fail cleanly
+        let pkt = vogelleiche_render.GpuFramePacket.new(128, 128)
+        let bad_plan = vogelleiche_render.GpuRenderGraphPlan {
+            passes: [.SsaoPass, .SceneHdrPass { msaa: 1 }, .CompositeFxaaPass]
+        }
+        let csm = r2_make_csm_uniforms(128)
+        let ssao = vogelleiche_render.GpuSsaoUniforms.default(128, 128)
+        let mblur = vogelleiche_render.GpuMotionBlurUniforms.new(vogelleiche_math.Mat4.identity(), 0.0, 2, 128, 128)
+        let post = vogelleiche_render.GpuPostProcessUniforms.default(128, 128)
+        let bad_ord_rejected = false
+        let _ = ctx.execute_render_graph(bad_plan, pkt, csm, ssao, mblur, post, [0, 0, 0, 0, 0], false, []) catch {
+            e => {
+                let _ = e
+                bad_ord_rejected = true
+                (vogelleiche_image.Image.new(vogelleiche_image.Extent3d.new_2d(1, 1), .D2, [0, 0, 0, 0], .Rgba8UnormSrgb), VulkanRenderStats { draw_calls: 0, triangles: 0, vertices_3d: 0, vertices_2d: 0, gpu_time_us: 0 })
+            }
+        }
+        assert(bad_ord_rejected)
+
+        // 2) Short morph_deltas buffer (< vert_count * 64B) must fail cleanly
+        let bones = vogelleiche_render.GpuBonePalette.new()
+        let _ = bones.push_bone(vogelleiche_math.Mat4.identity())
+        let verts: Vec<vogelleiche_render.GpuSkinVertex3d> = [
+            vogelleiche_render.GpuSkinVertex3d {
+                base: vogelleiche_render.GpuVertex3d.new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0], [1.0, 1.0, 1.0, 1.0])
+                joints: [0, 0, 0, 0]
+                weights: [1.0, 0.0, 0.0, 0.0]
+            },
+            vogelleiche_render.GpuSkinVertex3d {
+                base: vogelleiche_render.GpuVertex3d.new([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0], [1.0, 1.0, 1.0, 1.0])
+                joints: [0, 0, 0, 0]
+                weights: [1.0, 0.0, 0.0, 0.0]
+            },
+            vogelleiche_render.GpuSkinVertex3d {
+                base: vogelleiche_render.GpuVertex3d.new([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.5, 1.0], [1.0, 1.0, 1.0, 1.0])
+                joints: [0, 0, 0, 0]
+                weights: [1.0, 0.0, 0.0, 0.0]
+            },
+        ]
+        let short_deltas: Vec<[f32; 4]> = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+        let short_morph_rejected = false
+        let _ = ctx.render_skinned_morph([0.0, 0.0, 0.0, 1.0], pkt.uniforms_bytes().view_of(), bones, vogelleiche_render.GpuMorphWeights.zero(), short_deltas.view_of(), verts.view_of(), [0, 1, 2]) catch {
+            VulkanError.InvalidArg(_) => {
+                short_morph_rejected = true
+                (vogelleiche_image.Image.new(vogelleiche_image.Extent3d.new_2d(1, 1), .D2, [0, 0, 0, 0], .Rgba8UnormSrgb), VulkanRenderStats { draw_calls: 0, triangles: 0, vertices_3d: 0, vertices_2d: 0, gpu_time_us: 0 })
+            }
+            e => {
+                let _ = e
+                ctx.destroy()
+                assert(false)
+                return
+            }
+        }
+        assert(short_morph_rejected)
+
+        // 3) 18 distinct Rich UI texture descriptor sets (exceeds old UNIFORM_BUFFER_DYNAMIC limit of 16)
+        let sampler = vogelleiche_render.GpuSamplerDesc.default_linear()
+        let ui_pkt = vogelleiche_render.GpuFramePacket.new(128, 128)
+        let ui_draws: Vec<VulkanRichUiDraw> = []
+        for i in 0..18 {
+            let tid = ctx.upload_texture(
+                vogelleiche_render.procedural_checkerboard(8, 4, [200, (i * 12).to_u8(), 80, 255], [40, 40, 50, 255]),
+                sampler,
+            ) catch {
+                _ => { ctx.destroy(); assert(false); return }
+            }
+            let x = (i % 6).to_f32() * 18.0
+            let y = (i / 6).to_f32() * 18.0
+            let off = r2_push_ui_rect(mut ui_pkt, x, y, 16.0, 16.0, [1.0, 1.0, 1.0, 1.0])
+            ui_draws.push(VulkanRichUiDraw {
+                quad: vogelleiche_render.GpuUiRichQuad.nine_slice(x, y, 16.0, 16.0, [0.0, 0.0, 1.0, 1.0], [0.25, 0.25, 0.25, 0.25], [1.0, 1.0, 1.0, 1.0], tid)
+                tex_id: tid
+                index_offset: off
+                index_count: 6
+                scissor: .None
+            })
+        }
+        let ok_plan = vogelleiche_render.GpuRenderGraphPlan.default_hdr_r2(4, true, true, true, true, true)
+        let _ = ctx.execute_render_graph(ok_plan, ui_pkt, csm, ssao, mblur, post, [0, 0, 0, 0, 0], true, ui_draws.view_of()) catch {
+            _ => { ctx.destroy(); assert(false); return }
+        }
+        r2_assert_val_if_required(ctx, require_val)
+        ctx.destroy()
+    }
+}

@@ -3447,7 +3447,7 @@ int32_t vl_vk_create_context_ex(uint32_t pref_mode, uint32_t width, uint32_t hei
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 128 },
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64 },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512 },
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 16 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VL_MAX_TEXTURES + 1u },
     };
     VkDescriptorPoolCreateInfo dpci = {0};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;

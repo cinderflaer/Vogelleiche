@@ -171,19 +171,10 @@ pub fn pbr_3d_full_frag_spv() -> Vec<u8> {
     let c5 = b.const_f32(f32_ty, 5.0)
     let c8 = b.const_f32(f32_ty, 8.0)
     let c_pi = b.const_f32(f32_ty, 3.14159265)
-    let c_inv_gamma = b.const_f32(f32_ty, 0.45454545)
-    let c_vec0 = b.const_composite(vec3_ty, [c0, c0, c0])
     let c_vec1 = b.const_composite(vec3_ty, [c1, c1, c1])
-    let c_vec_eps = b.const_composite(vec3_ty, [c_eps, c_eps, c_eps])
     let c_vec_f04 = b.const_composite(vec3_ty, [c_f04, c_f04, c_f04])
     let c_up_y = b.const_composite(vec3_ty, [c0, c1, c0])
     let c_up_x = b.const_composite(vec3_ty, [c1, c0, c0])
-    let c_inv_gv = b.const_composite(vec3_ty, [c_inv_gamma, c_inv_gamma, c_inv_gamma])
-    let c_aces_a = b.const_composite(vec3_ty, [b.const_f32(f32_ty, 2.51), b.const_f32(f32_ty, 2.51), b.const_f32(f32_ty, 2.51)])
-    let c_aces_b = b.const_composite(vec3_ty, [b.const_f32(f32_ty, 0.03), b.const_f32(f32_ty, 0.03), b.const_f32(f32_ty, 0.03)])
-    let c_aces_c = b.const_composite(vec3_ty, [b.const_f32(f32_ty, 2.43), b.const_f32(f32_ty, 2.43), b.const_f32(f32_ty, 2.43)])
-    let c_aces_d = b.const_composite(vec3_ty, [b.const_f32(f32_ty, 0.59), b.const_f32(f32_ty, 0.59), b.const_f32(f32_ty, 0.59)])
-    let c_aces_e = b.const_composite(vec3_ty, [b.const_f32(f32_ty, 0.14), b.const_f32(f32_ty, 0.14), b.const_f32(f32_ty, 0.14)])
 
     let main_id = b.alloc_id()
     b.name(main_id, "main")
@@ -302,14 +293,171 @@ pub fn pbr_3d_full_frag_spv() -> Vec<u8> {
     let ambient = b.op_vec_scale(vec3_ty, albedo, b.op_fmul(f32_ty, ambient_strength, ao))
     let lit = b.op_fadd(vec3_ty, b.op_fadd(vec3_ty, ambient, emissive), b.op_fadd(vec3_ty, lo_sun, lo_pt))
 
+    // Output linear unclamped HDR into R16G16B16A16_SFLOAT target; tonemap + gamma happen in final resolve.
     let fog_f = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_fsub(f32_ty, c1, b.op_ext1(f32_ty, ext, GLSL_EXP, b.op_fneg(f32_ty, b.op_fmul(f32_ty, view_dist, fog_density)))), c0, c1)
     let fogged = b.op_ext3(vec3_ty, ext, GLSL_F_MIX, lit, fog_col, b.op_composite_construct(vec3_ty, [fog_f, fog_f, fog_f]))
     let hdr = b.op_vec_scale(vec3_ty, fogged, exposure)
+    b.op_store(out_col, b.op_composite_construct(vec4_ty, [b.op_extract(f32_ty, hdr, 0), b.op_extract(f32_ty, hdr, 1), b.op_extract(f32_ty, hdr, 2), ca]))
+    b.op_return()
+    b.end_fn()
+    b.finish()
+}
+
+/// Emits the SPIR-V 1.3 R2 HDR composite fragment shader combining Scene + SSAO + Bloom + FXAA + ACES/AgX + sRGB.
+///
+/// Bindings (`set=0`): `0` = HDR scene `sampler2D`, `1` = Bloom `sampler2D`,
+/// `2` = SSAO `sampler2D` (1x1 white = neutral fallback), `3` = `GpuPostProcessUniforms` UBO (64B).
+pub fn composite_hdr_r2_frag_spv() -> Vec<u8> {
+    let b = SpirvBuilder.new()
+    b.capability(CAP_SHADER)
+    let ext = b.ext_inst_import("GLSL.std.450")
+    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
+
+    let void_ty = b.type_void()
+    let bool_ty = b.type_bool()
+    let fn_ty = b.type_fn_void(void_ty)
+    let u32_ty = b.type_int(32, 0)
+    let i32_ty = b.type_int(32, 1)
+    let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
+    let vec3_ty = b.type_vec(f32_ty, 3)
+    let vec4_ty = b.type_vec(f32_ty, 4)
+    let bvec3_ty = b.type_vec(bool_ty, 3)
+    let uvec4_ty = b.type_vec(u32_ty, 4)
+
+    let img_2d_ty = b.type_image_2d(f32_ty)
+    let sampled_img_ty = b.type_sampled_image(img_2d_ty)
+    let ptr_sampled_img = b.type_ptr(SC_UNIFORM_CONSTANT, sampled_img_ty)
+    let ptr_ubo_vec4 = b.type_ptr(SC_UNIFORM, vec4_ty)
+    let ptr_ubo_uvec4 = b.type_ptr(SC_UNIFORM, uvec4_ty)
+    let ptr_in_vec2 = b.type_ptr(SC_INPUT, vec2_ty)
+    let ptr_out_vec4 = b.type_ptr(SC_OUTPUT, vec4_ty)
+
+    let tex_hdr = emit_sampler2d(mut b, ptr_sampled_img, 0, "u_hdr_scene")
+    let tex_bloom = emit_sampler2d(mut b, ptr_sampled_img, 1, "u_bloom")
+    let tex_ssao = emit_sampler2d(mut b, ptr_sampled_img, 2, "u_ssao")
+    let (pp_var, _) = emit_post_uniforms_block(mut b, vec4_ty, uvec4_ty, 3)
+
+    let in_uv = b.global_var(ptr_in_vec2, SC_INPUT)
+    b.decorate1(in_uv, DECO_LOCATION, 0)
+    let out_color = b.global_var(ptr_out_vec4, SC_OUTPUT)
+    b.decorate1(out_color, DECO_LOCATION, 0)
+
+    let c_i0 = b.const_i32(i32_ty, 0)
+    let c_i1 = b.const_i32(i32_ty, 1)
+    let c_i2 = b.const_i32(i32_ty, 2)
+    let c_i3 = b.const_i32(i32_ty, 3)
+    let c_u0 = b.const_u32(u32_ty, 0)
+    let c_u1 = b.const_u32(u32_ty, 1)
+
+    let c0 = b.const_f32(f32_ty, 0.0)
+    let c_half = b.const_f32(f32_ty, 0.5)
+    let c_q = b.const_f32(f32_ty, 0.25)
+    let c1 = b.const_f32(f32_ty, 1.0)
+    let c_eps = b.const_f32(f32_ty, 0.0001)
+    let c_agx_bias = b.const_f32(f32_ty, 0.8)
+    let c_luma = b.const_composite(vec3_ty, [
+        b.const_f32(f32_ty, 0.2126),
+        b.const_f32(f32_ty, 0.7152),
+        b.const_f32(f32_ty, 0.0722),
+    ])
+    let c_vec0 = b.const_composite(vec3_ty, [c0, c0, c0])
+    let c_vec1 = b.const_composite(vec3_ty, [c1, c1, c1])
+    let c_vec_eps = b.const_composite(vec3_ty, [c_eps, c_eps, c_eps])
+    let c_vec_half = b.const_composite(vec2_ty, [c_half, c_half])
+    let c_aces_a = b.const_composite(vec3_ty, [b.const_f32(f32_ty, 2.51), b.const_f32(f32_ty, 2.51), b.const_f32(f32_ty, 2.51)])
+    let c_aces_b = b.const_composite(vec3_ty, [b.const_f32(f32_ty, 0.03), b.const_f32(f32_ty, 0.03), b.const_f32(f32_ty, 0.03)])
+    let c_aces_c = b.const_composite(vec3_ty, [b.const_f32(f32_ty, 2.43), b.const_f32(f32_ty, 2.43), b.const_f32(f32_ty, 2.43)])
+    let c_aces_d = b.const_composite(vec3_ty, [b.const_f32(f32_ty, 0.59), b.const_f32(f32_ty, 0.59), b.const_f32(f32_ty, 0.59)])
+    let c_aces_e = b.const_composite(vec3_ty, [b.const_f32(f32_ty, 0.14), b.const_f32(f32_ty, 0.14), b.const_f32(f32_ty, 0.14)])
+
+    let main_id = b.alloc_id()
+    b.name(main_id, "main")
+    b.entry_point(EXEC_MODEL_FRAGMENT, main_id, "main", [in_uv, out_color])
+    b.exec_mode(main_id, EXEC_MODE_ORIGIN_UPPER_LEFT)
+
+    let entry_lbl = b.alloc_id()
+    b.begin_fn(void_ty, fn_ty, main_id)
+    b.label(entry_lbl)
+
+    let uv = b.op_load(vec2_ty, in_uv)
+    let hdr_s = b.op_load(sampled_img_ty, tex_hdr)
+    let bloom_s = b.op_load(sampled_img_ty, tex_bloom)
+    let ssao_s = b.op_load(sampled_img_ty, tex_ssao)
+
+    let sp = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, pp_var, [c_i0]))
+    let tp = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, pp_var, [c_i1]))
+    let va = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, pp_var, [c_i2]))
+    let fl = b.op_load(uvec4_ty, b.op_access_chain(ptr_ubo_uvec4, pp_var, [c_i3]))
+
+    let inv_w = b.op_extract(f32_ty, sp, 0)
+    let inv_h = b.op_extract(f32_ty, sp, 1)
+    let bloom_intensity = b.op_extract(f32_ty, sp, 3)
+    let exposure = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, tp, 0), c_eps)
+    let gamma = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, tp, 1), c_half)
+    let vig_strength = b.op_extract(f32_ty, va, 0)
+    let vig_radius = b.op_extract(f32_ty, va, 1)
+    let en_bloom = b.op_ine(bool_ty, b.op_extract(u32_ty, fl, 0), c_u0)
+    let en_fxaa = b.op_ine(bool_ty, b.op_extract(u32_ty, fl, 1), c_u0)
+    let is_agx = b.op_ieq(bool_ty, b.op_extract(u32_ty, fl, 2), c_u1)
+
+    let c_sample = b.op_image_sample_implicit_lod(vec4_ty, hdr_s, uv)
+    let rgb_c = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, c_sample, 0),
+        b.op_extract(f32_ty, c_sample, 1),
+        b.op_extract(f32_ty, c_sample, 2),
+    ])
+
+    let dx = b.op_composite_construct(vec2_ty, [inv_w, c0])
+    let dy = b.op_composite_construct(vec2_ty, [c0, inv_h])
+    let s_e = b.op_image_sample_implicit_lod(vec4_ty, hdr_s, b.op_fadd(vec2_ty, uv, dx))
+    let s_w = b.op_image_sample_implicit_lod(vec4_ty, hdr_s, b.op_fsub(vec2_ty, uv, dx))
+    let s_n = b.op_image_sample_implicit_lod(vec4_ty, hdr_s, b.op_fadd(vec2_ty, uv, dy))
+    let s_s = b.op_image_sample_implicit_lod(vec4_ty, hdr_s, b.op_fsub(vec2_ty, uv, dy))
+    let rgb_e = b.op_composite_construct(vec3_ty, [b.op_extract(f32_ty, s_e, 0), b.op_extract(f32_ty, s_e, 1), b.op_extract(f32_ty, s_e, 2)])
+    let rgb_w = b.op_composite_construct(vec3_ty, [b.op_extract(f32_ty, s_w, 0), b.op_extract(f32_ty, s_w, 1), b.op_extract(f32_ty, s_w, 2)])
+    let rgb_n = b.op_composite_construct(vec3_ty, [b.op_extract(f32_ty, s_n, 0), b.op_extract(f32_ty, s_n, 1), b.op_extract(f32_ty, s_n, 2)])
+    let rgb_s = b.op_composite_construct(vec3_ty, [b.op_extract(f32_ty, s_s, 0), b.op_extract(f32_ty, s_s, 1), b.op_extract(f32_ty, s_s, 2)])
+    let l_c = b.op_dot(f32_ty, rgb_c, c_luma)
+    let contrast = b.op_ext2(
+        f32_ty, ext, GLSL_F_MAX,
+        b.op_ext1(f32_ty, ext, GLSL_F_ABS, b.op_fsub(f32_ty, b.op_dot(f32_ty, rgb_e, c_luma), b.op_dot(f32_ty, rgb_w, c_luma))),
+        b.op_ext1(f32_ty, ext, GLSL_F_ABS, b.op_fsub(f32_ty, b.op_dot(f32_ty, rgb_n, c_luma), b.op_dot(f32_ty, rgb_s, c_luma))),
+    )
+    let aa_avg = b.op_vec_scale(vec3_ty, b.op_fadd(vec3_ty, b.op_fadd(vec3_ty, rgb_e, rgb_w), b.op_fadd(vec3_ty, rgb_n, rgb_s)), c_q)
+    let aa_w = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_fsub(f32_ty, contrast, b.op_fmul(f32_ty, l_c, c_q)), c0, c_half)
+    let rgb_aa = b.op_ext3(vec3_ty, ext, GLSL_F_MIX, rgb_c, aa_avg, b.op_composite_construct(vec3_ty, [aa_w, aa_w, aa_w]))
+    let base_rgb = b.op_select(vec3_ty, b.op_composite_construct(bvec3_ty, [en_fxaa, en_fxaa, en_fxaa]), rgb_aa, rgb_c)
+
+    // Modulate scene luminance by SSAO factor (1x1 white = 1.0 when disabled).
+    let ssao_raw = b.op_extract(f32_ty, b.op_image_sample_implicit_lod(vec4_ty, ssao_s, uv), 0)
+    let ssao_occ = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, ssao_raw, c0, c1)
+    let occ_rgb = b.op_vec_scale(vec3_ty, base_rgb, ssao_occ)
+
+    let bloom_sample = b.op_image_sample_implicit_lod(vec4_ty, bloom_s, uv)
+    let bloom_rgb = b.op_composite_construct(vec3_ty, [
+        b.op_extract(f32_ty, bloom_sample, 0),
+        b.op_extract(f32_ty, bloom_sample, 1),
+        b.op_extract(f32_ty, bloom_sample, 2),
+    ])
+    let with_bloom = b.op_fadd(vec3_ty, occ_rgb, b.op_vec_scale(vec3_ty, bloom_rgb, bloom_intensity))
+    let hdr = b.op_vec_scale(vec3_ty, b.op_select(vec3_ty, b.op_composite_construct(bvec3_ty, [en_bloom, en_bloom, en_bloom]), with_bloom, occ_rgb), exposure)
+
     let num = b.op_fmul(vec3_ty, hdr, b.op_fadd(vec3_ty, b.op_fmul(vec3_ty, c_aces_a, hdr), c_aces_b))
     let den = b.op_fadd(vec3_ty, b.op_fmul(vec3_ty, hdr, b.op_fadd(vec3_ty, b.op_fmul(vec3_ty, c_aces_c, hdr), c_aces_d)), c_aces_e)
-    let mapped = b.op_ext3(vec3_ty, ext, GLSL_F_CLAMP, b.op_fdiv(vec3_ty, num, den), c_vec0, c_vec1)
-    let srgb = b.op_ext2(vec3_ty, ext, GLSL_POW, b.op_ext2(vec3_ty, ext, GLSL_F_MAX, mapped, c_vec_eps), c_inv_gv)
-    b.op_store(out_col, b.op_composite_construct(vec4_ty, [b.op_extract(f32_ty, srgb, 0), b.op_extract(f32_ty, srgb, 1), b.op_extract(f32_ty, srgb, 2), ca]))
+    let aces = b.op_ext3(vec3_ty, ext, GLSL_F_CLAMP, b.op_fdiv(vec3_ty, num, den), c_vec0, c_vec1)
+
+    let agx_raw = b.op_fdiv(vec3_ty, hdr, b.op_fadd(vec3_ty, hdr, b.op_composite_construct(vec3_ty, [c_agx_bias, c_agx_bias, c_agx_bias])))
+    let agx = b.op_ext3(vec3_ty, ext, GLSL_F_CLAMP, agx_raw, c_vec0, c_vec1)
+    let mapped = b.op_select(vec3_ty, b.op_composite_construct(bvec3_ty, [is_agx, is_agx, is_agx]), agx, aces)
+
+    let dist = b.op_ext1(f32_ty, ext, GLSL_LENGTH, b.op_fsub(vec2_ty, uv, c_vec_half))
+    let vig_t = b.op_ext3(f32_ty, ext, GLSL_SMOOTHSTEP, vig_radius, c1, dist)
+    let vigged = b.op_vec_scale(vec3_ty, mapped, b.op_fsub(f32_ty, c1, b.op_fmul(f32_ty, vig_t, vig_strength)))
+
+    let inv_gamma = b.op_fdiv(f32_ty, c1, gamma)
+    let srgb = b.op_ext2(vec3_ty, ext, GLSL_POW, b.op_ext2(vec3_ty, ext, GLSL_F_MAX, vigged, c_vec_eps), b.op_composite_construct(vec3_ty, [inv_gamma, inv_gamma, inv_gamma]))
+    b.op_store(out_color, b.op_composite_construct(vec4_ty, [b.op_extract(f32_ty, srgb, 0), b.op_extract(f32_ty, srgb, 1), b.op_extract(f32_ty, srgb, 2), c1]))
     b.op_return()
     b.end_fn()
     b.finish()
@@ -656,12 +804,16 @@ pub fn ui_rich_frag_spv() -> Vec<u8> {
     let c_i1 = b.const_i32(i32_ty, 1)
     let c_i2 = b.const_i32(i32_ty, 2)
     let c_i3 = b.const_i32(i32_ty, 3)
+    let c_i4 = b.const_i32(i32_ty, 4)
     let c_i5 = b.const_i32(i32_ty, 5)
     let c_i6 = b.const_i32(i32_ty, 6)
     let c_i7 = b.const_i32(i32_ty, 7)
 
     let c0 = b.const_f32(f32_ty, 0.0)
     let c1 = b.const_f32(f32_ty, 1.0)
+    let c_eps = b.const_f32(f32_ty, 0.0001)
+    let c_025 = b.const_f32(f32_ty, 0.25)
+    let c_049 = b.const_f32(f32_ty, 0.49)
     let c25 = b.const_f32(f32_ty, 2.5)
     let c35 = b.const_f32(f32_ty, 3.5)
     let c45 = b.const_f32(f32_ty, 4.5)
@@ -685,6 +837,7 @@ pub fn ui_rich_frag_spv() -> Vec<u8> {
     let uvr = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i1]))
     let col_s = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i2]))
     let col_e = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i3]))
+    let sm = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i4]))
     let cs = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i5]))
     let bcol = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i6]))
     let fl = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_vec4, ubo_var, [c_i7]))
@@ -724,14 +877,46 @@ pub fn ui_rich_frag_spv() -> Vec<u8> {
     let bordered = b.op_ext3(vec4_ty, ext, GLSL_F_MIX, fill_col, bcol, b.op_composite_construct(vec4_ty, [b_t, b_t, b_t, b_t]))
     let base_col = b.op_select(vec4_ty, b.op_composite_construct(bvec4_ty, [has_b, has_b, has_b, has_b]), bordered, fill_col)
 
-    // Remapped atlas UV inside uv_rect.
+    // Remapped atlas UV inside uv_rect, with 9-slice piecewise remapping when kind == 4.
     let u0 = b.op_extract(f32_ty, uvr, 0)
     let v0 = b.op_extract(f32_ty, uvr, 1)
     let u1 = b.op_extract(f32_ty, uvr, 2)
     let v1 = b.op_extract(f32_ty, uvr, 3)
+
+    let size_w = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, size, 0), c1)
+    let size_h = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, size, 1), c1)
+    let ml_raw = b.op_extract(f32_ty, sm, 0)
+    let mt_raw = b.op_extract(f32_ty, sm, 1)
+    let mr_raw = b.op_extract(f32_ty, sm, 2)
+    let mb_raw = b.op_extract(f32_ty, sm, 3)
+    // Margins > 1.0 are pixel widths normalized by rect size; <= 1.0 are already normalized UV fractions.
+    let ml = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_select(f32_ty, b.op_ford_gt(bool_ty, ml_raw, c1), b.op_fdiv(f32_ty, ml_raw, size_w), ml_raw), c0, c_049)
+    let mr = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_select(f32_ty, b.op_ford_gt(bool_ty, mr_raw, c1), b.op_fdiv(f32_ty, mr_raw, size_w), mr_raw), c0, c_049)
+    let mt = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_select(f32_ty, b.op_ford_gt(bool_ty, mt_raw, c1), b.op_fdiv(f32_ty, mt_raw, size_h), mt_raw), c0, c_049)
+    let mb = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_select(f32_ty, b.op_ford_gt(bool_ty, mb_raw, c1), b.op_fdiv(f32_ty, mb_raw, size_h), mb_raw), c0, c_049)
+
+    let ux = b.op_extract(f32_ty, uv, 0)
+    let uy = b.op_extract(f32_ty, uv, 1)
+    let u_left = b.op_fmul(f32_ty, b.op_fdiv(f32_ty, ux, b.op_ext2(f32_ty, ext, GLSL_F_MAX, ml, c_eps)), c_025)
+    let u_right = b.op_fsub(f32_ty, c1, b.op_fmul(f32_ty, b.op_fdiv(f32_ty, b.op_fsub(f32_ty, c1, ux), b.op_ext2(f32_ty, ext, GLSL_F_MAX, mr, c_eps)), c_025))
+    let u_mid_span = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_fsub(f32_ty, b.op_fsub(f32_ty, c1, ml), mr), c_eps)
+    let u_mid = b.op_fadd(f32_ty, c_025, b.op_fmul(f32_ty, b.op_fdiv(f32_ty, b.op_fsub(f32_ty, ux, ml), u_mid_span), c05))
+    let u_9 = b.op_select(f32_ty, b.op_ford_lt(bool_ty, ux, ml), u_left, b.op_select(f32_ty, b.op_ford_gt(bool_ty, ux, b.op_fsub(f32_ty, c1, mr)), u_right, u_mid))
+    let u_9_ok = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_select(f32_ty, b.op_ford_gt(bool_ty, b.op_fadd(f32_ty, ml, mr), c0), u_9, ux), c0, c1)
+
+    let v_top = b.op_fmul(f32_ty, b.op_fdiv(f32_ty, uy, b.op_ext2(f32_ty, ext, GLSL_F_MAX, mt, c_eps)), c_025)
+    let v_bot = b.op_fsub(f32_ty, c1, b.op_fmul(f32_ty, b.op_fdiv(f32_ty, b.op_fsub(f32_ty, c1, uy), b.op_ext2(f32_ty, ext, GLSL_F_MAX, mb, c_eps)), c_025))
+    let v_mid_span = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_fsub(f32_ty, b.op_fsub(f32_ty, c1, mt), mb), c_eps)
+    let v_mid = b.op_fadd(f32_ty, c_025, b.op_fmul(f32_ty, b.op_fdiv(f32_ty, b.op_fsub(f32_ty, uy, mt), v_mid_span), c05))
+    let v_9 = b.op_select(f32_ty, b.op_ford_lt(bool_ty, uy, mt), v_top, b.op_select(f32_ty, b.op_ford_gt(bool_ty, uy, b.op_fsub(f32_ty, c1, mb)), v_bot, v_mid))
+    let v_9_ok = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_select(f32_ty, b.op_ford_gt(bool_ty, b.op_fadd(f32_ty, mt, mb), c0), v_9, uy), c0, c1)
+
+    let is_9slice = b.op_logical_and(bool_ty, b.op_ford_gt(bool_ty, kind, c35), b.op_ford_lt(bool_ty, kind, c45))
+    let local_u = b.op_select(f32_ty, is_9slice, u_9_ok, ux)
+    let local_v = b.op_select(f32_ty, is_9slice, v_9_ok, uy)
     let atlas_uv = b.op_composite_construct(vec2_ty, [
-        b.op_ext3(f32_ty, ext, GLSL_F_MIX, u0, u1, b.op_extract(f32_ty, uv, 0)),
-        b.op_ext3(f32_ty, ext, GLSL_F_MIX, v0, v1, b.op_extract(f32_ty, uv, 1)),
+        b.op_ext3(f32_ty, ext, GLSL_F_MIX, u0, u1, local_u),
+        b.op_ext3(f32_ty, ext, GLSL_F_MIX, v0, v1, local_v),
     ])
     let texel = b.op_image_sample_implicit_lod(vec4_ty, b.op_load(s_img_ty, tex_atlas), atlas_uv)
     let is_tex = b.op_logical_and(bool_ty, b.op_ford_gt(bool_ty, kind, c05), b.op_ford_lt(bool_ty, kind, c45))
@@ -1240,19 +1425,31 @@ pub fn compute_solari_restir_spv() -> Vec<u8> {
     let f_pdf = b.op_select(f32_ty, take_t, pt_pdf, b.op_load(f32_ty, v_tpdf))
     let f_idx = b.op_select(f32_ty, take_t, b.op_extract(f32_ty, p_mt, 3), b.op_load(f32_ty, v_lidx))
 
-    // Spatial reuse with neighbor pixel (px ^ 1) wrapped inside p_count.
+    // Spatial reuse with neighbor pixel (px ^ 1) wrapped inside p_count using unbiased RIS accept.
     let nb_px = b.op_umod(u32_ty, b.op_bit_xor(u32_ty, px, c_u1), p_count)
+    let n_pr = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_vec4, prev_var, [c_i0, nb_px, c_i0]))
+    let n_rw = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_vec4, prev_var, [c_i0, nb_px, c_i1]))
     let n_mt = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_vec4, prev_var, [c_i0, nb_px, c_i2]))
     let nb_m = b.op_extract(f32_ty, n_mt, 0)
-    let nb_w = b.op_fmul(f32_ty, b.op_extract(f32_ty, n_mt, 1), b.op_fmul(f32_ty, b.op_extract(f32_ty, n_mt, 2), nb_m))
+    let nb_pdf = b.op_extract(f32_ty, n_mt, 1)
+    let nb_wbig = b.op_extract(f32_ty, n_mt, 2)
+    let nb_w = b.op_fmul(f32_ty, nb_pdf, b.op_fmul(f32_ty, nb_wbig, nb_m))
     let ws_s = b.op_fadd(f32_ty, ws_t, nb_w)
     let m_s = b.op_fadd(f32_ty, m_t, nb_m)
-    let denom = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_fmul(f32_ty, m_s, f_pdf), c_eps)
-    let w_big = b.op_select(f32_ty, b.op_ford_gt(bool_ty, f_pdf, c0), b.op_fdiv(f32_ty, ws_s, denom), c0)
+    let r_s = b.op_iadd(u32_ty, b.op_imul(u32_ty, r_t, c_u_rng), c_u_inc)
+    let us = b.op_fmul(f32_ty, b.op_convert_u_to_f(f32_ty, b.op_bit_and(u32_ty, b.op_shr(u32_ty, r_s, c_u2), c_u_mask24)), c_inv_24)
+    let take_s = b.op_logical_and(bool_ty, b.op_ford_gt(bool_ty, nb_w, c0), b.op_ford_lt(bool_ty, b.op_fmul(f32_ty, us, ws_s), nb_w))
+    let bvs = b.op_composite_construct(bvec4_ty, [take_s, take_s, take_s, take_s])
+    let s_pr = b.op_select(vec4_ty, bvs, n_pr, f_pr)
+    let s_col = b.op_select(vec4_ty, bvs, n_rw, f_col)
+    let s_pdf = b.op_select(f32_ty, take_s, nb_pdf, f_pdf)
+    let s_idx = b.op_select(f32_ty, take_s, b.op_extract(f32_ty, n_mt, 3), f_idx)
+    let denom = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_fmul(f32_ty, m_s, s_pdf), c_eps)
+    let w_big = b.op_select(f32_ty, b.op_ford_gt(bool_ty, s_pdf, c0), b.op_fdiv(f32_ty, ws_s, denom), c0)
 
-    b.op_store(b.op_access_chain(ptr_ssbo_vec4, out_var, [c_i0, px, c_i0]), f_pr)
-    b.op_store(b.op_access_chain(ptr_ssbo_vec4, out_var, [c_i0, px, c_i1]), b.op_composite_construct(vec4_ty, [b.op_extract(f32_ty, f_col, 0), b.op_extract(f32_ty, f_col, 1), b.op_extract(f32_ty, f_col, 2), ws_s]))
-    b.op_store(b.op_access_chain(ptr_ssbo_vec4, out_var, [c_i0, px, c_i2]), b.op_composite_construct(vec4_ty, [m_s, f_pdf, w_big, f_idx]))
+    b.op_store(b.op_access_chain(ptr_ssbo_vec4, out_var, [c_i0, px, c_i0]), s_pr)
+    b.op_store(b.op_access_chain(ptr_ssbo_vec4, out_var, [c_i0, px, c_i1]), b.op_composite_construct(vec4_ty, [b.op_extract(f32_ty, s_col, 0), b.op_extract(f32_ty, s_col, 1), b.op_extract(f32_ty, s_col, 2), ws_s]))
+    b.op_store(b.op_access_chain(ptr_ssbo_vec4, out_var, [c_i0, px, c_i2]), b.op_composite_construct(vec4_ty, [m_s, s_pdf, w_big, s_idx]))
     b.op_branch(merge_lbl)
 
     b.label(merge_lbl)
