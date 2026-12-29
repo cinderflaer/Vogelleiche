@@ -5583,29 +5583,30 @@ vec3 btAgx(vec3 colorIn) {
       }
     }
 
-    // 3. Nearest Stone Arch Slice (48x48 micro-splats when within 22m of the arch)
+    // 3. Nearest Stone Arch Slice (72x72 micro-splats over tight +-0.12 span when within 24m of the arch)
     const archUc = glClamp(eyeX / 22.8, -0.92, 0.92);
     const au = Math.abs(archUc);
     const spX = archUc * 22.8;
     const spY = 22.4 * (1.0 - Math.pow(Math.max(1e-5, au), 1.85) * 1.04) + Math.sin(archUc * 3.1) * 0.85;
     const spZ = -4.0 + Math.sin(archUc * 2.2) * 2.1;
     const archDist = Math.hypot(eyeX - spX, eyeY - spY, eyeZ - spZ) - (2.15 + au * au * 3.35);
-    if (archDist < 22.0) {
-      const archUmin = glClamp(archUc - 0.14, -1.0, 0.72);
-      const archUmax = glClamp(archUc + 0.14, -0.72, 1.0);
-      const du = (archUmax - archUmin) / 48.0;
-      const da = 6.2831853 / 48.0;
+    let archUmin = 2.0, archUmax = -2.0;
+    if (archDist < 24.0) {
+      archUmin = glClamp(archUc - 0.12, -1.0, 0.76);
+      archUmax = glClamp(archUc + 0.12, -0.76, 1.0);
+      const du = (archUmax - archUmin) / 72.0;
+      const da = 6.2831853 / 72.0;
       const ap0 = new Float64Array(8), apu = new Float64Array(8), apa = new Float64Array(8);
-      for (let ia = 0; ia < 48; ia++) {
+      for (let ia = 0; ia < 72; ia++) {
         const ang = (ia + 0.5) * da;
-        for (let iu = 0; iu < 48; iu++) {
+        for (let iu = 0; iu < 72; iu++) {
           const uN = archUmin + (iu + 0.5) * du;
           glCalderaArchPos(uN, ang, ap0);
           glCalderaArchPos(uN + du, ang, apu);
           glCalderaArchPos(uN, ang + da, apa);
           const ux = apu[0] - ap0[0], uy = apu[1] - ap0[1], uz = apu[2] - ap0[2];
           const ax = apa[0] - ap0[0], ay = apa[1] - ap0[1], az = apa[2] - ap0[2];
-          const spRad = glClamp(0.95 * Math.max(Math.hypot(ux, uy, uz), Math.hypot(ax, ay, az)), 0.04, 0.38);
+          const spRad = glClamp(1.04 * Math.max(Math.hypot(ux, uy, uz), Math.hypot(ax, ay, az)), 0.04, 0.36);
           let nx = ay * uz - az * uy, ny = az * ux - ax * uz, nz = ax * uy - ay * ux;
           if (nx * (ap0[0] - ap0[3]) + ny * (ap0[1] - ap0[4]) + nz * (ap0[2] - ap0[5]) < 0) { nx = -nx; ny = -ny; nz = -nz; }
           const nl = Math.hypot(nx, ny, nz) || 1.0;
@@ -5631,10 +5632,9 @@ vec3 btAgx(vec3 colorIn) {
       count: idx,
       focusX,
       focusZ,
-      boulderX: bestInfo ? bestInfo[0] : 0.0,
-      boulderY: bestInfo ? bestInfo[1] : -999.0,
-      boulderZ: bestInfo ? bestInfo[2] : 0.0,
-      boulderCutR: bestInfo ? bestInfo[3] * 1.28 : 0.0,
+      boulderTag: bestBi >= 0 ? (20 + bestBi) : -1,
+      archUmin: archDist < 24.0 ? (archUmin + 0.015) : 2.0,
+      archUmax: archDist < 24.0 ? (archUmax - 0.015) : -2.0,
     };
   }
 
@@ -5679,7 +5679,7 @@ vec3 btAgx(vec3 colorIn) {
         const wet = (1.0 - glSmooth(0.0, 2.0, wy)) * 0.76;
         cr = glMix(cr, 0.06, wet); cg = glMix(cg, 0.07, wet); cb = glMix(cb, 0.09, wet);
         const o = idx * 12;
-        const archRad = glClamp(0.90 * Math.max(Math.hypot(ux, uy, uz), Math.hypot(ax, ay, az)), 0.14, 1.15);
+        const archRad = glClamp(1.04 * Math.max(Math.hypot(ux, uy, uz), Math.hypot(ax, ay, az)), 0.15, 1.25);
         outFg[o] = p0[0]; outFg[o + 1] = wy; outFg[o + 2] = p0[2]; outFg[o + 3] = archRad;
         outFg[o + 4] = nx; outFg[o + 5] = ny; outFg[o + 6] = nz; outFg[o + 7] = glMix(0.88 - stT * 0.12, 0.08, wet);
         outFg[o + 8] = cr; outFg[o + 9] = cg; outFg[o + 10] = cb; outFg[o + 11] = glClamp(0.26 + ny * 0.38 + wy * 0.015 + stT * 0.18, 0.16, 1.0);
@@ -5725,7 +5725,8 @@ vec3 btAgx(vec3 colorIn) {
         cr = glMix(cr, 0.05, wet); cg = glMix(cg, 0.06, wet); cb = glMix(cb, 0.08, wet);
         const o = idx * 12;
         outFg[o] = bp0[0]; outFg[o + 1] = wy; outFg[o + 2] = bp0[2]; outFg[o + 3] = spRad;
-        outFg[o + 4] = nx; outFg[o + 5] = ny; outFg[o + 6] = nz; outFg[o + 7] = glMix(0.84, 0.08, wet);
+        // Pack exact boulder tag (20 + bi) in integer part of roughness so LOD cutout NEVER clips another boulder!
+        outFg[o + 4] = nx; outFg[o + 5] = ny; outFg[o + 6] = nz; outFg[o + 7] = (20 + bi) + glMix(0.84, 0.08, wet);
         outFg[o + 8] = cr; outFg[o + 9] = cg; outFg[o + 10] = cb; outFg[o + 11] = glClamp(0.32 + ny * 0.48 + wy * 0.08, 0.20, 1.0);
         idx++;
       }
@@ -5757,7 +5758,8 @@ vec3 btAgx(vec3 colorIn) {
         const spRad = glClamp(0.95 * Math.max(dArc, dRad * 1.35) * slopeStretch, 0.30, 1.55);
         const o = idx * 12;
         outFg[o] = wx; outFg[o + 1] = wy; outFg[o + 2] = wz; outFg[o + 3] = spRad;
-        outFg[o + 4] = nx; outFg[o + 5] = ny; outFg[o + 6] = nz; outFg[o + 7] = glMix(0.82, 0.12, wet);
+        // Pack exact meadow tag (10) in integer part of roughness so meadow cutout NEVER clips boulders or arch!
+        outFg[o + 4] = nx; outFg[o + 5] = ny; outFg[o + 6] = nz; outFg[o + 7] = 10.0 + glMix(0.82, 0.12, wet);
         outFg[o + 8] = cr; outFg[o + 9] = cg; outFg[o + 10] = cb; outFg[o + 11] = glClamp(0.42 + wy * 0.12, 0.22, 1.0);
         idx++;
       }
@@ -5779,6 +5781,13 @@ vec3 btAgx(vec3 colorIn) {
         const stepRad = glClamp(0.92 * Math.max(Math.hypot(ax, ay, az), Math.hypot(tx, ty, tz)), 0.45, 3.6);
         let nx = ty * az - tz * ay, ny = tz * ax - tx * az, nz = tx * ay - ty * ax;
         if (nx * (-p0[0]) + nz * (-(p0[2] - 4.0)) < 0) { nx = -nx; ny = -ny; nz = -nz; }
+        // Blend sharp crag derivative gently toward inward canyon normal so neighboring cliff splats never flip lighting like coins!
+        const inL = Math.hypot(p0[0], p0[2] - 4.0) || 1.0;
+        const inX = -p0[0] / inL, inZ = -(p0[2] - 4.0) / inL;
+        const nl0 = Math.hypot(nx, ny, nz) || 1.0;
+        nx = glMix(nx / nl0, inX, 0.42);
+        ny = glMix(ny / nl0, 0.18, 0.42);
+        nz = glMix(nz / nl0, inZ, 0.42);
         const nl = Math.hypot(nx, ny, nz) || 1.0;
         nx /= nl; ny /= nl; nz /= nl;
         const wy = p0[1];
@@ -6297,17 +6306,26 @@ void main() {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
-  // Skip coarse static macro splats replaced by dynamic camera-following micro-LOD pass.
+  // Skip ONLY exact tagged static macro splats replaced by dynamic micro-LOD (ZERO accidental boulder/arch clipping!)
+  int zoneTag = int(floor(a_nrm_rough.w));
+  float roughVal = clamp(fract(a_nrm_rough.w), 0.06, 0.96);
   if (u_near_meadow.w < 0.5 && u_dims.z > 0.5) {
-    if (u_near_meadow.z > 0.0 && a_pos_rad.y < 6.0 && a_pos_rad.w > 0.16 &&
+    if (zoneTag == 10 && u_near_meadow.z > 0.0 &&
         abs(a_pos_rad.x - u_near_meadow.x) < u_near_meadow.z &&
         abs(a_pos_rad.z - u_near_meadow.y) < u_near_meadow.z) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
     }
-    if (u_near_boulder.w > 0.0 && length(a_pos_rad.xyz - u_near_boulder.xyz) < u_near_boulder.w) {
+    if (zoneTag >= 20 && u_near_boulder.x >= 20.0 && zoneTag == int(u_near_boulder.x + 0.5)) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
+    }
+    if (zoneTag == 0 && u_near_boulder.y < u_near_boulder.z) {
+      float uArch = a_pos_rad.x * (1.0 / 22.8);
+      if (uArch > u_near_boulder.y && uArch < u_near_boulder.z) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+      }
     }
   }
   // Exact 4-plane frustum cull BEFORE projection — kills 99% of near-plane overdraw!
@@ -6367,7 +6385,7 @@ void main() {
   gl_Position = vec4(center + tri * halfE, 0.5, 1.0);
   v_wpos = a_pos_rad.xyz;
   v_nrm = a_nrm_rough.xyz;
-  v_rough = a_nrm_rough.w;
+  v_rough = roughVal;
   v_col = a_col_ao.rgb;
   v_ao = a_col_ao.w;
   v_rad = radW;
@@ -6468,7 +6486,7 @@ void main() {
 }`
     );
 
-    // Ultra-fast Hardware Early-Z program for Far Cliffs & Mountains: exact tangent-plane disc clip + NO gl_FragDepth (100% HW Early-Z!)
+    // Seamless Far Cliffs & Mountains: exact tangent-plane depth + continuous world-space strata shading at wHit (ZERO coin/scale discs!)
     const progMoteFar = compileGlProgram(
       gl,
       `#version 300 es
@@ -6486,7 +6504,8 @@ uniform vec4 u_dims;
 flat out vec3 v_rel;
 flat out vec3 v_nrm;
 flat out float v_rad2;
-flat out vec3 v_col_lit;
+flat out vec3 v_col;
+flat out float v_ao;
 void main() {
   vec3 rel = a_pos_rad.xyz - u_eye;
   float radW = a_pos_rad.w * 1.15;
@@ -6525,44 +6544,29 @@ void main() {
     sqrt(max(0.04, 1.0 + tiltY * tiltY - fy * fy))
   ) * (radW / nearZ) * sc * 1.12;
   halfE = max(halfE, vec2(1.15 / u_dims.x, 1.15 / u_dims.y));
-  float depth01 = clamp((zc - zNear) / (zFar - zNear), 0.0, 0.9997);
-  gl_Position = vec4(center + tri * halfE, depth01 * 2.0 - 1.0, 1.0);
+  gl_Position = vec4(center + tri * halfE, 0.5, 1.0);
   v_rel = rel;
   v_nrm = a_nrm_rough.xyz;
   v_rad2 = radW * radW;
-  // Pre-shade distant cliff/mountain splats ONCE in vertex shader!
-  vec3 n = a_nrm_rough.xyz;
-  vec3 sunDir = normalize(u_sun);
-  vec3 rayDir = normalize(rel);
-  float ndl = max(0.0, dot(n, sunDir));
-  vec3 sunTint = mix(vec3(1.38, 0.46, 0.14), vec3(1.08, 0.92, 0.76), clamp(sunDir.y * 2.2, 0.0, 1.0));
-  float skyF = clamp(0.5 + n.y * 0.5, 0.0, 1.0) * a_col_ao.w;
-  vec3 skyAmb = mix(vec3(0.035, 0.045, 0.12), vec3(0.075, 0.14, 0.36), skyF) * 0.52;
-  vec3 bounce = vec3(0.10, 0.045, 0.025) * (clamp(0.5 - n.y * 0.5, 0.0, 1.0) * a_col_ao.w);
-  vec3 col = a_col_ao.rgb * (sunTint * (ndl * 2.15) + skyAmb + bounce);
-  float hz = clamp(1.0 - exp(-max(0.0, zc - 68.0) * 0.0042), 0.0, 0.62);
-  vec3 fogCol = mix(vec3(0.24, 0.13, 0.24), sunTint * 0.52, pow(max(1e-5, dot(rayDir, sunDir)), 8.0) * 0.55);
-  col = mix(col, fogCol, hz) * u_params.w;
-  vec3 c0 = pow(max(col, vec3(0.0)), vec3(1.14));
-  mat3 mIn = mat3(vec3(0.84247906, 0.04232824, 0.04237565), vec3(0.07843360, 0.87846864, 0.07843360), vec3(0.07922375, 0.07916613, 0.87914297));
-  mat3 mOut = mat3(vec3(1.19687901, -0.05289685, -0.05297164), vec3(-0.09802088, 1.15190313, -0.09804345), vec3(-0.09902974, -0.09896118, 1.15107367));
-  vec3 v = clamp((log2(max(mIn * c0, vec3(1e-10))) + 12.47393) / 16.5, 0.0, 1.0);
-  vec3 x2 = v * v; vec3 x4 = x2 * x2;
-  v = 15.5 * x4 * x2 - 40.14 * x4 * v + 31.96 * x4 - 6.868 * x2 * v + 0.4298 * x2 + 0.1191 * v - 0.00232;
-  v_col_lit = pow(clamp(mOut * v, 0.0, 1.0), vec3(1.0 / 2.2));
+  v_col = a_col_ao.rgb;
+  v_ao = a_col_ao.w;
 }`,
       `#version 300 es
 precision highp float;
 flat in vec3 v_rel;
 flat in vec3 v_nrm;
 flat in float v_rad2;
-flat in vec3 v_col_lit;
+flat in vec3 v_col;
+flat in float v_ao;
+uniform vec3 u_eye;
 uniform vec3 u_right;
 uniform vec3 u_up;
 uniform vec3 u_ahead;
+uniform vec3 u_sun;
 uniform vec4 u_params;
 uniform vec4 u_dims;
 out vec4 o_col;
+${GLSL_MOTE_SHARED}
 void main() {
   float invFocal = 1.0 / max(u_params.x, 1.0);
   vec3 ray = u_ahead + u_right * ((gl_FragCoord.x - u_dims.x * 0.5) * invFocal) + u_up * ((gl_FragCoord.y - u_dims.y * 0.5) * invFocal);
@@ -6572,7 +6576,33 @@ void main() {
   if (tPlane <= 0.15) discard;
   vec3 off = ray * tPlane - v_rel;
   if (dot(off, off) > v_rad2) discard;
-  o_col = vec4(v_col_lit, 1.0);
+  gl_FragDepth = clamp((tPlane - 0.15) / (360.0 - 0.15), 0.0, 0.9997);
+
+  // Continuous world-space strata color & rock normal at exact hit wHit -> splat seams vanish completely!
+  vec3 wHit = u_eye + ray * tPlane;
+  float n1 = m_vnoise(wHit.xz * 0.22 + vec2(wHit.y * 0.14, 0.0));
+  float n2 = m_vnoise(wHit.xz * 1.15 + vec2(wHit.y * 0.65, 2.3));
+  float strata = sin(wHit.y * 1.05 + n1 * 3.2) * 0.5 + 0.5;
+  vec3 n = normalize(v_nrm + vec3((n2 - 0.5) * 0.22, cos(wHit.y * 2.2 + n1 * 3.5) * 0.16, (n1 - 0.5) * 0.22));
+  vec3 rockCol = mix(vec3(0.14, 0.12, 0.16), vec3(0.42, 0.25, 0.20), strata);
+  float snow = smoothstep(26.0, 38.0, wHit.y) * smoothstep(0.24, 0.66, n.y + 0.25);
+  rockCol = mix(rockCol, vec3(0.88, 0.90, 0.96), snow);
+  float wet = (1.0 - smoothstep(0.0, 1.9, wHit.y)) * 0.72;
+  rockCol = mix(rockCol, vec3(0.06, 0.07, 0.09), wet);
+  vec3 albedo = mix(rockCol, v_col, 0.30) * (0.90 + n2 * 0.20);
+
+  vec3 sunDir = normalize(u_sun);
+  vec3 rayDir = normalize(ray);
+  float ndl = max(0.0, dot(n, sunDir));
+  vec3 sunTint = mix(vec3(1.38, 0.46, 0.14), vec3(1.08, 0.92, 0.76), clamp(sunDir.y * 2.2, 0.0, 1.0));
+  float skyF = clamp(0.5 + n.y * 0.5, 0.0, 1.0) * v_ao;
+  vec3 skyAmb = mix(vec3(0.035, 0.045, 0.12), vec3(0.075, 0.14, 0.36), skyF) * 0.52;
+  vec3 bounce = vec3(0.10, 0.045, 0.025) * (clamp(0.5 - n.y * 0.5, 0.0, 1.0) * v_ao);
+  vec3 col = albedo * (sunTint * (ndl * 2.15) + skyAmb + bounce);
+  float hz = clamp(1.0 - exp(-max(0.0, tPlane - 68.0) * 0.0042), 0.0, 0.62);
+  vec3 fogCol = mix(vec3(0.24, 0.13, 0.24), sunTint * 0.52, pow(max(1e-5, dot(rayDir, sunDir)), 8.0) * 0.55);
+  col = mix(col, fogCol, hz);
+  o_col = vec4(m_agx(col * u_params.w), 1.0);
 }`
     );
 
@@ -6626,13 +6656,13 @@ void main() {
     const vaoMoteFar = makeInstSplatVao(vboMoteFar);
     const vboMoteNear = gl.createBuffer();
     const vaoMoteNear = makeInstSplatVao(vboMoteNear);
-    const glMoteNearScratch = new Float32Array(20000 * 12);
+    const glMoteNearScratch = new Float32Array(22000 * 12);
     let glMoteSceneVer = -1;
     let glMoteSplatCount = 0;
     let glMoteFarCount = 0;
     let glMoteNearCount = 0;
     let glMoteNearEyeX = 1e9, glMoteNearEyeY = 1e9, glMoteNearEyeZ = 1e9;
-    let glMoteNearMeta = { focusX: 0, focusZ: 0, boulderX: 0, boulderY: -999, boulderZ: 0, boulderCutR: 0 };
+    let glMoteNearMeta = { focusX: 0, focusZ: 0, boulderTag: -1, archUmin: 2.0, archUmax: -2.0 };
 
     // --- WebGL2 Bloodtide 256x256 Ping-Pong Float FBO SWE + 3D Heightfield Renderer ---
     const extFloatFbo = gl.getExtension("EXT_color_buffer_float");
@@ -7186,13 +7216,13 @@ void main() {
           // Draw closest micro-LOD FIRST to populate Z-buffer for foreground & far passes!
           if (isCaldera && glMoteNearCount > 0) {
             gl.uniform4f(locMSp.nearMeadow, glMoteNearMeta.focusX, glMoteNearMeta.focusZ, 0.0, 1.0);
-            gl.uniform4f(locMSp.nearBoulder, 0.0, -999.0, 0.0, 0.0);
+            gl.uniform4f(locMSp.nearBoulder, -1.0, 2.0, -2.0, 0.0);
             gl.bindVertexArray(vaoMoteNear);
             gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, glMoteNearCount);
             moteDraws++;
           }
           gl.uniform4f(locMSp.nearMeadow, glMoteNearMeta.focusX, glMoteNearMeta.focusZ, isCaldera && glMoteNearCount > 0 ? 6.6 : 0.0, 0.0);
-          gl.uniform4f(locMSp.nearBoulder, glMoteNearMeta.boulderX, glMoteNearMeta.boulderY, glMoteNearMeta.boulderZ, isCaldera && glMoteNearCount > 0 ? glMoteNearMeta.boulderCutR : 0.0);
+          gl.uniform4f(locMSp.nearBoulder, isCaldera && glMoteNearCount > 0 ? glMoteNearMeta.boulderTag : -1.0, isCaldera && glMoteNearCount > 0 ? glMoteNearMeta.archUmin : 2.0, isCaldera && glMoteNearCount > 0 ? glMoteNearMeta.archUmax : -2.0, 0.0);
           gl.bindVertexArray(vaoMoteSplat);
           gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, glMoteSplatCount);
           moteDraws++;
