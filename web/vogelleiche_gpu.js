@@ -5929,6 +5929,7 @@ flat out float v_ao;
 flat out float v_rad;
 flat out float v_bend;
 flat out float v_sh;
+${GLSL_MOTE_SHARED}
 void main() {
   float radW = a_pos_rad.w;
   if (radW <= 0.0) {
