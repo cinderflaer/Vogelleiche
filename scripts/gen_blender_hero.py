@@ -96,19 +96,25 @@ def subdivide_open_polyline(pts, subdiv: int):
 def build_cnc_fluted_core(
     name: str,
     radius: float = 0.27,
-    u_seg: int = 120,
+    u_seg: int = 144,
     v_seg: int = 36,
     add_edge_split: bool = False,
 ):
-    """Closed machined ovoid core with 12 clean helical torsion flutes and a
-    sharp CNC-beveled equatorial collar band (zero lumpy noise)."""
+    """Closed machined ovoid core with 12 helix-aligned torsion flutes and a
+    sharp CNC-beveled equatorial collar band (zero diagonal sawtooth zigzags)."""
     bm = bmesh.new()
-    # Explicit meridian stations from north pole to south pole, inserting crisp
-    # collar bevel rings around the equator while staying smooth elsewhere.
-    thetas = []
+    # Explicit collar latitudes so equatorial bevel edges align 100% with quad rings
+    collar_cs = [0.195, 0.165, 0.135, 0.095, -0.095, -0.135, -0.165, -0.195]
+    thetas_set = []
     for iv in range(1, v_seg):
-        thetas.append(math.pi * iv / v_seg)
-    # Sort descending? pi*1/v is north (+Z). Keep ascending 0..pi.
+        th = math.pi * iv / v_seg
+        ct_v = math.cos(th)
+        if all(abs(ct_v - cc) > 0.012 for cc in collar_cs):
+            thetas_set.append(th)
+    for cc in collar_cs:
+        thetas_set.append(math.acos(cc))
+    thetas = sorted(thetas_set)
+
     rings = []
     for theta in thetas:
         st = math.sin(theta)
@@ -118,23 +124,24 @@ def build_cnc_fluted_core(
         r_base = st * radius
         # Stepped CNC equatorial collar (trapezoidal bevel ring, flat crown, crisp grooves)
         collar = 0.0
-        if act < 0.095:
+        if act <= 0.0951:
             collar = 0.024
         elif act < 0.135:
             collar = 0.024 * (0.135 - act) / 0.040
-        elif act < 0.165:
+        elif act <= 0.1651:
             collar = -0.011
         elif act < 0.195:
             collar = -0.011 * (0.195 - act) / 0.030
         ring = []
         # Damp flutes smoothly inside the machined equatorial collar so it reads cleanly
-        collar_fade = 0.0 if act < 0.135 else min(1.0, (act - 0.135) / 0.10)
+        collar_fade = 0.0 if act <= 0.1651 else min(1.0, (act - 0.165) / 0.09)
         eq_mask = (st ** 1.15) * collar_fade
         for iu in range(u_seg):
-            phi = 2.0 * math.pi * iu / u_seg
-            twist = phi + 1.85 * ct
-            # Clean primary 12-lobe helical flute (zero chaotic high-freq jitter)
-            flute = 0.034 * eq_mask * math.cos(12.0 * twist)
+            u_angle = 2.0 * math.pi * iu / u_seg
+            # Twist mesh longitude WITH the helical flute so every meridian edge follows
+            # exact crests & valleys -> silky CNC turbine fluting, zero sawtooth zigzags!
+            phi = u_angle - 1.85 * ct
+            flute = 0.032 * eq_mask * math.cos(12.0 * u_angle)
             r = max(0.010, r_base + flute + collar)
             ring.append(bm.verts.new((r * math.cos(phi), r * math.sin(phi), z_base)))
         rings.append(ring)
@@ -588,7 +595,7 @@ def build_gyro_scene(high_poly: bool):
         wire_u, wire_v = 160, 48
         cab_u, cab_sub = 72, 6
     else:
-        build_cnc_fluted_core("core_fluted", radius=0.27, u_seg=120, v_seg=34, add_edge_split=es)
+        build_cnc_fluted_core("core_fluted", radius=0.27, u_seg=144, v_seg=34, add_edge_split=es)
         build_cnc_ring("ring_outer", outer_r, 0.14, 0.105, u_seg=160, profile_subdiv=1, matrix=mat_outer, add_edge_split=es)
         build_cnc_ring("ring_mid", mid_r, 0.115, 0.088, u_seg=144, profile_subdiv=1, matrix=mat_mid, add_edge_split=es)
         build_cnc_ring("ring_inner", inner_r, 0.095, 0.072, u_seg=128, profile_subdiv=1, matrix=mat_inner, add_edge_split=es)

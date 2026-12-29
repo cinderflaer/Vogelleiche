@@ -1400,7 +1400,7 @@ bool evalExactDotHit(
   float uPix = patchMeta.x + du * invS;
   float vPix = patchMeta.y + dv * invS;
   float wPix = 1.0 - uPix - vPix;
-  if (uPix < -0.004 || vPix < -0.004 || wPix < -0.004) return false;
+  if (uPix < -0.0004 || vPix < -0.0004 || wPix < -0.0004) return false;
 
   vec4 clipExact = viewProj * vec4(pExact, 1.0);
   if (clipExact.w <= 0.0005) return false;
@@ -1919,24 +1919,28 @@ bool fetchSampleWithGapClose(ivec2 px, ivec2 maxPx, bool enableClose, out vec4 o
 }
 
 // -------------------------------------------------------------------------
-// 9-Tap PCF Shadow Map Lookup
+// 16-Tap Interleaved-Gradient-Rotated Vogel-Disk Soft PCF Shadow Map
+// (Eliminates hard stair-stepped shadow edges at 1x and 28x macro zoom!)
 // -------------------------------------------------------------------------
 float sampleShadowPCF(vec3 wp, vec3 n, vec3 L) {
   float ndl = max(dot(n, L), 0.0);
-  vec4 lp = uLightVP * vec4(wp + n * mix(0.015, 0.005, ndl), 1.0);
+  vec4 lp = uLightVP * vec4(wp + n * mix(0.014, 0.0045, ndl), 1.0);
   vec3 proj = lp.xyz / max(lp.w, 1e-6) * 0.5 + 0.5;
   if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z > 1.0) return 1.0;
 
-  float bias = max(0.0038 * (1.0 - ndl), 0.0014);
-  vec2 texel = vec2(1.0 / 2048.0);
+  float bias = max(0.0032 * (1.0 - ndl), 0.0011);
+  // Screen-space interleaved gradient noise rotation prevents regular shadow staircases
+  float rot = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
+  float radius = 2.6 / 2048.0;
   float sum = 0.0;
-  for (int y = -1; y <= 1; y++) {
-    for (int x = -1; x <= 1; x++) {
-      float sd = texture(uShadowTex, proj.xy + vec2(float(x), float(y)) * texel * 1.35).r;
-      sum += (proj.z - bias <= sd) ? 1.0 : 0.0;
-    }
+  for (int i = 0; i < 16; i++) {
+    float r = sqrt((float(i) + 0.5) / 16.0) * radius;
+    float a = float(i) * 2.3999632 + rot;
+    vec2 off = vec2(cos(a), sin(a)) * r;
+    float sd = texture(uShadowTex, proj.xy + off).r;
+    sum += (proj.z - bias <= sd) ? 1.0 : 0.0;
   }
-  return sum / 9.0;
+  return sum / 16.0;
 }
 
 // -------------------------------------------------------------------------
@@ -2265,18 +2269,133 @@ void main() {
   }
 
   vec3 finalRgb = agxTonemap(col);
+  // Pack perceptual luma in alpha for the silky FXAA 3.11 edge anti-aliasing pass
+  float luma = dot(finalRgb, vec3(0.299, 0.587, 0.114));
+  fragColor = vec4(finalRgb, luma);
+}
+`;
 
-  // Razor-thin split divider line
+  // -------------------------------------------------------------------------
+  // Shader 6: High-Quality FXAA 3.11 Post-Pass + Crisp Split Divider Line
+  // Removes ALL 1px hard deferred jaggies on both Nano-Dot and Raw Tris sides!
+  // -------------------------------------------------------------------------
+  const FXAA_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+
+in vec2 vUv;
+
+uniform sampler2D uColorTex;
+uniform vec2 uViewport;
+uniform int uCompareMode;
+uniform float uSplitX;
+
+out vec4 fragColor;
+
+float fxaaLuma(vec4 c) {
+  return c.a;
+}
+
+void main() {
+  vec2 invRes = 1.0 / max(uViewport, vec2(1.0));
+  vec4 cM = texture(uColorTex, vUv);
+  float lM = fxaaLuma(cM);
+  float lN = fxaaLuma(texture(uColorTex, vUv + vec2( 0.0,  invRes.y)));
+  float lS = fxaaLuma(texture(uColorTex, vUv + vec2( 0.0, -invRes.y)));
+  float lE = fxaaLuma(texture(uColorTex, vUv + vec2( invRes.x,  0.0)));
+  float lW = fxaaLuma(texture(uColorTex, vUv + vec2(-invRes.x,  0.0)));
+
+  float rangeMin = min(lM, min(min(lN, lS), min(lE, lW)));
+  float rangeMax = max(lM, max(max(lN, lS), max(lE, lW)));
+  float range = rangeMax - rangeMin;
+
+  vec3 outRgb = cM.rgb;
+  if (range >= max(0.0312, rangeMax * 0.10)) {
+    float lNW = fxaaLuma(texture(uColorTex, vUv + vec2(-invRes.x,  invRes.y)));
+    float lNE = fxaaLuma(texture(uColorTex, vUv + vec2( invRes.x,  invRes.y)));
+    float lSW = fxaaLuma(texture(uColorTex, vUv + vec2(-invRes.x, -invRes.y)));
+    float lSE = fxaaLuma(texture(uColorTex, vUv + vec2( invRes.x, -invRes.y)));
+
+    float lNS = lN + lS;
+    float lEW = lE + lW;
+    float subpixRcp = 1.0 / range;
+    float subpixNSWE = lNS + lEW;
+    float edgeH = abs(-2.0 * lW + lNW + lSW) + abs(-2.0 * lM + lNS) * 2.0 + abs(-2.0 * lE + lNE + lSE);
+    float edgeV = abs(-2.0 * lN + lNW + lNE) + abs(-2.0 * lM + lEW) * 2.0 + abs(-2.0 * lS + lSW + lSE);
+    bool isHorz = (edgeH >= edgeV);
+
+    float l1 = isHorz ? lS : lW;
+    float l2 = isHorz ? lN : lE;
+    float grad1 = abs(l1 - lM);
+    float grad2 = abs(l2 - lM);
+    bool is1Steep = (grad1 >= grad2);
+    float gradScaled = 0.25 * max(grad1, grad2);
+
+    float stepLen = isHorz ? invRes.y : invRes.x;
+    float lLocalAvg = 0.5 * ((is1Steep ? l1 : l2) + lM);
+    if (is1Steep) stepLen = -stepLen;
+
+    vec2 curUv = vUv;
+    if (isHorz) curUv.y += stepLen * 0.5;
+    else        curUv.x += stepLen * 0.5;
+
+    vec2 off = isHorz ? vec2(invRes.x, 0.0) : vec2(0.0, invRes.y);
+    vec2 uv1 = curUv - off;
+    vec2 uv2 = curUv + off;
+    float lEnd1 = fxaaLuma(texture(uColorTex, uv1)) - lLocalAvg;
+    float lEnd2 = fxaaLuma(texture(uColorTex, uv2)) - lLocalAvg;
+    bool reached1 = abs(lEnd1) >= gradScaled;
+    bool reached2 = abs(lEnd2) >= gradScaled;
+
+    for (int i = 0; i < 6; i++) {
+      if (reached1 && reached2) break;
+      float s = (i < 2) ? 1.0 : ((i < 4) ? 1.5 : 2.0);
+      if (!reached1) {
+        uv1 -= off * s;
+        lEnd1 = fxaaLuma(texture(uColorTex, uv1)) - lLocalAvg;
+        reached1 = abs(lEnd1) >= gradScaled;
+      }
+      if (!reached2) {
+        uv2 += off * s;
+        lEnd2 = fxaaLuma(texture(uColorTex, uv2)) - lLocalAvg;
+        reached2 = abs(lEnd2) >= gradScaled;
+      }
+    }
+
+    float dist1 = isHorz ? (vUv.x - uv1.x) : (vUv.y - uv1.y);
+    float dist2 = isHorz ? (uv2.x - vUv.x) : (uv2.y - vUv.y);
+    bool isDir1 = dist1 < dist2;
+    float distMin = min(dist1, dist2);
+    float edgeLen = max(dist1 + dist2, 1e-5);
+    float pxOff = -distMin / edgeLen + 0.5;
+
+    bool isMSmaller = lM < lLocalAvg;
+    bool goodSpan = ((isDir1 ? lEnd1 : lEnd2) < 0.0) != isMSmaller;
+    float finalOff = goodSpan ? pxOff : 0.0;
+
+    float subpixA = subpixNSWE * 2.0 + (lNW + lNE + lSW + lSE);
+    float subpixB = clamp(abs(subpixA * (1.0 / 12.0) - lM) * subpixRcp, 0.0, 1.0);
+    float subpixC = (-2.0 * subpixB + 3.0) * subpixB * subpixB;
+    float subpixOff = subpixC * subpixC * 0.65;
+    finalOff = max(finalOff, subpixOff);
+
+    vec2 finalUv = vUv;
+    if (isHorz) finalUv.y += finalOff * stepLen;
+    else        finalUv.x += finalOff * stepLen;
+    outRgb = texture(uColorTex, finalUv).rgb;
+  }
+
+  // Razor-thin split divider line drawn AFTER FXAA so it stays razor-crisp
   if (uCompareMode == 0) {
     float pxDist = abs(vUv.x - uSplitX) * uViewport.x;
     if (pxDist < 1.15) {
-      finalRgb = mix(finalRgb, vec3(0.95, 0.24, 0.34), 0.94);
+      outRgb = mix(outRgb, vec3(0.95, 0.24, 0.34), 0.94);
     } else if (pxDist < 2.6) {
-      finalRgb *= 0.62;
+      outRgb *= 0.62;
     }
   }
 
-  fragColor = vec4(finalRgb, 1.0);
+  fragColor = vec4(outRgb, 1.0);
 }
 `;
 
@@ -2375,6 +2494,7 @@ void main() {
     let shadowProg = null;
     let mirrorProg = null;
     let resolveProg = null;
+    let fxaaProg = null;
 
     let patchTex = null;
     let dotVao = null;
@@ -2388,6 +2508,9 @@ void main() {
     let gbufDepthTex = null;
     let gbufW = 0;
     let gbufH = 0;
+
+    let postFbo = null;
+    let postColorTex = null;
 
     let reflFbo = null;
     let reflColorTex = null;
@@ -2538,6 +2661,18 @@ void main() {
       gl.bindFramebuffer(gl.FRAMEBUFFER, reflFbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, reflColorTex, 0);
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, reflDepthRb);
+
+      // Post-resolve RGBA8 color+luma target for silky FXAA 3.11 pass
+      if (!postFbo) postFbo = gl.createFramebuffer();
+      if (!postColorTex) postColorTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, postColorTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cw, ch, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, postFbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, postColorTex, 0);
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
@@ -2855,11 +2990,18 @@ void main() {
         "uOctNormal", "uSliceActive", "uSliceNormal", "uSliceDist",
       ]);
 
+      fxaaProg = linkProgram(gl, FULLSCREEN_VERT_SRC, FXAA_FRAG_SRC, [
+        "uColorTex", "uViewport", "uCompareMode", "uSplitX",
+      ]);
+
       gl.useProgram(resolveProg.prog);
       gl.uniform1i(resolveProg.u.uGbufTex, 0);
       gl.uniform1i(resolveProg.u.uDepthTex, 1);
       gl.uniform1i(resolveProg.u.uShadowTex, 2);
       gl.uniform1i(resolveProg.u.uReflTex, 3);
+
+      gl.useProgram(fxaaProg.prog);
+      gl.uniform1i(fxaaProg.u.uColorTex, 0);
 
       gl.useProgram(dotProg.prog);
       gl.uniform1i(dotProg.u.uPatchTex, 0);
@@ -3286,8 +3428,8 @@ void main() {
         lastMaxTierS = 0;
       }
 
-      // 4. Full-screen Resolve (1px depth-aware gap close + identical PBR + AgX)
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      // 4. Full-screen Resolve -> postFbo (1px depth-aware gap close + identical PBR + AgX + luma)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, postFbo);
       gl.viewport(0, 0, cw, ch);
       gl.disable(gl.DEPTH_TEST);
       gl.disable(gl.SCISSOR_TEST);
@@ -3315,6 +3457,18 @@ void main() {
       gl.uniform3fv(resolveProg.u.uSliceNormal, sliceNormal);
       gl.uniform1f(resolveProg.u.uSliceDist, sliceDist);
 
+      gl.bindVertexArray(fsVao);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      // 5. High-Quality FXAA 3.11 Post-Pass -> screen (silky anti-aliased edges + crisp split line!)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, cw, ch);
+      gl.useProgram(fxaaProg.prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, postColorTex);
+      gl.uniform2f(fxaaProg.u.uViewport, cw, ch);
+      gl.uniform1i(fxaaProg.u.uCompareMode, compareIdx);
+      gl.uniform1f(fxaaProg.u.uSplitX, splitX);
       gl.bindVertexArray(fsVao);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
@@ -3413,6 +3567,8 @@ void main() {
           if (gbufFbo) gl.deleteFramebuffer(gbufFbo);
           if (gbufColorTex) gl.deleteTexture(gbufColorTex);
           if (gbufDepthTex) gl.deleteTexture(gbufDepthTex);
+          if (postFbo) gl.deleteFramebuffer(postFbo);
+          if (postColorTex) gl.deleteTexture(postColorTex);
           if (reflFbo) gl.deleteFramebuffer(reflFbo);
           if (reflColorTex) gl.deleteTexture(reflColorTex);
           if (reflDepthRb) gl.deleteRenderbuffer(reflDepthRb);
@@ -3424,6 +3580,7 @@ void main() {
           if (shadowProg) gl.deleteProgram(shadowProg.prog);
           if (mirrorProg) gl.deleteProgram(mirrorProg.prog);
           if (resolveProg) gl.deleteProgram(resolveProg.prog);
+          if (fxaaProg) gl.deleteProgram(fxaaProg.prog);
         }
         root.remove();
       },
