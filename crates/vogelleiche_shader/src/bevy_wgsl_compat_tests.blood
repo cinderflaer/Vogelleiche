@@ -1,0 +1,121 @@
+namespace vogelleiche_shader
+
+test "wgsl verbatim @builtin(instance_index), ptr<function, T>, swizzle/component assign, and matrix column indexing" {
+    let vert_src = """
+#import bevy_pbr::{
+    mesh_bindings::mesh,
+    mesh_functions,
+    mesh_view_bindings::{view, globals, lights},
+    forward_io::{Vertex, VertexOutput},
+    view_transformations::position_world_to_clip,
+}
+
+fn apply_bias(acc: ptr<function, f32>, delta: f32) {
+    *acc += delta;
+}
+
+@vertex
+fn vertex(in: Vertex, @builtin(instance_index) inst: u32) -> VertexOutput {
+    var out: VertexOutput;
+    let wfl = mesh_functions::get_world_from_local(inst);
+    var world_pos = mesh_functions::mesh_position_local_to_world(wfl, vec4<f32>(in.position, 1.0));
+    var offset: f32 = 0.0;
+    apply_bias(&offset, f32(inst) * 0.25);
+    world_pos.y -= offset;
+    let right = view.world_from_view[0].xyz;
+    let up = view.world_from_view[1].xyz;
+    let shifted = world_pos.xyz + right * 0.1 + up * 0.05;
+    out.world_position = vec4<f32>(shifted, 1.0);
+    out.position = position_world_to_clip(shifted);
+    out.position.z = min(out.position.z, 1.0);
+    out.world_normal = mesh_functions::mesh_normal_local_to_world(in.normal, inst);
+    out.uv = in.uv;
+    out.color = in.color;
+    out.uv_b = in.uv_b;
+    return out;
+}
+"""
+    let pp = ShaderPreprocessor.with_bevy_pbr_defaults()
+    let defs = bevy_default_shader_defs()
+    let spv = compile_wgsl_stage_with_preprocessor(vert_src, .Vertex, pp, defs.view_of())?
+    let h = validate_spirv(spv.view_of())?
+    assert(h.magic == SPIRV_MAGIC && h.version == SPIRV_VERSION_1_3 && h.has_entry_point)
+    assert(spv.len() > 200)
+}
+
+test "wgsl verbatim 4-cascade CSM Vogel-disk PCF fetch_directional_shadow and prepass_depth" {
+    let frag_src = """
+#import bevy_pbr::{
+    mesh_view_bindings::{view, lights},
+    forward_io::{VertexOutput, FragmentOutput},
+    shadows,
+    prepass_utils,
+}
+
+@group(#{MATERIAL_BIND_GROUP}) @binding(0) var albedo_tex: texture_2d_array<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(1) var albedo_samp: sampler;
+
+@fragment
+fn fragment(in: VertexOutput) -> FragmentOutput {
+    var out: FragmentOutput;
+    let mips = i32(textureNumLevels(albedo_tex));
+    let view_z = dot(vec4<f32>(
+        view.view_from_world[0].z,
+        view.view_from_world[1].z,
+        view.view_from_world[2].z,
+        view.view_from_world[3].z,
+    ), in.world_position);
+    let shadow = shadows::fetch_directional_shadow(0u, in.world_position, normalize(in.world_normal), view_z);
+    let scene_d = prepass_utils::prepass_depth(in.position, 0u);
+    let in_bounds = all(in.uv >= vec2<f32>(0.0)) && all(in.uv <= vec2<f32>(1.0));
+    let any_hi = any(in.color.rgb > vec3<f32>(0.9));
+    let tex = textureSampleLevel(albedo_tex, albedo_samp, in.uv, 0, f32(max(mips - 1, 0)));
+    var rgb = tex.rgb * (0.25 + 0.75 * shadow);
+    if !in_bounds || any_hi {
+        rgb *= 0.8;
+    }
+    var i: u32 = 0u;
+    while i < lights.n_directional_lights && i < 1u {
+        rgb += lights.directional_lights[i].color.rgb * 0.001;
+        i += 1u;
+    }
+    rgb += vec3<f32>(scene_d * 0.001);
+    out.color = vec4<f32>(rgb, 1.0);
+    return out;
+}
+"""
+    let pp = ShaderPreprocessor.with_bevy_pbr_defaults()
+    let defs = bevy_default_shader_defs()
+    let spv = compile_wgsl_stage_with_preprocessor(frag_src, .Fragment, pp, defs.view_of())?
+    let h = validate_spirv(spv.view_of())?
+    assert(h.magic == SPIRV_MAGIC && h.version == SPIRV_VERSION_1_3 && h.has_entry_point)
+    assert(spv.len() > 200)
+}
+
+test "wgsl verbatim parenthesis-free if/while, grouped boolean cond, and nested helper early return" {
+    let frag_src = """
+fn piecewise(x: f32) -> f32 {
+    if x < 0.0 {
+        return 0.0;
+    }
+    if (x >= 0.0 && x < 0.5) || x > 2.0 {
+        return 0.5;
+    }
+    return 1.0;
+}
+
+@fragment
+fn fragment(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    var acc: f32 = 0.0;
+    var k: i32 = 0;
+    while k < 4 {
+        acc += piecewise(uv.x + f32(k) * 0.25);
+        k += 1;
+    }
+    return vec4<f32>(acc * 0.25, uv.y, 0.0, 1.0);
+}
+"""
+    let spv = compile_wgsl_stage(frag_src, .Fragment)?
+    let h = validate_spirv(spv.view_of())?
+    assert(h.magic == SPIRV_MAGIC && h.has_entry_point)
+}
