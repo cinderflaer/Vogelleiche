@@ -1232,10 +1232,18 @@ static int vl_sg_execute_frame(VLContext* c, VLSceneGraphState* st,
                                const uint8_t* custom_ubos, uint32_t custom_ubos_len,
                                uint32_t custom_count,
                                VLSgStats* out_stats) {
-    if (frame_ubo_len < VL_SG_FRAME_UBO_SIZE || post_ubo_len < 128u || mat_count > VL_SG_MAX_MATERIALS) {
+    if (!frame_ubo || !post_ubo || !bloom_params4 || !pass_flags ||
+        frame_ubo_len < VL_SG_FRAME_UBO_SIZE || post_ubo_len < 128u || mat_count > VL_SG_MAX_MATERIALS) {
+        return VL_VK_ERR_INVALID_ARG;
+    }
+    if ((mat_count > 0u && !mats) || (mesh_count > 0u && !meshes) || (draw_count > 0u && !draws)) {
         return VL_VK_ERR_INVALID_ARG;
     }
     if (custom_count > VL_SG_MAX_CUSTOM_DRAWS) return VL_VK_ERR_CAPACITY;
+    if (custom_count > 0u && (!custom_pipe_ids || !custom_meta)) return VL_VK_ERR_INVALID_ARG;
+    uint64_t uploaded_vbytes = (verts && verts_len > 0u) ? (uint64_t)verts_len : 0u;
+    uint64_t uploaded_icount = (indices && index_count > 0u) ? (uint64_t)index_count : 0u;
+    if ((uint64_t)index_count > (UINT32_MAX / 4u)) return VL_VK_ERR_INVALID_ARG;
 
     int rc = vl_sg_ensure_targets(c, st, out_w, out_h);
     if (rc != VL_VK_OK) return rc;
@@ -1344,29 +1352,38 @@ static int vl_sg_execute_frame(VLContext* c, VLSceneGraphState* st,
     memcpy(st->post_ubo.mapped, post_copy, 128u);
 
     /* Upload custom WGSL draw slots BEFORE command recording. */
-    uint32_t ubo_cursor = 0u;
+    uint64_t ubo_cursor = 0u;
     for (uint32_t ci = 0; ci < custom_count; ci++) {
         uint32_t pid = custom_pipe_ids[ci];
         if (pid == 0u || pid > VL_SG_MAX_CUSTOM_PIPES || !st->custom_pipes[pid].in_use) continue;
         VLSgCustomSlot* sl = &st->custom_slots[ci];
         const uint32_t* m = &custom_meta[ci * 6u];
-        uint32_t voff = m[0], vlen = m[1], ioff = m[2], icnt = m[3];
-        uint32_t u_vlen = m[4], u_mlen = m[5];
-        if (vlen > 0u && custom_vbuf) {
-            rc = vl_ensure_buffer(c, &sl->vbuf, vlen, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        uint64_t voff = m[0], vlen = m[1], ioff = m[2], icnt = m[3];
+        uint64_t u_vlen = m[4], u_mlen = m[5];
+        if (vlen > 0u) {
+            if (!custom_vbuf || voff > (uint64_t)custom_vbuf_len || vlen > (uint64_t)custom_vbuf_len - voff) {
+                return VL_VK_ERR_INVALID_ARG;
+            }
+            rc = vl_ensure_buffer(c, &sl->vbuf, (uint32_t)vlen, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
             if (rc != VL_VK_OK) return rc;
-            memcpy(sl->vbuf.mapped, custom_vbuf + voff, vlen);
+            memcpy(sl->vbuf.mapped, custom_vbuf + voff, (size_t)vlen);
         }
-        if (icnt > 0u && custom_ibuf) {
-            rc = vl_ensure_buffer(c, &sl->ibuf, icnt * 4u, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        if (icnt > 0u) {
+            if (!custom_ibuf || ioff > (uint64_t)custom_ibuf_len || icnt > (uint64_t)custom_ibuf_len - ioff || icnt > (UINT32_MAX / 4u)) {
+                return VL_VK_ERR_INVALID_ARG;
+            }
+            rc = vl_ensure_buffer(c, &sl->ibuf, (uint32_t)(icnt * 4u), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
             if (rc != VL_VK_OK) return rc;
-            memcpy(sl->ibuf.mapped, custom_ibuf + ioff, icnt * 4u);
+            memcpy(sl->ibuf.mapped, custom_ibuf + ioff, (size_t)(icnt * 4u));
         }
-        uint32_t view_sz = u_vlen > 0u ? u_vlen : VL_SG_FRAME_UBO_SIZE;
+        int use_custom_view = (u_vlen > 0u && custom_ubos &&
+                               ubo_cursor <= (uint64_t)custom_ubos_len &&
+                               u_vlen <= (uint64_t)custom_ubos_len - ubo_cursor);
+        uint32_t view_sz = use_custom_view ? (uint32_t)u_vlen : VL_SG_FRAME_UBO_SIZE;
         rc = vl_ensure_buffer(c, &sl->view_ubo, view_sz, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         if (rc != VL_VK_OK) return rc;
-        if (u_vlen > 0u && custom_ubos && ubo_cursor + u_vlen <= custom_ubos_len) {
-            memcpy(sl->view_ubo.mapped, custom_ubos + ubo_cursor, u_vlen);
+        if (use_custom_view) {
+            memcpy(sl->view_ubo.mapped, custom_ubos + ubo_cursor, (size_t)u_vlen);
             ubo_cursor += u_vlen;
         } else {
             memcpy(sl->view_ubo.mapped, frame_ubo, VL_SG_FRAME_UBO_SIZE);
@@ -1377,11 +1394,14 @@ static int vl_sg_execute_frame(VLContext* c, VLSceneGraphState* st,
         rc = vl_ensure_buffer(c, &sl->lights_ubo, 64u, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         if (rc != VL_VK_OK) return rc;
         memset(sl->lights_ubo.mapped, 0, 64u);
-        uint32_t mesh_sz = u_mlen > 0u ? u_mlen : 64u;
+        int use_custom_mesh = (u_mlen > 0u && custom_ubos &&
+                               ubo_cursor <= (uint64_t)custom_ubos_len &&
+                               u_mlen <= (uint64_t)custom_ubos_len - ubo_cursor);
+        uint32_t mesh_sz = use_custom_mesh ? (uint32_t)u_mlen : 64u;
         rc = vl_ensure_buffer(c, &sl->mesh_ubo, mesh_sz, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         if (rc != VL_VK_OK) return rc;
-        if (u_mlen > 0u && custom_ubos && ubo_cursor + u_mlen <= custom_ubos_len) {
-            memcpy(sl->mesh_ubo.mapped, custom_ubos + ubo_cursor, u_mlen);
+        if (use_custom_mesh) {
+            memcpy(sl->mesh_ubo.mapped, custom_ubos + ubo_cursor, (size_t)u_mlen);
             ubo_cursor += u_mlen;
         } else {
             float idm[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
@@ -1426,19 +1446,21 @@ static int vl_sg_execute_frame(VLContext* c, VLSceneGraphState* st,
         rpbi.renderArea.extent.height = st->h;
         rpbi.clearValueCount = 1u; rpbi.pClearValues = &dclear;
         g_vk.vkCmdBeginRenderPass(cmd, &rpbi, 0);
-        if (en_pre) {
+            if (en_pre && st->vbuf.buf && st->ibuf.buf) {
             VkViewport vp = { 0.0f, 0.0f, (float)st->w, (float)st->h, 0.0f, 1.0f };
             VkRect2D sc = { {0, 0}, { st->w, st->h } };
             g_vk.vkCmdSetViewport(cmd, 0u, 1u, &vp);
             g_vk.vkCmdSetScissor(cmd, 0u, 1u, &sc);
             g_vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->scene_pl, 0u, 1u, &st->g0_ds, 0u, NULL);
-            if (st->ibuf.buf) g_vk.vkCmdBindIndexBuffer(cmd, st->ibuf.buf, 0, VK_INDEX_TYPE_UINT32);
+            g_vk.vkCmdBindIndexBuffer(cmd, st->ibuf.buf, 0, VK_INDEX_TYPE_UINT32);
             for (uint32_t d = 0; d < draw_count; d++) {
                 const VLSgDrawCmd* dc = &draws[d];
                 if (!dc->visible || dc->instance_count == 0u || dc->mesh_idx >= mesh_count || dc->material_idx >= mat_count) continue;
                 const VLSgMatDesc* mat = &mats[dc->material_idx];
                 const VLSgMeshSpan* ms = &meshes[dc->mesh_idx];
-                if (ms->index_count == 0u) continue;
+                if (ms->index_count == 0u || (uint64_t)ms->vert_byte_offset >= uploaded_vbytes ||
+                    (uint64_t)ms->index_offset > uploaded_icount ||
+                    (uint64_t)ms->index_count > uploaded_icount - (uint64_t)ms->index_offset) continue;
                 g_vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mat->double_sided ? st->depth_pipe_2s : st->depth_pipe);
                 g_vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->scene_pl, 1u, 1u, &st->mat_ds[dc->material_idx], 0u, NULL);
                 VkDeviceSize voff = ms->vert_byte_offset;
@@ -1470,18 +1492,20 @@ static int vl_sg_execute_frame(VLContext* c, VLSceneGraphState* st,
             rpbi.renderArea.extent.height = VL_SG_CSM_RES;
             rpbi.clearValueCount = 1u; rpbi.pClearValues = &dclear;
             g_vk.vkCmdBeginRenderPass(cmd, &rpbi, 0);
-            if (en_csm) {
+            if (en_csm && st->vbuf.buf && st->ibuf.buf) {
                 g_vk.vkCmdSetViewport(cmd, 0u, 1u, &cvp);
                 g_vk.vkCmdSetScissor(cmd, 0u, 1u, &csc);
                 g_vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->csm_pipe);
                 g_vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->scene_pl, 0u, 1u, &st->g0_ds, 0u, NULL);
-                if (st->ibuf.buf) g_vk.vkCmdBindIndexBuffer(cmd, st->ibuf.buf, 0, VK_INDEX_TYPE_UINT32);
+                g_vk.vkCmdBindIndexBuffer(cmd, st->ibuf.buf, 0, VK_INDEX_TYPE_UINT32);
                 for (uint32_t d = 0; d < draw_count; d++) {
                     const VLSgDrawCmd* dc = &draws[d];
                     if (!dc->visible || !dc->casts_shadows || dc->instance_count == 0u || dc->mesh_idx >= mesh_count || dc->material_idx >= mat_count) continue;
                     const VLSgMatDesc* mat = &mats[dc->material_idx];
                     const VLSgMeshSpan* ms = &meshes[dc->mesh_idx];
-                    if (ms->index_count == 0u) continue;
+                    if (ms->index_count == 0u || (uint64_t)ms->vert_byte_offset >= uploaded_vbytes ||
+                        (uint64_t)ms->index_offset > uploaded_icount ||
+                        (uint64_t)ms->index_count > uploaded_icount - (uint64_t)ms->index_offset) continue;
                     g_vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->scene_pl, 1u, 1u, &st->mat_ds[dc->material_idx], 0u, NULL);
                     VkDeviceSize voff = ms->vert_byte_offset;
                     g_vk.vkCmdBindVertexBuffers(cmd, 0u, 1u, &st->vbuf.buf, &voff);
@@ -1522,13 +1546,16 @@ static int vl_sg_execute_frame(VLContext* c, VLSceneGraphState* st,
         g_vk.vkCmdSetViewport(cmd, 0u, 1u, &vp);
         g_vk.vkCmdSetScissor(cmd, 0u, 1u, &sc);
         g_vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->scene_pl, 0u, 1u, &st->g0_ds, 0u, NULL);
-        if (st->ibuf.buf) g_vk.vkCmdBindIndexBuffer(cmd, st->ibuf.buf, 0, VK_INDEX_TYPE_UINT32);
+        if (st->vbuf.buf && st->ibuf.buf) {
+        g_vk.vkCmdBindIndexBuffer(cmd, st->ibuf.buf, 0, VK_INDEX_TYPE_UINT32);
         for (uint32_t d = 0; d < draw_count; d++) {
             const VLSgDrawCmd* dc = &draws[d];
             if (!dc->visible || dc->instance_count == 0u || dc->mesh_idx >= mesh_count || dc->material_idx >= mat_count) continue;
             const VLSgMatDesc* mat = &mats[dc->material_idx];
             const VLSgMeshSpan* ms = &meshes[dc->mesh_idx];
-            if (ms->index_count == 0u) continue;
+            if (ms->index_count == 0u || (uint64_t)ms->vert_byte_offset >= uploaded_vbytes ||
+                (uint64_t)ms->index_offset > uploaded_icount ||
+                (uint64_t)ms->index_count > uploaded_icount - (uint64_t)ms->index_offset) continue;
             g_vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mat->double_sided ? st->pbr_pipe_2s : st->pbr_pipe);
             g_vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st->scene_pl, 1u, 1u, &st->mat_ds[dc->material_idx], 0u, NULL);
             VkDeviceSize voff = ms->vert_byte_offset;
@@ -1544,6 +1571,7 @@ static int vl_sg_execute_frame(VLContext* c, VLSceneGraphState* st,
             stats.main_draws++;
             stats.total_instances += dc->instance_count;
             if (dc->skin_enabled) stats.skinned_draws++;
+        }
         }
 
         if (en_sky) {
