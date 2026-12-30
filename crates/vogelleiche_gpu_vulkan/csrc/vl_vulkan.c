@@ -1606,6 +1606,7 @@ typedef struct {
     void*                 r2;
     void*                 mote;
     void*                 rt;
+    void*                 rt_pathtracer;
     void*                 bloodtide;
     void*                 aether;
     void*                 svg3d;
@@ -1714,6 +1715,7 @@ static void vl_cleanup_p34_slot(VLContext* c);
 static void vl_cleanup_r2_slot(VLContext* c);
 static void vl_cleanup_mote_slot(VLContext* c);
 static void vl_cleanup_rt_slot(VLContext* c);
+static void vl_cleanup_rt_pathtracer_slot(VLContext* c);
 static void vl_cleanup_bloodtide_slot(VLContext* c);
 static void vl_cleanup_aether_slot(VLContext* c);
 static void vl_cleanup_svg3d_slot(VLContext* c);
@@ -3608,6 +3610,7 @@ static void vl_cleanup_ctx_slot(VLContext* c) {
         if (c->staging_upload_mem)    g_vk.vkFreeMemory(c->device, c->staging_upload_mem, NULL);
         vl_destroy_buffer(c->device, &c->shadow_ubo_buf);
         /* Phase 3 & 4 + R2 + Mote + RT cleanup */
+        vl_cleanup_rt_pathtracer_slot(c);
         vl_cleanup_rt_slot(c);
         vl_cleanup_mote_slot(c);
         vl_cleanup_bloodtide_slot(c);
@@ -6163,6 +6166,7 @@ int32_t vl_vk_render_frame_p2(uint64_t handle,
 #include "vl_vulkan_r2.inc"
 #include "vl_vulkan_mote.inc"
 #include "vl_vulkan_rt.inc"
+#include "vl_vulkan_rt_pathtracer.inc"
 #include "vl_vulkan_bloodtide.inc"
 
 #include "vl_vulkan_aether.inc"

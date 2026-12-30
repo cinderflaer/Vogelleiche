@@ -1,0 +1,248 @@
+namespace vogelleiche_gpu_vulkan
+
+priv fn rtpt_push_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn rtpt_pack_identity_instance(blas_id: u64, custom_id: u32, mask: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64)
+    rtpt_push_f32(mut b, 1.0); rtpt_push_f32(mut b, 0.0); rtpt_push_f32(mut b, 0.0); rtpt_push_f32(mut b, 0.0)
+    rtpt_push_f32(mut b, 0.0); rtpt_push_f32(mut b, 1.0); rtpt_push_f32(mut b, 0.0); rtpt_push_f32(mut b, 0.0)
+    rtpt_push_f32(mut b, 0.0); rtpt_push_f32(mut b, 0.0); rtpt_push_f32(mut b, 1.0); rtpt_push_f32(mut b, 0.0)
+    b.push_u32_le((custom_id & 0x00FFFFFF) | ((mask & 0xFF) << 24))
+    b.push_u32_le(0)
+    b.push_u64_le(blas_id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rtpt_append_quad(
+    mut verts: Vec<f32>,
+    mut indices: Vec<u32>,
+    mut tri_nrms: Vec<f32>,
+    v0: vogelleiche_math.Vec3,
+    v1: vogelleiche_math.Vec3,
+    v2: vogelleiche_math.Vec3,
+    v3: vogelleiche_math.Vec3,
+    nrm: vogelleiche_math.Vec3,
+    mat_id: u32,
+) {
+    let base = (verts.len() / 3).to_u32()
+    verts.push(v0.x); verts.push(v0.y); verts.push(v0.z)
+    verts.push(v1.x); verts.push(v1.y); verts.push(v1.z)
+    verts.push(v2.x); verts.push(v2.y); verts.push(v2.z)
+    verts.push(v3.x); verts.push(v3.y); verts.push(v3.z)
+    indices.push(base); indices.push(base + 1); indices.push(base + 2)
+    indices.push(base); indices.push(base + 2); indices.push(base + 3)
+    let mf = mat_id.to_f32()
+    tri_nrms.push(nrm.x); tri_nrms.push(nrm.y); tri_nrms.push(nrm.z); tri_nrms.push(mf)
+    tri_nrms.push(nrm.x); tri_nrms.push(nrm.y); tri_nrms.push(nrm.z); tri_nrms.push(mf)
+}
+
+priv fn rtpt_luma(rad_v4: [f32], pid: u64) -> f32 {
+    let i = pid * 4
+    0.2126 * rad_v4[i] + 0.7152 * rad_v4[i + 1] + 0.0722 * rad_v4[i + 2]
+}
+
+priv fn rtpt_spatial_variance(rad_v4: [f32], w: u32, h: u32) -> f32 {
+    let n = (w * h).to_u64()
+    if n == 0 {
+        return 0.0
+    }
+    let sum: f32 = 0.0
+    for i in 0..n {
+        sum = sum + rtpt_luma(rad_v4, i)
+    }
+    let mean = sum / n.to_f32()
+    let var_sum: f32 = 0.0
+    for i in 0..n {
+        let d = rtpt_luma(rad_v4, i) - mean
+        var_sum = var_sum + d * d
+    }
+    var_sum / n.to_f32()
+}
+
+test "vulkan realtime multi-bounce pathtracer and svgf denoiser hardware verification" {
+    let require_val = provide { std.sys.Host } { rt_test_require_val() }
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            if require_val { assert(false) }
+            return
+        }
+        let ctx = VulkanContext.create_with_validation(.HighPerformance, 64, 64, true) catch {
+            _ => { assert(false); return }
+        }
+        defer { ctx.destroy() }
+
+        if !ctx.supports_hardware_ray_tracing() {
+            assert((try ctx.init_realtime_pathtracer()).is_err())
+            if require_val { assert(ctx.validation_layer_active()) }
+            assert(ctx.validation_error_count() == 0)
+            return
+        }
+
+        // Open-top Cornell box [-2, 2] x [-2, 2] x [-2, 2]
+        // Mat 0: white diffuse, Mat 1: red left wall, Mat 2: green right wall, Mat 3: metal box
+        let verts: Vec<f32> = Vec.new()
+        let indices: Vec<u32> = Vec.new()
+        let tri_nrms: Vec<f32> = Vec.new()
+
+        // Floor (y = -2, white)
+        rtpt_append_quad(
+            mut verts, mut indices, mut tri_nrms,
+            vogelleiche_math.Vec3.new(-2.0, -2.0,  2.0),
+            vogelleiche_math.Vec3.new( 2.0, -2.0,  2.0),
+            vogelleiche_math.Vec3.new( 2.0, -2.0, -2.0),
+            vogelleiche_math.Vec3.new(-2.0, -2.0, -2.0),
+            vogelleiche_math.Vec3.new(0.0, 1.0, 0.0),
+            0,
+        )
+        // Back wall (z = -2, white)
+        rtpt_append_quad(
+            mut verts, mut indices, mut tri_nrms,
+            vogelleiche_math.Vec3.new(-2.0, -2.0, -2.0),
+            vogelleiche_math.Vec3.new( 2.0, -2.0, -2.0),
+            vogelleiche_math.Vec3.new( 2.0,  2.0, -2.0),
+            vogelleiche_math.Vec3.new(-2.0,  2.0, -2.0),
+            vogelleiche_math.Vec3.new(0.0, 0.0, 1.0),
+            0,
+        )
+        // Left wall (x = -2, red)
+        rtpt_append_quad(
+            mut verts, mut indices, mut tri_nrms,
+            vogelleiche_math.Vec3.new(-2.0, -2.0,  2.0),
+            vogelleiche_math.Vec3.new(-2.0, -2.0, -2.0),
+            vogelleiche_math.Vec3.new(-2.0,  2.0, -2.0),
+            vogelleiche_math.Vec3.new(-2.0,  2.0,  2.0),
+            vogelleiche_math.Vec3.new(1.0, 0.0, 0.0),
+            1,
+        )
+        // Right wall (x = +2, green)
+        rtpt_append_quad(
+            mut verts, mut indices, mut tri_nrms,
+            vogelleiche_math.Vec3.new(2.0, -2.0, -2.0),
+            vogelleiche_math.Vec3.new(2.0, -2.0,  2.0),
+            vogelleiche_math.Vec3.new(2.0,  2.0,  2.0),
+            vogelleiche_math.Vec3.new(2.0,  2.0, -2.0),
+            vogelleiche_math.Vec3.new(-1.0, 0.0, 0.0),
+            2,
+        )
+        // Center pedestal front face (white matte box)
+        rtpt_append_quad(
+            mut verts, mut indices, mut tri_nrms,
+            vogelleiche_math.Vec3.new(-0.7, -2.0, -0.3),
+            vogelleiche_math.Vec3.new( 0.7, -2.0, -0.3),
+            vogelleiche_math.Vec3.new( 0.7, -0.6, -0.3),
+            vogelleiche_math.Vec3.new(-0.7, -0.6, -0.3),
+            vogelleiche_math.Vec3.new(0.0, 0.0, 1.0),
+            0,
+        )
+
+        let mats: Vec<vogelleiche_solari.PathtracerMaterial> = [
+            vogelleiche_solari.PathtracerMaterial.diffuse(vogelleiche_math.Vec3.new(0.82, 0.82, 0.82)),
+            vogelleiche_solari.PathtracerMaterial.diffuse(vogelleiche_math.Vec3.new(0.95, 0.06, 0.06)),
+            vogelleiche_solari.PathtracerMaterial.diffuse(vogelleiche_math.Vec3.new(0.06, 0.95, 0.06)),
+            vogelleiche_solari.PathtracerMaterial.metal(vogelleiche_math.Vec3.new(0.9, 0.9, 0.95), 0.15),
+        ]
+        let mat_v4 = vogelleiche_solari.pack_pathtracer_materials(mats.view_of())
+
+        let blas_id = ctx.rt_create_blas(verts.view_of(), indices.view_of()) catch {
+            _ => { assert(false); return }
+        }
+        let inst = rtpt_pack_identity_instance(blas_id, 0, 0xFF)
+        ctx.rt_build_tlas(inst.view_of(), 1) catch {
+            _ => { assert(false); return }
+        }
+
+        ctx.init_realtime_pathtracer() catch {
+            _ => { assert(false); return }
+        }
+
+        let w: u32 = 64
+        let h: u32 = 64
+        let base_cfg = vogelleiche_solari.RealtimePathtracerConfig {
+            width: w
+            height: h
+            max_bounces: 1
+            frame_index: 0
+            camera_pos: vogelleiche_math.Vec3.new(0.0, 0.0, 4.4)
+            tan_half_fov: 0.58
+            camera_forward: vogelleiche_math.Vec3.new(0.0, 0.0, -1.0)
+            aspect: 1.0
+            camera_right: vogelleiche_math.Vec3.new(1.0, 0.0, 0.0)
+            exposure: 1.0
+            camera_up: vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+            samples_per_pixel: 1
+            sun_direction: vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+            sun_intensity: 4.0
+            sun_color: vogelleiche_math.Vec3.new(1.0, 1.0, 1.0)
+            sky_zenith: vogelleiche_math.Vec3.new(0.6, 0.75, 1.0)
+            sky_intensity: 1.2
+            sky_horizon: vogelleiche_math.Vec3.new(0.9, 0.92, 0.95)
+        }
+        let svgf_rst = vogelleiche_solari.SvgfDenoiserConfig {
+            temporal_alpha: 0.1
+            reset_history: true
+            depth_sigma: 0.1
+            normal_sigma: 64.0
+            luminance_sigma: 4.0
+            atrous_iterations: 3
+            exposure: 1.0
+            tonemap_mode: .Aces
+        }
+
+        // 1-bounce baseline
+        let cfg1 = vogelleiche_solari.RealtimePathtracerConfig { max_bounces: 1, frame_index: 1, ..base_cfg }
+        let (rgba1, raw1, _den1, _st1) = ctx.render_realtime_pathtracer_frame_with_readback(
+            cfg1, svgf_rst, tri_nrms.view_of(), mat_v4.view_of(),
+        ) catch {
+            _ => { assert(false); return }
+        }
+        assert(rgba1.len() == (w * h * 4).to_u64())
+
+        // 3-bounce multi-bounce frame (reset history to compare raw 1 vs raw 3 cleanly)
+        let cfg3 = vogelleiche_solari.RealtimePathtracerConfig { max_bounces: 3, frame_index: 1, ..base_cfg }
+        let (rgba3, raw3, den3, st3) = ctx.render_realtime_pathtracer_frame_with_readback(
+            cfg3, svgf_rst, tri_nrms.view_of(), mat_v4.view_of(),
+        ) catch {
+            _ => { assert(false); return }
+        }
+        assert(rgba3.len() == (w * h * 4).to_u64())
+        assert(st3.draw_calls == 6)
+
+        // Compare mean luminance across entire frame: 3-bounce must be brighter than 1-bounce
+        let total = (w * h).to_u64()
+        let sum1: f32 = 0.0
+        let sum3: f32 = 0.0
+        for i in 0..total {
+            sum1 = sum1 + rtpt_luma(raw1.view_of(), i)
+            sum3 = sum3 + rtpt_luma(raw3.view_of(), i)
+        }
+        let mean1 = sum1 / total.to_f32()
+        let mean3 = sum3 / total.to_f32()
+        assert(mean3 > mean1 + 0.02)
+
+        // SVGF temporal + 3-pass A-Trous variance reduction across 4 frames
+        let svgf_acc = vogelleiche_solari.SvgfDenoiserConfig { reset_history: false, ..svgf_rst }
+        let last_raw = raw3
+        let last_den = den3
+        for f in 2..6 {
+            let cf = vogelleiche_solari.RealtimePathtracerConfig { max_bounces: 3, frame_index: f.to_u32(), ..base_cfg }
+            let (_r, rw, dn, _st) = ctx.render_realtime_pathtracer_frame_with_readback(
+                cf, svgf_acc, tri_nrms.view_of(), mat_v4.view_of(),
+            ) catch {
+                _ => { assert(false); return }
+            }
+            last_raw = move rw
+            last_den = move dn
+        }
+        let raw_var = rtpt_spatial_variance(last_raw.view_of(), w, h)
+        let den_var = rtpt_spatial_variance(last_den.view_of(), w, h)
+        assert(den_var < raw_var)
+
+        ctx.rt_destroy_blas(blas_id) catch {
+            _ => { assert(false); return }
+        }
+        if require_val { assert(ctx.validation_layer_active()) }
+        assert(ctx.validation_error_count() == 0)
+    }
+}
