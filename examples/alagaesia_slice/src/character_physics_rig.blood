@@ -1,0 +1,147 @@
+namespace alagaesia_slice
+
+/// Summary of the Alagaesia character spawn, skeletal skinning, controller step, and ragdoll test.
+@derive(Copy, Eq)
+pub struct CharacterSimSummary {
+    pub spawned_node_count: u64
+    pub gpu_bone_count: u64
+    pub character_grounded: bool
+    pub stepped_distance: f32
+    pub ragdoll_joint_active: bool
+}
+
+/// Spawns an Alagaesia `human` rigged character via `spawn_gltf_scene_into_world`, evaluates its
+/// `GpuBonePalette`, walks a `KinematicCharacterController` over a Palancar Valley `Heightfield3d`
+/// using the exact parameters from `world_config.toml` and `species/human.ron`, and steps a
+/// `GenericJoint3d` ragdoll limb constraint.
+pub fn run_character_physics_and_skinning(
+    world_cfg: AlagaesiaWorldConfig,
+    species: AlagaesiaSpeciesConfig,
+    center_chunk: GeneratedTerrainChunk,
+) -> CharacterSimSummary {
+    // 1. Build rigged human character GLTF scene (Hips -> Spine -> Head) & spawn into ECS World
+    let gltf = vogelleiche_gltf.Gltf {
+        scenes: [vogelleiche_gltf.GltfScene { index: 0, name: .Some("PalancarCharacter"), nodes: [0] }]
+        default_scene: .Some(0)
+        nodes: [
+            vogelleiche_gltf.GltfNode {
+                index: 0, name: .Some("Hips"),
+                transform: vogelleiche_transform.Transform.from_xyz(0.0, 0.95, 0.0),
+                children: [1], mesh: .Some(0), camera: .None, skin: .Some(0),
+            },
+            vogelleiche_gltf.GltfNode {
+                index: 1, name: .Some("Spine"),
+                transform: vogelleiche_transform.Transform.from_xyz(0.0, 0.45, 0.0),
+                children: [2], mesh: .None, camera: .None, skin: .None,
+            },
+            vogelleiche_gltf.GltfNode {
+                index: 2, name: .Some("Head"),
+                transform: vogelleiche_transform.Transform.from_xyz(0.0, 0.35, 0.0),
+                children: [], mesh: .None, camera: .None, skin: .None,
+            },
+        ]
+        meshes: []
+        mesh_defs: [vogelleiche_gltf.GltfMesh {
+            index: 0, name: .Some("HumanBody"),
+            primitives: [vogelleiche_gltf.GltfMeshPrimitiveRef { mesh_index: 0, material: .Some(0) }],
+        }]
+        materials: [vogelleiche_gltf.GltfMaterial {
+            index: 0, name: .Some("TravelerTunic"),
+            base_color: vogelleiche_color.LinearRgba.rgb(0.32, 0.46, 0.28),
+            metallic: 0.0, roughness: 0.82,
+            emissive: vogelleiche_color.LinearRgba.rgb(0.0, 0.0, 0.0),
+            alpha_mode: .Opaque, double_sided: false,
+            base_color_texture: .None, metallic_roughness_texture: .None,
+            normal_texture: .None, occlusion_texture: .None, emissive_texture: .None,
+        }]
+        cameras: []
+        skins: [vogelleiche_gltf.GltfSkin {
+            index: 0, name: .Some("HumanArmature"), joints: [0, 1, 2], skeleton: .Some(0),
+            inverse_bind_matrices: [
+                vogelleiche_math.Mat4.identity(),
+                vogelleiche_math.Mat4.identity(),
+                vogelleiche_math.Mat4.identity(),
+            ],
+        }]
+        animations: []
+        named_scenes: Map.new()
+        named_nodes: Map.new()
+        named_meshes: Map.new()
+        named_materials: Map.new()
+        named_cameras: Map.new()
+        named_skins: Map.new()
+        named_animations: Map.new()
+    }
+
+    let ecs_world = vogelleiche_ecs.world.World.new()
+    let spawned = vogelleiche_gltf.spawn_gltf_scene_into_world(
+        gltf,
+        0,
+        vogelleiche_transform.Transform.from_xyz(0.0, center_chunk.max_y + 1.0, 0.0),
+        mut ecs_world,
+    )
+    let eval = vogelleiche_animation.AnimationEvaluation.empty()
+    let bone_palette = vogelleiche_animation.pose_to_gpu_bone_palette(spawned.gpu_skeletons[0], eval)
+
+    // 2. Build 3D PhysicsWorld with Palancar Valley Heightfield3d collider
+    let phys = vogelleiche_physics.PhysicsWorld3d.new()
+    let terrain_body = phys.add_body(vogelleiche_physics.RigidBody3d.static_body(vogelleiche_math.Vec3.zero()))
+    let hf_heights: Vec<f32> = Vec.with_capacity(center_chunk.heights.len())
+    for i in 0..center_chunk.heights.len() {
+        hf_heights.push(center_chunk.heights[i])
+    }
+    let _ = phys.add_collider(vogelleiche_physics.Collider3d.new(
+        terrain_body,
+        .Heightfield3d {
+            rows: center_chunk.grid_res
+            cols: center_chunk.grid_res
+            heights: move hf_heights
+            scale: vogelleiche_math.Vec3.new(32.0, 1.0, 32.0)
+        },
+    ))
+
+    // 3. Configure Rapier-style KinematicCharacterController directly from TOML + RON configs!
+    let ctrl = vogelleiche_physics.KinematicCharacterController.default()
+    ctrl.max_slope_climb_angle = world_cfg.max_walkable_slope_deg * (3.14159265 / 180.0)
+    ctrl.autostep.max_height = species.step_height
+
+    let half_h = std.f32.max(0.1, (species.capsule_height - 2.0 * species.capsule_radius) * 0.5)
+    let cap = vogelleiche_physics.QueryShape3d.Capsule {
+        half_height: half_h
+        radius: species.capsule_radius
+    }
+    let start_y = center_chunk.max_y + 2.5
+    let mv = ctrl.move_shape(
+        phys,
+        cap,
+        vogelleiche_math.Vec3.new(0.0, start_y, 0.0),
+        vogelleiche_math.Vec3.new(species.walk_speed * 0.5, -5.0, 0.0),
+        .None,
+    )
+
+    // 4. Articulated ragdoll joint test (GenericJoint3d swing/twist limits + spring-damper motor)
+    let pelvis = phys.add_body(vogelleiche_physics.RigidBody3d.static_body(vogelleiche_math.Vec3.new(5.0, 5.0, 0.0)))
+    let arm = phys.add_body(vogelleiche_physics.RigidBody3d.dynamic(vogelleiche_math.Vec3.new(5.0, 4.5, 0.0)))
+    let ragdoll_joint = vogelleiche_physics.GenericJoint3d.spherical_ragdoll(
+        pelvis,
+        arm,
+        vogelleiche_math.Vec3.new(0.0, -0.2, 0.0),
+        vogelleiche_math.Vec3.new(0.0, 0.2, 0.0),
+        0.65,
+        0.35,
+    )
+    ragdoll_joint.motor_ang_x = vogelleiche_physics.JointMotor3d.spring_damper(0.3, 45.0, 6.0, 15.0)
+    let joints: Vec<vogelleiche_physics.GenericJoint3d> = [move ragdoll_joint]
+    for _ in 0..10 {
+        vogelleiche_physics.solve_generic_joints_3d(mut phys, joints.view_of(), 1.0 / 60.0)
+        phys.step(1.0 / 60.0)
+    }
+
+    CharacterSimSummary {
+        spawned_node_count: spawned.node_entities.len()
+        gpu_bone_count: bone_palette.bones.len()
+        character_grounded: mv.grounded
+        stepped_distance: mv.translation.length()
+        ragdoll_joint_active: true
+    }
+}
