@@ -14,6 +14,14 @@ int32_t vl_vk_scene_create_custom_pipeline(uint64_t handle,
     VLSceneGraphState* st = vl_sg_get_state(c);
     if (!st || !st->pipelines_ready) return VL_VK_ERR_INVALID_HANDLE;
     if (attr_count > VL_CM_MAX_ATTRS || g2_count > VL_CM_MAX_BINDINGS) return VL_VK_ERR_INVALID_ARG;
+    if (g2_count > 0u) {
+        vl_set_err("scene_create_custom_pipeline: group 2 bindings not yet supported");
+        return VL_VK_ERR_INVALID_ARG;
+    }
+    if ((attr_count > 0u && !attrs) || !vert_spv || vert_len == 0u || !frag_spv || frag_len == 0u) {
+        vl_set_err("scene_create_custom_pipeline: invalid shader/attribute arguments");
+        return VL_VK_ERR_INVALID_ARG;
+    }
 
     uint32_t slot = 0u;
     for (uint32_t i = 1u; i <= VL_SG_MAX_CUSTOM_PIPES; i++) {
@@ -51,10 +59,10 @@ int32_t vl_vk_scene_create_custom_pipeline(uint64_t handle,
         vl_sg_destroy_custom_pipe(c->device, p);
         return VL_VK_ERR_INTERNAL;
     }
-    VkDescriptorSetLayout dsls[3] = { st->custom_g0_dsl, st->custom_g1_dsl, p->g2_dsl };
+    VkDescriptorSetLayout dsls[2] = { st->custom_g0_dsl, st->custom_g1_dsl };
     VkPipelineLayoutCreateInfo plci = {0};
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    plci.setLayoutCount = 3u; plci.pSetLayouts = dsls;
+    plci.setLayoutCount = 2u; plci.pSetLayouts = dsls;
     if (g_vk.vkCreatePipelineLayout(c->device, &plci, NULL, &p->layout) != VK_SUCCESS) {
         vl_sg_destroy_custom_pipe(c->device, p);
         return VL_VK_ERR_INTERNAL;
