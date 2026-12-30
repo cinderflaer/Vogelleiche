@@ -1,0 +1,156 @@
+namespace vogelleiche_ecs.message_bus
+
+/// Monotonically increasing identifier assigned to each message written to `Messages<M>` (Bevy 0.19).
+@derive(Copy, Eq, Hash)
+pub struct MessageId {
+    pub id: u64
+}
+
+pub fn MessageId.new(id: u64) -> MessageId {
+    MessageId { id }
+}
+
+/// A message paired with its unique `MessageId`.
+@derive(Copy)
+pub struct MessageInstance<M> {
+    pub id: MessageId
+    pub message: M
+}
+
+/// Double-buffered Bevy 0.19 `Messages<M>` resource preserving messages for two update cycles.
+pub struct Messages<M> {
+    priv inner: vogelleiche_ecs.event.Events<M>
+}
+
+pub fn Messages.new<M>() -> Messages<M> {
+    Messages { inner: vogelleiche_ecs.event.Events.new() }
+}
+
+/// Writes a single message into the current frame's buffer and returns its `MessageId`.
+pub fn Messages.write<M>(mut msgs: Messages<M>, move message: M) -> MessageId {
+    let eid = msgs.inner.send(move message)
+    MessageId { id: eid.id }
+}
+
+/// Writes a batch of messages in order and returns their assigned `MessageId`s.
+pub fn Messages.write_batch<M>(mut msgs: Messages<M>, move batch: Vec<M>) -> Vec<MessageId> {
+    let eids = msgs.inner.send_batch(move batch)
+    let out: Vec<MessageId> = Vec.with_capacity(eids.len())
+    for e in eids {
+        out.push(MessageId { id: e.id })
+    }
+    out
+}
+
+/// Advances the double buffer at frame boundary (dropping messages older than 2 frames).
+pub fn Messages.update<M: std.Storable>(mut msgs: Messages<M>) {
+    msgs.inner.update()
+}
+
+/// Clears all buffered messages while preserving monotonic `MessageId` numbering.
+pub fn Messages.clear<M>(mut msgs: Messages<M>) {
+    msgs.inner.clear()
+}
+
+pub fn Messages.len<M>(msgs: Messages<M>) -> u64 {
+    msgs.inner.len()
+}
+
+pub fn Messages.is_empty<M>(msgs: Messages<M>) -> bool {
+    msgs.inner.is_empty()
+}
+
+/// Stateful cursor tracking which `Messages<M>` entries a system has already read (Bevy 0.19 `MessageCursor`).
+@derive(Copy, Eq)
+pub struct MessageCursor<M> {
+    priv inner: vogelleiche_ecs.event.EventCursor<M>
+}
+
+pub fn MessageCursor.new<M>() -> MessageCursor<M> {
+    MessageCursor { inner: vogelleiche_ecs.event.EventCursor.new() }
+}
+
+/// Reads all unread messages from `msgs`, advancing the cursor past them.
+pub fn MessageCursor.read<M: std.Clone>(
+    mut cursor: MessageCursor<M>,
+    msgs: Messages<M>,
+) -> Vec<M> {
+    cursor.inner.read(msgs.inner)
+}
+
+/// Reads all unread messages with their `MessageId`s, advancing the cursor.
+pub fn MessageCursor.read_with_id<M: std.Clone>(
+    mut cursor: MessageCursor<M>,
+    msgs: Messages<M>,
+) -> Vec<MessageInstance<M>> {
+    let raw = cursor.inner.read_with_id(msgs.inner)
+    let out: Vec<MessageInstance<M>> = Vec.with_capacity(raw.len())
+    for r in raw {
+        out.push(MessageInstance { id: MessageId { id: r.event_id.id }, message: r.event.clone() })
+    }
+    out
+}
+
+/// Returns how many unread messages remain for this cursor.
+pub fn MessageCursor.len<M>(cursor: MessageCursor<M>, msgs: Messages<M>) -> u64 {
+    cursor.inner.len(msgs.inner)
+}
+
+pub fn MessageCursor.is_empty<M>(cursor: MessageCursor<M>, msgs: Messages<M>) -> bool {
+    cursor.len(msgs) == 0
+}
+
+/// Convenience reader pairing a `MessageCursor<M>` for Bevy 0.19 `MessageReader<M>` ergonomics.
+@derive(Copy, Eq)
+pub struct MessageReader<M> {
+    pub cursor: MessageCursor<M>
+}
+
+pub fn MessageReader.new<M>() -> MessageReader<M> {
+    MessageReader { cursor: MessageCursor.new() }
+}
+
+pub fn MessageReader.read<M: std.Clone>(mut r: MessageReader<M>, msgs: Messages<M>) -> Vec<M> {
+    r.cursor.read(msgs)
+}
+
+pub fn MessageReader.len<M>(r: MessageReader<M>, msgs: Messages<M>) -> u64 {
+    r.cursor.len(msgs)
+}
+
+pub fn MessageReader.is_empty<M>(r: MessageReader<M>, msgs: Messages<M>) -> bool {
+    r.cursor.is_empty(msgs)
+}
+
+/// Convenience writer handle matching Bevy 0.19 `MessageWriter<M>`.
+@derive(Copy, Eq, Hash)
+pub struct MessageWriter<M> {}
+
+pub fn MessageWriter.write<M>(mut msgs: Messages<M>, move message: M) -> MessageId {
+    msgs.write(move message)
+}
+
+test "Messages double-buffer lifecycle and MessageReader cursor parity" {
+    let msgs: Messages<u64> = Messages.new()
+    let reader: MessageReader<u64> = MessageReader.new()
+    assert(msgs.is_empty())
+
+    let id0 = MessageWriter.write(mut msgs, 10)
+    let id1 = msgs.write(20)
+    assert(id0.id == 0 && id1.id == 1)
+    assert(reader.len(msgs) == 2)
+
+    let batch1 = reader.read(msgs)
+    assert(batch1.len() == 2 && batch1[0] == 10 && batch1[1] == 20)
+    assert(reader.is_empty(msgs))
+
+    // Frame 1 update: previous frame events stay retained for late readers
+    msgs.update()
+    let late_reader: MessageReader<u64> = MessageReader.new()
+    let late_batch = late_reader.read(msgs)
+    assert(late_batch.len() == 2 && late_batch[1] == 20)
+
+    // Frame 2 update: events from 2 frames ago are dropped
+    msgs.update()
+    assert(msgs.is_empty())
+}

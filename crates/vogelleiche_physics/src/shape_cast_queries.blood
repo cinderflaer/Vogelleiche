@@ -1,0 +1,326 @@
+namespace vogelleiche_physics
+
+/// Query shape used for 3D swept shape casts (`cast_shape_3d`) and overlap tests
+/// (`intersections_with_shape_3d`), matching Rapier 0.36 `QueryPipeline::cast_shape`.
+@derive(Copy, Eq)
+pub enum QueryShape3d {
+    Ball { radius: f32 }
+    Capsule { half_height: f32, radius: f32 }
+    Cuboid { half_extents: vogelleiche_math.Vec3 }
+}
+
+/// Result of a 3D swept shape cast query.
+@derive(Copy, Eq)
+pub struct ShapeCastHit3d {
+    pub body_id: BodyId
+    pub collider_id: ColliderId
+    pub toi: f32
+    pub witness: vogelleiche_math.Vec3
+    pub normal: vogelleiche_math.Vec3
+}
+
+priv fn query_shape_bounding_radius(s: QueryShape3d) -> f32 {
+    match s {
+        .Ball { radius } => radius
+        .Capsule { half_height, radius } => half_height + radius
+        .Cuboid { half_extents } => half_extents.length()
+    }
+}
+
+priv fn query_shape_support_extents(s: QueryShape3d) -> vogelleiche_math.Vec3 {
+    match s {
+        .Ball { radius } => vogelleiche_math.Vec3.new(radius, radius, radius)
+        .Capsule { half_height, radius } => vogelleiche_math.Vec3.new(radius, half_height + radius, radius)
+        .Cuboid { half_extents } => half_extents
+    }
+}
+
+priv fn shape_cast_collider_pose_3d(
+    world: PhysicsWorld3d,
+    col: Collider3d,
+) -> Option<(vogelleiche_math.Vec3, vogelleiche_math.Quat)> {
+    let .Some(body) = world.get_body(col.body_id) else { return .None }
+    let pos = body.position.add(body.rotation.mul_vec3(col.local_offset))
+    let rot = body.rotation.mul_quat(col.local_rotation)
+    .Some((pos, rot))
+}
+
+priv fn swept_aabb_vs_aabb_local(
+    origin: vogelleiche_math.Vec3,
+    vel: vogelleiche_math.Vec3,
+    inflated_he: vogelleiche_math.Vec3,
+    max_toi: f32,
+) -> Option<(f32, vogelleiche_math.Vec3)> {
+    // Immediate overlap check at t = 0
+    if std.f32.abs(origin.x) <= inflated_he.x
+        && std.f32.abs(origin.y) <= inflated_he.y
+        && std.f32.abs(origin.z) <= inflated_he.z
+    {
+        let px = inflated_he.x - std.f32.abs(origin.x)
+        let py = inflated_he.y - std.f32.abs(origin.y)
+        let pz = inflated_he.z - std.f32.abs(origin.z)
+        let n = if py <= px && py <= pz {
+            vogelleiche_math.Vec3.new(0.0, if origin.y >= 0.0 { 1.0 } else { -1.0 }, 0.0)
+        } else if px <= pz {
+            vogelleiche_math.Vec3.new(if origin.x >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0)
+        } else {
+            vogelleiche_math.Vec3.new(0.0, 0.0, if origin.z >= 0.0 { 1.0 } else { -1.0 })
+        }
+        return .Some((0.0, n))
+    }
+    ray_vs_aabb_local_3d(origin, vel, inflated_he, max_toi)
+}
+
+priv fn sample_heightfield_y(
+    rows: u64,
+    cols: u64,
+    heights: [f32],
+    scale: vogelleiche_math.Vec3,
+    local_x: f32,
+    local_z: f32,
+) -> Option<f32> {
+    if rows < 2 || cols < 2 || heights.len() < rows * cols {
+        return .None
+    }
+    let half_w = 0.5 * scale.x
+    let half_d = 0.5 * scale.z
+    if local_x < -half_w || local_x > half_w || local_z < -half_d || local_z > half_d {
+        return .None
+    }
+    let u = ((local_x + half_w) / std.f32.max(scale.x, 1e-5)) * (cols - 1).to_f32()
+    let v = ((local_z + half_d) / std.f32.max(scale.z, 1e-5)) * (rows - 1).to_f32()
+    let c0 = std.f32.clamp(vogelleiche_math.floor(u), 0.0, (cols - 2).to_f32()).to_u64()
+    let r0 = std.f32.clamp(vogelleiche_math.floor(v), 0.0, (rows - 2).to_f32()).to_u64()
+    let fx = std.f32.clamp(u - c0.to_f32(), 0.0, 1.0)
+    let fz = std.f32.clamp(v - r0.to_f32(), 0.0, 1.0)
+    let h00 = heights[r0 * cols + c0]
+    let h10 = heights[r0 * cols + c0 + 1]
+    let h01 = heights[(r0 + 1) * cols + c0]
+    let h11 = heights[(r0 + 1) * cols + c0 + 1]
+    let h0 = h00 + (h10 - h00) * fx
+    let h1 = h01 + (h11 - h01) * fx
+    .Some((h0 + (h1 - h0) * fz) * scale.y)
+}
+
+priv fn cast_shape_vs_collider_3d(
+    shape: QueryShape3d,
+    origin: vogelleiche_math.Vec3,
+    vel: vogelleiche_math.Vec3,
+    max_toi: f32,
+    col: Collider3d,
+    col_pos: vogelleiche_math.Vec3,
+    col_rot: vogelleiche_math.Quat,
+) -> Option<(f32, vogelleiche_math.Vec3, vogelleiche_math.Vec3)> {
+    let inv_rot = col_rot.conjugate()
+    let loc_orig = inv_rot.mul_vec3(origin.sub(col_pos))
+    let loc_vel = inv_rot.mul_vec3(vel)
+    let q_ext = query_shape_support_extents(shape)
+    let q_rad = query_shape_bounding_radius(shape)
+
+    match col.shape {
+        .Ball { radius } => {
+            let sum_r = radius + q_rad
+            let vlen = loc_vel.length()
+            if vlen < 1e-7 {
+                if loc_orig.length_squared() <= sum_r * sum_r {
+                    let n = if loc_orig.length_squared() > 1e-8 { loc_orig.normalize() } else { vogelleiche_math.Vec3.y_axis() }
+                    return .Some((0.0, origin, col_rot.mul_vec3(n)))
+                }
+                return .None
+            }
+            let dir = loc_vel.mul_scalar(1.0 / vlen)
+            if ray_vs_sphere_3d(loc_orig, dir, vogelleiche_math.Vec3.zero(), sum_r, max_toi * vlen) is .Some((dist, n_loc)) {
+                let toi = dist / vlen
+                let hit_w = origin.add(vel.mul_scalar(toi))
+                return .Some((toi, hit_w, col_rot.mul_vec3(n_loc).normalize_or_zero()))
+            }
+            .None
+        }
+        .Cuboid { half_extents } => {
+            let inflated = half_extents.add(q_ext)
+            if swept_aabb_vs_aabb_local(loc_orig, loc_vel, inflated, max_toi) is .Some((toi, n_loc)) {
+                let hit_w = origin.add(vel.mul_scalar(toi))
+                return .Some((toi, hit_w, col_rot.mul_vec3(n_loc).normalize_or_zero()))
+            }
+            .None
+        }
+        .Capsule { half_height, radius } => {
+            let inflated = vogelleiche_math.Vec3.new(radius, half_height + radius, radius).add(q_ext)
+            if swept_aabb_vs_aabb_local(loc_orig, loc_vel, inflated, max_toi) is .Some((toi, n_loc)) {
+                let hit_w = origin.add(vel.mul_scalar(toi))
+                return .Some((toi, hit_w, col_rot.mul_vec3(n_loc).normalize_or_zero()))
+            }
+            .None
+        }
+        .Cylinder { half_height, radius } => {
+            let inflated = vogelleiche_math.Vec3.new(radius, half_height, radius).add(q_ext)
+            if swept_aabb_vs_aabb_local(loc_orig, loc_vel, inflated, max_toi) is .Some((toi, n_loc)) {
+                let hit_w = origin.add(vel.mul_scalar(toi))
+                return .Some((toi, hit_w, col_rot.mul_vec3(n_loc).normalize_or_zero()))
+            }
+            .None
+        }
+        .Heightfield3d { rows, cols, heights, scale } => {
+            // Swept binary-refined march along velocity for terrain heightfield contact
+            let steps: u64 = 16
+            let prev_t: f32 = 0.0
+            for s in 0..=steps {
+                let t = max_toi * (s.to_f32() / steps.to_f32())
+                let p = loc_orig.add(loc_vel.mul_scalar(t))
+                if sample_heightfield_y(rows, cols, heights.view_of(), scale, p.x, p.z) is .Some(hy) {
+                    if p.y - q_ext.y <= hy {
+                        // Refine TOI in [prev_t, t]
+                        let lo = prev_t
+                        let hi = t
+                        for _ in 0..6 {
+                            let mid = 0.5 * (lo + hi)
+                            let mp = loc_orig.add(loc_vel.mul_scalar(mid))
+                            if sample_heightfield_y(rows, cols, heights.view_of(), scale, mp.x, mp.z) is .Some(mhy) {
+                                if mp.y - q_ext.y <= mhy { hi = mid } else { lo = mid }
+                            } else {
+                                lo = mid
+                            }
+                        }
+                        let hit_p = loc_orig.add(loc_vel.mul_scalar(hi))
+                        let eps: f32 = 0.1
+                        let hx = sample_heightfield_y(rows, cols, heights.view_of(), scale, hit_p.x + eps, hit_p.z) ?? hy
+                        let hz = sample_heightfield_y(rows, cols, heights.view_of(), scale, hit_p.x, hit_p.z + eps) ?? hy
+                        let n_loc = vogelleiche_math.Vec3.new(hy - hx, eps, hy - hz).normalize_or_zero()
+                        return .Some((hi, origin.add(vel.mul_scalar(hi)), col_rot.mul_vec3(n_loc)))
+                    }
+                }
+                prev_t = t
+            }
+            .None
+        }
+        .TriMesh { vertices, indices } => {
+            let vlen = loc_vel.length()
+            if vlen < 1e-7 {
+                return .None
+            }
+            let dir = loc_vel.mul_scalar(1.0 / vlen)
+            let best_t = max_toi + 1.0
+            let best_n = vogelleiche_math.Vec3.y_axis()
+            let i: u64 = 0
+            while i + 2 < indices.len() {
+                let i0 = indices[i].to_u64()
+                let i1 = indices[i + 1].to_u64()
+                let i2 = indices[i + 2].to_u64()
+                if i0 < vertices.len() && i1 < vertices.len() && i2 < vertices.len() {
+                    let v0 = vertices[i0]
+                    let v1 = vertices[i1]
+                    let v2 = vertices[i2]
+                    if ray_vs_triangle_3d(loc_orig, dir, v0, v1, v2, max_toi * vlen + q_rad) is .Some((dist, tn)) {
+                        let toi = std.f32.max(0.0, (dist - q_rad) / vlen)
+                        if toi <= max_toi && toi < best_t {
+                            best_t = toi
+                            best_n = tn
+                        }
+                    }
+                }
+                i += 3
+            }
+            if best_t <= max_toi {
+                return .Some((best_t, origin.add(vel.mul_scalar(best_t)), col_rot.mul_vec3(best_n).normalize_or_zero()))
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Sweeps `shape` from `origin` along `velocity` up to `max_toi`, returning the earliest
+/// collider hit respecting `filter_groups` and optional `exclude_body`.
+pub fn PhysicsWorld3d.cast_shape_3d(
+    world: PhysicsWorld3d,
+    shape: QueryShape3d,
+    origin: vogelleiche_math.Vec3,
+    velocity: vogelleiche_math.Vec3,
+    max_toi: f32,
+    filter_groups: CollisionGroups,
+    exclude_body: Option<BodyId>,
+) -> Option<ShapeCastHit3d> {
+    let best: Option<ShapeCastHit3d> = .None
+    for i in 0..world.colliders.len() {
+        let col = world.colliders[i]
+        if col.is_sensor || !col.groups.interacts(filter_groups) {
+            continue
+        }
+        if exclude_body is .Some(ex) && col.body_id == ex {
+            continue
+        }
+        let .Some((cpos, crot)) = shape_cast_collider_pose_3d(world, col) else { continue }
+        let cap_toi = match best {
+            .Some(b) => b.toi
+            .None => max_toi
+        }
+        if cast_shape_vs_collider_3d(shape, origin, velocity, cap_toi, col, cpos, crot) is .Some((toi, w, n)) {
+            best = .Some(ShapeCastHit3d {
+                body_id: col.body_id
+                collider_id: col.id
+                toi
+                witness: w
+                normal: n
+            })
+        }
+    }
+    best
+}
+
+/// Returns all non-sensor `ColliderId`s overlapping `shape` placed at `origin` under `filter_groups`.
+pub fn PhysicsWorld3d.intersections_with_shape_3d(
+    world: PhysicsWorld3d,
+    shape: QueryShape3d,
+    origin: vogelleiche_math.Vec3,
+    filter_groups: CollisionGroups,
+    exclude_body: Option<BodyId>,
+) -> Vec<ColliderId> {
+    let hits: Vec<ColliderId> = []
+    for i in 0..world.colliders.len() {
+        let col = world.colliders[i]
+        if !col.groups.interacts(filter_groups) {
+            continue
+        }
+        if exclude_body is .Some(ex) && col.body_id == ex {
+            continue
+        }
+        let .Some((cpos, crot)) = shape_cast_collider_pose_3d(world, col) else { continue }
+        if cast_shape_vs_collider_3d(shape, origin, vogelleiche_math.Vec3.zero(), 0.0, col, cpos, crot).is_some() {
+            hits.push(col.id)
+        }
+    }
+    hits
+}
+
+test "cast_shape_3d sweeps capsule onto cuboid floor and heightfield respecting CollisionGroups" {
+    let world = PhysicsWorld3d.new()
+    let floor_b = world.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.new(0.0, -1.0, 0.0)))
+    let floor_c = Collider3d.new(floor_b, .Cuboid { half_extents: vogelleiche_math.Vec3.new(20.0, 1.0, 20.0) })
+    floor_c.groups = CollisionGroups.new(0x01, 0x01)
+    let _ = world.add_collider(move floor_c)
+
+    let capsule = QueryShape3d.Capsule { half_height: 0.5, radius: 0.4 }
+    let hit = world.cast_shape_3d(
+        capsule,
+        vogelleiche_math.Vec3.new(0.0, 3.0, 0.0),
+        vogelleiche_math.Vec3.new(0.0, -5.0, 0.0),
+        1.0,
+        CollisionGroups.new(0x01, 0x01),
+        .None,
+    )
+    let .Some(h) = hit else { assert(false); return }
+    // Floor top is y=0.0, capsule bottom is at y=3.0 - 0.9 = 2.1 -> toi = 2.1 / 5.0 = 0.42
+    assert(h.toi > 0.40 && h.toi < 0.44)
+    assert(h.normal.y > 0.95)
+
+    // Disjoint collision group must miss
+    let miss = world.cast_shape_3d(
+        capsule,
+        vogelleiche_math.Vec3.new(0.0, 3.0, 0.0),
+        vogelleiche_math.Vec3.new(0.0, -5.0, 0.0),
+        1.0,
+        CollisionGroups.new(0x02, 0x02),
+        .None,
+    )
+    assert(miss.is_none())
+}

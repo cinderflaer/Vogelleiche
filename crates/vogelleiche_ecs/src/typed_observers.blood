@@ -1,0 +1,184 @@
+namespace vogelleiche_ecs.typed_observers
+
+/// Lifecycle hook event kinds matching Bevy 0.19 `Add`, `Insert`, `Replace`, `Remove`, `Despawn`.
+@derive(Copy, Eq, Hash)
+pub enum LifecycleEvent {
+    OnAdd
+    OnInsert
+    OnReplace
+    OnRemove
+    OnDespawn
+}
+
+/// Typed observer trigger envelope matching Bevy 0.19 `On<E>` / `Trigger<E>`.
+pub struct TypedTrigger<E> {
+    pub event: E
+    pub target: Option<vogelleiche_ecs.entity.Entity>
+    pub original_target: Option<vogelleiche_ecs.entity.Entity>
+    pub propagate: bool
+}
+
+pub fn TypedTrigger.global<E>(move event: E) -> TypedTrigger<E> {
+    TypedTrigger {
+        event: move event
+        target: .None
+        original_target: .None
+        propagate: false
+    }
+}
+
+pub fn TypedTrigger.for_entity<E>(
+    move event: E,
+    entity: vogelleiche_ecs.entity.Entity,
+    propagate: bool,
+) -> TypedTrigger<E> {
+    TypedTrigger {
+        event: move event
+        target: .Some(entity)
+        original_target: .Some(entity)
+        propagate
+    }
+}
+
+/// Stops event bubbling up the `ChildOf` parent hierarchy (Bevy `trigger.propagate(false)`).
+pub fn TypedTrigger.stop_propagation<E>(mut t: TypedTrigger<E>) {
+    t.propagate = false
+}
+
+@derive(Copy)
+priv struct TypedObserverEntry<E> {
+    pub id: u64
+    pub watched_entity: Option<vogelleiche_ecs.entity.Entity>
+    pub callback: fn(mut TypedTrigger<E>, mut vogelleiche_ecs.world.World) -> ()
+}
+
+/// Strongly-typed observer registry supporting global observers, entity-scoped observers,
+/// and automatic `ChildOf` hierarchy event bubbling (Bevy 0.19 `World::add_observer` + `EntityWorldMut::observe`).
+pub struct TypedObserverRegistry<E> {
+    priv entries: Vec<TypedObserverEntry<E>>
+    priv next_id: u64
+}
+
+pub fn TypedObserverRegistry.new<E>() -> TypedObserverRegistry<E> {
+    TypedObserverRegistry { entries: [], next_id: 1 }
+}
+
+/// Registers a global observer invoked for every triggered `E`.
+pub fn TypedObserverRegistry.add_global<E>(
+    mut reg: TypedObserverRegistry<E>,
+    callback: fn(mut TypedTrigger<E>, mut vogelleiche_ecs.world.World) -> (),
+) -> u64 {
+    let id = reg.next_id
+    reg.next_id += 1
+    reg.entries.push(TypedObserverEntry { id, watched_entity: .None, callback })
+    id
+}
+
+/// Registers an entity-targeted observer invoked when `E` triggers on `entity` (or bubbles to it).
+pub fn TypedObserverRegistry.add_entity<E>(
+    mut reg: TypedObserverRegistry<E>,
+    entity: vogelleiche_ecs.entity.Entity,
+    callback: fn(mut TypedTrigger<E>, mut vogelleiche_ecs.world.World) -> (),
+) -> u64 {
+    let id = reg.next_id
+    reg.next_id += 1
+    reg.entries.push(TypedObserverEntry { id, watched_entity: .Some(entity), callback })
+    id
+}
+
+/// Unregisters an observer by its handle id.
+pub fn TypedObserverRegistry.remove<E>(mut reg: TypedObserverRegistry<E>, id: u64) -> bool {
+    let kept: Vec<TypedObserverEntry<E>> = []
+    let removed = false
+    for e in reg.entries {
+        if e.id == id {
+            removed = true
+        } else {
+            kept.push(e)
+        }
+    }
+    reg.entries = move kept
+    removed
+}
+
+/// Fires `trigger` against matching entity observers (bubbling through `parent_of` map if
+/// `trigger.propagate` stays `true`) and all global observers. Returns total invocations.
+pub fn TypedObserverRegistry.trigger<E>(
+    reg: TypedObserverRegistry<E>,
+    mut world: vogelleiche_ecs.world.World,
+    move trigger: TypedTrigger<E>,
+    parent_of: Map<vogelleiche_ecs.entity.Entity, vogelleiche_ecs.entity.Entity>,
+) -> u64 {
+    let t = trigger
+    let fired: u64 = 0
+
+    // 1. Entity-targeted observers + optional ChildOf bubbling
+    if t.target is .Some(start_ent) {
+        let cur: Option<vogelleiche_ecs.entity.Entity> = .Some(start_ent)
+        let depth: u64 = 0
+        while cur is .Some(e) && depth < 64 {
+            t.target = .Some(e)
+            for i in 0..reg.entries.len() {
+                if reg.entries[i].watched_entity is .Some(w) && w == e {
+                    let cb = reg.entries[i].callback
+                    cb(mut t, mut world)
+                    fired += 1
+                }
+            }
+            if !t.propagate {
+                break
+            }
+            cur = parent_of.lookup(e)
+            depth += 1
+        }
+    }
+
+    // 2. Global observers always receive the event
+    for i in 0..reg.entries.len() {
+        if reg.entries[i].watched_entity.is_none() {
+            let cb = reg.entries[i].callback
+            cb(mut t, mut world)
+            fired += 1
+        }
+    }
+    fired
+}
+
+priv fn test_child_obs(mut t: TypedTrigger<u32>, mut _w: vogelleiche_ecs.world.World) {
+    t.event += 10
+}
+
+priv fn test_parent_stop_obs(mut t: TypedTrigger<u32>, mut _w: vogelleiche_ecs.world.World) {
+    t.event += 100
+    t.stop_propagation()
+}
+
+priv fn test_root_obs(mut t: TypedTrigger<u32>, mut _w: vogelleiche_ecs.world.World) {
+    t.event += 1000
+}
+
+priv fn test_global_obs(mut t: TypedTrigger<u32>, mut _w: vogelleiche_ecs.world.World) {
+    assert(t.event == 111)
+}
+
+test "TypedObserverRegistry bubbles up parent chain and respects stop_propagation" {
+    let world = vogelleiche_ecs.world.World.new()
+    let root = world.spawn_empty()
+    let mid = world.spawn_empty()
+    let leaf = world.spawn_empty()
+
+    let parents: Map<vogelleiche_ecs.entity.Entity, vogelleiche_ecs.entity.Entity> = Map.new()
+    parents.insert(leaf, mid)
+    parents.insert(mid, root)
+
+    let reg: TypedObserverRegistry<u32> = TypedObserverRegistry.new()
+    let _ = reg.add_entity(leaf, test_child_obs)
+    let _ = reg.add_entity(mid, test_parent_stop_obs)
+    let _ = reg.add_entity(root, test_root_obs)
+    let _ = reg.add_global(test_global_obs)
+
+    let trig = TypedTrigger.for_entity(1u32, leaf, true)
+    let calls = reg.trigger(mut world, move trig, parents)
+    // leaf (1->11), mid (11->111, stops propagation so root skipped), global (checks 111) => 3 calls
+    assert(calls == 3)
+}

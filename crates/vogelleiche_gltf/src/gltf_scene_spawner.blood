@@ -1,0 +1,259 @@
+namespace vogelleiche_gltf
+
+/// Component marking an entity as the root of a spawned glTF scene (Bevy 0.19 `SceneRoot`).
+@derive(Eq)
+pub struct SceneRoot {
+    pub scene_index: u64
+    pub source_uri: str
+}
+
+pub fn SceneRoot.new(scene_index: u64, source_uri: str) -> SceneRoot {
+    SceneRoot { scene_index, source_uri: source_uri.clone() }
+}
+
+/// Component storing the glTF mesh name attached to a spawned entity (Bevy `GltfMeshName`).
+@derive(Eq)
+pub struct GltfMeshName {
+    pub name: str
+}
+
+/// Component storing the glTF material name attached to a spawned entity (Bevy `GltfMaterialName`).
+@derive(Eq)
+pub struct GltfMaterialName {
+    pub name: str
+}
+
+/// Component linking a skinned mesh entity to its spawned joint entities and inverse bind matrices
+/// (Bevy 0.19 `SkinnedMesh` + `SkinnedMeshInverseBindposes`).
+@derive(Eq)
+pub struct SkinnedMesh {
+    pub skin_index: u64
+    pub joint_entities: Vec<vogelleiche_ecs.entity.Entity>
+    pub inverse_bind_matrices: Vec<vogelleiche_math.Mat4>
+}
+
+/// Result of spawning a `Gltf` scene hierarchy into an ECS `World` with full parent/child
+/// transform links, named meshes/materials, skinned joint rigs, and GPU skeleton metadata.
+pub struct SpawnedGltfScene {
+    pub root_entity: vogelleiche_ecs.entity.Entity
+    pub node_entities: Map<u64, vogelleiche_ecs.entity.Entity>
+    pub parent_of: Map<vogelleiche_ecs.entity.Entity, vogelleiche_ecs.entity.Entity>
+    pub local_transforms: Map<vogelleiche_ecs.entity.Entity, vogelleiche_transform.Transform>
+    pub global_transforms: Map<vogelleiche_ecs.entity.Entity, vogelleiche_transform.GlobalTransform>
+    pub mesh_names: Map<vogelleiche_ecs.entity.Entity, GltfMeshName>
+    pub material_names: Map<vogelleiche_ecs.entity.Entity, GltfMaterialName>
+    pub skinned_meshes: Map<vogelleiche_ecs.entity.Entity, SkinnedMesh>
+    pub gpu_skeletons: Vec<vogelleiche_animation.GpuSkeleton>
+}
+
+priv fn spawn_node_recursive(
+    gltf: Gltf,
+    node_idx: u64,
+    parent_ent: vogelleiche_ecs.entity.Entity,
+    parent_world: vogelleiche_math.Mat4,
+    mut world: vogelleiche_ecs.world.World,
+    mut out: SpawnedGltfScene,
+    depth: u64,
+) {
+    if node_idx >= gltf.nodes.len() || depth > 64 {
+        return
+    }
+    let node = gltf.nodes[node_idx]
+    let ent = world.spawn_empty()
+    out.node_entities.insert(node_idx, ent)
+    out.parent_of.insert(ent, parent_ent)
+    out.local_transforms.insert(ent, node.transform)
+
+    let world_mat = parent_world.mul_mat4(node.transform.to_matrix())
+    out.global_transforms.insert(ent, vogelleiche_transform.GlobalTransform.from_mat4(world_mat))
+
+    if node.mesh is .Some(mesh_def_idx) && mesh_def_idx < gltf.mesh_defs.len() {
+        let mdef = gltf.mesh_defs[mesh_def_idx]
+        if mdef.name is .Some(mname) {
+            out.mesh_names.insert(ent, GltfMeshName { name: mname.clone() })
+        }
+        if !mdef.primitives.is_empty() {
+            if mdef.primitives[0].material is .Some(mat_idx) && mat_idx < gltf.materials.len() {
+                if gltf.materials[mat_idx].name is .Some(mat_name) {
+                    out.material_names.insert(ent, GltfMaterialName { name: mat_name.clone() })
+                }
+            }
+        }
+    }
+
+    for i in 0..node.children.len() {
+        spawn_node_recursive(gltf, node.children[i], ent, world_mat, mut world, mut out, depth + 1)
+    }
+}
+
+/// Spawns `scene_index` from a loaded `Gltf` asset into `world`, creating entities for every
+/// node, propagating `GlobalTransform`, populating `GltfMeshName`/`GltfMaterialName`, and binding
+/// every `GltfSkin` to its spawned joint entities + `vogelleiche_animation.GpuSkeleton`.
+pub fn spawn_gltf_scene_into_world(
+    gltf: Gltf,
+    scene_index: u64,
+    root_transform: vogelleiche_transform.Transform,
+    mut world: vogelleiche_ecs.world.World,
+) -> SpawnedGltfScene {
+    let root_ent = world.spawn_empty()
+    let root_mat = root_transform.to_matrix()
+
+    let out = SpawnedGltfScene {
+        root_entity: root_ent
+        node_entities: Map.new()
+        parent_of: Map.new()
+        local_transforms: Map.new()
+        global_transforms: Map.new()
+        mesh_names: Map.new()
+        material_names: Map.new()
+        skinned_meshes: Map.new()
+        gpu_skeletons: []
+    }
+    out.local_transforms.insert(root_ent, root_transform)
+    out.global_transforms.insert(root_ent, vogelleiche_transform.GlobalTransform.from_mat4(root_mat))
+
+    if scene_index < gltf.scenes.len() {
+        let sc = gltf.scenes[scene_index]
+        for i in 0..sc.nodes.len() {
+            spawn_node_recursive(gltf, sc.nodes[i], root_ent, root_mat, mut world, mut out, 0)
+        }
+    }
+
+    // Build GpuSkeletons and attach SkinnedMesh components for every node referencing a skin
+    for s_idx in 0..gltf.skins.len() {
+        let skin = gltf.skins[s_idx]
+        let skel = vogelleiche_animation.GpuSkeleton.new()
+        let joint_pos_in_skin: Map<u64, u64> = Map.new()
+        for ji in 0..skin.joints.len() {
+            joint_pos_in_skin.insert(skin.joints[ji], ji)
+        }
+        // Build node->parent_node lookup for skeleton parent indices
+        let node_parent: Map<u64, u64> = Map.new()
+        for ni in 0..gltf.nodes.len() {
+            let n = gltf.nodes[ni]
+            for ci in 0..n.children.len() {
+                node_parent.insert(n.children[ci], ni)
+            }
+        }
+        for ji in 0..skin.joints.len() {
+            let jnode = skin.joints[ji]
+            let rest_t = if jnode < gltf.nodes.len() {
+                gltf.nodes[jnode].transform
+            } else {
+                vogelleiche_transform.Transform.identity()
+            }
+            let ibm = if ji < skin.inverse_bind_matrices.len() {
+                skin.inverse_bind_matrices[ji]
+            } else {
+                vogelleiche_math.Mat4.identity()
+            }
+            let parent_bone: Option<u64> = match node_parent.lookup(jnode) {
+                .Some(pn) => joint_pos_in_skin.lookup(pn)
+                .None => .None
+            }
+            let target_id = vogelleiche_animation.AnimationTargetId.from_name("node_$jnode")
+            let _ = skel.add_bone(target_id, parent_bone, rest_t, ibm)
+        }
+        out.gpu_skeletons.push(move skel)
+    }
+
+    for ni in 0..gltf.nodes.len() {
+        let node = gltf.nodes[ni]
+        if node.skin is .Some(s_idx) && s_idx < gltf.skins.len() {
+            if out.node_entities.lookup(ni) is .Some(mesh_ent) {
+                let skin = gltf.skins[s_idx]
+                let joint_ents: Vec<vogelleiche_ecs.entity.Entity> = []
+                for ji in 0..skin.joints.len() {
+                    if out.node_entities.lookup(skin.joints[ji]) is .Some(je) {
+                        joint_ents.push(je)
+                    }
+                }
+                let ibms: Vec<vogelleiche_math.Mat4> = []
+                for ji in 0..skin.inverse_bind_matrices.len() {
+                    ibms.push(skin.inverse_bind_matrices[ji])
+                }
+                out.skinned_meshes.insert(
+                    mesh_ent,
+                    SkinnedMesh {
+                        skin_index: s_idx
+                        joint_entities: move joint_ents
+                        inverse_bind_matrices: move ibms
+                    },
+                )
+            }
+        }
+    }
+
+    out
+}
+
+test "spawn_gltf_scene_into_world builds ECS hierarchy, GlobalTransforms, and SkinnedMesh rig" {
+    let gltf = Gltf {
+        scenes: [GltfScene { index: 0, name: .Some("Main"), nodes: [0] }]
+        default_scene: .Some(0)
+        nodes: [
+            GltfNode {
+                index: 0, name: .Some("Hips"),
+                transform: vogelleiche_transform.Transform.from_xyz(0.0, 1.0, 0.0),
+                children: [1], mesh: .Some(0), camera: .None, skin: .Some(0),
+            },
+            GltfNode {
+                index: 1, name: .Some("Spine"),
+                transform: vogelleiche_transform.Transform.from_xyz(0.0, 0.5, 0.0),
+                children: [], mesh: .None, camera: .None, skin: .None,
+            },
+        ]
+        meshes: []
+        mesh_defs: [GltfMesh { index: 0, name: .Some("CharacterBody"), primitives: [GltfMeshPrimitiveRef { mesh_index: 0, material: .Some(0) }] }]
+        materials: [GltfMaterial {
+            index: 0, name: .Some("TunicMat"),
+            base_color: vogelleiche_color.LinearRgba.rgb(1.0, 1.0, 1.0), metallic: 0.0, roughness: 0.7,
+            emissive: vogelleiche_color.LinearRgba.rgb(0.0, 0.0, 0.0), alpha_mode: .Opaque, double_sided: false,
+            base_color_texture: .None, metallic_roughness_texture: .None, normal_texture: .None,
+            occlusion_texture: .None, emissive_texture: .None,
+        }]
+        cameras: []
+        skins: [GltfSkin {
+            index: 0, name: .Some("Armature"), joints: [0, 1], skeleton: .Some(0),
+            inverse_bind_matrices: [vogelleiche_math.Mat4.identity(), vogelleiche_math.Mat4.identity()],
+        }]
+        animations: []
+        named_scenes: Map.new()
+        named_nodes: Map.new()
+        named_meshes: Map.new()
+        named_materials: Map.new()
+        named_cameras: Map.new()
+        named_skins: Map.new()
+        named_animations: Map.new()
+    }
+
+    let world = vogelleiche_ecs.world.World.new()
+    let spawned = spawn_gltf_scene_into_world(
+        gltf,
+        0,
+        vogelleiche_transform.Transform.from_xyz(10.0, 0.0, 0.0),
+        mut world,
+    )
+    assert(spawned.node_entities.len() == 2)
+    assert(spawned.gpu_skeletons.len() == 1)
+    assert(spawned.gpu_skeletons[0].bones.len() == 2)
+    assert(spawned.gpu_skeletons[0].bones[1].parent == .Some(0))
+
+    let .Some(hips_e) = spawned.node_entities.lookup(0) else { assert(false); return }
+    let .Some(spine_e) = spawned.node_entities.lookup(1) else { assert(false); return }
+    let .Some(spine_gt) = spawned.global_transforms.lookup(spine_e) else { assert(false); return }
+    let t = spine_gt.translation()
+    assert(t.x > 9.99 && t.x < 10.01 && t.y > 1.49 && t.y < 1.51)
+
+    let .Some(mname) = spawned.mesh_names.lookup(hips_e) else { assert(false); return }
+    assert(mname.name == "CharacterBody")
+    let .Some(matname) = spawned.material_names.lookup(hips_e) else { assert(false); return }
+    assert(matname.name == "TunicMat")
+    let .Some(skinned) = spawned.skinned_meshes.lookup(hips_e) else { assert(false); return }
+    assert(skinned.joint_entities.len() == 2)
+
+    // Evaluate rest pose into a real GPU bone palette ready for Vulkan skinning!
+    let eval = vogelleiche_animation.AnimationEvaluation.empty()
+    let palette = vogelleiche_animation.pose_to_gpu_bone_palette(spawned.gpu_skeletons[0], eval)
+    assert(palette.bones.len() == 2)
+}

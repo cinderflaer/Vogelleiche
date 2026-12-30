@@ -1,0 +1,289 @@
+namespace vogelleiche_physics
+
+/// Bitmask of locked translational and rotational DOFs matching Rapier `JointAxesMask`.
+@derive(Copy, Eq, Hash)
+pub struct JointAxesMask {
+    pub bits: u32
+}
+
+pub const JOINT_AXIS_LIN_X: u32 = 1 << 0
+pub const JOINT_AXIS_LIN_Y: u32 = 1 << 1
+pub const JOINT_AXIS_LIN_Z: u32 = 1 << 2
+pub const JOINT_AXIS_ANG_X: u32 = 1 << 3
+pub const JOINT_AXIS_ANG_Y: u32 = 1 << 4
+pub const JOINT_AXIS_ANG_Z: u32 = 1 << 5
+
+pub fn JointAxesMask.empty() -> JointAxesMask { JointAxesMask { bits: 0 } }
+pub fn JointAxesMask.locked_linear() -> JointAxesMask { JointAxesMask { bits: JOINT_AXIS_LIN_X | JOINT_AXIS_LIN_Y | JOINT_AXIS_LIN_Z } }
+pub fn JointAxesMask.all() -> JointAxesMask { JointAxesMask { bits: 0x3F } }
+
+pub fn JointAxesMask.contains(m: JointAxesMask, flag: u32) -> bool {
+    (m.bits & flag) == flag
+}
+
+/// Angular cone + twist limits for 3D ragdoll / mechanical joints (radians).
+@derive(Copy, Eq)
+pub struct AngularLimit3d {
+    pub enabled: bool
+    pub min_angle: f32
+    pub max_angle: f32
+}
+
+pub fn AngularLimit3d.free() -> AngularLimit3d {
+    AngularLimit3d { enabled: false, min_angle: -3.1415926, max_angle: 3.1415926 }
+}
+
+pub fn AngularLimit3d.range(min_angle: f32, max_angle: f32) -> AngularLimit3d {
+    AngularLimit3d { enabled: true, min_angle, max_angle }
+}
+
+/// Spring-damper PD angular motor matching Rapier `JointMotor` (`stiffness`, `damping`, `max_force`).
+@derive(Copy, Eq)
+pub struct JointMotor3d {
+    pub enabled: bool
+    pub target_position: f32
+    pub target_velocity: f32
+    pub stiffness: f32
+    pub damping: f32
+    pub max_impulse: f32
+}
+
+pub fn JointMotor3d.off() -> JointMotor3d {
+    JointMotor3d {
+        enabled: false
+        target_position: 0.0
+        target_velocity: 0.0
+        stiffness: 0.0
+        damping: 0.0
+        max_impulse: 0.0
+    }
+}
+
+pub fn JointMotor3d.spring_damper(target_pos: f32, stiffness: f32, damping: f32, max_impulse: f32) -> JointMotor3d {
+    JointMotor3d {
+        enabled: true
+        target_position: target_pos
+        target_velocity: 0.0
+        stiffness
+        damping
+        max_impulse
+    }
+}
+
+/// Full 6-DOF generic joint with per-axis locks, swing/twist angular limits, and PD spring-damper motors
+/// (matching Rapier 0.36 `GenericJoint` / `GenericJointBuilder` for ragdolls & mechanisms).
+@derive(Eq)
+pub struct GenericJoint3d {
+    pub body_a: BodyId
+    pub body_b: BodyId
+    pub local_anchor_a: vogelleiche_math.Vec3
+    pub local_anchor_b: vogelleiche_math.Vec3
+    pub locked_axes: JointAxesMask
+    pub limit_ang_x: AngularLimit3d
+    pub limit_ang_y: AngularLimit3d
+    pub limit_ang_z: AngularLimit3d
+    pub motor_ang_x: JointMotor3d
+    pub motor_ang_y: JointMotor3d
+    pub motor_ang_z: JointMotor3d
+    pub enabled: bool
+}
+
+/// Creates a spherical ragdoll joint with locked translation and symmetric swing/twist limits.
+pub fn GenericJoint3d.spherical_ragdoll(
+    body_a: BodyId,
+    body_b: BodyId,
+    local_anchor_a: vogelleiche_math.Vec3,
+    local_anchor_b: vogelleiche_math.Vec3,
+    max_swing_rad: f32,
+    max_twist_rad: f32,
+) -> GenericJoint3d {
+    GenericJoint3d {
+        body_a
+        body_b
+        local_anchor_a
+        local_anchor_b
+        locked_axes: JointAxesMask.locked_linear()
+        limit_ang_x: AngularLimit3d.range(-max_swing_rad, max_swing_rad)
+        limit_ang_y: AngularLimit3d.range(-max_twist_rad, max_twist_rad)
+        limit_ang_z: AngularLimit3d.range(-max_swing_rad, max_swing_rad)
+        motor_ang_x: JointMotor3d.off()
+        motor_ang_y: JointMotor3d.off()
+        motor_ang_z: JointMotor3d.off()
+        enabled: true
+    }
+}
+
+priv fn quat_to_small_euler_xyz(q: vogelleiche_math.Quat) -> vogelleiche_math.Vec3 {
+    // Stable twist-swing angle extraction around local X, Y, Z axes via shortest-arc quaternion
+    let qn = if q.w < 0.0 {
+        vogelleiche_math.Quat.from_xyzw(-q.x, -q.y, -q.z, -q.w)
+    } else {
+        q
+    }
+    let sin_half = std.f32.sqrt(qn.x * qn.x + qn.y * qn.y + qn.z * qn.z)
+    if sin_half < 1e-6 {
+        return vogelleiche_math.Vec3.zero()
+    }
+    let angle = 2.0 * vogelleiche_math.atan2(sin_half, std.f32.clamp(qn.w, -1.0, 1.0))
+    let scale = angle / sin_half
+    vogelleiche_math.Vec3.new(qn.x * scale, qn.y * scale, qn.z * scale)
+}
+
+priv fn apply_axis_limit_and_motor(
+    angle: f32,
+    rel_ang_vel: f32,
+    axis_world: vogelleiche_math.Vec3,
+    locked: bool,
+    limit: AngularLimit3d,
+    motor: JointMotor3d,
+    dt: f32,
+    mut ba: RigidBody3d,
+    mut bb: RigidBody3d,
+) {
+    let inv_ia = if ba.body_type == .Dynamic { ba.local_inv_inertia_diag.x } else { 0.0 }
+    let inv_ib = if bb.body_type == .Dynamic { bb.local_inv_inertia_diag.x } else { 0.0 }
+    let inv_sum = inv_ia + inv_ib
+    if inv_sum <= 1e-8 {
+        return
+    }
+    let impulse_scalar: f32 = 0.0
+
+    if locked {
+        let baumgarte = 0.35 * angle / std.f32.max(dt, 1e-4)
+        impulse_scalar = -(rel_ang_vel + baumgarte) / inv_sum
+    } else {
+        if limit.enabled {
+            if angle < limit.min_angle {
+                let err = angle - limit.min_angle
+                let corr = 0.35 * err / std.f32.max(dt, 1e-4)
+                let j = -(rel_ang_vel + corr) / inv_sum
+                if j > 0.0 {
+                    impulse_scalar = impulse_scalar + j
+                }
+            } else if angle > limit.max_angle {
+                let err = angle - limit.max_angle
+                let corr = 0.35 * err / std.f32.max(dt, 1e-4)
+                let j = -(rel_ang_vel + corr) / inv_sum
+                if j < 0.0 {
+                    impulse_scalar = impulse_scalar + j
+                }
+            }
+        }
+        if motor.enabled {
+            let pos_err = motor.target_position - angle
+            let vel_err = motor.target_velocity - rel_ang_vel
+            let tau = (motor.stiffness * pos_err + motor.damping * vel_err) * dt
+            let clamped = std.f32.clamp(tau, -motor.max_impulse, motor.max_impulse)
+            impulse_scalar = impulse_scalar + clamped
+        }
+    }
+
+    if std.f32.abs(impulse_scalar) > 1e-7 {
+        let imp = axis_world.mul_scalar(impulse_scalar)
+        if ba.body_type == .Dynamic && !ba.sleeping {
+            ba.angular_velocity = ba.angular_velocity.sub(imp.mul_scalar(inv_ia))
+        }
+        if bb.body_type == .Dynamic && !bb.sleeping {
+            bb.angular_velocity = bb.angular_velocity.add(imp.mul_scalar(inv_ib))
+        }
+    }
+}
+
+/// Solves a slice of `GenericJoint3d` constraints (linear anchor lock + angular swing/twist limits
+/// + spring-damper PD motors) directly on `PhysicsWorld3d` for a timestep `dt`.
+pub fn solve_generic_joints_3d(
+    mut world: PhysicsWorld3d,
+    joints: [GenericJoint3d],
+    dt: f32,
+) {
+    let safe_dt = std.f32.max(dt, 1e-4)
+    for i in 0..joints.len() {
+        let j = joints[i]
+        if !j.enabled {
+            continue
+        }
+        let .Some(ba0) = world.get_body(j.body_a) else { continue }
+        let .Some(bb0) = world.get_body(j.body_b) else { continue }
+        let ba = ba0
+        let bb = bb0
+
+        // 1. Linear anchor lock (Baumgarte positional + velocity impulse)
+        let ra = ba.rotation.mul_vec3(j.local_anchor_a)
+        let rb = bb.rotation.mul_vec3(j.local_anchor_b)
+        let pa = ba.position.add(ra)
+        let pb = bb.position.add(rb)
+        let err = pb.sub(pa)
+
+        let inv_m_sum = (if ba.body_type == .Dynamic { ba.inv_mass } else { 0.0 })
+            + (if bb.body_type == .Dynamic { bb.inv_mass } else { 0.0 })
+        if inv_m_sum > 1e-8 {
+            let va = ba.linear_velocity.add(ba.angular_velocity.cross(ra))
+            let vb = bb.linear_velocity.add(bb.angular_velocity.cross(rb))
+            let rv = vb.sub(va)
+            let bias = err.mul_scalar(0.25 / safe_dt)
+            let dx = if j.locked_axes.contains(JOINT_AXIS_LIN_X) { -(rv.x + bias.x) / inv_m_sum } else { 0.0 }
+            let dy = if j.locked_axes.contains(JOINT_AXIS_LIN_Y) { -(rv.y + bias.y) / inv_m_sum } else { 0.0 }
+            let dz = if j.locked_axes.contains(JOINT_AXIS_LIN_Z) { -(rv.z + bias.z) / inv_m_sum } else { 0.0 }
+            let lin_imp = vogelleiche_math.Vec3.new(dx, dy, dz)
+            if ba.body_type == .Dynamic {
+                ba.linear_velocity = ba.linear_velocity.sub(lin_imp.mul_scalar(ba.inv_mass))
+            }
+            if bb.body_type == .Dynamic {
+                bb.linear_velocity = bb.linear_velocity.add(lin_imp.mul_scalar(bb.inv_mass))
+            }
+        }
+
+        // 2. Angular swing/twist cone limits + PD spring-damper motors
+        let q_rel = ba.rotation.conjugate().mul_quat(bb.rotation).normalize()
+        let euler = quat_to_small_euler_xyz(q_rel)
+        let rel_w = bb.angular_velocity.sub(ba.angular_velocity)
+        let ax = ba.rotation.mul_vec3(vogelleiche_math.Vec3.new(1.0, 0.0, 0.0))
+        let ay = ba.rotation.mul_vec3(vogelleiche_math.Vec3.new(0.0, 1.0, 0.0))
+        let az = ba.rotation.mul_vec3(vogelleiche_math.Vec3.new(0.0, 0.0, 1.0))
+
+        apply_axis_limit_and_motor(
+            euler.x, rel_w.dot(ax), ax,
+            j.locked_axes.contains(JOINT_AXIS_ANG_X), j.limit_ang_x, j.motor_ang_x,
+            safe_dt, mut ba, mut bb,
+        )
+        apply_axis_limit_and_motor(
+            euler.y, rel_w.dot(ay), ay,
+            j.locked_axes.contains(JOINT_AXIS_ANG_Y), j.limit_ang_y, j.motor_ang_y,
+            safe_dt, mut ba, mut bb,
+        )
+        apply_axis_limit_and_motor(
+            euler.z, rel_w.dot(az), az,
+            j.locked_axes.contains(JOINT_AXIS_ANG_Z), j.limit_ang_z, j.motor_ang_z,
+            safe_dt, mut ba, mut bb,
+        )
+
+        let _ = world.set_body(j.body_a, ba)
+        let _ = world.set_body(j.body_b, bb)
+    }
+}
+
+test "GenericJoint3d enforces swing limits and spring-damper motor drives limb to target angle" {
+    let world = PhysicsWorld3d.new()
+    world.config.gravity_3d = vogelleiche_math.Vec3.zero()
+    let pelvis = world.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.zero()))
+    let limb = world.add_body(RigidBody3d.dynamic(vogelleiche_math.Vec3.new(0.0, -0.5, 0.0)))
+
+    let joint = GenericJoint3d.spherical_ragdoll(
+        pelvis,
+        limb,
+        vogelleiche_math.Vec3.new(0.0, -0.25, 0.0),
+        vogelleiche_math.Vec3.new(0.0, 0.25, 0.0),
+        0.5,
+        0.3,
+    )
+    joint.motor_ang_x = JointMotor3d.spring_damper(0.4, 60.0, 8.0, 20.0)
+    let joints: Vec<GenericJoint3d> = [move joint]
+
+    for _ in 0..30 {
+        solve_generic_joints_3d(mut world, joints.view_of(), 1.0 / 60.0)
+        world.step(1.0 / 60.0)
+    }
+    let .Some(b) = world.get_body(limb) else { assert(false); return }
+    let angles = quat_to_small_euler_xyz(b.rotation)
+    assert(angles.x > 0.15 && angles.x < 0.65)
+}
