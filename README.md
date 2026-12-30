@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/cinderflaer/vogelleiche.svg)](https://bloodpkg.org/pkg/cinderflaer/vogelleiche/)
+
 <p align="center">
   <img src="docs/assets/vogelleiche-header.svg" alt="Vogelleiche" width="100%">
 </p>
