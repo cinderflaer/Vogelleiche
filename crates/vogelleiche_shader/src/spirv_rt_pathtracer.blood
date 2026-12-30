@@ -1,21 +1,26 @@
 namespace vogelleiche_shader
 
-// Real-time multi-bounce hardware path tracing & SVGF spatiotemporal denoiser
-// SPIR-V 1.4 compute shaders using SPV_KHR_ray_query (`OpCapability RayQueryKHR`).
+// Real-time textured, alpha-cutout multi-bounce hardware path tracing
+// SPIR-V 1.4 compute shader using SPV_KHR_ray_query (`OpCapability RayQueryKHR`).
+// SVGF spatiotemporal denoiser shaders live in `spirv_rt_pathtracer_svgf.blood`.
 
 pub const RT_PT_LOCAL_SIZE_X: u32 = 8
 pub const RT_PT_LOCAL_SIZE_Y: u32 = 8
 
 priv const RTPT_OP_CONVERT_F_TO_U: u32 = 109
 priv const RTPT_OP_BITCAST: u32 = 124
+priv const RTPT_OP_RAY_QUERY_TERMINATE_KHR: u32 = 4474
+priv const RTPT_OP_RAY_QUERY_CONFIRM_KHR: u32 = 4476
 priv const RTPT_OP_RAY_QUERY_GET_CUSTOM_IDX_KHR: u32 = 6019
 priv const RTPT_OP_RAY_QUERY_GET_PRIM_IDX_KHR: u32 = 6023
+priv const RTPT_OP_RAY_QUERY_GET_BARY_KHR: u32 = 6024
 
-// RayFlagsOpaqueKHR (1) for closest-hit primary/bounce rays
-priv const RTPT_FLAG_OPAQUE: u32 = 1
-// RayFlagsOpaqueKHR (1) | RayFlagsTerminateOnFirstHitKHR (4) for shadow rays
-priv const RTPT_FLAG_OPAQUE_FIRST_HIT: u32 = 5
+// RayFlagsNoOpaqueKHR (2) forces candidate triangle callbacks even on opaque BLASes
+// so alpha-cutout textures can reject transparent leaf/grass texels accurately.
+priv const RTPT_FLAG_NO_OPAQUE: u32 = 2
+priv const RTPT_CANDIDATE_INTERSECTION: u32 = 0
 priv const RTPT_COMMITTED_INTERSECTION: u32 = 1
+priv const RTPT_CAND_TRIANGLE: u32 = 0
 priv const RTPT_INTERSECTION_NONE: u32 = 0
 
 priv fn rtpt_declare_ssbo_u32(mut b: SpirvBuilder, u32_ty: u32, binding: u32, sname: str) -> u32 {
@@ -44,34 +49,95 @@ priv fn rtpt_bitcast(mut b: SpirvBuilder, dst_ty: u32, v: u32) -> u32 {
     id
 }
 
-priv fn rtpt_rq_custom_index(mut b: SpirvBuilder, u32_ty: u32, rq_var: u32, c_committed: u32) -> u32 {
+priv fn rtpt_rq_custom_index(mut b: SpirvBuilder, u32_ty: u32, rq_var: u32, inter_kind: u32) -> u32 {
     let id = b.alloc_id()
-    push_instr(mut b.fn_words, RTPT_OP_RAY_QUERY_GET_CUSTOM_IDX_KHR, [u32_ty, id, rq_var, c_committed])
+    push_instr(mut b.fn_words, RTPT_OP_RAY_QUERY_GET_CUSTOM_IDX_KHR, [u32_ty, id, rq_var, inter_kind])
     id
 }
 
-priv fn rtpt_rq_prim_index(mut b: SpirvBuilder, u32_ty: u32, rq_var: u32, c_committed: u32) -> u32 {
+priv fn rtpt_rq_prim_index(mut b: SpirvBuilder, u32_ty: u32, rq_var: u32, inter_kind: u32) -> u32 {
     let id = b.alloc_id()
-    push_instr(mut b.fn_words, RTPT_OP_RAY_QUERY_GET_PRIM_IDX_KHR, [u32_ty, id, rq_var, c_committed])
+    push_instr(mut b.fn_words, RTPT_OP_RAY_QUERY_GET_PRIM_IDX_KHR, [u32_ty, id, rq_var, inter_kind])
     id
 }
 
-priv fn rtpt_rq_hit_t(mut b: SpirvBuilder, f32_ty: u32, rq_var: u32, c_committed: u32) -> u32 {
+priv fn rtpt_rq_bary(mut b: SpirvBuilder, vec2_ty: u32, rq_var: u32, inter_kind: u32) -> u32 {
     let id = b.alloc_id()
-    push_instr(mut b.fn_words, RT_OP_RAY_QUERY_GET_INTERSECTION_T_KHR, [f32_ty, id, rq_var, c_committed])
+    push_instr(mut b.fn_words, RTPT_OP_RAY_QUERY_GET_BARY_KHR, [vec2_ty, id, rq_var, inter_kind])
     id
 }
 
-priv fn rtpt_rq_hit_type(mut b: SpirvBuilder, u32_ty: u32, rq_var: u32, c_committed: u32) -> u32 {
+priv fn rtpt_rq_hit_t(mut b: SpirvBuilder, f32_ty: u32, rq_var: u32, inter_kind: u32) -> u32 {
     let id = b.alloc_id()
-    push_instr(mut b.fn_words, RT_OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR, [u32_ty, id, rq_var, c_committed])
+    push_instr(mut b.fn_words, RT_OP_RAY_QUERY_GET_INTERSECTION_T_KHR, [f32_ty, id, rq_var, inter_kind])
     id
 }
 
-priv fn rtpt_trace_query(
+priv fn rtpt_rq_hit_type(mut b: SpirvBuilder, u32_ty: u32, rq_var: u32, inter_kind: u32) -> u32 {
+    let id = b.alloc_id()
+    push_instr(mut b.fn_words, RT_OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR, [u32_ty, id, rq_var, inter_kind])
+    id
+}
+
+priv fn rtpt_rq_confirm(mut b: SpirvBuilder, rq_var: u32) {
+    push_instr(mut b.fn_words, RTPT_OP_RAY_QUERY_CONFIRM_KHR, [rq_var])
+}
+
+priv fn rtpt_rq_terminate(mut b: SpirvBuilder, rq_var: u32) {
+    push_instr(mut b.fn_words, RTPT_OP_RAY_QUERY_TERMINATE_KHR, [rq_var])
+}
+
+priv fn rtpt_interp_uv(
     mut b: SpirvBuilder,
-    bool_ty: u32,
-    rq_var: u32,
+    f32_ty: u32,
+    vec2_ty: u32,
+    c_f1: u32,
+    uv01: u32,
+    uv2_meta: u32,
+    bary: u32,
+) -> (u32, u32) {
+    let bu = b.op_extract(f32_ty, bary, 0)
+    let bv = b.op_extract(f32_ty, bary, 1)
+    let bw = b.op_fsub(f32_ty, b.op_fsub(f32_ty, c_f1, bu), bv)
+    let u0 = b.op_extract(f32_ty, uv01, 0)
+    let v0 = b.op_extract(f32_ty, uv01, 1)
+    let u1 = b.op_extract(f32_ty, uv01, 2)
+    let v1 = b.op_extract(f32_ty, uv01, 3)
+    let u2 = b.op_extract(f32_ty, uv2_meta, 0)
+    let v2 = b.op_extract(f32_ty, uv2_meta, 1)
+    let _ = vec2_ty
+    let u = b.op_fadd(f32_ty, b.op_fadd(f32_ty, b.op_fmul(f32_ty, bw, u0), b.op_fmul(f32_ty, bu, u1)), b.op_fmul(f32_ty, bv, u2))
+    let v = b.op_fadd(f32_ty, b.op_fadd(f32_ty, b.op_fmul(f32_ty, bw, v0), b.op_fmul(f32_ty, bu, v1)), b.op_fmul(f32_ty, bv, v2))
+    (u, v)
+}
+
+priv struct RtptTraceCtx {
+    pub bool_ty: u32
+    pub u32_ty: u32
+    pub i32_ty: u32
+    pub f32_ty: u32
+    pub vec2_ty: u32
+    pub vec3_ty: u32
+    pub vec4_ty: u32
+    pub ptr_ssbo_v4: u32
+    pub sampled_img_ty: u32
+    pub tri_uv_var: u32
+    pub tex_arr_var: u32
+    pub rq_var: u32
+    pub confirm_var: u32
+    pub c_u0: u32
+    pub c_u1: u32
+    pub c_u2: u32
+    pub c_i0: u32
+    pub c_f0: u32
+    pub c_f1: u32
+}
+
+/// Traces a ray with non-opaque candidate alpha-cutout testing against `tex_arr_var`.
+/// For shadow rays (`terminate_on_first = true`), immediately terminates upon the first confirmed hit.
+priv fn rtpt_trace_query_alpha(
+    mut b: SpirvBuilder,
+    tc: RtptTraceCtx,
     tlas: u32,
     flags: u32,
     mask: u32,
@@ -79,22 +145,83 @@ priv fn rtpt_trace_query(
     t_min: u32,
     dir: u32,
     t_max: u32,
+    terminate_on_first: bool,
 ) {
     let hdr = b.alloc_id()
     let body = b.alloc_id()
+    let check_tri = b.alloc_id()
+    let sample_alpha = b.alloc_id()
+    let alpha_done = b.alloc_id()
+    let do_confirm = b.alloc_id()
+    let cand_done = b.alloc_id()
     let cont = b.alloc_id()
     let after = b.alloc_id()
-    push_instr(mut b.fn_words, RT_OP_RAY_QUERY_INIT_KHR, [rq_var, tlas, flags, mask, origin, t_min, dir, t_max])
+
+    push_instr(mut b.fn_words, RT_OP_RAY_QUERY_INIT_KHR, [tc.rq_var, tlas, flags, mask, origin, t_min, dir, t_max])
     b.op_branch(hdr)
     b.label(hdr)
     let p_id = b.alloc_id()
-    push_instr(mut b.fn_words, RT_OP_RAY_QUERY_PROCEED_KHR, [bool_ty, p_id, rq_var])
+    push_instr(mut b.fn_words, RT_OP_RAY_QUERY_PROCEED_KHR, [tc.bool_ty, p_id, tc.rq_var])
     b.op_loop_merge(after, cont)
     b.op_branch_cond(p_id, body, after)
+
     b.label(body)
+    let cand_ty = rtpt_rq_hit_type(mut b, tc.u32_ty, tc.rq_var, tc.c_u0)
+    let is_tri = b.op_ieq(tc.bool_ty, cand_ty, tc.c_u0)
+    b.op_selection_merge(cand_done)
+    b.op_branch_cond(is_tri, check_tri, cand_done)
+
+    b.label(check_tri)
+    b.op_store(tc.confirm_var, tc.c_u1)
+    let c_idx = rtpt_rq_custom_index(mut b, tc.u32_ty, tc.rq_var, tc.c_u0)
+    let p_idx = rtpt_rq_prim_index(mut b, tc.u32_ty, tc.rq_var, tc.c_u0)
+    let t_idx = b.op_iadd(tc.u32_ty, c_idx, p_idx)
+    let uv_base = b.op_imul(tc.u32_ty, t_idx, tc.c_u2)
+    let uv2_meta = b.op_load(tc.vec4_ty, b.op_access_chain(tc.ptr_ssbo_v4, tc.tri_uv_var, [tc.c_i0, b.op_iadd(tc.u32_ty, uv_base, tc.c_u1)]))
+    let layer = b.op_extract(tc.f32_ty, uv2_meta, 2)
+    let cutoff = b.op_extract(tc.f32_ty, uv2_meta, 3)
+    let has_cutout = b.op_logical_and(
+        tc.bool_ty,
+        b.op_ford_gt(tc.bool_ty, cutoff, tc.c_f0),
+        b.op_ford_gte(tc.bool_ty, layer, tc.c_f0),
+    )
+    b.op_selection_merge(alpha_done)
+    b.op_branch_cond(has_cutout, sample_alpha, alpha_done)
+
+    b.label(sample_alpha)
+    let uv01 = b.op_load(tc.vec4_ty, b.op_access_chain(tc.ptr_ssbo_v4, tc.tri_uv_var, [tc.c_i0, uv_base]))
+    let bary = rtpt_rq_bary(mut b, tc.vec2_ty, tc.rq_var, tc.c_u0)
+    let (u, v) = rtpt_interp_uv(mut b, tc.f32_ty, tc.vec2_ty, tc.c_f1, uv01, uv2_meta, bary)
+    let uvw = b.op_composite_construct(tc.vec3_ty, [u, v, layer])
+    let tex = b.op_load(tc.sampled_img_ty, tc.tex_arr_var)
+    let texel = b.op_image_sample_explicit_lod(tc.vec4_ty, tex, uvw, tc.c_f0)
+    let alpha = b.op_extract(tc.f32_ty, texel, 3)
+    let pass_u = b.op_select(tc.u32_ty, b.op_ford_gte(tc.bool_ty, alpha, cutoff), tc.c_u1, tc.c_u0)
+    b.op_store(tc.confirm_var, pass_u)
+    b.op_branch(alpha_done)
+
+    b.label(alpha_done)
+    let confirm_ok = b.op_ine(tc.bool_ty, b.op_load(tc.u32_ty, tc.confirm_var), tc.c_u0)
+    let confirm_merge = b.alloc_id()
+    b.op_selection_merge(confirm_merge)
+    b.op_branch_cond(confirm_ok, do_confirm, confirm_merge)
+
+    b.label(do_confirm)
+    rtpt_rq_confirm(mut b, tc.rq_var)
+    if terminate_on_first {
+        rtpt_rq_terminate(mut b, tc.rq_var)
+    }
+    b.op_branch(confirm_merge)
+
+    b.label(confirm_merge)
+    b.op_branch(cand_done)
+
+    b.label(cand_done)
     b.op_branch(cont)
+
     b.label(cont)
     b.op_branch(hdr)
+
     b.label(after)
 }
 
@@ -151,17 +278,21 @@ priv fn rtpt_luminance(mut b: SpirvBuilder, f32_ty: u32, vec3_ty: u32, c: u32, l
     b.op_dot(f32_ty, c, luma_w)
 }
 
-/// Emits SPIR-V 1.4 GLCompute shader performing real multi-bounce hardware `RayQueryKHR` path tracing.
+/// Emits SPIR-V 1.4 GLCompute shader performing textured, alpha-cutout multi-bounce
+/// hardware `RayQueryKHR` path tracing with screen-space motion-vector output.
 ///
 /// LocalSize: `(8, 8, 1)`.
 /// Bindings (`set = 0`):
-/// - `0`: `PtConfig` UBO (144 bytes: `uvec4` + 8 `vec4`s)
+/// - `0`: `PtConfig` UBO (224 bytes: `uvec4` + 13 `vec4`s incl. `prev_view_proj` columns + `prev_cam_pos/has_prev`)
 /// - `1`: `accelerationStructureEXT` TLAS (`u_tlas`)
-/// - `2`: `TriNormals` SSBO (`vec4(nx, ny, nz, mat_id_f32)[]`)
-/// - `3`: `Materials` SSBO (`vec4[]`, 2 vec4s per material: albedo+roughness, emission+metallic)
-/// - `4`: `OutRadiance` SSBO (`vec4(r, g, b, 1.0)[]`)
-/// - `5`: `OutGbufND` SSBO (`vec4(nx, ny, nz, depth)[]`)
-/// - `6`: `OutGbufAlbedo` SSBO (`vec4(ar, ag, ab, valid)[]`)
+/// - `2`: `PtTriNormals` SSBO (`vec4(nx, ny, nz, mat_id_f32)[]`)
+/// - `3`: `PtMaterials` SSBO (`vec4[]`, 2 vec4s per material: albedo+roughness, emission+metallic)
+/// - `4`: `PtOutRadiance` SSBO (`vec4(r, g, b, 0.5)[]`)
+/// - `5`: `PtOutGbufND` SSBO (`vec4(nx, ny, nz, depth)[]`)
+/// - `6`: `PtOutGbufAlbedo` SSBO (`vec4(ar, ag, ab, valid)[]`)
+/// - `7`: `PtTriUvs` SSBO (`vec4[]`, 2 vec4s per triangle: `(u0,v0,u1,v1)`, `(u2,v2,tex_layer,alpha_cutoff)`)
+/// - `8`: `sampler2DArray` (`PtTexArray`, linear/repeat RGBA8_SRGB albedo+alpha layers)
+/// - `9`: `PtOutMotionVec` SSBO (`vec4(prev_uv_x, prev_uv_y, prev_dist, valid)[]`)
 pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     let b = rt_new_builder()
     let ext = b.ext_inst_import("GLSL.std.450")
@@ -173,6 +304,7 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     let u32_ty = b.type_int(32, 0)
     let i32_ty = b.type_int(32, 1)
     let f32_ty = b.type_float(32)
+    let vec2_ty = b.type_vec(f32_ty, 2)
     let vec3_ty = b.type_vec(f32_ty, 3)
     let vec4_ty = b.type_vec(f32_ty, 4)
     let bvec3_ty = b.type_vec(bool_ty, 3)
@@ -180,21 +312,18 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     let uvec4_ty = b.type_vec(u32_ty, 4)
     let as_ty = rt_type_accel_struct(mut b)
     let rq_ty = rt_type_ray_query(mut b)
+    let img_arr_ty = b.type_image_2d_array(f32_ty)
+    let sampled_img_ty = b.type_sampled_image(img_arr_ty)
 
     let ubo_st = b.type_struct([
-        uvec4_ty, vec4_ty, vec4_ty, vec4_ty, vec4_ty, vec4_ty, vec4_ty, vec4_ty, vec4_ty,
+        uvec4_ty, vec4_ty, vec4_ty, vec4_ty, vec4_ty, vec4_ty, vec4_ty,
+        vec4_ty, vec4_ty, vec4_ty, vec4_ty, vec4_ty, vec4_ty, vec4_ty,
     ])
     b.name(ubo_st, "PtConfig")
     b.decorate(ubo_st, DECO_BLOCK)
-    b.member_decorate1(ubo_st, 0, DECO_OFFSET, 0)
-    b.member_decorate1(ubo_st, 1, DECO_OFFSET, 16)
-    b.member_decorate1(ubo_st, 2, DECO_OFFSET, 32)
-    b.member_decorate1(ubo_st, 3, DECO_OFFSET, 48)
-    b.member_decorate1(ubo_st, 4, DECO_OFFSET, 64)
-    b.member_decorate1(ubo_st, 5, DECO_OFFSET, 80)
-    b.member_decorate1(ubo_st, 6, DECO_OFFSET, 96)
-    b.member_decorate1(ubo_st, 7, DECO_OFFSET, 112)
-    b.member_decorate1(ubo_st, 8, DECO_OFFSET, 128)
+    for m in 0..14 {
+        b.member_decorate1(ubo_st, m.to_u32(), DECO_OFFSET, (m * 16).to_u32())
+    }
     let ptr_ubo = b.type_ptr(SC_UNIFORM, ubo_st)
     let ptr_ubo_u32 = b.type_ptr(SC_UNIFORM, u32_ty)
     let ptr_ubo_v4 = b.type_ptr(SC_UNIFORM, vec4_ty)
@@ -212,6 +341,14 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     let out_rad_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 4, "PtOutRadiance")
     let out_nd_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 5, "PtOutGbufND")
     let out_alb_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 6, "PtOutGbufAlbedo")
+    let tri_uv_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 7, "PtTriUvs")
+
+    let ptr_tex = b.type_ptr(SC_UNIFORM_CONSTANT, sampled_img_ty)
+    let tex_arr_var = b.global_var(ptr_tex, SC_UNIFORM_CONSTANT)
+    b.decorate1(tex_arr_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(tex_arr_var, DECO_BINDING, 8)
+
+    let out_mv_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 9, "PtOutMotionVec")
 
     let ptr_ssbo_v4 = b.type_ptr(SC_STORAGE_BUFFER, vec4_ty)
     let ptr_in_uvec3 = b.type_ptr(SC_INPUT, uvec3_ty)
@@ -227,8 +364,7 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     let c_u1 = b.const_u32(u32_ty, 1)
     let c_u2 = b.const_u32(u32_ty, 2)
     let c_u_none = b.const_u32(u32_ty, RTPT_INTERSECTION_NONE)
-    let c_u_flag_opaque = b.const_u32(u32_ty, RTPT_FLAG_OPAQUE)
-    let c_u_flag_shadow = b.const_u32(u32_ty, RTPT_FLAG_OPAQUE_FIRST_HIT)
+    let c_u_flag_no_opaque = b.const_u32(u32_ty, RTPT_FLAG_NO_OPAQUE)
     let c_u_mask = b.const_u32(u32_ty, 0xFF)
     let c_u_pcg_mul = b.const_u32(u32_ty, 747796405)
     let c_u_pcg_inc = b.const_u32(u32_ty, 2891336453)
@@ -248,6 +384,11 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     let c_i6 = b.const_i32(i32_ty, 6)
     let c_i7 = b.const_i32(i32_ty, 7)
     let c_i8 = b.const_i32(i32_ty, 8)
+    let c_i9 = b.const_i32(i32_ty, 9)
+    let c_i10 = b.const_i32(i32_ty, 10)
+    let c_i11 = b.const_i32(i32_ty, 11)
+    let c_i12 = b.const_i32(i32_ty, 12)
+    let c_i13 = b.const_i32(i32_ty, 13)
 
     let c_f0 = b.const_f32(f32_ty, 0.0)
     let c_f1 = b.const_f32(f32_ty, 1.0)
@@ -255,6 +396,7 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     let c_f_half = b.const_f32(f32_ty, 0.5)
     let c_f_bias = b.const_f32(f32_ty, 0.002)
     let c_f_eps = b.const_f32(f32_ty, 0.001)
+    let c_f_w_eps = b.const_f32(f32_ty, 0.0001)
     let c_f_tmax = b.const_f32(f32_ty, 1000.0)
     let c_f_inv_pi = b.const_f32(f32_ty, 0.318309886)
     let c_f_two_pi = b.const_f32(f32_ty, 6.283185307)
@@ -274,7 +416,8 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     let main_id = b.alloc_id()
     b.name(main_id, "main")
     b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [
-        gl_gid, ubo_var, tlas_var, tri_nrm_var, mat_var, out_rad_var, out_nd_var, out_alb_var,
+        gl_gid, ubo_var, tlas_var, tri_nrm_var, mat_var,
+        out_rad_var, out_nd_var, out_alb_var, tri_uv_var, tex_arr_var, out_mv_var,
     ])
     b.exec_mode_local_size(main_id, RT_PT_LOCAL_SIZE_X, RT_PT_LOCAL_SIZE_Y, 1)
 
@@ -286,6 +429,8 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     let miss_gbuf_lbl = b.alloc_id()
     let miss_gbuf_merge = b.alloc_id()
     let hit_lbl = b.alloc_id()
+    let tex_sample_lbl = b.alloc_id()
+    let tex_merge = b.alloc_id()
     let hit_gbuf_lbl = b.alloc_id()
     let hit_gbuf_merge = b.alloc_id()
     let nee_lbl = b.alloc_id()
@@ -301,6 +446,7 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     let done_lbl = b.alloc_id()
 
     let rq_var = b.alloc_id()
+    let confirm_var = b.alloc_id()
     let rng_var = b.alloc_id()
     let bounce_var = b.alloc_id()
     let alive_var = b.alloc_id()
@@ -308,10 +454,12 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     let ray_dir_var = b.alloc_id()
     let rad_var = b.alloc_id()
     let thr_var = b.alloc_id()
+    let albedo_var = b.alloc_id()
 
     b.begin_fn(void_ty, fn_ty, main_id)
     b.label(entry_lbl)
     SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_rq, rq_var)
+    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_u32, confirm_var)
     SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_u32, rng_var)
     SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_u32, bounce_var)
     SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_u32, alive_var)
@@ -319,6 +467,29 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_v3, ray_dir_var)
     SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_v3, rad_var)
     SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_v3, thr_var)
+    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_v3, albedo_var)
+
+    let tc = RtptTraceCtx {
+        bool_ty
+        u32_ty
+        i32_ty
+        f32_ty
+        vec2_ty
+        vec3_ty
+        vec4_ty
+        ptr_ssbo_v4
+        sampled_img_ty
+        tri_uv_var
+        tex_arr_var
+        rq_var
+        confirm_var
+        c_u0
+        c_u1
+        c_u2
+        c_i0
+        c_f0
+        c_f1
+    }
 
     let px = b.op_load(u32_ty, b.op_access_chain(ptr_in_u32, gl_gid, [c_u0]))
     let py = b.op_load(u32_ty, b.op_access_chain(ptr_in_u32, gl_gid, [c_u1]))
@@ -345,6 +516,11 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     let u6_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_v4, ubo_var, [c_i6]))
     let u7_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_v4, ubo_var, [c_i7]))
     let u8_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_v4, ubo_var, [c_i8]))
+    let vp_c0 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_v4, ubo_var, [c_i9]))
+    let vp_c1 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_v4, ubo_var, [c_i10]))
+    let vp_c2 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_v4, ubo_var, [c_i11]))
+    let vp_c3 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_v4, ubo_var, [c_i12]))
+    let prev_cam_v4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ubo_v4, ubo_var, [c_i13]))
 
     let cam_pos = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, u1_v4)
     let tan_hfov = b.op_extract(f32_ty, u1_v4, 3)
@@ -358,6 +534,8 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     let sky_zen = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, u7_v4)
     let sky_int = b.op_extract(f32_ty, u7_v4, 3)
     let sky_hor = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, u8_v4)
+    let prev_cam_pos = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, prev_cam_v4)
+    let has_prev_vp = b.op_ford_gt(bool_ty, b.op_extract(f32_ty, prev_cam_v4, 3), c_f_half)
 
     let jx = rtpt_pcg_next(mut b, u32_ty, f32_ty, rng_var, c_u_pcg_mul, c_u_pcg_inc, c_u_pcg_wmul, c_u_28, c_u_4, c_u_22, c_f_inv_u32)
     let jy = rtpt_pcg_next(mut b, u32_ty, f32_ty, rng_var, c_u_pcg_mul, c_u_pcg_inc, c_u_pcg_wmul, c_u_28, c_u_4, c_u_22, c_f_inv_u32)
@@ -390,7 +568,7 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     b.label(loop_body)
     let r_org = b.op_load(vec3_ty, ray_org_var)
     let r_dir = b.op_load(vec3_ty, ray_dir_var)
-    rtpt_trace_query(mut b, bool_ty, rq_var, tlas, c_u_flag_opaque, c_u_mask, r_org, c_f_eps, r_dir, c_f_tmax)
+    rtpt_trace_query_alpha(mut b, tc, tlas, c_u_flag_no_opaque, c_u_mask, r_org, c_f_eps, r_dir, c_f_tmax, false)
     let hit_ty = rtpt_rq_hit_type(mut b, u32_ty, rq_var, c_u1)
     let is_miss = b.op_ieq(bool_ty, hit_ty, c_u_none)
 
@@ -410,11 +588,12 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     b.label(miss_gbuf_lbl)
     b.op_store(b.op_access_chain(ptr_ssbo_v4, out_nd_var, [c_i0, pid]), b.op_composite_construct(vec4_ty, [c_f0, c_f0, c_f0, c_f_neg1]))
     b.op_store(b.op_access_chain(ptr_ssbo_v4, out_alb_var, [c_i0, pid]), b.op_composite_construct(vec4_ty, [c_f0, c_f0, c_f0, c_f0]))
+    b.op_store(b.op_access_chain(ptr_ssbo_v4, out_mv_var, [c_i0, pid]), b.op_composite_construct(vec4_ty, [c_f0, c_f0, c_f_neg1, c_f0]))
     b.op_branch(miss_gbuf_merge)
     b.label(miss_gbuf_merge)
     b.op_branch(hit_after)
 
-    // Hit: fetch triangle normal + material, shade emission + NEE sun + cosine/metallic bounce
+    // Hit: fetch triangle normal + material + UV-sampled Texture2DArray albedo
     b.label(hit_lbl)
     let hit_t = rtpt_rq_hit_t(mut b, f32_ty, rq_var, c_u1)
     let tri_base = rtpt_rq_custom_index(mut b, u32_ty, rq_var, c_u1)
@@ -429,11 +608,32 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     let m_base = b.op_imul(u32_ty, mat_id, c_u2)
     let m0 = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, mat_var, [c_i0, m_base]))
     let m1 = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, mat_var, [c_i0, b.op_iadd(u32_ty, m_base, c_u1)]))
-    let albedo = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, m0)
+    let base_albedo = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, m0)
     let roughness = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_extract(f32_ty, m0, 3), c_f_f04, c_f1)
     let emission = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, m1)
     let metallic = b.op_ext3(f32_ty, ext, GLSL_F_CLAMP, b.op_extract(f32_ty, m1, 3), c_f0, c_f1)
 
+    b.op_store(albedo_var, base_albedo)
+    let uv_base = b.op_imul(u32_ty, tri_idx, c_u2)
+    let uv2_meta = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, tri_uv_var, [c_i0, b.op_iadd(u32_ty, uv_base, c_u1)]))
+    let tex_layer = b.op_extract(f32_ty, uv2_meta, 2)
+    let has_tex = b.op_ford_gte(bool_ty, tex_layer, c_f0)
+    b.op_selection_merge(tex_merge)
+    b.op_branch_cond(has_tex, tex_sample_lbl, tex_merge)
+
+    b.label(tex_sample_lbl)
+    let uv01 = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, tri_uv_var, [c_i0, uv_base]))
+    let bary = rtpt_rq_bary(mut b, vec2_ty, rq_var, c_u1)
+    let (tu, tv) = rtpt_interp_uv(mut b, f32_ty, vec2_ty, c_f1, uv01, uv2_meta, bary)
+    let tuvw = b.op_composite_construct(vec3_ty, [tu, tv, tex_layer])
+    let tex_img = b.op_load(sampled_img_ty, tex_arr_var)
+    let texel = b.op_image_sample_explicit_lod(vec4_ty, tex_img, tuvw, c_f0)
+    let tex_rgb = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, texel)
+    b.op_store(albedo_var, b.op_fmul(vec3_ty, base_albedo, tex_rgb))
+    b.op_branch(tex_merge)
+
+    b.label(tex_merge)
+    let albedo = b.op_load(vec3_ty, albedo_var)
     let hit_pos = b.op_fadd(vec3_ty, r_org, b.op_vec_scale(vec3_ty, r_dir, hit_t))
     let next_org = b.op_fadd(vec3_ty, hit_pos, b.op_vec_scale(vec3_ty, n, c_f_bias))
 
@@ -443,6 +643,17 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     b.label(hit_gbuf_lbl)
     b.op_store(b.op_access_chain(ptr_ssbo_v4, out_nd_var, [c_i0, pid]), b.op_composite_construct(vec4_ty, [b.op_extract(f32_ty, n, 0), b.op_extract(f32_ty, n, 1), b.op_extract(f32_ty, n, 2), hit_t]))
     b.op_store(b.op_access_chain(ptr_ssbo_v4, out_alb_var, [c_i0, pid]), b.op_composite_construct(vec4_ty, [b.op_extract(f32_ty, albedo, 0), b.op_extract(f32_ty, albedo, 1), b.op_extract(f32_ty, albedo, 2), c_f1]))
+    // Reproject hit_pos through prev_view_proj to emit screen-space prev_uv + expected prev_dist
+    let p_clip0 = b.op_fadd(vec4_ty, b.op_vec_scale(vec4_ty, vp_c0, b.op_extract(f32_ty, hit_pos, 0)), b.op_vec_scale(vec4_ty, vp_c1, b.op_extract(f32_ty, hit_pos, 1)))
+    let p_clip = b.op_fadd(vec4_ty, p_clip0, b.op_fadd(vec4_ty, b.op_vec_scale(vec4_ty, vp_c2, b.op_extract(f32_ty, hit_pos, 2)), vp_c3))
+    let p_w = b.op_extract(f32_ty, p_clip, 3)
+    let p_inv_w = b.op_fdiv(f32_ty, c_f1, b.op_ext2(f32_ty, ext, GLSL_F_MAX, p_w, c_f_w_eps))
+    let p_uv_x = b.op_fadd(f32_ty, b.op_fmul(f32_ty, b.op_fmul(f32_ty, b.op_extract(f32_ty, p_clip, 0), p_inv_w), c_f_half), c_f_half)
+    let p_uv_y = b.op_fsub(f32_ty, c_f_half, b.op_fmul(f32_ty, b.op_fmul(f32_ty, b.op_extract(f32_ty, p_clip, 1), p_inv_w), c_f_half))
+    let p_dist = b.op_ext1(f32_ty, ext, GLSL_LENGTH, b.op_fsub(vec3_ty, hit_pos, prev_cam_pos))
+    let mv_ok = b.op_logical_and(bool_ty, has_prev_vp, b.op_ford_gt(bool_ty, p_w, c_f_w_eps))
+    let mv_valid_f = b.op_select(f32_ty, mv_ok, c_f1, c_f0)
+    b.op_store(b.op_access_chain(ptr_ssbo_v4, out_mv_var, [c_i0, pid]), b.op_composite_construct(vec4_ty, [p_uv_x, p_uv_y, p_dist, mv_valid_f]))
     b.op_branch(hit_gbuf_merge)
     b.label(hit_gbuf_merge)
 
@@ -450,13 +661,13 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     let thr_cur = b.op_load(vec3_ty, thr_var)
     b.op_store(rad_var, b.op_fadd(vec3_ty, b.op_load(vec3_ty, rad_var), b.op_fmul(vec3_ty, thr_cur, emission)))
 
-    // Next-Event Estimation: directional sun shadow ray
+    // Next-Event Estimation: alpha-cutout aware directional sun shadow ray
     let ndotl = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_dot(f32_ty, n, sun_dir), c_f0)
     let nee_ok = b.op_ford_gt(bool_ty, ndotl, c_f0)
     b.op_selection_merge(nee_merge)
     b.op_branch_cond(nee_ok, nee_lbl, nee_merge)
     b.label(nee_lbl)
-    rtpt_trace_query(mut b, bool_ty, rq_var, tlas, c_u_flag_shadow, c_u_mask, next_org, c_f_eps, sun_dir, c_f_tmax)
+    rtpt_trace_query_alpha(mut b, tc, tlas, c_u_flag_no_opaque, c_u_mask, next_org, c_f_eps, sun_dir, c_f_tmax, true)
     let sh_ty = rtpt_rq_hit_type(mut b, u32_ty, rq_var, c_u1)
     let sh_miss = b.op_ieq(bool_ty, sh_ty, c_u_none)
     b.op_selection_merge(nee_lit_merge)
@@ -527,554 +738,6 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
             c_f_half,
         ]),
     )
-    b.op_branch(done_lbl)
-
-    b.label(done_lbl)
-    b.op_return()
-    b.end_fn()
-    b.finish()
-}
-
-/// Emits SPIR-V 1.4 GLCompute shader for SVGF temporal accumulation & disocclusion rejection.
-///
-/// LocalSize: `(8, 8, 1)`.
-/// Bindings (`set = 0`):
-/// - `0`: `SvgfConfig` UBO (48 bytes)
-/// - `1`: `CurRadiance` SSBO (`vec4[]`)
-/// - `2`: `CurGbufND` SSBO (`vec4(nx, ny, nz, depth)[]`)
-/// - `3`: `PrevAccum` SSBO (`vec4(r, g, b, history_len)[]`)
-/// - `4`: `PrevGbufND` SSBO (`vec4(nx, ny, nz, depth)[]`)
-/// - `5`: `OutAccum` SSBO (`vec4(r, g, b, new_history_len)[]`)
-/// - `6`: `OutVariance` SSBO (`vec4(lum, lum2, var, 1.0)[]`)
-pub fn svgf_temporal_comp_spv() -> Vec<u8> {
-    let b = rtpt_new_compute_builder()
-    let ext = b.ext_inst_import("GLSL.std.450")
-    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
-
-    let void_ty = b.type_void()
-    let bool_ty = b.type_bool()
-    let fn_ty = b.type_fn_void(void_ty)
-    let u32_ty = b.type_int(32, 0)
-    let i32_ty = b.type_int(32, 1)
-    let f32_ty = b.type_float(32)
-    let vec3_ty = b.type_vec(f32_ty, 3)
-    let vec4_ty = b.type_vec(f32_ty, 4)
-    let bvec3_ty = b.type_vec(bool_ty, 3)
-    let uvec3_ty = b.type_vec(u32_ty, 3)
-    let uvec4_ty = b.type_vec(u32_ty, 4)
-
-    let ubo_var = rtpt_declare_svgf_ubo(mut b, uvec4_ty, vec4_ty)
-    let cur_rad_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 1, "SvgfCurRad")
-    let cur_nd_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 2, "SvgfCurND")
-    let prev_acc_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 3, "SvgfPrevAccum")
-    let prev_nd_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 4, "SvgfPrevND")
-    let out_acc_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 5, "SvgfOutAccum")
-    let out_var_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 6, "SvgfOutVar")
-
-    let ptr_ubo_u32 = b.type_ptr(SC_UNIFORM, u32_ty)
-    let ptr_ubo_f32 = b.type_ptr(SC_UNIFORM, f32_ty)
-    let ptr_ssbo_v4 = b.type_ptr(SC_STORAGE_BUFFER, vec4_ty)
-    let ptr_in_uvec3 = b.type_ptr(SC_INPUT, uvec3_ty)
-    let ptr_in_u32 = b.type_ptr(SC_INPUT, u32_ty)
-    let ptr_fn_v3 = b.type_ptr(SC_FUNCTION, vec3_ty)
-    let ptr_fn_f32 = b.type_ptr(SC_FUNCTION, f32_ty)
-
-    let gl_gid = b.global_var(ptr_in_uvec3, SC_INPUT)
-    b.decorate1(gl_gid, DECO_BUILT_IN, BUILTIN_GLOBAL_INVOCATION_ID)
-
-    let c_u0 = b.const_u32(u32_ty, 0)
-    let c_u1 = b.const_u32(u32_ty, 1)
-    let c_i0 = b.const_i32(i32_ty, 0)
-    let c_i1 = b.const_i32(i32_ty, 1)
-    let c_i3 = b.const_i32(i32_ty, 3)
-
-    let c_f0 = b.const_f32(f32_ty, 0.0)
-    let c_f1 = b.const_f32(f32_ty, 1.0)
-    let c_f_half = b.const_f32(f32_ty, 0.5)
-    let c_f_min_d = b.const_f32(f32_ty, 0.1)
-    let c_f_ndot_thr = b.const_f32(f32_ty, 0.85)
-    let c_f_max_hist = b.const_f32(f32_ty, 64.0)
-    let c_luma_w = b.const_composite(vec3_ty, [
-        b.const_f32(f32_ty, 0.2126),
-        b.const_f32(f32_ty, 0.7152),
-        b.const_f32(f32_ty, 0.0722),
-    ])
-
-    let main_id = b.alloc_id()
-    b.name(main_id, "main")
-    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [
-        gl_gid, ubo_var, cur_rad_var, cur_nd_var, prev_acc_var, prev_nd_var, out_acc_var, out_var_var,
-    ])
-    b.exec_mode_local_size(main_id, RT_PT_LOCAL_SIZE_X, RT_PT_LOCAL_SIZE_Y, 1)
-
-    let entry_lbl = b.alloc_id()
-    let active_lbl = b.alloc_id()
-    let valid_lbl = b.alloc_id()
-    let reset_lbl = b.alloc_id()
-    let merge_lbl = b.alloc_id()
-    let done_lbl = b.alloc_id()
-    let acc_var = b.alloc_id()
-    let hist_var = b.alloc_id()
-
-    b.begin_fn(void_ty, fn_ty, main_id)
-    b.label(entry_lbl)
-    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_v3, acc_var)
-    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_f32, hist_var)
-
-    let px = b.op_load(u32_ty, b.op_access_chain(ptr_in_u32, gl_gid, [c_u0]))
-    let py = b.op_load(u32_ty, b.op_access_chain(ptr_in_u32, gl_gid, [c_u1]))
-    let width = b.op_load(u32_ty, b.op_access_chain(ptr_ubo_u32, ubo_var, [c_i0, c_i0]))
-    let height = b.op_load(u32_ty, b.op_access_chain(ptr_ubo_u32, ubo_var, [c_i0, c_i1]))
-    let reset_h = b.op_load(u32_ty, b.op_access_chain(ptr_ubo_u32, ubo_var, [c_i0, c_i3]))
-    let t_alpha = b.op_load(f32_ty, b.op_access_chain(ptr_ubo_f32, ubo_var, [c_i1, c_i0]))
-    let d_sigma = b.op_load(f32_ty, b.op_access_chain(ptr_ubo_f32, ubo_var, [c_i1, c_i1]))
-
-    let in_b = b.op_logical_and(bool_ty, b.op_ult(bool_ty, px, width), b.op_ult(bool_ty, py, height))
-    b.op_selection_merge(done_lbl)
-    b.op_branch_cond(in_b, active_lbl, done_lbl)
-
-    b.label(active_lbl)
-    let pid = b.op_iadd(u32_ty, b.op_imul(u32_ty, py, width), px)
-    let cur4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, cur_rad_var, [c_i0, pid]))
-    let cur_rgb_raw = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, cur4)
-    let cur_nd = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, cur_nd_var, [c_i0, pid]))
-    let cur_d = b.op_extract(f32_ty, cur_nd, 3)
-    // Gentle hue-preserving firefly luminance clamp for hit pixels (leaves sky radiance intact).
-    let c_f_eps_l = b.const_f32(f32_ty, 0.0001)
-    let c_f_max_l = b.const_f32(f32_ty, 10.0)
-    let raw_l = rtpt_luminance(mut b, f32_ty, vec3_ty, cur_rgb_raw, c_luma_w)
-    let clamp_s = b.op_ext2(f32_ty, ext, GLSL_F_MIN, c_f1, b.op_fdiv(f32_ty, c_f_max_l, b.op_ext2(f32_ty, ext, GLSL_F_MAX, raw_l, c_f_eps_l)))
-    let clamped_rgb = b.op_vec_scale(vec3_ty, cur_rgb_raw, clamp_s)
-    let cur_rgb = b.op_select(vec3_ty, b.op_composite_construct(bvec3_ty, [b.op_ford_gt(bool_ty, cur_d, c_f0), b.op_ford_gt(bool_ty, cur_d, c_f0), b.op_ford_gt(bool_ty, cur_d, c_f0)]), clamped_rgb, cur_rgb_raw)
-    let prev4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, prev_acc_var, [c_i0, pid]))
-    let prev_rgb = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, prev4)
-    let prev_h = b.op_extract(f32_ty, prev4, 3)
-    let prev_nd = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, prev_nd_var, [c_i0, pid]))
-
-    let prev_d = b.op_extract(f32_ty, prev_nd, 3)
-    let d_rel = b.op_fdiv(f32_ty, b.op_ext1(f32_ty, ext, GLSL_F_ABS, b.op_fsub(f32_ty, cur_d, prev_d)), b.op_ext2(f32_ty, ext, GLSL_F_MAX, cur_d, c_f_min_d))
-    let ndot = b.op_dot(f32_ty, rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, cur_nd), rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, prev_nd))
-
-    let ok_rst = b.op_ieq(bool_ty, reset_h, c_u0)
-    let ok_h = b.op_ford_gt(bool_ty, prev_h, c_f_half)
-    let ok_d = b.op_logical_and(bool_ty, b.op_ford_gt(bool_ty, cur_d, c_f0), b.op_ford_lt(bool_ty, d_rel, d_sigma))
-    let ok_n = b.op_ford_gt(bool_ty, ndot, c_f_ndot_thr)
-    let keep = b.op_logical_and(bool_ty, b.op_logical_and(bool_ty, ok_rst, ok_h), b.op_logical_and(bool_ty, ok_d, ok_n))
-
-    b.op_selection_merge(merge_lbl)
-    b.op_branch_cond(keep, valid_lbl, reset_lbl)
-
-    b.label(valid_lbl)
-    let nh = b.op_ext2(f32_ty, ext, GLSL_F_MIN, b.op_fadd(f32_ty, prev_h, c_f1), c_f_max_hist)
-    let alpha = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_fdiv(f32_ty, c_f1, nh), t_alpha)
-    let blended = b.op_ext3(vec3_ty, ext, GLSL_F_MIX, prev_rgb, cur_rgb, rtpt_vec3_splat(mut b, vec3_ty, alpha))
-    b.op_store(acc_var, blended)
-    b.op_store(hist_var, nh)
-    b.op_branch(merge_lbl)
-
-    b.label(reset_lbl)
-    b.op_store(acc_var, cur_rgb)
-    b.op_store(hist_var, c_f1)
-    b.op_branch(merge_lbl)
-
-    b.label(merge_lbl)
-    let out_c = b.op_load(vec3_ty, acc_var)
-    let out_h = b.op_load(f32_ty, hist_var)
-    b.op_store(
-        b.op_access_chain(ptr_ssbo_v4, out_acc_var, [c_i0, pid]),
-        b.op_composite_construct(vec4_ty, [
-            b.op_extract(f32_ty, out_c, 0),
-            b.op_extract(f32_ty, out_c, 1),
-            b.op_extract(f32_ty, out_c, 2),
-            out_h,
-        ]),
-    )
-    let l_acc = rtpt_luminance(mut b, f32_ty, vec3_ty, out_c, c_luma_w)
-    let l_cur = rtpt_luminance(mut b, f32_ty, vec3_ty, cur_rgb, c_luma_w)
-    let l_var_raw = b.op_ext1(f32_ty, ext, GLSL_F_ABS, b.op_fsub(f32_ty, l_acc, l_cur))
-    let l_var = b.op_select(f32_ty, b.op_ford_gt(bool_ty, cur_d, c_f0), l_var_raw, c_f0)
-    b.op_store(
-        b.op_access_chain(ptr_ssbo_v4, out_var_var, [c_i0, pid]),
-        b.op_composite_construct(vec4_ty, [l_acc, b.op_fmul(f32_ty, l_acc, l_acc), l_var, c_f1]),
-    )
-    b.op_branch(done_lbl)
-
-    b.label(done_lbl)
-    b.op_return()
-    b.end_fn()
-    b.finish()
-}
-
-/// Emits SPIR-V 1.4 GLCompute shader for one SVGF À-Trous edge-stopping wavelet filter pass.
-///
-/// LocalSize: `(8, 8, 1)`.
-/// Bindings (`set = 0`):
-/// - `0`: `SvgfConfig` UBO (`step_width = 1 << pass`)
-/// - `1`: `InColor` SSBO (`vec4(r, g, b, hist)[]`)
-/// - `2`: `GbufND` SSBO (`vec4(nx, ny, nz, depth)[]`)
-/// - `3`: `GbufAlbedo` SSBO (`vec4(ar, ag, ab, valid)[]`)
-/// - `4`: `InVariance` SSBO (`vec4(lum, lum2, var, 1.0)[]`)
-/// - `5`: `OutColor` SSBO (`vec4(r, g, b, hist)[]`)
-pub fn svgf_atrous_comp_spv() -> Vec<u8> {
-    let b = rtpt_new_compute_builder()
-    let ext = b.ext_inst_import("GLSL.std.450")
-    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
-
-    let void_ty = b.type_void()
-    let bool_ty = b.type_bool()
-    let fn_ty = b.type_fn_void(void_ty)
-    let u32_ty = b.type_int(32, 0)
-    let i32_ty = b.type_int(32, 1)
-    let f32_ty = b.type_float(32)
-    let vec3_ty = b.type_vec(f32_ty, 3)
-    let vec4_ty = b.type_vec(f32_ty, 4)
-    let uvec3_ty = b.type_vec(u32_ty, 3)
-    let uvec4_ty = b.type_vec(u32_ty, 4)
-
-    let ubo_var = rtpt_declare_svgf_ubo(mut b, uvec4_ty, vec4_ty)
-    let in_col_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 1, "AtrousInCol")
-    let gnd_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 2, "AtrousGbufND")
-    let galb_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 3, "AtrousGbufAlb")
-    let invar_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 4, "AtrousInVar")
-    let out_col_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 5, "AtrousOutCol")
-
-    let ptr_ubo_u32 = b.type_ptr(SC_UNIFORM, u32_ty)
-    let ptr_ubo_f32 = b.type_ptr(SC_UNIFORM, f32_ty)
-    let ptr_ssbo_v4 = b.type_ptr(SC_STORAGE_BUFFER, vec4_ty)
-    let ptr_in_uvec3 = b.type_ptr(SC_INPUT, uvec3_ty)
-    let ptr_in_u32 = b.type_ptr(SC_INPUT, u32_ty)
-    let ptr_fn_i32 = b.type_ptr(SC_FUNCTION, i32_ty)
-    let ptr_fn_f32 = b.type_ptr(SC_FUNCTION, f32_ty)
-    let ptr_fn_v3 = b.type_ptr(SC_FUNCTION, vec3_ty)
-
-    let gl_gid = b.global_var(ptr_in_uvec3, SC_INPUT)
-    b.decorate1(gl_gid, DECO_BUILT_IN, BUILTIN_GLOBAL_INVOCATION_ID)
-
-    let c_u0 = b.const_u32(u32_ty, 0)
-    let c_u1 = b.const_u32(u32_ty, 1)
-    let c_i0 = b.const_i32(i32_ty, 0)
-    let c_i1 = b.const_i32(i32_ty, 1)
-    let c_i2 = b.const_i32(i32_ty, 2)
-    let c_i3 = b.const_i32(i32_ty, 3)
-
-    let c_f0 = b.const_f32(f32_ty, 0.0)
-    let c_f1 = b.const_f32(f32_ty, 1.0)
-    let c_f2 = b.const_f32(f32_ty, 2.0)
-    let c_f_eps = b.const_f32(f32_ty, 0.0001)
-    let c_f_min_d = b.const_f32(f32_ty, 0.1)
-    let c_f_l_floor = b.const_f32(f32_ty, 0.05)
-    let c_luma_w = b.const_composite(vec3_ty, [
-        b.const_f32(f32_ty, 0.2126),
-        b.const_f32(f32_ty, 0.7152),
-        b.const_f32(f32_ty, 0.0722),
-    ])
-
-    let main_id = b.alloc_id()
-    b.name(main_id, "main")
-    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [
-        gl_gid, ubo_var, in_col_var, gnd_var, galb_var, invar_var, out_col_var,
-    ])
-    b.exec_mode_local_size(main_id, RT_PT_LOCAL_SIZE_X, RT_PT_LOCAL_SIZE_Y, 1)
-
-    let entry_lbl = b.alloc_id()
-    let active_lbl = b.alloc_id()
-    let y_hdr = b.alloc_id()
-    let y_body = b.alloc_id()
-    let x_hdr = b.alloc_id()
-    let x_body = b.alloc_id()
-    let tap_lbl = b.alloc_id()
-    let tap_merge = b.alloc_id()
-    let x_cont = b.alloc_id()
-    let x_after = b.alloc_id()
-    let y_cont = b.alloc_id()
-    let y_after = b.alloc_id()
-    let done_lbl = b.alloc_id()
-
-    let dy_var = b.alloc_id()
-    let dx_var = b.alloc_id()
-    let sum_c_var = b.alloc_id()
-    let sum_w_var = b.alloc_id()
-
-    b.begin_fn(void_ty, fn_ty, main_id)
-    b.label(entry_lbl)
-    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_i32, dy_var)
-    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_i32, dx_var)
-    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_v3, sum_c_var)
-    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_f32, sum_w_var)
-
-    let px = b.op_load(u32_ty, b.op_access_chain(ptr_in_u32, gl_gid, [c_u0]))
-    let py = b.op_load(u32_ty, b.op_access_chain(ptr_in_u32, gl_gid, [c_u1]))
-    let width = b.op_load(u32_ty, b.op_access_chain(ptr_ubo_u32, ubo_var, [c_i0, c_i0]))
-    let height = b.op_load(u32_ty, b.op_access_chain(ptr_ubo_u32, ubo_var, [c_i0, c_i1]))
-    let step_w = b.op_load(u32_ty, b.op_access_chain(ptr_ubo_u32, ubo_var, [c_i0, c_i2]))
-    let d_sigma = b.op_load(f32_ty, b.op_access_chain(ptr_ubo_f32, ubo_var, [c_i1, c_i1]))
-    let n_sigma = b.op_load(f32_ty, b.op_access_chain(ptr_ubo_f32, ubo_var, [c_i1, c_i2]))
-    let l_sigma = b.op_load(f32_ty, b.op_access_chain(ptr_ubo_f32, ubo_var, [c_i1, c_i3]))
-
-    let in_b = b.op_logical_and(bool_ty, b.op_ult(bool_ty, px, width), b.op_ult(bool_ty, py, height))
-    b.op_selection_merge(done_lbl)
-    b.op_branch_cond(in_b, active_lbl, done_lbl)
-
-    b.label(active_lbl)
-    let pid = b.op_iadd(u32_ty, b.op_imul(u32_ty, py, width), px)
-    let p_col4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, in_col_var, [c_i0, pid]))
-    let p_rgb = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, p_col4)
-    let p_hist = b.op_extract(f32_ty, p_col4, 3)
-    let p_nd = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, gnd_var, [c_i0, pid]))
-    let p_n = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, p_nd)
-    let p_d = b.op_extract(f32_ty, p_nd, 3)
-    let p_l = rtpt_luminance(mut b, f32_ty, vec3_ty, p_rgb, c_luma_w)
-    let p_var4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, invar_var, [c_i0, pid]))
-    let p_var = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_extract(f32_ty, p_var4, 2), c_f_eps)
-    let p_den_l = b.op_fadd(f32_ty, b.op_fmul(f32_ty, l_sigma, b.op_ext1(f32_ty, ext, GLSL_SQRT, p_var)), c_f_l_floor)
-    let p_den_d = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_fmul(f32_ty, d_sigma, b.op_ext2(f32_ty, ext, GLSL_F_MAX, p_d, c_f_min_d)), c_f_eps)
-
-    // Keep unused albedo binding referenced cleanly
-    let _p_alb = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, galb_var, [c_i0, pid]))
-
-    // Bypass À-Trous filtering on sky miss pixels (depth <= 0) so sky radiance never underflows to black.
-    let sky_bypass_lbl = b.alloc_id()
-    let filter_lbl = b.alloc_id()
-    let filter_done_lbl = b.alloc_id()
-    let is_sky_miss = b.op_ford_lte(bool_ty, p_d, c_f0)
-    b.op_selection_merge(filter_done_lbl)
-    b.op_branch_cond(is_sky_miss, sky_bypass_lbl, filter_lbl)
-
-    b.label(sky_bypass_lbl)
-    b.op_store(b.op_access_chain(ptr_ssbo_v4, out_col_var, [c_i0, pid]), p_col4)
-    b.op_branch(filter_done_lbl)
-
-    b.label(filter_lbl)
-    b.op_store(sum_c_var, b.op_composite_construct(vec3_ty, [c_f0, c_f0, c_f0]))
-    b.op_store(sum_w_var, c_f0)
-    let c_i3_loop = b.const_i32(i32_ty, 3)
-    b.op_store(dy_var, c_i0)
-    b.op_branch(y_hdr)
-
-    b.label(y_hdr)
-    let dy_idx = b.op_load(i32_ty, dy_var)
-    let y_cond = b.op_slt(bool_ty, dy_idx, c_i3_loop)
-    b.op_loop_merge(y_after, y_cont)
-    b.op_branch_cond(y_cond, y_body, y_after)
-
-    b.label(y_body)
-    b.op_store(dx_var, c_i0)
-    b.op_branch(x_hdr)
-
-    b.label(x_hdr)
-    let dx_idx = b.op_load(i32_ty, dx_var)
-    let x_cond = b.op_slt(bool_ty, dx_idx, c_i3_loop)
-    b.op_loop_merge(x_after, x_cont)
-    b.op_branch_cond(x_cond, x_body, x_after)
-
-    b.label(x_body)
-    let dx = b.op_isub(i32_ty, dx_idx, c_i1)
-    let dy = b.op_isub(i32_ty, dy_idx, c_i1)
-    let qx_u = b.op_iadd(u32_ty, px, b.op_imul(u32_ty, rtpt_bitcast(mut b, u32_ty, dx), step_w))
-    let qy_u = b.op_iadd(u32_ty, py, b.op_imul(u32_ty, rtpt_bitcast(mut b, u32_ty, dy), step_w))
-    let ok_xy = b.op_logical_and(bool_ty, b.op_ult(bool_ty, qx_u, width), b.op_ult(bool_ty, qy_u, height))
-    b.op_selection_merge(tap_merge)
-    b.op_branch_cond(ok_xy, tap_lbl, tap_merge)
-
-    b.label(tap_lbl)
-    let qid = b.op_iadd(u32_ty, b.op_imul(u32_ty, qy_u, width), qx_u)
-    let q_rgb = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, in_col_var, [c_i0, qid])))
-    let q_nd = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, gnd_var, [c_i0, qid]))
-    let q_n = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, q_nd)
-    let q_d = b.op_extract(f32_ty, q_nd, 3)
-    let q_valid = b.op_ford_gt(bool_ty, q_d, c_f0)
-    let q_l = rtpt_luminance(mut b, f32_ty, vec3_ty, q_rgb, c_luma_w)
-
-    // 3x3 B-spline kernel [1, 2, 1] x [1, 2, 1]
-    let kx = b.op_select(f32_ty, b.op_ieq(bool_ty, dx, c_i0), c_f2, c_f1)
-    let ky = b.op_select(f32_ty, b.op_ieq(bool_ty, dy, c_i0), c_f2, c_f1)
-    let kw = b.op_fmul(f32_ty, kx, ky)
-
-    let ndot = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_dot(f32_ty, p_n, q_n), c_f_eps)
-    let w_n = b.op_ext2(f32_ty, ext, GLSL_POW, ndot, n_sigma)
-    let dz = b.op_ext1(f32_ty, ext, GLSL_F_ABS, b.op_fsub(f32_ty, p_d, q_d))
-    let w_z = b.op_ext1(f32_ty, ext, GLSL_EXP, b.op_fneg(f32_ty, b.op_fdiv(f32_ty, dz, p_den_d)))
-    let dl = b.op_ext1(f32_ty, ext, GLSL_F_ABS, b.op_fsub(f32_ty, p_l, q_l))
-    let w_l = b.op_ext1(f32_ty, ext, GLSL_EXP, b.op_fneg(f32_ty, b.op_fdiv(f32_ty, dl, p_den_l)))
-    let w_raw = b.op_fmul(f32_ty, kw, b.op_fmul(f32_ty, w_n, b.op_fmul(f32_ty, w_z, w_l)))
-    let w = b.op_select(f32_ty, q_valid, w_raw, c_f0)
-
-    b.op_store(sum_c_var, b.op_fadd(vec3_ty, b.op_load(vec3_ty, sum_c_var), b.op_vec_scale(vec3_ty, q_rgb, w)))
-    b.op_store(sum_w_var, b.op_fadd(f32_ty, b.op_load(f32_ty, sum_w_var), w))
-    b.op_branch(tap_merge)
-
-    b.label(tap_merge)
-    b.op_branch(x_cont)
-
-    b.label(x_cont)
-    b.op_store(dx_var, b.op_iadd(i32_ty, dx_idx, c_i1))
-    b.op_branch(x_hdr)
-
-    b.label(x_after)
-    b.op_branch(y_cont)
-
-    b.label(y_cont)
-    b.op_store(dy_var, b.op_iadd(i32_ty, dy_idx, c_i1))
-    b.op_branch(y_hdr)
-
-    b.label(y_after)
-    let sw = b.op_ext2(f32_ty, ext, GLSL_F_MAX, b.op_load(f32_ty, sum_w_var), c_f_eps)
-    let out_c = b.op_vec_scale(vec3_ty, b.op_load(vec3_ty, sum_c_var), b.op_fdiv(f32_ty, c_f1, sw))
-    b.op_store(
-        b.op_access_chain(ptr_ssbo_v4, out_col_var, [c_i0, pid]),
-        b.op_composite_construct(vec4_ty, [
-            b.op_extract(f32_ty, out_c, 0),
-            b.op_extract(f32_ty, out_c, 1),
-            b.op_extract(f32_ty, out_c, 2),
-            p_hist,
-        ]),
-    )
-    b.op_branch(filter_done_lbl)
-
-    b.label(filter_done_lbl)
-    b.op_branch(done_lbl)
-
-    b.label(done_lbl)
-    b.op_return()
-    b.end_fn()
-    b.finish()
-}
-
-/// Emits SPIR-V 1.4 GLCompute shader for ACES/AgX tonemapping + gamma encode to packed RGBA8.
-///
-/// LocalSize: `(8, 8, 1)`.
-/// Bindings (`set = 0`):
-/// - `0`: `SvgfConfig` UBO (`exposure`, `tonemap_mode`)
-/// - `1`: `InColor` SSBO (`vec4(r, g, b, hist)[]`)
-/// - `2`: `OutRgba8` SSBO (`u32[]`)
-pub fn svgf_tonemap_comp_spv() -> Vec<u8> {
-    let b = rtpt_new_compute_builder()
-    let ext = b.ext_inst_import("GLSL.std.450")
-    b.memory_model(ADDR_LOGICAL, MEM_GLSL450)
-
-    let void_ty = b.type_void()
-    let bool_ty = b.type_bool()
-    let fn_ty = b.type_fn_void(void_ty)
-    let u32_ty = b.type_int(32, 0)
-    let i32_ty = b.type_int(32, 1)
-    let f32_ty = b.type_float(32)
-    let vec3_ty = b.type_vec(f32_ty, 3)
-    let vec4_ty = b.type_vec(f32_ty, 4)
-    let uvec3_ty = b.type_vec(u32_ty, 3)
-    let uvec4_ty = b.type_vec(u32_ty, 4)
-
-    let ubo_var = rtpt_declare_svgf_ubo(mut b, uvec4_ty, vec4_ty)
-    let in_col_var = rt_declare_ssbo_vec4(mut b, vec4_ty, 1, "TmInCol")
-    let out_px_var = rtpt_declare_ssbo_u32(mut b, u32_ty, 2, "TmOutRgba8")
-
-    let ptr_ubo_u32 = b.type_ptr(SC_UNIFORM, u32_ty)
-    let ptr_ubo_f32 = b.type_ptr(SC_UNIFORM, f32_ty)
-    let ptr_ssbo_v4 = b.type_ptr(SC_STORAGE_BUFFER, vec4_ty)
-    let ptr_ssbo_u32 = b.type_ptr(SC_STORAGE_BUFFER, u32_ty)
-    let ptr_in_uvec3 = b.type_ptr(SC_INPUT, uvec3_ty)
-    let ptr_in_u32 = b.type_ptr(SC_INPUT, u32_ty)
-
-    let gl_gid = b.global_var(ptr_in_uvec3, SC_INPUT)
-    b.decorate1(gl_gid, DECO_BUILT_IN, BUILTIN_GLOBAL_INVOCATION_ID)
-
-    let c_u0 = b.const_u32(u32_ty, 0)
-    let c_u1 = b.const_u32(u32_ty, 1)
-    let c_u_8 = b.const_u32(u32_ty, 8)
-    let c_u_16 = b.const_u32(u32_ty, 16)
-    let c_u_a = b.const_u32(u32_ty, 0xFF000000)
-    let c_i0 = b.const_i32(i32_ty, 0)
-    let c_i1 = b.const_i32(i32_ty, 1)
-    let c_i2 = b.const_i32(i32_ty, 2)
-
-    let c_f0 = b.const_f32(f32_ty, 0.0)
-    let c_f1 = b.const_f32(f32_ty, 1.0)
-    let c_f255 = b.const_f32(f32_ty, 255.0)
-    let c_f_eps = b.const_f32(f32_ty, 0.0001)
-    let c_f_gamma = b.const_f32(f32_ty, 0.45454545)
-    let c_v3_zero = b.const_composite(vec3_ty, [c_f0, c_f0, c_f0])
-    let c_v3_one = b.const_composite(vec3_ty, [c_f1, c_f1, c_f1])
-    let c_v3_eps = b.const_composite(vec3_ty, [c_f_eps, c_f_eps, c_f_eps])
-    let c_v3_gamma = b.const_composite(vec3_ty, [c_f_gamma, c_f_gamma, c_f_gamma])
-
-    // ACES filmic constants
-    let c_a = b.const_f32(f32_ty, 2.51)
-    let c_b = b.const_f32(f32_ty, 0.03)
-    let c_c = b.const_f32(f32_ty, 2.43)
-    let c_d = b.const_f32(f32_ty, 0.59)
-    let c_e = b.const_f32(f32_ty, 0.14)
-    let c_va = b.const_composite(vec3_ty, [c_a, c_a, c_a])
-    let c_vb = b.const_composite(vec3_ty, [c_b, c_b, c_b])
-    let c_vc = b.const_composite(vec3_ty, [c_c, c_c, c_c])
-    let c_vd = b.const_composite(vec3_ty, [c_d, c_d, c_d])
-    let c_ve = b.const_composite(vec3_ty, [c_e, c_e, c_e])
-
-    let main_id = b.alloc_id()
-    b.name(main_id, "main")
-    b.entry_point(EXEC_MODEL_GL_COMPUTE, main_id, "main", [gl_gid, ubo_var, in_col_var, out_px_var])
-    b.exec_mode_local_size(main_id, RT_PT_LOCAL_SIZE_X, RT_PT_LOCAL_SIZE_Y, 1)
-
-    let entry_lbl = b.alloc_id()
-    let active_lbl = b.alloc_id()
-    let agx_lbl = b.alloc_id()
-    let aces_lbl = b.alloc_id()
-    let tm_merge = b.alloc_id()
-    let done_lbl = b.alloc_id()
-    let ptr_fn_v3 = b.type_ptr(SC_FUNCTION, vec3_ty)
-    let mapped_var = b.alloc_id()
-
-    b.begin_fn(void_ty, fn_ty, main_id)
-    b.label(entry_lbl)
-    SpirvBuilder.fn_var_into(mut b.fn_words, ptr_fn_v3, mapped_var)
-    let px = b.op_load(u32_ty, b.op_access_chain(ptr_in_u32, gl_gid, [c_u0]))
-    let py = b.op_load(u32_ty, b.op_access_chain(ptr_in_u32, gl_gid, [c_u1]))
-    let width = b.op_load(u32_ty, b.op_access_chain(ptr_ubo_u32, ubo_var, [c_i0, c_i0]))
-    let height = b.op_load(u32_ty, b.op_access_chain(ptr_ubo_u32, ubo_var, [c_i0, c_i1]))
-    let exposure = b.op_load(f32_ty, b.op_access_chain(ptr_ubo_f32, ubo_var, [c_i2, c_i0]))
-    let tm_mode = b.op_load(f32_ty, b.op_access_chain(ptr_ubo_f32, ubo_var, [c_i2, c_i1]))
-
-    let in_b = b.op_logical_and(bool_ty, b.op_ult(bool_ty, px, width), b.op_ult(bool_ty, py, height))
-    b.op_selection_merge(done_lbl)
-    b.op_branch_cond(in_b, active_lbl, done_lbl)
-
-    b.label(active_lbl)
-    let pid = b.op_iadd(u32_ty, b.op_imul(u32_ty, py, width), px)
-    let col4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, in_col_var, [c_i0, pid]))
-    let hdr = b.op_vec_scale(vec3_ty, rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, col4), exposure)
-    let c_half = b.const_f32(f32_ty, 0.5)
-    let use_agx = b.op_ford_gt(bool_ty, tm_mode, c_half)
-    b.op_selection_merge(tm_merge)
-    b.op_branch_cond(use_agx, agx_lbl, aces_lbl)
-
-    b.label(aces_lbl)
-    let num = b.op_fmul(vec3_ty, hdr, b.op_fadd(vec3_ty, b.op_fmul(vec3_ty, hdr, c_va), c_vb))
-    let den = b.op_fadd(vec3_ty, b.op_fmul(vec3_ty, hdr, b.op_fadd(vec3_ty, b.op_fmul(vec3_ty, hdr, c_vc), c_vd)), c_ve)
-    let aces_m = b.op_ext3(vec3_ty, ext, GLSL_F_CLAMP, b.op_fdiv(vec3_ty, num, b.op_ext2(vec3_ty, ext, GLSL_F_MAX, den, c_v3_eps)), c_v3_zero, c_v3_one)
-    b.op_store(mapped_var, aces_m)
-    b.op_branch(tm_merge)
-
-    b.label(agx_lbl)
-    // AgX-inspired compressed contrast curve with subtle highlight desaturation
-    let luma_w = b.const_composite(vec3_ty, [
-        b.const_f32(f32_ty, 0.2126),
-        b.const_f32(f32_ty, 0.7152),
-        b.const_f32(f32_ty, 0.0722),
-    ])
-    let agx_k = b.const_f32(f32_ty, 0.35)
-    let agx_m = b.op_fdiv(vec3_ty, hdr, b.op_fadd(vec3_ty, hdr, c_v3_one))
-    let agx_l = rtpt_vec3_splat(mut b, vec3_ty, b.op_dot(f32_ty, agx_m, luma_w))
-    let agx_d = b.op_ext3(vec3_ty, ext, GLSL_F_MIX, agx_m, agx_l, rtpt_vec3_splat(mut b, vec3_ty, b.op_fmul(f32_ty, agx_k, b.op_dot(f32_ty, agx_m, luma_w))))
-    b.op_store(mapped_var, b.op_ext3(vec3_ty, ext, GLSL_F_CLAMP, agx_d, c_v3_zero, c_v3_one))
-    b.op_branch(tm_merge)
-
-    b.label(tm_merge)
-    let mapped = b.op_load(vec3_ty, mapped_var)
-    let gamma = b.op_ext2(vec3_ty, ext, GLSL_POW, b.op_ext2(vec3_ty, ext, GLSL_F_MAX, mapped, c_v3_eps), c_v3_gamma)
-    let srgb = b.op_vec_scale(vec3_ty, b.op_ext3(vec3_ty, ext, GLSL_F_CLAMP, gamma, c_v3_zero, c_v3_one), c_f255)
-    let r = rtpt_f_to_u(mut b, u32_ty, b.op_extract(f32_ty, srgb, 0))
-    let g = rtpt_f_to_u(mut b, u32_ty, b.op_extract(f32_ty, srgb, 1))
-    let bl = rtpt_f_to_u(mut b, u32_ty, b.op_extract(f32_ty, srgb, 2))
-    let packed = b.op_bit_or(u32_ty, b.op_bit_or(u32_ty, r, b.op_shl(u32_ty, g, c_u_8)), b.op_bit_or(u32_ty, b.op_shl(u32_ty, bl, c_u_16), c_u_a))
-    b.op_store(b.op_access_chain(ptr_ssbo_u32, out_px_var, [c_i0, pid]), packed)
     b.op_branch(done_lbl)
 
     b.label(done_lbl)
