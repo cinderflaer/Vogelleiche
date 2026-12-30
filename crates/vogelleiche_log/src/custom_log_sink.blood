@@ -1,0 +1,158 @@
+namespace vogelleiche_log
+
+/// Structured log entry captured by `LogRingStore` / custom `LogPlugin` layers (Bevy 0.19
+/// `custom_layer` parity — used for in-game debug consoles like Alagaesia's `DebugLogStore`).
+@derive(Eq)
+pub struct CapturedLogEntry {
+    pub seq: u64
+    pub level: Level
+    pub target: str
+    pub message: str
+}
+
+/// Bounded ring-buffer log store for in-game F3 debug consoles and diagnostic telemetry.
+pub struct LogRingStore {
+    pub capacity: u64
+    pub entries: Vec<CapturedLogEntry>
+    pub next_seq: u64
+    pub error_count: u64
+    pub warn_count: u64
+    pub info_count: u64
+}
+
+pub fn LogRingStore.with_capacity(capacity: u64) -> LogRingStore {
+    let cap = if capacity == 0 { 64 } else { capacity }
+    LogRingStore {
+        capacity: cap
+        entries: []
+        next_seq: 1
+        error_count: 0
+        warn_count: 0
+        info_count: 0
+    }
+}
+
+/// Appends a log entry, evicting the oldest entry if `capacity` is exceeded.
+pub fn LogRingStore.push(
+    mut store: LogRingStore,
+    level: Level,
+    target: str,
+    message: str,
+) {
+    match level {
+        .Error => store.error_count += 1
+        .Warn => store.warn_count += 1
+        .Info => store.info_count += 1
+        _ => {}
+    }
+    let entry = CapturedLogEntry {
+        seq: store.next_seq
+        level
+        target: target.clone()
+        message: message.clone()
+    }
+    store.next_seq += 1
+    if store.entries.len() >= store.capacity {
+        let trimmed: Vec<CapturedLogEntry> = Vec.with_capacity(store.capacity)
+        for i in 1..store.entries.len() {
+            trimmed.push(CapturedLogEntry {
+                seq: store.entries[i].seq
+                level: store.entries[i].level
+                target: store.entries[i].target.clone()
+                message: store.entries[i].message.clone()
+            })
+        }
+        trimmed.push(move entry)
+        store.entries = move trimmed
+    } else {
+        store.entries.push(move entry)
+    }
+}
+
+/// Clears stored entries while keeping cumulative error/warning counters intact.
+pub fn LogRingStore.clear(mut store: LogRingStore) {
+    store.entries.clear()
+}
+
+/// Returns up to `max_count` most recent entries matching `min_level` (`rank <= min_level.rank()`).
+pub fn LogRingStore.recent(
+    store: LogRingStore,
+    min_level: Level,
+    max_count: u64,
+) -> Vec<CapturedLogEntry> {
+    let out: Vec<CapturedLogEntry> = []
+    let n = store.entries.len()
+    let i = n
+    while i > 0 && out.len() < max_count {
+        i -= 1
+        let e = store.entries[i]
+        if e.level.rank() <= min_level.rank() {
+            out.push(CapturedLogEntry {
+                seq: e.seq
+                level: e.level
+                target: e.target.clone()
+                message: e.message.clone()
+            })
+        }
+    }
+    out
+}
+
+/// Pluggable log router matching Bevy 0.19 `LogPlugin { filter, level, custom_layer }`.
+pub struct CustomLogRouter {
+    pub filter: LogFilter
+    pub store: LogRingStore
+    pub callbacks: Vec<fn(CapturedLogEntry) -> ()>
+}
+
+pub fn CustomLogRouter.new(filter_spec: str, default_level: Level, ring_capacity: u64) -> CustomLogRouter {
+    CustomLogRouter {
+        filter: LogFilter.parse(filter_spec, default_level)
+        store: LogRingStore.with_capacity(ring_capacity)
+        callbacks: []
+    }
+}
+
+pub fn CustomLogRouter.add_layer(mut router: CustomLogRouter, cb: fn(CapturedLogEntry) -> ()) {
+    router.callbacks.push(cb)
+}
+
+/// Routes a log message through `filter` into `store` and every registered custom layer.
+pub fn CustomLogRouter.emit(
+    mut router: CustomLogRouter,
+    level: Level,
+    target: str,
+    message: str,
+) -> bool {
+    if !router.filter.allows(target, level) {
+        return false
+    }
+    router.store.push(level, target, message)
+    let last_idx = router.store.entries.len() - 1
+    let latest = router.store.entries[last_idx]
+    for i in 0..router.callbacks.len() {
+        let cb = router.callbacks[i]
+        cb(CapturedLogEntry {
+            seq: latest.seq
+            level: latest.level
+            target: latest.target.clone()
+            message: latest.message.clone()
+        })
+    }
+    true
+}
+
+test "CustomLogRouter filters by target, bounds ring capacity, and tracks error/warn counts" {
+    let router = CustomLogRouter.new("warn,alagaesia.world=debug", .Info, 3)
+    assert(!router.emit(.Info, "other.mod", "filtered out"))
+    assert(router.emit(.Debug, "alagaesia.world.chunks", "chunk (0,0) loaded"))
+    assert(router.emit(.Warn, "alagaesia.render", "shadow cascade clamped"))
+    assert(router.emit(.Error, "alagaesia.audio", "fallback null sink"))
+    assert(router.emit(.Warn, "alagaesia.net", "evicts oldest entry"))
+
+    assert(router.store.entries.len() == 3)
+    assert(router.store.error_count == 1)
+    assert(router.store.warn_count == 2)
+    let errs = router.store.recent(.Error, 5)
+    assert(errs.len() == 1 && errs[0].target == "alagaesia.audio")
+}
