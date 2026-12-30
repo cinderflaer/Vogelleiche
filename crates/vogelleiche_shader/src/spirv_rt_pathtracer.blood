@@ -262,7 +262,7 @@ pub fn rt_pathtracer_comp_spv() -> Vec<u8> {
     let c_f_inv_u32 = b.const_f32(f32_ty, 2.3283064365e-10)
     let c_f_up_thr = b.const_f32(f32_ty, 0.99)
     let c_f_f04 = b.const_f32(f32_ty, 0.04)
-    let c_f_firefly = b.const_f32(f32_ty, 50.0)
+    let c_f_firefly = b.const_f32(f32_ty, 12.0)
 
     let c_v3_zero = b.const_composite(vec3_ty, [c_f0, c_f0, c_f0])
     let c_v3_one = b.const_composite(vec3_ty, [c_f1, c_f1, c_f1])
@@ -559,6 +559,7 @@ pub fn svgf_temporal_comp_spv() -> Vec<u8> {
     let f32_ty = b.type_float(32)
     let vec3_ty = b.type_vec(f32_ty, 3)
     let vec4_ty = b.type_vec(f32_ty, 4)
+    let bvec3_ty = b.type_vec(bool_ty, 3)
     let uvec3_ty = b.type_vec(u32_ty, 3)
     let uvec4_ty = b.type_vec(u32_ty, 4)
 
@@ -635,14 +636,21 @@ pub fn svgf_temporal_comp_spv() -> Vec<u8> {
     b.label(active_lbl)
     let pid = b.op_iadd(u32_ty, b.op_imul(u32_ty, py, width), px)
     let cur4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, cur_rad_var, [c_i0, pid]))
-    let cur_rgb = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, cur4)
+    let cur_rgb_raw = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, cur4)
     let cur_nd = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, cur_nd_var, [c_i0, pid]))
+    let cur_d = b.op_extract(f32_ty, cur_nd, 3)
+    // Gentle hue-preserving firefly luminance clamp for hit pixels (leaves sky radiance intact).
+    let c_f_eps_l = b.const_f32(f32_ty, 0.0001)
+    let c_f_max_l = b.const_f32(f32_ty, 10.0)
+    let raw_l = rtpt_luminance(mut b, f32_ty, vec3_ty, cur_rgb_raw, c_luma_w)
+    let clamp_s = b.op_ext2(f32_ty, ext, GLSL_F_MIN, c_f1, b.op_fdiv(f32_ty, c_f_max_l, b.op_ext2(f32_ty, ext, GLSL_F_MAX, raw_l, c_f_eps_l)))
+    let clamped_rgb = b.op_vec_scale(vec3_ty, cur_rgb_raw, clamp_s)
+    let cur_rgb = b.op_select(vec3_ty, b.op_composite_construct(bvec3_ty, [b.op_ford_gt(bool_ty, cur_d, c_f0), b.op_ford_gt(bool_ty, cur_d, c_f0), b.op_ford_gt(bool_ty, cur_d, c_f0)]), clamped_rgb, cur_rgb_raw)
     let prev4 = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, prev_acc_var, [c_i0, pid]))
     let prev_rgb = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, prev4)
     let prev_h = b.op_extract(f32_ty, prev4, 3)
     let prev_nd = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, prev_nd_var, [c_i0, pid]))
 
-    let cur_d = b.op_extract(f32_ty, cur_nd, 3)
     let prev_d = b.op_extract(f32_ty, prev_nd, 3)
     let d_rel = b.op_fdiv(f32_ty, b.op_ext1(f32_ty, ext, GLSL_F_ABS, b.op_fsub(f32_ty, cur_d, prev_d)), b.op_ext2(f32_ty, ext, GLSL_F_MAX, cur_d, c_f_min_d))
     let ndot = b.op_dot(f32_ty, rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, cur_nd), rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, prev_nd))
@@ -683,7 +691,8 @@ pub fn svgf_temporal_comp_spv() -> Vec<u8> {
     )
     let l_acc = rtpt_luminance(mut b, f32_ty, vec3_ty, out_c, c_luma_w)
     let l_cur = rtpt_luminance(mut b, f32_ty, vec3_ty, cur_rgb, c_luma_w)
-    let l_var = b.op_ext1(f32_ty, ext, GLSL_F_ABS, b.op_fsub(f32_ty, l_acc, l_cur))
+    let l_var_raw = b.op_ext1(f32_ty, ext, GLSL_F_ABS, b.op_fsub(f32_ty, l_acc, l_cur))
+    let l_var = b.op_select(f32_ty, b.op_ford_gt(bool_ty, cur_d, c_f0), l_var_raw, c_f0)
     b.op_store(
         b.op_access_chain(ptr_ssbo_v4, out_var_var, [c_i0, pid]),
         b.op_composite_construct(vec4_ty, [l_acc, b.op_fmul(f32_ty, l_acc, l_acc), l_var, c_f1]),
@@ -823,6 +832,19 @@ pub fn svgf_atrous_comp_spv() -> Vec<u8> {
     // Keep unused albedo binding referenced cleanly
     let _p_alb = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, galb_var, [c_i0, pid]))
 
+    // Bypass À-Trous filtering on sky miss pixels (depth <= 0) so sky radiance never underflows to black.
+    let sky_bypass_lbl = b.alloc_id()
+    let filter_lbl = b.alloc_id()
+    let filter_done_lbl = b.alloc_id()
+    let is_sky_miss = b.op_ford_lte(bool_ty, p_d, c_f0)
+    b.op_selection_merge(filter_done_lbl)
+    b.op_branch_cond(is_sky_miss, sky_bypass_lbl, filter_lbl)
+
+    b.label(sky_bypass_lbl)
+    b.op_store(b.op_access_chain(ptr_ssbo_v4, out_col_var, [c_i0, pid]), p_col4)
+    b.op_branch(filter_done_lbl)
+
+    b.label(filter_lbl)
     b.op_store(sum_c_var, b.op_composite_construct(vec3_ty, [c_f0, c_f0, c_f0]))
     b.op_store(sum_w_var, c_f0)
     let c_i3_loop = b.const_i32(i32_ty, 3)
@@ -860,6 +882,7 @@ pub fn svgf_atrous_comp_spv() -> Vec<u8> {
     let q_nd = b.op_load(vec4_ty, b.op_access_chain(ptr_ssbo_v4, gnd_var, [c_i0, qid]))
     let q_n = rt_vec3_from_vec4(mut b, f32_ty, vec3_ty, q_nd)
     let q_d = b.op_extract(f32_ty, q_nd, 3)
+    let q_valid = b.op_ford_gt(bool_ty, q_d, c_f0)
     let q_l = rtpt_luminance(mut b, f32_ty, vec3_ty, q_rgb, c_luma_w)
 
     // 3x3 B-spline kernel [1, 2, 1] x [1, 2, 1]
@@ -873,7 +896,8 @@ pub fn svgf_atrous_comp_spv() -> Vec<u8> {
     let w_z = b.op_ext1(f32_ty, ext, GLSL_EXP, b.op_fneg(f32_ty, b.op_fdiv(f32_ty, dz, p_den_d)))
     let dl = b.op_ext1(f32_ty, ext, GLSL_F_ABS, b.op_fsub(f32_ty, p_l, q_l))
     let w_l = b.op_ext1(f32_ty, ext, GLSL_EXP, b.op_fneg(f32_ty, b.op_fdiv(f32_ty, dl, p_den_l)))
-    let w = b.op_fmul(f32_ty, kw, b.op_fmul(f32_ty, w_n, b.op_fmul(f32_ty, w_z, w_l)))
+    let w_raw = b.op_fmul(f32_ty, kw, b.op_fmul(f32_ty, w_n, b.op_fmul(f32_ty, w_z, w_l)))
+    let w = b.op_select(f32_ty, q_valid, w_raw, c_f0)
 
     b.op_store(sum_c_var, b.op_fadd(vec3_ty, b.op_load(vec3_ty, sum_c_var), b.op_vec_scale(vec3_ty, q_rgb, w)))
     b.op_store(sum_w_var, b.op_fadd(f32_ty, b.op_load(f32_ty, sum_w_var), w))
@@ -905,6 +929,9 @@ pub fn svgf_atrous_comp_spv() -> Vec<u8> {
             p_hist,
         ]),
     )
+    b.op_branch(filter_done_lbl)
+
+    b.label(filter_done_lbl)
     b.op_branch(done_lbl)
 
     b.label(done_lbl)
