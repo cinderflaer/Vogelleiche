@@ -1,0 +1,136 @@
+namespace alagaesia_slice
+
+@derive(Copy, Eq, Hash)
+pub enum SliceError {
+    TomlParse
+    RonParse
+    ChunkCountMismatch
+    CsmMismatch
+    CharacterSimFailed
+    MessageBusFailed
+    AudioStreamFailed
+    GpuRenderFailed
+    GpuAssertionFailed
+}
+
+/// Full end-to-end Alagaesia vertical slice exercising Waves 1–5 together:
+/// TOML + RON data loading, PoolTasks parallel terrain streaming, CSM4 shadow cascades,
+/// GLTF SceneRoot + SkinnedMesh + GpuBonePalette, Rapier-0.36 CharacterController + GenericJoint3d,
+/// CustomLogRouter (DebugLogStore), Messages + TypedObservers, UI Picking + InputFocus,
+/// Native Linux Audio stream, and real Vulkan GPU terrain + sky + bloom + gizmos + screenshot!
+pub fn run_alagaesia_vertical_slice() -> GpuSliceReport needs {
+    std.tasks.Tasks,
+    vogelleiche_gpu_vulkan.VulkanFfi,
+    vogelleiche_audio_native.AudioFfi,
+} fails { SliceError } {
+    let logs = vogelleiche_log.CustomLogRouter.new("info,alagaesia=debug", .Info, 64)
+
+    // 1. Parse real Alagaesia TOML + RON data files
+    let world_cfg = parse_alagaesia_world_config(SAMPLE_WORLD_CONFIG_TOML) catch {
+        _err => fail .TomlParse
+    }
+    let species = parse_alagaesia_species_config(SAMPLE_HUMAN_SPECIES_RON) catch {
+        _err => fail .RonParse
+    }
+    let _ = logs.emit(.Info, "alagaesia.world", "Loaded ${world_cfg.title} (${world_cfg.starting_region})")
+
+    // 2. Parallel 3x3 chunk ring generation on real OS worker threads (PoolTasks)
+    let pools = vogelleiche_tasks.TaskPoolOptions.default().create_host_pools()
+    let chunks = stream_palancar_chunk_ring_parallel(pools.compute, 17, world_cfg.detail_noise_seed)
+    if chunks.len() != 9 { fail .ChunkCountMismatch }
+
+    // 3. 4-Cascade Directional CSM shadow matrices
+    let csm_cfg = vogelleiche_light.CascadeShadowConfigBuilder.default().build()
+    let csm = vogelleiche_light.compute_csm_4_matrices(
+        vogelleiche_math.Vec3.new(0.0, 10.0, 0.0),
+        vogelleiche_math.Vec3.new(0.0, 0.0, -1.0),
+        vogelleiche_math.Vec3.new(0.35, 0.85, 0.40),
+        csm_cfg,
+        2048,
+    )
+    if csm.cascade_count != 4 { fail .CsmMismatch }
+
+    // 4. GLTF SceneRoot + SkinnedMesh + CharacterController + GenericJoint3d ragdoll
+    let center = chunks[4]
+    let char_sim = run_character_physics_and_skinning(world_cfg, species, center)
+    if char_sim.spawned_node_count != 3 || char_sim.gpu_bone_count != 3 || !char_sim.character_grounded {
+        fail .CharacterSimFailed
+    }
+
+    // 5. ECS 0.19 Messages
+    let msgs: vogelleiche_ecs.message_bus.Messages<u32> = vogelleiche_ecs.message_bus.Messages.new()
+    let reader: vogelleiche_ecs.message_bus.MessageReader<u32> = vogelleiche_ecs.message_bus.MessageReader.new()
+    let _ = msgs.write(42)
+    let got = reader.read(msgs)
+    if got.len() != 1 || got[0] != 42 { fail .MessageBusFailed }
+
+    // 6. Real-time Linux audio stream output (silent test sink)
+    let audio_dev = vogelleiche_audio_native.LiveAudioDevice.open(48000, 2, true) catch {
+        _err => fail .AudioStreamFailed
+    }
+    let wind = vogelleiche_audio.DecodedAudio {
+        sample_rate: 48000
+        channels: 2
+        samples: Vec.filled<f32>(256, 0.15)
+    }
+    let (_, frames) = vogelleiche_audio_native.stream_decoded_to_device(
+        audio_dev, wind, 0.0, 64, 0.5, 1.0, 0.0, true,
+    ) catch {
+        _err => {
+            audio_dev.close()
+            fail .AudioStreamFailed
+        }
+    }
+    audio_dev.close()
+    if frames != 64 { fail .AudioStreamFailed }
+
+    // 7. Real Vulkan GPU rendering (custom Bevy PBR terrain + HDR sky/bloom + Gizmos + PNG Screenshot)
+    let gpu = run_gpu_alagaesia_passes() catch {
+        _err => fail .GpuRenderFailed
+    }
+    if gpu.gpu_available {
+        if gpu.terrain_green_pixels < 8000 || gpu.sky_peak_luma < 550 || gpu.gizmo_line_pixels < 40 {
+            fail .GpuAssertionFailed
+        }
+        if gpu.screenshot_png_bytes < 256 || gpu.validation_errors != 0 {
+            fail .GpuAssertionFailed
+        }
+    }
+
+    gpu
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, vogelleiche_gpu_vulkan.VulkanFfi, vogelleiche_audio_native.AudioFfi } {
+        match try run_alagaesia_vertical_slice() {
+            .Ok(rep) => {
+                std.sys.Stdio.eprintln(
+                    "Alagaesia Vertical Slice OK | terrain_px=${rep.terrain_green_pixels} sky_luma=${rep.sky_peak_luma} gizmo_px=${rep.gizmo_line_pixels} png_bytes=${rep.screenshot_png_bytes} val_errs=${rep.validation_errors}",
+                )
+                0
+            }
+            .Err(err) => {
+                let code: u32 = match err {
+                    .TomlParse => 1
+                    .RonParse => 2
+                    .ChunkCountMismatch => 3
+                    .CsmMismatch => 4
+                    .CharacterSimFailed => 5
+                    .MessageBusFailed => 6
+                    .AudioStreamFailed => 7
+                    .GpuRenderFailed => 8
+                    .GpuAssertionFailed => 9
+                }
+                std.sys.Stdio.eprintln("Alagaesia Vertical Slice FAILED (code=$code)")
+                1
+            }
+        }
+    }
+}
+
+test "alagaesia vertical slice verifies Waves 1-5 end-to-end with 0 Vulkan validation errors" {
+    provide { std.tasks.PoolTasks, vogelleiche_gpu_vulkan.VulkanFfi, vogelleiche_audio_native.AudioFfi } {
+        let rep = run_alagaesia_vertical_slice()?
+        assert(!rep.gpu_available || rep.validation_errors == 0)
+    }
+}

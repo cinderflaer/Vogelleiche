@@ -1,0 +1,256 @@
+namespace alagaesia_slice
+
+/// Alagaesia-style Bevy 0.19 custom terrain WGSL shader exercising `#import bevy_pbr::{...}`,
+/// `Texture2DArray` biome splatting, `dpdx`/`dpdy`, and `textureSampleGrad`.
+pub const ALAGAESIA_TERRAIN_WGSL: str = """
+#import bevy_pbr::{
+    mesh_bindings::mesh,
+    mesh_functions,
+    mesh_view_bindings::{view, lights, globals},
+    forward_io::{Vertex, VertexOutput},
+    view_transformations::position_world_to_clip,
+}
+
+struct TerrainMaterialUniform {
+    biome_weights: vec4<f32>,
+}
+
+@group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> mat: TerrainMaterialUniform;
+@group(#{MATERIAL_BIND_GROUP}) @binding(1) var biome_albedo_array: texture_2d_array<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(2) var biome_sampler: sampler;
+
+@vertex
+fn vertex(vertex: Vertex) -> VertexOutput {
+    let model = get_world_from_local(0u);
+    let wp = mesh_position_local_to_world(model, vec4<f32>(vertex.position, 1.0));
+    let clip = position_world_to_clip(wp.xyz);
+    let wn = mesh_normal_local_to_world(vertex.normal, 0u);
+    return VertexOutput(clip, wp, wn, vertex.uv, vertex.color);
+}
+
+@fragment
+fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+    let dx = dpdx(in.uv);
+    let dy = dpdy(in.uv);
+    let grass = textureSampleGrad(biome_albedo_array, biome_sampler, in.uv, 0, dx, dy).rgb;
+    let rock  = textureSampleGrad(biome_albedo_array, biome_sampler, in.uv, 1, dx, dy).rgb;
+    let blended = mix(grass, rock, clamp(mat.biome_weights.x, 0.0, 1.0));
+    let sun_dir = normalize(vec3<f32>(0.35, 0.85, 0.40));
+    let ndotl = max(dot(normalize(in.world_normal), sun_dir), 0.25);
+    return vec4<f32>(blended * ndotl, 1.0);
+}
+"""
+
+/// Summary of the real GPU rendering verification pass.
+@derive(Copy, Eq, std.Show)
+pub struct GpuSliceReport {
+    pub gpu_available: bool
+    pub terrain_green_pixels: u64
+    pub sky_peak_luma: u32
+    pub gizmo_line_pixels: u64
+    pub screenshot_png_bytes: u64
+    pub validation_errors: u64
+}
+
+priv fn push_f32_le(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn build_mat4_identity_ubo() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let id: Vec<f32> = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    for _ in 0..3 {
+        for f in id { push_f32_le(mut b, f) }
+    }
+    push_f32_le(mut b, 0.0)
+    push_f32_le(mut b, 2.0)
+    push_f32_le(mut b, 4.0)
+    push_f32_le(mut b, 1.0)
+    push_f32_le(mut b, 0.0)
+    push_f32_le(mut b, 0.0)
+    push_f32_le(mut b, 128.0)
+    push_f32_le(mut b, 128.0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_mesh_identity_ubo() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let id: Vec<f32> = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    for _ in 0..2 {
+        for f in id { push_f32_le(mut b, f) }
+    }
+    for _ in 0..4 { b.push_u32_le(0) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_terrain_quad() -> (Vec<u8>, Vec<u32>) {
+    let b = std.bytes.Bytes.new()
+    let pts: Vec<(f32, f32, f32, f32)> = [
+        (-1.0, -1.0, 0.0, 0.0),
+        ( 1.0, -1.0, 1.0, 0.0),
+        ( 1.0,  1.0, 1.0, 1.0),
+        (-1.0,  1.0, 0.0, 1.0),
+    ]
+    for p in pts {
+        push_f32_le(mut b, p.0)
+        push_f32_le(mut b, p.1)
+        push_f32_le(mut b, 0.0)
+        // world_normal pointing up-ish toward sun
+        push_f32_le(mut b, 0.0)
+        push_f32_le(mut b, 1.0)
+        push_f32_le(mut b, 0.0)
+        // uv
+        push_f32_le(mut b, p.2)
+        push_f32_le(mut b, p.3)
+        // vertex color
+        push_f32_le(mut b, 1.0)
+        push_f32_le(mut b, 1.0)
+        push_f32_le(mut b, 1.0)
+        push_f32_le(mut b, 1.0)
+    }
+    let idx: Vec<u32> = [0, 1, 2, 0, 2, 3]
+    (std.bytes.Bytes.into_vec(move b), move idx)
+}
+
+/// Runs the real GPU Alagaesia rendering passes on Vulkan with validation layers:
+/// 1. Custom Bevy 0.19 `#import bevy_pbr::{...}` multi-biome `Texture2DArray` terrain pass
+/// 2. 9-pass HDR16F Rayleigh+Mie Atmosphere + 4-Mip Karis Bloom + ColorGrading/AgX sky pass
+/// 3. 3D debug `Gizmos` `LineList` pass
+/// 4. Generic GPU `Screenshot` readback encoded to PNG
+pub fn run_gpu_alagaesia_passes() -> GpuSliceReport needs { vogelleiche_gpu_vulkan.VulkanFfi } fails { vogelleiche_gpu_vulkan.VulkanError, vogelleiche_image.CodecError } {
+    if !vogelleiche_gpu_vulkan.vulkan_is_available() {
+        return GpuSliceReport {
+            gpu_available: false
+            terrain_green_pixels: 0
+            sky_peak_luma: 0
+            gizmo_line_pixels: 0
+            screenshot_png_bytes: 0
+            validation_errors: 0
+        }
+    }
+
+    let ctx = vogelleiche_gpu_vulkan.VulkanContext.create_with_validation(.HighPerformance, 128, 128, true)?
+
+    // 1. Custom Bevy PBR terrain shader + 2-layer Texture2DArray (Palancar grass + Spine rock)
+    let biome_pixels: Vec<u8> = [
+        48, 210, 72, 255,   48, 210, 72, 255,   48, 210, 72, 255,   48, 210, 72, 255,
+        140, 136, 130, 255, 140, 136, 130, 255, 140, 136, 130, 255, 140, 136, 130, 255,
+    ]
+    let arr_tex = ctx.upload_texture_array(
+        2, 2, 2, 1,
+        vogelleiche_gpu_vulkan.CustomSamplerConfig.linear_repeat(),
+        biome_pixels.view_of(),
+    )?
+
+    let defs = vogelleiche_shader.bevy_default_shader_defs()
+    let attrs = vogelleiche_gpu_vulkan.bevy_standard_vertex_attrs()
+    let g2_binds: Vec<vogelleiche_gpu_vulkan.RawCustomBindEntry> = [
+        vogelleiche_gpu_vulkan.RawCustomBindEntry { binding: 0, kind: vogelleiche_gpu_vulkan.VL_CM_BIND_UNIFORM },
+        vogelleiche_gpu_vulkan.RawCustomBindEntry { binding: 1, kind: vogelleiche_gpu_vulkan.VL_CM_BIND_TEXTURE },
+        vogelleiche_gpu_vulkan.RawCustomBindEntry { binding: 2, kind: vogelleiche_gpu_vulkan.VL_CM_BIND_SAMPLER },
+    ]
+    let terrain_pipe = ctx.create_custom_material_from_wgsl(
+        ALAGAESIA_TERRAIN_WGSL, "vertex", "fragment", defs.view_of(),
+        .Opaque, .None, vogelleiche_gpu_vulkan.CustomDepthConfig.standard(),
+        48, attrs.view_of(), g2_binds.view_of(),
+    )?
+
+    let view_ubo = build_mat4_identity_ubo()
+    let mesh_ubo = build_mesh_identity_ubo()
+    let empty_ubo = Vec.filled<u8>(64, 0)
+    let mat_b = std.bytes.Bytes.new()
+    push_f32_le(mut mat_b, 0.25) // 75% Palancar meadow grass, 25% Spine rock
+    push_f32_le(mut mat_b, 0.0)
+    push_f32_le(mut mat_b, 0.0)
+    push_f32_le(mut mat_b, 0.0)
+    let mat_ubo = std.bytes.Bytes.into_vec(move mat_b)
+    let (verts, idxs) = build_terrain_quad()
+    let clear: Vec<f32> = [0.0, 0.0, 0.0, 1.0]
+    let t_b: Vec<u32> = [1]
+    let t_ids: Vec<u32> = [arr_tex]
+    let s_b: Vec<u32> = [2]
+    let s_ids: Vec<u32> = [arr_tex]
+
+    let (terrain_rgba, _) = ctx.draw_custom_material_offscreen(
+        terrain_pipe, clear.view_of(), view_ubo.view_of(), empty_ubo.view_of(),
+        empty_ubo.view_of(), mesh_ubo.view_of(), mat_ubo.view_of(),
+        t_b.view_of(), t_ids.view_of(), s_b.view_of(), s_ids.view_of(),
+        verts.view_of(), idxs.view_of(),
+    )?
+    let green_px: u64 = 0
+    for i in 0..(128 * 128) {
+        let p = i * 4
+        if terrain_rgba[p + 1] > terrain_rgba[p] && terrain_rgba[p + 1] > 100 {
+            green_px += 1
+        }
+    }
+    ctx.destroy_custom_material_pipeline(terrain_pipe)?
+    ctx.destroy_custom_texture(arr_tex)?
+
+    // 2. 3D Gizmos LineList pass (chunk boundary crosshair)
+    let gizmos = vogelleiche_gizmos.GizmoBuffer.new()
+    gizmos.line(
+        vogelleiche_math.Vec3.new(-0.9, 0.0, 0.0),
+        vogelleiche_math.Vec3.new(0.9, 0.0, 0.0),
+        vogelleiche_color.Color.srgb(1.0, 0.9, 0.1),
+    )
+    let gbatch = vogelleiche_gizmos.pack_gizmo_line_vertices(gizmos)
+    let g_attrs: Vec<vogelleiche_gpu_vulkan.RawCustomVertexAttr> = [
+        vogelleiche_gpu_vulkan.RawCustomVertexAttr { location: 0, format_code: 1, offset: 0 },
+        vogelleiche_gpu_vulkan.RawCustomVertexAttr { location: 1, format_code: 2, offset: 12 },
+    ]
+    let gpipe = ctx.create_custom_line_pipeline_from_wgsl(
+        vogelleiche_gizmos.GIZMO_LINE_WGSL, "vertex", "fragment", defs.view_of(),
+        .AlphaBlend, vogelleiche_gpu_vulkan.CustomDepthConfig { depth_test: false, depth_write: false },
+        28, g_attrs.view_of(),
+    )?
+    let empty_u32: Vec<u32> = []
+    let (gizmo_rgba, _) = ctx.draw_custom_material_offscreen(
+        gpipe, clear.view_of(), view_ubo.view_of(), empty_ubo.view_of(),
+        empty_ubo.view_of(), mesh_ubo.view_of(), empty_ubo.view_of(),
+        empty_u32.view_of(), empty_u32.view_of(), empty_u32.view_of(), empty_u32.view_of(),
+        gbatch.vertex_bytes.view_of(), gbatch.indices.view_of(),
+    )?
+    let gizmo_px: u64 = 0
+    for i in 0..(128 * 128) {
+        let p = i * 4
+        if gizmo_rgba[p] > 180 && gizmo_rgba[p + 1] > 160 { gizmo_px += 1 }
+    }
+    ctx.destroy_custom_material_pipeline(gpipe)?
+
+    // 3. 9-Pass HDR16F Atmosphere + 4-Mip Karis Bloom + ColorGrading/AgX Sky + Screenshot PNG
+    ctx.init_aaa_postprocess_pipeline()?
+    let atmo = vogelleiche_gpu_vulkan.AaaAtmosphereParams.default(1.0)
+    let post = vogelleiche_render.AaaPostProcessParams.default()
+    let (sky_rgba, _) = ctx.render_aaa_atmosphere_postprocess(atmo, post)?
+    let peak_luma: u32 = 0
+    for i in 0..(128 * 128) {
+        let p = i * 4
+        let l = sky_rgba[p].to_u32() + sky_rgba[p + 1].to_u32() + sky_rgba[p + 2].to_u32()
+        if l > peak_luma { peak_luma = l }
+    }
+
+    let shot = ctx.capture_screenshot()?
+    let val_errs = ctx.validation_error_count()
+    ctx.destroy()
+    let png = vogelleiche_image.encode_png(shot.image)?
+
+    GpuSliceReport {
+        gpu_available: true
+        terrain_green_pixels: green_px
+        sky_peak_luma: peak_luma
+        gizmo_line_pixels: gizmo_px
+        screenshot_png_bytes: png.len()
+        validation_errors: val_errs.to_u64()
+    }
+}

@@ -1,0 +1,64 @@
+namespace alagaesia_slice
+
+/// Procedurally generated Palancar Valley terrain chunk ready for physics heightfield + GPU mesh upload.
+pub struct GeneratedTerrainChunk {
+    pub chunk_x: i32
+    pub chunk_z: i32
+    pub grid_res: u64
+    pub heights: Vec<f32>
+    pub min_y: f32
+    pub max_y: f32
+}
+
+/// Deterministic Palancar Valley height function (rolling valley floor + Spine foothills).
+pub fn sample_palancar_height(wx: f32, wz: f32, seed: u64) -> f32 {
+    let s = (seed % 997).to_f32() * 0.013
+    let ridge = vogelleiche_math.sin(wx * 0.04 + s) * vogelleiche_math.cos(wz * 0.035 - s) * 2.4
+    let hill = vogelleiche_math.sin((wx + wz) * 0.018) * 1.8
+    ridge + hill + 1.5
+}
+
+/// Generates a single `grid_res x grid_res` terrain chunk on a worker thread.
+pub fn build_terrain_chunk(chunk_x: i32, chunk_z: i32, grid_res: u64, seed: u64) -> GeneratedTerrainChunk {
+    let res = if grid_res < 2 { 2 } else { grid_res }
+    let heights: Vec<f32> = Vec.with_capacity(res * res)
+    let min_y: f32 = 1e9
+    let max_y: f32 = -1e9
+    let base_x = chunk_x.to_f32() * 32.0
+    let base_z = chunk_z.to_f32() * 32.0
+
+    for rz in 0..res {
+        let wz = base_z + (rz.to_f32() / (res - 1).to_f32()) * 32.0
+        for cx in 0..res {
+            let wx = base_x + (cx.to_f32() / (res - 1).to_f32()) * 32.0
+            let h = sample_palancar_height(wx, wz, seed)
+            if h < min_y { min_y = h }
+            if h > max_y { max_y = h }
+            heights.push(h)
+        }
+    }
+
+    GeneratedTerrainChunk {
+        chunk_x
+        chunk_z
+        grid_res: res
+        heights
+        min_y
+        max_y
+    }
+}
+
+/// Generates a 3x3 ring of Palancar Valley chunks in parallel on real OS worker threads
+/// (`vogelleiche_tasks.ComputeTaskPool` / `std.tasks.PoolTasks`).
+pub fn stream_palancar_chunk_ring_parallel(
+    pool: vogelleiche_tasks.ComputeTaskPool,
+    grid_res: u64,
+    seed: u64,
+) -> Vec<GeneratedTerrainChunk> needs { std.tasks.Tasks } {
+    let coords: Vec<(i32, i32)> = [
+        (-1, -1), (0, -1), (1, -1),
+        (-1,  0), (0,  0), (1,  0),
+        (-1,  1), (0,  1), (1,  1),
+    ]
+    pool.par_map(coords.view_of(), { c => build_terrain_chunk(c.0, c.1, grid_res, seed) })
+}
