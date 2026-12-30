@@ -1,0 +1,100 @@
+namespace vogelleiche_gpu_vulkan
+
+/// Compiles and binds the real-time multi-bounce hardware path tracing (`VK_KHR_ray_query`)
+/// and 3-stage SVGF spatiotemporal denoiser (temporal + À-Trous + ACES/AgX tonemap) pipelines.
+pub fn VulkanContext.init_realtime_pathtracer(
+    ctx: VulkanContext,
+) needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let pt = vogelleiche_shader.rt_pathtracer_comp_spv()
+    let temp = vogelleiche_shader.svgf_temporal_comp_spv()
+    let atrous = vogelleiche_shader.svgf_atrous_comp_spv()
+    let tm = vogelleiche_shader.svgf_tonemap_comp_spv()
+    let rc = VulkanFfi.rt_pt_init(
+        ctx.handle,
+        pt.view_of(),
+        pt.len().to_u32(),
+        temp.view_of(),
+        temp.len().to_u32(),
+        atrous.view_of(),
+        atrous.len().to_u32(),
+        tm.view_of(),
+        tm.len().to_u32(),
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+}
+
+/// Renders one real-time hardware path-traced frame followed by SVGF temporal accumulation,
+/// À-Trous edge-stopping wavelet filtering, and ACES/AgX tonemapping.
+/// Returns `(rgba8_pixels, raw_hdr_radiance_v4, denoised_hdr_radiance_v4, stats)`.
+pub fn VulkanContext.render_realtime_pathtracer_frame_with_readback(
+    ctx: VulkanContext,
+    pt_cfg: vogelleiche_solari.RealtimePathtracerConfig,
+    svgf_cfg: vogelleiche_solari.SvgfDenoiserConfig,
+    tri_normals_v4: [f32],
+    materials_v4: [f32],
+) -> (Vec<u8>, Vec<f32>, Vec<f32>, VulkanRenderStats) needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let w = pt_cfg.width
+    let h = pt_cfg.height
+    if w == 0 || h == 0 || tri_normals_v4.len() < 4 || (tri_normals_v4.len() % 4) != 0 || materials_v4.len() < 8 || (materials_v4.len() % 8) != 0 {
+        fail map_rc(VL_VK_ERR_INVALID_ARG).to_gpu_error()
+    }
+    let pt_ubo = pt_cfg.to_ubo_bytes()
+    let svgf_ubo = svgf_cfg.to_ubo_bytes(w, h, 1)
+    let tri_count = (tri_normals_v4.len() / 4).to_u32()
+    let mat_vec4_count = (materials_v4.len() / 4).to_u32()
+    let px_count = w.to_u64() * h.to_u64()
+    let rgba_len = (px_count * 4).to_u32()
+    let rgba = Vec.filled<u8>(px_count * 4, 0)
+    let raw_rad = Vec.filled<f32>(px_count * 4, 0.0)
+    let denoised_rad = Vec.filled<f32>(px_count * 4, 0.0)
+    let raw_stats = RawRenderStats.zero()
+    let rc = VulkanFfi.rt_pt_render_frame(
+        ctx.handle,
+        pt_ubo.view_of(),
+        pt_ubo.len().to_u32(),
+        svgf_ubo.view_of(),
+        svgf_ubo.len().to_u32(),
+        tri_normals_v4,
+        tri_count,
+        materials_v4,
+        mat_vec4_count,
+        w,
+        h,
+        svgf_cfg.clamped_atrous_iterations(),
+        mut raw_rad.view_of_mut(),
+        mut denoised_rad.view_of_mut(),
+        mut rgba.view_of_mut(),
+        rgba_len,
+        mut raw_stats,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc).to_gpu_error()
+    }
+    let stats = VulkanRenderStats {
+        draw_calls: raw_stats.draw_calls
+        triangles: raw_stats.triangles
+        vertices_3d: raw_stats.vertices_3d
+        vertices_2d: raw_stats.vertices_2d
+        gpu_time_us: raw_stats.gpu_time_us
+    }
+    (move rgba, move raw_rad, move denoised_rad, stats)
+}
+
+/// Renders one real-time hardware path-traced + SVGF denoised RGBA8 frame.
+pub fn VulkanContext.render_realtime_pathtracer_frame(
+    ctx: VulkanContext,
+    pt_cfg: vogelleiche_solari.RealtimePathtracerConfig,
+    svgf_cfg: vogelleiche_solari.SvgfDenoiserConfig,
+    tri_normals_v4: [f32],
+    materials_v4: [f32],
+) -> (Vec<u8>, VulkanRenderStats) needs { VulkanFfi } fails { vogelleiche_render.GpuError } {
+    let (rgba, _raw, _den, stats) = ctx.render_realtime_pathtracer_frame_with_readback(
+        pt_cfg,
+        svgf_cfg,
+        tri_normals_v4,
+        materials_v4,
+    )?
+    (move rgba, stats)
+}
