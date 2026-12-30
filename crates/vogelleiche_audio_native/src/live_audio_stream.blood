@@ -1,0 +1,148 @@
+namespace vogelleiche_audio_native
+
+/// FFI service providing real-time Linux PipeWire/ALSA PCM audio streaming via `vl_audio_native.c`.
+pub extern service AudioFfi {
+    fn open(sample_rate: u32, channels: u32, force_null: u32, mut out_handle: u64) -> i32 = "vl_audio_open"
+    fn write_f32(handle: u64, @ptr samples: [f32], frame_count: u32, mut out_written: u32) -> i32 = "vl_audio_write_f32"
+    fn backend_kind(handle: u64) -> u32 = "vl_audio_backend_kind"
+    fn frames_written(handle: u64) -> u64 = "vl_audio_frames_written"
+    fn last_peak(handle: u64) -> f32 = "vl_audio_last_peak"
+    fn close(handle: u64) -> i32 = "vl_audio_close"
+}
+
+@derive(Copy, Eq, Hash)
+pub enum LiveAudioError {
+    InvalidConfig
+    StreamLimitReached
+    InvalidHandle
+    WriteFailed
+}
+
+/// Active native real-time PCM output device (PipeWire/ALSA when available, else Null sink).
+pub linear struct LiveAudioDevice {
+    pub handle: u64
+    pub sample_rate: u32
+    pub channels: u32
+}
+
+/// Opens a native real-time f32 PCM stream (`force_null = true` forces deterministic silent sink for tests).
+pub fn LiveAudioDevice.open(
+    sample_rate: u32,
+    channels: u32,
+    force_null: bool,
+) -> LiveAudioDevice needs { AudioFfi } fails { LiveAudioError } {
+    let h: u64 = 0
+    let rc = AudioFfi.open(sample_rate, channels, if force_null { 1 } else { 0 }, mut h)
+    if rc == -2 { fail .InvalidConfig }
+    if rc == -11 { fail .StreamLimitReached }
+    if rc != 0 { fail .InvalidHandle }
+    LiveAudioDevice { handle: h, sample_rate, channels }
+}
+
+/// Writes interleaved `f32` frames to the audio device without blocking, returning frames written.
+pub fn LiveAudioDevice.write_interleaved_f32(
+    dev: LiveAudioDevice,
+    samples: [f32],
+) -> u32 needs { AudioFfi } fails { LiveAudioError } {
+    if dev.channels == 0 { fail .InvalidConfig }
+    let frames = (samples.len() / dev.channels.to_u64()).to_u32()
+    let written: u32 = 0
+    let rc = AudioFfi.write_f32(dev.handle, samples, frames, mut written)
+    if rc != 0 { fail .WriteFailed }
+    written
+}
+
+/// Returns the active OS audio backend (`Alsa` / PipeWire-ALSA or `Null`).
+pub fn LiveAudioDevice.backend(dev: LiveAudioDevice) -> vogelleiche_audio.AudioOutputBackend needs { AudioFfi } {
+    let k = AudioFfi.backend_kind(dev.handle)
+    if k == 1 { .Alsa } else { .Null }
+}
+
+pub fn LiveAudioDevice.frames_written(dev: LiveAudioDevice) -> u64 needs { AudioFfi } {
+    AudioFfi.frames_written(dev.handle)
+}
+
+pub fn LiveAudioDevice.last_peak(dev: LiveAudioDevice) -> f32 needs { AudioFfi } {
+    AudioFfi.last_peak(dev.handle)
+}
+
+/// Closes and releases the native audio device stream.
+pub fn LiveAudioDevice.close(move dev: LiveAudioDevice) needs { AudioFfi } {
+    let LiveAudioDevice { handle, sample_rate: _, channels: _ } = dev
+    let _ = AudioFfi.close(handle)
+}
+
+/// Renders `frame_count` stereo frames from a `DecodedAudio` clip (with volume, speed resampling,
+/// stereo pan, and looping) directly into the native `LiveAudioDevice`.
+pub fn stream_decoded_to_device(
+    dev: LiveAudioDevice,
+    audio: vogelleiche_audio.DecodedAudio,
+    start_cursor: f32,
+    frame_count: u32,
+    volume: f32,
+    speed: f32,
+    pan: f32,
+    looping: bool,
+) -> (f32, u32) needs { AudioFfi } fails { LiveAudioError } {
+    let cursor_frame = start_cursor
+    let src_ch = if audio.channels == 0 { 1 } else { audio.channels.to_u64() }
+    let src_frames = audio.samples.len() / src_ch
+    let out: Vec<f32> = Vec.with_capacity(frame_count.to_u64() * 2)
+    let clamped_pan = std.f32.clamp(pan, -1.0, 1.0)
+    let gain_l = volume * std.f32.min(1.0, 1.0 - clamped_pan)
+    let gain_r = volume * std.f32.min(1.0, 1.0 + clamped_pan)
+    let step = std.f32.max(0.05, speed) * (audio.sample_rate.to_f32() / std.f32.max(dev.sample_rate.to_f32(), 1.0))
+
+    for _ in 0..frame_count {
+        if src_frames == 0 {
+            out.push(0.0)
+            out.push(0.0)
+            continue
+        }
+        if cursor_frame >= src_frames.to_f32() {
+            if looping {
+                cursor_frame = cursor_frame - src_frames.to_f32()
+            } else {
+                out.push(0.0)
+                out.push(0.0)
+                continue
+            }
+        }
+        let idx = cursor_frame.to_u64() % src_frames
+        let sl = audio.samples[idx * src_ch]
+        let sr = if src_ch >= 2 { audio.samples[idx * src_ch + 1] } else { sl }
+        out.push(std.f32.clamp(sl * gain_l, -1.0, 1.0))
+        out.push(std.f32.clamp(sr * gain_r, -1.0, 1.0))
+        cursor_frame = cursor_frame + step
+    }
+
+    let written = dev.write_interleaved_f32(out.view_of())?
+    (cursor_frame, written)
+}
+
+test "LiveAudioDevice opens native stream, mixes resampled stereo PCM, and closes cleanly" {
+    provide { AudioFfi } {
+        let samples: Vec<f32> = Vec.with_capacity(512)
+        for i in 0..256 {
+            let t = i.to_f32() / 48000.0
+            let s = vogelleiche_math.sin(2.0 * 3.14159265 * 440.0 * t) * 0.5
+            samples.push(s)
+            samples.push(s)
+        }
+        let audio = vogelleiche_audio.DecodedAudio {
+            sample_rate: 48000
+            channels: 2
+            samples
+        }
+
+        let dev = LiveAudioDevice.open(48000, 2, true)?
+        let (next_cur, written) = stream_decoded_to_device(dev, audio, 0.0, 128, 0.8, 1.0, 0.0, true) catch {
+            _ => { dev.close(); assert(false); return }
+        }
+        assert(written == 128)
+        assert(next_cur > 127.0)
+        assert(dev.frames_written() == 128)
+        assert(dev.last_peak() > 0.35 && dev.last_peak() <= 0.45)
+        dev.close()
+    }
+}

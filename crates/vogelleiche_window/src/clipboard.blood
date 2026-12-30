@@ -1,0 +1,90 @@
+namespace vogelleiche_window
+
+/// Clipboard backend selection for Wayland (`wl-copy`/`wl-paste`), X11 (`xclip`), or headless memory buffer.
+@derive(Copy, Eq, Hash)
+pub enum ClipboardBackend {
+    Wayland
+    X11
+    Memory
+}
+
+/// Cross-backend clipboard resource matching Bevy / `winit` clipboard ergonomics.
+pub struct Clipboard {
+    pub backend: ClipboardBackend
+    priv fallback_text: str
+}
+
+pub fn Clipboard.in_memory() -> Clipboard {
+    Clipboard { backend: .Memory, fallback_text: "" }
+}
+
+/// Detects the active desktop session (`WAYLAND_DISPLAY` -> Wayland, `DISPLAY` -> X11, else Memory).
+pub fn Clipboard.detect() -> Clipboard needs { std.sys.Env } {
+    if std.sys.Env.var("WAYLAND_DISPLAY").is_some() {
+        Clipboard { backend: .Wayland, fallback_text: "" }
+    } else if std.sys.Env.var("DISPLAY").is_some() {
+        Clipboard { backend: .X11, fallback_text: "" }
+    } else {
+        Clipboard.in_memory()
+    }
+}
+
+/// Copies `text` into the clipboard (always updating the in-memory fallback as well).
+/// Returns `true` if the active backend accepted the text without error.
+pub fn Clipboard.set_text(
+    mut cb: Clipboard,
+    text: str,
+) -> bool needs { std.sys.Process } {
+    cb.fallback_text = text.clone()
+    match cb.backend {
+        .Memory => true
+        .Wayland => {
+            let cmd = std.sys.command("wl-copy")
+            std.sys.arg(mut cmd, text)
+            let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            res.is_some()
+        }
+        .X11 => {
+            let cmd = std.sys.command("xclip")
+            std.sys.arg(mut cmd, "-selection")
+            std.sys.arg(mut cmd, "clipboard")
+            let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            res.is_some()
+        }
+    }
+}
+
+/// Reads the current clipboard text (falling back to the last stored text if desktop tools are absent).
+pub fn Clipboard.get_text(cb: Clipboard) -> str needs { std.sys.Process } {
+    match cb.backend {
+        .Memory => cb.fallback_text.clone()
+        .Wayland => {
+            let cmd = std.sys.command("wl-paste")
+            std.sys.arg(mut cmd, "--no-newline")
+            let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            match res {
+                .Some(out) => out.stdout.clone()
+                .None => cb.fallback_text.clone()
+            }
+        }
+        .X11 => {
+            let cmd = std.sys.command("xclip")
+            std.sys.arg(mut cmd, "-selection")
+            std.sys.arg(mut cmd, "clipboard")
+            std.sys.arg(mut cmd, "-o")
+            let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            match res {
+                .Some(out) => out.stdout.clone()
+                .None => cb.fallback_text.clone()
+            }
+        }
+    }
+}
+
+test "Clipboard in-memory roundtrip works cleanly without desktop session" {
+    let cb = Clipboard.in_memory()
+    provide { std.sys.SystemProcess } {
+        assert(cb.set_text("Alagaesia seed 42"))
+        assert(cb.get_text() == "Alagaesia seed 42")
+    }
+}

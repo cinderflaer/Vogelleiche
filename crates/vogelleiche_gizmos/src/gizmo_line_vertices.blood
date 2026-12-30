@@ -1,0 +1,128 @@
+namespace vogelleiche_gizmos
+
+/// Packed GPU `LineList` vertex + index buffers generated from a `GizmoBuffer`,
+/// ready for direct Vulkan `VK_PRIMITIVE_TOPOLOGY_LINE_LIST` submission (`28` bytes/vertex:
+/// `position: vec3<f32>` at offset `0`, `color: vec4<f32>` at offset `12`).
+pub struct GizmoGpuLineBatch {
+    pub vertex_bytes: Vec<u8>
+    pub indices: Vec<u32>
+    pub segment_count: u32
+}
+
+/// WGSL vertex + fragment shader rendering `GizmoGpuLineBatch` vertices (`@location(0) vec3<f32>`
+/// + `@location(1) vec4<f32>`) using Bevy Group 0 `view.clip_from_world`.
+pub const GIZMO_LINE_WGSL: str = """
+#import bevy_pbr::mesh_view_bindings::view
+
+struct GizmoIn {
+    @location(0) position: vec3<f32>,
+    @location(1) color: vec4<f32>,
+}
+
+struct GizmoOut {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) color: vec4<f32>,
+}
+
+@vertex
+fn vertex(in: GizmoIn) -> GizmoOut {
+    let clip = view.clip_from_world * vec4<f32>(in.position, 1.0);
+    return GizmoOut(clip, in.color);
+}
+
+@fragment
+fn fragment(in: GizmoOut) -> @location(0) vec4<f32> {
+    return in.color;
+}
+"""
+
+priv fn is_nan_f32(x: f32) -> bool {
+    x != x
+}
+
+priv fn push_gizmo_vertex(
+    mut buf: std.bytes.Bytes,
+    pos: vogelleiche_math.Vec3,
+    col: vogelleiche_color.LinearRgba,
+) {
+    buf.push_u32_le(std.f32.to_bits(pos.x))
+    buf.push_u32_le(std.f32.to_bits(pos.y))
+    buf.push_u32_le(std.f32.to_bits(pos.z))
+    buf.push_u32_le(std.f32.to_bits(col.red))
+    buf.push_u32_le(std.f32.to_bits(col.green))
+    buf.push_u32_le(std.f32.to_bits(col.blue))
+    buf.push_u32_le(std.f32.to_bits(col.alpha))
+}
+
+/// Converts all line-list segments and `NaN`-delimited line strips in `gizmos` into a single
+/// flat GPU `LineList` vertex buffer (`28` bytes per vertex) and `u32` index buffer.
+pub fn pack_gizmo_line_vertices(gizmos: GizmoBuffer) -> GizmoGpuLineBatch {
+    let vbuf = std.bytes.Bytes.new()
+    let indices: Vec<u32> = []
+    let vcount: u32 = 0
+
+    // 1. Disconnected line-list pairs
+    let n_list = gizmos.list_positions.len()
+    let i: u64 = 0
+    while i + 1 < n_list {
+        let p0 = gizmos.list_positions[i]
+        let p1 = gizmos.list_positions[i + 1]
+        if !is_nan_f32(p0.x) && !is_nan_f32(p1.x) {
+            let c0 = if i < gizmos.list_colors.len() { gizmos.list_colors[i] } else { vogelleiche_color.LinearRgba.rgb(1.0, 1.0, 1.0) }
+            let c1 = if i + 1 < gizmos.list_colors.len() { gizmos.list_colors[i + 1] } else { c0 }
+            push_gizmo_vertex(mut vbuf, p0, c0)
+            push_gizmo_vertex(mut vbuf, p1, c1)
+            indices.push(vcount)
+            indices.push(vcount + 1)
+            vcount += 2
+        }
+        i += 2
+    }
+
+    // 2. NaN-delimited line strips -> expand adjacent non-NaN pairs into LineList segments
+    let n_strip = gizmos.strip_positions.len()
+    if n_strip >= 2 {
+        for s in 0..(n_strip - 1) {
+            let p0 = gizmos.strip_positions[s]
+            let p1 = gizmos.strip_positions[s + 1]
+            if is_nan_f32(p0.x) || is_nan_f32(p1.x) {
+                continue
+            }
+            let c0 = if s < gizmos.strip_colors.len() { gizmos.strip_colors[s] } else { vogelleiche_color.LinearRgba.rgb(1.0, 1.0, 1.0) }
+            let c1 = if s + 1 < gizmos.strip_colors.len() { gizmos.strip_colors[s + 1] } else { c0 }
+            push_gizmo_vertex(mut vbuf, p0, c0)
+            push_gizmo_vertex(mut vbuf, p1, c1)
+            indices.push(vcount)
+            indices.push(vcount + 1)
+            vcount += 2
+        }
+    }
+
+    GizmoGpuLineBatch {
+        vertex_bytes: std.bytes.Bytes.into_vec(move vbuf)
+        indices
+        segment_count: vcount / 2
+    }
+}
+
+test "pack_gizmo_line_vertices converts lists and NaN-delimited strips into 28-byte LineList vertices" {
+    let g = GizmoBuffer.new()
+    g.line(
+        vogelleiche_math.Vec3.new(-1.0, 0.0, 0.0),
+        vogelleiche_math.Vec3.new(1.0, 0.0, 0.0),
+        vogelleiche_color.Color.srgb(1.0, 0.0, 0.0),
+    )
+    g.linestrip(
+        [
+            vogelleiche_math.Vec3.new(0.0, 0.0, 0.0),
+            vogelleiche_math.Vec3.new(0.0, 1.0, 0.0),
+            vogelleiche_math.Vec3.new(1.0, 1.0, 0.0),
+        ],
+        vogelleiche_color.Color.srgb(0.0, 1.0, 0.0),
+    )
+    let batch = pack_gizmo_line_vertices(g)
+    // 1 line segment + 2 strip segments = 3 segments = 6 vertices = 168 bytes
+    assert(batch.segment_count == 3)
+    assert(batch.indices.len() == 6)
+    assert(batch.vertex_bytes.len() == 6 * 28)
+}

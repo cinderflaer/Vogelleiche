@@ -1,0 +1,202 @@
+namespace vogelleiche_picking
+
+/// Resource tracking which UI/input entity currently holds keyboard/input focus (Bevy 0.19 `InputFocus`).
+@derive(Copy, Eq, Hash)
+pub struct InputFocus {
+    pub focused: Option<vogelleiche_ecs.entity.Entity>
+}
+
+pub fn InputFocus.new() -> InputFocus {
+    InputFocus { focused: .None }
+}
+
+pub fn InputFocus.set(mut f: InputFocus, entity: vogelleiche_ecs.entity.Entity) {
+    f.focused = .Some(entity)
+}
+
+pub fn InputFocus.clear(mut f: InputFocus) {
+    f.focused = .None
+}
+
+pub fn InputFocus.is_focused(f: InputFocus, entity: vogelleiche_ecs.entity.Entity) -> bool {
+    match f.focused {
+        .Some(e) => e == entity
+        .None => false
+    }
+}
+
+/// Interactive UI screen-space rectangle registered for pointer hit-testing.
+@derive(Copy, Eq)
+pub struct UiPickableRect {
+    pub entity: vogelleiche_ecs.entity.Entity
+    pub min: vogelleiche_math.Vec2
+    pub max: vogelleiche_math.Vec2
+    pub z_index: i32
+    pub pickable: bool
+}
+
+/// High-level pointer interaction events emitted by `UiPointerTracker` (Bevy 0.19 `Pointer<E>`).
+@derive(Copy, Eq)
+pub enum UiPointerEvent {
+    Over { entity: vogelleiche_ecs.entity.Entity, position: vogelleiche_math.Vec2 }
+    Out { entity: vogelleiche_ecs.entity.Entity, position: vogelleiche_math.Vec2 }
+    Move { entity: vogelleiche_ecs.entity.Entity, delta: vogelleiche_math.Vec2 }
+    Click { entity: vogelleiche_ecs.entity.Entity, button: PointerButton, position: vogelleiche_math.Vec2 }
+    DragStart { entity: vogelleiche_ecs.entity.Entity, button: PointerButton, position: vogelleiche_math.Vec2 }
+    Drag { entity: vogelleiche_ecs.entity.Entity, delta: vogelleiche_math.Vec2 }
+    DragEnd { entity: vogelleiche_ecs.entity.Entity, button: PointerButton, position: vogelleiche_math.Vec2 }
+}
+
+/// Hit-tests `point` against `rects`, returning the topmost (`highest z_index`, tie-breaking
+/// later in list) pickable entity containing `point`.
+pub fn hit_test_ui_rects(
+    rects: [UiPickableRect],
+    point: vogelleiche_math.Vec2,
+) -> Option<vogelleiche_ecs.entity.Entity> {
+    let best: Option<(i32, vogelleiche_ecs.entity.Entity)> = .None
+    for i in 0..rects.len() {
+        let r = rects[i]
+        if !r.pickable {
+            continue
+        }
+        if point.x >= r.min.x && point.x <= r.max.x && point.y >= r.min.y && point.y <= r.max.y {
+            match best {
+                .None => best = .Some((r.z_index, r.entity))
+                .Some((bz, _)) => {
+                    if r.z_index >= bz {
+                        best = .Some((r.z_index, r.entity))
+                    }
+                }
+            }
+        }
+    }
+    match best {
+        .Some((_, e)) => .Some(e)
+        .None => .None
+    }
+}
+
+/// Stateful UI pointer tracker driving `Over`, `Out`, `Move`, `Click`, `DragStart`, `Drag`,
+/// `DragEnd` events and updating `InputFocus` on click.
+@derive(Copy, Eq)
+pub struct UiPointerTracker {
+    pub hovered: Option<vogelleiche_ecs.entity.Entity>
+    pub pressed_entity: Option<vogelleiche_ecs.entity.Entity>
+    pub pressed_button: PointerButton
+    pub dragging: bool
+    pub last_pos: vogelleiche_math.Vec2
+}
+
+pub fn UiPointerTracker.new() -> UiPointerTracker {
+    UiPointerTracker {
+        hovered: .None
+        pressed_entity: .None
+        pressed_button: .Primary
+        dragging: false
+        last_pos: vogelleiche_math.Vec2.zero()
+    }
+}
+
+/// Advances pointer hover/move/drag state for a cursor move to `pos`.
+pub fn UiPointerTracker.on_move(
+    mut tr: UiPointerTracker,
+    rects: [UiPickableRect],
+    pos: vogelleiche_math.Vec2,
+) -> Vec<UiPointerEvent> {
+    let out: Vec<UiPointerEvent> = []
+    let delta = pos.sub(tr.last_pos)
+    tr.last_pos = pos
+
+    let hit = hit_test_ui_rects(rects, pos)
+    if hit != tr.hovered {
+        if tr.hovered is .Some(prev) {
+            out.push(.Out { entity: prev, position: pos })
+        }
+        if hit is .Some(next) {
+            out.push(.Over { entity: next, position: pos })
+        }
+        tr.hovered = hit
+    }
+
+    if hit is .Some(h) && (delta.x != 0.0 || delta.y != 0.0) {
+        out.push(.Move { entity: h, delta })
+    }
+
+    if tr.pressed_entity is .Some(pe) && (delta.x != 0.0 || delta.y != 0.0) {
+        if !tr.dragging {
+            tr.dragging = true
+            out.push(.DragStart { entity: pe, button: tr.pressed_button, position: pos })
+        }
+        out.push(.Drag { entity: pe, delta })
+    }
+    out
+}
+
+/// Handles a pointer button press/release, updating `InputFocus` and emitting `Click` / `DragEnd`.
+pub fn UiPointerTracker.on_button(
+    mut tr: UiPointerTracker,
+    mut focus: InputFocus,
+    rects: [UiPickableRect],
+    button: PointerButton,
+    dir: PressDirection,
+    pos: vogelleiche_math.Vec2,
+) -> Vec<UiPointerEvent> {
+    let out: Vec<UiPointerEvent> = []
+    tr.last_pos = pos
+    let hit = hit_test_ui_rects(rects, pos)
+
+    match dir {
+        .Pressed => {
+            tr.pressed_entity = hit
+            tr.pressed_button = button
+            tr.dragging = false
+            match hit {
+                .Some(e) => focus.set(e)
+                .None => focus.clear()
+            }
+        }
+        .Released => {
+            if tr.pressed_entity is .Some(pe) {
+                if tr.dragging {
+                    out.push(.DragEnd { entity: pe, button, position: pos })
+                } else if hit is .Some(he) && he == pe {
+                    out.push(.Click { entity: pe, button, position: pos })
+                }
+            }
+            tr.pressed_entity = .None
+            tr.dragging = false
+        }
+    }
+    out
+}
+
+test "UiPointerTracker resolves z-order hit tests, Over/Out, Click, Drag, and InputFocus" {
+    let world = vogelleiche_ecs.world.World.new()
+    let bg = world.spawn_empty()
+    let btn = world.spawn_empty()
+
+    let rects: Vec<UiPickableRect> = [
+        UiPickableRect { entity: bg, min: vogelleiche_math.Vec2.new(0.0, 0.0), max: vogelleiche_math.Vec2.new(400.0, 400.0), z_index: 0, pickable: true },
+        UiPickableRect { entity: btn, min: vogelleiche_math.Vec2.new(50.0, 50.0), max: vogelleiche_math.Vec2.new(150.0, 100.0), z_index: 10, pickable: true },
+    ]
+    let tracker = UiPointerTracker.new()
+    let focus = InputFocus.new()
+
+    // Hover into button (z=10 beats bg z=0)
+    let ev1 = tracker.on_move(rects.view_of(), vogelleiche_math.Vec2.new(80.0, 75.0))
+    assert(ev1.len() >= 1 && tracker.hovered == .Some(btn))
+
+    // Press & release on button -> focuses btn and emits Click
+    let _ = tracker.on_button(mut focus, rects.view_of(), .Primary, .Pressed, vogelleiche_math.Vec2.new(80.0, 75.0))
+    assert(focus.is_focused(btn))
+    let ev2 = tracker.on_button(mut focus, rects.view_of(), .Primary, .Released, vogelleiche_math.Vec2.new(82.0, 76.0))
+    assert(ev2.len() == 1)
+    assert(ev2[0] is .Click { entity: e, button: .Primary, position: _ } && e == btn)
+
+    // Press + drag + release -> emits DragStart, Drag, DragEnd
+    let _ = tracker.on_button(mut focus, rects.view_of(), .Primary, .Pressed, vogelleiche_math.Vec2.new(80.0, 75.0))
+    let ev_drag = tracker.on_move(rects.view_of(), vogelleiche_math.Vec2.new(110.0, 75.0))
+    assert(tracker.dragging && ev_drag.len() >= 2)
+    let ev_end = tracker.on_button(mut focus, rects.view_of(), .Primary, .Released, vogelleiche_math.Vec2.new(110.0, 75.0))
+    assert(ev_end.len() == 1 && ev_end[0] is .DragEnd { .. })
+}
