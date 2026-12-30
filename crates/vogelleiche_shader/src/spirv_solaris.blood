@@ -47,7 +47,14 @@ namespace vogelleiche_shader
 //   9: STORAGE_IMAGE    uimage2D r32ui             (readonly HW primary depth)
 //  10: STORAGE_IMAGE    uimage2D r32ui             (readonly HW primary normal+mat)
 //  11: STORAGE_IMAGE    uimage2D r32ui             (readonly HW reflection depth)
-//  12: STORAGE_IMAGE    uimage2D r32ui             (readonly HW reflection normal+mat)
+//  13: SSBO             patch_uvs[]              (8 floats/patch)
+//  14: UNIFORM_BUFFER   SolarisOutdoorUniform    (128B)
+//  15: COMBINED_IMAGE_SAMPLER tex_array          (2DArray RGBA8)
+//  16: COMBINED_IMAGE_SAMPLER shadow_map         (2D D32_SFLOAT)
+//  17: STORAGE_BUFFER   uint alb_buf[]           (w * h, Compute Nano-Dot primary RGB888)
+//  18: STORAGE_BUFFER   uint ralb_buf[]          (w * h, Compute Nano-Dot reflection RGB888)
+//  19: STORAGE_IMAGE    uimage2D r32ui           (readonly HW primary RGB888)
+//  20: STORAGE_IMAGE    uimage2D r32ui           (readonly HW reflection RGB888)
 
 pub const SOLARIS_UBO_SIZE: u64 = 256
 pub const SOLARIS_PUSH_SIZE: u64 = 8
@@ -92,6 +99,7 @@ priv struct SolCtx {
     gl_lidx: u32
     max_depth_f: u32
     oct12_scale_f: u32
+    out: SolOutdoorCtx
 }
 
 priv fn sol_init_module(local_x: u32, local_y: u32, need_wg: bool) -> (SpirvBuilder, SolCtx, u32) {
@@ -219,6 +227,11 @@ priv fn sol_init_module(local_x: u32, local_y: u32, need_wg: bool) -> (SpirvBuil
     b.decorate1(rhw_nrm_var, DECO_BINDING, 12)
     b.decorate(rhw_nrm_var, ND_DECO_NON_WRITABLE)
 
+    let out_ctx = sol_init_outdoor_compute_bindings(
+        mut b, u32_ty, f32_ty, vec4_ty, uvec4_ty,
+        ptr_ssbo_f32_st, ptr_ssbo_u32_rw_st, ptr_img_2d_r32ui,
+    )
+
     let push_st = b.type_struct([u32_ty, u32_ty])
     b.decorate(push_st, DECO_BLOCK)
     b.member_decorate1(push_st, 0, DECO_OFFSET, 0)
@@ -340,6 +353,7 @@ priv fn sol_init_module(local_x: u32, local_y: u32, need_wg: bool) -> (SpirvBuil
         gl_lidx
         max_depth_f
         oct12_scale_f
+        out: out_ctx
     }
     (b, ctx, main_id)
 }
@@ -610,6 +624,27 @@ pub fn solaris_hw_vert_spv() -> Vec<u8> {
     b.decorate1(entries_var, DECO_DESCRIPTOR_SET, 0)
     b.decorate1(entries_var, DECO_BINDING, 3)
 
+    let patch_uvs_var = b.global_var(ptr_ssbo_f32_st, SC_STORAGE_BUFFER)
+    b.decorate1(patch_uvs_var, DECO_DESCRIPTOR_SET, 0)
+    b.decorate1(patch_uvs_var, DECO_BINDING, 4)
+
+    let (out_ubo_var, ptr_out_ubo_u32, ptr_out_ubo_vec4, mat4_ty) = sol_init_outdoor_ubo(mut b, u32_ty, uvec4_ty, vec4_ty, 5)
+    let out_ctx = SolOutdoorCtx {
+        patch_uvs_var
+        out_ubo_var
+        ptr_out_ubo_u32
+        ptr_out_ubo_vec4
+        tex_array_var: 0
+        sampled_2d_arr_ty: 0
+        shadow_map_var: 0
+        sampled_2d_ty: 0
+        alb_var: 0
+        ralb_var: 0
+        hw_alb_var: 0
+        rhw_alb_var: 0
+        mat4_ty
+    }
+
     let push_st = b.type_struct([u32_ty, u32_ty])
     b.decorate(push_st, DECO_BLOCK)
     b.member_decorate1(push_st, 0, DECO_OFFSET, 0)
@@ -623,54 +658,13 @@ pub fn solaris_hw_vert_spv() -> Vec<u8> {
         vec2_ty, vec3_ty, vec4_ty, ivec2_ty, uvec3_ty, uvec4_ty, ptr_ubo_u32, ubo_var,
     )
 
-    // Bake 48-entry S=4 curved sub-triangle barycentric (u, v) LUT in Private storage
-    let c48 = b.const_u32(u32_ty, SOLARIS_HW_VERTS_PER_PATCH)
-    let arr48_ty = b.alloc_id()
-    push_instr(mut b.type_words, OP_TYPE_ARRAY, [arr48_ty, vec2_ty, c48])
-    let ptr_priv_arr48 = b.type_ptr(SC_PRIVATE, arr48_ty)
-    let ptr_priv_vec2 = b.type_ptr(SC_PRIVATE, vec2_ty)
-
-    let uv_elems: Vec<u32> = Vec.with_capacity(48)
-    let steps: u32 = 4
-    let inv_s: f32 = 0.25
-    for r in 0..steps {
-        let up_cnt = steps - r
-        for c_i in 0..up_cnt {
-            let u0 = c_i.to_f32() * inv_s
-            let v0 = r.to_f32() * inv_s
-            let u1 = (c_i + 1).to_f32() * inv_s
-            let v1 = (r + 1).to_f32() * inv_s
-            let p_a = b.const_composite(vec2_ty, [b.const_f32(f32_ty, u0), b.const_f32(f32_ty, v0)])
-            let p_b = b.const_composite(vec2_ty, [b.const_f32(f32_ty, u1), b.const_f32(f32_ty, v0)])
-            let p_c = b.const_composite(vec2_ty, [b.const_f32(f32_ty, u0), b.const_f32(f32_ty, v1)])
-            uv_elems.push(p_a)
-            uv_elems.push(p_b)
-            uv_elems.push(p_c)
-        }
-        if up_cnt > 1 {
-            let dn_cnt = up_cnt - 1
-            for c_i in 0..dn_cnt {
-                let u1 = (c_i + 1).to_f32() * inv_s
-                let v0 = r.to_f32() * inv_s
-                let u0 = c_i.to_f32() * inv_s
-                let v1 = (r + 1).to_f32() * inv_s
-                let p_a = b.const_composite(vec2_ty, [b.const_f32(f32_ty, u1), b.const_f32(f32_ty, v0)])
-                let p_b = b.const_composite(vec2_ty, [b.const_f32(f32_ty, u1), b.const_f32(f32_ty, v1)])
-                let p_c = b.const_composite(vec2_ty, [b.const_f32(f32_ty, u0), b.const_f32(f32_ty, v1)])
-                uv_elems.push(p_a)
-                uv_elems.push(p_b)
-                uv_elems.push(p_c)
-            }
-        }
-    }
-    let uv_const = b.const_composite(arr48_ty, uv_elems.view_of())
-    let uv_lut_var = b.alloc_id()
-    push_instr(mut b.type_words, OP_VARIABLE, [ptr_priv_arr48, uv_lut_var, SC_PRIVATE, uv_const])
+    let (uv_lut_var, ptr_priv_vec2) = sol_bake_s4_uv_lut(mut b, u32_ty, f32_ty, vec2_ty)
 
     // Vertex BuiltIn inputs & outputs
     let ptr_in_i32 = b.type_ptr(SC_INPUT, i32_ty)
     let ptr_out_vec4 = b.type_ptr(SC_OUTPUT, vec4_ty)
     let ptr_out_vec3 = b.type_ptr(SC_OUTPUT, vec3_ty)
+    let ptr_out_vec2 = b.type_ptr(SC_OUTPUT, vec2_ty)
     let ptr_out_f32 = b.type_ptr(SC_OUTPUT, f32_ty)
     let ptr_out_u32 = b.type_ptr(SC_OUTPUT, u32_ty)
 
@@ -691,10 +685,21 @@ pub fn solaris_hw_vert_spv() -> Vec<u8> {
     b.decorate(out_mat, SOL_DECO_FLAT)
     let out_orig_y = b.global_var(ptr_out_f32, SC_OUTPUT)
     b.decorate1(out_orig_y, DECO_LOCATION, 3)
+    let out_uv = b.global_var(ptr_out_vec2, SC_OUTPUT)
+    b.decorate1(out_uv, DECO_LOCATION, 4)
+    let out_tex_layer = b.global_var(ptr_out_f32, SC_OUTPUT)
+    b.decorate1(out_tex_layer, DECO_LOCATION, 5)
+    b.decorate(out_tex_layer, SOL_DECO_FLAT)
+    let out_alpha_cut = b.global_var(ptr_out_f32, SC_OUTPUT)
+    b.decorate1(out_alpha_cut, DECO_LOCATION, 6)
+    b.decorate(out_alpha_cut, SOL_DECO_FLAT)
+    let out_inst_rgb = b.global_var(ptr_out_vec3, SC_OUTPUT)
+    b.decorate1(out_inst_rgb, DECO_LOCATION, 7)
+    b.decorate(out_inst_rgb, SOL_DECO_FLAT)
 
     let main_id = b.alloc_id()
     b.name(main_id, "main")
-    b.entry_point(EXEC_MODEL_VERTEX, main_id, "main", [gl_vid, gl_iid, gl_pos, out_nrm, out_z, out_mat, out_orig_y])
+    b.entry_point(EXEC_MODEL_VERTEX, main_id, "main", [gl_vid, gl_iid, gl_pos, out_nrm, out_z, out_mat, out_orig_y, out_uv, out_tex_layer, out_alpha_cut, out_inst_rgb])
 
     let c = SolCtx {
         s: t0
@@ -719,6 +724,7 @@ pub fn solaris_hw_vert_spv() -> Vec<u8> {
         gl_lidx: 0
         max_depth_f: b.const_f32(f32_ty, 16777215.0)
         oct12_scale_f: b.const_f32(f32_ty, 4095.0)
+        out: out_ctx
     }
     let t = c.s
 
@@ -818,51 +824,14 @@ pub fn solaris_hw_vert_spv() -> Vec<u8> {
     let sn1 = s3_select_v3(mut b, t, is_refl, msn1, wsn1)
     let sn2 = s3_select_v3(mut b, t, is_refl, msn2, wsn2)
 
-    // Vlachos Cubic Bezier PN-Triangle evaluation
-    let inv3 = s3_cf(mut b, t, 0.33333334)
-    let inv6 = s3_cf(mut b, t, 0.16666667)
-    let e01 = s3_vs(mut b, t, p1, p0)
-    let e12 = s3_vs(mut b, t, p2, p1)
-    let e20 = s3_vs(mut b, t, p0, p2)
+    // Vlachos Cubic Bezier PN-Triangle evaluation (shared helper)
+    let pn = sol_build_pn_basis(mut b, t, p0, p1, p2, n0, n1, n2, sn0, sn1, sn2)
+    let (pos, nrm) = sol_eval_pn_pos_nrm(mut b, t, pn, p0, p1, p2, n0, n1, n2, bw, bu, bv)
 
-    let b210 = s3_vsc(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, p0, t.f2), p1), s3_vsc(mut b, t, sn0, s3_dot(mut b, t, e01, sn0))), inv3)
-    let b120 = s3_vsc(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, p1, t.f2), p0), s3_vsc(mut b, t, sn1, s3_dot(mut b, t, s3_vs(mut b, t, p0, p1), sn1))), inv3)
-    let b021 = s3_vsc(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, p1, t.f2), p2), s3_vsc(mut b, t, sn1, s3_dot(mut b, t, e12, sn1))), inv3)
-    let b012 = s3_vsc(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, p2, t.f2), p1), s3_vsc(mut b, t, sn2, s3_dot(mut b, t, s3_vs(mut b, t, p1, p2), sn2))), inv3)
-    let b102 = s3_vsc(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, p2, t.f2), p0), s3_vsc(mut b, t, sn2, s3_dot(mut b, t, e20, sn2))), inv3)
-    let b201 = s3_vsc(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, p0, t.f2), p2), s3_vsc(mut b, t, sn0, s3_dot(mut b, t, s3_vs(mut b, t, p2, p0), sn0))), inv3)
-
-    let e_sum = s3_va(mut b, t, s3_va(mut b, t, s3_va(mut b, t, b210, b120), s3_va(mut b, t, b021, b012)), s3_va(mut b, t, b102, b201))
-    let e_avg = s3_vsc(mut b, t, e_sum, inv6)
-    let v_avg = s3_vsc(mut b, t, s3_va(mut b, t, s3_va(mut b, t, p0, p1), p2), inv3)
-    let b111 = s3_va(mut b, t, e_avg, s3_vsc(mut b, t, s3_vs(mut b, t, e_avg, v_avg), t.f05))
-
-    let min_l2 = s3_cf(mut b, t, 1.0e-8)
-    let v01 = s3_fd(mut b, t, s3_fm(mut b, t, t.f2, s3_dot(mut b, t, e01, s3_va(mut b, t, n0, n1))), s3_fmax(mut b, t, s3_dot(mut b, t, e01, e01), min_l2))
-    let v12 = s3_fd(mut b, t, s3_fm(mut b, t, t.f2, s3_dot(mut b, t, e12, s3_va(mut b, t, n1, n2))), s3_fmax(mut b, t, s3_dot(mut b, t, e12, e12), min_l2))
-    let v20 = s3_fd(mut b, t, s3_fm(mut b, t, t.f2, s3_dot(mut b, t, e20, s3_va(mut b, t, n2, n0))), s3_fmax(mut b, t, s3_dot(mut b, t, e20, e20), min_l2))
-    let n110 = s3_norm(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, n0, n1), s3_vsc(mut b, t, e01, v01)))
-    let n011 = s3_norm(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, n1, n2), s3_vsc(mut b, t, e12, v12)))
-    let n101 = s3_norm(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, n2, n0), s3_vsc(mut b, t, e20, v20)))
-
-    let bw2 = s3_fm(mut b, t, bw, bw)
-    let bu2 = s3_fm(mut b, t, bu, bu)
-    let bv2 = s3_fm(mut b, t, bv, bv)
-    let bw3 = s3_fm(mut b, t, bw2, bw)
-    let bu3 = s3_fm(mut b, t, bu2, bu)
-    let bv3 = s3_fm(mut b, t, bv2, bv)
-
-    let pos_c = s3_va(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, p0, bw3), s3_vsc(mut b, t, p1, bu3)), s3_vsc(mut b, t, p2, bv3))
-    let pos_e0 = s3_va(mut b, t, s3_vsc(mut b, t, b210, s3_fm(mut b, t, bw2, bu)), s3_vsc(mut b, t, b120, s3_fm(mut b, t, bw, bu2)))
-    let pos_e1 = s3_va(mut b, t, s3_vsc(mut b, t, b201, s3_fm(mut b, t, bw2, bv)), s3_vsc(mut b, t, b021, s3_fm(mut b, t, bu2, bv)))
-    let pos_e2 = s3_va(mut b, t, s3_vsc(mut b, t, b102, s3_fm(mut b, t, bw, bv2)), s3_vsc(mut b, t, b012, s3_fm(mut b, t, bu, bv2)))
-    let pos_e = s3_vsc(mut b, t, s3_va(mut b, t, s3_va(mut b, t, pos_e0, pos_e1), pos_e2), t.f3)
-    let pos_m = s3_vsc(mut b, t, b111, s3_fm(mut b, t, s3_cf(mut b, t, 6.0), s3_fm(mut b, t, bw, s3_fm(mut b, t, bu, bv))))
-    let pos = s3_va(mut b, t, s3_va(mut b, t, pos_c, pos_e), pos_m)
-
-    let n_c = s3_va(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, n0, bw2), s3_vsc(mut b, t, n1, bu2)), s3_vsc(mut b, t, n2, bv2))
-    let n_e = s3_vsc(mut b, t, s3_va(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, n110, s3_fm(mut b, t, bw, bu)), s3_vsc(mut b, t, n011, s3_fm(mut b, t, bu, bv))), s3_vsc(mut b, t, n101, s3_fm(mut b, t, bw, bv))), t.f2)
-    let nrm = s3_norm(mut b, t, s3_va(mut b, t, n_c, n_e))
+    let (uv0, uv1, uv2, layer_f, alpha_f) = sol_load_patch_uv_data(mut b, c, patch_id)
+    let (iu, iv) = sol_interp_uv(mut b, t, uv0, uv1, uv2, bw, bu, bv)
+    let has_uvs = b.op_ine(bool_ty, sol_out_ubo_u32(mut b, t, c.out, 7, 3), t.c0)
+    let out_layer_val = b.op_select(f32_ty, has_uvs, layer_f, t.fm1)
 
     // Exact Vulkan clip-space projection matching nd_project
     let rel = s3_vs(mut b, t, pos, eye)
@@ -877,6 +846,10 @@ pub fn solaris_hw_vert_spv() -> Vec<u8> {
     b.op_store(out_z, z)
     b.op_store(out_mat, mat_code)
     b.op_store(out_orig_y, s3_y(mut b, t, pos))
+    b.op_store(out_uv, b.op_composite_construct(vec2_ty, [iu, iv]))
+    b.op_store(out_tex_layer, out_layer_val)
+    b.op_store(out_alpha_cut, b.op_select(f32_ty, has_uvs, alpha_f, t.f0))
+    b.op_store(out_inst_rgb, s3_v3(mut b, t, emissive, hit_flash, inst_b))
 
     b.op_return()
     b.end_fn()
@@ -928,12 +901,31 @@ pub fn solaris_hw_frag_spv() -> Vec<u8> {
     let ptr_push_u32 = b.type_ptr(SC_PUSH_CONSTANT, u32_ty)
     let push_var = b.global_var(ptr_push_st, SC_PUSH_CONSTANT)
 
+    let (out_ubo_var, ptr_out_ubo_u32, ptr_out_ubo_vec4, mat4_ty) = sol_init_outdoor_ubo(mut b, u32_ty, uvec4_ty, vec4_ty, 5)
+    let (tex_array_var, sampled_2d_arr_ty) = sol_init_sampled_2d_array(mut b, f32_ty, 6)
+    let oc = SolOutdoorCtx {
+        patch_uvs_var: 0
+        out_ubo_var
+        ptr_out_ubo_u32
+        ptr_out_ubo_vec4
+        tex_array_var
+        sampled_2d_arr_ty
+        shadow_map_var: 0
+        sampled_2d_ty: 0
+        alb_var: 0
+        ralb_var: 0
+        hw_alb_var: 0
+        rhw_alb_var: 0
+        mat4_ty
+    }
+
     let t = sol_make_gfx_s3types(
         mut b, ext, void_ty, bool_ty, fn_void_ty, u32_ty, i32_ty, f32_ty,
         vec2_ty, vec3_ty, vec4_ty, ivec2_ty, uvec3_ty, uvec4_ty, ptr_ubo_u32, ubo_var,
     )
 
     let ptr_in_vec3 = b.type_ptr(SC_INPUT, vec3_ty)
+    let ptr_in_vec2 = b.type_ptr(SC_INPUT, vec2_ty)
     let ptr_in_f32 = b.type_ptr(SC_INPUT, f32_ty)
     let ptr_in_u32 = b.type_ptr(SC_INPUT, u32_ty)
     let ptr_out_u32 = b.type_ptr(SC_OUTPUT, u32_ty)
@@ -947,15 +939,28 @@ pub fn solaris_hw_frag_spv() -> Vec<u8> {
     b.decorate(in_mat, SOL_DECO_FLAT)
     let in_orig_y = b.global_var(ptr_in_f32, SC_INPUT)
     b.decorate1(in_orig_y, DECO_LOCATION, 3)
+    let in_uv = b.global_var(ptr_in_vec2, SC_INPUT)
+    b.decorate1(in_uv, DECO_LOCATION, 4)
+    let in_tex_layer = b.global_var(ptr_in_f32, SC_INPUT)
+    b.decorate1(in_tex_layer, DECO_LOCATION, 5)
+    b.decorate(in_tex_layer, SOL_DECO_FLAT)
+    let in_alpha_cut = b.global_var(ptr_in_f32, SC_INPUT)
+    b.decorate1(in_alpha_cut, DECO_LOCATION, 6)
+    b.decorate(in_alpha_cut, SOL_DECO_FLAT)
+    let in_inst_rgb = b.global_var(ptr_in_vec3, SC_INPUT)
+    b.decorate1(in_inst_rgb, DECO_LOCATION, 7)
+    b.decorate(in_inst_rgb, SOL_DECO_FLAT)
 
     let out_depth = b.global_var(ptr_out_u32, SC_OUTPUT)
     b.decorate1(out_depth, DECO_LOCATION, 0)
     let out_nrm_mat = b.global_var(ptr_out_u32, SC_OUTPUT)
     b.decorate1(out_nrm_mat, DECO_LOCATION, 1)
+    let out_alb = b.global_var(ptr_out_u32, SC_OUTPUT)
+    b.decorate1(out_alb, DECO_LOCATION, 2)
 
     let main_id = b.alloc_id()
     b.name(main_id, "main")
-    b.entry_point(EXEC_MODEL_FRAGMENT, main_id, "main", [in_nrm, in_z, in_mat, in_orig_y, out_depth, out_nrm_mat])
+    b.entry_point(EXEC_MODEL_FRAGMENT, main_id, "main", [in_nrm, in_z, in_mat, in_orig_y, in_uv, in_tex_layer, in_alpha_cut, in_inst_rgb, out_depth, out_nrm_mat, out_alb])
     b.exec_mode(main_id, EXEC_MODE_ORIGIN_UPPER_LEFT)
 
     let max_depth_f = b.const_f32(f32_ty, 16777215.0)
@@ -969,7 +974,20 @@ pub fn solaris_hw_frag_spv() -> Vec<u8> {
     let pass_id = b.op_load(u32_ty, p0_ptr)
     let is_refl = s3_ugte(mut b, t, pass_id, t.c2)
     let orig_y = b.op_load(f32_ty, in_orig_y)
-    let kill_cond = b.op_logical_and(bool_ty, is_refl, b.op_ford_gt(bool_ty, orig_y, s3_cf(mut b, t, 0.02)))
+    let is_outdoor = sol_is_outdoor(mut b, t)
+
+    // Sample texture array before branches for uniform quad derivatives.
+    let uv = b.op_load(vec2_ty, in_uv)
+    let layer_f = b.op_load(f32_ty, in_tex_layer)
+    let cutoff = b.op_load(f32_ty, in_alpha_cut)
+    let clamped_layer = s3_fmax(mut b, t, nd_floor_f(mut b, t, s3_fa(mut b, t, layer_f, t.f05)), t.f0)
+    let tex_rgba = sol_sample_tex2d_array_implicit(mut b, t, oc, b.op_extract(f32_ty, uv, 0), b.op_extract(f32_ty, uv, 1), clamped_layer)
+    let tex_a = b.op_extract(f32_ty, tex_rgba, 3)
+    let has_tex_arr = b.op_ine(bool_ty, sol_out_ubo_u32(mut b, t, oc, 7, 2), t.c0)
+    let use_tex = b.op_logical_and(bool_ty, is_outdoor, b.op_logical_and(bool_ty, has_tex_arr, b.op_ford_gte(bool_ty, layer_f, t.f0)))
+    let alpha_kill = b.op_logical_and(bool_ty, use_tex, b.op_logical_and(bool_ty, b.op_ford_gt(bool_ty, cutoff, t.f0), b.op_ford_lt(bool_ty, tex_a, cutoff)))
+    let refl_kill = b.op_logical_and(bool_ty, is_refl, b.op_ford_gt(bool_ty, orig_y, s3_cf(mut b, t, 0.02)))
+    let kill_cond = b.op_logical_or(bool_ty, refl_kill, alpha_kill)
 
     let l_kill = b.alloc_id()
     let l_keep = b.alloc_id()
@@ -983,12 +1001,15 @@ pub fn solaris_hw_frag_spv() -> Vec<u8> {
     let z = b.op_load(f32_ty, in_z)
     let nrm = b.op_load(vec3_ty, in_nrm)
     let mat_code = b.op_load(u32_ty, in_mat)
+    let mat_u = b.op_bit_and(u32_ty, mat_code, s3_cu(mut b, t, 15))
+    let inst_rgb = b.op_load(vec3_ty, in_inst_rgb)
 
-    let is_outdoor = sol_is_outdoor(mut b, t)
     let d_u32 = sol_encode_depth_raw(mut b, t, max_depth_f, z, near_z)
     let n_u32 = sol_pack_nrm_mat_mode(mut b, t, oct12_scale_f, nrm, mat_code, is_outdoor)
+    let a_out = sol_compute_outdoor_srgb_packed(mut b, t, tex_rgba, use_tex, inst_rgb, mat_u)
     b.op_store(out_depth, d_u32)
     b.op_store(out_nrm_mat, n_u32)
+    b.op_store(out_alb, b.op_select(u32_ty, is_outdoor, a_out, t.c0))
 
     b.op_return()
     b.end_fn()
@@ -1002,6 +1023,8 @@ priv fn sol_splat_write(
     d_u32: u32,
     nrm: u32,
     mat_code: u32,
+    alb_u32: u32,
+    is_outdoor: u32,
     is_refl: u32,
     is_nrm_pass: u32,
 ) {
@@ -1046,6 +1069,7 @@ priv fn sol_splat_write(
         b.label(l_rw)
         let pr = sol_pack_nrm_mat(mut b, c, nrm, mat_code)
         sol_store_u32(mut b, c, c.rnrm_var, pix, pr)
+        sol_store_u32(mut b, c, c.out.ralb_var, pix, b.op_select(t.u32_ty, is_outdoor, alb_u32, t.c0))
         b.op_branch(l_re)
         b.label(l_re)
         b.op_branch(l_ne)
@@ -1060,6 +1084,7 @@ priv fn sol_splat_write(
         b.label(l_pw)
         let pp = sol_pack_nrm_mat(mut b, c, nrm, mat_code)
         sol_store_u32(mut b, c, c.nrm_var, pix, pp)
+        sol_store_u32(mut b, c, c.out.alb_var, pix, b.op_select(t.u32_ty, is_outdoor, alb_u32, t.c0))
         b.op_branch(l_pe)
         b.label(l_pe)
         b.op_branch(l_ne)
@@ -1241,31 +1266,13 @@ pub fn solaris_raster_comp_spv() -> Vec<u8> {
 
     b.label(l_work)
     {
-        let inv3 = s3_cf(mut b, t, 0.33333334)
-        let inv6 = s3_cf(mut b, t, 0.16666667)
-        let e01 = s3_vs(mut b, t, p1, p0)
-        let e12 = s3_vs(mut b, t, p2, p1)
-        let e20 = s3_vs(mut b, t, p0, p2)
-
-        let b210 = s3_vsc(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, p0, t.f2), p1), s3_vsc(mut b, t, sn0, s3_dot(mut b, t, e01, sn0))), inv3)
-        let b120 = s3_vsc(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, p1, t.f2), p0), s3_vsc(mut b, t, sn1, s3_dot(mut b, t, s3_vs(mut b, t, p0, p1), sn1))), inv3)
-        let b021 = s3_vsc(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, p1, t.f2), p2), s3_vsc(mut b, t, sn1, s3_dot(mut b, t, e12, sn1))), inv3)
-        let b012 = s3_vsc(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, p2, t.f2), p1), s3_vsc(mut b, t, sn2, s3_dot(mut b, t, s3_vs(mut b, t, p1, p2), sn2))), inv3)
-        let b102 = s3_vsc(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, p2, t.f2), p0), s3_vsc(mut b, t, sn2, s3_dot(mut b, t, e20, sn2))), inv3)
-        let b201 = s3_vsc(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, p0, t.f2), p2), s3_vsc(mut b, t, sn0, s3_dot(mut b, t, s3_vs(mut b, t, p2, p0), sn0))), inv3)
-
-        let e_sum = s3_va(mut b, t, s3_va(mut b, t, s3_va(mut b, t, b210, b120), s3_va(mut b, t, b021, b012)), s3_va(mut b, t, b102, b201))
-        let e_avg = s3_vsc(mut b, t, e_sum, inv6)
-        let v_avg = s3_vsc(mut b, t, s3_va(mut b, t, s3_va(mut b, t, p0, p1), p2), inv3)
-        let b111 = s3_va(mut b, t, e_avg, s3_vsc(mut b, t, s3_vs(mut b, t, e_avg, v_avg), t.f05))
-
-        let min_l2 = s3_cf(mut b, t, 1.0e-8)
-        let v01 = s3_fd(mut b, t, s3_fm(mut b, t, t.f2, s3_dot(mut b, t, e01, s3_va(mut b, t, n0, n1))), s3_fmax(mut b, t, s3_dot(mut b, t, e01, e01), min_l2))
-        let v12 = s3_fd(mut b, t, s3_fm(mut b, t, t.f2, s3_dot(mut b, t, e12, s3_va(mut b, t, n1, n2))), s3_fmax(mut b, t, s3_dot(mut b, t, e12, e12), min_l2))
-        let v20 = s3_fd(mut b, t, s3_fm(mut b, t, t.f2, s3_dot(mut b, t, e20, s3_va(mut b, t, n2, n0))), s3_fmax(mut b, t, s3_dot(mut b, t, e20, e20), min_l2))
-        let n110 = s3_norm(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, n0, n1), s3_vsc(mut b, t, e01, v01)))
-        let n011 = s3_norm(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, n1, n2), s3_vsc(mut b, t, e12, v12)))
-        let n101 = s3_norm(mut b, t, s3_vs(mut b, t, s3_va(mut b, t, n2, n0), s3_vsc(mut b, t, e20, v20)))
+        let pn = sol_build_pn_basis(mut b, t, p0, p1, p2, n0, n1, n2, sn0, sn1, sn2)
+        let (uv0, uv1, uv2, uv_layer_f, uv_alpha_f) = sol_load_patch_uv_data(mut b, c, patch_id)
+        let has_uvs = b.op_ine(t.bool_ty, sol_out_ubo_u32(mut b, t, c.out, 7, 3), t.c0)
+        let has_tex_arr = b.op_ine(t.bool_ty, sol_out_ubo_u32(mut b, t, c.out, 7, 2), t.c0)
+        let use_tex = b.op_logical_and(t.bool_ty, is_outdoor, b.op_logical_and(t.bool_ty, b.op_logical_and(t.bool_ty, has_uvs, has_tex_arr), b.op_ford_gte(t.bool_ty, uv_layer_f, t.f0)))
+        let clamped_layer = s3_fmax(mut b, t, nd_floor_f(mut b, t, s3_fa(mut b, t, uv_layer_f, t.f05)), t.f0)
+        let inst_rgb_lin = s3_v3(mut b, t, emissive, hit_flash, inst_b)
 
         let m_cap = s3_cf(mut b, t, 88.0)
         let m_raw = nd_ceil(mut b, t, s3_fm(mut b, t, max_e, dot_density))
@@ -1310,20 +1317,10 @@ pub fn solaris_raster_comp_spv() -> Vec<u8> {
         let bu = s3_fm(mut b, t, j_f, inv_m)
         let bv = s3_fm(mut b, t, s3_fs(mut b, t, row_f, j_f), inv_m)
 
-        let bw2 = s3_fm(mut b, t, bw, bw)
-        let bu2 = s3_fm(mut b, t, bu, bu)
-        let bv2 = s3_fm(mut b, t, bv, bv)
-        let bw3 = s3_fm(mut b, t, bw2, bw)
-        let bu3 = s3_fm(mut b, t, bu2, bu)
-        let bv3 = s3_fm(mut b, t, bv2, bv)
-
-        let pos_c = s3_va(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, p0, bw3), s3_vsc(mut b, t, p1, bu3)), s3_vsc(mut b, t, p2, bv3))
-        let pos_e0 = s3_va(mut b, t, s3_vsc(mut b, t, b210, s3_fm(mut b, t, bw2, bu)), s3_vsc(mut b, t, b120, s3_fm(mut b, t, bw, bu2)))
-        let pos_e1 = s3_va(mut b, t, s3_vsc(mut b, t, b201, s3_fm(mut b, t, bw2, bv)), s3_vsc(mut b, t, b021, s3_fm(mut b, t, bu2, bv)))
-        let pos_e2 = s3_va(mut b, t, s3_vsc(mut b, t, b102, s3_fm(mut b, t, bw, bv2)), s3_vsc(mut b, t, b012, s3_fm(mut b, t, bu, bv2)))
-        let pos_e = s3_vsc(mut b, t, s3_va(mut b, t, s3_va(mut b, t, pos_e0, pos_e1), pos_e2), t.f3)
-        let pos_m = s3_vsc(mut b, t, b111, s3_fm(mut b, t, s3_cf(mut b, t, 6.0), s3_fm(mut b, t, bw, s3_fm(mut b, t, bu, bv))))
-        let pos = s3_va(mut b, t, s3_va(mut b, t, pos_c, pos_e), pos_m)
+        let (pos, nrm) = sol_eval_pn_pos_nrm(mut b, t, pn, p0, p1, p2, n0, n1, n2, bw, bu, bv)
+        let (dot_u, dot_v) = sol_interp_uv(mut b, t, uv0, uv1, uv2, bw, bu, bv)
+        let dot_tex = sol_sample_tex2d_array_lod0(mut b, t, c.out, dot_u, dot_v, clamped_layer)
+        let dot_alpha_ok = b.op_logical_not(t.bool_ty, b.op_logical_and(t.bool_ty, use_tex, b.op_logical_and(t.bool_ty, b.op_ford_gt(t.bool_ty, uv_alpha_f, t.f0), b.op_ford_lt(t.bool_ty, b.op_extract(t.f32_ty, dot_tex, 3), uv_alpha_f))))
 
         let orig_y_ok = b.op_logical_or(t.bool_ty, b.op_logical_not(t.bool_ty, is_refl), b.op_ford_lte(t.bool_ty, s3_y(mut b, t, pos), s3_cf(mut b, t, 0.02)))
         let (dsx, dsy, dz) = nd_project(mut b, t, pos, eye, right, up, ahead, fov_scale, aspect, fw, fh)
@@ -1337,7 +1334,7 @@ pub fn solaris_raster_comp_spv() -> Vec<u8> {
         )
         let d_px_u = s3_bitcast(mut b, t.u32_ty, d_px_i)
         let d_py_u = s3_bitcast(mut b, t.u32_ty, d_py_i)
-        let d_emit = b.op_logical_and(t.bool_ty, b.op_logical_and(t.bool_ty, orig_y_ok, d_in_z), d_in_xy)
+        let d_emit = b.op_logical_and(t.bool_ty, b.op_logical_and(t.bool_ty, orig_y_ok, dot_alpha_ok), b.op_logical_and(t.bool_ty, d_in_z, d_in_xy))
 
         let l_dw = b.alloc_id()
         let l_dn = b.alloc_id()
@@ -1346,9 +1343,7 @@ pub fn solaris_raster_comp_spv() -> Vec<u8> {
         b.label(l_dw)
         {
             let d_u32 = sol_encode_depth(mut b, c, dz, near_z)
-            let n_c = s3_va(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, n0, bw2), s3_vsc(mut b, t, n1, bu2)), s3_vsc(mut b, t, n2, bv2))
-            let n_e = s3_vsc(mut b, t, s3_va(mut b, t, s3_va(mut b, t, s3_vsc(mut b, t, n110, s3_fm(mut b, t, bw, bu)), s3_vsc(mut b, t, n011, s3_fm(mut b, t, bu, bv))), s3_vsc(mut b, t, n101, s3_fm(mut b, t, bw, bv))), t.f2)
-            let nrm = s3_va(mut b, t, n_c, n_e)
+            let alb_u32 = sol_compute_outdoor_srgb_packed(mut b, t, dot_tex, use_tex, inst_rgb_lin, mat_u)
 
             b.op_store(v_fy, t.c0)
             let l_fyh = b.alloc_id()
@@ -1383,7 +1378,7 @@ pub fn solaris_raster_comp_spv() -> Vec<u8> {
             b.op_branch_cond(fx_ok, l_fxb, l_fxe)
             b.label(l_fxb)
             let spix = b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, spy, w), spx)
-            sol_splat_write(mut b, c, spix, d_u32, nrm, mat_code, is_refl, is_nrm_pass)
+            sol_splat_write(mut b, c, spix, d_u32, nrm, mat_code, alb_u32, is_outdoor, is_refl, is_nrm_pass)
             b.op_branch(l_fxc)
             b.label(l_fxc)
             b.op_store(v_fx, b.op_iadd(t.u32_ty, dx, t.c1))
@@ -1420,20 +1415,24 @@ priv fn sol_gap_close(
     c: SolCtx,
     depth_var: u32,
     nrm_var: u32,
+    alb_var: u32,
     px: u32,
     py: u32,
     w: u32,
     h: u32,
     v_best_d: u32,
     v_best_n: u32,
+    v_best_a: u32,
     v_cnt: u32,
-) -> (u32, u32) {
+) -> (u32, u32, u32) {
     let t = c.s
     let pix = b.op_iadd(t.u32_ty, b.op_imul(t.u32_ty, py, w), px)
     let d0 = sol_load_u32(mut b, c, depth_var, pix)
     let n0 = sol_load_u32(mut b, c, nrm_var, pix)
+    let a0 = sol_load_u32(mut b, c, alb_var, pix)
     b.op_store(v_best_d, d0)
     b.op_store(v_best_n, n0)
+    b.op_store(v_best_a, a0)
     b.op_store(v_cnt, t.c0)
 
     let need_fill = b.op_logical_and(
@@ -1463,19 +1462,22 @@ priv fn sol_gap_close(
     for k in 0..4 {
         let dn = sol_load_u32(mut b, c, depth_var, nbrs[k])
         let nn = sol_load_u32(mut b, c, nrm_var, nbrs[k])
+        let an = sol_load_u32(mut b, c, alb_var, nbrs[k])
         let nz = s3_ugt(mut b, t, dn, t.c0)
         b.op_store(v_cnt, b.op_iadd(t.u32_ty, b.op_load(t.u32_ty, v_cnt), b.op_select(t.u32_ty, nz, t.c1, t.c0)))
         let closer = s3_ugt(mut b, t, dn, b.op_load(t.u32_ty, v_best_d))
         b.op_store(v_best_d, b.op_select(t.u32_ty, closer, dn, b.op_load(t.u32_ty, v_best_d)))
         b.op_store(v_best_n, b.op_select(t.u32_ty, closer, nn, b.op_load(t.u32_ty, v_best_n)))
+        b.op_store(v_best_a, b.op_select(t.u32_ty, closer, an, b.op_load(t.u32_ty, v_best_a)))
     }
     let ok2 = s3_ugte(mut b, t, b.op_load(t.u32_ty, v_cnt), t.c2)
     b.op_store(v_best_d, b.op_select(t.u32_ty, ok2, b.op_load(t.u32_ty, v_best_d), t.c0))
     b.op_store(v_best_n, b.op_select(t.u32_ty, ok2, b.op_load(t.u32_ty, v_best_n), t.c0))
+    b.op_store(v_best_a, b.op_select(t.u32_ty, ok2, b.op_load(t.u32_ty, v_best_a), t.c0))
     b.op_branch(l_end)
 
     b.label(l_end)
-    (b.op_load(t.u32_ty, v_best_d), b.op_load(t.u32_ty, v_best_n))
+    (b.op_load(t.u32_ty, v_best_d), b.op_load(t.u32_ty, v_best_n), b.op_load(t.u32_ty, v_best_a))
 }
 
 priv fn sol_sample_hybrid_depth(mut b: SpirvBuilder, c: SolCtx, px: u32, py: u32, w: u32) -> u32 {
@@ -1661,6 +1663,7 @@ pub fn solaris_resolve_comp_spv() -> Vec<u8> {
     let v_ao = s3_fn_var(mut b, t.ptr_fn_f32)
     let v_gc_d = s3_fn_var(mut b, t.ptr_fn_u32)
     let v_gc_n = s3_fn_var(mut b, t.ptr_fn_u32)
+    let v_gc_a = s3_fn_var(mut b, t.ptr_fn_u32)
     let v_gc_c = s3_fn_var(mut b, t.ptr_fn_u32)
 
     let gid = b.op_load(t.uvec3_ty, t.gl_gid)
@@ -1722,12 +1725,14 @@ pub fn solaris_resolve_comp_spv() -> Vec<u8> {
     b.op_store(v_color, bg_col)
 
     // Fuse Hardware Graphics Visibility Buffer + Compute Nano-Dot Visibility Buffer!
-    let (dot_d, dot_n) = sol_gap_close(mut b, c, c.depth_var, c.nrm_var, px, py, w, h, v_gc_d, v_gc_n, v_gc_c)
+    let (dot_d, dot_n, dot_a) = sol_gap_close(mut b, c, c.depth_var, c.nrm_var, c.out.alb_var, px, py, w, h, v_gc_d, v_gc_n, v_gc_a, v_gc_c)
     let hw_d = sol_image_read_r32ui(mut b, c, c.hw_depth_var, icoord)
     let hw_n = sol_image_read_r32ui(mut b, c, c.hw_nrm_var, icoord)
+    let hw_a = sol_image_read_r32ui(mut b, c, c.out.hw_alb_var, icoord)
     let use_dot = s3_ugt(mut b, t, dot_d, hw_d)
     let d_u = b.op_select(t.u32_ty, use_dot, dot_d, hw_d)
     let n_pk = b.op_select(t.u32_ty, use_dot, dot_n, hw_n)
+    let a_pk = b.op_select(t.u32_ty, use_dot, dot_a, hw_a)
 
     let has_hit = s3_ugt(mut b, t, d_u, t.c0)
     let l_hit = b.alloc_id()
@@ -1739,7 +1744,7 @@ pub fn solaris_resolve_comp_spv() -> Vec<u8> {
     {
         let z_cam = sol_decode_depth(mut b, c, d_u, near_z)
         let hp = s3_va(mut b, t, eye, s3_vsc(mut b, t, ray_u, z_cam))
-        let (nrm, mat_code, out_albedo) = sol_unpack_nrm_mat_mode(mut b, c, n_pk, is_outdoor)
+        let (nrm, mat_code, out_albedo) = sol_unpack_nrm_mat_mode(mut b, c, n_pk, a_pk, is_outdoor)
         let mat_id = b.op_bit_and(t.u32_ty, mat_code, s3_cu(mut b, t, 15))
         let part = b.op_bit_and(t.u32_ty, b.op_shr(t.u32_ty, mat_code, s3_cu(mut b, t, 4)), t.c3)
 
@@ -1787,7 +1792,7 @@ pub fn solaris_resolve_comp_spv() -> Vec<u8> {
         b.label(l_ent)
         {
             let ecol_arena = sol_shade_entity(mut b, t, hp, nrm, rd, sun_dir, player_pos, mat_code, ao)
-            let ecol_out = sol_shade_outdoor(mut b, t, out_albedo, nrm, rd, sun_dir, sky_zen, sky_hor, sun_col, z_cam, fog_d, ao)
+            let ecol_out = sol_shade_outdoor_v2(mut b, t, c.out, hp, out_albedo, nrm, rd, sun_dir, sky_zen, sky_hor, sun_col, z_cam, fog_d, ao)
             let ecol = s3_select_v3(mut b, t, is_outdoor, ecol_out, ecol_arena)
             b.op_store(v_color, ecol)
             b.op_branch(l_sh_done)
@@ -1803,7 +1808,7 @@ pub fn solaris_resolve_comp_spv() -> Vec<u8> {
 
             // Fuse Hardware Reflection + Compute Nano-Dot Reflection!
             b.op_store(v_refl_c, env_p)
-            let (rdot_d, rdot_n) = sol_gap_close(mut b, c, c.rdepth_var, c.rnrm_var, px, py, w, h, v_gc_d, v_gc_n, v_gc_c)
+            let (rdot_d, rdot_n, _rdot_a) = sol_gap_close(mut b, c, c.rdepth_var, c.rnrm_var, c.out.ralb_var, px, py, w, h, v_gc_d, v_gc_n, v_gc_a, v_gc_c)
             let rhw_d = sol_image_read_r32ui(mut b, c, c.rhw_depth_var, icoord)
             let rhw_n = sol_image_read_r32ui(mut b, c, c.rhw_nrm_var, icoord)
             let r_use_dot = s3_ugt(mut b, t, rdot_d, rhw_d)
@@ -1891,6 +1896,7 @@ pub fn solaris_resolve_comp_spv() -> Vec<u8> {
 
     let hdr_col = b.op_load(t.vec3_ty, v_color)
     let ldr_raw = s3_agx_tonemap(mut b, t, hdr_col, exposure)
+    let ldr_outdoor = sol_outdoor_agx_tonemap(mut b, t, hdr_col, exposure)
 
     let vig_r2 = s3_fa(mut b, t, s3_fm(mut b, t, ndc_x, ndc_x), s3_fm(mut b, t, ndc_y, ndc_y))
     let vig = s3_sat(mut b, t, s3_fs(mut b, t, t.f1, s3_fm(mut b, t, vig_r2, s3_cf(mut b, t, 0.15))))
@@ -1926,7 +1932,7 @@ pub fn solaris_resolve_comp_spv() -> Vec<u8> {
         b.op_logical_or(t.bool_ty, b.op_ford_lt(t.bool_ty, fy, t.f3), b.op_ford_gte(t.bool_ty, fy, s3_fs(mut b, t, fh, t.f3))),
     )
     let arena_rgb = s3_select_v3(mut b, t, b.op_logical_and(t.bool_ty, is_over, on_edge), s3_v3c(mut b, t, 0.92, 0.12, 0.23), h6)
-    let out_rgb = s3_select_v3(mut b, t, is_outdoor, ldr_raw, arena_rgb)
+    let out_rgb = s3_select_v3(mut b, t, is_outdoor, ldr_outdoor, arena_rgb)
 
     let out_img = b.op_load(t.img_2d_rw_ty, t.out_img_var)
     let rgba4 = s3_v4(mut b, t, s3_x(mut b, t, out_rgb), s3_y(mut b, t, out_rgb), s3_z(mut b, t, out_rgb), t.f1)
