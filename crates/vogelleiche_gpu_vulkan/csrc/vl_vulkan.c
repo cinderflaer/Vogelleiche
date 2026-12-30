@@ -4422,6 +4422,7 @@ int32_t vl_vk_dispatch_compute_scale(uint64_t handle, float* data, uint32_t coun
 }
 
 static void vl_cleanup_aaa_slot(VLContext* c);
+static void vl_cleanup_scene_graph_slot(VLContext* c);
 
 int32_t vl_vk_destroy_context(uint64_t handle) {
     VLContext* c = vl_get_ctx(handle);
@@ -4432,6 +4433,7 @@ int32_t vl_vk_destroy_context(uint64_t handle) {
             vl_vk_window_destroy(vl_make_handle((uint32_t)i, g_wins[i].gen));
         }
     }
+    vl_cleanup_scene_graph_slot(c);
     vl_cleanup_aaa_slot(c);
     vl_cleanup_ctx_slot(c);
     return VL_VK_OK;
@@ -6174,3 +6176,4 @@ int32_t vl_vk_render_frame_p2(uint64_t handle,
 #include "vl_vulkan_solaris.inc"
 #include "vl_vulkan_custom_material.inc"
 #include "vl_vulkan_aaa_pipeline.inc"
+#include "vl_vulkan_scene_graph.inc"
