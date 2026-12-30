@@ -1,0 +1,311 @@
+namespace vogelleiche_gpu_vulkan
+
+priv fn sol_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+}
+
+priv fn sol_push_f32_le(mut out: Vec<u8>, v: f32) {
+    sol_push_u32_le(mut out, v.to_bits())
+}
+
+priv fn sol_push_patch(
+    mut patches: Vec<f32>,
+    p0x: f32, p0y: f32, p0z: f32,
+    p1x: f32, p1y: f32, p1z: f32,
+    p2x: f32, p2y: f32, p2z: f32,
+    nx: f32, ny: f32, nz: f32,
+) {
+    patches.push(p0x); patches.push(p0y); patches.push(p0z); patches.push(0.0)
+    patches.push(p1x); patches.push(p1y); patches.push(p1z); patches.push(0.0)
+    patches.push(p2x); patches.push(p2y); patches.push(p2z); patches.push(0.0)
+    for _ in 0..3 {
+        patches.push(nx); patches.push(ny); patches.push(nz); patches.push(0.0)
+    }
+    for _ in 0..3 {
+        patches.push(0.0); patches.push(0.0); patches.push(0.0); patches.push(0.0)
+    }
+}
+
+priv fn sol_push_uv(
+    mut uvs: Vec<f32>,
+    u0: f32, v0: f32,
+    u1: f32, v1: f32,
+    u2: f32, v2: f32,
+    layer: f32,
+    alpha_cutoff: f32,
+) {
+    uvs.push(u0); uvs.push(v0)
+    uvs.push(u1); uvs.push(v1)
+    uvs.push(u2); uvs.push(v2)
+    uvs.push(layer); uvs.push(alpha_cutoff)
+}
+
+priv fn sol_push_inst(
+    mut insts: Vec<f32>,
+    tx: f32, ty: f32, tz: f32,
+    mat_id: f32,
+    r: f32, g: f32, b: f32,
+) {
+    // 3x3 identity columns (padded to vec4) + translation + (mat_id, r, g, b)
+    insts.push(1.0); insts.push(0.0); insts.push(0.0); insts.push(0.0)
+    insts.push(0.0); insts.push(1.0); insts.push(0.0); insts.push(0.0)
+    insts.push(0.0); insts.push(0.0); insts.push(1.0); insts.push(0.0)
+    insts.push(tx); insts.push(ty); insts.push(tz); insts.push(0.0)
+    insts.push(mat_id); insts.push(r); insts.push(g); insts.push(b)
+}
+
+priv fn sol_make_ubo(
+    w: u32, h: u32,
+    dot_draw: u32, hw_draw: u32,
+    ex: f32, ey: f32, ez: f32,
+    rx: f32, ry: f32, rz: f32,
+    ux: f32, uy: f32, uz: f32,
+    ax: f32, ay: f32, az: f32,
+    sx: f32, sy: f32, sz: f32,
+    hybrid_mode: u32,
+    flags: u32,
+    exposure: f32,
+    fov_scale: f32,
+    fog_density: f32,
+) -> Vec<u8> {
+    let ubo: Vec<u8> = Vec.with_capacity(256)
+    // [0]
+    sol_push_u32_le(mut ubo, w)
+    sol_push_u32_le(mut ubo, h)
+    sol_push_u32_le(mut ubo, dot_draw)
+    sol_push_u32_le(mut ubo, 0)
+    // [1] eye, exposure
+    sol_push_f32_le(mut ubo, ex); sol_push_f32_le(mut ubo, ey); sol_push_f32_le(mut ubo, ez); sol_push_f32_le(mut ubo, exposure)
+    // [2] right, fov_scale
+    sol_push_f32_le(mut ubo, rx); sol_push_f32_le(mut ubo, ry); sol_push_f32_le(mut ubo, rz); sol_push_f32_le(mut ubo, fov_scale)
+    // [3] up, aspect
+    sol_push_f32_le(mut ubo, ux); sol_push_f32_le(mut ubo, uy); sol_push_f32_le(mut ubo, uz); sol_push_f32_le(mut ubo, w.to_f32() / h.to_f32())
+    // [4] ahead, time
+    sol_push_f32_le(mut ubo, ax); sol_push_f32_le(mut ubo, ay); sol_push_f32_le(mut ubo, az); sol_push_f32_le(mut ubo, 0.0)
+    // [5] sun_dir, dot_density
+    sol_push_f32_le(mut ubo, sx); sol_push_f32_le(mut ubo, sy); sol_push_f32_le(mut ubo, sz); sol_push_f32_le(mut ubo, 1.4)
+    // [6] player, hurt_flash
+    sol_push_f32_le(mut ubo, 0.0); sol_push_f32_le(mut ubo, 0.0); sol_push_f32_le(mut ubo, 0.0); sol_push_f32_le(mut ubo, 0.0)
+    // [7] aim, aim_active
+    sol_push_f32_le(mut ubo, 0.0); sol_push_f32_le(mut ubo, 0.0); sol_push_f32_le(mut ubo, 0.0); sol_push_f32_le(mut ubo, 0.0)
+    // [8] hud fracs
+    sol_push_f32_le(mut ubo, 1.0); sol_push_f32_le(mut ubo, 1.0); sol_push_f32_le(mut ubo, 1.0); sol_push_f32_le(mut ubo, 1.0)
+    // [9] boss, combo, near_z, far_z
+    sol_push_f32_le(mut ubo, 0.0); sol_push_f32_le(mut ubo, 0.0); sol_push_f32_le(mut ubo, 0.25); sol_push_f32_le(mut ubo, 400.0)
+    // [10] score, wave, kills, game_over
+    sol_push_u32_le(mut ubo, 0); sol_push_u32_le(mut ubo, 1); sol_push_u32_le(mut ubo, 0); sol_push_u32_le(mut ubo, 0)
+    // [11] enemies, combo, hybrid_mode, flags
+    sol_push_u32_le(mut ubo, 0); sol_push_u32_le(mut ubo, 0); sol_push_u32_le(mut ubo, hybrid_mode); sol_push_u32_le(mut ubo, flags)
+    // [12] hw_draw_off, hw_draw_cnt, hw_refl_off, hw_refl_cnt
+    sol_push_u32_le(mut ubo, dot_draw); sol_push_u32_le(mut ubo, hw_draw); sol_push_u32_le(mut ubo, 0); sol_push_u32_le(mut ubo, 0)
+    // [13] sky_zen (rgb), sky_hor.r
+    sol_push_f32_le(mut ubo, 0.12); sol_push_f32_le(mut ubo, 0.34); sol_push_f32_le(mut ubo, 0.86); sol_push_f32_le(mut ubo, 0.72)
+    // [14] sky_hor.gb, sun_col.rg
+    sol_push_f32_le(mut ubo, 0.84); sol_push_f32_le(mut ubo, 0.96); sol_push_f32_le(mut ubo, 1.85); sol_push_f32_le(mut ubo, 1.65)
+    // [15] sun_col.b, fog_density, 0, 0
+    sol_push_f32_le(mut ubo, 1.25); sol_push_f32_le(mut ubo, fog_density); sol_push_f32_le(mut ubo, 0.0); sol_push_f32_le(mut ubo, 0.0)
+    ubo
+}
+
+priv fn sol_make_test_tex_array() -> Vec<u8> {
+    // 16x16 RGBA8, 2 layers:
+    //   Layer 0: High-contrast Red/Blue 4x4 checkerboard (opaque a=255)
+    //   Layer 1: Green leaf quad with circular alpha-cutout hole in center (a=0 inside r<4.5)
+    let w: u32 = 16
+    let h: u32 = 16
+    let px: Vec<u8> = Vec.with_capacity((w * h * 2 * 4).to_u64())
+    for y in 0..h {
+        for x in 0..w {
+            let cell = ((x / 4) + (y / 4)) & 1
+            if cell == 0 {
+                px.push(240); px.push(28); px.push(24); px.push(255)
+            } else {
+                px.push(22); px.push(48); px.push(240); px.push(255)
+            }
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x.to_f32() - 7.5
+            let dy = y.to_f32() - 7.5
+            let d2 = dx * dx + dy * dy
+            if d2 < 20.0 {
+                // Transparent cutout hole
+                px.push(0); px.push(0); px.push(0); px.push(0)
+            } else {
+                px.push(40); px.push(210); px.push(50); px.push(255)
+            }
+        }
+    }
+    px
+}
+
+priv fn sol_pixel_rgb(rgba: [u8], w: u32, x: u32, y: u32) -> (u32, u32, u32) {
+    let idx = ((y * w + x) * 4).to_u64()
+    (rgba[idx].to_u32(), rgba[idx + 1].to_u32(), rgba[idx + 2].to_u32())
+}
+
+priv fn sol_luma(r: u32, g: u32, b: u32) -> u32 {
+    (r * 3 + g * 6 + b) / 10
+}
+
+priv fn run_solaris_outdoor_gpu_checks(require_gpu: bool, require_val: bool) -> (bool, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) needs { VulkanFfi } {
+    if !vulkan_is_available() {
+        if require_gpu { assert(false) }
+        return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    }
+    let w: u32 = 256
+    let h: u32 = 256
+    let ctx = VulkanContext.create_with_validation(.HighPerformance, w, h, true) catch {
+        _ => { assert(false); return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) }
+    }
+    defer { ctx.destroy() }
+    ctx.load_solaris_shaders() catch { _ => { assert(false); return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) } }
+
+    let patches: Vec<f32> = Vec.new()
+    let uvs: Vec<f32> = Vec.new()
+    // 0,1: Checkerboard
+    sol_push_patch(mut patches, -2.0, 0.0, 0.0,  2.0, 0.0, 0.0,  2.0, 4.0, 0.0,  0.0, 0.0, -1.0)
+    sol_push_uv(mut uvs, 0.0, 1.0,  1.0, 1.0,  1.0, 0.0,  0.0, 0.0)
+    sol_push_patch(mut patches, -2.0, 0.0, 0.0,  2.0, 4.0, 0.0, -2.0, 4.0, 0.0,  0.0, 0.0, -1.0)
+    sol_push_uv(mut uvs, 0.0, 1.0,  1.0, 0.0,  0.0, 0.0,  0.0, 0.0)
+    // 2,3: Alpha-cutout leaf
+    sol_push_patch(mut patches,  2.5, 0.0, 0.0,  6.5, 0.0, 0.0,  6.5, 4.0, 0.0,  0.0, 0.0, -1.0)
+    sol_push_uv(mut uvs, 0.0, 1.0,  1.0, 1.0,  1.0, 0.0,  1.0, 0.5)
+    sol_push_patch(mut patches,  2.5, 0.0, 0.0,  6.5, 4.0, 0.0,  2.5, 4.0, 0.0,  0.0, 0.0, -1.0)
+    sol_push_uv(mut uvs, 0.0, 1.0,  1.0, 0.0,  0.0, 0.0,  1.0, 0.5)
+    // 4,5: Fallback untextured (tex_layer = -1)
+    sol_push_patch(mut patches, -6.5, 0.0, 0.0, -2.5, 0.0, 0.0, -2.5, 4.0, 0.0,  0.0, 0.0, -1.0)
+    sol_push_uv(mut uvs, 0.0, 1.0,  1.0, 1.0,  1.0, 0.0, -1.0, 0.0)
+    sol_push_patch(mut patches, -6.5, 0.0, 0.0, -2.5, 4.0, 0.0, -6.5, 4.0, 0.0,  0.0, 0.0, -1.0)
+    sol_push_uv(mut uvs, 0.0, 1.0,  1.0, 0.0,  0.0, 0.0, -1.0, 0.0)
+    // 6,7: Ground plane y=0
+    sol_push_patch(mut patches, -10.0, 0.0, -10.0,  10.0, 0.0, -10.0,  10.0, 0.0, 10.0,  0.0, 1.0, 0.0)
+    sol_push_uv(mut uvs, 0.0, 0.0,  1.0, 0.0,  1.0, 1.0, -1.0, 0.0)
+    sol_push_patch(mut patches, -10.0, 0.0, -10.0,  10.0, 0.0,  10.0, -10.0, 0.0, 10.0,  0.0, 1.0, 0.0)
+    sol_push_uv(mut uvs, 0.0, 0.0,  1.0, 1.0,  0.0, 1.0, -1.0, 0.0)
+    // 8,9: Solid occluder y=2.5
+    sol_push_patch(mut patches, -2.0, 2.5, -2.0,  2.0, 2.5, -2.0,  2.0, 2.5, 2.0,  0.0, 1.0, 0.0)
+    sol_push_uv(mut uvs, 0.0, 0.0,  1.0, 0.0,  1.0, 1.0, -1.0, 0.0)
+    sol_push_patch(mut patches, -2.0, 2.5, -2.0,  2.0, 2.5,  2.0, -2.0, 2.5, 2.0,  0.0, 1.0, 0.0)
+    sol_push_uv(mut uvs, 0.0, 0.0,  1.0, 1.0,  0.0, 1.0, -1.0, 0.0)
+    // 10,11: Alpha-cutout leaf occluder y=2.5
+    sol_push_patch(mut patches, -2.0, 2.5, -2.0,  2.0, 2.5, -2.0,  2.0, 2.5, 2.0,  0.0, 1.0, 0.0)
+    sol_push_uv(mut uvs, 0.0, 0.0,  1.0, 0.0,  1.0, 1.0,  1.0, 0.5)
+    sol_push_patch(mut patches, -2.0, 2.5, -2.0,  2.0, 2.5,  2.0, -2.0, 2.5, 2.0,  0.0, 1.0, 0.0)
+    sol_push_uv(mut uvs, 0.0, 0.0,  1.0, 1.0,  0.0, 1.0,  1.0, 0.5)
+
+    ctx.upload_solaris_patches(patches.view_of()) catch { _ => { assert(false); return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) } }
+    ctx.upload_solaris_patch_uvs(uvs.view_of()) catch { _ => { assert(false); return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) } }
+    let tex = sol_make_test_tex_array()
+    ctx.upload_solaris_texture_array(16, 16, 2, tex.view_of()) catch { _ => { assert(false); return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) } }
+
+    let insts: Vec<f32> = Vec.new()
+    sol_push_inst(mut insts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    sol_push_inst(mut insts, 0.0, 0.0, 0.0, 2.0, 0.92, 0.72, 0.14)
+    sol_push_inst(mut insts, 0.0, 0.0, 0.0, 0.0, 0.72, 0.72, 0.72)
+
+    let refl_empty: Vec<u32> = Vec.new()
+    let zero_b: u8 = 0
+    let out_rgba: Vec<u8> = Vec.filled((w * h * 4).to_u64(), zero_b)
+
+    // 1. Legacy flags == 0
+    let draw_leg: Vec<u32> = [0, 1]
+    let ubo_leg = sol_make_ubo(w, h, 0, 2,  0.0, 2.0, -10.0,  1.0, 0.0, 0.0,  0.0, 1.0, 0.0,  0.0, 0.0, 1.0,  0.3, 0.85, -0.4,  3, 0, 1.0, 0.72, 0.0005)
+    let _ = ctx.render_solaris_frame(ubo_leg.view_of(), insts.view_of(), draw_leg.view_of(), refl_empty.view_of(), mut out_rgba.items.slice_mut(0, out_rgba.len())) catch { _ => { assert(false); return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) } }
+    let leg_non_zero: u32 = 0
+    for i in 0..(w * h).to_u64() {
+        if out_rgba[i * 4] > 0 || out_rgba[i * 4 + 1] > 0 || out_rgba[i * 4 + 2] > 0 { leg_non_zero += 1 }
+    }
+    assert(leg_non_zero > 1000)
+
+    // 2. Outdoor textured + alpha-cutout + fallback (HW)
+    let draw_tex: Vec<u32> = [0, 1, 2, 3, (1 << 16) | 4, (1 << 16) | 5]
+    let ubo_tex = sol_make_ubo(w, h, 0, 6,  0.0, 2.0, -14.0,  1.0, 0.0, 0.0,  0.0, 1.0, 0.0,  0.0, 0.0, 1.0,  0.0, 0.65, -0.76,  3, 1, 1.0, 0.65, 0.0002)
+    let _ = ctx.render_solaris_frame(ubo_tex.view_of(), insts.view_of(), draw_tex.view_of(), refl_empty.view_of(), mut out_rgba.items.slice_mut(0, out_rgba.len())) catch { _ => { assert(false); return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) } }
+    let red_hits: u32 = 0
+    let blue_hits: u32 = 0
+    for py in 105..150 {
+        for px in 105..150 {
+            let (r, g, b) = sol_pixel_rgb(out_rgba.view_of(), w, px.to_u32(), py.to_u32())
+            if r > b + 40 && r > g + 40 { red_hits += 1 }
+            if b > r + 40 && b > g + 40 { blue_hits += 1 }
+        }
+    }
+    let (fr, fg, fb) = sol_pixel_rgb(out_rgba.view_of(), w, 58, 128)
+    let (_, hg, hb) = sol_pixel_rgb(out_rgba.view_of(), w, 198, 128)
+    let leaf_green_hits: u32 = 0
+    for px in 176..220 {
+        let (lr, lg, lb) = sol_pixel_rgb(out_rgba.view_of(), w, px.to_u32(), 112)
+        if lg > lr + 20 && lg > lb + 20 { leaf_green_hits += 1 }
+    }
+
+    // 3. Pure Nano-Dot textured checkerboard
+    let draw_dot: Vec<u32> = [0, 1]
+    let ubo_dot = sol_make_ubo(w, h, 2, 0,  0.0, 2.0, -14.0,  1.0, 0.0, 0.0,  0.0, 1.0, 0.0,  0.0, 0.0, 1.0,  0.0, 0.65, -0.76,  2, 1, 1.0, 0.65, 0.0002)
+    let _ = ctx.render_solaris_frame(ubo_dot.view_of(), insts.view_of(), draw_dot.view_of(), refl_empty.view_of(), mut out_rgba.items.slice_mut(0, out_rgba.len())) catch { _ => { assert(false); return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) } }
+    let dot_red: u32 = 0
+    let dot_blue: u32 = 0
+    for py in 105..150 {
+        for px in 105..150 {
+            let (r, g, b) = sol_pixel_rgb(out_rgba.view_of(), w, px.to_u32(), py.to_u32())
+            if r > b + 40 && r > g + 40 { dot_red += 1 }
+            if b > r + 40 && b > g + 40 { dot_blue += 1 }
+        }
+    }
+
+    // 4. Directional Shadow Map darkening & alpha-cutout shadow transmission
+    let draw_no_occ: Vec<u32> = [(2 << 16) | 6, (2 << 16) | 7]
+    let draw_solid_occ: Vec<u32> = [(2 << 16) | 6, (2 << 16) | 7, (2 << 16) | 8, (2 << 16) | 9]
+    let draw_leaf_occ: Vec<u32> = [(2 << 16) | 6, (2 << 16) | 7, 10, 11]
+    let ubo_sh_a0 = sol_make_ubo(w, h, 0, 2,  0.0, 6.0, -10.0,  1.0, 0.0, 0.0,  0.0, 0.8575, 0.5145,  0.0, -0.5145, 0.8575,  0.55, 0.83, 0.0,  3, 1, 1.0, 0.65, 0.0002)
+    let _ = ctx.render_solaris_frame(ubo_sh_a0.view_of(), insts.view_of(), draw_no_occ.view_of(), refl_empty.view_of(), mut out_rgba.items.slice_mut(0, out_rgba.len())) catch { _ => { assert(false); return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) } }
+    let (alr, alg, alb) = sol_pixel_rgb(out_rgba.view_of(), w, 102, 128)
+    let ang_lit = sol_luma(alr, alg, alb)
+
+    let ubo_sh_a1 = sol_make_ubo(w, h, 0, 4,  0.0, 6.0, -10.0,  1.0, 0.0, 0.0,  0.0, 0.8575, 0.5145,  0.0, -0.5145, 0.8575,  0.55, 0.83, 0.0,  3, 1, 1.0, 0.65, 0.0002)
+    let _ = ctx.render_solaris_frame(ubo_sh_a1.view_of(), insts.view_of(), draw_solid_occ.view_of(), refl_empty.view_of(), mut out_rgba.items.slice_mut(0, out_rgba.len())) catch { _ => { assert(false); return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) } }
+    let (asr, asg, asb) = sol_pixel_rgb(out_rgba.view_of(), w, 102, 128)
+    let ang_sh = sol_luma(asr, asg, asb)
+
+    let _ = ctx.render_solaris_frame(ubo_sh_a1.view_of(), insts.view_of(), draw_leaf_occ.view_of(), refl_empty.view_of(), mut out_rgba.items.slice_mut(0, out_rgba.len())) catch { _ => { assert(false); return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) } }
+    let (ahr, ahg, ahb) = sol_pixel_rgb(out_rgba.view_of(), w, 102, 128)
+    let ang_hole = sol_luma(ahr, ahg, ahb)
+
+    // 5. Sky IBL gradient & fog (sun behind camera so zenith pixel isn't the solar disk)
+    let draw_none: Vec<u32> = Vec.new()
+    let ubo_sky = sol_make_ubo(w, h, 0, 0,  0.0, 2.0, -10.0,  1.0, 0.0, 0.0,  0.0, 1.0, 0.0,  0.0, 0.0, 1.0,  0.6, 0.35, -0.72,  3, 1, 1.0, 0.72, 0.0005)
+    let _ = ctx.render_solaris_frame(ubo_sky.view_of(), insts.view_of(), draw_none.view_of(), refl_empty.view_of(), mut out_rgba.items.slice_mut(0, out_rgba.len())) catch { _ => { assert(false); return (false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) } }
+    let (zr, zg, zb) = sol_pixel_rgb(out_rgba.view_of(), w, 128, 12)
+    let (hr, hg2, hb2) = sol_pixel_rgb(out_rgba.view_of(), w, 128, 128)
+    let zen_luma = sol_luma(zr, zg, zb)
+    let hor_luma = sol_luma(hr, hg2, hb2)
+
+    let val_errs = ctx.validation_error_count()
+    let val_active = ctx.validation_layer_active()
+    if require_val { assert(val_active) }
+    assert(val_errs == 0)
+    assert(red_hits > 100)
+    assert(blue_hits > 100)
+    assert(fr > fb + 40)
+    assert(fg > fb + 20)
+    assert(hb > hg)
+    assert(leaf_green_hits > 5)
+    assert(dot_red > 60)
+    assert(dot_blue > 60)
+    assert(ang_sh * 100 < ang_lit * 78)
+    assert(ang_hole > ang_sh + 20)
+    assert(zb > zr + 20)
+    assert(hor_luma > zen_luma)
+    (true, leg_non_zero, red_hits, blue_hits, leaf_green_hits, dot_red, dot_blue, ang_lit, ang_sh, ang_hole, zen_luma, hor_luma, val_errs)
+}
+
+test "solaris outdoor textured alpha-cutout shadow IBL and legacy flags=0 on real GPU" {
+    provide { VulkanFfi } {
+        let (ran, _, _, _, _, _, _, _, _, _, _, _, _) = run_solaris_outdoor_gpu_checks(false, false)
+        let _ = ran
+    }
+}

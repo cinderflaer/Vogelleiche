@@ -94,17 +94,57 @@ typedef struct {
     VkImage               hw_nrm_img;
     VkDeviceMemory        hw_nrm_mem;
     VkImageView           hw_nrm_view;
+    VkImage               hw_alb_img;
+    VkDeviceMemory        hw_alb_mem;
+    VkImageView           hw_alb_view;
     VkImage               rhw_depth_img;
     VkDeviceMemory        rhw_depth_mem;
     VkImageView           rhw_depth_view;
     VkImage               rhw_nrm_img;
     VkDeviceMemory        rhw_nrm_mem;
     VkImageView           rhw_nrm_view;
+    VkImage               rhw_alb_img;
+    VkDeviceMemory        rhw_alb_mem;
+    VkImageView           rhw_alb_view;
     VkImage               hw_z_img;
     VkDeviceMemory        hw_z_mem;
     VkImageView           hw_z_view;
     VkFramebuffer         hw_fb;
     VkFramebuffer         rhw_fb;
+
+    /* Outdoor Compute Nano-Dot albedo SSBOs + Texture2DArray + Patch UVs + Shadow Map */
+    VkBuffer              alb_buf;
+    VkDeviceMemory        alb_mem;
+    VkBuffer              ralb_buf;
+    VkDeviceMemory        ralb_mem;
+    VkBuffer              patch_uv_buf;
+    VkDeviceMemory        patch_uv_mem;
+    VkDeviceSize          patch_uv_size;
+    int                   has_uvs;
+    VLBuffer              out_ubo_buf[VL_SOL_FRAMES];
+    uint8_t               user_outdoor_ubo[128];
+    int                   has_user_outdoor_ubo;
+    VkImage               dummy_tex_img;
+    VkDeviceMemory        dummy_tex_mem;
+    VkImageView           dummy_tex_view;
+    VkSampler             dummy_tex_samp;
+    VkImage               tex_arr_img;
+    VkDeviceMemory        tex_arr_mem;
+    VkImageView           tex_arr_view;
+    VkSampler             tex_arr_samp;
+    int                   has_tex_arr;
+    VkImage               sh_z_img;
+    VkDeviceMemory        sh_z_mem;
+    VkImageView           sh_z_view;
+    VkSampler             sh_samp;
+    VkRenderPass          sh_rp;
+    VkFramebuffer         sh_fb;
+    VkShaderModule        sh_vert_mod;
+    VkShaderModule        sh_frag_mod;
+    VkPipeline            sh_pipe;
+    int                   has_shadow_target;
+    int                   has_shadow_pipe;
+    int                   has_outdoor_res;
 
     /* Final RGBA8 storage image output */
     VkImage               out_img;
@@ -224,17 +264,23 @@ static void vl_sol_destroy_targets(VLContext* c, VLSolarisState* s) {
     vl_sol_destroy_img2d(c, &s->out_img, &s->out_mem, &s->out_view);
     vl_sol_destroy_img2d(c, &s->hw_depth_img, &s->hw_depth_mem, &s->hw_depth_view);
     vl_sol_destroy_img2d(c, &s->hw_nrm_img, &s->hw_nrm_mem, &s->hw_nrm_view);
+    vl_sol_destroy_img2d(c, &s->hw_alb_img, &s->hw_alb_mem, &s->hw_alb_view);
     vl_sol_destroy_img2d(c, &s->rhw_depth_img, &s->rhw_depth_mem, &s->rhw_depth_view);
     vl_sol_destroy_img2d(c, &s->rhw_nrm_img, &s->rhw_nrm_mem, &s->rhw_nrm_view);
+    vl_sol_destroy_img2d(c, &s->rhw_alb_img, &s->rhw_alb_mem, &s->rhw_alb_view);
     vl_sol_destroy_img2d(c, &s->hw_z_img, &s->hw_z_mem, &s->hw_z_view);
     if (s->depth_buf)  { g_vk.vkDestroyBuffer(c->device, s->depth_buf, NULL); s->depth_buf = VK_NULL_HANDLE; }
     if (s->depth_mem)  { g_vk.vkFreeMemory(c->device, s->depth_mem, NULL); s->depth_mem = VK_NULL_HANDLE; }
     if (s->nrm_buf)    { g_vk.vkDestroyBuffer(c->device, s->nrm_buf, NULL); s->nrm_buf = VK_NULL_HANDLE; }
     if (s->nrm_mem)    { g_vk.vkFreeMemory(c->device, s->nrm_mem, NULL); s->nrm_mem = VK_NULL_HANDLE; }
+    if (s->alb_buf)    { g_vk.vkDestroyBuffer(c->device, s->alb_buf, NULL); s->alb_buf = VK_NULL_HANDLE; }
+    if (s->alb_mem)    { g_vk.vkFreeMemory(c->device, s->alb_mem, NULL); s->alb_mem = VK_NULL_HANDLE; }
     if (s->rdepth_buf) { g_vk.vkDestroyBuffer(c->device, s->rdepth_buf, NULL); s->rdepth_buf = VK_NULL_HANDLE; }
     if (s->rdepth_mem) { g_vk.vkFreeMemory(c->device, s->rdepth_mem, NULL); s->rdepth_mem = VK_NULL_HANDLE; }
     if (s->rnrm_buf)   { g_vk.vkDestroyBuffer(c->device, s->rnrm_buf, NULL); s->rnrm_buf = VK_NULL_HANDLE; }
     if (s->rnrm_mem)   { g_vk.vkFreeMemory(c->device, s->rnrm_mem, NULL); s->rnrm_mem = VK_NULL_HANDLE; }
+    if (s->ralb_buf)   { g_vk.vkDestroyBuffer(c->device, s->ralb_buf, NULL); s->ralb_buf = VK_NULL_HANDLE; }
+    if (s->ralb_mem)   { g_vk.vkFreeMemory(c->device, s->ralb_mem, NULL); s->ralb_mem = VK_NULL_HANDLE; }
     s->vis_bytes = 0u;
     s->width = 0u;
     s->height = 0u;
@@ -249,11 +295,19 @@ static void vl_sol_destroy_patches(VLContext* c, VLSolarisState* s) {
     s->has_patches = 0;
 }
 
+static void vl_sol_outdoor_cleanup(VLContext* c, VLSolarisState* s);
+static int vl_sol_ensure_outdoor_resources(VLContext* c, VLSolarisState* s);
+static void vl_sol_upload_outdoor_ubo(VLSolarisState* s, uint32_t slot, const uint8_t* ubo_256b);
+static void vl_sol_record_shadow_pass(VLSolarisState* s, VkCommandBuffer cmd, uint32_t slot,
+                                      uint32_t dot_draw, uint32_t hw_draw_off, uint32_t hw_draw_cnt,
+                                      uint32_t ubo_flags);
+
 static void vl_cleanup_solaris_slot(VLContext* c) {
     if (!c || !c->solaris) return;
     VLSolarisState* s = (VLSolarisState*)c->solaris;
     vl_sol_destroy_targets(c, s);
     vl_sol_destroy_patches(c, s);
+    vl_sol_outdoor_cleanup(c, s);
     vl_destroy_buffer(c->device, &s->readback_buf);
     for (uint32_t f = 0u; f < VL_SOL_FRAMES; f++) {
         vl_destroy_buffer(c->device, &s->ubo_buf[f]);
@@ -283,108 +337,88 @@ static void vl_cleanup_solaris_slot(VLContext* c) {
 }
 
 static void vl_sol_update_desc_sets(VLContext* c, VLSolarisState* s) {
-    if (!s->dsl || !s->hw_dsl || !s->has_patches || !s->has_targets || !s->has_sync) return;
-    VkDescriptorBufferInfo p_bi  = { s->patch_buf,  0, s->patch_size };
-    VkDescriptorBufferInfo d_bi  = { s->depth_buf,  0, s->vis_bytes };
-    VkDescriptorBufferInfo n_bi  = { s->nrm_buf,    0, s->vis_bytes };
-    VkDescriptorBufferInfo rd_bi = { s->rdepth_buf, 0, s->vis_bytes };
-    VkDescriptorBufferInfo rn_bi = { s->rnrm_buf,   0, s->vis_bytes };
-    VkDescriptorImageInfo  oi    = { VK_NULL_HANDLE, s->out_view, VL_S3D_IMAGE_LAYOUT_GENERAL };
-    VkDescriptorImageInfo  hdi   = { VK_NULL_HANDLE, s->hw_depth_view, VL_S3D_IMAGE_LAYOUT_GENERAL };
-    VkDescriptorImageInfo  hni   = { VK_NULL_HANDLE, s->hw_nrm_view, VL_S3D_IMAGE_LAYOUT_GENERAL };
-    VkDescriptorImageInfo  rhdi  = { VK_NULL_HANDLE, s->rhw_depth_view, VL_S3D_IMAGE_LAYOUT_GENERAL };
-    VkDescriptorImageInfo  rhni  = { VK_NULL_HANDLE, s->rhw_nrm_view, VL_S3D_IMAGE_LAYOUT_GENERAL };
+    if (!s->dsl || !s->hw_dsl || !s->has_patches || !s->has_targets || !s->has_sync || !s->has_outdoor_res || !s->has_shadow_target) return;
+    VkDescriptorBufferInfo p_bi   = { s->patch_buf,    0, s->patch_size };
+    VkDescriptorBufferInfo uv_bi  = { s->patch_uv_buf, 0, s->patch_uv_size };
+    VkDescriptorBufferInfo d_bi   = { s->depth_buf,    0, s->vis_bytes };
+    VkDescriptorBufferInfo n_bi   = { s->nrm_buf,      0, s->vis_bytes };
+    VkDescriptorBufferInfo a_bi   = { s->alb_buf,      0, s->vis_bytes };
+    VkDescriptorBufferInfo rd_bi  = { s->rdepth_buf,   0, s->vis_bytes };
+    VkDescriptorBufferInfo rn_bi  = { s->rnrm_buf,     0, s->vis_bytes };
+    VkDescriptorBufferInfo ra_bi  = { s->ralb_buf,     0, s->vis_bytes };
+    VkDescriptorImageInfo  oi     = { VK_NULL_HANDLE, s->out_view, VL_S3D_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo  hdi    = { VK_NULL_HANDLE, s->hw_depth_view, VL_S3D_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo  hni    = { VK_NULL_HANDLE, s->hw_nrm_view, VL_S3D_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo  hai    = { VK_NULL_HANDLE, s->hw_alb_view, VL_S3D_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo  rhdi   = { VK_NULL_HANDLE, s->rhw_depth_view, VL_S3D_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo  rhni   = { VK_NULL_HANDLE, s->rhw_nrm_view, VL_S3D_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo  rhai   = { VK_NULL_HANDLE, s->rhw_alb_view, VL_S3D_IMAGE_LAYOUT_GENERAL };
+    VkImageView tex_v = s->has_tex_arr ? s->tex_arr_view : s->dummy_tex_view;
+    VkSampler   tex_s = s->has_tex_arr ? s->tex_arr_samp : s->dummy_tex_samp;
+    VkDescriptorImageInfo  tex_ii = { tex_s, tex_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY };
+    VkDescriptorImageInfo  sh_ii  = { s->sh_samp, s->sh_z_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY };
 
     for (uint32_t f = 0u; f < VL_SOL_FRAMES; f++) {
-        VkDescriptorBufferInfo u_bi = { s->ubo_buf[f].buf,   0, VL_SOL_UBO_SIZE };
-        VkDescriptorBufferInfo i_bi = { s->inst_buf[f].buf,  0, VL_SOL_INST_BYTES };
-        VkDescriptorBufferInfo e_bi = { s->entry_buf[f].buf, 0, VL_SOL_ENTRY_BYTES };
+        VkDescriptorBufferInfo u_bi  = { s->ubo_buf[f].buf,     0, VL_SOL_UBO_SIZE };
+        VkDescriptorBufferInfo ou_bi = { s->out_ubo_buf[f].buf, 0, 128u };
+        VkDescriptorBufferInfo i_bi  = { s->inst_buf[f].buf,    0, VL_SOL_INST_BYTES };
+        VkDescriptorBufferInfo e_bi  = { s->entry_buf[f].buf,   0, VL_SOL_ENTRY_BYTES };
 
-        /* Compute Descriptor Set (0..12) */
-        VkWriteDescriptorSet ws[13];
+        /* Compute Descriptor Set (0..20) */
+        VkWriteDescriptorSet ws[21];
         memset(ws, 0, sizeof(ws));
-        ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        ws[0].dstSet = s->ds[f]; ws[0].dstBinding = 0u; ws[0].descriptorCount = 1u;
-        ws[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; ws[0].pBufferInfo = &u_bi;
+        for (uint32_t k = 0u; k < 21u; k++) {
+            ws[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            ws[k].dstSet = s->ds[f]; ws[k].dstBinding = k; ws[k].descriptorCount = 1u;
+        }
+        ws[0].descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; ws[0].pBufferInfo  = &u_bi;
+        ws[1].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[1].pBufferInfo  = &p_bi;
+        ws[2].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[2].pBufferInfo  = &i_bi;
+        ws[3].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[3].pBufferInfo  = &e_bi;
+        ws[4].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[4].pBufferInfo  = &d_bi;
+        ws[5].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[5].pBufferInfo  = &n_bi;
+        ws[6].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[6].pBufferInfo  = &rd_bi;
+        ws[7].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[7].pBufferInfo  = &rn_bi;
+        ws[8].descriptorType  = VL_S3D_DESC_TYPE_STORAGE_IMAGE;    ws[8].pImageInfo   = &oi;
+        ws[9].descriptorType  = VL_S3D_DESC_TYPE_STORAGE_IMAGE;    ws[9].pImageInfo   = &hdi;
+        ws[10].descriptorType = VL_S3D_DESC_TYPE_STORAGE_IMAGE;    ws[10].pImageInfo  = &hni;
+        ws[11].descriptorType = VL_S3D_DESC_TYPE_STORAGE_IMAGE;    ws[11].pImageInfo  = &rhdi;
+        ws[12].descriptorType = VL_S3D_DESC_TYPE_STORAGE_IMAGE;    ws[12].pImageInfo  = &rhni;
+        ws[13].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[13].pBufferInfo = &uv_bi;
+        ws[14].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; ws[14].pBufferInfo = &ou_bi;
+        ws[15].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ws[15].pImageInfo = &tex_ii;
+        ws[16].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ws[16].pImageInfo = &sh_ii;
+        ws[17].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[17].pBufferInfo = &a_bi;
+        ws[18].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[18].pBufferInfo = &ra_bi;
+        ws[19].descriptorType = VL_S3D_DESC_TYPE_STORAGE_IMAGE;    ws[19].pImageInfo  = &hai;
+        ws[20].descriptorType = VL_S3D_DESC_TYPE_STORAGE_IMAGE;    ws[20].pImageInfo  = &rhai;
 
-        ws[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        ws[1].dstSet = s->ds[f]; ws[1].dstBinding = 1u; ws[1].descriptorCount = 1u;
-        ws[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[1].pBufferInfo = &p_bi;
+        g_vk.vkUpdateDescriptorSets(c->device, 21u, ws, 0u, NULL);
 
-        ws[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        ws[2].dstSet = s->ds[f]; ws[2].dstBinding = 2u; ws[2].descriptorCount = 1u;
-        ws[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[2].pBufferInfo = &i_bi;
-
-        ws[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        ws[3].dstSet = s->ds[f]; ws[3].dstBinding = 3u; ws[3].descriptorCount = 1u;
-        ws[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[3].pBufferInfo = &e_bi;
-
-        ws[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        ws[4].dstSet = s->ds[f]; ws[4].dstBinding = 4u; ws[4].descriptorCount = 1u;
-        ws[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[4].pBufferInfo = &d_bi;
-
-        ws[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        ws[5].dstSet = s->ds[f]; ws[5].dstBinding = 5u; ws[5].descriptorCount = 1u;
-        ws[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[5].pBufferInfo = &n_bi;
-
-        ws[6].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        ws[6].dstSet = s->ds[f]; ws[6].dstBinding = 6u; ws[6].descriptorCount = 1u;
-        ws[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[6].pBufferInfo = &rd_bi;
-
-        ws[7].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        ws[7].dstSet = s->ds[f]; ws[7].dstBinding = 7u; ws[7].descriptorCount = 1u;
-        ws[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[7].pBufferInfo = &rn_bi;
-
-        ws[8].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        ws[8].dstSet = s->ds[f]; ws[8].dstBinding = 8u; ws[8].descriptorCount = 1u;
-        ws[8].descriptorType = VL_S3D_DESC_TYPE_STORAGE_IMAGE; ws[8].pImageInfo = &oi;
-
-        ws[9].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        ws[9].dstSet = s->ds[f]; ws[9].dstBinding = 9u; ws[9].descriptorCount = 1u;
-        ws[9].descriptorType = VL_S3D_DESC_TYPE_STORAGE_IMAGE; ws[9].pImageInfo = &hdi;
-
-        ws[10].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        ws[10].dstSet = s->ds[f]; ws[10].dstBinding = 10u; ws[10].descriptorCount = 1u;
-        ws[10].descriptorType = VL_S3D_DESC_TYPE_STORAGE_IMAGE; ws[10].pImageInfo = &hni;
-
-        ws[11].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        ws[11].dstSet = s->ds[f]; ws[11].dstBinding = 11u; ws[11].descriptorCount = 1u;
-        ws[11].descriptorType = VL_S3D_DESC_TYPE_STORAGE_IMAGE; ws[11].pImageInfo = &rhdi;
-
-        ws[12].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        ws[12].dstSet = s->ds[f]; ws[12].dstBinding = 12u; ws[12].descriptorCount = 1u;
-        ws[12].descriptorType = VL_S3D_DESC_TYPE_STORAGE_IMAGE; ws[12].pImageInfo = &rhni;
-
-        g_vk.vkUpdateDescriptorSets(c->device, 13u, ws, 0u, NULL);
-
-        /* Hardware Graphics Descriptor Set (0..3) */
-        VkWriteDescriptorSet hws[4];
+        /* Hardware Graphics & Shadow Descriptor Set (0..6) */
+        VkWriteDescriptorSet hws[7];
         memset(hws, 0, sizeof(hws));
-        hws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        hws[0].dstSet = s->hw_ds[f]; hws[0].dstBinding = 0u; hws[0].descriptorCount = 1u;
+        for (uint32_t k = 0u; k < 7u; k++) {
+            hws[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            hws[k].dstSet = s->hw_ds[f]; hws[k].dstBinding = k; hws[k].descriptorCount = 1u;
+        }
         hws[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; hws[0].pBufferInfo = &u_bi;
-
-        hws[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        hws[1].dstSet = s->hw_ds[f]; hws[1].dstBinding = 1u; hws[1].descriptorCount = 1u;
         hws[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; hws[1].pBufferInfo = &p_bi;
-
-        hws[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        hws[2].dstSet = s->hw_ds[f]; hws[2].dstBinding = 2u; hws[2].descriptorCount = 1u;
         hws[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; hws[2].pBufferInfo = &i_bi;
-
-        hws[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        hws[3].dstSet = s->hw_ds[f]; hws[3].dstBinding = 3u; hws[3].descriptorCount = 1u;
         hws[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; hws[3].pBufferInfo = &e_bi;
+        hws[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; hws[4].pBufferInfo = &uv_bi;
+        hws[5].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; hws[5].pBufferInfo = &ou_bi;
+        hws[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; hws[6].pImageInfo = &tex_ii;
 
-        g_vk.vkUpdateDescriptorSets(c->device, 4u, hws, 0u, NULL);
+        g_vk.vkUpdateDescriptorSets(c->device, 7u, hws, 0u, NULL);
     }
 }
 
 static int vl_sol_ensure_render_pass(VLContext* c, VLSolarisState* s) {
     if (s->hw_rp) return VL_VK_OK;
-    VkAttachmentDescription atts[3];
+    VkAttachmentDescription atts[4];
     memset(atts, 0, sizeof(atts));
-    /* 0: hw_depth (R32_UINT, cleared to 0, transitions directly to GENERAL for compute resolve) */
+    /* 0: hw_depth, 1: hw_nrm, 2: hw_alb (all R32_UINT, cleared to 0, -> GENERAL) */
     atts[0].format = VL_SOL_FMT_R32_UINT;
     atts[0].samples = VK_SAMPLE_COUNT_1_BIT;
     atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -394,28 +428,29 @@ static int vl_sol_ensure_render_pass(VLContext* c, VLSolarisState* s) {
     atts[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     atts[0].finalLayout = VL_S3D_IMAGE_LAYOUT_GENERAL;
 
-    /* 1: hw_nrm (R32_UINT, cleared to 0, transitions directly to GENERAL for compute resolve) */
     atts[1] = atts[0];
+    atts[2] = atts[0];
 
-    /* 2: hw_z (D32_SFLOAT, cleared to 1.0, transient depth buffer) */
-    atts[2].format = VK_FORMAT_D32_SFLOAT;
-    atts[2].samples = VK_SAMPLE_COUNT_1_BIT;
-    atts[2].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    atts[2].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    atts[2].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    atts[2].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    atts[2].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    atts[2].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATT;
+    /* 3: hw_z (D32_SFLOAT, cleared to 1.0, transient depth buffer) */
+    atts[3].format = VK_FORMAT_D32_SFLOAT;
+    atts[3].samples = VK_SAMPLE_COUNT_1_BIT;
+    atts[3].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    atts[3].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    atts[3].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    atts[3].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    atts[3].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    atts[3].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATT;
 
-    VkAttachmentReference col_refs[2] = {
+    VkAttachmentReference col_refs[3] = {
         { 0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT },
         { 1u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT },
+        { 2u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT },
     };
-    VkAttachmentReference dep_ref = { 2u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATT };
+    VkAttachmentReference dep_ref = { 3u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATT };
 
     VkSubpassDescription sub = {0};
     sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    sub.colorAttachmentCount = 2u;
+    sub.colorAttachmentCount = 3u;
     sub.pColorAttachments = col_refs;
     sub.pDepthStencilAttachment = &dep_ref;
 
@@ -437,7 +472,7 @@ static int vl_sol_ensure_render_pass(VLContext* c, VLSolarisState* s) {
 
     VkRenderPassCreateInfo rpci = {0};
     rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-    rpci.attachmentCount = 3u;
+    rpci.attachmentCount = 4u;
     rpci.pAttachments = atts;
     rpci.subpassCount = 1u;
     rpci.pSubpasses = &sub;
@@ -452,55 +487,66 @@ static int vl_sol_ensure_render_pass(VLContext* c, VLSolarisState* s) {
 
 static int vl_sol_ensure_descriptors(VLContext* c, VLSolarisState* s) {
     if (s->dsl && s->hw_dsl && s->layout && s->hw_layout && s->desc_pool) return VL_VK_OK;
-    VkDescriptorPoolSize sizes[3] = {
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VL_SOL_FRAMES * 2u },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VL_SOL_FRAMES * 10u },
-        { VL_S3D_DESC_TYPE_STORAGE_IMAGE, VL_SOL_FRAMES * 5u },
+    VkDescriptorPoolSize sizes[4] = {
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VL_SOL_FRAMES * 4u },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VL_SOL_FRAMES * 14u },
+        { VL_S3D_DESC_TYPE_STORAGE_IMAGE, VL_SOL_FRAMES * 7u },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VL_SOL_FRAMES * 3u },
     };
     VkDescriptorPoolCreateInfo dpci = {0};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dpci.maxSets = VL_SOL_FRAMES * 2u;
-    dpci.poolSizeCount = 3u;
+    dpci.poolSizeCount = 4u;
     dpci.pPoolSizes = sizes;
     if (g_vk.vkCreateDescriptorPool(c->device, &dpci, NULL, &s->desc_pool) != VK_SUCCESS) {
         vl_set_err("solaris vkCreateDescriptorPool failed");
         return VL_VK_ERR_OUT_OF_MEMORY;
     }
 
-    /* Compute DSL: bindings 0..12 */
-    VkDescriptorSetLayoutBinding binds[13];
+    /* Compute DSL: bindings 0..20 */
+    VkDescriptorSetLayoutBinding binds[21];
     memset(binds, 0, sizeof(binds));
-    binds[0].binding = 0u; binds[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    binds[0].descriptorCount = 1u; binds[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    for (uint32_t i = 1u; i <= 7u; i++) {
-        binds[i].binding = i; binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        binds[i].descriptorCount = 1u; binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    for (uint32_t i = 0u; i < 21u; i++) {
+        binds[i].binding = i;
+        binds[i].descriptorCount = 1u;
+        binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
-    for (uint32_t i = 8u; i <= 12u; i++) {
-        binds[i].binding = i; binds[i].descriptorType = VL_S3D_DESC_TYPE_STORAGE_IMAGE;
-        binds[i].descriptorCount = 1u; binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    }
+    binds[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    for (uint32_t i = 1u; i <= 7u; i++) binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    for (uint32_t i = 8u; i <= 12u; i++) binds[i].descriptorType = VL_S3D_DESC_TYPE_STORAGE_IMAGE;
+    binds[13].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binds[14].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    binds[15].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    binds[16].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    binds[17].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binds[18].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binds[19].descriptorType = VL_S3D_DESC_TYPE_STORAGE_IMAGE;
+    binds[20].descriptorType = VL_S3D_DESC_TYPE_STORAGE_IMAGE;
     VkDescriptorSetLayoutCreateInfo dslci = {0};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = 13u;
+    dslci.bindingCount = 21u;
     dslci.pBindings = binds;
     if (g_vk.vkCreateDescriptorSetLayout(c->device, &dslci, NULL, &s->dsl) != VK_SUCCESS) {
         vl_set_err("solaris compute vkCreateDescriptorSetLayout failed");
         return VL_VK_ERR_PIPELINE;
     }
 
-    /* Graphics DSL: bindings 0..3 */
-    VkDescriptorSetLayoutBinding hbinds[4];
+    /* Graphics & Shadow DSL: bindings 0..6 */
+    VkDescriptorSetLayoutBinding hbinds[7];
     memset(hbinds, 0, sizeof(hbinds));
     hbinds[0].binding = 0u; hbinds[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     hbinds[0].descriptorCount = 1u; hbinds[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-    for (uint32_t i = 1u; i <= 3u; i++) {
+    for (uint32_t i = 1u; i <= 4u; i++) {
         hbinds[i].binding = i; hbinds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         hbinds[i].descriptorCount = 1u; hbinds[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
     }
+    hbinds[5].binding = 5u; hbinds[5].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    hbinds[5].descriptorCount = 1u; hbinds[5].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    hbinds[6].binding = 6u; hbinds[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    hbinds[6].descriptorCount = 1u; hbinds[6].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     VkDescriptorSetLayoutCreateInfo hdslci = {0};
     hdslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    hdslci.bindingCount = 4u;
+    hdslci.bindingCount = 7u;
     hdslci.pBindings = hbinds;
     if (g_vk.vkCreateDescriptorSetLayout(c->device, &hdslci, NULL, &s->hw_dsl) != VK_SUCCESS) {
         vl_set_err("solaris graphics vkCreateDescriptorSetLayout failed");
@@ -608,6 +654,7 @@ static int vl_sol_ensure_targets(VLContext* c, VLSolarisState* s, uint32_t w, ui
 
     int rc;
     if ((rc = vl_sol_ensure_render_pass(c, s)) != VL_VK_OK) return rc;
+    if ((rc = vl_sol_ensure_outdoor_resources(c, s)) != VL_VK_OK) return rc;
 
     /* Final RGBA8 output storage image */
     if ((rc = vl_sol_create_img2d(c, w, h, VK_FORMAT_R8G8B8A8_UNORM,
@@ -625,9 +672,13 @@ static int vl_sol_ensure_targets(VLContext* c, VLSolarisState* s, uint32_t w, ui
         (rc = vl_sol_create_img2d(c, w, h, VL_SOL_FMT_R32_UINT, vis_img_usage, VK_IMAGE_ASPECT_COLOR_BIT,
                                   &s->hw_nrm_img, &s->hw_nrm_mem, &s->hw_nrm_view)) != VL_VK_OK ||
         (rc = vl_sol_create_img2d(c, w, h, VL_SOL_FMT_R32_UINT, vis_img_usage, VK_IMAGE_ASPECT_COLOR_BIT,
+                                  &s->hw_alb_img, &s->hw_alb_mem, &s->hw_alb_view)) != VL_VK_OK ||
+        (rc = vl_sol_create_img2d(c, w, h, VL_SOL_FMT_R32_UINT, vis_img_usage, VK_IMAGE_ASPECT_COLOR_BIT,
                                   &s->rhw_depth_img, &s->rhw_depth_mem, &s->rhw_depth_view)) != VL_VK_OK ||
         (rc = vl_sol_create_img2d(c, w, h, VL_SOL_FMT_R32_UINT, vis_img_usage, VK_IMAGE_ASPECT_COLOR_BIT,
                                   &s->rhw_nrm_img, &s->rhw_nrm_mem, &s->rhw_nrm_view)) != VL_VK_OK ||
+        (rc = vl_sol_create_img2d(c, w, h, VL_SOL_FMT_R32_UINT, vis_img_usage, VK_IMAGE_ASPECT_COLOR_BIT,
+                                  &s->rhw_alb_img, &s->rhw_alb_mem, &s->rhw_alb_view)) != VL_VK_OK ||
         (rc = vl_sol_create_img2d(c, w, h, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                                   VK_IMAGE_ASPECT_DEPTH_BIT,
                                   &s->hw_z_img, &s->hw_z_mem, &s->hw_z_view)) != VL_VK_OK) {
@@ -635,11 +686,11 @@ static int vl_sol_ensure_targets(VLContext* c, VLSolarisState* s, uint32_t w, ui
         return rc;
     }
 
-    VkImageView fb_atts[3] = { s->hw_depth_view, s->hw_nrm_view, s->hw_z_view };
+    VkImageView fb_atts[4] = { s->hw_depth_view, s->hw_nrm_view, s->hw_alb_view, s->hw_z_view };
     VkFramebufferCreateInfo fbci = {0};
     fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
     fbci.renderPass = s->hw_rp;
-    fbci.attachmentCount = 3u;
+    fbci.attachmentCount = 4u;
     fbci.pAttachments = fb_atts;
     fbci.width = w;
     fbci.height = h;
@@ -648,7 +699,7 @@ static int vl_sol_ensure_targets(VLContext* c, VLSolarisState* s, uint32_t w, ui
         vl_sol_destroy_targets(c, s);
         return VL_VK_ERR_INTERNAL;
     }
-    VkImageView rfb_atts[3] = { s->rhw_depth_view, s->rhw_nrm_view, s->hw_z_view };
+    VkImageView rfb_atts[4] = { s->rhw_depth_view, s->rhw_nrm_view, s->rhw_alb_view, s->hw_z_view };
     fbci.pAttachments = rfb_atts;
     if (g_vk.vkCreateFramebuffer(c->device, &fbci, NULL, &s->rhw_fb) != VK_SUCCESS) {
         vl_sol_destroy_targets(c, s);
@@ -658,8 +709,10 @@ static int vl_sol_ensure_targets(VLContext* c, VLSolarisState* s, uint32_t w, ui
     VkFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if ((rc = vl_s3d_create_devlocal_buf(c, need, usage, &s->depth_buf,  &s->depth_mem))  != VL_VK_OK ||
         (rc = vl_s3d_create_devlocal_buf(c, need, usage, &s->nrm_buf,    &s->nrm_mem))    != VL_VK_OK ||
+        (rc = vl_s3d_create_devlocal_buf(c, need, usage, &s->alb_buf,    &s->alb_mem))    != VL_VK_OK ||
         (rc = vl_s3d_create_devlocal_buf(c, need, usage, &s->rdepth_buf, &s->rdepth_mem)) != VL_VK_OK ||
-        (rc = vl_s3d_create_devlocal_buf(c, need, usage, &s->rnrm_buf,   &s->rnrm_mem))   != VL_VK_OK) {
+        (rc = vl_s3d_create_devlocal_buf(c, need, usage, &s->rnrm_buf,   &s->rnrm_mem))   != VL_VK_OK ||
+        (rc = vl_s3d_create_devlocal_buf(c, need, usage, &s->ralb_buf,   &s->ralb_mem))   != VL_VK_OK) {
         vl_sol_destroy_targets(c, s);
         return rc;
     }
@@ -745,13 +798,14 @@ static int vl_sol_make_hw_pipe(VLContext* c, VLSolarisState* s,
     ds.depthWriteEnable = VK_TRUE;
     ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
 
-    VkPipelineColorBlendAttachmentState cba[2];
+    VkPipelineColorBlendAttachmentState cba[3];
     memset(cba, 0, sizeof(cba));
     cba[0].colorWriteMask = VK_COLOR_COMPONENT_RGBA;
     cba[1].colorWriteMask = VK_COLOR_COMPONENT_RGBA;
+    cba[2].colorWriteMask = VK_COLOR_COMPONENT_RGBA;
     VkPipelineColorBlendStateCreateInfo cb = {0};
     cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CI;
-    cb.attachmentCount = 2u;
+    cb.attachmentCount = 3u;
     cb.pAttachments = cba;
 
     uint32_t dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
@@ -795,6 +849,7 @@ static void vl_sol_upload_frame_data(VLSolarisState* s, uint32_t slot,
                                      const uint32_t* draw_u32, uint32_t draw_len,
                                      const uint32_t* refl_u32, uint32_t refl_len) {
     memcpy(s->ubo_buf[slot].mapped, ubo_256b, VL_SOL_UBO_SIZE);
+    vl_sol_upload_outdoor_ubo(s, slot, ubo_256b);
     if (inst_f32 && inst_len > 0u) {
         uint32_t n = inst_len > VL_SOL_MAX_INST_FLOATS ? VL_SOL_MAX_INST_FLOATS : inst_len;
         memcpy(s->inst_buf[slot].mapped, inst_f32, (size_t)n * sizeof(float));
@@ -823,14 +878,20 @@ static void vl_sol_record_dispatch(VLSolarisState* s, VkCommandBuffer cmd, uint3
     /* Clear Compute Nano-Dot buffers */
     s->fn_fill_buf(cmd, s->depth_buf,  0u, s->vis_bytes, 0u);
     s->fn_fill_buf(cmd, s->nrm_buf,    0u, s->vis_bytes, 0u);
+    s->fn_fill_buf(cmd, s->alb_buf,    0u, s->vis_bytes, 0u);
     s->fn_fill_buf(cmd, s->rdepth_buf, 0u, s->vis_bytes, 0u);
     s->fn_fill_buf(cmd, s->rnrm_buf,   0u, s->vis_bytes, 0u);
+    s->fn_fill_buf(cmd, s->ralb_buf,   0u, s->vis_bytes, 0u);
+
+    uint32_t ubo_flags = 0u;
+    memcpy(&ubo_flags, (const uint8_t*)s->ubo_buf[slot].mapped + 188u, 4u); /* ubo[11].w */
+    vl_sol_record_shadow_pass(s, cmd, slot, dot_draw, hw_draw_off, hw_draw_cnt, ubo_flags);
 
     VkViewport vp = { 0.0f, 0.0f, (float)s->width, (float)s->height, 0.0f, 1.0f };
     VkRect2D sc = { { 0, 0 }, { s->width, s->height } };
-    VkClearValue clears[3];
+    VkClearValue clears[4];
     memset(clears, 0, sizeof(clears));
-    clears[2].depthStencil.depth = 1.0f;
+    clears[3].depthStencil.depth = 1.0f;
 
     /* =====================================================================
      * HYBRID PATH A: Hardware Curved PN-Triangle Graphics Passes (0 atomics)
@@ -841,7 +902,7 @@ static void vl_sol_record_dispatch(VLSolarisState* s, VkCommandBuffer cmd, uint3
     rpbi.framebuffer = s->hw_fb;
     rpbi.renderArea.extent.width = s->width;
     rpbi.renderArea.extent.height = s->height;
-    rpbi.clearValueCount = 3u;
+    rpbi.clearValueCount = 4u;
     rpbi.pClearValues = clears;
     g_vk.vkCmdBeginRenderPass(cmd, &rpbi, 0u);
     if (hw_draw_cnt > 0u) {
@@ -1009,6 +1070,7 @@ int32_t vl_vk_solaris_set_pipelines(uint64_t handle,
     if ((rc = vl_sol_ensure_render_pass(c, s)) != VL_VK_OK) return rc;
     if ((rc = vl_sol_ensure_descriptors(c, s)) != VL_VK_OK) return rc;
     if ((rc = vl_sol_ensure_sync(c, s)) != VL_VK_OK) return rc;
+    if ((rc = vl_sol_ensure_outdoor_resources(c, s)) != VL_VK_OK) return rc;
 
     VkShaderModule hvm = 0, hfm = 0, rm = 0, resm = 0;
     VkPipeline hp = 0, rp = 0, resp = 0;
@@ -1456,3 +1518,5 @@ int32_t vl_vk_solaris_window_present(uint64_t handle, uint64_t win_handle,
     }
     return VL_VK_OK;
 }
+
+#include "vl_vulkan_solaris_outdoor.inc"
