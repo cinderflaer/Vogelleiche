@@ -1,6 +1,7 @@
 namespace vogelleiche_solari
 
-pub const RT_PATHTRACER_UBO_SIZE: u64 = 144
+pub const RT_PATHTRACER_UBO_SIZE: u64 = 224
+pub const RT_PATHTRACER_LEGACY_UBO_SIZE: u64 = 144
 pub const SVGF_DENOISER_UBO_SIZE: u64 = 48
 pub const RT_PATHTRACER_MIN_BOUNCES: u32 = 1
 pub const RT_PATHTRACER_DEFAULT_BOUNCES: u32 = 3
@@ -131,12 +132,49 @@ pub fn RealtimePathtracerConfig.clamped_bounces(cfg: RealtimePathtracerConfig) -
     }
 }
 
+/// Computes the exact column-major pinhole view-projection matrix matching `rt_pathtracer_comp_spv()`.
+/// Projects a world point `P` so `clip.x / clip.w == ndc_x`, `clip.y / clip.w == ndc_y`, and `clip.w == dot(P - cam_pos, fwd)`.
+pub fn RealtimePathtracerConfig.compute_view_proj(cfg: RealtimePathtracerConfig) -> vogelleiche_math.Mat4 {
+    let fwd = cfg.camera_forward.normalize_or_zero()
+    let right = cfg.camera_right.normalize_or_zero()
+    let up = cfg.camera_up.normalize_or_zero()
+    let th = std.f32.max(cfg.tan_half_fov, 0.05)
+    let asp = std.f32.max(cfg.aspect, 0.05)
+    let sx = 1.0 / (asp * th)
+    let sy = 1.0 / th
+    let r = right.mul_scalar(sx)
+    let u = up.mul_scalar(sy)
+    let p = cfg.camera_pos
+    let tx = -p.dot(r)
+    let ty = -p.dot(u)
+    let tz = -p.dot(fwd)
+    vogelleiche_math.Mat4.from_cols(
+        vogelleiche_math.Vec4.new(r.x, u.x, fwd.x, fwd.x),
+        vogelleiche_math.Vec4.new(r.y, u.y, fwd.y, fwd.y),
+        vogelleiche_math.Vec4.new(r.z, u.z, fwd.z, fwd.z),
+        vogelleiche_math.Vec4.new(tx, ty, tz, tz),
+    )
+}
+
 priv fn pt_push_f32(mut b: std.bytes.Bytes, v: f32) {
     b.push_u32_le(std.f32.to_bits(v))
 }
 
-/// Packs `RealtimePathtracerConfig` into a 144-byte std140 UBO buffer matching `rt_pathtracer_comp_spv()`.
-pub fn RealtimePathtracerConfig.to_ubo_bytes(cfg: RealtimePathtracerConfig) -> Vec<u8> {
+priv fn pt_push_vec4(mut b: std.bytes.Bytes, v: vogelleiche_math.Vec4) {
+    pt_push_f32(mut b, v.x)
+    pt_push_f32(mut b, v.y)
+    pt_push_f32(mut b, v.z)
+    pt_push_f32(mut b, v.w)
+}
+
+/// Packs `RealtimePathtracerConfig` plus an explicit previous-frame view-projection matrix
+/// into a 224-byte std140 UBO buffer matching `rt_pathtracer_comp_spv()`.
+pub fn RealtimePathtracerConfig.to_ubo_bytes_with_prev(
+    cfg: RealtimePathtracerConfig,
+    prev_view_proj: vogelleiche_math.Mat4,
+    prev_camera_pos: vogelleiche_math.Vec3,
+    has_prev_view_proj: bool,
+) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(RT_PATHTRACER_UBO_SIZE)
     let bounces = cfg.clamped_bounces()
     let spp = if cfg.samples_per_pixel == 0 { 1 } else { cfg.samples_per_pixel }
@@ -199,10 +237,32 @@ pub fn RealtimePathtracerConfig.to_ubo_bytes(cfg: RealtimePathtracerConfig) -> V
     pt_push_f32(mut b, cfg.sky_horizon.z)
     pt_push_f32(mut b, 0.0)
 
+    // vec4 9..12: prev_view_proj column-major columns 0..3
+    pt_push_vec4(mut b, prev_view_proj.x_axis)
+    pt_push_vec4(mut b, prev_view_proj.y_axis)
+    pt_push_vec4(mut b, prev_view_proj.z_axis)
+    pt_push_vec4(mut b, prev_view_proj.w_axis)
+
+    // vec4 13: prev_camera_pos.xyz, has_prev_view_proj
+    pt_push_f32(mut b, prev_camera_pos.x)
+    pt_push_f32(mut b, prev_camera_pos.y)
+    pt_push_f32(mut b, prev_camera_pos.z)
+    pt_push_f32(mut b, if has_prev_view_proj { 1.0 } else { 0.0 })
+
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// Configuration for the SVGF spatiotemporal denoiser (temporal accumulation + À-Trous filter + tonemap).
+/// Packs `RealtimePathtracerConfig` into a 224-byte std140 UBO buffer.
+/// Sets `has_prev_view_proj = 0.0` so the Vulkan backend auto-tracks the previous frame's camera.
+pub fn RealtimePathtracerConfig.to_ubo_bytes(cfg: RealtimePathtracerConfig) -> Vec<u8> {
+    cfg.to_ubo_bytes_with_prev(
+        vogelleiche_math.Mat4.identity(),
+        cfg.camera_pos,
+        false,
+    )
+}
+
+/// Configuration for the SVGF spatiotemporal denoiser (motion-vector temporal + À-Trous filter + tonemap).
 @derive(Copy, Eq)
 pub struct SvgfDenoiserConfig {
     pub temporal_alpha: f32
@@ -287,6 +347,58 @@ pub fn compute_triangle_normals_v4(
         out.push(n.y)
         out.push(n.z)
         out.push(mat_f)
+    }
+    move out
+}
+
+/// Appends one triangle's packed UV + texture layer + alpha-cutoff record (2 vec4s = 8 floats):
+/// `(u0, v0, u1, v1, u2, v2, tex_layer_f32, alpha_cutoff)`.
+/// Pass `tex_layer < 0` for untextured solid-material triangles and `alpha_cutoff <= 0.0` for opaque.
+pub fn append_triangle_uv_v4(
+    mut out: Vec<f32>,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    u2: f32,
+    v2: f32,
+    tex_layer: i32,
+    alpha_cutoff: f32,
+) {
+    out.push(u0)
+    out.push(v0)
+    out.push(u1)
+    out.push(v1)
+    out.push(u2)
+    out.push(v2)
+    out.push(tex_layer.to_f32())
+    out.push(if alpha_cutoff > 0.0 { alpha_cutoff } else { 0.0 })
+}
+
+/// Packs per-vertex UV0 coordinates into per-triangle `(u0, v0, u1, v1, u2, v2, tex_layer, alpha_cutoff)` records.
+pub fn pack_triangle_uvs_v4(
+    uvs_xy: [f32],
+    indices: [u32],
+    tex_layer: i32,
+    alpha_cutoff: f32,
+) -> Vec<f32> {
+    let tri_count = indices.len() / 3
+    let out: Vec<f32> = Vec.with_capacity(tri_count * 8)
+    for t in 0..tri_count {
+        let i0 = indices[t * 3].to_u64() * 2
+        let i1 = indices[t * 3 + 1].to_u64() * 2
+        let i2 = indices[t * 3 + 2].to_u64() * 2
+        append_triangle_uv_v4(
+            mut out,
+            uvs_xy[i0],
+            uvs_xy[i0 + 1],
+            uvs_xy[i1],
+            uvs_xy[i1 + 1],
+            uvs_xy[i2],
+            uvs_xy[i2 + 1],
+            tex_layer,
+            alpha_cutoff,
+        )
     }
     move out
 }
