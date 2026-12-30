@@ -780,3 +780,204 @@ int32_t vl_vk_capture_screenshot(uint64_t handle, uint8_t* out_rgba, uint32_t ou
     memcpy(out_rgba, c->readback_buf.mapped, (size_t)expected);
     return VL_VK_OK;
 }
+
+typedef struct {
+    VLContext*     owner;
+    VkDevice       device;
+    VkImage        img;
+    VkDeviceMemory mem;
+    VLBuffer       staging;
+    uint32_t       w;
+    uint32_t       h;
+    uint32_t       fmt;
+} VLRgbaBlitState;
+
+static VLRgbaBlitState g_rgba_blit[16];
+
+static VLRgbaBlitState* vl_rgba_blit_state(VLContext* c) {
+    for (int i = 0; i < 16; i++) {
+        if (g_rgba_blit[i].owner == c && g_rgba_blit[i].device == c->device) {
+            return &g_rgba_blit[i];
+        }
+    }
+    for (int i = 0; i < 16; i++) {
+        if (g_rgba_blit[i].owner == NULL) {
+            memset(&g_rgba_blit[i], 0, sizeof(VLRgbaBlitState));
+            g_rgba_blit[i].owner = c;
+            g_rgba_blit[i].device = c->device;
+            return &g_rgba_blit[i];
+        }
+    }
+    return &g_rgba_blit[0];
+}
+
+int32_t vl_vk_window_present_rgba(uint64_t handle, uint64_t win_handle,
+                                  uint32_t width, uint32_t height,
+                                  const uint8_t* rgba_ptr, uint32_t rgba_len) {
+    VLContext* c = vl_get_ctx(handle);
+    if (!c) return VL_VK_ERR_INVALID_HANDLE;
+    VLWindow* win = vl_get_win(win_handle);
+    if (!win) return VL_VK_ERR_INVALID_HANDLE;
+    if (!rgba_ptr || width == 0u || height == 0u) return VL_VK_ERR_INVALID_ARG;
+    uint64_t needed64 = (uint64_t)width * (uint64_t)height * 4ULL;
+    if (needed64 > (uint64_t)rgba_len || needed64 > 0xFFFFFFFFULL) return VL_VK_ERR_INVALID_ARG;
+    uint32_t needed = (uint32_t)needed64;
+
+    if (!win->swapchain ||
+        (win->width > 0u && win->height > 0u && (win->width != win->sc_w || win->height != win->sc_h))) {
+        int rc = vl_create_swapchain_resources(c, win);
+        if (rc != VL_VK_OK) return rc;
+    }
+
+    uint32_t up_fmt = (win->sc_format == VK_FORMAT_B8G8R8A8_SRGB || win->sc_format == VK_FORMAT_R8G8B8A8_SRGB)
+        ? VK_FORMAT_R8G8B8A8_SRGB
+        : VK_FORMAT_R8G8B8A8_UNORM;
+
+    VLRgbaBlitState* bs = vl_rgba_blit_state(c);
+    if (bs->owner != c || bs->device != c->device) {
+        memset(bs, 0, sizeof(*bs));
+        bs->owner = c;
+        bs->device = c->device;
+    }
+
+    uint32_t img_idx = 0u;
+    VkResult acq = win->vkAcquireNextImageKHR(c->device, win->swapchain, UINT64_MAX,
+                                              win->sem_acquire, VK_NULL_HANDLE, &img_idx);
+    if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
+        int rc = vl_create_swapchain_resources(c, win);
+        if (rc != VL_VK_OK) return rc;
+        acq = win->vkAcquireNextImageKHR(c->device, win->swapchain, UINT64_MAX,
+                                         win->sem_acquire, VK_NULL_HANDLE, &img_idx);
+    }
+    if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return VL_VK_ERR_SWAPCHAIN;
+
+    g_vk.vkWaitForFences(c->device, 1u, &win->sc_fence, VK_TRUE, UINT64_MAX);
+    g_vk.vkResetFences(c->device, 1u, &win->sc_fence);
+
+    if (!bs->img || bs->w != width || bs->h != height || bs->fmt != up_fmt) {
+        if (bs->img) { g_vk.vkDestroyImage(c->device, bs->img, NULL); bs->img = VK_NULL_HANDLE; }
+        if (bs->mem) { g_vk.vkFreeMemory(c->device, bs->mem, NULL); bs->mem = VK_NULL_HANDLE; }
+        VkImageView dummy_view = VK_NULL_HANDLE;
+        int irc = vl_create_image_2d(c, width, height, up_fmt,
+                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                     VK_IMAGE_ASPECT_COLOR_BIT,
+                                     &bs->img, &bs->mem, &dummy_view);
+        if (dummy_view) g_vk.vkDestroyImageView(c->device, dummy_view, NULL);
+        if (irc != VL_VK_OK) return irc;
+        bs->w = width;
+        bs->h = height;
+        bs->fmt = up_fmt;
+    }
+    int brc = vl_ensure_buffer(c, &bs->staging, needed, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    if (brc != VL_VK_OK) return brc;
+    memcpy(bs->staging.mapped, rgba_ptr, (size_t)needed);
+
+    g_vk.vkResetCommandBuffer(win->sc_cmd, 0u);
+    VkCommandBufferBeginInfo bi = {0};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (g_vk.vkBeginCommandBuffer(win->sc_cmd, &bi) != VK_SUCCESS) return VL_VK_ERR_INTERNAL;
+
+    VkImageMemoryBarrier pre[2];
+    memset(pre, 0, sizeof(pre));
+    pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    pre[0].srcAccessMask = 0u;
+    pre[0].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    pre[0].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST;
+    pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[0].image = bs->img;
+    pre[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    pre[0].subresourceRange.levelCount = 1u;
+    pre[0].subresourceRange.layerCount = 1u;
+
+    pre[1] = pre[0];
+    pre[1].image = win->sc_imgs[img_idx];
+    g_vk.vkCmdPipelineBarrier(win->sc_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, NULL, 0u, NULL, 2u, pre);
+
+    VkBufferImageCopy copy_reg = {0};
+    copy_reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    copy_reg.imageSubresource.layerCount = 1u;
+    copy_reg.imageExtent.width = width;
+    copy_reg.imageExtent.height = height;
+    copy_reg.imageExtent.depth = 1u;
+    g_vk.vkCmdCopyBufferToImage(win->sc_cmd, bs->staging.buf, bs->img,
+                                VK_IMAGE_LAYOUT_TRANSFER_DST, 1u, &copy_reg);
+
+    VkImageMemoryBarrier mid = {0};
+    mid.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    mid.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mid.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    mid.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST;
+    mid.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    mid.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    mid.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    mid.image = bs->img;
+    mid.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    mid.subresourceRange.levelCount = 1u;
+    mid.subresourceRange.layerCount = 1u;
+    g_vk.vkCmdPipelineBarrier(win->sc_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, NULL, 0u, NULL, 1u, &mid);
+
+    VkImageBlit blit = {0};
+    blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    blit.srcSubresource.layerCount = 1u;
+    blit.srcOffsets[1].x = (int32_t)width;
+    blit.srcOffsets[1].y = (int32_t)height;
+    blit.srcOffsets[1].z = 1;
+    blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    blit.dstSubresource.layerCount = 1u;
+    blit.dstOffsets[1].x = (int32_t)win->sc_w;
+    blit.dstOffsets[1].y = (int32_t)win->sc_h;
+    blit.dstOffsets[1].z = 1;
+    g_vk.vkCmdBlitImage(win->sc_cmd,
+                        bs->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        win->sc_imgs[img_idx], VK_IMAGE_LAYOUT_TRANSFER_DST,
+                        1u, &blit, VK_FILTER_LINEAR);
+
+    VkImageMemoryBarrier post = {0};
+    post.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    post.dstAccessMask = 0u;
+    post.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST;
+    post.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    post.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    post.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    post.image = win->sc_imgs[img_idx];
+    post.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    post.subresourceRange.levelCount = 1u;
+    post.subresourceRange.layerCount = 1u;
+    g_vk.vkCmdPipelineBarrier(win->sc_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0u, 0u, NULL, 0u, NULL, 1u, &post);
+
+    if (g_vk.vkEndCommandBuffer(win->sc_cmd) != VK_SUCCESS) return VL_VK_ERR_INTERNAL;
+    VkFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.waitSemaphoreCount = 1u;
+    si.pWaitSemaphores = &win->sem_acquire;
+    si.pWaitDstStageMask = &wait_stage;
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers = &win->sc_cmd;
+    si.signalSemaphoreCount = 1u;
+    si.pSignalSemaphores = &win->sem_present;
+    if (g_vk.vkQueueSubmit(c->queue, 1u, &si, win->sc_fence) != VK_SUCCESS) return VL_VK_ERR_INTERNAL;
+
+    VkPresentInfoKHR pi = {0};
+    pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    pi.waitSemaphoreCount = 1u;
+    pi.pWaitSemaphores = &win->sem_present;
+    pi.swapchainCount = 1u;
+    pi.pSwapchains = &win->swapchain;
+    pi.pImageIndices = &img_idx;
+    VkResult pr = win->vkQueuePresentKHR(c->queue, &pi);
+    if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
+        int rrc = vl_create_swapchain_resources(c, win);
+        if (rrc != VL_VK_OK) return rrc;
+    } else if (pr != VK_SUCCESS) {
+        return VL_VK_ERR_SWAPCHAIN;
+    }
+    return VL_VK_OK;
+}
