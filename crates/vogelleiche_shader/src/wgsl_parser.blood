@@ -68,8 +68,28 @@ priv fn WgslParser.parse_type(mut p: WgslParser) -> WgslType fails { WgslCompile
     if name == "vec4u" { return .Vec4U }
     if name == "mat3x3f" { return .Mat3F }
     if name == "mat4x4f" { return .Mat4F }
-    if name == "sampler" || name == "sampler_comparison" { return .Sampler }
+    if name == "sampler" { return .Sampler }
+    if name == "sampler_comparison" { return .SamplerComparison }
+    if name == "texture_depth_2d" { return .TextureDepth2D }
     if name == "texture_depth_2d_array" { return .TextureDepth2DArray }
+
+    if name == "ptr" && p.peek() == .Lt {
+        let _ = p.advance()
+        let sp = p.expect_ident()?
+        let addr: WgslAddrSpace = if sp == "uniform" { .Uniform }
+            else if sp == "storage" { .Storage }
+            else if sp == "private" { .Private }
+            else { .Function }
+        p.expect(.Comma)?
+        let elem = p.parse_type()?
+        // Optional access mode (e.g. ptr<storage, T, read>)
+        if p.peek() == .Comma {
+            let _ = p.advance()
+            let _ = p.expect_ident()?
+        }
+        p.expect(.Gt)?
+        return .Ptr { addr, elem: Box.new(move elem) }
+    }
 
     if name == "vec2" || name == "vec3" || name == "vec4"
         || name == "mat3x3" || name == "mat4x4"
@@ -79,13 +99,19 @@ priv fn WgslParser.parse_type(mut p: WgslParser) -> WgslType fails { WgslCompile
     {
         if p.peek() == .Lt {
             let _ = p.advance()
-            let inner = p.expect_ident()?
-            if name == "array" && p.peek() == .Comma {
-                let _ = p.advance()
-                let len = p.expect_u32()?
+            if name == "array" {
+                let inner_ty = p.parse_type()?
+                let inner_key = wgsl_type_elem_key(inner_ty)
+                if p.peek() == .Comma {
+                    let _ = p.advance()
+                    let len = p.expect_u32()?
+                    p.expect(.Gt)?
+                    return .FixedArray { elem: inner_key, len }
+                }
                 p.expect(.Gt)?
-                return .FixedArray { elem: inner, len }
+                return .RuntimeArray(inner_key)
             }
+            let inner = p.expect_ident()?
             p.expect(.Gt)?
             if name == "vec2" && inner == "f32" { return .Vec2F }
             if name == "vec3" && inner == "f32" { return .Vec3F }
@@ -96,17 +122,44 @@ priv fn WgslParser.parse_type(mut p: WgslParser) -> WgslType fails { WgslCompile
             if name == "vec3" && inner == "u32" { return .Vec3U }
             if name == "vec4" && inner == "i32" { return .Vec4I }
             if name == "vec4" && inner == "u32" { return .Vec4U }
+            if name == "vec2" && inner == "bool" { return .Vec2B }
+            if name == "vec3" && inner == "bool" { return .Vec3B }
+            if name == "vec4" && inner == "bool" { return .Vec4B }
             if name == "mat3x3" && inner == "f32" { return .Mat3F }
             if name == "mat4x4" && inner == "f32" { return .Mat4F }
             if name == "texture_2d" && inner == "f32" { return .Texture2DF }
             if name == "texture_2d_array" && inner == "f32" { return .Texture2DArrayF }
             if name == "texture_3d" && inner == "f32" { return .Texture3DF }
             if name == "texture_cube" && inner == "f32" { return .TextureCubeF }
-            if name == "array" { return .RuntimeArray(inner) }
             fail wgsl_err("unsupported generic type $name<$inner>", p.cur_pos())
         }
     }
     .Struct(name)
+}
+
+priv fn wgsl_type_elem_key(ty: WgslType) -> str {
+    match ty {
+        .F32 => "f32"
+        .I32 => "i32"
+        .U32 => "u32"
+        .Bool => "bool"
+        .Vec2F => "vec2f"
+        .Vec3F => "vec3f"
+        .Vec4F => "vec4f"
+        .Vec2I => "vec2i"
+        .Vec2U => "vec2u"
+        .Vec3I => "vec3i"
+        .Vec3U => "vec3u"
+        .Vec4I => "vec4i"
+        .Vec4U => "vec4u"
+        .Vec2B => "vec2b"
+        .Vec3B => "vec3b"
+        .Vec4B => "vec4b"
+        .Mat3F => "mat3x3f"
+        .Mat4F => "mat4x4f"
+        .Struct(s) => s.clone()
+        _ => "f32"
+    }
 }
 
 @derive(Copy)
@@ -231,13 +284,21 @@ priv fn WgslParser.parse_primary(mut p: WgslParser) -> WgslExpr fails { WgslComp
         .Ident(s) => {
             let name = s.clone()
             let _ = p.advance()
+            // Support qualified module paths: mesh_functions::get_world_from_local
+            while p.peek() == .ColonColon {
+                let _ = p.advance()
+                let seg = p.expect_ident()?
+                name.push("::")
+                name.push(seg)
+            }
             if name == "true" { return .BoolLit(true) }
             if name == "false" { return .BoolLit(false) }
 
             // Fixed-size array constructor: array<f32, 7>(...)
             if name == "array" && p.peek() == .Lt {
                 let _ = p.advance()
-                let elem = p.expect_ident()?
+                let elem_ty = p.parse_type()?
+                let elem = wgsl_type_elem_key(elem_ty)
                 p.expect(.Comma)?
                 let len = p.expect_u32()?
                 p.expect(.Gt)?
@@ -296,6 +357,16 @@ priv fn WgslParser.parse_unary(mut p: WgslParser) -> WgslExpr fails { WgslCompil
         let _ = p.advance()
         let e = p.parse_unary()?
         return .Unary { op: 33, operand: Box.new(move e) }
+    }
+    if p.peek() == .Amp {
+        let _ = p.advance()
+        let e = p.parse_unary()?
+        return .AddrOf { operand: Box.new(move e) }
+    }
+    if p.peek() == .Star {
+        let _ = p.advance()
+        let e = p.parse_unary()?
+        return .Deref { operand: Box.new(move e) }
     }
     p.parse_postfix()?
 }
@@ -453,15 +524,7 @@ priv fn WgslParser.parse_stmt(mut p: WgslParser) -> WgslStmt fails { WgslCompile
     }
     if p.peek() == .Ident("if") {
         let _ = p.advance()
-        let has_paren = false
-        if p.peek() == .LParen {
-            has_paren = true
-            let _ = p.advance()
-        }
         let cond = p.parse_expr()?
-        if has_paren {
-            p.expect(.RParen)?
-        }
         let then_body = p.parse_block()?
         let else_body: Vec<WgslStmt> = []
         if p.peek() == .Ident("else") {
@@ -476,15 +539,7 @@ priv fn WgslParser.parse_stmt(mut p: WgslParser) -> WgslStmt fails { WgslCompile
     }
     if p.peek() == .Ident("while") {
         let _ = p.advance()
-        let has_paren = false
-        if p.peek() == .LParen {
-            has_paren = true
-            let _ = p.advance()
-        }
         let cond = p.parse_expr()?
-        if has_paren {
-            p.expect(.RParen)?
-        }
         let body = p.parse_block()?
         return .While { cond, body }
     }
@@ -513,13 +568,7 @@ priv fn WgslParser.parse_stmt(mut p: WgslParser) -> WgslStmt fails { WgslCompile
     }
     if p.peek() == .Ident("switch") {
         let _ = p.advance()
-        let has_paren = false
-        if p.peek() == .LParen {
-            has_paren = true
-            let _ = p.advance()
-        }
         let expr = p.parse_expr()?
-        if has_paren { p.expect(.RParen)? }
         p.expect(.LBrace)?
         let cases: Vec<(Vec<i32>, Vec<WgslStmt>)> = []
         let default_body: Vec<WgslStmt> = []
