@@ -1,0 +1,86 @@
+namespace vogelleiche_ecs.parallel_executor
+
+/// Partitions indexed compute jobs by their declared `SystemAccess` into conflict-free waves
+/// and executes each wave in parallel across OS worker threads via `vogelleiche_tasks.ComputeTaskPool`.
+///
+/// Guarantees deterministic output ordering matching input job indices while running every
+/// non-conflicting batch concurrently on real OS threads (`std.tasks.PoolTasks`).
+pub fn execute_conflict_free_waves<T: std.Portable + std.Clone>(
+    accesses: [SystemAccess],
+    pool: vogelleiche_tasks.ComputeTaskPool,
+    run_job: |u64| -> T from {},
+) -> (Vec<Option<T>>, u64) needs { std.tasks.Tasks } {
+    let n = accesses.len()
+    let results: Vec<Option<T>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        results.push(.None)
+    }
+    if n == 0 {
+        return (move results, 0)
+    }
+
+    // Greedy graph coloring into conflict-free parallel batches (respecting SystemAccess).
+    let scheduled = Vec.filled<bool>(n, false)
+    let remaining = n
+    let wave_count: u64 = 0
+
+    while remaining > 0 {
+        let wave: Vec<u64> = []
+        for i in 0..n {
+            if scheduled[i] {
+                continue
+            }
+            let ok = for j in 0..wave.len() {
+                if conflicts_with(accesses[i], accesses[wave[j]]) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                wave.push(i)
+                scheduled[i] = true
+                remaining -= 1
+            }
+        }
+        wave_count += 1
+        // Execute the entire conflict-free wave concurrently on OS worker threads!
+        let wave_out = pool.par_map(wave.view_of(), run_job)
+        for k in 0..wave.len() {
+            let idx = wave[k]
+            results[idx] = .Some(wave_out[k].clone())
+        }
+    }
+
+    (move results, wave_count)
+}
+
+test "execute_conflict_free_waves runs disjoint systems in parallel on real PoolTasks" {
+    provide { std.tasks.PoolTasks } {
+        let pools = vogelleiche_tasks.TaskPoolOptions.default().create_host_pools()
+        let cid_pos = vogelleiche_ecs.component.ComponentId.new(1)
+        let cid_vel = vogelleiche_ecs.component.ComponentId.new(2)
+        let cid_hp  = vogelleiche_ecs.component.ComponentId.new(3)
+
+        // Jobs 0, 1, 2 touch disjoint components -> wave 1 (parallel)
+        // Job 3 writes cid_pos -> conflicts with job 0 -> wave 2
+        let accesses: Vec<SystemAccess> = [
+            SystemAccess.new().with_write_component(cid_pos),
+            SystemAccess.new().with_write_component(cid_vel),
+            SystemAccess.new().with_write_component(cid_hp),
+            SystemAccess.new().with_read_component(cid_pos),
+        ]
+
+        let (out, waves) = execute_conflict_free_waves(
+            accesses.view_of(),
+            pools.compute,
+            { idx => (idx + 1) * 100 },
+        )
+        assert(waves == 2)
+        assert(out.len() == 4)
+        assert(out[0] == .Some(100))
+        assert(out[1] == .Some(200))
+        assert(out[2] == .Some(300))
+        assert(out[3] == .Some(400))
+    }
+}

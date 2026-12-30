@@ -1,0 +1,204 @@
+namespace vogelleiche_physics
+
+/// Configuration for automatic stair/ledge climbing in `KinematicCharacterController`.
+@derive(Copy, Eq)
+pub struct CharacterAutostep {
+    pub enabled: bool
+    pub max_height: f32
+    pub min_width: f32
+}
+
+pub fn CharacterAutostep.default() -> CharacterAutostep {
+    CharacterAutostep { enabled: true, max_height: 0.45, min_width: 0.25 }
+}
+
+/// Rapier-0.36-compatible Kinematic Character Controller supporting slope limits,
+/// multi-pass wall sliding, automatic stair climbing (`autostep`), and `snap_to_ground`.
+@derive(Copy, Eq)
+pub struct KinematicCharacterController {
+    pub up: vogelleiche_math.Vec3
+    pub offset: f32
+    pub slide: bool
+    pub max_slope_climb_angle: f32
+    pub min_slope_slide_angle: f32
+    pub autostep: CharacterAutostep
+    pub snap_to_ground_distance: f32
+    pub filter_groups: CollisionGroups
+}
+
+pub fn KinematicCharacterController.default() -> KinematicCharacterController {
+    KinematicCharacterController {
+        up: vogelleiche_math.Vec3.y_axis()
+        offset: 0.02
+        slide: true
+        max_slope_climb_angle: 0.785398  // 45 deg
+        min_slope_slide_angle: 0.785398
+        autostep: CharacterAutostep.default()
+        snap_to_ground_distance: 0.35
+        filter_groups: CollisionGroups.all()
+    }
+}
+
+/// Resolved movement output produced by `KinematicCharacterController.move_shape`.
+@derive(Copy, Eq)
+pub struct EffectiveCharacterMovement {
+    pub translation: vogelleiche_math.Vec3
+    pub grounded: bool
+    pub is_sliding_down_slope: bool
+    pub hit_count: u32
+}
+
+/// Resolves `desired_translation` for `shape` starting at `start_pos` against `world`,
+/// applying multi-pass swept collision + wall sliding + autostep + snap-to-ground.
+pub fn KinematicCharacterController.move_shape(
+    ctrl: KinematicCharacterController,
+    world: PhysicsWorld3d,
+    shape: QueryShape3d,
+    start_pos: vogelleiche_math.Vec3,
+    desired_translation: vogelleiche_math.Vec3,
+    exclude_body: Option<BodyId>,
+) -> EffectiveCharacterMovement {
+    let cur = start_pos
+    let rem = desired_translation
+    let grounded = false
+    let sliding_slope = false
+    let hits: u32 = 0
+    let cos_max_climb = vogelleiche_math.cos(ctrl.max_slope_climb_angle)
+    let cos_min_slide = vogelleiche_math.cos(ctrl.min_slope_slide_angle)
+
+    for _ in 0..4 {
+        let rem_len = rem.length()
+        if rem_len < 1e-5 {
+            break
+        }
+        let cast = world.cast_shape_3d(
+            shape,
+            cur,
+            rem,
+            1.0,
+            ctrl.filter_groups,
+            exclude_body,
+        )
+        let .Some(hit) = cast else {
+            cur = cur.add(rem)
+            rem = vogelleiche_math.Vec3.zero()
+            break
+        }
+        hits += 1
+        let n = hit.normal.normalize_or_zero()
+        let up_dot = n.dot(ctrl.up)
+
+        // Advance right up to skin offset before impact
+        let safe_toi = std.f32.max(0.0, hit.toi - ctrl.offset / std.f32.max(rem_len, 1e-4))
+        cur = cur.add(rem.mul_scalar(safe_toi))
+        let leftover = rem.mul_scalar(1.0 - safe_toi)
+
+        // Check ground & slope steepness
+        if up_dot >= cos_max_climb {
+            grounded = true
+        } else if up_dot > 0.05 && up_dot < cos_min_slide {
+            sliding_slope = true
+        }
+
+        // Autostep attempt when hitting a steep wall horizontally
+        let stepped = false
+        if ctrl.autostep.enabled && up_dot < cos_max_climb && std.f32.abs(leftover.x) + std.f32.abs(leftover.z) > 1e-4 {
+            let horiz = vogelleiche_math.Vec3.new(leftover.x, 0.0, leftover.z)
+            let up_step = ctrl.up.mul_scalar(ctrl.autostep.max_height)
+            // 1. Check headroom upward
+            if world.cast_shape_3d(shape, cur, up_step, 1.0, ctrl.filter_groups, exclude_body).is_none() {
+                let raised = cur.add(up_step)
+                // 2. Try horizontal move at raised height
+                let fwd_clear = world.cast_shape_3d(shape, raised, horiz, 1.0, ctrl.filter_groups, exclude_body)
+                if fwd_clear.is_none() {
+                    let forward_pos = raised.add(horiz)
+                    // 3. Snap down onto the step top
+                    let down_vec = ctrl.up.mul_scalar(-(ctrl.autostep.max_height + ctrl.offset))
+                    if world.cast_shape_3d(shape, forward_pos, down_vec, 1.0, ctrl.filter_groups, exclude_body) is .Some(down_hit) {
+                        if down_hit.normal.dot(ctrl.up) >= cos_max_climb {
+                            cur = forward_pos.add(down_vec.mul_scalar(std.f32.max(0.0, down_hit.toi - ctrl.offset)))
+                            rem = vogelleiche_math.Vec3.zero()
+                            grounded = true
+                            stepped = true
+                        }
+                    }
+                }
+            }
+        }
+        if stepped {
+            break
+        }
+
+        if !ctrl.slide {
+            break
+        }
+        // Project remaining displacement onto collision plane (smooth wall/ground slide)
+        let into = leftover.dot(n)
+        if into < 0.0 {
+            rem = leftover.sub(n.mul_scalar(into))
+        } else {
+            rem = leftover
+        }
+    }
+
+    // Snap-to-ground check when not jumping upward
+    if !grounded && desired_translation.dot(ctrl.up) <= 0.0 && ctrl.snap_to_ground_distance > 0.0 {
+        let probe = ctrl.up.mul_scalar(-ctrl.snap_to_ground_distance)
+        if world.cast_shape_3d(shape, cur, probe, 1.0, ctrl.filter_groups, exclude_body) is .Some(gh) {
+            if gh.normal.dot(ctrl.up) >= cos_max_climb {
+                let d = std.f32.max(0.0, gh.toi - ctrl.offset / ctrl.snap_to_ground_distance)
+                cur = cur.add(probe.mul_scalar(d))
+                grounded = true
+            }
+        }
+    }
+
+    EffectiveCharacterMovement {
+        translation: cur.sub(start_pos)
+        grounded
+        is_sliding_down_slope: sliding_slope
+        hit_count: hits
+    }
+}
+
+test "KinematicCharacterController slides along walls and climbs stairs via autostep" {
+    let world = PhysicsWorld3d.new()
+    // Floor at y = 0 (top face y = 0)
+    let floor_b = world.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.new(0.0, -0.5, 0.0)))
+    let _ = world.add_collider(Collider3d.new(floor_b, .Cuboid { half_extents: vogelleiche_math.Vec3.new(20.0, 0.5, 20.0) }))
+
+    // Stair step at x in [2.0, 6.0], height = 0.30 (top y = 0.30)
+    let step_b = world.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.new(4.0, 0.15, 0.0)))
+    let _ = world.add_collider(Collider3d.new(step_b, .Cuboid { half_extents: vogelleiche_math.Vec3.new(2.0, 0.15, 4.0) }))
+
+    // Tall wall at z = -3.0
+    let wall_b = world.add_body(RigidBody3d.static_body(vogelleiche_math.Vec3.new(0.0, 2.0, -3.5)))
+    let _ = world.add_collider(Collider3d.new(wall_b, .Cuboid { half_extents: vogelleiche_math.Vec3.new(10.0, 2.0, 0.5) }))
+
+    let ctrl = KinematicCharacterController.default()
+    let cap = QueryShape3d.Capsule { half_height: 0.5, radius: 0.35 }
+
+    // 1. Walk forward onto the 0.30m stair -> autostep climbs smoothly!
+    let step_mv = ctrl.move_shape(
+        world,
+        cap,
+        vogelleiche_math.Vec3.new(1.2, 0.87, 0.0),
+        vogelleiche_math.Vec3.new(1.2, -0.05, 0.0),
+        .None,
+    )
+    assert(step_mv.grounded)
+    assert(step_mv.translation.x > 0.9)
+    assert(step_mv.translation.y > 0.20)
+
+    // 2. Walk diagonally into wall at z=-3 -> slides along X without penetrating Z
+    let wall_mv = ctrl.move_shape(
+        world,
+        cap,
+        vogelleiche_math.Vec3.new(0.0, 0.87, -2.5),
+        vogelleiche_math.Vec3.new(1.0, 0.0, -1.0),
+        .None,
+    )
+    assert(wall_mv.hit_count >= 1)
+    assert(wall_mv.translation.x > 0.8)
+    assert(wall_mv.translation.z > -0.25)
+}
