@@ -1,0 +1,76 @@
+namespace vogelleiche_render
+
+test "unified scene ECS world extraction and 4-cascade matrices" {
+    let w = vogelleiche_ecs.world.World.new()
+    let ids = UnifiedSceneComponentIds {
+        mesh3d: w.register_component(vogelleiche_ecs.component.ComponentDescriptor.new("Mesh3d", .Table, 12, 4))
+        material: w.register_component(vogelleiche_ecs.component.ComponentDescriptor.new("Material", .Table, 4, 4))
+        transform: w.register_component(vogelleiche_ecs.component.ComponentDescriptor.new("GlobalTransform", .Table, 48, 4))
+        camera3d: w.register_component(vogelleiche_ecs.component.ComponentDescriptor.new("Camera3d", .Table, 56, 4))
+        directional_light: w.register_component(vogelleiche_ecs.component.ComponentDescriptor.new("DirectionalLight", .Table, 48, 4))
+        atmosphere: w.register_component(vogelleiche_ecs.component.ComponentDescriptor.new_resource("Atmosphere", 16, 4))
+        bloom: w.register_component(vogelleiche_ecs.component.ComponentDescriptor.new_resource("Bloom", 16, 4))
+    }
+
+    let e_cam = w.spawn_empty()
+    let cam = UnifiedCamera.look_at(
+        vogelleiche_math.Vec3.new(0.0, 4.0, 10.0),
+        vogelleiche_math.Vec3.new(0.0, 0.0, 0.0),
+        16.0 / 9.0,
+    )
+    w.insert_component(e_cam, ids.camera3d, cam.to_bytes())?
+
+    let e_sun = w.spawn_empty()
+    let sun = UnifiedDirectionalLight.default()
+    w.insert_component(e_sun, ids.directional_light, sun.to_bytes())?
+
+    let e_op = w.spawn_empty()
+    w.insert_component(
+        e_op, ids.mesh3d,
+        (ExtractedMeshRef { mesh_idx: 0, material_idx: 0, casts_shadows: true, visible: true }).to_bytes(),
+    )?
+    w.insert_component(
+        e_op, ids.transform,
+        vogelleiche_transform.GlobalTransform.from_xyz(1.0, 0.0, -2.0).to_bytes(),
+    )?
+
+    let e_mk = w.spawn_empty()
+    w.insert_component(
+        e_mk, ids.mesh3d,
+        (ExtractedMeshRef { mesh_idx: 0, material_idx: 1, casts_shadows: true, visible: true }).to_bytes(),
+    )?
+
+    let e_hid = w.spawn_empty()
+    w.insert_component(
+        e_hid, ids.mesh3d,
+        (ExtractedMeshRef { mesh_idx: 0, material_idx: 0, casts_shadows: false, visible: false }).to_bytes(),
+    )?
+
+    let m0 = UnifiedMaterial.default(0)
+    let m1 = UnifiedMaterial.default(1)
+    m1.alpha_mode = .Mask(0.5)
+    let v: Vec<UnifiedVertex> = [
+        UnifiedVertex.rigid([-1.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 1.0], [1.0, 1.0, 1.0, 1.0]),
+        UnifiedVertex.rigid([ 1.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 1.0], [1.0, 1.0, 1.0, 1.0]),
+        UnifiedVertex.rigid([ 1.0, 0.0,-1.0], [0.0, 1.0, 0.0], [1.0, 0.0], [1.0, 1.0, 1.0, 1.0]),
+    ]
+    let meshes: Vec<UnifiedMeshData> = [
+        UnifiedMeshData { id: 0, vertex_bytes: pack_unified_vertices(v.view_of()), indices: [0, 1, 2] },
+    ]
+    let mats: Vec<UnifiedMaterial> = [m0, m1]
+
+    let ext = extract_unified_scene_from_world(w, ids, move meshes, move mats, 320, 180)
+    assert(ext.extracted_entities == 2)
+    assert(ext.opaque_draws == 1)
+    assert(ext.alpha_mask_draws == 1)
+    assert(ext.blend_draws == 0)
+    assert(ext.packet.draws.len() == 2)
+
+    let frame_ubo = ext.packet.to_frame_ubo_bytes()
+    assert(frame_ubo.len() == UNIFIED_FRAME_UBO_SIZE)
+    let (cascades, splits) = compute_4_cascade_matrices(
+        cam, sun.direction_to_light, sun.cascade_splits, UNIFIED_CSM_RES,
+    )
+    assert(splits[0] < splits[1] && splits[1] < splits[2] && splits[2] < splits[3])
+    assert(cascades[0][15] != 0.0 || cascades[3][15] != 0.0)
+}

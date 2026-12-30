@@ -1,0 +1,370 @@
+namespace vogelleiche_gpu_vulkan
+
+priv fn ust_make_quad(
+    half_w: f32,
+    half_h: f32,
+    y: f32,
+    color: [f32; 4],
+) -> vogelleiche_render.UnifiedMeshData {
+    let v: Vec<vogelleiche_render.UnifiedVertex> = [
+        vogelleiche_render.UnifiedVertex.rigid([-half_w, y,  half_h], [0.0, 1.0, 0.0], [0.0, 1.0], color),
+        vogelleiche_render.UnifiedVertex.rigid([ half_w, y,  half_h], [0.0, 1.0, 0.0], [1.0, 1.0], color),
+        vogelleiche_render.UnifiedVertex.rigid([ half_w, y, -half_h], [0.0, 1.0, 0.0], [1.0, 0.0], color),
+        vogelleiche_render.UnifiedVertex.rigid([-half_w, y, -half_h], [0.0, 1.0, 0.0], [0.0, 0.0], color),
+    ]
+    vogelleiche_render.UnifiedMeshData {
+        id: 0
+        vertex_bytes: vogelleiche_render.pack_unified_vertices(v.view_of())
+        indices: [0, 1, 2, 0, 2, 3]
+    }
+}
+
+priv fn ust_make_upright_quad(
+    half_w: f32,
+    height: f32,
+    color: [f32; 4],
+) -> vogelleiche_render.UnifiedMeshData {
+    let v: Vec<vogelleiche_render.UnifiedVertex> = [
+        vogelleiche_render.UnifiedVertex.rigid([-half_w, 0.0,    0.0], [0.0, 0.0, 1.0], [0.0, 1.0], color),
+        vogelleiche_render.UnifiedVertex.rigid([ half_w, 0.0,    0.0], [0.0, 0.0, 1.0], [1.0, 1.0], color),
+        vogelleiche_render.UnifiedVertex.rigid([ half_w, height, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0], color),
+        vogelleiche_render.UnifiedVertex.rigid([-half_w, height, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0], color),
+    ]
+    vogelleiche_render.UnifiedMeshData {
+        id: 0
+        vertex_bytes: vogelleiche_render.pack_unified_vertices(v.view_of())
+        indices: [0, 1, 2, 0, 2, 3]
+    }
+}
+
+priv fn ust_make_skinned_quad(bone_idx: u32) -> vogelleiche_render.UnifiedMeshData {
+    let white: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    let v: Vec<vogelleiche_render.UnifiedVertex> = [
+        vogelleiche_render.UnifiedVertex.skinned([-0.9, 0.2, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0], white, [bone_idx, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]),
+        vogelleiche_render.UnifiedVertex.skinned([ 0.9, 0.2, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0], white, [bone_idx, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]),
+        vogelleiche_render.UnifiedVertex.skinned([ 0.9, 2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0], white, [bone_idx, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]),
+        vogelleiche_render.UnifiedVertex.skinned([-0.9, 2.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0], white, [bone_idx, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]),
+    ]
+    vogelleiche_render.UnifiedMeshData {
+        id: 0
+        vertex_bytes: vogelleiche_render.pack_unified_vertices(v.view_of())
+        indices: [0, 1, 2, 0, 2, 3]
+    }
+}
+
+priv fn ust_checker_rgba(size: u32, r0: u8, g0: u8, b0: u8, r1: u8, g1: u8, b1: u8) -> Vec<u8> {
+    let px = Vec.with_capacity((size * size * 4).to_u64())
+    for y in 0..size {
+        for x in 0..size {
+            let odd = ((x / 4) + (y / 4)) % 2 == 1
+            if odd {
+                px.push(r1); px.push(g1); px.push(b1); px.push(255)
+            } else {
+                px.push(r0); px.push(g0); px.push(b0); px.push(255)
+            }
+        }
+    }
+    px
+}
+
+priv fn ust_ridge_normal_map(size: u32, flip: bool) -> Vec<u8> {
+    let px = Vec.with_capacity((size * size * 4).to_u64())
+    for y in 0..size {
+        for x in 0..size {
+            let nx: u8 = if (x % 8) < 4 {
+                if flip { 50 } else { 205 }
+            } else {
+                if flip { 205 } else { 50 }
+            }
+            let ny: u8 = if (y % 8) < 4 { 170 } else { 85 }
+            px.push(nx); px.push(ny); px.push(220); px.push(255)
+        }
+    }
+    px
+}
+
+priv fn ust_canopy_alpha_mask_tex(size: u32) -> Vec<u8> {
+    let px = Vec.with_capacity((size * size * 4).to_u64())
+    for y in 0..size {
+        for x in 0..size {
+            // Left half: dense opaque leaf strip; right half: open sunlit gap.
+            let opaque = x < (size / 2)
+            if opaque {
+                px.push(55); px.push(145); px.push(45); px.push(255)
+            } else {
+                px.push(55); px.push(145); px.push(45); px.push(0)
+            }
+        }
+    }
+    px
+}
+
+priv fn ust_avg_luma_rect(rgba: [u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> f32 {
+    let sum: f32 = 0.0
+    let cnt: u32 = 0
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = ((y * w + x) * 4).to_u64()
+            let l = 0.2126 * rgba[p].to_f32() + 0.7152 * rgba[p + 1].to_f32() + 0.0722 * rgba[p + 2].to_f32()
+            sum = sum + l
+            cnt += 1
+        }
+    }
+    if cnt > 0 { sum / cnt.to_f32() } else { 0.0 }
+}
+
+priv fn ust_count_diff_pixels(a: [u8], b: [u8], tol: i32) -> u64 {
+    let n = a.len() / 4
+    let diff: u64 = 0
+    for i in 0..n {
+        let p = i * 4
+        let dr = a[p].to_i32() - b[p].to_i32()
+        let dg = a[p + 1].to_i32() - b[p + 1].to_i32()
+        let db = a[p + 2].to_i32() - b[p + 2].to_i32()
+        let ar = if dr < 0 { -dr } else { dr }
+        let ag = if dg < 0 { -dg } else { dg }
+        let ab = if db < 0 { -db } else { db }
+        if ar > tol || ag > tol || ab > tol {
+            diff += 1
+        }
+    }
+    diff
+}
+
+priv const UST_CUSTOM_OVERLAY_WGSL: str = """
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) col: vec4<f32>,
+}
+
+@vertex
+fn vs_main(@location(0) pos: vec3<f32>, @location(1) col: vec4<f32>) -> VsOut {
+    return VsOut(vec4<f32>(pos, 1.0), col);
+}
+
+@fragment
+fn fs_main(@location(0) col: vec4<f32>) -> @location(0) vec4<f32> {
+    return col;
+}
+"""
+
+test "unified multi-pass HDR16F scene graph hardware verification" {
+    provide { VulkanFfi } {
+        if !vulkan_is_available() {
+            return
+        }
+        let ctx = VulkanContext.create_with_validation(.HighPerformance, 160, 120, true)?
+        defer { ctx.destroy() }
+        ctx.init_unified_scene_pipeline()?
+
+        // Validate all 7 Track 2 SPIR-V modules structurally before hardware draw.
+        assert((try vogelleiche_shader.validate_spirv(vogelleiche_shader.scene_depth_vert_spv().view_of())).is_ok())
+        assert((try vogelleiche_shader.validate_spirv(vogelleiche_shader.scene_csm_vert_spv().view_of())).is_ok())
+        assert((try vogelleiche_shader.validate_spirv(vogelleiche_shader.scene_alpha_mask_frag_spv().view_of())).is_ok())
+        assert((try vogelleiche_shader.validate_spirv(vogelleiche_shader.scene_main_pbr_vert_spv().view_of())).is_ok())
+        assert((try vogelleiche_shader.validate_spirv(vogelleiche_shader.scene_main_pbr_frag_spv().view_of())).is_ok())
+        assert((try vogelleiche_shader.validate_spirv(vogelleiche_shader.scene_sky_vert_spv().view_of())).is_ok())
+        assert((try vogelleiche_shader.validate_spirv(vogelleiche_shader.scene_sky_frag_spv().view_of())).is_ok())
+
+        // Upload independent textures: 2 albedo maps, 2 normal maps, 1 alpha-mask canopy texture.
+        let tex_alb_a = ctx.scene_upload_texture(16, 16, 1, false, true, ust_checker_rgba(16, 210, 185, 160, 150, 110, 80).view_of())?
+        let tex_alb_b = ctx.scene_upload_texture(16, 16, 1, false, true, ust_checker_rgba(16, 65, 130, 210, 215, 225, 240).view_of())?
+        let tex_nrm_a = ctx.scene_upload_texture(16, 16, 1, false, true, ust_ridge_normal_map(16, false).view_of())?
+        let tex_nrm_b = ctx.scene_upload_texture(16, 16, 1, false, true, ust_ridge_normal_map(16, true).view_of())?
+        let tex_canopy = ctx.scene_upload_texture(16, 16, 1, false, false, ust_canopy_alpha_mask_tex(16).view_of())?
+        assert(tex_alb_a != tex_alb_b && tex_nrm_a != tex_nrm_b)
+
+        // Build custom WGSL pipeline composed directly inside Pass 3 HDR16F + Depth32F.
+        let c_attrs: Vec<RawCustomVertexAttr> = [
+            RawCustomVertexAttr { location: 0, format_code: VL_CM_VATTR_VEC3F, offset: 0 },
+            RawCustomVertexAttr { location: 1, format_code: VL_CM_VATTR_VEC4F, offset: 12 },
+        ]
+        let c_g2: Vec<RawCustomBindEntry> = []
+        let custom_pipe = ctx.scene_create_custom_pipeline_from_wgsl(
+            UST_CUSTOM_OVERLAY_WGSL,
+            "vs_main",
+            "fs_main",
+            .AlphaBlend,
+            .None,
+            CustomDepthConfig { depth_test: false, depth_write: false },
+            28,
+            c_attrs.view_of(),
+            c_g2.view_of(),
+        )?
+
+        // Construct scene: floor, textured normal-mapped slab B, alpha-mask canopy, 512 grass instances,
+        // 65-bone skinned banner (bone 64), and bright emissive HDR beacon for Karis bloom.
+        let scene = vogelleiche_render.UnifiedScenePacket.new(160, 120)
+        scene.camera = vogelleiche_render.UnifiedCamera.look_at(
+            vogelleiche_math.Vec3.new(0.0, 5.5, 9.0),
+            vogelleiche_math.Vec3.new(0.0, 0.4, 0.0),
+            160.0 / 120.0,
+        )
+        scene.sun.direction_to_light = vogelleiche_math.Vec3.new(0.42, 0.84, 0.34).normalize_or_zero()
+        scene.sun.intensity = 3.2
+        scene.sun.ambient_strength = 0.16
+        scene.sun.shadow_strength = 0.95
+        scene.post_process.bloom_intensity = 0.28
+        scene.post_process.bloom_threshold = 1.0
+        scene.post_process.bloom_additive = true
+
+        let mat_ground = vogelleiche_render.UnifiedMaterial.default(0)
+        mat_ground.albedo_tex_id = tex_alb_a
+        mat_ground.normal_tex_id = tex_nrm_a
+        mat_ground.roughness = 0.75
+
+        let mat_stone = vogelleiche_render.UnifiedMaterial.default(1)
+        mat_stone.albedo_tex_id = tex_alb_b
+        mat_stone.normal_tex_id = tex_nrm_b
+        mat_stone.metallic = 0.25
+        mat_stone.roughness = 0.35
+
+        let mat_canopy = vogelleiche_render.UnifiedMaterial.default(2)
+        mat_canopy.albedo_tex_id = tex_canopy
+        mat_canopy.alpha_mode = .Mask(0.5)
+        mat_canopy.double_sided = true
+
+        let mat_grass = vogelleiche_render.UnifiedMaterial.default(3)
+        mat_grass.base_color = [0.22, 0.68, 0.18, 1.0]
+        mat_grass.double_sided = true
+
+        let mat_skinned = vogelleiche_render.UnifiedMaterial.default(4)
+        mat_skinned.base_color = [0.95, 0.28, 0.18, 1.0]
+        mat_skinned.double_sided = true
+
+        let mat_beacon = vogelleiche_render.UnifiedMaterial.default(5)
+        mat_beacon.emissive = [6.5, 4.2, 1.4]
+        mat_beacon.unlit = true
+
+        scene.materials = [mat_ground, mat_stone, mat_canopy, mat_grass, mat_skinned, mat_beacon]
+        scene.meshes = [
+            ust_make_quad(7.0, 7.0, 0.0, [1.0, 1.0, 1.0, 1.0]),    // 0: ground
+            ust_make_quad(1.6, 1.6, 0.04, [1.0, 1.0, 1.0, 1.0]),   // 1: stone slab B
+            ust_make_quad(3.2, 2.5, 2.6, [1.0, 1.0, 1.0, 1.0]),    // 2: alpha-mask canopy
+            ust_make_upright_quad(0.08, 0.55, [1.0, 1.0, 1.0, 1.0]), // 3: grass blade
+            ust_make_skinned_quad(64),                               // 4: bone-64 skinned quad
+            ust_make_upright_quad(0.35, 0.7, [1.0, 1.0, 1.0, 1.0]),  // 5: HDR emissive beacon
+        ]
+
+        // Single instances for static meshes (0..4):
+        let id = vogelleiche_render.mat4_identity_array()
+        scene.instances.push(vogelleiche_render.UnifiedInstanceData.new(id, [1.0, 1.0, 1.0, 1.0], [2.0, 2.0, 0.0, 0.0]))
+        let m_stone = vogelleiche_render.mat4_to_cols_array(vogelleiche_math.Mat4.from_translation(vogelleiche_math.Vec3.new(3.4, 0.0, 0.5)))
+        scene.instances.push(vogelleiche_render.UnifiedInstanceData.new(m_stone, [1.0, 1.0, 1.0, 1.0], [2.0, 2.0, 0.0, 0.0]))
+        scene.instances.push(vogelleiche_render.UnifiedInstanceData.new(id, [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0]))
+        let m_skin = vogelleiche_render.mat4_to_cols_array(vogelleiche_math.Mat4.from_translation(vogelleiche_math.Vec3.new(-2.8, 0.0, 1.5)))
+        scene.instances.push(vogelleiche_render.UnifiedInstanceData.new(m_skin, [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0]))
+        let m_beacon = vogelleiche_render.mat4_to_cols_array(vogelleiche_math.Mat4.from_translation(vogelleiche_math.Vec3.new(2.8, 0.55, -2.4)))
+        scene.instances.push(vogelleiche_render.UnifiedInstanceData.new(m_beacon, [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0]))
+
+        // 512 GPU-instanced grass blades in 1 single draw call!
+        let grass_base_inst = scene.instances.len().to_u32()
+        for gy in 0..16 {
+            for gx in 0..32 {
+                let x = -4.2 + gx.to_f32() * 0.27
+                let z = 1.6 + gy.to_f32() * 0.22
+                let sc_y = 0.65 + ((gx * 7 + gy * 13) % 10).to_f32() * 0.09
+                let m = vogelleiche_math.Mat4.mul_mat4(
+                    vogelleiche_math.Mat4.from_translation(vogelleiche_math.Vec3.new(x, 0.0, z)),
+                    vogelleiche_math.Mat4.from_scale(vogelleiche_math.Vec3.new(1.0, sc_y, 1.0)),
+                )
+                let g_tint: f32 = 0.75 + ((gx + gy) % 5).to_f32() * 0.08
+                scene.instances.push(vogelleiche_render.UnifiedInstanceData.new(
+                    vogelleiche_render.mat4_to_cols_array(m),
+                    [0.7, g_tint, 0.6, 1.0],
+                    [1.0, 1.0, 0.0, 0.0],
+                ))
+            }
+        }
+
+        // 65 bones (indices 0..64) initialized to identity for Pose A.
+        let bones_a: Vec<[f32; 16]> = []
+        for _bi in 0..65 {
+            bones_a.push(id)
+        }
+        scene.bones = bones_a
+
+        scene.draws = [
+            vogelleiche_render.UnifiedDrawItem { mesh_idx: 0, material_idx: 0, instance_offset: 0, instance_count: 1, bone_offset: 0, skin_enabled: false, casts_shadows: false, visible: true },
+            vogelleiche_render.UnifiedDrawItem { mesh_idx: 1, material_idx: 1, instance_offset: 1, instance_count: 1, bone_offset: 0, skin_enabled: false, casts_shadows: true, visible: true },
+            vogelleiche_render.UnifiedDrawItem { mesh_idx: 2, material_idx: 2, instance_offset: 2, instance_count: 1, bone_offset: 0, skin_enabled: false, casts_shadows: true, visible: true },
+            vogelleiche_render.UnifiedDrawItem { mesh_idx: 4, material_idx: 4, instance_offset: 3, instance_count: 1, bone_offset: 0, skin_enabled: true, casts_shadows: true, visible: true },
+            vogelleiche_render.UnifiedDrawItem { mesh_idx: 5, material_idx: 5, instance_offset: 4, instance_count: 1, bone_offset: 0, skin_enabled: false, casts_shadows: false, visible: true },
+            vogelleiche_render.UnifiedDrawItem { mesh_idx: 3, material_idx: 3, instance_offset: grass_base_inst, instance_count: 512, bone_offset: 0, skin_enabled: false, casts_shadows: false, visible: true },
+        ]
+
+        // Render Pose A (without custom overlay) to measure shadow/skinning/bloom deltas.
+        let (img_a, stats_a) = ctx.render_unified_scene_offscreen(scene)?
+        assert(img_a.len() == 160 * 120 * 4)
+        assert(stats_a.main_draws == 6)
+        assert(stats_a.total_instances == 517) // 5 single + 512 grass in 1 draw call
+        assert(stats_a.skinned_draws == 1)
+        assert(stats_a.bloom_passes == 7) // 4 down + 3 up
+
+        // Verify HDR16F canopy dappled alpha-mask shadow on ground (with vs without CSM).
+        scene.enable_csm_shadows = false
+        let (img_noshadow, _) = ctx.render_unified_scene_offscreen(scene)?
+        scene.enable_csm_shadows = true
+        let shadow_diff = ust_count_diff_pixels(img_a.view_of(), img_noshadow.view_of(), 8)
+        assert(shadow_diff > 300)
+
+        // Verify 65-bone GPU skinning (translate bone 64 right by +2.6m).
+        scene.bones[64] = vogelleiche_render.mat4_to_cols_array(
+            vogelleiche_math.Mat4.from_translation(vogelleiche_math.Vec3.new(2.6, 0.8, 0.0)),
+        )
+        let (img_pose_b, _) = ctx.render_unified_scene_offscreen(scene)?
+        let skin_diff = ust_count_diff_pixels(img_a.view_of(), img_pose_b.view_of(), 10)
+        assert(skin_diff > 150)
+
+        // Verify shared-pass custom WGSL overlay composed inside the SAME HDR16F pass.
+        let cb = std.bytes.Bytes.with_capacity(28 * 4)
+        let ov_pts: [[f32; 7]; 4] = [
+            [-0.95, -0.95, 0.0, 0.1, 0.9, 1.0, 0.95],
+            [-0.55, -0.95, 0.0, 0.1, 0.9, 1.0, 0.95],
+            [-0.55, -0.55, 0.0, 0.1, 0.9, 1.0, 0.95],
+            [-0.95, -0.55, 0.0, 0.1, 0.9, 1.0, 0.95],
+        ]
+        for pt in ov_pts {
+            for k in 0..7 { cb.push_u32_le(std.f32.to_bits(pt[k])) }
+        }
+        scene.custom_draws = [
+            vogelleiche_render.UnifiedCustomDrawItem {
+                pipe_id: custom_pipe
+                view_ubo: []
+                globals_ubo: []
+                lights_ubo: []
+                mesh_ubo: []
+                mat_ubo: []
+                tex_bindings: []
+                tex_ids: []
+                samp_bindings: []
+                samp_tex_ids: []
+                vertex_bytes: std.bytes.Bytes.into_vec(move cb)
+                indices: [0, 1, 2, 0, 2, 3]
+            },
+        ]
+        let (img_custom, stats_c) = ctx.render_unified_scene_offscreen(scene)?
+        assert(stats_c.custom_draws == 1)
+        let custom_diff = ust_count_diff_pixels(img_pose_b.view_of(), img_custom.view_of(), 15)
+        assert(custom_diff > 200)
+
+        // Verify AgX vs ACES tonemapping difference on HDR16F emissive + sky.
+        scene.post_process.tonemap_mode = 3 // ACES
+        let (img_aces, _) = ctx.render_unified_scene_offscreen(scene)?
+        let tm_diff = ust_count_diff_pixels(img_custom.view_of(), img_aces.view_of(), 2)
+        assert(tm_diff > 1000)
+
+        // Ensure peak luminance in corner overlay and beacon is brightly lit.
+        let top_luma = ust_avg_luma_rect(img_custom.view_of(), 160, 4, 4, 24, 24)
+        assert(top_luma > 80.0)
+
+        let val_errs = ctx.validation_error_count()
+        ctx.scene_destroy_custom_pipeline(custom_pipe)?
+        ctx.scene_destroy_texture(tex_alb_a)?
+        ctx.scene_destroy_texture(tex_alb_b)?
+        ctx.scene_destroy_texture(tex_nrm_a)?
+        ctx.scene_destroy_texture(tex_nrm_b)?
+        ctx.scene_destroy_texture(tex_canopy)?
+        assert(val_errs == 0)
+    }
+}

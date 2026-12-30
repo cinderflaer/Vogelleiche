@@ -1,0 +1,870 @@
+namespace vogelleiche_render
+
+/// Byte stride of `UnifiedVertex` (`pos: vec3f`, `normal: vec3f`, `uv: vec2f`, `color: vec4f`,
+/// `joints: uvec4`, `weights: vec4f`).
+pub const UNIFIED_VERTEX_SIZE: u64 = 80
+
+/// Byte stride of `UnifiedInstanceData` (`model: mat4f`, `tint: vec4f`, `uv_params: vec4f`).
+pub const UNIFIED_INSTANCE_SIZE: u64 = 96
+
+/// Byte size of one bone skinning matrix (`mat4x4<f32>`, column-major).
+pub const UNIFIED_BONE_SIZE: u64 = 64
+
+/// Byte size of `SceneFrameUbo` (`std140`, 608 bytes).
+pub const UNIFIED_FRAME_UBO_SIZE: u64 = 608
+
+/// Maximum independent uploaded GPU textures in the unified scene pipeline.
+pub const UNIFIED_MAX_TEXTURES: u32 = 256
+
+/// Default number of directional CSM shadow cascades.
+pub const UNIFIED_CSM_CASCADES: u32 = 4
+
+/// Default per-cascade CSM shadow atlas resolution.
+pub const UNIFIED_CSM_RES: u32 = 2048
+
+/// Standard skeleton bone count supported per skinned mesh in the unified scene graph.
+pub const UNIFIED_MAX_BONES: u32 = 65
+
+// Material push-constant flags matching `spirv_scene_pbr.blood`.
+pub const UNIFIED_MAT_FLAG_HAS_ALBEDO: u32 = 1
+pub const UNIFIED_MAT_FLAG_HAS_NORMAL: u32 = 2
+pub const UNIFIED_MAT_FLAG_HAS_MR: u32 = 4
+pub const UNIFIED_MAT_FLAG_HAS_EMISSIVE: u32 = 8
+pub const UNIFIED_MAT_FLAG_UNLIT: u32 = 16
+pub const UNIFIED_MAT_FLAG_RECEIVE_SHADOWS: u32 = 32
+
+/// Alpha mode matching Bevy `AlphaMode` for the unified multi-pass pipeline.
+@derive(Copy, Eq)
+pub enum UnifiedAlphaMode {
+    Opaque
+    Mask(f32)
+    Blend
+}
+
+/// Returns the fragment discard cutoff (`<= 0.0` disables `OpKill`).
+pub fn UnifiedAlphaMode.cutoff(m: UnifiedAlphaMode) -> f32 {
+    match m {
+        .Mask(c) => c
+        _ => 0.0
+    }
+}
+
+/// Interleaved 80-byte vertex supporting PBR, cotangent-frame normal mapping, and 4-weight LBS skinning.
+@derive(Copy, Eq)
+pub struct UnifiedVertex {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+    pub color: [f32; 4]
+    pub joints: [u32; 4]
+    pub weights: [f32; 4]
+}
+
+/// Constructs an unskinned `UnifiedVertex` with zero bone weights.
+pub fn UnifiedVertex.rigid(
+    pos: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+    color: [f32; 4],
+) -> UnifiedVertex {
+    UnifiedVertex {
+        pos
+        normal
+        uv
+        color
+        joints: [0, 0, 0, 0]
+        weights: [0.0, 0.0, 0.0, 0.0]
+    }
+}
+
+/// Constructs a skinned `UnifiedVertex` referencing up to 4 bone indices in `0..65`.
+pub fn UnifiedVertex.skinned(
+    pos: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+    color: [f32; 4],
+    joints: [u32; 4],
+    weights: [f32; 4],
+) -> UnifiedVertex {
+    UnifiedVertex { pos, normal, uv, color, joints, weights }
+}
+
+priv fn usg_push_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn usg_push_mat4(mut b: std.bytes.Bytes, m: [f32; 16]) {
+    for i in 0..16 {
+        usg_push_f32(mut b, m[i])
+    }
+}
+
+/// Converts a `vogelleiche_math.Mat4` into column-major `[f32; 16]`.
+pub fn mat4_to_cols_array(m: vogelleiche_math.Mat4) -> [f32; 16] {
+    [
+        m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w,
+        m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w,
+        m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w,
+        m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w,
+    ]
+}
+
+/// Returns the identity column-major 4x4 matrix.
+pub fn mat4_identity_array() -> [f32; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+/// Serializes `UnifiedVertex` into 80 little-endian bytes.
+pub fn UnifiedVertex.write_bytes(v: UnifiedVertex, mut b: std.bytes.Bytes) {
+    usg_push_f32(mut b, v.pos[0])
+    usg_push_f32(mut b, v.pos[1])
+    usg_push_f32(mut b, v.pos[2])
+    usg_push_f32(mut b, v.normal[0])
+    usg_push_f32(mut b, v.normal[1])
+    usg_push_f32(mut b, v.normal[2])
+    usg_push_f32(mut b, v.uv[0])
+    usg_push_f32(mut b, v.uv[1])
+    usg_push_f32(mut b, v.color[0])
+    usg_push_f32(mut b, v.color[1])
+    usg_push_f32(mut b, v.color[2])
+    usg_push_f32(mut b, v.color[3])
+    b.push_u32_le(v.joints[0])
+    b.push_u32_le(v.joints[1])
+    b.push_u32_le(v.joints[2])
+    b.push_u32_le(v.joints[3])
+    usg_push_f32(mut b, v.weights[0])
+    usg_push_f32(mut b, v.weights[1])
+    usg_push_f32(mut b, v.weights[2])
+    usg_push_f32(mut b, v.weights[3])
+}
+
+/// Encodes a slice of `UnifiedVertex` into a packed byte buffer.
+pub fn pack_unified_vertices(verts: [UnifiedVertex]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(verts.len() * UNIFIED_VERTEX_SIZE)
+    for v in verts {
+        v.write_bytes(mut b)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Per-instance GPU SSBO element (`96` bytes std430).
+@derive(Copy, Eq)
+pub struct UnifiedInstanceData {
+    pub model: [f32; 16]
+    pub tint: [f32; 4]
+    pub uv_params: [f32; 4] // (scale_x, scale_y, offset_x, offset_y)
+}
+
+/// Constructs an instance with the given transform matrix, white tint, and unit UV scale.
+pub fn UnifiedInstanceData.from_mat4(m: vogelleiche_math.Mat4) -> UnifiedInstanceData {
+    UnifiedInstanceData {
+        model: mat4_to_cols_array(m)
+        tint: [1.0, 1.0, 1.0, 1.0]
+        uv_params: [1.0, 1.0, 0.0, 0.0]
+    }
+}
+
+/// Constructs an instance with explicit transform, tint RGBA, and UV scale/offset.
+pub fn UnifiedInstanceData.new(
+    model: [f32; 16],
+    tint: [f32; 4],
+    uv_params: [f32; 4],
+) -> UnifiedInstanceData {
+    UnifiedInstanceData { model, tint, uv_params }
+}
+
+/// Serializes `UnifiedInstanceData` into 96 little-endian bytes.
+pub fn UnifiedInstanceData.write_bytes(inst: UnifiedInstanceData, mut b: std.bytes.Bytes) {
+    usg_push_mat4(mut b, inst.model)
+    for i in 0..4 { usg_push_f32(mut b, inst.tint[i]) }
+    for i in 0..4 { usg_push_f32(mut b, inst.uv_params[i]) }
+}
+
+/// Encodes a slice of `UnifiedInstanceData` into a packed byte buffer.
+pub fn pack_unified_instances(instances: [UnifiedInstanceData]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(instances.len() * UNIFIED_INSTANCE_SIZE)
+    for inst in instances {
+        inst.write_bytes(mut b)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes a slice of bone matrices (`[f32; 16]`) into packed std430 bytes.
+pub fn pack_unified_bones(bones: [[f32; 16]]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(bones.len() * UNIFIED_BONE_SIZE)
+    for m in bones {
+        usg_push_mat4(mut b, m)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Per-material PBR descriptor supporting 4 independent uploaded GPU textures.
+@derive(Copy, Eq)
+pub struct UnifiedMaterial {
+    pub id: u32
+    pub base_color: [f32; 4]
+    pub metallic: f32
+    pub roughness: f32
+    pub emissive: [f32; 3]
+    pub uv_scale: f32
+    pub alpha_mode: UnifiedAlphaMode
+    pub albedo_tex_id: u32
+    pub normal_tex_id: u32
+    pub mr_tex_id: u32
+    pub emissive_tex_id: u32
+    pub double_sided: bool
+    pub unlit: bool
+    pub receive_shadows: bool
+}
+
+/// Default matte dielectric PBR material with unbound fallback texture slots.
+pub fn UnifiedMaterial.default(id: u32) -> UnifiedMaterial {
+    UnifiedMaterial {
+        id
+        base_color: [1.0, 1.0, 1.0, 1.0]
+        metallic: 0.0
+        roughness: 0.5
+        emissive: [0.0, 0.0, 0.0]
+        uv_scale: 1.0
+        alpha_mode: .Opaque
+        albedo_tex_id: 0
+        normal_tex_id: 0
+        mr_tex_id: 0
+        emissive_tex_id: 0
+        double_sided: false
+        unlit: false
+        receive_shadows: true
+    }
+}
+
+/// Computes material push-constant flags matching `spirv_scene_pbr.blood`.
+pub fn UnifiedMaterial.flags(m: UnifiedMaterial) -> u32 {
+    let f: u32 = 0
+    if m.albedo_tex_id != 0 { f = f | UNIFIED_MAT_FLAG_HAS_ALBEDO }
+    if m.normal_tex_id != 0 { f = f | UNIFIED_MAT_FLAG_HAS_NORMAL }
+    if m.mr_tex_id != 0 { f = f | UNIFIED_MAT_FLAG_HAS_MR }
+    if m.emissive_tex_id != 0 { f = f | UNIFIED_MAT_FLAG_HAS_EMISSIVE }
+    if m.unlit { f = f | UNIFIED_MAT_FLAG_UNLIT }
+    if m.receive_shadows { f = f | UNIFIED_MAT_FLAG_RECEIVE_SHADOWS }
+    f
+}
+
+/// Packed GPU mesh stored inside a `UnifiedScenePacket`.
+pub struct UnifiedMeshData {
+    pub id: u32
+    pub vertex_bytes: Vec<u8>
+    pub indices: Vec<u32>
+}
+
+/// Camera parameters for the unified HDR16F scene graph.
+@derive(Copy, Eq)
+pub struct UnifiedCamera {
+    pub position: vogelleiche_math.Vec3
+    pub target: vogelleiche_math.Vec3
+    pub up: vogelleiche_math.Vec3
+    pub fov_y_radians: f32
+    pub aspect: f32
+    pub near: f32
+    pub far: f32
+    pub time_seconds: f32
+}
+
+pub fn UnifiedCamera.look_at(
+    position: vogelleiche_math.Vec3,
+    target: vogelleiche_math.Vec3,
+    aspect: f32,
+) -> UnifiedCamera {
+    UnifiedCamera {
+        position
+        target
+        up: vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+        fov_y_radians: 0.9
+        aspect
+        near: 0.1
+        far: 200.0
+        time_seconds: 0.0
+    }
+}
+
+/// Directional sun light with 4-cascade CSM shadow configuration.
+@derive(Copy, Eq)
+pub struct UnifiedDirectionalLight {
+    pub direction_to_light: vogelleiche_math.Vec3
+    pub color: [f32; 3]
+    pub intensity: f32
+    pub ambient_strength: f32
+    pub casts_shadows: bool
+    pub shadow_bias: f32
+    pub shadow_strength: f32
+    pub pcf_radius_texels: f32
+    pub cascade_splits: [f32; 4]
+}
+
+pub fn UnifiedDirectionalLight.default() -> UnifiedDirectionalLight {
+    UnifiedDirectionalLight {
+        direction_to_light: vogelleiche_math.Vec3.new(0.45, 0.78, 0.42).normalize_or_zero()
+        color: [1.0, 0.96, 0.88]
+        intensity: 3.2
+        ambient_strength: 0.18
+        casts_shadows: true
+        shadow_bias: 0.0025
+        shadow_strength: 0.95
+        pcf_radius_texels: 1.8
+        cascade_splits: [8.0, 22.0, 55.0, 140.0]
+    }
+}
+
+/// Point light evaluated in Pass 3 Cook-Torrance GGX PBR.
+@derive(Copy, Eq)
+pub struct UnifiedPointLight {
+    pub position: vogelleiche_math.Vec3
+    pub radius: f32
+    pub color: [f32; 3]
+    pub intensity: f32
+}
+
+pub fn UnifiedPointLight.default() -> UnifiedPointLight {
+    UnifiedPointLight {
+        position: vogelleiche_math.Vec3.new(0.0, 4.0, 0.0)
+        radius: 10.0
+        color: [1.0, 0.85, 0.65]
+        intensity: 0.0
+    }
+}
+
+/// Procedural Rayleigh/Mie sky + aerial perspective fog parameters.
+@derive(Copy, Eq)
+pub struct UnifiedAtmosphere {
+    pub zenith_color: [f32; 3]
+    pub sky_exposure: f32
+    pub horizon_color: [f32; 3]
+    pub mie_turbidity: f32
+    pub fog_color: [f32; 3]
+    pub fog_density: f32
+}
+
+pub fn UnifiedAtmosphere.default() -> UnifiedAtmosphere {
+    UnifiedAtmosphere {
+        zenith_color: [0.10, 0.28, 0.68]
+        sky_exposure: 1.25
+        horizon_color: [0.64, 0.76, 0.90]
+        mie_turbidity: 2.0
+        fog_color: [0.58, 0.70, 0.86]
+        fog_density: 0.004
+    }
+}
+
+/// Draw item submitted across Depth Prepass, 4x CSM Shadow Atlas, and Main HDR16F PBR Pass.
+@derive(Copy, Eq)
+pub struct UnifiedDrawItem {
+    pub mesh_idx: u32
+    pub material_idx: u32
+    pub instance_offset: u32
+    pub instance_count: u32
+    pub bone_offset: u32
+    pub skin_enabled: bool
+    pub casts_shadows: bool
+    pub visible: bool
+}
+
+/// Custom WGSL material draw composed inside the SAME Pass 3 HDR16F + Depth32F render pass.
+pub struct UnifiedCustomDrawItem {
+    pub pipe_id: u32
+    pub view_ubo: Vec<u8>
+    pub globals_ubo: Vec<u8>
+    pub lights_ubo: Vec<u8>
+    pub mesh_ubo: Vec<u8>
+    pub mat_ubo: Vec<u8>
+    pub tex_bindings: Vec<u32>
+    pub tex_ids: Vec<u32>
+    pub samp_bindings: Vec<u32>
+    pub samp_tex_ids: Vec<u32>
+    pub vertex_bytes: Vec<u8>
+    pub indices: Vec<u32>
+}
+
+/// Complete frame description consumed by the unified multi-pass Vulkan render graph.
+pub struct UnifiedScenePacket {
+    pub width: u32
+    pub height: u32
+    pub camera: UnifiedCamera
+    pub sun: UnifiedDirectionalLight
+    pub point_light: UnifiedPointLight
+    pub atmosphere: UnifiedAtmosphere
+    pub post_process: AaaPostProcessParams
+    pub materials: Vec<UnifiedMaterial>
+    pub meshes: Vec<UnifiedMeshData>
+    pub instances: Vec<UnifiedInstanceData>
+    pub bones: Vec<[f32; 16]>
+    pub draws: Vec<UnifiedDrawItem>
+    pub custom_draws: Vec<UnifiedCustomDrawItem>
+    pub enable_depth_prepass: bool
+    pub enable_csm_shadows: bool
+    pub enable_sky: bool
+    pub enable_bloom: bool
+}
+
+/// Builds a fresh empty `UnifiedScenePacket` with sensible defaults.
+pub fn UnifiedScenePacket.new(width: u32, height: u32) -> UnifiedScenePacket {
+    let aspect = if height > 0 { width.to_f32() / height.to_f32() } else { 1.0 }
+    UnifiedScenePacket {
+        width
+        height
+        camera: UnifiedCamera.look_at(
+            vogelleiche_math.Vec3.new(0.0, 3.0, 8.0),
+            vogelleiche_math.Vec3.new(0.0, 0.5, 0.0),
+            aspect,
+        )
+        sun: UnifiedDirectionalLight.default()
+        point_light: UnifiedPointLight.default()
+        atmosphere: UnifiedAtmosphere.default()
+        post_process: AaaPostProcessParams.default()
+        materials: []
+        meshes: []
+        instances: []
+        bones: [mat4_identity_array()]
+        draws: []
+        custom_draws: []
+        enable_depth_prepass: true
+        enable_csm_shadows: true
+        enable_sky: true
+        enable_bloom: true
+    }
+}
+
+/// Computes camera view-projection matrix (Vulkan RH clip depth `0..1`, Y-flip for Vulkan screen).
+pub fn compute_vulkan_view_proj(cam: UnifiedCamera) -> vogelleiche_math.Mat4 {
+    let proj = vogelleiche_math.Mat4.perspective_rh(cam.fov_y_radians, cam.aspect, cam.near, cam.far)
+    // Flip Y for Vulkan NDC convention where +Y points down.
+    let flipped = vogelleiche_math.Mat4.from_cols(
+        proj.x_axis,
+        vogelleiche_math.Vec4.new(-proj.y_axis.x, -proj.y_axis.y, -proj.y_axis.z, -proj.y_axis.w),
+        proj.z_axis,
+        proj.w_axis,
+    )
+    let view = vogelleiche_math.Mat4.look_at_rh(cam.position, cam.target, cam.up)
+    vogelleiche_math.Mat4.mul_mat4(flipped, view)
+}
+
+priv fn usg_build_ortho_cascade(
+    center: vogelleiche_math.Vec3,
+    sun_dir: vogelleiche_math.Vec3,
+    radius: f32,
+    atlas_res: u32,
+) -> [f32; 16] {
+    let up_ref = if std.f32.abs(sun_dir.y) > 0.95 {
+        vogelleiche_math.Vec3.new(0.0, 0.0, 1.0)
+    } else {
+        vogelleiche_math.Vec3.new(0.0, 1.0, 0.0)
+    }
+    let eye = center.add(sun_dir.mul_scalar(radius * 2.5))
+    let view = vogelleiche_math.Mat4.look_at_rh(eye, center, up_ref)
+    // Texel-snap light-space origin to suppress shadow shimmering.
+    let res_f = if atlas_res > 0 { atlas_res.to_f32() } else { 2048.0 }
+    let world_per_texel = (radius * 2.0) / res_f
+    let ls = vogelleiche_math.Mat4.mul_vec4(
+        view,
+        vogelleiche_math.Vec4.new(center.x, center.y, center.z, 1.0),
+    )
+    let snapped_x = std.f32.floor(ls.x / world_per_texel) * world_per_texel
+    let snapped_y = std.f32.floor(ls.y / world_per_texel) * world_per_texel
+    let left = snapped_x - radius
+    let right = snapped_x + radius
+    let bottom = snapped_y - radius
+    let top = snapped_y + radius
+    let proj = vogelleiche_math.Mat4.orthographic_rh(left, right, bottom, top, 0.1, radius * 6.0)
+    let vp = vogelleiche_math.Mat4.mul_mat4(proj, view)
+    mat4_to_cols_array(vp)
+}
+
+/// Computes 4 cascade light-space orthographic view-projection matrices from camera frustum slices.
+pub fn compute_4_cascade_matrices(
+    cam: UnifiedCamera,
+    sun_dir_to_light: vogelleiche_math.Vec3,
+    splits: [f32; 4],
+    atlas_res: u32,
+) -> ([[f32; 16]; 4], [f32; 4]) {
+    let sun_dir = sun_dir_to_light.normalize_or_zero()
+    let fwd = cam.target.sub(cam.position).normalize_or_zero()
+    let tan_half = std.f32.tan(cam.fov_y_radians * 0.5)
+    let aspect = if cam.aspect > 0.01 { cam.aspect } else { 1.0 }
+    let diag = std.f32.sqrt(1.0 + tan_half * tan_half * (1.0 + aspect * aspect))
+    let near_d = cam.near
+    let c0_center = cam.position.add(fwd.mul_scalar((near_d + splits[0]) * 0.5))
+    let c1_center = cam.position.add(fwd.mul_scalar((splits[0] + splits[1]) * 0.5))
+    let c2_center = cam.position.add(fwd.mul_scalar((splits[1] + splits[2]) * 0.5))
+    let c3_center = cam.position.add(fwd.mul_scalar((splits[2] + splits[3]) * 0.5))
+    let r0 = std.f32.max(splits[0] * diag * 0.72, 4.0)
+    let r1 = std.f32.max(splits[1] * diag * 0.72, 10.0)
+    let r2 = std.f32.max(splits[2] * diag * 0.72, 24.0)
+    let r3 = std.f32.max(splits[3] * diag * 0.72, 60.0)
+    let mats: [[f32; 16]; 4] = [
+        usg_build_ortho_cascade(c0_center, sun_dir, r0, atlas_res),
+        usg_build_ortho_cascade(c1_center, sun_dir, r1, atlas_res),
+        usg_build_ortho_cascade(c2_center, sun_dir, r2, atlas_res),
+        usg_build_ortho_cascade(c3_center, sun_dir, r3, atlas_res),
+    ]
+    (mats, splits)
+}
+
+/// Serializes the complete 608-byte std140 `SceneFrameUbo` consumed by Passes 1, 2, and 3.
+pub fn UnifiedScenePacket.to_frame_ubo_bytes(p: UnifiedScenePacket) -> Vec<u8> {
+    let vp_mat = compute_vulkan_view_proj(p.camera)
+    let inv_vp_mat = vogelleiche_math.Mat4.inverse(vp_mat)
+    let fwd = p.camera.target.sub(p.camera.position).normalize_or_zero()
+    let right = vogelleiche_math.Vec3.cross(fwd, p.camera.up).normalize_or_zero()
+    let up = vogelleiche_math.Vec3.cross(right, fwd).normalize_or_zero()
+    let inv_w = if p.width > 0 { 1.0 / p.width.to_f32() } else { 1.0 }
+    let inv_h = if p.height > 0 { 1.0 / p.height.to_f32() } else { 1.0 }
+    let tan_half_fov = std.f32.tan(p.camera.fov_y_radians * 0.5)
+    let sun_dir = p.sun.direction_to_light.normalize_or_zero()
+    let (cascades, splits) = compute_4_cascade_matrices(
+        p.camera,
+        sun_dir,
+        p.sun.cascade_splits,
+        UNIFIED_CSM_RES,
+    )
+    let shadow_strength: f32 = if p.enable_csm_shadows && p.sun.casts_shadows {
+        p.sun.shadow_strength
+    } else {
+        0.0
+    }
+
+    let b = std.bytes.Bytes.with_capacity(UNIFIED_FRAME_UBO_SIZE)
+    usg_push_mat4(mut b, mat4_to_cols_array(vp_mat))     // 0
+    usg_push_mat4(mut b, mat4_to_cols_array(inv_vp_mat)) // 64
+    // cam_pos + time (128)
+    usg_push_f32(mut b, p.camera.position.x)
+    usg_push_f32(mut b, p.camera.position.y)
+    usg_push_f32(mut b, p.camera.position.z)
+    usg_push_f32(mut b, p.camera.time_seconds)
+    // sun_dir + sun_intensity (144)
+    usg_push_f32(mut b, sun_dir.x)
+    usg_push_f32(mut b, sun_dir.y)
+    usg_push_f32(mut b, sun_dir.z)
+    usg_push_f32(mut b, p.sun.intensity)
+    // sun_col + ambient_strength (160)
+    usg_push_f32(mut b, p.sun.color[0])
+    usg_push_f32(mut b, p.sun.color[1])
+    usg_push_f32(mut b, p.sun.color[2])
+    usg_push_f32(mut b, p.sun.ambient_strength)
+    // pt_pos + pt_radius (176)
+    usg_push_f32(mut b, p.point_light.position.x)
+    usg_push_f32(mut b, p.point_light.position.y)
+    usg_push_f32(mut b, p.point_light.position.z)
+    usg_push_f32(mut b, p.point_light.radius)
+    // pt_col + pt_intensity (192)
+    usg_push_f32(mut b, p.point_light.color[0])
+    usg_push_f32(mut b, p.point_light.color[1])
+    usg_push_f32(mut b, p.point_light.color[2])
+    usg_push_f32(mut b, p.point_light.intensity)
+    // fog_col + fog_density (208)
+    usg_push_f32(mut b, p.atmosphere.fog_color[0])
+    usg_push_f32(mut b, p.atmosphere.fog_color[1])
+    usg_push_f32(mut b, p.atmosphere.fog_color[2])
+    usg_push_f32(mut b, p.atmosphere.fog_density)
+    // sky_zenith + sky_exposure (224)
+    usg_push_f32(mut b, p.atmosphere.zenith_color[0])
+    usg_push_f32(mut b, p.atmosphere.zenith_color[1])
+    usg_push_f32(mut b, p.atmosphere.zenith_color[2])
+    usg_push_f32(mut b, p.atmosphere.sky_exposure)
+    // sky_horizon + mie_turbidity (240)
+    usg_push_f32(mut b, p.atmosphere.horizon_color[0])
+    usg_push_f32(mut b, p.atmosphere.horizon_color[1])
+    usg_push_f32(mut b, p.atmosphere.horizon_color[2])
+    usg_push_f32(mut b, p.atmosphere.mie_turbidity)
+    // cascade_splits (256)
+    usg_push_f32(mut b, splits[0])
+    usg_push_f32(mut b, splits[1])
+    usg_push_f32(mut b, splits[2])
+    usg_push_f32(mut b, splits[3])
+    // shadow_params (272)
+    usg_push_f32(mut b, p.sun.shadow_bias)
+    usg_push_f32(mut b, 1.0 / UNIFIED_CSM_RES.to_f32())
+    usg_push_f32(mut b, shadow_strength)
+    usg_push_f32(mut b, p.sun.pcf_radius_texels)
+    // screen_params (288)
+    usg_push_f32(mut b, inv_w)
+    usg_push_f32(mut b, inv_h)
+    usg_push_f32(mut b, tan_half_fov)
+    usg_push_f32(mut b, p.camera.aspect)
+    // cam_fwd, cam_right, cam_up (304, 320, 336)
+    usg_push_f32(mut b, fwd.x); usg_push_f32(mut b, fwd.y); usg_push_f32(mut b, fwd.z); usg_push_f32(mut b, 0.0)
+    usg_push_f32(mut b, right.x); usg_push_f32(mut b, right.y); usg_push_f32(mut b, right.z); usg_push_f32(mut b, 0.0)
+    usg_push_f32(mut b, up.x); usg_push_f32(mut b, up.y); usg_push_f32(mut b, up.z); usg_push_f32(mut b, 0.0)
+    // cascade_vp[0..4] (352..608)
+    usg_push_mat4(mut b, cascades[0])
+    usg_push_mat4(mut b, cascades[1])
+    usg_push_mat4(mut b, cascades[2])
+    usg_push_mat4(mut b, cascades[3])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// GPU telemetry returned from executing the unified multi-pass render graph.
+@derive(Copy, Eq)
+pub struct UnifiedSceneGpuStats {
+    pub depth_prepass_draws: u32
+    pub csm_draws: u32
+    pub main_draws: u32
+    pub custom_draws: u32
+    pub total_instances: u32
+    pub skinned_draws: u32
+    pub bloom_passes: u32
+    pub gpu_time_us: u64
+}
+
+/// Zero-initialized `UnifiedSceneGpuStats`.
+pub fn UnifiedSceneGpuStats.zero() -> UnifiedSceneGpuStats {
+    UnifiedSceneGpuStats {
+        depth_prepass_draws: 0
+        csm_draws: 0
+        main_draws: 0
+        custom_draws: 0
+        total_instances: 0
+        skinned_draws: 0
+        bloom_passes: 0
+        gpu_time_us: 0
+    }
+}
+
+/// ECS component identifiers used by `extract_unified_scene_from_world`.
+@derive(Copy, Eq)
+pub struct UnifiedSceneComponentIds {
+    pub mesh3d: vogelleiche_ecs.component.ComponentId
+    pub material: vogelleiche_ecs.component.ComponentId
+    pub transform: vogelleiche_ecs.component.ComponentId
+    pub camera3d: vogelleiche_ecs.component.ComponentId
+    pub directional_light: vogelleiche_ecs.component.ComponentId
+    pub atmosphere: vogelleiche_ecs.component.ComponentId
+    pub bloom: vogelleiche_ecs.component.ComponentId
+}
+
+/// Result of extracting an ECS `World` into a GPU-ready `UnifiedScenePacket`.
+pub struct UnifiedSceneExtraction {
+    pub packet: UnifiedScenePacket
+    pub extracted_entities: u32
+    pub opaque_draws: u32
+    pub alpha_mask_draws: u32
+    pub blend_draws: u32
+}
+
+/// Serialized ECS component binding a `GlobalTransform` entity to a mesh & material index.
+@derive(Copy, Eq)
+pub struct ExtractedMeshRef {
+    pub mesh_idx: u32
+    pub material_idx: u32
+    pub casts_shadows: bool
+    pub visible: bool
+}
+
+/// Encodes `ExtractedMeshRef` to 12 little-endian bytes for ECS storage.
+pub fn ExtractedMeshRef.to_bytes(r: ExtractedMeshRef) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_u32_le(r.mesh_idx)
+    b.push_u32_le(r.material_idx)
+    b.push_u32_le((if r.casts_shadows { 1 } else { 0 }) | (if r.visible { 2 } else { 0 }))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `ExtractedMeshRef` from ECS component bytes.
+pub fn ExtractedMeshRef.from_bytes(bytes: [u8]) -> Option<ExtractedMeshRef> {
+    if bytes.len() < 12 {
+        return .None
+    }
+    let flags = std.bytes.load_u32_le(bytes, 8)
+    .Some(ExtractedMeshRef {
+        mesh_idx: std.bytes.load_u32_le(bytes, 0)
+        material_idx: std.bytes.load_u32_le(bytes, 4)
+        casts_shadows: (flags & 1) != 0
+        visible: (flags & 2) != 0
+    })
+}
+
+/// Encodes a `UnifiedCamera` to 56 little-endian bytes for ECS storage.
+pub fn UnifiedCamera.to_bytes(c: UnifiedCamera) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(56)
+    usg_push_f32(mut b, c.position.x); usg_push_f32(mut b, c.position.y); usg_push_f32(mut b, c.position.z)
+    usg_push_f32(mut b, c.target.x); usg_push_f32(mut b, c.target.y); usg_push_f32(mut b, c.target.z)
+    usg_push_f32(mut b, c.up.x); usg_push_f32(mut b, c.up.y); usg_push_f32(mut b, c.up.z)
+    usg_push_f32(mut b, c.fov_y_radians)
+    usg_push_f32(mut b, c.aspect)
+    usg_push_f32(mut b, c.near)
+    usg_push_f32(mut b, c.far)
+    usg_push_f32(mut b, c.time_seconds)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn usg_load_f32(bytes: [u8], off: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, off))
+}
+
+/// Decodes a `UnifiedCamera` from ECS component bytes.
+pub fn UnifiedCamera.from_bytes(bytes: [u8]) -> Option<UnifiedCamera> {
+    if bytes.len() < 56 {
+        return .None
+    }
+    .Some(UnifiedCamera {
+        position: vogelleiche_math.Vec3.new(usg_load_f32(bytes, 0), usg_load_f32(bytes, 4), usg_load_f32(bytes, 8))
+        target: vogelleiche_math.Vec3.new(usg_load_f32(bytes, 12), usg_load_f32(bytes, 16), usg_load_f32(bytes, 20))
+        up: vogelleiche_math.Vec3.new(usg_load_f32(bytes, 24), usg_load_f32(bytes, 28), usg_load_f32(bytes, 32))
+        fov_y_radians: usg_load_f32(bytes, 36)
+        aspect: usg_load_f32(bytes, 40)
+        near: usg_load_f32(bytes, 44)
+        far: usg_load_f32(bytes, 48)
+        time_seconds: usg_load_f32(bytes, 52)
+    })
+}
+
+/// Encodes a `UnifiedDirectionalLight` to 48 little-endian bytes for ECS storage.
+pub fn UnifiedDirectionalLight.to_bytes(l: UnifiedDirectionalLight) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(48)
+    usg_push_f32(mut b, l.direction_to_light.x)
+    usg_push_f32(mut b, l.direction_to_light.y)
+    usg_push_f32(mut b, l.direction_to_light.z)
+    usg_push_f32(mut b, l.color[0])
+    usg_push_f32(mut b, l.color[1])
+    usg_push_f32(mut b, l.color[2])
+    usg_push_f32(mut b, l.intensity)
+    usg_push_f32(mut b, l.ambient_strength)
+    usg_push_f32(mut b, l.shadow_bias)
+    usg_push_f32(mut b, l.shadow_strength)
+    usg_push_f32(mut b, l.pcf_radius_texels)
+    b.push_u32_le(if l.casts_shadows { 1 } else { 0 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes a `UnifiedDirectionalLight` from ECS component bytes.
+pub fn UnifiedDirectionalLight.from_bytes(bytes: [u8]) -> Option<UnifiedDirectionalLight> {
+    if bytes.len() < 48 {
+        return .None
+    }
+    .Some(UnifiedDirectionalLight {
+        direction_to_light: vogelleiche_math.Vec3.new(
+            usg_load_f32(bytes, 0),
+            usg_load_f32(bytes, 4),
+            usg_load_f32(bytes, 8),
+        ).normalize_or_zero()
+        color: [usg_load_f32(bytes, 12), usg_load_f32(bytes, 16), usg_load_f32(bytes, 20)]
+        intensity: usg_load_f32(bytes, 24)
+        ambient_strength: usg_load_f32(bytes, 28)
+        shadow_bias: usg_load_f32(bytes, 32)
+        shadow_strength: usg_load_f32(bytes, 36)
+        pcf_radius_texels: usg_load_f32(bytes, 40)
+        casts_shadows: std.bytes.load_u32_le(bytes, 44) != 0
+        cascade_splits: [8.0, 22.0, 55.0, 140.0]
+    })
+}
+
+/// Extracts `Camera3d`, `DirectionalLight`, `Atmosphere`, `Bloom`, and `Mesh3d`/`StandardMaterial`
+/// entities from an ECS `World` into a sorted, GPU-ready `UnifiedScenePacket`.
+pub fn extract_unified_scene_from_world(
+    world: vogelleiche_ecs.world.World,
+    ids: UnifiedSceneComponentIds,
+    move meshes: Vec<UnifiedMeshData>,
+    move materials: Vec<UnifiedMaterial>,
+    width: u32,
+    height: u32,
+) -> UnifiedSceneExtraction {
+    let pkt = UnifiedScenePacket.new(width, height)
+    pkt.meshes = meshes
+    pkt.materials = materials
+
+    // Extract active camera if present.
+    let cams = world.query_entities(.with(ids.camera3d))
+    if cams.len() > 0 {
+        if world.get_component(cams[0], ids.camera3d) is .Some(cb) {
+            if UnifiedCamera.from_bytes(cb.view_of()) is .Some(c) {
+                pkt.camera = c
+            }
+        }
+    }
+
+    // Extract primary directional light if present.
+    let suns = world.query_entities(.with(ids.directional_light))
+    if suns.len() > 0 {
+        if world.get_component(suns[0], ids.directional_light) is .Some(sb) {
+            if UnifiedDirectionalLight.from_bytes(sb.view_of()) is .Some(l) {
+                pkt.sun = l
+            }
+        }
+    }
+
+    // Extract atmosphere toggle/exposure override if stored as resource.
+    if world.get_resource(ids.atmosphere) is .Some(ab) {
+        if ab.len() >= 16 {
+            pkt.atmosphere.sky_exposure = usg_load_f32(ab.view_of(), 0)
+            pkt.atmosphere.mie_turbidity = usg_load_f32(ab.view_of(), 4)
+            pkt.atmosphere.fog_density = usg_load_f32(ab.view_of(), 8)
+            pkt.enable_sky = usg_load_f32(ab.view_of(), 12) > 0.5
+        }
+    }
+
+    // Extract bloom parameters if stored as resource.
+    if world.get_resource(ids.bloom) is .Some(bb) {
+        if bb.len() >= 16 {
+            pkt.post_process.bloom_intensity = usg_load_f32(bb.view_of(), 0)
+            pkt.post_process.bloom_threshold = usg_load_f32(bb.view_of(), 4)
+            pkt.post_process.bloom_softness = usg_load_f32(bb.view_of(), 8)
+            pkt.enable_bloom = usg_load_f32(bb.view_of(), 12) > 0.5
+        }
+    }
+
+    let opaque_draws: Vec<UnifiedDrawItem> = []
+    let mask_draws: Vec<UnifiedDrawItem> = []
+    let blend_draws: Vec<UnifiedDrawItem> = []
+    let entities = world.query_entities(.with(ids.mesh3d))
+    let extracted_count: u32 = 0
+
+    for ent in entities {
+        let .Some(mb) = world.get_component(ent, ids.mesh3d) else { continue }
+        let .Some(mref) = ExtractedMeshRef.from_bytes(mb.view_of()) else { continue }
+        if !mref.visible { continue }
+        if mref.mesh_idx.to_u64() >= pkt.meshes.len() || mref.material_idx.to_u64() >= pkt.materials.len() {
+            continue
+        }
+        let model = mat4_identity_array()
+        if world.get_component(ent, ids.transform) is .Some(tb) {
+            if vogelleiche_transform.GlobalTransform.from_bytes(tb.view_of()) is .Some(gt) {
+                model = mat4_to_cols_array(gt.to_matrix())
+            }
+        }
+        let inst_off = pkt.instances.len().to_u32()
+        pkt.instances.push(UnifiedInstanceData.new(model, [1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0]))
+        let item = UnifiedDrawItem {
+            mesh_idx: mref.mesh_idx
+            material_idx: mref.material_idx
+            instance_offset: inst_off
+            instance_count: 1
+            bone_offset: 0
+            skin_enabled: false
+            casts_shadows: mref.casts_shadows
+            visible: true
+        }
+        match pkt.materials[mref.material_idx.to_u64()].alpha_mode {
+            .Opaque => opaque_draws.push(item)
+            .Mask(_) => mask_draws.push(item)
+            .Blend => blend_draws.push(item)
+        }
+        extracted_count += 1
+    }
+
+    let op_cnt = opaque_draws.len().to_u32()
+    let mk_cnt = mask_draws.len().to_u32()
+    let bl_cnt = blend_draws.len().to_u32()
+    for d in opaque_draws { pkt.draws.push(d) }
+    for d in mask_draws { pkt.draws.push(d) }
+    for d in blend_draws { pkt.draws.push(d) }
+
+    UnifiedSceneExtraction {
+        packet: pkt
+        extracted_entities: extracted_count
+        opaque_draws: op_cnt
+        alpha_mask_draws: mk_cnt
+        blend_draws: bl_cnt
+    }
+}

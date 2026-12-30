@@ -1,0 +1,450 @@
+namespace vogelleiche_gpu_vulkan
+
+@repr(C)
+@derive(Copy)
+pub struct RawSgMatDesc {
+    pub albedo_tex: u32
+    pub normal_tex: u32
+    pub mr_tex: u32
+    pub emissive_tex: u32
+    pub flags: u32
+    pub double_sided: u32
+    pub alpha_cutoff: f32
+    pub metallic: f32
+    pub roughness: f32
+    pub emissive_r: f32
+    pub emissive_g: f32
+    pub emissive_b: f32
+    pub uv_scale: f32
+    pub base_r: f32
+    pub base_g: f32
+    pub base_b: f32
+    pub base_a: f32
+    pub _pad: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawSgMeshSpan {
+    pub vert_byte_offset: u32
+    pub index_offset: u32
+    pub index_count: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawSgDrawCmd {
+    pub mesh_idx: u32
+    pub material_idx: u32
+    pub instance_offset: u32
+    pub instance_count: u32
+    pub bone_offset: u32
+    pub skin_enabled: u32
+    pub casts_shadows: u32
+    pub visible: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawSgStats {
+    pub depth_prepass_draws: u32
+    pub csm_draws: u32
+    pub main_draws: u32
+    pub custom_draws: u32
+    pub total_instances: u32
+    pub skinned_draws: u32
+    pub bloom_passes: u32
+    pub _pad: u32
+    pub gpu_time_us: u64
+}
+
+pub fn RawSgStats.zero() -> RawSgStats {
+    RawSgStats {
+        depth_prepass_draws: 0
+        csm_draws: 0
+        main_draws: 0
+        custom_draws: 0
+        total_instances: 0
+        skinned_draws: 0
+        bloom_passes: 0
+        _pad: 0
+        gpu_time_us: 0
+    }
+}
+
+priv fn raw_sg_stats_to_public(s: RawSgStats) -> vogelleiche_render.UnifiedSceneGpuStats {
+    vogelleiche_render.UnifiedSceneGpuStats {
+        depth_prepass_draws: s.depth_prepass_draws
+        csm_draws: s.csm_draws
+        main_draws: s.main_draws
+        custom_draws: s.custom_draws
+        total_instances: s.total_instances
+        skinned_draws: s.skinned_draws
+        bloom_passes: s.bloom_passes
+        gpu_time_us: s.gpu_time_us
+    }
+}
+
+/// Initializes the unified multi-pass HDR16F scene render graph (DepthPrepass, 4x 2048px CSM,
+/// 4-map PBR + GPU Instancing + 65-bone Skinning + Sky, Shared-Pass Custom WGSL, and 4-mip Karis
+/// Bloom + ColorGrading + AgX/ACES/FXAA).
+pub fn VulkanContext.init_unified_scene_pipeline(
+    ctx: VulkanContext,
+) needs { VulkanFfi } fails { VulkanError } {
+    let depth_vs = vogelleiche_shader.scene_depth_vert_spv()
+    let csm_vs = vogelleiche_shader.scene_csm_vert_spv()
+    let mask_fs = vogelleiche_shader.scene_alpha_mask_frag_spv()
+    let pbr_vs = vogelleiche_shader.scene_main_pbr_vert_spv()
+    let pbr_fs = vogelleiche_shader.scene_main_pbr_frag_spv()
+    let sky_vs = vogelleiche_shader.scene_sky_vert_spv()
+    let sky_fs = vogelleiche_shader.scene_sky_frag_spv()
+    let fs_vs = vogelleiche_shader.aaa_fullscreen_vert_spv() catch { _ => { fail .InvalidSpirv("scene_fs_vert") } }
+    let bdown_fs = vogelleiche_shader.aaa_bloom_downsample_frag_spv() catch { _ => { fail .InvalidSpirv("scene_bloom_down") } }
+    let bup_fs = vogelleiche_shader.aaa_bloom_upsample_frag_spv() catch { _ => { fail .InvalidSpirv("scene_bloom_up") } }
+    let post_fs = vogelleiche_shader.aaa_post_composite_frag_spv() catch { _ => { fail .InvalidSpirv("scene_post") } }
+
+    let rc = VulkanFfi.scene_init(
+        ctx.handle,
+        depth_vs.view_of(), depth_vs.len().to_u32(),
+        csm_vs.view_of(), csm_vs.len().to_u32(),
+        mask_fs.view_of(), mask_fs.len().to_u32(),
+        pbr_vs.view_of(), pbr_vs.len().to_u32(),
+        pbr_fs.view_of(), pbr_fs.len().to_u32(),
+        sky_vs.view_of(), sky_vs.len().to_u32(),
+        sky_fs.view_of(), sky_fs.len().to_u32(),
+        fs_vs.view_of(), fs_vs.len().to_u32(),
+        bdown_fs.view_of(), bdown_fs.len().to_u32(),
+        bup_fs.view_of(), bup_fs.len().to_u32(),
+        post_fs.view_of(), post_fs.len().to_u32(),
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+}
+
+/// Uploads an independent 2D GPU texture into the unified scene texture table (up to 256 textures).
+/// `fmt_code`: `0 = RGBA8_SRGB`, `1 = RGBA8_UNORM`, `2 = R8_UNORM`.
+pub fn VulkanContext.scene_upload_texture(
+    ctx: VulkanContext,
+    width: u32,
+    height: u32,
+    fmt_code: u32,
+    linear_filter: bool,
+    repeat_address: bool,
+    pixels: [u8],
+) -> u32 needs { VulkanFfi } fails { VulkanError } {
+    let out_id: u32 = 0
+    let rc = VulkanFfi.scene_upload_texture(
+        ctx.handle,
+        width,
+        height,
+        fmt_code,
+        if linear_filter { 1 } else { 0 },
+        if repeat_address { 1 } else { 0 },
+        pixels,
+        pixels.len().to_u32(),
+        mut out_id,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    out_id
+}
+
+/// Destroys a texture slot previously allocated by `scene_upload_texture`.
+pub fn VulkanContext.scene_destroy_texture(
+    ctx: VulkanContext,
+    tex_id: u32,
+) needs { VulkanFfi } fails { VulkanError } {
+    let rc = VulkanFfi.scene_destroy_texture(ctx.handle, tex_id)
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+}
+
+/// Compiles a custom WGSL shader and creates a graphics pipeline targeting the unified Pass 3
+/// HDR16F + Depth32F render pass (sharing Group 0 View/Globals/Lights/CSM/PrepassDepth + Group 1 Mesh).
+pub fn VulkanContext.scene_create_custom_pipeline_from_wgsl(
+    ctx: VulkanContext,
+    wgsl_source: str,
+    vert_entry: str,
+    frag_entry: str,
+    blend_mode: CustomBlendMode,
+    cull_mode: CustomCullMode,
+    depth: CustomDepthConfig,
+    vertex_stride: u32,
+    attrs: [RawCustomVertexAttr],
+    g2_binds: [RawCustomBindEntry],
+) -> u32 needs { VulkanFfi } fails { VulkanError } {
+    let pp = vogelleiche_shader.ShaderPreprocessor.with_bevy_pbr_defaults()
+    let empty_defs: Vec<vogelleiche_shader.ShaderDefVal> = []
+    let v_spv = vogelleiche_shader.compile_wgsl_stage_with_preprocessor(
+        wgsl_source, .Vertex, pp, empty_defs.view_of(),
+    ) catch { err => fail .InvalidSpirv(err.message) }
+    let f_spv = vogelleiche_shader.compile_wgsl_stage_with_preprocessor(
+        wgsl_source, .Fragment, pp, empty_defs.view_of(),
+    ) catch { err => fail .InvalidSpirv(err.message) }
+
+    let blend_code: u32 = match blend_mode {
+        .Opaque => 0
+        .AlphaBlend => 1
+        .Premultiplied => 2
+        .Additive => 3
+    }
+    let cull_code: u32 = match cull_mode {
+        .None => 0
+        .Front => 1
+        .Back => 2
+    }
+    let desc = RawCustomMatDesc {
+        blend_mode: blend_code
+        cull_mode: cull_code
+        depth_test: if depth.depth_test { 1 } else { 0 }
+        depth_write: if depth.depth_write { 1 } else { 0 }
+        depth_compare: 1
+        topology: 0
+        depth_only: 0
+        vertex_stride
+    }
+    let ve = std.bytes.of_str(vert_entry)
+    let fe = std.bytes.of_str(frag_entry)
+    let pipe_id: u32 = 0
+    let rc = VulkanFfi.scene_create_custom_pipeline(
+        ctx.handle,
+        v_spv.view_of(), v_spv.len().to_u32(),
+        ve.view_of(), ve.len().to_u32(),
+        f_spv.view_of(), f_spv.len().to_u32(),
+        fe.view_of(), fe.len().to_u32(),
+        desc,
+        attrs, attrs.len().to_u32(),
+        g2_binds, g2_binds.len().to_u32(),
+        mut pipe_id,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    pipe_id
+}
+
+/// Destroys a custom pipeline registered in the unified Pass 3 HDR16F render pass.
+pub fn VulkanContext.scene_destroy_custom_pipeline(
+    ctx: VulkanContext,
+    pipe_id: u32,
+) needs { VulkanFfi } fails { VulkanError } {
+    let rc = VulkanFfi.scene_destroy_custom_pipeline(ctx.handle, pipe_id)
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+}
+
+priv struct PackedScenePayload {
+    frame_ubo: Vec<u8>
+    post_ubo: Vec<u8>
+    bloom_params: [f32; 4]
+    pass_flags: [u32; 2]
+    mats: Vec<RawSgMatDesc>
+    meshes: Vec<RawSgMeshSpan>
+    verts: Vec<u8>
+    indices: Vec<u32>
+    instances: Vec<u8>
+    bones: Vec<u8>
+    draws: Vec<RawSgDrawCmd>
+    c_pipe_ids: Vec<u32>
+    c_vbuf: Vec<u8>
+    c_ibuf: Vec<u32>
+    c_meta: Vec<u32>
+    c_ubos: Vec<u8>
+    c_count: u32
+}
+
+priv fn pack_unified_scene_payload(scene: vogelleiche_render.UnifiedScenePacket) -> PackedScenePayload {
+    let frame_ubo = scene.to_frame_ubo_bytes()
+    let post_ubo = scene.post_process.to_ubo_bytes()
+    let bloom_params: [f32; 4] = [
+        scene.post_process.bloom_threshold,
+        scene.post_process.bloom_softness,
+        if scene.enable_bloom { 1.0 } else { 0.0 },
+        if scene.enable_sky { 1.0 } else { 0.0 },
+    ]
+    let pass_flags: [u32; 2] = [
+        if scene.enable_depth_prepass { 1 } else { 0 },
+        if scene.enable_csm_shadows { 1 } else { 0 },
+    ]
+
+    let mats: Vec<RawSgMatDesc> = []
+    for m in scene.materials {
+        mats.push(RawSgMatDesc {
+            albedo_tex: m.albedo_tex_id
+            normal_tex: m.normal_tex_id
+            mr_tex: m.mr_tex_id
+            emissive_tex: m.emissive_tex_id
+            flags: m.flags()
+            double_sided: if m.double_sided { 1 } else { 0 }
+            alpha_cutoff: m.alpha_mode.cutoff()
+            metallic: m.metallic
+            roughness: m.roughness
+            emissive_r: m.emissive[0]
+            emissive_g: m.emissive[1]
+            emissive_b: m.emissive[2]
+            uv_scale: m.uv_scale
+            base_r: m.base_color[0]
+            base_g: m.base_color[1]
+            base_b: m.base_color[2]
+            base_a: m.base_color[3]
+            _pad: 0
+        })
+    }
+
+    let meshes: Vec<RawSgMeshSpan> = []
+    let verts: Vec<u8> = []
+    let indices: Vec<u32> = []
+    for ms in scene.meshes {
+        let voff = verts.len().to_u32()
+        let ioff = indices.len().to_u32()
+        let icnt = ms.indices.len().to_u32()
+        for b in ms.vertex_bytes { verts.push(b) }
+        for idx in ms.indices { indices.push(idx) }
+        meshes.push(RawSgMeshSpan {
+            vert_byte_offset: voff
+            index_offset: ioff
+            index_count: icnt
+        })
+    }
+
+    let instances = vogelleiche_render.pack_unified_instances(scene.instances.view_of())
+    let bones = vogelleiche_render.pack_unified_bones(scene.bones.view_of())
+    let draws: Vec<RawSgDrawCmd> = []
+    for d in scene.draws {
+        draws.push(RawSgDrawCmd {
+            mesh_idx: d.mesh_idx
+            material_idx: d.material_idx
+            instance_offset: d.instance_offset
+            instance_count: d.instance_count
+            bone_offset: d.bone_offset
+            skin_enabled: if d.skin_enabled { 1 } else { 0 }
+            casts_shadows: if d.casts_shadows { 1 } else { 0 }
+            visible: if d.visible { 1 } else { 0 }
+        })
+    }
+
+    let c_pipe_ids: Vec<u32> = []
+    let c_vbuf: Vec<u8> = []
+    let c_ibuf: Vec<u32> = []
+    let c_meta: Vec<u32> = []
+    let c_ubos: Vec<u8> = []
+    for cd in scene.custom_draws {
+        c_pipe_ids.push(cd.pipe_id)
+        let voff = c_vbuf.len().to_u32()
+        let vlen = cd.vertex_bytes.len().to_u32()
+        for b in cd.vertex_bytes { c_vbuf.push(b) }
+        let ioff = c_ibuf.len().to_u32()
+        let icnt = cd.indices.len().to_u32()
+        for idx in cd.indices { c_ibuf.push(idx) }
+        let v_ubo_len = cd.view_ubo.len().to_u32()
+        let m_ubo_len = cd.mesh_ubo.len().to_u32()
+        for b in cd.view_ubo { c_ubos.push(b) }
+        for b in cd.mesh_ubo { c_ubos.push(b) }
+        c_meta.push(voff); c_meta.push(vlen)
+        c_meta.push(ioff); c_meta.push(icnt)
+        c_meta.push(v_ubo_len); c_meta.push(m_ubo_len)
+    }
+
+    PackedScenePayload {
+        frame_ubo
+        post_ubo
+        bloom_params
+        pass_flags
+        mats
+        meshes
+        verts
+        indices
+        instances
+        bones
+        draws
+        c_pipe_ids
+        c_vbuf
+        c_ibuf
+        c_meta
+        c_ubos
+        c_count: scene.custom_draws.len().to_u32()
+    }
+}
+
+/// Executes all 4 passes of the unified HDR16F scene render graph in ONE Vulkan command buffer
+/// and returns the tonemapped RGBA8 framebuffer + per-pass GPU telemetry.
+pub fn VulkanContext.render_unified_scene_offscreen(
+    ctx: VulkanContext,
+    scene: vogelleiche_render.UnifiedScenePacket,
+) -> (Vec<u8>, vogelleiche_render.UnifiedSceneGpuStats) needs { VulkanFfi } fails { VulkanError } {
+    let p = pack_unified_scene_payload(scene)
+    let out_len = ctx.width.to_u64() * ctx.height.to_u64() * 4
+    let out_rgba = Vec.filled<u8>(out_len, 0)
+    let raw = RawSgStats.zero()
+    let bp: Vec<f32> = [p.bloom_params[0], p.bloom_params[1], p.bloom_params[2], p.bloom_params[3]]
+    let pf: Vec<u32> = [p.pass_flags[0], p.pass_flags[1]]
+    let rc = VulkanFfi.scene_render_offscreen(
+        ctx.handle,
+        p.frame_ubo.view_of(), p.frame_ubo.len().to_u32(),
+        p.post_ubo.view_of(), p.post_ubo.len().to_u32(),
+        bp.view_of(),
+        pf.view_of(),
+        p.mats.view_of(), p.mats.len().to_u32(),
+        p.meshes.view_of(), p.meshes.len().to_u32(),
+        p.verts.view_of(), p.verts.len().to_u32(),
+        p.indices.view_of(), p.indices.len().to_u32(),
+        p.instances.view_of(), p.instances.len().to_u32(),
+        p.bones.view_of(), p.bones.len().to_u32(),
+        p.draws.view_of(), p.draws.len().to_u32(),
+        p.c_pipe_ids.view_of(),
+        p.c_vbuf.view_of(), p.c_vbuf.len().to_u32(),
+        p.c_ibuf.view_of(), p.c_ibuf.len().to_u32(),
+        p.c_meta.view_of(),
+        p.c_ubos.view_of(), p.c_ubos.len().to_u32(),
+        p.c_count,
+        mut out_rgba.view_of_mut(), out_len.to_u32(),
+        mut raw,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    (move out_rgba, raw_sg_stats_to_public(raw))
+}
+
+/// Executes all 4 passes of the unified HDR16F scene render graph in ONE Vulkan command buffer
+/// and renders Pass 4 directly into the `VulkanWindow` swapchain image (zero CPU readback).
+pub fn VulkanContext.present_unified_scene_to_window(
+    ctx: VulkanContext,
+    win: VulkanWindow,
+    scene: vogelleiche_render.UnifiedScenePacket,
+) -> vogelleiche_render.UnifiedSceneGpuStats needs { VulkanFfi } fails { VulkanError } {
+    let p = pack_unified_scene_payload(scene)
+    let raw = RawSgStats.zero()
+    let bp: Vec<f32> = [p.bloom_params[0], p.bloom_params[1], p.bloom_params[2], p.bloom_params[3]]
+    let pf: Vec<u32> = [p.pass_flags[0], p.pass_flags[1]]
+    let rc = VulkanFfi.scene_present_to_window(
+        ctx.handle,
+        win.handle,
+        p.frame_ubo.view_of(), p.frame_ubo.len().to_u32(),
+        p.post_ubo.view_of(), p.post_ubo.len().to_u32(),
+        bp.view_of(),
+        pf.view_of(),
+        p.mats.view_of(), p.mats.len().to_u32(),
+        p.meshes.view_of(), p.meshes.len().to_u32(),
+        p.verts.view_of(), p.verts.len().to_u32(),
+        p.indices.view_of(), p.indices.len().to_u32(),
+        p.instances.view_of(), p.instances.len().to_u32(),
+        p.bones.view_of(), p.bones.len().to_u32(),
+        p.draws.view_of(), p.draws.len().to_u32(),
+        p.c_pipe_ids.view_of(),
+        p.c_vbuf.view_of(), p.c_vbuf.len().to_u32(),
+        p.c_ibuf.view_of(), p.c_ibuf.len().to_u32(),
+        p.c_meta.view_of(),
+        p.c_ubos.view_of(), p.c_ubos.len().to_u32(),
+        p.c_count,
+        mut raw,
+    )
+    if rc != VL_VK_OK {
+        fail map_rc(rc)
+    }
+    raw_sg_stats_to_public(raw)
+}
