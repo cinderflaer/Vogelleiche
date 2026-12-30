@@ -984,6 +984,11 @@ int32_t vl_vk_rt_pt_window_present(uint64_t handle, uint64_t win_handle,
         rc = vl_create_swapchain_resources(c, win);
         if (rc != VL_VK_OK) return rc;
     }
+    uint64_t t0 = vl_now_us();
+    if (g_vk.vkWaitForFences(c->device, 1u, &win->sc_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        return VL_VK_ERR_DEVICE_LOST;
+    }
+
     uint32_t img_idx = 0u;
     VkResult acq = win->vkAcquireNextImageKHR(c->device, win->swapchain, UINT64_MAX,
                                               win->sem_acquire, VK_NULL_HANDLE, &img_idx);
@@ -994,10 +999,6 @@ int32_t vl_vk_rt_pt_window_present(uint64_t handle, uint64_t win_handle,
                                          win->sem_acquire, VK_NULL_HANDLE, &img_idx);
     }
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return VL_VK_ERR_SWAPCHAIN;
-
-    uint64_t t0 = vl_now_us();
-    g_vk.vkWaitForFences(c->device, 1u, &win->sc_fence, VK_TRUE, UINT64_MAX);
-    g_vk.vkResetFences(c->device, 1u, &win->sc_fence);
 
     g_vk.vkResetCommandBuffer(win->sc_cmd, 0u);
     VkCommandBufferBeginInfo cbbi = {0};
@@ -1107,6 +1108,7 @@ int32_t vl_vk_rt_pt_window_present(uint64_t handle, uint64_t win_handle,
     if (g_vk.vkEndCommandBuffer(win->sc_cmd) != VK_SUCCESS) return VL_VK_ERR_INTERNAL;
     st->present_init = 1;
 
+    g_vk.vkResetFences(c->device, 1u, &win->sc_fence);
     VkFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
