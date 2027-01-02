@@ -1,6 +1,6 @@
 # vogelleiche_bloodtide
 
-100% Pure-Blood (`v0.0.26`, `caps: []`, zero `unsafe`, zero FFI) 2.5D virtual pipe-model shallow water equation (SWE) fluid solver for Vogelleiche.
+100% Pure-Blood (`v0.0.30`, `caps: []`, zero `unsafe`, zero FFI) 2.5D virtual pipe-model shallow water equation (SWE) fluid solver for Vogelleiche.
 
 ## Modules
 

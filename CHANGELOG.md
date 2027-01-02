@@ -2,6 +2,20 @@
 
 All notable changes to **Vogelleiche** are recorded here.
 
+## `v0.2.1`: Blood `v0.0.30` Toolchain Port
+
+- **Toolchain upgrade (`0.0.26 -> 0.0.30`):**
+  - Updated `workspace.blood` to `toolchain: "0.0.30"`, `system.conf` (+ synced `system.lock`) with verified `v0.0.30` SHA-256 sums, `.github/workflows/gpu-ci.yml`, `CONTRIBUTING.md`, `docs/README.md`, `README.md`, and 70 crate `README.md` badges.
+  - Migrated `crates/vogelleiche_audio_native/package.blood` and `crates/vogelleiche_gpu_vulkan/package.blood` from legacy `Ffi.linux` to `Ffi.links` (`target: "linux"`) via `blood rewrite --pass ffi-links --apply`.
+  - Updated `blood_toolchain` metadata and tests in `vogelleiche_internal`, `vogelleiche_dylib`, and `vogelleiche` from `0.0.26` to `0.0.30`.
+  - Rebuilt `web/dist/vogelleiche_demos.wasm` (`73,569` bytes / `71.8 KB`, 0 imports) with Blood `v0.0.30` and `clang`/`wasm-ld` 19.1.1.
+- **Verified on Colab VM (`blood 0.0.30`, `clang 19.1.1`, `node v22.23.5`):**
+  - `blood check --all-errors`: `ok: check`.
+  - `blood lint`: `0` errors (`22` warnings: `21` `unwired_export`, `1` `unused_local`; `24` advice).
+  - `blood test --all-reaching`: `740/740` passed (`0` failed, `0` skipped, `0` refused).
+  - Native `--release` builds passed for `vogelleiche`, `aether_1k`, `alagaesia_slice`, `mesh2svg3d`, `solaris_vk`, and `svg3d_1k`; `vogelleiche-linux-x86_64` E2E smoke passed `8/8`.
+  - `scripts/build-web.sh` built `web/dist/vogelleiche_demos.wasm` (`73,569` B, 0 imports); `node --check web/*.js` passed.
+
 ## `v0.1.0`: Native Vulkan 1.2+ & Browser WebGPU/WebGL2 Hardware GPU Support (Blood `v0.0.26`)
 
 > Version reset to `v0.1.0` for the first hardware-GPU release on Blood `v0.0.26` (superseding the CPU-only `v0.20.0`/`v0.21.0` pre-GPU prototypes).

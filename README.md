@@ -4,10 +4,10 @@
 
 <p align="center">
   <a href="https://cinderflaer.github.io/Vogelleiche/"><img src="https://img.shields.io/badge/Live%20WASM32%20Demos-Play%20in%20Browser-e51e3b?style=flat-square" alt="Play Live WASM32 Demos in Browser"></a>
-  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood-v0.0.26-18181b?style=flat-square" alt="Blood v0.0.26"></a>
+  <a href="/workspace.blood"><img src="https://img.shields.io/badge/Blood-v0.0.30-18181b?style=flat-square" alt="Blood v0.0.30"></a>
   <!-- BLOOD-STATS:START -->
   <a href="#engine-packages"><img src="https://img.shields.io/badge/Packages-73%20lib%20%2B%209%20examples-18181b?style=flat-square" alt="73 Library Packages + 9 Examples"></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-645%2F645-2f855a?style=flat-square" alt="645/645 Tests Passing"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Tests-740%2F740-2f855a?style=flat-square" alt="740/740 Tests Passing"></a>
   <!-- BLOOD-STATS:END -->
   <a href="/LICENSE"><img src="https://img.shields.io/badge/License-MIT-18181b?style=flat-square" alt="MIT License"></a>
 </p>
@@ -24,13 +24,13 @@
   <a href="/docs/README.md">Docs</a>
 </p>
 
-**Vogelleiche** is a code-first, data-driven game engine and ECS library written in Pure Blood `v0.0.26` with hardware-accelerated **Vulkan 1.2+** (native Linux) and **WebGPU / WebGL2** (browser WASM32) rendering & compute support. Zero Rust/Cargo toolchain, zero UI editor, and zero `std.Unsafe` across all `671` `.blood` files; native GPU/windowing FFI is isolated inside a single backend crate (`vogelleiche_gpu_vulkan`, `9,513` LOC C11).
+**Vogelleiche** is a code-first, data-driven game engine and ECS library written in Pure Blood `v0.0.30` with hardware-accelerated **Vulkan 1.2+** (native Linux) and **WebGPU / WebGL2** (browser WASM32) rendering & compute support. Zero Rust/Cargo toolchain, zero UI editor, and zero `std.Unsafe` across all `.blood` files; native GPU/windowing/audio FFI is isolated inside `vogelleiche_gpu_vulkan` and `vogelleiche_audio_native`.
 
 Play the three Pure-Blood WebAssembly (`wasm32`, 640×360, `160.7 KB` / `164,521` bytes) demos live in your browser at **[cinderflaer.github.io/Vogelleiche](https://cinderflaer.github.io/Vogelleiche/)**: **Blood Arena**, **Space Arcade**, and **PBR 3D Orbit** — backed by WebGPU (WGSL 5-map PBR + 3-cascade CSM + 4× MSAA resolve + SSAO + motion blur + SMAA/FXAA + rich SDF UI + instanced terrain/tilemaps) with automatic WebGL2 (GLSL ES 3.00) and CPU Canvas fallbacks.
 
 ### What Ships in the Workspace
 
-- **73 library packages and 9 runnable examples**: `671` `.blood` files (`178,539` LOC), `168` `.wesl` shaders (`28,346` lines), and `9,513` C11 lines in `crates/vogelleiche_gpu_vulkan/csrc/`, pinned to Blood `v0.0.26`.
+- **77 library packages and 6 examples**: `778` `.blood` files (`218,868` LOC), `168` `.wesl` shaders, and `23,329` C11 lines in `crates/vogelleiche_gpu_vulkan/csrc/` + `crates/vogelleiche_audio_native/csrc/`, pinned to Blood `v0.0.30`.
 - **Hardware GPU rendering & compute**: Pure-Blood SPIR-V 1.3 binary emitter & expanded WGSL/WESL→SPIR-V compiler (`vogelleiche_shader`: `36/36` modules verified via external `spirv-val --target-env vulkan1.2`), backend-neutral GPU contracts (`vogelleiche_render`), 6 pure-Blood engine GPU bridges (`gltf`, `tilemap`, `terrain`, `text`, `ui_render`, `animation`), native Linux Vulkan 1.2+ backend (`vogelleiche_gpu_vulkan`: 5-map PBR, 3-cascade CSM, 4× MSAA resolve→HDR16F, SSAO, Motion Blur, Bloom, `composite_hdr_r2`, SMAA, generic `execute_render_graph`, atomic shader hot-reload, Rich UI w/ 9-slice UV remap + dynamic TTF glyph atlas, `vkCmdDrawIndexedIndirect` + indirect cull, morph+4-bone skinning, clustered lights, Solari ReSTIR GI), and browser WebGPU + WebGL2 (`vogelleiche_web` + `web/vogelleiche_gpu.js`). Verified live on `AMD Radeon RX 9060 XT (RADV GFX1200)` (`16304 MiB VRAM`, Vulkan API `1.4.363`, `20/20` tests) and under **`VK_LAYER_KHRONOS_validation` `1.4.341.0`** (`20/20` pass, `0` errors on headless `llvmpipe`).
 - **Zero-unsafe typed ECS**: Generational `TypedStore<T>`, `TypedWorld`, `query1..3`, `BlobVec` over linear `OwningPtr`, `Observer` bubbling via `ChildOf`, `ComponentHooks`, and `ParallelScheduleExecutor`.
 - **Simulation, world & audio subsystems**: 2D/3D rigid-body physics + joints/ragdolls (`vogelleiche_physics`), QuadTree/Octree/BVH (`vogelleiche_spatial`), A*/NavMesh/BehaviorTree (`vogelleiche_ai`), GPU-ready particles (`vogelleiche_particles`), WFC/autotile tilemaps (`vogelleiche_tilemap`), chunked LOD terrain + erosion (`vogelleiche_terrain`), OBB decals (`vogelleiche_decal`), CPU lightmap baker (`vogelleiche_lightmap`), audio DSP/Freeverb/HRTF/bus graph, and ABSM/BlendSpace animation.
@@ -76,7 +76,7 @@ pub fn main() -> u8 {
 
 ## Quick Start
 
-Requires **Blood `v0.0.26`** and **Clang 16+**. Run every command from the repository root:
+Requires **Blood `v0.0.30`** and **Clang 16+**. Run every command from the repository root:
 
 ```sh
 git clone https://github.com/cinderflaer/Vogelleiche.git
@@ -135,7 +135,7 @@ All **9** runnable examples live under [`/examples`](/examples):
   <img src="docs/assets/vogelleiche-architecture.svg" alt="Vogelleiche engine architecture" width="100%">
 </p>
 
-All `73` engine packages live under [`/crates/`](/crates) and share [`/workspace.blood`](/workspace.blood) pinned to `toolchain: "0.0.26"`. `72` library packages declare `caps: []` and zero FFI; native Vulkan GPU/windowing FFI lives solely inside `crates/vogelleiche_gpu_vulkan`.
+All `77` engine packages live under [`/crates/`](/crates) and share [`/workspace.blood`](/workspace.blood) pinned to `toolchain: "0.0.30"`. `76` library packages declare `caps: []` (only top-level `vogelleiche` requests `.Stdio`); native Vulkan GPU/windowing and audio FFI are isolated inside `crates/vogelleiche_gpu_vulkan` and `crates/vogelleiche_audio_native` (`74` library packages have both `caps: []` and zero FFI).
 
 ---
 
@@ -227,7 +227,7 @@ All **73** engine library packages on `feat/gpu-support`:
 
 ```text
 Vogelleiche/
-├── workspace.blood              # Root Blood v0.0.26 workspace (crates/*, examples/*)
+├── workspace.blood              # Root Blood v0.0.30 workspace (crates/*, examples/*)
 ├── system.conf / system.lock    # Reproducible vsection toolchain manifest
 ├── crates/
 │   └── vogelleiche*/            # 72 Pure-Blood engine library packages + 168 .wesl shaders
@@ -252,5 +252,5 @@ Vogelleiche/
 ---
 
 <p align="center">
-  <a href="/LICENSE">MIT License</a> · Vogelleiche (Pure Blood <code>v0.0.26</code>)
+  <a href="/LICENSE">MIT License</a> · Vogelleiche (Pure Blood <code>v0.0.30</code>)
 </p>

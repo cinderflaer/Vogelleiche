@@ -1,6 +1,6 @@
 # vogelleiche_mote
 
-100% Pure-Blood (`v0.0.26`, `caps: []`, zero `unsafe`, zero FFI) procedural density-field Gaussian splatting engine for Vogelleiche.
+100% Pure-Blood (`v0.0.30`, `caps: []`, zero `unsafe`, zero FFI) procedural density-field Gaussian splatting engine for Vogelleiche.
 
 ## Modules
 
@@ -14,4 +14,4 @@
 
 ## Attribution
 
-Ported procedural world density/material recipes (`MoteWorldField` from `src/shaders/field.wgsl`) and adaptive octree/curved-splat algorithms from [`3merillon/mote`](https://github.com/3merillon/mote), licensed under the MIT License (`Copyright (c) 2026 3merillon`). All Blood source code in this crate is Pure Blood `v0.0.26` (`caps: []`, zero `std.Unsafe`, zero `extern`).
+Ported procedural world density/material recipes (`MoteWorldField` from `src/shaders/field.wgsl`) and adaptive octree/curved-splat algorithms from [`3merillon/mote`](https://github.com/3merillon/mote), licensed under the MIT License (`Copyright (c) 2026 3merillon`). All Blood source code in this crate is Pure Blood `v0.0.30` (`caps: []`, zero `std.Unsafe`, zero `extern`).
